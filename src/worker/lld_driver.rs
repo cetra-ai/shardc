@@ -14,6 +14,7 @@ pub const ENV_RUSTC_SYSROOT: &str = "SHARDC_RUSTC_SYSROOT";
 pub const ENV_LLD_FALLBACK_FILE: &str = "SHARDC_LLD_FALLBACK_FILE";
 pub const ENV_LLD_BITCODE_IPC_SOCKET: &str = "SHARDC_LLD_BITCODE_IPC_SOCKET";
 pub const ENV_LLD_BITCODE_ERROR_FILE: &str = "SHARDC_LLD_BITCODE_ERROR_FILE";
+pub const ENV_LLD_THREADS: &str = "SHARDC_LLD_THREADS";
 pub const LLD_DRIVER_BIN_NAME: &str = "shardc-lld-driver";
 
 const MAX_RSP_DEPTH: usize = 8;
@@ -892,6 +893,34 @@ fn read_required_path_env(name: &str) -> Result<PathBuf, LldDriverError> {
     Ok(PathBuf::from(val))
 }
 
+fn apply_lld_thread_limit(lld_args: &mut Vec<String>, max_threads: usize) {
+    let mut filtered = Vec::with_capacity(lld_args.len() + 1);
+    let mut i = 0;
+    while i < lld_args.len() {
+        let arg = &lld_args[i];
+        if arg == "--threads" || arg == "--thinlto-jobs" {
+            if i + 1 < lld_args.len() {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if arg.starts_with("--threads=")
+            || arg == "--no-threads"
+            || arg.starts_with("--thinlto-jobs=")
+        {
+            i += 1;
+            continue;
+        }
+        filtered.push(arg.clone());
+        i += 1;
+    }
+    filtered.push(format!("--threads={}", max_threads.max(1)));
+    *lld_args = filtered;
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_lld_driver_inner(
     args: &[String],
     lld_bin: &Path,
@@ -900,6 +929,7 @@ fn run_lld_driver_inner(
     fallback_ref: Option<&Path>,
     bitcode_ipc_sock: Option<&Path>,
     bitcode_err_file: Option<&Path>,
+    max_threads: Option<usize>,
 ) -> i32 {
     let meta = match crate::client::sysroot::load_sysroot_metadata(sysroot_dir) {
         Ok(m) => m,
@@ -961,6 +991,10 @@ fn run_lld_driver_inner(
                 lld_args[idx] = replacement.clone();
             }
         }
+    }
+
+    if let Some(threads) = max_threads {
+        apply_lld_thread_limit(&mut lld_args, threads);
     }
 
     let total_bytes: usize = lld_args.iter().map(String::len).sum();
@@ -1042,6 +1076,33 @@ pub fn run_lld_driver_from_env(args: &[String]) -> i32 {
     let bitcode_err_file = std::env::var_os(ENV_LLD_BITCODE_ERROR_FILE)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
+    let max_threads = match std::env::var(ENV_LLD_THREADS) {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                match trimmed.parse::<usize>() {
+                    Ok(n) if n >= 1 => Some(n),
+                    _ => {
+                        return record_fallback_and_report(
+                            fallback_ref,
+                            &format!("invalid {ENV_LLD_THREADS}={raw:?}: expected integer >= 1"),
+                            2,
+                        );
+                    }
+                }
+            }
+        }
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return record_fallback_and_report(
+                fallback_ref,
+                &format!("invalid non-UTF-8 {ENV_LLD_THREADS}"),
+                2,
+            );
+        }
+    };
 
     run_lld_driver_inner(
         args,
@@ -1051,6 +1112,7 @@ pub fn run_lld_driver_from_env(args: &[String]) -> i32 {
         fallback_ref,
         bitcode_ipc_sock.as_deref(),
         bitcode_err_file.as_deref(),
+        max_threads,
     )
 }
 
@@ -1677,6 +1739,7 @@ mod tests {
             Some(&fallback_file),
             Some(&sock_ok),
             Some(&bitcode_err_file),
+            None,
         );
         server_ok.join().unwrap();
         let _ = std::fs::remove_file(&sock_ok);
@@ -1721,6 +1784,7 @@ mod tests {
             Some(&fallback_file),
             Some(&sock_err),
             Some(&bitcode_err_file),
+            None,
         );
         server_err.join().unwrap();
         let _ = std::fs::remove_file(&sock_err);
@@ -1735,5 +1799,40 @@ mod tests {
             err_contents.contains("remote CGU swap rejected"),
             "unexpected bitcode_err_file contents: {err_contents}"
         );
+    }
+
+    #[test]
+    fn apply_lld_thread_limit_overrides_client_flags() {
+        let mut args = vec![
+            "--eh-frame-hdr".to_string(),
+            "--threads=64".to_string(),
+            "-o".to_string(),
+            "out.bin".to_string(),
+            "--threads".to_string(),
+            "64".to_string(),
+            "--no-threads".to_string(),
+            "main.o".to_string(),
+            "--thinlto-jobs=64".to_string(),
+            "--thinlto-jobs".to_string(),
+            "64".to_string(),
+            "-lc".to_string(),
+        ];
+        apply_lld_thread_limit(&mut args, 3);
+        assert_eq!(
+            args,
+            vec![
+                "--eh-frame-hdr",
+                "-o",
+                "out.bin",
+                "main.o",
+                "-lc",
+                "--threads=3",
+            ]
+        );
+
+        // Trailing 2-token flag without value and 0 clamps to 1.
+        let mut edge = vec!["a.o".to_string(), "--threads".to_string()];
+        apply_lld_thread_limit(&mut edge, 0);
+        assert_eq!(edge, vec!["a.o", "--threads=1"]);
     }
 }

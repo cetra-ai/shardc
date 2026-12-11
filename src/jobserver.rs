@@ -468,6 +468,73 @@ fn read_one_token_nonblocking(fd: RawFd) -> std::io::Result<()> {
     }
 }
 
+/// Ephemeral per-job GNU Make jobserver FIFO seeded with `cpu_slots - 1` tokens.
+/// Holding an `O_RDWR` descriptor open in the worker for the job lifetime prevents
+/// child `open(O_RDONLY)` / `open(O_WRONLY)` from blocking or hitting EOF/EPIPE.
+pub struct PrivateJobserverFifo {
+    path: PathBuf,
+    fd: Option<OwnedFd>,
+}
+
+impl PrivateJobserverFifo {
+    /// Creates a mode-0o600 FIFO at `path`, opens `O_RDWR | O_NONBLOCK | O_CLOEXEC`,
+    /// and writes `cpu_slots.max(1).saturating_sub(1).min(MAX_BUDGET as u32)` `'+'` bytes
+    /// (with `EINTR` retry).
+    pub fn create(path: PathBuf, cpu_slots: u32) -> anyhow::Result<Self> {
+        let c_path = CString::new(path.as_os_str().as_bytes())
+            .with_context(|| format!("invalid private jobserver FIFO path {}", path.display()))?;
+
+        let mkfifo_rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        if mkfifo_rc != 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("mkfifo failed at {}", path.display()));
+        }
+
+        let raw = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if raw < 0 {
+            let err = std::io::Error::last_os_error();
+            let _ = std::fs::remove_file(&path);
+            return Err(err).with_context(|| {
+                format!(
+                    "open O_RDWR of private jobserver FIFO failed at {}",
+                    path.display()
+                )
+            });
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+
+        let tokens = cpu_slots.max(1).saturating_sub(1).min(MAX_BUDGET as u32) as usize;
+        if let Err(err) = write_tokens(fd.as_raw_fd(), tokens) {
+            drop(fd);
+            let _ = std::fs::remove_file(&path);
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to seed {tokens} tokens into private jobserver FIFO {}",
+                    path.display()
+                )
+            });
+        }
+
+        Ok(Self { path, fd: Some(fd) })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for PrivateJobserverFifo {
+    fn drop(&mut self) {
+        drop(self.fd.take());
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -769,5 +836,62 @@ mod tests {
             .filter_map(Result::ok)
             .collect();
         assert!(remaining.is_empty());
+    }
+
+    #[test]
+    fn private_jobserver_fifo_seeds_exact_tokens_and_cleans_up() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // (a) cpu_slots = 4 seeds exactly 3 '+' tokens with mode 0o600 and holds O_RDWR open
+        // so non-blocking child readers see WouldBlock (not EOF) once drained.
+        let p4 = dir.path().join("job4.fifo");
+        let fifo4 = PrivateJobserverFifo::create(p4.clone(), 4).unwrap();
+        assert_eq!(fifo4.path(), p4.as_path());
+        let mode = std::fs::metadata(&p4).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let c_p4 = CString::new(p4.as_os_str().as_bytes()).unwrap();
+        let child_rd = unsafe {
+            libc::open(
+                c_p4.as_ptr(),
+                libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        assert!(child_rd >= 0);
+        let child_rd = unsafe { OwnedFd::from_raw_fd(child_rd) };
+        for _ in 0..3 {
+            read_one_token_nonblocking(child_rd.as_raw_fd()).unwrap();
+        }
+        let err = read_one_token_nonblocking(child_rd.as_raw_fd()).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::WouldBlock,
+            "expected WouldBlock (not EOF) when tokens exhausted, got {err:?}"
+        );
+        drop(child_rd);
+        drop(fifo4);
+        assert!(!p4.exists(), "FIFO must be removed on Drop");
+
+        // (b) cpu_slots = 1 (and 0) seeds 0 tokens and still holds O_RDWR open.
+        for slots in [0, 1] {
+            let p1 = dir.path().join(format!("job{slots}.fifo"));
+            let fifo1 = PrivateJobserverFifo::create(p1.clone(), slots).unwrap();
+            let c_p1 = CString::new(p1.as_os_str().as_bytes()).unwrap();
+            let rd = unsafe {
+                libc::open(
+                    c_p1.as_ptr(),
+                    libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                )
+            };
+            assert!(rd >= 0);
+            let rd = unsafe { OwnedFd::from_raw_fd(rd) };
+            let err = read_one_token_nonblocking(rd.as_raw_fd()).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+            drop(rd);
+            drop(fifo1);
+            assert!(!p1.exists());
+        }
     }
 }

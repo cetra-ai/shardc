@@ -22,7 +22,7 @@ use crate::direct_fetch::{
     DIRECT_FETCH_SECRET_LEN, DIRECT_FETCH_WORKER_CAS_GRACE_SECS, DirectFetchSecret,
     current_unix_secs, validate_worker_direct_cas_config, verify_direct_fetch_token,
 };
-use crate::jobserver::EpochJobserver;
+use crate::jobserver::{EpochJobserver, JobserverLease};
 use crate::proto::cas_service_client::CasServiceClient;
 use crate::proto::worker_service_client::WorkerServiceClient;
 use crate::proto::{
@@ -2296,6 +2296,7 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                                 let max_cached_binary_bytes = assign.max_cached_binary_bytes;
                                 let requested_parallel_frontend_threads =
                                     assign.parallel_frontend_threads;
+                                let requested_cpu_slots = assign.cpu_slots.max(1);
                                 let Some(req) = assign.request else {
                                     let _ = out_tx.send(WorkerToCoordinator {
                                         msg: Some(worker_to_coordinator::Msg::JobError(
@@ -2397,6 +2398,9 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                                         requested_parallel_frontend_threads,
                                         is_linux_ns,
                                         enable_bitcode_sharding,
+                                        requested_cpu_slots,
+                                        cpu_cores,
+                                        max_concurrent_jobs,
                                     )
                                     .await;
                                 });
@@ -3632,6 +3636,9 @@ async fn run_assigned_job(
     requested_parallel_frontend_threads: u32,
     is_linux_ns: bool,
     enable_bitcode_sharding: bool,
+    requested_cpu_slots: u32,
+    cpu_cores: u32,
+    max_concurrent_jobs: u32,
 ) {
     if let Err(reason) = crate::coordinator::validate::validate_execute_request_args_and_env(&req) {
         remove_cancel(&active_cancels, &job_id);
@@ -3732,14 +3739,18 @@ async fn run_assigned_job(
         None => None,
     };
 
-    let permit = tokio::select! {
+    let semaphore_permits = requested_cpu_slots.clamp(1, max_concurrent_jobs.max(1));
+    let effective_cpu_slots =
+        requested_cpu_slots.clamp(1, max_concurrent_jobs.max(1).min(cpu_cores.max(1)));
+
+    let mut permit = tokio::select! {
         biased;
         _ = recv_cancel(&mut cancel_rx) => {
             remove_cancel(&active_cancels, &job_id);
             send_job_error(&out_tx, job_id, "job cancelled before execution".to_string()).await;
             return;
         }
-        res = semaphore.acquire() => match res {
+        res = Arc::clone(&semaphore).acquire_many_owned(semaphore_permits) => match res {
             Ok(p) => p,
             Err(_) => {
                 remove_cancel(&active_cancels, &job_id);
@@ -3748,7 +3759,6 @@ async fn run_assigned_job(
             }
         },
     };
-    let _permit = permit;
     let _active_guard = ActiveJobGuard::new(active_jobs);
 
     let require_cgu_plugin = validated_shard.is_some();
@@ -3845,6 +3855,10 @@ async fn run_assigned_job(
     }
 
     let link_mode = request_link_mode(&req);
+    let codegen_slot_cap =
+        crate::coordinator::state::effective_codegen_slot_cap(&req.normalized_args);
+    let can_pipeline_rmeta = link_mode == LinkMode::None
+        && crate::worker::executor::should_pipeline_rmeta(&req.normalized_args);
     let allow_overlapped_upload =
         crate::action_key::should_allow_overlapped_upload(&req) && validated_shard.is_none();
     let conditional_overlapped_upload_cap = if crate::action_key::request_is_linked_binary(&req)
@@ -3890,42 +3904,49 @@ async fn run_assigned_job(
         }
     };
 
-    let lease_res = tokio::select! {
-        biased;
-        _ = recv_cancel(&mut cancel_rx) => None,
-        res = jobserver.acquire() => Some(res),
-    };
-    let lease = match lease_res {
-        None => {
-            remove_cancel(&active_cancels, &job_id);
-            send_job_error(
-                &out_tx,
-                job_id,
-                "job cancelled while waiting for jobserver token".to_string(),
-            )
-            .await;
-            return;
+    let lease: Option<JobserverLease> = if is_linux_ns {
+        None
+    } else {
+        let lease_res = tokio::select! {
+            biased;
+            _ = recv_cancel(&mut cancel_rx) => None,
+            res = jobserver.acquire() => Some(res),
+        };
+        match lease_res {
+            None => {
+                remove_cancel(&active_cancels, &job_id);
+                send_job_error(
+                    &out_tx,
+                    job_id,
+                    "job cancelled while waiting for jobserver token".to_string(),
+                )
+                .await;
+                return;
+            }
+            Some(Err(err)) => {
+                remove_cancel(&active_cancels, &job_id);
+                send_job_error(
+                    &out_tx,
+                    job_id,
+                    format!("failed acquiring jobserver token: {err:#}"),
+                )
+                .await;
+                return;
+            }
+            Some(Ok(lease)) => Some(lease),
         }
-        Some(Err(err)) => {
-            remove_cancel(&active_cancels, &job_id);
-            send_job_error(
-                &out_tx,
-                job_id,
-                format!("failed acquiring jobserver token: {err:#}"),
-            )
-            .await;
-            return;
-        }
-        Some(Ok(lease)) => lease,
     };
 
     let effective_parallel_frontend_threads = if matched_parallel_frontend_supported
         && validated_shard.is_none()
         && requested_parallel_frontend_threads >= 2
     {
-        let clamped = requested_parallel_frontend_threads
+        let mut clamped = requested_parallel_frontend_threads
             .min(crate::config::MAX_PARALLEL_FRONTEND_THREADS)
-            .min(u32::try_from(jobserver.budget()).unwrap_or(u32::MAX));
+            .min(effective_cpu_slots);
+        if !is_linux_ns {
+            clamped = clamped.min(u32::try_from(jobserver.budget()).unwrap_or(u32::MAX));
+        }
         if clamped >= 2 { clamped } else { 0 }
     } else {
         0
@@ -3951,6 +3972,11 @@ async fn run_assigned_job(
         let (tx, mut rx) = mpsc::channel::<PipelinedMetadataEmit>(4);
         let out_tx_c = out_tx.clone();
         let job_id_c = job_id.clone();
+        let mut extra = if can_pipeline_rmeta && semaphore_permits > 1 && codegen_slot_cap == 1 {
+            permit.split((semaphore_permits - 1) as usize)
+        } else {
+            None
+        };
         let handle = tokio::spawn(async move {
             while let Some(pm) = rx.recv().await {
                 let msg = WorkerToCoordinator {
@@ -3966,6 +3992,7 @@ async fn run_assigned_job(
                 if out_tx_c.send(msg).await.is_err() {
                     break;
                 }
+                drop(extra.take());
             }
         });
         (Some(tx), Some(handle))
@@ -3982,9 +4009,12 @@ async fn run_assigned_job(
         {
             Ok(d) => Arc::new(d),
             Err(err) => {
-                lease.release_abnormal();
+                if let Some(lease) = lease {
+                    lease.release_abnormal();
+                }
                 if let Some(handle) = forwarder_task {
                     handle.abort();
+                    let _ = handle.await;
                 }
                 remove_cancel(&active_cancels, &job_id);
                 send_job_error(
@@ -4025,9 +4055,12 @@ async fn run_assigned_job(
                 let barrier = match AssembleIpcBarrier::bind(ipc_socket_path.clone()) {
                     Ok(b) => b,
                     Err(err) => {
-                        lease.release_abnormal();
+                        if let Some(lease) = lease {
+                            lease.release_abnormal();
+                        }
                         if let Some(handle) = forwarder_task {
                             handle.abort();
+                            let _ = handle.await;
                         }
                         remove_cancel(&active_cancels, &job_id);
                         send_job_error(
@@ -4101,9 +4134,12 @@ async fn run_assigned_job(
     let mut _bc_mb_guard: Option<BitcodeMailboxGuard> = None;
     let (bitcode_shard, bc_emit_forwarder) = if let Some(bc_spec) = validated_bitcode {
         let Some(llvm_lib_path) = matched_llvm_lib_path else {
-            lease.release_abnormal();
+            if let Some(lease) = lease {
+                lease.release_abnormal();
+            }
             if let Some(handle) = forwarder_task {
                 handle.abort();
+                let _ = handle.await;
             }
             remove_cancel(&active_cancels, &job_id);
             send_job_error(
@@ -4120,6 +4156,11 @@ async fn run_assigned_job(
         _bc_mb_guard = Some(mb_guard);
         let (emit_tx, mut emit_rx) = mpsc::unbounded_channel::<BitcodeCguEmit>();
         let out_tx_c = out_tx.clone();
+        let mut extra = if semaphore_permits > 1 {
+            permit.split((semaphore_permits - 1) as usize)
+        } else {
+            None
+        };
         let forwarder = tokio::spawn(async move {
             while let Some(emit) = emit_rx.recv().await {
                 if out_tx_c
@@ -4131,6 +4172,7 @@ async fn run_assigned_job(
                 {
                     break;
                 }
+                drop(extra.take());
             }
         });
         (
@@ -4148,6 +4190,7 @@ async fn run_assigned_job(
         (None, None)
     };
 
+    let _permit = permit;
     let normalized_args =
         ensure_worker_target_arg(req.normalized_args, &tc_host_triple, &req.target_triple);
     let start = Instant::now();
@@ -4160,11 +4203,7 @@ async fn run_assigned_job(
                 normalized_args,
                 normalized_env: req.normalized_env,
                 timeout: job_timeout,
-                jobserver_fifo: if is_linux_ns {
-                    None
-                } else {
-                    Some(lease.fifo_path().to_path_buf())
-                },
+                jobserver_fifo: lease.as_ref().map(|l| l.fifo_path().to_path_buf()),
                 pipelined_tx,
                 shard_execution,
                 link_mode,
@@ -4181,6 +4220,7 @@ async fn run_assigned_job(
                 },
                 bitcode_shard,
                 parallel_frontend_threads: effective_parallel_frontend_threads,
+                cpu_slots: effective_cpu_slots,
             },
             exec_cancel_rx,
             uploader,
@@ -4202,7 +4242,9 @@ async fn run_assigned_job(
 
     match &outcome {
         ExecutionOutcome::Completed { result, .. } if result.exit_code == 101 => {
-            lease.release_abnormal();
+            if let Some(lease) = lease {
+                lease.release_abnormal();
+            }
             if let Some(handle) = forwarder_task {
                 let _ = handle.await;
             }
@@ -4210,15 +4252,20 @@ async fn run_assigned_job(
         ExecutionOutcome::Completed { .. }
         | ExecutionOutcome::ShardCompleted { .. }
         | ExecutionOutcome::LinkFallback { .. } => {
-            lease.release_normal();
+            if let Some(lease) = lease {
+                lease.release_normal();
+            }
             if let Some(handle) = forwarder_task {
                 let _ = handle.await;
             }
         }
         ExecutionOutcome::ExecutionError(_) => {
-            lease.release_abnormal();
+            if let Some(lease) = lease {
+                lease.release_abnormal();
+            }
             if let Some(handle) = forwarder_task {
                 handle.abort();
+                let _ = handle.await;
             }
         }
     }
@@ -7717,6 +7764,9 @@ mod tests {
             0,
             false,
             false,
+            1,
+            1,
+            1,
         )
         .await;
 
@@ -7891,6 +7941,9 @@ mod tests {
             0,
             false,
             false,
+            1,
+            2,
+            2,
         )
         .await;
 
@@ -7962,6 +8015,9 @@ mod tests {
             0,
             false,
             false,
+            1,
+            2,
+            2,
         )
         .await;
         let msg = out_rx.recv().await.expect("expected JobCompleted");

@@ -176,6 +176,7 @@ pub struct ExecutionContext {
     pub sysroot_lld: Option<SysrootLldConfig>,
     pub bitcode_shard: Option<BitcodeShardExecutionConfig>,
     pub parallel_frontend_threads: u32,
+    pub cpu_slots: u32,
 }
 
 pub fn is_plugin_loader_error(stderr: &[u8]) -> bool {
@@ -1835,8 +1836,21 @@ impl Executor for LocalProcessExecutor {
 
         let real_manifest_dir_mount =
             crate::action_key::requested_manifest_dir_mount_from_env(&ctx.normalized_env);
+        let effective_cpu_slots = ctx.cpu_slots.max(1);
 
-        let mut cmd = if let Some((bwrap_bin, max_job_fsize_bytes)) = bwrap_cfg {
+        let (mut cmd, _private_fifo) = if let Some((bwrap_bin, max_job_fsize_bytes)) = bwrap_cfg {
+            let private_fifo = match crate::jobserver::PrivateJobserverFifo::create(
+                ctx.sandbox.ctl_dir.join("jobserver.fifo"),
+                effective_cpu_slots,
+            ) {
+                Ok(f) => f,
+                Err(e) => {
+                    return ExecutionOutcome::ExecutionError(format!(
+                        "failed creating private jobserver FIFO: {e:#}"
+                    ));
+                }
+            };
+            let in_sandbox_fifo = format!("{CANONICAL_PREFIX}/ctl/jobserver.fifo");
             let derived_sysroot = sysroot_lld_env
                 .as_ref()
                 .map(|e| e.rustc_sysroot.clone())
@@ -1860,6 +1874,7 @@ impl Executor for LocalProcessExecutor {
             let mut env_vars: Vec<(String, String)> = ctx
                 .normalized_env
                 .iter()
+                .filter(|e| e.key != crate::worker::lld_driver::ENV_LLD_THREADS)
                 .map(|e| (e.key.clone(), e.value.clone()))
                 .collect();
             if let Some(ref lld_env) = sysroot_lld_env {
@@ -1878,6 +1893,10 @@ impl Executor for LocalProcessExecutor {
                 env_vars.push((
                     crate::worker::lld_driver::ENV_LLD_FALLBACK_FILE.to_string(),
                     lld_env.env_fallback_file.clone(),
+                ));
+                env_vars.push((
+                    crate::worker::lld_driver::ENV_LLD_THREADS.to_string(),
+                    effective_cpu_slots.to_string(),
                 ));
             }
             if bc_lld_sock_path.is_some() && bc_lld_err_path.is_some() {
@@ -1904,13 +1923,14 @@ impl Executor for LocalProcessExecutor {
                 bc_objs_host_dir: bc_obj_dir_opt.as_deref(),
                 bc_lld_sock_host_path: bc_lld_sock_path.as_deref(),
                 env_vars: &env_vars,
+                jobserver_fifo_in_sandbox: Some(&in_sandbox_fifo),
                 in_sandbox_cwd: &in_sandbox_cwd,
                 in_sandbox_args: &spawn_args,
                 max_job_fsize_bytes,
                 real_manifest_dir_mount,
             };
             match build_bwrap_rustc_command(&spec) {
-                Ok(c) => c,
+                Ok(c) => (c, Some(private_fifo)),
                 Err(e) => {
                     return ExecutionOutcome::ExecutionError(format!(
                         "failed constructing bwrap command: {e}"
@@ -1934,7 +1954,8 @@ impl Executor for LocalProcessExecutor {
                 .env("PATH", "/usr/bin:/bin")
                 .env_remove("MAKEFLAGS")
                 .env_remove("MFLAGS")
-                .env_remove("CARGO_MAKEFLAGS");
+                .env_remove("CARGO_MAKEFLAGS")
+                .env_remove(crate::worker::lld_driver::ENV_LLD_THREADS);
             if let Some(fifo) = &ctx.jobserver_fifo {
                 let mut makeflags = std::ffi::OsString::from("--jobserver-auth=fifo:");
                 makeflags.push(fifo);
@@ -1972,6 +1993,10 @@ impl Executor for LocalProcessExecutor {
                     .env(
                         crate::worker::lld_driver::ENV_LLD_FALLBACK_FILE,
                         &lld_env.env_fallback_file,
+                    )
+                    .env(
+                        crate::worker::lld_driver::ENV_LLD_THREADS,
+                        effective_cpu_slots.to_string(),
                     );
             }
             if let (Some(sock_path), Some(err_path)) = (&bc_lld_sock_path, &bc_lld_err_path) {
@@ -1984,7 +2009,7 @@ impl Executor for LocalProcessExecutor {
                     err_path,
                 );
             }
-            cmd
+            (cmd, None)
         };
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -3568,6 +3593,7 @@ mod tests {
                     sysroot_lld: None,
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
+                    cpu_slots: 1,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -3666,6 +3692,7 @@ mod tests {
                     sysroot_lld: None,
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
+                    cpu_slots: 1,
                 },
                 cancel_rx2,
                 err_uploader.clone(),
@@ -3736,6 +3763,7 @@ mod tests {
                     sysroot_lld: None,
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
+                    cpu_slots: 1,
                 },
                 cancel_rx,
                 uploader,
@@ -3807,6 +3835,7 @@ mod tests {
                     sysroot_lld: None,
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
+                    cpu_slots: 1,
                 },
                 cancel_rx,
                 uploader,
@@ -3955,6 +3984,7 @@ mod tests {
                     sysroot_lld: None,
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
+                    cpu_slots: 1,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -4035,6 +4065,7 @@ mod tests {
                     sysroot_lld: None,
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
+                    cpu_slots: 1,
                 },
                 cancel_rx1,
                 uploader_small.clone(),
@@ -4094,6 +4125,7 @@ mod tests {
                     sysroot_lld: None,
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
+                    cpu_slots: 1,
                 },
                 cancel_rx2,
                 uploader_mixed.clone(),
@@ -4226,6 +4258,7 @@ mod tests {
                     sysroot_lld: None,
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
+                    cpu_slots: 1,
                 },
                 cancel_rx,
                 uploader,
@@ -4334,6 +4367,7 @@ mod tests {
                     sysroot_lld: None,
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
+                    cpu_slots: 1,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -4454,6 +4488,7 @@ mod tests {
                     sysroot_lld: None,
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
+                    cpu_slots: 1,
                 },
                 rx1,
                 Arc::new(BatchTrackingUploader::default()),
@@ -4504,6 +4539,7 @@ mod tests {
                     sysroot_lld: None,
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
+                    cpu_slots: 1,
                 },
                 rx2,
                 Arc::new(BatchTrackingUploader::default()),
@@ -4555,6 +4591,7 @@ mod tests {
                     sysroot_lld: None,
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
+                    cpu_slots: 1,
                 },
                 rx3,
                 Arc::new(BatchTrackingUploader::default()),
@@ -4616,6 +4653,7 @@ mod tests {
                     sysroot_lld: None,
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
+                    cpu_slots: 1,
                 },
                 rx4,
                 uploader_4.clone(),
@@ -4776,6 +4814,7 @@ mod tests {
                     sysroot_lld: None,
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
+                    cpu_slots: 1,
                 },
                 rx,
                 uploader,
@@ -4865,6 +4904,7 @@ mod tests {
                     sysroot_lld: None,
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
+                    cpu_slots: 1,
                 },
                 rx2,
                 Arc::new(BatchTrackingUploader::default()),
@@ -5020,6 +5060,7 @@ mod tests {
                     sysroot_lld: None,
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
+                    cpu_slots: 1,
                 },
                 cancel_rx1,
                 real_uploader,
@@ -5091,6 +5132,7 @@ mod tests {
                     sysroot_lld: None,
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
+                    cpu_slots: 1,
                 },
                 cancel_rx2,
                 bad_uploader.clone(),
@@ -5137,6 +5179,7 @@ mod tests {
                     sysroot_lld: None,
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
+                    cpu_slots: 1,
                 },
                 cancel_rx3,
                 no_glibc_uploader.clone(),
@@ -5311,6 +5354,7 @@ exec "$SHARDC_LLD_BIN" "$@"
                     }),
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
+                    cpu_slots: 1,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -5423,6 +5467,7 @@ exec "$SHARDC_LLD_BIN" "$@"
                     }),
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
+                    cpu_slots: 1,
                 },
                 rx2,
                 fb_uploader.clone(),
@@ -5500,6 +5545,7 @@ exec "$SHARDC_LLD_BIN" "$@"
                     }),
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
+                    cpu_slots: 1,
                 },
                 rx3,
                 Arc::new(BatchTrackingUploader::default()),
@@ -5533,6 +5579,7 @@ exec "$SHARDC_LLD_BIN" "$@"
                     }),
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
+                    cpu_slots: 1,
                 },
                 rx4,
                 Arc::new(BatchTrackingUploader::default()),
@@ -5715,6 +5762,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     }),
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
+                    cpu_slots: 1,
                 },
                 rx1,
                 uploader1.clone(),
@@ -5777,6 +5825,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     }),
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
+                    cpu_slots: 1,
                 },
                 rx2,
                 Arc::new(BatchTrackingUploader::default()),
@@ -5890,6 +5939,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                             }),
                             bitcode_shard: None,
                             parallel_frontend_threads: 0,
+                            cpu_slots: 1,
                         },
                         rx,
                         uploader.clone(),
@@ -6051,6 +6101,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     sysroot_lld: None,
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
+                    cpu_slots: 1,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -6165,6 +6216,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     }),
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
+                    cpu_slots: 1,
                 },
                 cancel_rx1,
                 uploader_vsys.clone(),
@@ -6228,6 +6280,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     sysroot_lld: None,
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
+                    cpu_slots: 1,
                 },
                 cancel_rx2,
                 uploader_native.clone(),
@@ -6341,6 +6394,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     sysroot_lld: None,
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
+                    cpu_slots: 1,
                 },
                 cancel_rx1,
                 up_live.clone(),
@@ -6392,6 +6446,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     sysroot_lld: None,
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
+                    cpu_slots: 1,
                 },
                 cancel_rx2,
                 up_sync.clone(),
@@ -6623,6 +6678,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                         result_rx,
                     }),
                     parallel_frontend_threads: 0,
+                    cpu_slots: 1,
                 },
                 cancel_rx,
                 uploader,
@@ -6799,6 +6855,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     sysroot_lld: None,
                     bitcode_shard: None,
                     parallel_frontend_threads: 4,
+                    cpu_slots: 1,
                 },
                 rx1,
                 Arc::new(MockUploader::default()),
@@ -6857,6 +6914,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                         result_rx,
                     }),
                     parallel_frontend_threads: 4,
+                    cpu_slots: 1,
                 },
                 rx2,
                 Arc::new(MockUploader::default()),
@@ -6894,6 +6952,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     sysroot_lld: None,
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
+                    cpu_slots: 1,
                 },
                 rx3,
                 Arc::new(MockUploader::default()),
@@ -6944,6 +7003,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     sysroot_lld: None,
                     bitcode_shard: None,
                     parallel_frontend_threads: 4,
+                    cpu_slots: 1,
                 },
                 rx4,
                 Arc::new(MockUploader::default()),
@@ -7168,6 +7228,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     sysroot_lld: None,
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
+                    cpu_slots: 1,
                 },
                 cancel_rx,
                 Arc::new(MockUploader::default()),
