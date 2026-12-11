@@ -415,7 +415,8 @@ fn validate_z_flag(val: &str) -> Result<(), String> {
         None => (val, None),
     };
     let key_norm = raw_key.replace('_', "-");
-    let allowed = key_norm == "embed-metadata" && opt_val.is_none_or(is_bool_flag_value);
+    let allowed = (key_norm == "embed-metadata" && opt_val.is_none_or(is_bool_flag_value))
+        || (key_norm == "codegen-backend" && matches!(opt_val, Some("cranelift" | "llvm")));
     if !allowed {
         return Err(format!("forbidden -Z flag: {val:?}"));
     }
@@ -1076,5 +1077,39 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(validate_execute_shards_request(&shards_req), Ok(()));
+    }
+
+    #[test]
+    fn validate_allows_cranelift_and_llvm_and_rejects_paths_and_unknown_backends() {
+        for ok_args in [
+            &["--crate-type", "rlib", "-Z", "codegen-backend=cranelift", "src/lib.rs"][..],
+            &["--crate-type", "rlib", "-Zcodegen-backend=cranelift", "src/lib.rs"][..],
+            &["--crate-type", "rlib", "-Z", "codegen_backend=cranelift", "src/lib.rs"][..],
+            &["--crate-type", "rlib", "-Z", "codegen-backend=llvm", "src/lib.rs"][..],
+            &["--crate-type", "rlib", "-Zcodegen-backend=llvm", "src/lib.rs"][..],
+            &["--crate-type", "rlib", "-Z", "codegen_backend=llvm", "src/lib.rs"][..],
+        ] {
+            let req = req_with_args(ok_args, LinkMode::None);
+            assert_eq!(
+                validate_execute_request_args_and_env(&req),
+                Ok(()),
+                "expected acceptance for args={ok_args:?}"
+            );
+        }
+
+        for bad_args in [
+            &["--crate-type", "rlib", "-Z", "codegen-backend=evil.so", "src/lib.rs"][..],
+            &["--crate-type", "rlib", "-Z", "codegen-backend=/usr/lib/foo.so", "src/lib.rs"][..],
+            &["--crate-type", "rlib", "-Z", "codegen-backend=gcc", "src/lib.rs"][..],
+            &["--crate-type", "rlib", "-Z", "codegen-backend=CRANELIFT", "src/lib.rs"][..],
+            &["--crate-type", "rlib", "-Z", "codegen-backend=", "src/lib.rs"][..],
+            &["--crate-type", "rlib", "-Z", "codegen-backend", "src/lib.rs"][..],
+        ] {
+            let req = req_with_args(bad_args, LinkMode::None);
+            assert!(
+                validate_execute_request_args_and_env(&req).is_err(),
+                "expected rejection for args={bad_args:?}"
+            );
+        }
     }
 }

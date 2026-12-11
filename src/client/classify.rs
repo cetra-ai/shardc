@@ -798,6 +798,7 @@ pub fn classify_rustc_args(
     let mut last_emit_val_idx: Option<usize> = None;
     let mut explicit_lto: Option<String> = None;
     let mut linker_plugin_lto = false;
+    let mut has_explicit_codegen_backend = false;
     let mut explicit_codegen_units: Option<u32> = None;
     let mut after_double_dash = false;
 
@@ -836,7 +837,8 @@ pub fn classify_rustc_args(
             continue;
         }
 
-        // Allow only the safe, non-path Cargo nightly `-Z embed-metadata[=...]` flag;
+        // Allow only the safe, non-path Cargo nightly `-Z embed-metadata[=...]` flag
+        // and the strict `-Z codegen-backend=cranelift|llvm` allowlist;
         // all other `-Z` flags remain hard local-only.
         if arg == "-Z" || arg.starts_with("-Z") {
             let (z_val, two) = if arg == "-Z" {
@@ -852,13 +854,17 @@ pub fn classify_rustc_args(
                 None => (z_val, None),
             };
             let key_norm = raw_key.replace('_', "-");
-            let allowed = key_norm == "embed-metadata"
+            let allowed = (key_norm == "embed-metadata"
                 && opt_val.is_none_or(|v| {
                     matches!(
                         v.to_ascii_lowercase().as_str(),
                         "yes" | "no" | "true" | "false" | "y" | "n" | "on" | "off"
                     )
-                });
+                }))
+                || (key_norm == "codegen-backend" && matches!(opt_val, Some("cranelift" | "llvm")));
+            if allowed && key_norm == "codegen-backend" {
+                has_explicit_codegen_backend = true;
+            }
             if !allowed {
                 local_only!("local-only probe, help, or unsupported flag");
             }
@@ -1624,6 +1630,8 @@ pub fn classify_rustc_args(
             .is_some_and(|v| !is_cgu_off_value(v))
         {
             Some("cgu sharding unsupported with LTO")
+        } else if has_explicit_codegen_backend {
+            Some("cgu sharding unsupported with explicit -Z codegen-backend")
         } else {
             None
         }
@@ -2488,7 +2496,8 @@ mod tests {
 
         for bad_args in [
             s(&["--crate-type", "rlib", "-Z", "help", "lib.rs"]),
-            s(&["--crate-type", "rlib", "-Z", "codegen-backend=cranelift", "lib.rs"]),
+            s(&["--crate-type", "rlib", "-Z", "codegen-backend=gcc", "lib.rs"]),
+            s(&["--crate-type", "rlib", "-Z", "codegen-backend=/tmp/evil.so", "lib.rs"]),
             s(&["--crate-type", "rlib", "-Z", "embed-metadata=bogus", "lib.rs"]),
             s(&["--crate-type", "rlib", "-Z"]),
         ] {
@@ -2499,6 +2508,140 @@ mod tests {
                 ),
                 "expected LocalOnly for {bad_args:?}"
             );
+        }
+    }
+
+    #[test]
+    fn classify_allows_official_cranelift_and_llvm_z_codegen_backend_and_rejects_others() {
+        let tmp = TempDir::new().unwrap();
+        let cwd = tmp.path();
+        fs::write(cwd.join("lib.rs"), "pub fn f() {}\n").unwrap();
+
+        for ok_args in [
+            s(&["--crate-type", "rlib", "-Z", "codegen-backend=cranelift", "lib.rs"]),
+            s(&["--crate-type", "rlib", "-Zcodegen-backend=cranelift", "lib.rs"]),
+            s(&["--crate-type", "rlib", "-Z", "codegen_backend=cranelift", "lib.rs"]),
+            s(&["--crate-type", "rlib", "-Z", "codegen-backend=llvm", "lib.rs"]),
+            s(&[
+                "--crate-type",
+                "rlib",
+                "-Z",
+                "embed-metadata=no",
+                "-Z",
+                "codegen-backend=cranelift",
+                "lib.rs",
+            ]),
+        ] {
+            match classify_rustc_args(&ok_args, cwd, Some(cwd), None, None, &[]) {
+                Classification::RemoteEligible(c) => {
+                    assert!(
+                        c.normalized_args
+                            .iter()
+                            .any(|a| a.contains("codegen-backend=") || a.contains("codegen_backend=")),
+                        "expected codegen-backend preserved in {:?}",
+                        c.normalized_args
+                    );
+                }
+                Classification::RemoteLinkable { .. } | Classification::ShardableLocalLink(_) => {
+                    panic!(
+                        "expected RemoteEligible for {ok_args:?}, got RemoteLinkable/ShardableLocalLink"
+                    );
+                }
+                Classification::LocalOnly { reason, .. } => {
+                    panic!("expected RemoteEligible for {ok_args:?}, got LocalOnly: {reason}");
+                }
+            }
+        }
+
+        for bad_args in [
+            s(&["--crate-type", "rlib", "-Z", "codegen-backend=gcc", "lib.rs"]),
+            s(&["--crate-type", "rlib", "-Z", "codegen-backend=/tmp/evil.so", "lib.rs"]),
+            s(&["--crate-type", "rlib", "-Z", "codegen-backend=CRANELIFT", "lib.rs"]),
+            s(&["--crate-type", "rlib", "-Z", "codegen-backend", "lib.rs"]),
+            s(&["--crate-type", "rlib", "-Z", "codegen-backend=", "lib.rs"]),
+        ] {
+            assert!(
+                matches!(
+                    classify_rustc_args(&bad_args, cwd, Some(cwd), None, None, &[]),
+                    Classification::LocalOnly { .. }
+                ),
+                "expected LocalOnly for {bad_args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_disables_shardable_local_link_with_explicit_codegen_backend() {
+        let tmp = TempDir::new().unwrap();
+        let cwd = tmp.path();
+        fs::write(cwd.join("main.rs"), "fn main() {}\n").unwrap();
+        fs::write(cwd.join("lib.rs"), "pub fn f() {}\n").unwrap();
+
+        // 1. Remote-link-eligible --crate-type bin: Some(shardable_fallback) -> None.
+        match classify_rustc_args(
+            &s(&["--crate-type", "bin", "main.rs"]),
+            cwd,
+            Some(cwd),
+            None,
+            None,
+            &[],
+        ) {
+            Classification::RemoteLinkable {
+                shardable_fallback: Some(_),
+                ..
+            } => {}
+            other => panic!("expected RemoteLinkable with Some(shardable_fallback), got {other:?}"),
+        }
+        for backend in ["cranelift", "llvm"] {
+            let flag = format!("codegen-backend={backend}");
+            match classify_rustc_args(
+                &s(&["--crate-type", "bin", "-Z", &flag, "main.rs"]),
+                cwd,
+                Some(cwd),
+                None,
+                None,
+                &[],
+            ) {
+                Classification::RemoteLinkable {
+                    shardable_fallback: None,
+                    ..
+                } => {}
+                other => panic!(
+                    "expected RemoteLinkable with shardable_fallback: None for {backend}, got {other:?}"
+                ),
+            }
+        }
+
+        // 2. --crate-type cdylib: ShardableLocalLink -> LocalOnly with exact reason.
+        match classify_rustc_args(
+            &s(&["--crate-type", "cdylib", "lib.rs"]),
+            cwd,
+            Some(cwd),
+            None,
+            None,
+            &[],
+        ) {
+            Classification::ShardableLocalLink(_) => {}
+            other => panic!("expected ShardableLocalLink without flag, got {other:?}"),
+        }
+        for backend in ["cranelift", "llvm"] {
+            let flag = format!("codegen-backend={backend}");
+            match classify_rustc_args(
+                &s(&["--crate-type", "cdylib", "-Z", &flag, "lib.rs"]),
+                cwd,
+                Some(cwd),
+                None,
+                None,
+                &[],
+            ) {
+                Classification::LocalOnly { reason, .. } => {
+                    assert_eq!(
+                        reason,
+                        "cgu sharding unsupported with explicit -Z codegen-backend"
+                    );
+                }
+                other => panic!("expected LocalOnly for cdylib with {backend}, got {other:?}"),
+            }
         }
     }
 

@@ -2895,6 +2895,9 @@ pub fn format_cluster_status(coordinator_url: &str, status: &ClusterStatus) -> S
                         if tc.bitcode_sharding_supported {
                             badges.push_str(", bc-shard");
                         }
+                        if tc.cranelift_supported {
+                            badges.push_str(", cranelift");
+                        }
                         if extras.is_empty() {
                             format!("{} ({}{})", tc.rustc_release, tc.host_triple, badges)
                         } else {
@@ -8105,6 +8108,81 @@ mod tests {
         assert!(!rendered.contains("1.88.0 (x86_64-unknown-linux-gnu, cgu-shard)"));
         assert!(!rendered.contains("1.88.0 (x86_64-unknown-linux-gnu, bc-shard)"));
         assert!(rendered.contains("1.99.1 (x86_64-unknown-linux-gnu, bc-shard)"));
+    }
+
+    #[test]
+    fn status_formatting_includes_cranelift_badge() {
+        use crate::proto::{ToolchainInfo, WorkerSummary};
+
+        let status = ClusterStatus {
+            workers: vec![
+                WorkerSummary {
+                    worker_id: "w-no-clif".to_string(),
+                    cpu_cores: 8,
+                    max_concurrent_jobs: 8,
+                    active_jobs: 0,
+                    toolchains: vec![ToolchainInfo {
+                        rustc_release: "1.101.0-nightly".to_string(),
+                        commit_hash: "1c3a6506".to_string(),
+                        commit_date: "2026-11-02".to_string(),
+                        host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                        llvm_version: "23.1.5".to_string(),
+                        target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+                        cgu_sharding_supported: true,
+                        supports_sysroot_lld_linking: false,
+                        bitcode_sharding_supported: false,
+                        llvm_targets: Vec::new(),
+                        parallel_frontend_supported: false,
+                        cranelift_supported: false,
+                    }],
+                    glibc_version: None,
+                    speed_score: 2.0,
+                    auto_install_toolchains: false,
+                    last_heartbeat_ms_ago: 50,
+                    rtt_ms: 0.0,
+                    supports_tree_bundles: false,
+                    supports_native_linking: false,
+                },
+                WorkerSummary {
+                    worker_id: "w-clif".to_string(),
+                    cpu_cores: 8,
+                    max_concurrent_jobs: 8,
+                    active_jobs: 0,
+                    toolchains: vec![ToolchainInfo {
+                        rustc_release: "1.101.0-nightly".to_string(),
+                        commit_hash: "1c3a6506".to_string(),
+                        commit_date: "2026-11-02".to_string(),
+                        host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                        llvm_version: "23.1.5".to_string(),
+                        target_triples: vec![
+                            "x86_64-unknown-linux-gnu".to_string(),
+                            "aarch64-unknown-linux-gnu".to_string(),
+                        ],
+                        cgu_sharding_supported: true,
+                        supports_sysroot_lld_linking: false,
+                        bitcode_sharding_supported: false,
+                        llvm_targets: Vec::new(),
+                        parallel_frontend_supported: false,
+                        cranelift_supported: true,
+                    }],
+                    glibc_version: None,
+                    speed_score: 3.0,
+                    auto_install_toolchains: false,
+                    last_heartbeat_ms_ago: 50,
+                    rtt_ms: 0.0,
+                    supports_tree_bundles: false,
+                    supports_native_linking: false,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let rendered = format_cluster_status("http://127.0.0.1:9876", &status);
+        assert!(rendered.contains("1.101.0-nightly (x86_64-unknown-linux-gnu, cgu-shard)"));
+        assert!(!rendered.contains("1.101.0-nightly (x86_64-unknown-linux-gnu, cgu-shard, cranelift)"));
+        assert!(rendered.contains(
+            "1.101.0-nightly (x86_64-unknown-linux-gnu [+aarch64-unknown-linux-gnu], cgu-shard, cranelift)"
+        ));
     }
 
     #[test]

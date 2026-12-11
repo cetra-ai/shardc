@@ -1073,6 +1073,7 @@ impl ClusterHostSnapshot {
         let needs_glibc = crate::action_key::request_needs_glibc(req);
         let requires_host_abi = crate::action_key::request_requires_host_abi(req);
         let requires_tree_bundles = crate::action_key::request_has_tree_bundles(req);
+        let require_cranelift = crate::action_key::request_requires_cranelift(req);
         let effective_min_glibc = req.min_worker_glibc.as_ref().or(req.client_glibc.as_ref());
 
         self.workers
@@ -1123,6 +1124,7 @@ impl ClusterHostSnapshot {
                         && tc.llvm_version == req.llvm_version
                         && tc.target_triples.iter().any(|t| t == &req.target_triple)
                         && (!require_cgu_sharding || tc.cgu_sharding_supported)
+                        && (!require_cranelift || tc.cranelift_supported)
                 })
             })
             .map(|w| {
@@ -11553,6 +11555,96 @@ esac
                 false,
             ),
             1.0
+        );
+    }
+
+    #[test]
+    fn cluster_host_snapshot_best_eligible_worker_speed_respects_cranelift() {
+        use crate::proto::{ToolchainInfo, WorkerSummary};
+
+        let base_req = make_client_test_request("1.101.0-nightly", false);
+
+        let make_tc = |cranelift_supported: bool| ToolchainInfo {
+            rustc_release: base_req.rustc_release.clone(),
+            commit_hash: base_req.rustc_commit_hash.clone(),
+            commit_date: base_req.rustc_commit_date.clone(),
+            host_triple: base_req.host_triple.clone(),
+            llvm_version: base_req.llvm_version.clone(),
+            target_triples: vec![base_req.target_triple.clone()],
+            cgu_sharding_supported: false,
+            supports_sysroot_lld_linking: false,
+            bitcode_sharding_supported: false,
+            llvm_targets: Vec::new(),
+            parallel_frontend_supported: false,
+            cranelift_supported,
+        };
+        let make_worker = |id: &str, speed: f64, cranelift_supported: bool| WorkerSummary {
+            worker_id: id.to_string(),
+            cpu_cores: 8,
+            max_concurrent_jobs: 8,
+            active_jobs: 0,
+            toolchains: vec![make_tc(cranelift_supported)],
+            glibc_version: None,
+            speed_score: speed,
+            auto_install_toolchains: false,
+            last_heartbeat_ms_ago: 0,
+            rtt_ms: 1.0,
+            supports_tree_bundles: false,
+            supports_native_linking: false,
+        };
+
+        let status_both = ClusterStatus {
+            workers: vec![
+                make_worker("w-fast-llvm", 10.0, false),
+                make_worker("w-slow-clif", 3.5, true),
+            ],
+            ..Default::default()
+        };
+        let snap_both = ClusterHostSnapshot::from_status(&status_both);
+
+        let mut req_clif = base_req.clone();
+        req_clif.normalized_args.splice(
+            0..0,
+            ["-Z".to_string(), "codegen-backend=cranelift".to_string()],
+        );
+        assert_eq!(
+            snap_both.best_eligible_worker_speed(&req_clif, None, false),
+            Some(3.5)
+        );
+
+        let mut req_llvm = base_req.clone();
+        req_llvm.normalized_args.splice(
+            0..0,
+            ["-Z".to_string(), "codegen-backend=llvm".to_string()],
+        );
+        assert_eq!(
+            snap_both.best_eligible_worker_speed(&req_llvm, None, false),
+            Some(10.0)
+        );
+
+        let mut req_last_wins_llvm = base_req.clone();
+        req_last_wins_llvm.normalized_args.splice(
+            0..0,
+            [
+                "-Z".to_string(),
+                "codegen-backend=cranelift".to_string(),
+                "-Z".to_string(),
+                "codegen-backend=llvm".to_string(),
+            ],
+        );
+        assert_eq!(
+            snap_both.best_eligible_worker_speed(&req_last_wins_llvm, None, false),
+            Some(10.0)
+        );
+
+        let status_llvm_only = ClusterStatus {
+            workers: vec![make_worker("w-fast-llvm", 10.0, false)],
+            ..Default::default()
+        };
+        let snap_llvm_only = ClusterHostSnapshot::from_status(&status_llvm_only);
+        assert_eq!(
+            snap_llvm_only.best_eligible_worker_speed(&req_clif, None, false),
+            None
         );
     }
 

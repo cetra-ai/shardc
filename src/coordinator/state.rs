@@ -10,7 +10,10 @@ use tonic::Status;
 use uuid::Uuid;
 
 use crate::action_cache::{ActionCache, LEGACY_NAMESPACE, PUBLIC_NAMESPACE};
-use crate::action_key::{request_has_tree_bundles, request_needs_glibc, request_requires_host_abi};
+use crate::action_key::{
+    request_has_tree_bundles, request_needs_glibc, request_requires_cranelift,
+    request_requires_host_abi,
+};
 use crate::cas::{CasKeyMode, CasStore, HotChunkCache};
 use crate::config::{
     Config, CoordinatorConfig, SANDBOX_MODE_LINUX_NS, normalize_and_validate_sandbox_mode,
@@ -649,6 +652,7 @@ struct QueuedWaiter {
     needs_glibc: bool,
     requires_host_abi: bool,
     requires_tree_bundles: bool,
+    require_cranelift: bool,
     exclude_worker_id: Option<String>,
     clamped_est_ms: u64,
     seq: u64,
@@ -695,7 +699,7 @@ struct RegistryInner {
     bitcode_tasks: HashMap<String, InFlightBitcodeTask>,
     tenant_active_jobs: HashMap<String, usize>,
     tenant_queued_waiters: HashMap<String, usize>,
-    auto_install_history: HashMap<(String, String, String), Instant>,
+    auto_install_history: HashMap<(String, String, String, bool), Instant>,
     wait_queue: BTreeMap<u64, QueuedWaiter>,
     next_waiter_seq: u64,
 }
@@ -1164,6 +1168,7 @@ impl CoordinatorState {
         let needs_glibc = request_needs_glibc(req);
         let requires_host_abi = request_requires_host_abi(req);
         let requires_tree_bundles = request_has_tree_bundles(req);
+        let require_cranelift = request_requires_cranelift(req);
         let clamped_est_ms = req
             .estimated_duration_ms
             .min(self.config.max_estimated_duration_ms);
@@ -1191,6 +1196,7 @@ impl CoordinatorState {
                 needs_glibc,
                 requires_host_abi,
                 requires_tree_bundles,
+                require_cranelift,
                 exclude_worker_id: exclude_worker_id.map(str::to_string),
                 clamped_est_ms,
                 seq,
@@ -1358,7 +1364,7 @@ impl CoordinatorState {
             }
             inner
                 .auto_install_history
-                .retain(|(wid, _, _), _| wid != &reg.worker_id);
+                .retain(|(wid, _, _, _), _| wid != &reg.worker_id);
             let new_entry = WorkerSessionEntry {
                 worker_id: reg.worker_id.clone(),
                 session_id,
@@ -1624,7 +1630,7 @@ impl CoordinatorState {
             let old = inner.workers.remove(worker_id).expect("checked above");
             inner
                 .auto_install_history
-                .retain(|(wid, _, _), _| wid != worker_id);
+                .retain(|(wid, _, _, _), _| wid != worker_id);
             let mut senders = Vec::new();
             let mut bitcode_orphans = Vec::new();
             drain_worker_orphans_locked(&mut inner, old, &mut senders, &mut bitcode_orphans);
@@ -1702,7 +1708,7 @@ impl CoordinatorState {
                     );
                     inner
                         .auto_install_history
-                        .retain(|(wid, _, _), _| wid != worker_id);
+                        .retain(|(wid, _, _, _), _| wid != worker_id);
                 }
             }
             if !expired_ids.is_empty() {
@@ -1762,6 +1768,7 @@ impl CoordinatorState {
         let needs_glibc = request_needs_glibc(req);
         let requires_host_abi = request_requires_host_abi(req);
         let requires_tree_bundles = request_has_tree_bundles(req);
+        let require_cranelift = request_requires_cranelift(req);
 
         let clamped_est_ms = req
             .estimated_duration_ms
@@ -1781,6 +1788,7 @@ impl CoordinatorState {
                         requires_host_abi,
                         requires_tree_bundles,
                         false,
+                        require_cranelift,
                     )
             })
             .filter(|w| {
@@ -1858,6 +1866,7 @@ impl CoordinatorState {
                         w.worker_id.clone(),
                         req.rustc_commit_hash.clone(),
                         req.target_triple.clone(),
+                        require_cranelift,
                     );
                     if let Entry::Vacant(e) = auto_install_history.entry(key) {
                         e.insert(now);
@@ -2152,6 +2161,7 @@ impl CoordinatorState {
         let needs_glibc = request_needs_glibc(req);
         let requires_host_abi = request_requires_host_abi(req);
         let requires_tree_bundles = request_has_tree_bundles(req);
+        let require_cranelift = request_requires_cranelift(req);
 
         let clamped_est_ms = req
             .estimated_duration_ms
@@ -2180,6 +2190,7 @@ impl CoordinatorState {
                         requires_host_abi,
                         requires_tree_bundles,
                         true,
+                        require_cranelift,
                     )
                     && w.cpu_cores > 0
                     && w.max_concurrent_jobs > 0
@@ -2285,6 +2296,7 @@ impl CoordinatorState {
         let needs_glibc = request_needs_glibc(req);
         let requires_host_abi = request_requires_host_abi(req);
         let requires_tree_bundles = request_has_tree_bundles(req);
+        let require_cranelift = request_requires_cranelift(req);
 
         let clamped_est_ms = req
             .estimated_duration_ms
@@ -2314,6 +2326,7 @@ impl CoordinatorState {
                         requires_host_abi,
                         requires_tree_bundles,
                         true,
+                        require_cranelift,
                     )
                     && w.cpu_cores > 0
                     && w.max_concurrent_jobs > 0
@@ -2408,6 +2421,7 @@ impl CoordinatorState {
         let needs_glibc = request_needs_glibc(req);
         let requires_host_abi = request_requires_host_abi(req);
         let requires_tree_bundles = request_has_tree_bundles(req);
+        let require_cranelift = request_requires_cranelift(req);
         let effective_min_glibc = req.min_worker_glibc.as_ref().or(req.client_glibc.as_ref());
 
         let clamped_est_ms = req
@@ -2444,6 +2458,7 @@ impl CoordinatorState {
                         requires_host_abi,
                         requires_tree_bundles,
                         false,
+                        require_cranelift,
                         Some(target_arch),
                     ) && w.cpu_cores > 0
                     && w.max_concurrent_jobs > 0
@@ -4114,6 +4129,7 @@ fn toolchain_matches_spec(
     parsed_link_mode: crate::proto::LinkMode,
     requires_host_abi: bool,
     require_cgu_sharding: bool,
+    require_cranelift: bool,
     require_bitcode_target_arch: Option<&str>,
 ) -> bool {
     tc.commit_hash != "unknown"
@@ -4127,6 +4143,7 @@ fn toolchain_matches_spec(
         && tc.llvm_version == llvm_version
         && tc.target_triples.iter().any(|t| t == target_triple)
         && (!require_cgu_sharding || tc.cgu_sharding_supported)
+        && (!require_cranelift || tc.cranelift_supported)
         && require_bitcode_target_arch.is_none_or(|arch| {
             tc.bitcode_sharding_supported && tc.llvm_targets.iter().any(|t| t == arch)
         })
@@ -4141,6 +4158,7 @@ fn worker_supports_parallel_frontend(
         return false;
     };
     let requires_host_abi = request_requires_host_abi(req);
+    let require_cranelift = request_requires_cranelift(req);
     let matches = |tc: &&ToolchainInfo, require_host: bool| -> bool {
         toolchain_matches_spec(
             tc,
@@ -4152,6 +4170,7 @@ fn worker_supports_parallel_frontend(
             parsed_link_mode,
             require_host,
             false,
+            require_cranelift,
             require_bitcode_target_arch,
         )
     };
@@ -4186,6 +4205,7 @@ fn worker_matches_spec(
     requires_host_abi: bool,
     requires_tree_bundles: bool,
     require_cgu_sharding: bool,
+    require_cranelift: bool,
     require_bitcode_target_arch: Option<&str>,
 ) -> bool {
     if worker.max_concurrent_jobs == 0 {
@@ -4236,6 +4256,7 @@ fn worker_matches_spec(
             parsed_link_mode,
             requires_host_abi,
             require_cgu_sharding,
+            require_cranelift,
             require_bitcode_target_arch,
         )
     })
@@ -4319,6 +4340,7 @@ fn matches_requirements(
     requires_host_abi: bool,
     requires_tree_bundles: bool,
     require_cgu_sharding: bool,
+    require_cranelift: bool,
 ) -> bool {
     let effective_min_glibc = req.min_worker_glibc.as_ref().or(req.client_glibc.as_ref());
     worker_matches_spec(
@@ -4335,6 +4357,7 @@ fn matches_requirements(
         requires_host_abi,
         requires_tree_bundles,
         require_cgu_sharding,
+        require_cranelift,
         None,
     )
 }
@@ -4367,6 +4390,7 @@ fn waiter_matches_worker(waiter: &QueuedWaiter, worker: &WorkerSessionEntry) -> 
             waiter.requires_host_abi,
             waiter.requires_tree_bundles,
             false,
+            waiter.require_cranelift,
             None,
         )
 }
@@ -8034,5 +8058,260 @@ mod tests {
         assert_eq!(state.release_all_session_leases_in("acme"), 0);
         assert_eq!(state.release_all_session_leases_in("other"), 1);
         assert_eq!(state.session_lease_pinned_bytes_in("other"), 0);
+    }
+
+    #[tokio::test]
+    async fn scheduler_routes_cranelift_only_to_cranelift_capable_worker_and_triggers_separate_auto_install() {
+        let (_dir, state) = test_state();
+
+        let make_tc = |target: &str, cranelift_supported: bool| ToolchainInfo {
+            rustc_release: "1.99.0-nightly".to_string(),
+            commit_hash: "abcdef1234567890".to_string(),
+            commit_date: "2026-11-03".to_string(),
+            host_triple: "aarch64-apple-darwin".to_string(),
+            llvm_version: "21.1".to_string(),
+            target_triples: vec![target.to_string()],
+            cgu_sharding_supported: false,
+            supports_sysroot_lld_linking: false,
+            bitcode_sharding_supported: false,
+            llvm_targets: Vec::new(),
+            parallel_frontend_supported: false,
+            cranelift_supported,
+        };
+        let register_worker_tc =
+            |worker_id: &str, speed: f64, auto_install: bool, tc: ToolchainInfo| {
+                let sid = state.alloc_session_id();
+                let (tx, rx) = mpsc::channel(32);
+                let (sd_tx, _sd_rx) = oneshot::channel();
+                state.register_worker(
+                    sid,
+                    WorkerRegister {
+                        worker_id: worker_id.to_string(),
+                        cpu_cores: 4,
+                        max_concurrent_jobs: 1,
+                        toolchains: vec![tc],
+                        glibc_version: None,
+                        auto_install_toolchains: auto_install,
+                        speed_score: speed,
+                        rtt_ms: 0.0,
+                        supports_tree_bundles: false,
+                        supports_native_linking: false,
+                        cas_advertise_url: String::new(),
+                        supports_conditional_overlapped_upload: false,
+                        ..Default::default()
+                    },
+                    tx,
+                    sd_tx,
+                );
+                (sid, rx)
+            };
+
+        let mut clif_req = sharding_request();
+        clif_req.normalized_args.splice(
+            0..0,
+            ["-Z".to_string(), "codegen-backend=cranelift".to_string()],
+        );
+        let mut llvm_req = sharding_request();
+        llvm_req.normalized_args.splice(
+            0..0,
+            ["-Z".to_string(), "codegen-backend=llvm".to_string()],
+        );
+
+        // Register an auto-installable worker that only has a DIFFERENT target triple so
+        // an LLVM request puts (w-llvm, commit, target, false) in auto_install_history,
+        // or even has the matching target triple without cranelift_supported.
+        let (s_llvm, _rx_llvm) = register_worker_tc(
+            "w-llvm",
+            20.0,
+            true,
+            make_tc("aarch64-apple-darwin", false),
+        );
+
+        // First trigger an LLVM auto-install cooldown for a missing target on w-llvm:
+        // (w-llvm, commit, "x86_64-unknown-linux-gnu", false) enters auto_install_history.
+        let mut llvm_missing_target = llvm_req.clone();
+        llvm_missing_target.target_triple = "x86_64-unknown-linux-gnu".to_string();
+        match state.try_assign_job(&llvm_missing_target, None) {
+            AssignDecision::NoEligibleWorker {
+                auto_install_targets,
+            } => assert_eq!(auto_install_targets.len(), 1),
+            other => panic!("expected NoEligibleWorker for llvm_missing_target, got {other:?}"),
+        }
+        // Second identical LLVM request hits cooldown (0 targets).
+        match state.try_assign_job(&llvm_missing_target, None) {
+            AssignDecision::NoEligibleWorker {
+                auto_install_targets,
+            } => assert!(auto_install_targets.is_empty()),
+            other => panic!("expected cooldown empty auto_install_targets, got {other:?}"),
+        }
+
+        // Now send a Cranelift request for the same (commit, "x86_64-unknown-linux-gnu"):
+        // must NOT be blocked by the LLVM (.., false) cooldown key!
+        let mut clif_missing_target = clif_req.clone();
+        clif_missing_target.target_triple = "x86_64-unknown-linux-gnu".to_string();
+        match state.try_assign_job(&clif_missing_target, None) {
+            AssignDecision::NoEligibleWorker {
+                auto_install_targets,
+            } => assert_eq!(
+                auto_install_targets.len(),
+                1,
+                "cranelift auto-install must use separate cooldown key from LLVM"
+            ),
+            other => panic!("expected NoEligibleWorker for clif_missing_target, got {other:?}"),
+        }
+
+        // Also for the matching target triple where w-llvm has cranelift_supported = false:
+        // Cranelift skips w-llvm and triggers auto_install_targets = [w-llvm].
+        match state.try_assign_job(&clif_req, None) {
+            AssignDecision::NoEligibleWorker {
+                auto_install_targets,
+            } => assert_eq!(auto_install_targets.len(), 1),
+            other => panic!("expected NoEligibleWorker when only non-cranelift worker exists, got {other:?}"),
+        }
+
+        // Register a slower Cranelift-capable worker w-clif (1 slot).
+        let (s_clif, _rx_clif) = register_worker_tc(
+            "w-clif",
+            2.0,
+            false,
+            make_tc("aarch64-apple-darwin", true),
+        );
+
+        // Cranelift request routes to w-clif (never faster w-llvm).
+        let j_clif1 = match state.try_assign_job(&clif_req, None) {
+            AssignDecision::Assigned(a) => {
+                assert_eq!(a.worker_id, "w-clif");
+                a.job_id
+            }
+            other => panic!("expected Assigned on w-clif, got {other:?}"),
+        };
+
+        // While w-clif is busy (1/1), a second Cranelift request gets Busy and queues a waiter.
+        let waiter = state.register_queue_waiter(&clif_req, None);
+        assert!(matches!(
+            state.try_assign_job_for_waiter(&clif_req, None, Some(&waiter), true),
+            AssignDecision::Busy
+        ));
+
+        // Updating w-llvm toolchains (still cranelift_supported = false) or registering another
+        // non-Cranelift worker must NOT wake the Cranelift waiter.
+        state.update_toolchains("w-llvm", s_llvm, vec![make_tc("aarch64-apple-darwin", false)]);
+        let clif_notified = waiter.notified_owned();
+        tokio::pin!(clif_notified);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut clif_notified)
+                .await
+                .is_err(),
+            "non-Cranelift update must not wake Cranelift waiter"
+        );
+
+        // Updating w-llvm to cranelift_supported = true wakes the Cranelift waiter and routes to it.
+        state.update_toolchains("w-llvm", s_llvm, vec![make_tc("aarch64-apple-darwin", true)]);
+        tokio::time::timeout(Duration::from_secs(1), &mut clif_notified)
+            .await
+            .expect("Cranelift waiter must wake when cranelift_supported=true worker arrives");
+        let j_clif2 = match state.try_assign_job_for_waiter(&clif_req, None, Some(&waiter), true) {
+            AssignDecision::Assigned(a) => {
+                assert_eq!(a.worker_id, "w-llvm");
+                a.job_id
+            }
+            other => panic!("expected Assigned to w-llvm after cranelift update, got {other:?}"),
+        };
+        drop(waiter);
+        state.finish_job(s_clif, &j_clif1, JobEvent::Failed("cleanup".to_string()));
+        state.finish_job(s_llvm, &j_clif2, JobEvent::Failed("cleanup".to_string()));
+    }
+
+    #[test]
+    fn canonical_toolchain_key_preserves_cranelift_supported() {
+        use crate::coordinator::auth::TenantQuotas;
+
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+
+        let worker_token = AuthPrincipal::Worker {
+            token_id: "tok_w".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            worker_id_prefix: None,
+        };
+
+        let make_reg = |id: &str, cranelift_supported: bool| {
+            let mut tc = sharding_toolchain(true);
+            tc.cranelift_supported = cranelift_supported;
+            WorkerRegister {
+                worker_id: id.to_string(),
+                cpu_cores: 8,
+                max_concurrent_jobs: 8,
+                toolchains: vec![tc],
+                glibc_version: None,
+                auto_install_toolchains: false,
+                speed_score: 5.0,
+                rtt_ms: 1.0,
+                supports_tree_bundles: false,
+                supports_native_linking: false,
+                cas_advertise_url: String::new(),
+                supports_conditional_overlapped_upload: false,
+                tenant_pool: "default".to_string(),
+                sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
+            }
+        };
+
+        let (tx1, _rx1) = mpsc::channel(4);
+        let (sd1, _sdr1) = oneshot::channel();
+        state
+            .register_worker_for_principal(
+                &worker_token,
+                state.alloc_session_id(),
+                make_reg("w-no-clif", false),
+                tx1,
+                sd1,
+            )
+            .unwrap();
+
+        let (tx2, _rx2) = mpsc::channel(4);
+        let (sd2, _sdr2) = oneshot::channel();
+        state
+            .register_worker_for_principal(
+                &worker_token,
+                state.alloc_session_id(),
+                make_reg("w-clif", true),
+                tx2,
+                sd2,
+            )
+            .unwrap();
+
+        let tenant = AuthPrincipal::Tenant {
+            tenant_id: "acme".to_string(),
+            token_id: "tok_acme".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            quotas: TenantQuotas {
+                fair_share_weight: 1,
+                max_concurrent_jobs: 16,
+                max_private_cas_bytes: 1024,
+                max_session_pin_bytes: 512,
+            },
+            suspended: false,
+        };
+        let status = state.cluster_status_for_principal(&tenant, None).unwrap();
+        assert_eq!(
+            status.workers.len(),
+            2,
+            "workers differing only by cranelift_supported must not merge in anonymized cluster_status"
+        );
+        let clif_flags: Vec<bool> = status
+            .workers
+            .iter()
+            .map(|w| w.toolchains[0].cranelift_supported)
+            .collect();
+        assert!(clif_flags.contains(&true));
+        assert!(clif_flags.contains(&false));
     }
 }

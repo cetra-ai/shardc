@@ -3025,6 +3025,18 @@ async fn run_execute_shards_task(
         .await;
         return;
     }
+    if crate::action_key::parse_effective_codegen_backend(&base_req.normalized_args)
+        .has_explicit_flag
+    {
+        let _ = send_execute_shards_event(
+            &tx,
+            execute_shards_event::Event::UnavailableReason(
+                "cgu sharding unsupported with explicit -Z codegen-backend".to_string(),
+            ),
+        )
+        .await;
+        return;
+    }
     if state.config.cgu_shard_min_duration_ms > 0
         && base_req.estimated_duration_ms < state.config.cgu_shard_min_duration_ms
     {
@@ -5495,7 +5507,9 @@ async fn run_execute_task(
                                     requires_host_abi: crate::action_key::request_requires_host_abi(
                                         &req,
                                     ) || req.link_mode == LinkMode::WorkerNativeLibc as i32,
-                                    require_cranelift: false,
+                                    require_cranelift: crate::action_key::request_requires_cranelift(
+                                        &req,
+                                    ),
                                 },
                             )),
                         };
