@@ -799,6 +799,7 @@ async fn connect_mock_worker(
             supports_conditional_overlapped_upload: false,
             tenant_pool: tenant_pool.to_string(),
             sandbox_mode: sandbox_mode.to_string(),
+            supports_manifest_dir_mount: false,
         })),
     })
     .await

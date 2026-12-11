@@ -21,6 +21,23 @@ fn write_str(h: &mut blake3::Hasher, s: &str) {
     h.update(s.as_bytes());
 }
 
+pub const CANONICAL_SRC_DIR: &str = "/__shardc__/src";
+
+/// Returns the requested real `CARGO_MANIFEST_DIR` bind-mount path when
+/// `normalized_env` specifies a non-empty `CARGO_MANIFEST_DIR` other than
+/// `/__shardc__/src`.
+pub fn requested_manifest_dir_mount_from_env(env: &[crate::proto::EnvVar]) -> Option<&str> {
+    env.iter()
+        .find(|e| e.key == "CARGO_MANIFEST_DIR")
+        .map(|e| e.value.as_str())
+        .filter(|v| !v.is_empty() && *v != CANONICAL_SRC_DIR)
+}
+
+/// Convenience wrapper over `ExecuteRequest.normalized_env`.
+pub fn requested_manifest_dir_mount(req: &ExecuteRequest) -> Option<&str> {
+    requested_manifest_dir_mount_from_env(&req.normalized_env)
+}
+
 /// Returns `true` when any manifest entry is a `TreeBundle` archive.
 pub fn request_has_tree_bundles(req: &ExecuteRequest) -> bool {
     req.input_manifest

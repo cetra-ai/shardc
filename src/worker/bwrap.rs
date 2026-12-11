@@ -27,6 +27,7 @@ pub struct BwrapMountSpec<'a> {
     pub in_sandbox_cwd: &'a str,
     pub in_sandbox_args: &'a [String],
     pub max_job_fsize_bytes: u64,
+    pub real_manifest_dir_mount: Option<&'a str>,
 }
 
 #[cfg(target_os = "linux")]
@@ -159,6 +160,13 @@ mod imp {
             }
         }
         mounted
+    }
+
+    fn path_overlaps_any<'a>(candidate: &Path, existing: &'a [PathBuf]) -> Option<&'a Path> {
+        existing
+            .iter()
+            .find(|root| candidate.starts_with(root) || root.starts_with(candidate))
+            .map(PathBuf::as_path)
     }
 
     fn maybe_mount_ro_dir(
@@ -690,6 +698,22 @@ mod imp {
             args.push(OsString::from("--bind"));
             args.push(sock.as_os_str().to_os_string());
             args.push(OsString::from(format!("{CANONICAL_PREFIX}/bc_lld.sock")));
+        }
+
+        if let Some(mount_path_str) = spec.real_manifest_dir_mount {
+            crate::coordinator::validate::validate_real_manifest_dir_mount_path(mount_path_str)
+                .map_err(|e| anyhow::anyhow!("invalid real_manifest_dir_mount: {e}"))?;
+            let mount_path = Path::new(mount_path_str);
+            if let Some(conflict) = path_overlaps_any(mount_path, &mounted_ro) {
+                anyhow::bail!(
+                    "real manifest dir mount {} overlaps worker read-only mount {}",
+                    mount_path.display(),
+                    conflict.display()
+                );
+            }
+            args.push(OsString::from("--ro-bind"));
+            args.push(spec.job_dir.join("src").into_os_string());
+            args.push(OsString::from(mount_path_str));
         }
 
         args.push(OsString::from("--chdir"));
@@ -1349,5 +1373,293 @@ exit 7
             format!("{missing_err:#}").contains("canonicalize bitcode helper"),
             "expected missing helper error, got {missing_err:#}"
         );
+    }
+
+    #[tokio::test]
+    async fn bwrap_real_manifest_dir_mount_compiles_env_and_include_str_under_home_and_tmp() {
+        let bwrap_bin = probe_bwrap_sandbox(None)
+            .expect("probe_bwrap_sandbox(None) must succeed on Linux with bwrap installed");
+        let tc = discover_toolchains()
+            .into_iter()
+            .next()
+            .expect("at least one local rustc toolchain required");
+
+        let dir = TempDir::new().unwrap();
+        let mgr = SandboxManager::new(
+            dir.path().join("cas"),
+            dir.path().join("work"),
+            10 * 1024 * 1024,
+            true,
+        )
+        .unwrap();
+        let executor = LocalProcessExecutor::with_sandbox_mode(WorkerSandboxMode::LinuxNs {
+            bwrap_bin,
+            max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+            helper_exe: None,
+        });
+
+        let lib_src = br#"pub const DIR: &str = env!("CARGO_MANIFEST_DIR");
+pub const DATA: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/data.txt"));
+"#;
+        let data_bytes = b"manifest_mount_payload\n";
+        let lib_digest = mgr
+            .cas
+            .put_bytes(None, false, lib_src, Duration::from_secs(30))
+            .unwrap();
+        let data_digest = mgr
+            .cas
+            .put_bytes(None, false, data_bytes, Duration::from_secs(30))
+            .unwrap();
+
+        for (idx, real_path) in [
+            "/home/shardc-fake-user/ws/crates/demo",
+            "/tmp/shardc-fake-ws/crates/demo",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let job_id = format!("bwrap_manifest_mount_{idx}");
+            let sb = mgr
+                .materialize(
+                    &job_id,
+                    &[
+                        InputFile {
+                            canonical_path: "src/lib.rs".to_string(),
+                            kind: InputKind::Regular as i32,
+                            is_executable: false,
+                            digest: lib_digest.clone(),
+                            symlink_target: String::new(),
+                        },
+                        InputFile {
+                            canonical_path: "src/data.txt".to_string(),
+                            kind: InputKind::Regular as i32,
+                            is_executable: false,
+                            digest: data_digest.clone(),
+                            symlink_target: String::new(),
+                        },
+                    ],
+                )
+                .unwrap();
+
+            let uploader = Arc::new(MockUploader::default());
+            let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+            let outcome = executor
+                .execute(
+                    ExecutionContext {
+                        job_id,
+                        rustc_bin: tc.rustc_bin.clone(),
+                        sandbox: sb,
+                        normalized_args: vec![
+                            "--crate-name".to_string(),
+                            "manifest_mount_demo".to_string(),
+                            "--crate-type".to_string(),
+                            "rlib".to_string(),
+                            "--emit=dep-info,link".to_string(),
+                            "--out-dir".to_string(),
+                            format!("{CANONICAL_PREFIX}/emit"),
+                            format!("{CANONICAL_PREFIX}/src/lib.rs"),
+                        ],
+                        normalized_env: vec![crate::proto::EnvVar {
+                            key: "CARGO_MANIFEST_DIR".to_string(),
+                            value: real_path.to_string(),
+                        }],
+                        timeout: Duration::from_secs(30),
+                        jobserver_fifo: None,
+                        pipelined_tx: None,
+                        shard_execution: None,
+                        link_mode: LinkMode::None,
+                        worker_glibc: None,
+                        sysroot_lld: None,
+                        bitcode_shard: None,
+                        parallel_frontend_threads: 0,
+                    },
+                    cancel_rx,
+                    uploader.clone(),
+                )
+                .await;
+
+            let (res, inline_outputs) = match outcome {
+                ExecutionOutcome::Completed {
+                    result,
+                    inline_outputs,
+                } => (result, inline_outputs),
+                other => panic!("expected Completed for {real_path}, got {other:?}"),
+            };
+            assert_eq!(
+                res.exit_code,
+                0,
+                "bwrap rustc failed for {real_path}: {}",
+                String::from_utf8_lossy(&res.stderr)
+            );
+            assert!(
+                res.outputs.iter().any(|o| o.rel_path.ends_with(".rlib")),
+                "expected .rlib output for {real_path}, got {:?}",
+                res.outputs
+            );
+            let d_out = res
+                .outputs
+                .iter()
+                .find(|o| o.rel_path.ends_with(".d"))
+                .expect("expected .d output");
+            let d_bytes = inline_outputs
+                .iter()
+                .find(|b| b.digest == d_out.digest)
+                .map(|b| {
+                    crate::cas::decode_inline_blob(
+                        b.clone(),
+                        crate::proto::MAX_INLINE_OUTPUT_TOTAL_BYTES,
+                    )
+                    .unwrap()
+                    .1
+                })
+                .or_else(|| uploader.blobs.lock().unwrap().get(&d_out.digest).cloned())
+                .expect(".d bytes");
+            let d_text = String::from_utf8(d_bytes).unwrap();
+            assert!(
+                d_text.contains(&format!("# env-dep:CARGO_MANIFEST_DIR={real_path}")),
+                "missing env-dep for {real_path} in .d: {d_text}"
+            );
+            assert!(
+                d_text.contains(&format!("{real_path}/data.txt")),
+                "missing include_str path {real_path}/data.txt in .d: {d_text}"
+            );
+
+            // Verify the real manifest-dir bind mount is strictly read-only inside bwrap.
+            let ro_probe = dir.path().join(format!("ro_probe_{idx}.sh"));
+            std::fs::write(
+                &ro_probe,
+                format!(
+                    r#"#!/bin/sh
+set -u
+test -f "{real_path}/data.txt" || exit 10
+if (printf 'tampered' >> "{real_path}/data.txt") 2>/dev/null; then
+  echo "ERROR: {real_path}/data.txt was writable" >&2
+  exit 11
+fi
+if (printf 'new' > "{real_path}/new_file.txt") 2>/dev/null; then
+  echo "ERROR: {real_path} directory was writable" >&2
+  exit 12
+fi
+exit 0
+"#
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&ro_probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let sb_ro = mgr
+                .materialize(
+                    &format!("bwrap_manifest_ro_{idx}"),
+                    &[InputFile {
+                        canonical_path: "src/data.txt".to_string(),
+                        kind: InputKind::Regular as i32,
+                        is_executable: false,
+                        digest: data_digest.clone(),
+                        symlink_target: String::new(),
+                    }],
+                )
+                .unwrap();
+            let (_cancel_ro_tx, cancel_ro_rx) = tokio::sync::oneshot::channel();
+            let ro_outcome = executor
+                .execute(
+                    ExecutionContext {
+                        job_id: format!("bwrap_manifest_ro_{idx}"),
+                        rustc_bin: ro_probe,
+                        sandbox: sb_ro,
+                        normalized_args: Vec::new(),
+                        normalized_env: vec![crate::proto::EnvVar {
+                            key: "CARGO_MANIFEST_DIR".to_string(),
+                            value: real_path.to_string(),
+                        }],
+                        timeout: Duration::from_secs(30),
+                        jobserver_fifo: None,
+                        pipelined_tx: None,
+                        shard_execution: None,
+                        link_mode: LinkMode::None,
+                        worker_glibc: None,
+                        sysroot_lld: None,
+                        bitcode_shard: None,
+                        parallel_frontend_threads: 0,
+                    },
+                    cancel_ro_rx,
+                    Arc::new(MockUploader::default()),
+                )
+                .await;
+            match ro_outcome {
+                ExecutionOutcome::Completed { result, .. } => {
+                    assert_eq!(
+                        result.exit_code,
+                        0,
+                        "RO probe failed for {real_path}: {}",
+                        String::from_utf8_lossy(&result.stderr)
+                    );
+                }
+                other => panic!("expected Completed for RO probe ({real_path}), got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn bwrap_real_manifest_dir_mount_rejects_toolchain_overlap_and_reserved_paths() {
+        let dir = TempDir::new().unwrap();
+        let fake_tc = dir.path().join("fake-tc");
+        let rustc_sysroot = fake_tc.join("sysroot");
+        let rustc_bin_dir = fake_tc.join("bin");
+        let rustc_bin = rustc_bin_dir.join("rustc");
+        std::fs::create_dir_all(&rustc_sysroot).unwrap();
+        std::fs::create_dir_all(&rustc_bin_dir).unwrap();
+        std::fs::write(&rustc_bin, b"#!/bin/sh\n").unwrap();
+
+        let job_dir = dir.path().join("job");
+        let ctl_dir = dir.path().join("ctl");
+        let bwrap_bin = Path::new("/usr/bin/bwrap");
+        let args: Vec<String> = Vec::new();
+        let env: Vec<(String, String)> = Vec::new();
+
+        let build_with_mount = |mount: Option<&str>| {
+            let spec = BwrapMountSpec {
+                bwrap_bin,
+                job_dir: &job_dir,
+                ctl_dir: &ctl_dir,
+                rustc_bin: &rustc_bin,
+                rustc_sysroot: &rustc_sysroot,
+                lld_driver_host_exe: None,
+                lld_bin_host: None,
+                bc_objs_host_dir: None,
+                bc_lld_sock_host_path: None,
+                env_vars: &env,
+                in_sandbox_cwd: "/__shardc__/src",
+                in_sandbox_args: &args,
+                max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+                real_manifest_dir_mount: mount,
+            };
+            build_bwrap_rustc_command(&spec)
+        };
+
+        let sysroot_str = rustc_sysroot.to_str().unwrap().to_string();
+        let sysroot_parent_str = rustc_sysroot.parent().unwrap().to_str().unwrap().to_string();
+        let sysroot_desc_str = rustc_sysroot
+            .join("lib/rustlib")
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        for bad in [&sysroot_str, &sysroot_parent_str, &sysroot_desc_str] {
+            let err = build_with_mount(Some(bad)).unwrap_err();
+            assert!(
+                err.to_string().contains("overlaps worker read-only mount"),
+                "expected toolchain overlap rejection for {bad}, got {err:#}"
+            );
+        }
+
+        let reserved_err = build_with_mount(Some("/etc/foo")).unwrap_err();
+        assert!(
+            reserved_err
+                .to_string()
+                .contains("invalid real_manifest_dir_mount"),
+            "expected reserved-path rejection for /etc/foo, got {reserved_err:#}"
+        );
+
+        // Non-overlapping /tmp subpath is accepted.
+        assert!(build_with_mount(Some("/tmp/non-overlapping-ws/crate")).is_ok());
     }
 }

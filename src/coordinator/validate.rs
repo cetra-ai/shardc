@@ -5,6 +5,72 @@ use crate::proto::{
 const CANONICAL_EMIT_DIR: &str = "/__shardc__/emit";
 const CANONICAL_ROOT_SLASH: &str = "/__shardc__/";
 const MAX_ENV_KEY_LEN: usize = 128;
+const MAX_MANIFEST_DIR_MOUNT_LEN: usize = 4096;
+
+/// System, kernel, and canonical sandbox prefixes that a client-requested
+/// real `CARGO_MANIFEST_DIR` bind mount must never equal, reside under, or
+/// be an ancestor of.
+/// Note: `/tmp` itself is forbidden, while descendants like `/tmp/ws/crate`
+/// are permitted (the worker's `bwrap` mounts a fresh `--tmpfs /tmp` first
+/// and additionally rejects overlaps with any RO-mounted toolchain dir).
+const RESERVED_MANIFEST_MOUNT_PREFIXES: &[&str] = &[
+    "/__shardc__",
+    "/usr",
+    "/lib",
+    "/lib64",
+    "/lib32",
+    "/bin",
+    "/sbin",
+    "/etc",
+    "/proc",
+    "/dev",
+    "/sys",
+    "/run",
+];
+
+/// Validates a client-requested real `CARGO_MANIFEST_DIR` bind-mount path
+/// for safety and normalization. Reused by client, coordinator, and worker.
+pub fn validate_real_manifest_dir_mount_path(path: &str) -> Result<(), String> {
+    if path.is_empty() || path.len() > MAX_MANIFEST_DIR_MOUNT_LEN {
+        return Err(format!(
+            "invalid CARGO_MANIFEST_DIR mount length: {}",
+            path.len()
+        ));
+    }
+    if has_forbidden_control_chars(path) || path.contains('\\') {
+        return Err("CARGO_MANIFEST_DIR mount path contains forbidden characters".to_string());
+    }
+    if !path.starts_with('/') || path.ends_with('/') {
+        return Err(format!(
+            "CARGO_MANIFEST_DIR mount path must be absolute without trailing slash: {path:?}"
+        ));
+    }
+    for comp in path[1..].split('/') {
+        if comp.is_empty() || comp == "." || comp == ".." {
+            return Err(format!(
+                "CARGO_MANIFEST_DIR mount path must be lexically normalized: {path:?}"
+            ));
+        }
+    }
+    if path == "/tmp" {
+        return Err("CARGO_MANIFEST_DIR mount path must not be /tmp".to_string());
+    }
+    for reserved in RESERVED_MANIFEST_MOUNT_PREFIXES {
+        let under_reserved = path == *reserved
+            || path
+                .strip_prefix(reserved)
+                .is_some_and(|rest| rest.starts_with('/'));
+        let ancestor_of_reserved = reserved
+            .strip_prefix(path)
+            .is_some_and(|rest| rest.starts_with('/'));
+        if under_reserved || ancestor_of_reserved {
+            return Err(format!(
+                "CARGO_MANIFEST_DIR mount path overlaps reserved prefix {reserved}: {path:?}"
+            ));
+        }
+    }
+    Ok(())
+}
 
 const FORBIDDEN_ENV_KEYS_UPPER: &[&str] = &[
     "PATH",
@@ -773,6 +839,7 @@ fn validate_normalized_args(args: &[String], link_mode: LinkMode) -> Result<(), 
 }
 
 fn validate_normalized_env(env: &[EnvVar]) -> Result<(), String> {
+    let mut seen_manifest_dir = false;
     for EnvVar { key, value } in env {
         if key.is_empty() || key.len() > MAX_ENV_KEY_LEN {
             return Err(format!("invalid env key length: {:?}", key));
@@ -793,6 +860,15 @@ fn validate_normalized_env(env: &[EnvVar]) -> Result<(), String> {
                 .any(|p| upper.starts_with(p))
         {
             return Err(format!("forbidden environment variable: {key:?}"));
+        }
+        if key == "CARGO_MANIFEST_DIR" {
+            if seen_manifest_dir {
+                return Err("duplicate CARGO_MANIFEST_DIR env var".to_string());
+            }
+            seen_manifest_dir = true;
+            if !value.is_empty() && value != crate::action_key::CANONICAL_SRC_DIR {
+                validate_real_manifest_dir_mount_path(value)?;
+            }
         }
     }
     Ok(())
@@ -1116,5 +1192,95 @@ mod tests {
                 "expected rejection for args={bad_args:?}"
             );
         }
+    }
+
+    #[test]
+    fn validate_real_manifest_dir_mount_path_accepts_valid_home_and_tmp_subpaths() {
+        for path in [
+            "/home/user/repo/crates/foo",
+            "/Users/alice/ws",
+            "/tmp/shardc-test/crate",
+        ] {
+            assert_eq!(
+                validate_real_manifest_dir_mount_path(path),
+                Ok(()),
+                "expected acceptance for {path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_real_manifest_dir_mount_path_rejects_reserved_malformed_and_root_tmp() {
+        for path in [
+            "",
+            "/",
+            "/tmp",
+            "relative/path",
+            "/home/a/",
+            "/home/a//b",
+            "/home/a/./b",
+            "/home/a/../b",
+            "/usr/local/src",
+            "/__shardc__/src",
+            "/etc/foo",
+            "/proc/self",
+            "/dev/shm",
+            "/home/a\\b",
+            "/home/a\nb",
+        ] {
+            assert!(
+                validate_real_manifest_dir_mount_path(path).is_err(),
+                "expected rejection for {path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_normalized_env_allows_canonical_and_valid_real_manifest_dir_and_rejects_duplicates_and_reserved()
+     {
+        let mut canonical = base_valid_request();
+        canonical.normalized_env = vec![EnvVar {
+            key: "CARGO_MANIFEST_DIR".to_string(),
+            value: "/__shardc__/src".to_string(),
+        }];
+        assert_eq!(validate_execute_request_args_and_env(&canonical), Ok(()));
+
+        let mut empty = base_valid_request();
+        empty.normalized_env = vec![EnvVar {
+            key: "CARGO_MANIFEST_DIR".to_string(),
+            value: String::new(),
+        }];
+        assert_eq!(validate_execute_request_args_and_env(&empty), Ok(()));
+
+        let mut valid_real = base_valid_request();
+        valid_real.normalized_env = vec![EnvVar {
+            key: "CARGO_MANIFEST_DIR".to_string(),
+            value: "/home/alice/repo/crates/foo".to_string(),
+        }];
+        assert_eq!(validate_execute_request_args_and_env(&valid_real), Ok(()));
+
+        let mut duplicate = base_valid_request();
+        duplicate.normalized_env = vec![
+            EnvVar {
+                key: "CARGO_MANIFEST_DIR".to_string(),
+                value: "/home/alice/repo/crates/foo".to_string(),
+            },
+            EnvVar {
+                key: "CARGO_MANIFEST_DIR".to_string(),
+                value: "/__shardc__/src".to_string(),
+            },
+        ];
+        assert!(
+            validate_execute_request_args_and_env(&duplicate)
+                .unwrap_err()
+                .contains("duplicate CARGO_MANIFEST_DIR")
+        );
+
+        let mut reserved = base_valid_request();
+        reserved.normalized_env = vec![EnvVar {
+            key: "CARGO_MANIFEST_DIR".to_string(),
+            value: "/etc/foo".to_string(),
+        }];
+        assert!(validate_execute_request_args_and_env(&reserved).is_err());
     }
 }

@@ -2078,6 +2078,7 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                 supports_conditional_overlapped_upload: true,
                 tenant_pool: config.worker.tenant_pool.clone(),
                 sandbox_mode: sandbox_mode.clone(),
+                supports_manifest_dir_mount: is_linux_ns,
             })),
         };
         if out_tx.send(reg_msg).await.is_err() {
@@ -3633,6 +3634,16 @@ async fn run_assigned_job(
     if let Err(reason) = crate::coordinator::validate::validate_execute_request_args_and_env(&req) {
         remove_cancel(&active_cancels, &job_id);
         send_job_error(&out_tx, job_id, reason).await;
+        return;
+    }
+    if !is_linux_ns && crate::action_key::requested_manifest_dir_mount(&req).is_some() {
+        remove_cancel(&active_cancels, &job_id);
+        send_job_error(
+            &out_tx,
+            job_id,
+            "real manifest dir mount requires linux-ns sandbox mode".to_string(),
+        )
+        .await;
         return;
     }
     if is_linux_ns && shard_spec.is_some() {

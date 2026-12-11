@@ -1833,6 +1833,9 @@ impl Executor for LocalProcessExecutor {
                 (None, None, None, None)
             };
 
+        let real_manifest_dir_mount =
+            crate::action_key::requested_manifest_dir_mount_from_env(&ctx.normalized_env);
+
         let mut cmd = if let Some((bwrap_bin, max_job_fsize_bytes)) = bwrap_cfg {
             let derived_sysroot = sysroot_lld_env
                 .as_ref()
@@ -1904,6 +1907,7 @@ impl Executor for LocalProcessExecutor {
                 in_sandbox_cwd: &in_sandbox_cwd,
                 in_sandbox_args: &spawn_args,
                 max_job_fsize_bytes,
+                real_manifest_dir_mount,
             };
             match build_bwrap_rustc_command(&spec) {
                 Ok(c) => c,
@@ -1914,6 +1918,11 @@ impl Executor for LocalProcessExecutor {
                 }
             }
         } else {
+            if real_manifest_dir_mount.is_some() {
+                return ExecutionOutcome::ExecutionError(
+                    "real manifest dir mount requires linux-ns sandbox mode".to_string(),
+                );
+            }
             let mut cmd = tokio::process::Command::new(&ctx.rustc_bin);
             cmd.args(&spawn_args)
                 .env_clear()
@@ -7124,6 +7133,54 @@ rust-lld: error: unable to find library -l\"quoted\n\
             );
             let shim_obj_bytes = std::fs::read(bc_obj_dir.join("shim-0.o")).unwrap();
             assert!(crate::elf::is_elf_bytes(&shim_obj_bytes));
+        }
+    }
+
+    #[tokio::test]
+    async fn non_ns_executor_rejects_real_manifest_dir_mount() {
+        let dir = TempDir::new().unwrap();
+        let mgr = SandboxManager::new(
+            dir.path().join("cas"),
+            dir.path().join("work"),
+            10 * 1024 * 1024,
+            true,
+        )
+        .unwrap();
+        let sb = mgr.materialize("non_ns_manifest_mount_reject", &[]).unwrap();
+        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let outcome = LocalProcessExecutor::new()
+            .execute(
+                ExecutionContext {
+                    job_id: "non_ns_manifest_mount_reject".to_string(),
+                    rustc_bin: PathBuf::from("/usr/bin/false"),
+                    sandbox: sb,
+                    normalized_args: Vec::new(),
+                    normalized_env: vec![EnvVar {
+                        key: "CARGO_MANIFEST_DIR".to_string(),
+                        value: "/home/user/repo/crates/foo".to_string(),
+                    }],
+                    timeout: Duration::from_secs(5),
+                    jobserver_fifo: None,
+                    pipelined_tx: None,
+                    shard_execution: None,
+                    link_mode: LinkMode::None,
+                    worker_glibc: None,
+                    sysroot_lld: None,
+                    bitcode_shard: None,
+                    parallel_frontend_threads: 0,
+                },
+                cancel_rx,
+                Arc::new(MockUploader::default()),
+            )
+            .await;
+        match outcome {
+            ExecutionOutcome::ExecutionError(msg) => {
+                assert!(
+                    msg.contains("real manifest dir mount requires linux-ns sandbox mode"),
+                    "unexpected error message: {msg}"
+                );
+            }
+            other => panic!("expected ExecutionError, got {other:?}"),
         }
     }
 }

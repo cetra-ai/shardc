@@ -12,7 +12,7 @@ use uuid::Uuid;
 use crate::action_cache::{ActionCache, LEGACY_NAMESPACE, PUBLIC_NAMESPACE};
 use crate::action_key::{
     request_has_tree_bundles, request_needs_glibc, request_requires_cranelift,
-    request_requires_host_abi,
+    request_requires_host_abi, requested_manifest_dir_mount,
 };
 use crate::cas::{CasKeyMode, CasStore, HotChunkCache};
 use crate::config::{
@@ -516,6 +516,7 @@ struct WorkerSessionEntry {
     auto_install_toolchains: bool,
     supports_tree_bundles: bool,
     supports_native_linking: bool,
+    supports_manifest_dir_mount: bool,
     supports_conditional_overlapped_upload: bool,
     cas_advertise_url: Option<String>,
     direct_fetch_hmac_secret: Option<DirectFetchSecret>,
@@ -652,6 +653,7 @@ struct QueuedWaiter {
     needs_glibc: bool,
     requires_host_abi: bool,
     requires_tree_bundles: bool,
+    requires_manifest_dir_mount: bool,
     require_cranelift: bool,
     exclude_worker_id: Option<String>,
     clamped_est_ms: u64,
@@ -1168,6 +1170,7 @@ impl CoordinatorState {
         let needs_glibc = request_needs_glibc(req);
         let requires_host_abi = request_requires_host_abi(req);
         let requires_tree_bundles = request_has_tree_bundles(req);
+        let requires_manifest_dir_mount = requested_manifest_dir_mount(req).is_some();
         let require_cranelift = request_requires_cranelift(req);
         let clamped_est_ms = req
             .estimated_duration_ms
@@ -1196,6 +1199,7 @@ impl CoordinatorState {
                 needs_glibc,
                 requires_host_abi,
                 requires_tree_bundles,
+                requires_manifest_dir_mount,
                 require_cranelift,
                 exclude_worker_id: exclude_worker_id.map(str::to_string),
                 clamped_est_ms,
@@ -1280,6 +1284,8 @@ impl CoordinatorState {
         validate_pool_name(pool).map_err(|e| Status::invalid_argument(e.to_string()))?;
         let sandbox_mode = normalize_and_validate_sandbox_mode(&reg.sandbox_mode)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let supports_manifest_dir_mount =
+            reg.supports_manifest_dir_mount && sandbox_mode == SANDBOX_MODE_LINUX_NS;
 
         let (owner_token_id, tenant_pool) = match principal {
             AuthPrincipal::Legacy => {
@@ -1383,6 +1389,7 @@ impl CoordinatorState {
                 auto_install_toolchains: reg.auto_install_toolchains,
                 supports_tree_bundles: reg.supports_tree_bundles,
                 supports_native_linking: reg.supports_native_linking,
+                supports_manifest_dir_mount,
                 supports_conditional_overlapped_upload: reg.supports_conditional_overlapped_upload,
                 cas_advertise_url,
                 direct_fetch_hmac_secret,
@@ -1768,6 +1775,7 @@ impl CoordinatorState {
         let needs_glibc = request_needs_glibc(req);
         let requires_host_abi = request_requires_host_abi(req);
         let requires_tree_bundles = request_has_tree_bundles(req);
+        let requires_manifest_dir_mount = requested_manifest_dir_mount(req).is_some();
         let require_cranelift = request_requires_cranelift(req);
 
         let clamped_est_ms = req
@@ -1817,6 +1825,9 @@ impl CoordinatorState {
                         continue;
                     }
                     if requires_tree_bundles && !w.supports_tree_bundles {
+                        continue;
+                    }
+                    if requires_manifest_dir_mount && !w.supports_manifest_dir_mount {
                         continue;
                     }
                     if needs_glibc && !glibc_at_least(w.glibc_version.as_ref(), effective_min_glibc)
@@ -2421,6 +2432,7 @@ impl CoordinatorState {
         let needs_glibc = request_needs_glibc(req);
         let requires_host_abi = request_requires_host_abi(req);
         let requires_tree_bundles = request_has_tree_bundles(req);
+        let requires_manifest_dir_mount = requested_manifest_dir_mount(req).is_some();
         let require_cranelift = request_requires_cranelift(req);
         let effective_min_glibc = req.min_worker_glibc.as_ref().or(req.client_glibc.as_ref());
 
@@ -2457,6 +2469,7 @@ impl CoordinatorState {
                         needs_glibc,
                         requires_host_abi,
                         requires_tree_bundles,
+                        requires_manifest_dir_mount,
                         false,
                         require_cranelift,
                         Some(target_arch),
@@ -2910,6 +2923,7 @@ impl CoordinatorState {
                     rtt_ms: w.last_rtt_ms,
                     supports_tree_bundles: w.supports_tree_bundles,
                     supports_native_linking: w.supports_native_linking,
+                    supports_manifest_dir_mount: w.supports_manifest_dir_mount,
                 });
             }
             workers.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
@@ -3016,7 +3030,13 @@ impl CoordinatorState {
                     speed_score: f64,
                 }
 
-                type GroupKey = (Vec<CanonicalToolchainKey>, Option<(u32, u32)>, bool, bool);
+                type GroupKey = (
+                    Vec<CanonicalToolchainKey>,
+                    Option<(u32, u32)>,
+                    bool,
+                    bool,
+                    bool,
+                );
 
                 let grouped: BTreeMap<GroupKey, GroupAcc> = {
                     let inner = self.inner.lock().expect("coordinator state mutex poisoned");
@@ -3037,6 +3057,7 @@ impl CoordinatorState {
                             glibc_key,
                             w.supports_tree_bundles,
                             w.supports_native_linking,
+                            w.supports_manifest_dir_mount,
                         );
                         let acc = map.entry(key).or_default();
                         acc.raw_slots = acc.raw_slots.saturating_add(w.max_concurrent_jobs);
@@ -3053,8 +3074,19 @@ impl CoordinatorState {
                 let mut raw_slots_per_group = Vec::with_capacity(grouped.len());
                 let mut raw_cores_per_group = Vec::with_capacity(grouped.len());
                 let mut workers = Vec::with_capacity(grouped.len());
-                for (idx, ((tcs, glibc_key, supports_tree_bundles, supports_native_linking), acc)) in
-                    grouped.into_iter().enumerate()
+                for (
+                    idx,
+                    (
+                        (
+                            tcs,
+                            glibc_key,
+                            supports_tree_bundles,
+                            supports_native_linking,
+                            supports_manifest_dir_mount,
+                        ),
+                        acc,
+                    ),
+                ) in grouped.into_iter().enumerate()
                 {
                     let raw_slots = acc.raw_slots.max(1);
                     let raw_cpu_cores = acc.raw_cpu_cores.max(1);
@@ -3077,6 +3109,7 @@ impl CoordinatorState {
                         rtt_ms: 0.0,
                         supports_tree_bundles,
                         supports_native_linking,
+                        supports_manifest_dir_mount,
                     });
                 }
 
@@ -4204,6 +4237,7 @@ fn worker_matches_spec(
     needs_glibc: bool,
     requires_host_abi: bool,
     requires_tree_bundles: bool,
+    requires_manifest_dir_mount: bool,
     require_cgu_sharding: bool,
     require_cranelift: bool,
     require_bitcode_target_arch: Option<&str>,
@@ -4212,6 +4246,9 @@ fn worker_matches_spec(
         return false;
     }
     if requires_tree_bundles && !worker.supports_tree_bundles {
+        return false;
+    }
+    if requires_manifest_dir_mount && !worker.supports_manifest_dir_mount {
         return false;
     }
     if rustc_commit_hash == "unknown" || rustc_commit_hash.is_empty() {
@@ -4343,6 +4380,7 @@ fn matches_requirements(
     require_cranelift: bool,
 ) -> bool {
     let effective_min_glibc = req.min_worker_glibc.as_ref().or(req.client_glibc.as_ref());
+    let requires_manifest_dir_mount = requested_manifest_dir_mount(req).is_some();
     worker_matches_spec(
         worker,
         &req.rustc_release,
@@ -4356,6 +4394,7 @@ fn matches_requirements(
         needs_glibc,
         requires_host_abi,
         requires_tree_bundles,
+        requires_manifest_dir_mount,
         require_cgu_sharding,
         require_cranelift,
         None,
@@ -4389,6 +4428,7 @@ fn waiter_matches_worker(waiter: &QueuedWaiter, worker: &WorkerSessionEntry) -> 
             waiter.needs_glibc,
             waiter.requires_host_abi,
             waiter.requires_tree_bundles,
+            waiter.requires_manifest_dir_mount,
             false,
             waiter.require_cranelift,
             None,
@@ -6280,6 +6320,7 @@ mod tests {
                 last_rtt_ms: 0.0,
                 supports_tree_bundles: false,
                 supports_native_linking: false,
+                supports_manifest_dir_mount: false,
                 cas_advertise_url: None,
                 direct_fetch_hmac_secret: None,
                 supports_conditional_overlapped_upload: false,
@@ -6572,6 +6613,7 @@ mod tests {
                 supports_conditional_overlapped_upload: false,
                 tenant_pool: pool.to_string(),
                 sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
+                supports_manifest_dir_mount: false,
             }
         };
 
@@ -8261,6 +8303,7 @@ mod tests {
                 supports_conditional_overlapped_upload: false,
                 tenant_pool: "default".to_string(),
                 sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
+                supports_manifest_dir_mount: false,
             }
         };
 
@@ -8313,5 +8356,233 @@ mod tests {
             .collect();
         assert!(clif_flags.contains(&true));
         assert!(clif_flags.contains(&false));
+    }
+
+    #[test]
+    fn register_worker_clamps_supports_manifest_dir_mount_to_linux_ns() {
+        let (_dir, state) = test_state();
+
+        let (tx1, _rx1) = mpsc::channel(4);
+        let (sd1, _sdr1) = oneshot::channel();
+        state.register_worker(
+            state.alloc_session_id(),
+            WorkerRegister {
+                worker_id: "w-none-claim".to_string(),
+                cpu_cores: 4,
+                max_concurrent_jobs: 4,
+                toolchains: vec![sharding_toolchain(false)],
+                sandbox_mode: crate::config::SANDBOX_MODE_NONE.to_string(),
+                supports_manifest_dir_mount: true,
+                ..Default::default()
+            },
+            tx1,
+            sd1,
+        );
+
+        let (tx2, _rx2) = mpsc::channel(4);
+        let (sd2, _sdr2) = oneshot::channel();
+        state.register_worker(
+            state.alloc_session_id(),
+            WorkerRegister {
+                worker_id: "w-ns-claim".to_string(),
+                cpu_cores: 4,
+                max_concurrent_jobs: 4,
+                toolchains: vec![sharding_toolchain(false)],
+                sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
+                supports_manifest_dir_mount: true,
+                ..Default::default()
+            },
+            tx2,
+            sd2,
+        );
+
+        let status = state.cluster_status(None).unwrap();
+        let none_w = status
+            .workers
+            .iter()
+            .find(|w| w.worker_id == "w-none-claim")
+            .expect("w-none-claim present");
+        let ns_w = status
+            .workers
+            .iter()
+            .find(|w| w.worker_id == "w-ns-claim")
+            .expect("w-ns-claim present");
+        assert!(
+            !none_w.supports_manifest_dir_mount,
+            "non-linux-ns worker must clamp supports_manifest_dir_mount to false"
+        );
+        assert!(
+            ns_w.supports_manifest_dir_mount,
+            "linux-ns worker must expose supports_manifest_dir_mount=true"
+        );
+    }
+
+    #[tokio::test]
+    async fn scheduler_routes_real_manifest_dir_request_only_to_mount_capable_worker() {
+        use crate::coordinator::auth::TenantQuotas;
+        use crate::proto::EnvVar;
+
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+
+        let worker_token = AuthPrincipal::Worker {
+            token_id: "tok_w".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            worker_id_prefix: None,
+        };
+        let tenant = AuthPrincipal::Tenant {
+            tenant_id: "acme".to_string(),
+            token_id: "tok_acme".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            quotas: TenantQuotas {
+                fair_share_weight: 1,
+                max_concurrent_jobs: 16,
+                max_private_cas_bytes: 1024,
+                max_session_pin_bytes: 512,
+            },
+            suspended: false,
+        };
+        let access = state.dispatch_access_for_principal(&tenant);
+
+        let reg_worker = |id: &str, supports_manifest_dir_mount: bool, speed: f64| {
+            let (tx, _rx) = mpsc::channel(8);
+            let (sd_tx, _sd_rx) = oneshot::channel();
+            let sid = state.alloc_session_id();
+            state
+                .register_worker_for_principal(
+                    &worker_token,
+                    sid,
+                    WorkerRegister {
+                        worker_id: id.to_string(),
+                        cpu_cores: 4,
+                        max_concurrent_jobs: 1,
+                        toolchains: vec![sharding_toolchain(false)],
+                        auto_install_toolchains: true,
+                        speed_score: speed,
+                        tenant_pool: "default".to_string(),
+                        sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
+                        supports_manifest_dir_mount,
+                        ..Default::default()
+                    },
+                    tx,
+                    sd_tx,
+                )
+                .unwrap();
+            sid
+        };
+
+        // Only non-mount worker online: real-manifest request gets NoEligibleWorker
+        // AND auto_install_targets must NOT target w-no-mount despite auto_install_toolchains=true.
+        let _sid_no = reg_worker("w-no-mount", false, 100.0);
+
+        let mut real_req = sharding_request();
+        real_req.normalized_env = vec![EnvVar {
+            key: "CARGO_MANIFEST_DIR".to_string(),
+            value: "/home/alice/repo/crates/demo".to_string(),
+        }];
+        let mut missing_tc_real_req = real_req.clone();
+        missing_tc_real_req.rustc_commit_hash = "deadbeefdeadbeef".to_string();
+
+        match state.try_assign_job_for_waiter_with_access(
+            &missing_tc_real_req,
+            None,
+            None,
+            false,
+            &access,
+        ) {
+            AssignDecision::NoEligibleWorker {
+                auto_install_targets,
+            } => {
+                assert!(
+                    auto_install_targets.is_empty(),
+                    "auto_install_targets must skip workers without supports_manifest_dir_mount"
+                );
+            }
+            other => panic!("expected NoEligibleWorker, got {other:?}"),
+        }
+
+        // Register a slower mount-capable worker: real-manifest request routes ONLY to w-mount,
+        // while canonical request still routes to faster w-no-mount.
+        let sid_yes = reg_worker("w-mount", true, 1.0);
+
+        let mut canonical_req = sharding_request();
+        canonical_req.normalized_env = vec![EnvVar {
+            key: "CARGO_MANIFEST_DIR".to_string(),
+            value: "/__shardc__/src".to_string(),
+        }];
+        let canonical_job = match state.try_assign_job_for_waiter_with_access(
+            &canonical_req,
+            None,
+            None,
+            false,
+            &access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected canonical job Assigned, got {other:?}"),
+        };
+        assert_eq!(canonical_job.worker_id, "w-no-mount");
+
+        let real_job = match state.try_assign_job_for_waiter_with_access(
+            &real_req,
+            None,
+            None,
+            false,
+            &access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected real manifest job Assigned, got {other:?}"),
+        };
+        assert_eq!(real_job.worker_id, "w-mount");
+
+        // Now w-mount is at capacity (1/1). Enqueue a waiter for real_req.
+        // Freeing w-no-mount must NOT wake the waiter; freeing w-mount MUST wake it.
+        let waiter = state.register_queue_waiter_with_access(&real_req, None, access.clone());
+        let notified = waiter.notified_owned();
+        tokio::pin!(notified);
+
+        state.finish_job(
+            _sid_no,
+            &canonical_job.job_id,
+            JobEvent::Failed("done".to_string()),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut notified)
+                .await
+                .is_err(),
+            "freeing non-mount worker must not wake real-manifest waiter"
+        );
+
+        state.finish_job(
+            sid_yes,
+            &real_job.job_id,
+            JobEvent::Failed("done".to_string()),
+        );
+        tokio::time::timeout(Duration::from_secs(1), &mut notified)
+            .await
+            .expect("freeing mount-capable worker must wake real-manifest waiter");
+        drop(waiter);
+
+        // cluster_status_for_principal must NOT merge workers differing only by supports_manifest_dir_mount.
+        let status = state.cluster_status_for_principal(&tenant, None).unwrap();
+        assert_eq!(
+            status.workers.len(),
+            2,
+            "workers differing only by supports_manifest_dir_mount must stay distinct in grouped status"
+        );
+        let flags: Vec<bool> = status
+            .workers
+            .iter()
+            .map(|w| w.supports_manifest_dir_mount)
+            .collect();
+        assert!(flags.contains(&true));
+        assert!(flags.contains(&false));
     }
 }
