@@ -1582,7 +1582,7 @@ impl Drop for WritableTempDir {
 
 #[cfg(target_os = "linux")]
 struct RealWorkerHandle {
-    _owned_dir: WritableTempDir,
+    _owned_dir: Option<WritableTempDir>,
     data_dir: PathBuf,
     shutdown_tx: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<anyhow::Result<()>>>,
@@ -1639,14 +1639,14 @@ impl RealWorkerHandle {
         });
 
         Self {
-            _owned_dir: owned,
+            _owned_dir: Some(owned),
             data_dir,
             shutdown_tx: Some(shutdown_tx),
             task: Some(task),
         }
     }
 
-    async fn shutdown(mut self) {
+    async fn shutdown(mut self) -> WritableTempDir {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
@@ -1656,6 +1656,9 @@ impl RealWorkerHandle {
                 .expect("real worker task panicked")
                 .expect("real worker exited with error");
         }
+        self._owned_dir
+            .take()
+            .expect("RealWorkerHandle already shut down")
     }
 }
 
@@ -2485,42 +2488,78 @@ async fn cpu_budget_linux_ns_real_rustc_fifo_cgroup_and_lld_boost() {
     assert_eq!(coord.state.tenant_active_job_count("acme"), 0);
 
     env.shutdown_daemon().await;
-    worker.shutdown().await;
+    let _worker_dir_guard = worker.shutdown().await;
     proxy.task.abort();
     coord.shutdown().await;
 
     // 5. Verify zero leftover FIFOs or sandbox dirs in worker_data_dir.
+    assert!(
+        worker_data_dir.exists(),
+        "expected worker_data_dir {} to exist after shutdown",
+        worker_data_dir.display()
+    );
     let work_dir = worker_data_dir.join("worker").join("work");
-    if work_dir.exists() {
-        let leftover: Vec<_> = fs::read_dir(&work_dir)
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .collect();
-        assert!(
-            leftover.is_empty(),
-            "expected zero leftover sandbox dirs in {}, found {leftover:?}",
-            work_dir.display()
-        );
+    assert!(
+        work_dir.exists(),
+        "expected work_dir {} to exist after shutdown",
+        work_dir.display()
+    );
+    let work_entries: Vec<_> = fs::read_dir(&work_dir)
+        .unwrap()
+        .map(|e| e.expect("read_dir work_dir entry").path())
+        .collect();
+    for path in &work_entries {
+        if path.file_name().and_then(|n| n.to_str()) == Some(".upload-staging") {
+            assert!(
+                path.is_dir(),
+                "expected .upload-staging to be a directory at {}",
+                path.display()
+            );
+            let staged: Vec<_> = fs::read_dir(path)
+                .unwrap()
+                .map(|e| e.expect("read_dir .upload-staging entry").path())
+                .collect();
+            assert!(
+                staged.is_empty(),
+                "expected zero staged files in {}, found {staged:?}",
+                path.display()
+            );
+        } else {
+            panic!(
+                "expected zero leftover job sandbox dirs in {}, found {}",
+                work_dir.display(),
+                path.display()
+            );
+        }
     }
     let jobserver_dir = worker_data_dir.join("worker").join("jobserver");
-    if jobserver_dir.exists() {
-        let leftover: Vec<_> = fs::read_dir(&jobserver_dir)
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .collect();
-        assert!(
-            leftover.is_empty(),
-            "expected zero leftover jobserver FIFOs in {}, found {leftover:?}",
-            jobserver_dir.display()
+    assert!(
+        jobserver_dir.exists(),
+        "expected jobserver_dir {} to exist after shutdown",
+        jobserver_dir.display()
+    );
+    let leftover_jobserver: Vec<_> = fs::read_dir(&jobserver_dir)
+        .unwrap()
+        .map(|e| e.expect("read_dir jobserver_dir entry").path())
+        .collect();
+    assert!(
+        leftover_jobserver.is_empty(),
+        "expected zero leftover jobserver FIFOs in {}, found {leftover_jobserver:?}",
+        jobserver_dir.display()
+    );
+    for entry in WalkDir::new(&worker_data_dir).follow_links(false) {
+        let entry = entry.unwrap_or_else(|e| {
+            panic!(
+                "WalkDir error in {}: {e}",
+                worker_data_dir.display()
+            )
+        });
+        assert_ne!(
+            entry.file_name().to_str(),
+            Some("jobserver.fifo"),
+            "found leftover jobserver.fifo at {}",
+            entry.path().display()
         );
-    }
-    for entry in WalkDir::new(&worker_data_dir)
-        .follow_links(false)
-        .into_iter()
-        .flatten()
-    {
         assert!(
             !entry.file_type().is_fifo(),
             "found leftover FIFO at {}",
@@ -2710,8 +2749,8 @@ async fn cpu_budget_linux_ns_bitcode_cgu_under_cgroup_required() {
     assert_eq!(coord.state.tenant_active_job_count("acme"), 0);
 
     env.shutdown_daemon().await;
-    w1.shutdown().await;
-    w2.shutdown().await;
+    let _w1_dir = w1.shutdown().await;
+    let _w2_dir = w2.shutdown().await;
     proxy.task.abort();
     coord.shutdown().await;
 }

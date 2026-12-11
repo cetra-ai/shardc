@@ -593,6 +593,9 @@ impl PrivateJobserverFifo {
             if rc == 0 {
                 self.capacity
                     .fetch_add(reserved - drained, Ordering::AcqRel);
+                if drained > 0 {
+                    return Ok(drained);
+                }
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
                     "unexpected EOF draining private jobserver FIFO",
@@ -604,7 +607,7 @@ impl PrivateJobserverFifo {
             }
             self.capacity
                 .fetch_add(reserved - drained, Ordering::AcqRel);
-            if err.kind() == std::io::ErrorKind::WouldBlock {
+            if err.kind() == std::io::ErrorKind::WouldBlock || drained > 0 {
                 return Ok(drained);
             }
             return Err(err);
