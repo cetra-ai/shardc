@@ -7814,9 +7814,17 @@ sleep 1.5
             let dir = TempDir::new().unwrap();
             let cg_dir = dir.path().join("cg_ok");
             std::fs::create_dir_all(&cg_dir).unwrap();
+            let policy = crate::worker::cgroup::CgroupResourcePolicy::default();
+            let init_limits = policy.compute_rustc_limits(2, None);
             let cg_ok = crate::worker::cgroup::JobCgroupGuard::Direct {
                 dir: cg_dir.clone(),
                 procs_fd: None,
+                policy,
+                jobs_memory_max_bytes: None,
+                applied_memory_max_bytes: std::sync::atomic::AtomicU64::new(
+                    init_limits.memory_max_bytes,
+                ),
+                applied_pids_max: std::sync::atomic::AtomicU32::new(init_limits.pids_max),
             };
             let sock_ok = dir.path().join("boost_ok.sock");
             let listener_ok = tokio::net::UnixListener::bind(&sock_ok).unwrap();
@@ -7868,11 +7876,28 @@ sleep 1.5
                 std::fs::read_to_string(cg_dir.join("cpu.max")).unwrap(),
                 "600000 100000\n"
             );
+            let boosted_limits = policy.compute_rustc_limits(6, None);
+            assert!(boosted_limits.memory_max_bytes > init_limits.memory_max_bytes);
+            assert!(boosted_limits.pids_max > init_limits.pids_max);
+            assert_eq!(
+                std::fs::read_to_string(cg_dir.join("memory.max")).unwrap(),
+                format!("{}\n", boosted_limits.memory_max_bytes)
+            );
+            assert_eq!(
+                std::fs::read_to_string(cg_dir.join("pids.max")).unwrap(),
+                format!("{}\n", boosted_limits.pids_max)
+            );
 
             // Cgroup error rolls back via SlotControlMsg::Release(granted).
             let cg_missing = crate::worker::cgroup::JobCgroupGuard::Direct {
                 dir: dir.path().join("does_not_exist"),
                 procs_fd: None,
+                policy,
+                jobs_memory_max_bytes: None,
+                applied_memory_max_bytes: std::sync::atomic::AtomicU64::new(
+                    init_limits.memory_max_bytes,
+                ),
+                applied_pids_max: std::sync::atomic::AtomicU32::new(init_limits.pids_max),
             };
             let sock_err = dir.path().join("boost_err.sock");
             let listener_err = tokio::net::UnixListener::bind(&sock_err).unwrap();
