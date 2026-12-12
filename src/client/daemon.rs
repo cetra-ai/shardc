@@ -438,6 +438,8 @@ pub enum DaemonRequest {
         target_triple: String,
         #[serde(default)]
         require_darwin_lld: bool,
+        #[serde(default)]
+        require_darwin_dsymutil: bool,
     },
     CheckShadowNegative {
         coordinator_url: String,
@@ -553,6 +555,14 @@ pub struct CrateSpanWire {
     pub fallback_reason: String,
     pub stderr_snippet: String,
     pub local_cores: u32,
+    #[serde(default)]
+    pub target_triple: String,
+    #[serde(default)]
+    pub link_mode: String,
+    #[serde(default)]
+    pub shadow_proc_macro_count: u32,
+    #[serde(default)]
+    pub offload_category: String,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -713,6 +723,8 @@ pub enum DaemonResponse {
         has_sysroot_lld_worker: bool,
         #[serde(default)]
         has_darwin_lld_worker: bool,
+        #[serde(default)]
+        has_darwin_dsymutil_worker: bool,
         #[serde(default)]
         min_native_linking_glibc: Option<(u32, u32)>,
         #[serde(default)]
@@ -1073,6 +1085,7 @@ pub struct ClusterCapabilities {
     pub has_native_linking_worker: bool,
     pub has_sysroot_lld_worker: bool,
     pub has_darwin_lld_worker: bool,
+    pub has_darwin_dsymutil_worker: bool,
     pub min_native_linking_glibc: Option<(u32, u32)>,
     pub has_manifest_dir_mount_worker: bool,
     pub has_workspace_layout_worker: bool,
@@ -1090,6 +1103,13 @@ impl ClusterCapabilities {
         });
         let has_darwin_lld_worker = status.workers.iter().any(|w| {
             w.supports_tree_bundles
+                && w.toolchains
+                    .iter()
+                    .any(|tc| tc.supports_darwin_lld_linking)
+        });
+        let has_darwin_dsymutil_worker = status.workers.iter().any(|w| {
+            w.supports_tree_bundles
+                && w.supports_darwin_dsymutil
                 && w.toolchains
                     .iter()
                     .any(|tc| tc.supports_darwin_lld_linking)
@@ -1114,6 +1134,7 @@ impl ClusterCapabilities {
             has_native_linking_worker,
             has_sysroot_lld_worker,
             has_darwin_lld_worker,
+            has_darwin_dsymutil_worker,
             min_native_linking_glibc,
             has_manifest_dir_mount_worker,
             has_workspace_layout_worker,
@@ -1943,6 +1964,8 @@ fn build_report_request_from_spans(
     let mut cache_hits = 0u32;
     let mut bwob_bytes_skipped = 0u64;
     let mut crate_estimates = Vec::with_capacity(spans.len());
+    let mut offload_category_counts: HashMap<String, u32> = HashMap::new();
+    let mut fallback_reason_counts: HashMap<String, u32> = HashMap::new();
 
     for span in &spans {
         if span.outcome == CrateOutcomeProto::CrateOutcomeRemoteHit as i32 {
@@ -1955,6 +1978,30 @@ fn build_report_request_from_spans(
             local_speed_score,
             span.duration_ms,
         ));
+        if !span.offload_category.is_empty() {
+            let category = crate::telemetry::scrub_secrets_and_paths(
+                &span.offload_category,
+                &[],
+                crate::telemetry::MAX_REASON_STR_BYTES,
+            );
+            if !category.is_empty() {
+                let entry = offload_category_counts.entry(category).or_insert(0);
+                *entry = entry.saturating_add(1);
+            }
+        }
+        if span.outcome == CrateOutcomeProto::CrateOutcomeLocalFallback as i32
+            && !span.fallback_reason.is_empty()
+        {
+            let reason = crate::telemetry::scrub_secrets_and_paths(
+                &span.fallback_reason,
+                &[],
+                crate::telemetry::MAX_REASON_STR_BYTES,
+            );
+            if !reason.is_empty() {
+                let entry = fallback_reason_counts.entry(reason).or_insert(0);
+                *entry = entry.saturating_add(1);
+            }
+        }
     }
 
     let estimated_local_ms = crate::telemetry::compute_build_estimated_local_ms(
@@ -2009,10 +2056,22 @@ fn build_report_request_from_spans(
             ),
             stderr_snippet,
             fix_hint: String::new(),
-            target_triple: String::new(),
-            link_mode: String::new(),
-            shadow_proc_macro_count: 0,
-            offload_category: String::new(),
+            target_triple: crate::telemetry::scrub_secrets_and_paths(
+                &span.target_triple,
+                &[],
+                crate::telemetry::MAX_METADATA_STR_BYTES,
+            ),
+            link_mode: crate::telemetry::scrub_secrets_and_paths(
+                &span.link_mode,
+                &[],
+                crate::telemetry::MAX_REASON_STR_BYTES,
+            ),
+            shadow_proc_macro_count: span.shadow_proc_macro_count,
+            offload_category: crate::telemetry::scrub_secrets_and_paths(
+                &span.offload_category,
+                &[],
+                crate::telemetry::MAX_REASON_STR_BYTES,
+            ),
         });
     }
 
@@ -2047,8 +2106,8 @@ fn build_report_request_from_spans(
         bwob_bytes_skipped,
         peak_cores,
         spans: proto_spans,
-        offload_category_counts: std::collections::HashMap::new(),
-        fallback_reason_counts: std::collections::HashMap::new(),
+        offload_category_counts,
+        fallback_reason_counts,
     }
 }
 
@@ -4733,6 +4792,7 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
             llvm_version,
             target_triple,
             require_darwin_lld,
+            require_darwin_dsymutil,
         } => {
             let (worker_host_triple, min_native_linking_glibc, probe_unavailable) = match state
                 .resolve_cluster_host_snapshot(&coordinator_url)
@@ -4745,6 +4805,7 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                     &llvm_version,
                     &target_triple,
                     require_darwin_lld,
+                    require_darwin_dsymutil,
                 ) {
                     Some(sel) => (
                         Some(sel.worker_host_triple),
@@ -4817,6 +4878,7 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                     has_native_linking_worker: caps.has_native_linking_worker,
                     has_sysroot_lld_worker: caps.has_sysroot_lld_worker,
                     has_darwin_lld_worker: caps.has_darwin_lld_worker,
+                    has_darwin_dsymutil_worker: caps.has_darwin_dsymutil_worker,
                     min_native_linking_glibc: caps.min_native_linking_glibc,
                     has_manifest_dir_mount_worker: caps.has_manifest_dir_mount_worker,
                     has_workspace_layout_worker: caps.has_workspace_layout_worker,
@@ -10400,10 +10462,12 @@ impl DaemonClient {
             llvm_version,
             target_triple,
             false,
+            false,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn resolve_shadow_host_for_link(
         &self,
         coordinator_url: &str,
@@ -10412,6 +10476,7 @@ impl DaemonClient {
         llvm_version: &str,
         target_triple: &str,
         require_darwin_lld: bool,
+        require_darwin_dsymutil: bool,
     ) -> anyhow::Result<Option<crate::client::shadow::ShadowHostSelection>> {
         let mut stream = UnixStream::connect(&self.socket_path)
             .await
@@ -10430,6 +10495,7 @@ impl DaemonClient {
                 llvm_version: llvm_version.to_string(),
                 target_triple: target_triple.to_string(),
                 require_darwin_lld,
+                require_darwin_dsymutil,
             },
         )
         .await?;
@@ -10556,6 +10622,7 @@ impl DaemonClient {
                 has_native_linking_worker,
                 has_sysroot_lld_worker,
                 has_darwin_lld_worker,
+                has_darwin_dsymutil_worker,
                 min_native_linking_glibc,
                 has_manifest_dir_mount_worker,
                 has_workspace_layout_worker,
@@ -10569,6 +10636,7 @@ impl DaemonClient {
                     has_native_linking_worker,
                     has_sysroot_lld_worker,
                     has_darwin_lld_worker,
+                    has_darwin_dsymutil_worker,
                     min_native_linking_glibc,
                     has_manifest_dir_mount_worker,
                     has_workspace_layout_worker,
@@ -15042,6 +15110,7 @@ esac
                 has_native_linking_worker: false,
                 has_sysroot_lld_worker: false,
                 has_darwin_lld_worker: false,
+                has_darwin_dsymutil_worker: false,
                 min_native_linking_glibc: None,
                 has_manifest_dir_mount_worker: false,
                 has_workspace_layout_worker: false,
@@ -15066,6 +15135,7 @@ esac
                 has_native_linking_worker: false,
                 has_sysroot_lld_worker: false,
                 has_darwin_lld_worker: false,
+                has_darwin_dsymutil_worker: false,
                 min_native_linking_glibc: None,
                 has_manifest_dir_mount_worker: false,
                 has_workspace_layout_worker: false,
@@ -17822,6 +17892,7 @@ esac
                 has_native_linking_worker: false,
                 has_sysroot_lld_worker: false,
                 has_darwin_lld_worker: false,
+                has_darwin_dsymutil_worker: false,
                 min_native_linking_glibc: None,
                 has_manifest_dir_mount_worker: false,
                 has_workspace_layout_worker: false,
@@ -17914,6 +17985,7 @@ esac
                 has_native_linking_worker: true,
                 has_sysroot_lld_worker: true,
                 has_darwin_lld_worker: false,
+                has_darwin_dsymutil_worker: false,
                 min_native_linking_glibc: Some((2, 35)),
                 has_manifest_dir_mount_worker: false,
                 has_workspace_layout_worker: false,
@@ -18041,6 +18113,7 @@ esac
                 has_native_linking_worker: true,
                 has_sysroot_lld_worker: true,
                 has_darwin_lld_worker: false,
+                has_darwin_dsymutil_worker: false,
                 min_native_linking_glibc: Some((2, 35)),
                 has_manifest_dir_mount_worker: false,
                 has_workspace_layout_worker: false,
@@ -18062,6 +18135,7 @@ esac
                 has_native_linking_worker: false,
                 has_sysroot_lld_worker: false,
                 has_darwin_lld_worker: false,
+                has_darwin_dsymutil_worker: false,
                 min_native_linking_glibc: None,
                 has_manifest_dir_mount_worker: false,
                 has_workspace_layout_worker: false,
@@ -25302,6 +25376,10 @@ esac
             fallback_reason: String::new(),
             stderr_snippet,
             local_cores: 4,
+            target_triple: String::new(),
+            link_mode: String::new(),
+            shadow_proc_macro_count: 0,
+            offload_category: String::new(),
         };
 
         // [0..100] and [100..200] back-to-back => peak 1 at t=100 (-1 before +1).
@@ -25586,6 +25664,176 @@ esac
         );
         agg.reap_stale_explicit_builds(Duration::ZERO);
         assert!(!agg.explicit_builds.contains_key("bld-abandoned"));
+    }
+
+    #[test]
+    fn build_report_request_aggregates_offload_and_fallback_counts_before_span_capping() {
+        use crate::proto::CrateKindProto;
+
+        let mut spans = Vec::new();
+        // Push 600 spans (exceeding MAX_BUILD_SPANS = 512) so 88 spans are dropped by retain_bounded_spans.
+        for idx in 0..590u64 {
+            spans.push(CrateSpanWire {
+                crate_name: format!("pure_{idx}"),
+                kind: CrateKindProto::CrateKindLib as i32,
+                outcome: CrateOutcomeProto::CrateOutcomeRemoteHit as i32,
+                start_unix_ms: 1_000 + idx,
+                duration_ms: 5,
+                orig_compile_ms: 50,
+                orig_worker_speed_score: 2.0,
+                bwob_bytes_avoided: 0,
+                fallback_reason: String::new(),
+                stderr_snippet: String::new(),
+                local_cores: 8,
+                target_triple: "aarch64-apple-darwin".to_string(),
+                link_mode: String::new(),
+                shadow_proc_macro_count: 0,
+                offload_category: "pure_rust".to_string(),
+            });
+        }
+        // Add 6 local fallbacks (must be tallied in fallback_reason_counts, ignoring non-LocalFallback reasons)
+        // and 4 special spans (shadow_proc_macro, remote_macho_link_dsym, remote_c_obj, compile error).
+        for idx in 0..6u64 {
+            spans.push(CrateSpanWire {
+                crate_name: format!("fb_{idx}"),
+                kind: CrateKindProto::CrateKindBin as i32,
+                outcome: CrateOutcomeProto::CrateOutcomeLocalFallback as i32,
+                start_unix_ms: 1_600 + idx,
+                duration_ms: 1,
+                orig_compile_ms: 0,
+                orig_worker_speed_score: 0.0,
+                bwob_bytes_avoided: 0,
+                fallback_reason: if idx < 4 {
+                    "darwin_debuginfo_local_link".to_string()
+                } else {
+                    "no_clang_worker".to_string()
+                },
+                stderr_snippet: String::new(),
+                local_cores: 8,
+                target_triple: "aarch64-apple-darwin".to_string(),
+                link_mode: String::new(),
+                shadow_proc_macro_count: 0,
+                offload_category: "local_fallback".to_string(),
+            });
+        }
+        spans.push(CrateSpanWire {
+            crate_name: "app_shadow".to_string(),
+            kind: CrateKindProto::CrateKindLib as i32,
+            outcome: CrateOutcomeProto::CrateOutcomeRemoteMiss as i32,
+            start_unix_ms: 1_700,
+            duration_ms: 200,
+            orig_compile_ms: 400,
+            orig_worker_speed_score: 2.0,
+            bwob_bytes_avoided: 0,
+            fallback_reason: "should_not_count_as_local_fallback".to_string(),
+            stderr_snippet: String::new(),
+            local_cores: 8,
+            target_triple: "aarch64-apple-darwin".to_string(),
+            link_mode: String::new(),
+            shadow_proc_macro_count: 3,
+            offload_category: "shadow_proc_macro".to_string(),
+        });
+        spans.push(CrateSpanWire {
+            crate_name: "app_dsym".to_string(),
+            kind: CrateKindProto::CrateKindBin as i32,
+            outcome: CrateOutcomeProto::CrateOutcomeRemoteMiss as i32,
+            start_unix_ms: 1_710,
+            duration_ms: 300,
+            orig_compile_ms: 500,
+            orig_worker_speed_score: 2.0,
+            bwob_bytes_avoided: 0,
+            fallback_reason: String::new(),
+            stderr_snippet: String::new(),
+            local_cores: 8,
+            target_triple: "aarch64-apple-darwin".to_string(),
+            link_mode: "client_virtual_sysroot".to_string(),
+            shadow_proc_macro_count: 2,
+            offload_category: "remote_macho_link_dsym".to_string(),
+        });
+        spans.push(CrateSpanWire {
+            crate_name: "c_obj".to_string(),
+            kind: CrateKindProto::CrateKindCObject as i32,
+            outcome: CrateOutcomeProto::CrateOutcomeRemoteHit as i32,
+            start_unix_ms: 1_720,
+            duration_ms: 50,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
+            bwob_bytes_avoided: 0,
+            fallback_reason: String::new(),
+            stderr_snippet: String::new(),
+            local_cores: 8,
+            target_triple: "aarch64-apple-darwin".to_string(),
+            link_mode: String::new(),
+            shadow_proc_macro_count: 0,
+            offload_category: "remote_c_obj".to_string(),
+        });
+        spans.push(CrateSpanWire {
+            crate_name: "broken".to_string(),
+            kind: CrateKindProto::CrateKindLib as i32,
+            outcome: CrateOutcomeProto::CrateOutcomeCompileError as i32,
+            start_unix_ms: 1_730,
+            duration_ms: 100,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
+            bwob_bytes_avoided: 0,
+            fallback_reason: "should_not_count_on_error".to_string(),
+            stderr_snippet: "error: nope".to_string(),
+            local_cores: 8,
+            target_triple: "aarch64-apple-darwin".to_string(),
+            link_mode: String::new(),
+            shadow_proc_macro_count: 0,
+            offload_category: String::new(),
+        });
+
+        let req = build_report_request_from_spans(
+            BuildReportHeader {
+                repo: "repo".to_string(),
+                branch: "main".to_string(),
+                commit_sha: "abc".to_string(),
+                command: "cargo build".to_string(),
+                source: BuildSourceProto::BuildSourceLaptop as i32,
+                status: BuildStatusProto::BuildStatusFailed as i32,
+                started_at_unix_ms: 1_000,
+                wall_ms: 1_000,
+                local_cores: 8,
+            },
+            spans,
+            1.0,
+        );
+
+        assert_eq!(req.total_crates, 600);
+        assert_eq!(req.spans.len(), crate::telemetry::MAX_BUILD_SPANS);
+
+        // Counts reflect ALL 600 spans before capping!
+        assert_eq!(req.offload_category_counts.get("pure_rust"), Some(&590));
+        assert_eq!(req.offload_category_counts.get("local_fallback"), Some(&6));
+        assert_eq!(
+            req.offload_category_counts.get("shadow_proc_macro"),
+            Some(&1)
+        );
+        assert_eq!(
+            req.offload_category_counts.get("remote_macho_link_dsym"),
+            Some(&1)
+        );
+        assert_eq!(req.offload_category_counts.get("remote_c_obj"), Some(&1));
+        assert!(!req.offload_category_counts.contains_key(""));
+
+        assert_eq!(
+            req.fallback_reason_counts.get("darwin_debuginfo_local_link"),
+            Some(&4)
+        );
+        assert_eq!(req.fallback_reason_counts.get("no_clang_worker"), Some(&2));
+        assert_eq!(req.fallback_reason_counts.len(), 2);
+
+        let dsym_span = req
+            .spans
+            .iter()
+            .find(|s| s.crate_name == "app_dsym")
+            .expect("retained app_dsym span");
+        assert_eq!(dsym_span.target_triple, "aarch64-apple-darwin");
+        assert_eq!(dsym_span.link_mode, "client_virtual_sysroot");
+        assert_eq!(dsym_span.shadow_proc_macro_count, 2);
+        assert_eq!(dsym_span.offload_category, "remote_macho_link_dsym");
     }
 
     #[test]
@@ -26339,6 +26587,7 @@ esac
                 "22.1",
                 "aarch64-apple-darwin",
                 false,
+                false,
             )
             .await
             .unwrap()
@@ -26357,6 +26606,7 @@ esac
                 "22.1",
                 "aarch64-apple-darwin",
                 true,
+                false,
             )
             .await
             .unwrap()

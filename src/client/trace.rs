@@ -246,6 +246,8 @@ pub struct TraceSession {
     orig_compile_ms: u64,
     orig_worker_speed_score: f64,
     telemetry_stderr: Vec<u8>,
+    shadow_proc_macro_count: u32,
+    debuginfo_enabled: bool,
 }
 
 impl TraceSession {
@@ -263,6 +265,8 @@ impl TraceSession {
             orig_compile_ms: 0,
             orig_worker_speed_score: 0.0,
             telemetry_stderr: Vec::new(),
+            shadow_proc_macro_count: 0,
+            debuginfo_enabled: false,
             record: TraceRecord {
                 crate_name: meta.crate_name,
                 crate_type: meta.crate_type,
@@ -365,6 +369,30 @@ impl TraceSession {
 
     pub fn set_link_mode(&mut self, mode: Option<&str>) {
         self.record.link_mode = mode.map(ToString::to_string);
+    }
+
+    pub fn target_triple(&self) -> Option<&str> {
+        self.record.target_triple.as_deref()
+    }
+
+    pub fn link_mode(&self) -> Option<&str> {
+        self.record.link_mode.as_deref()
+    }
+
+    pub fn shadow_proc_macro_count(&self) -> u32 {
+        self.shadow_proc_macro_count
+    }
+
+    pub fn set_shadow_proc_macro_count(&mut self, count: u32) {
+        self.shadow_proc_macro_count = count;
+    }
+
+    pub fn debuginfo_enabled(&self) -> bool {
+        self.debuginfo_enabled
+    }
+
+    pub fn set_debuginfo_enabled(&mut self, enabled: bool) {
+        self.debuginfo_enabled = enabled;
     }
 
     pub fn add_local_exec_ms(&mut self, ms: u64) {
@@ -744,5 +772,24 @@ mod tests {
         assert_eq!(telemetry_only.telemetry_stderr(), b"error[E0425]");
         let _ = telemetry_only.elapsed_ms();
         telemetry_only.finish_and_write(1);
+    }
+
+    #[test]
+    fn trace_session_tracks_telemetry_metadata_getters_and_setters() {
+        let mut session = TraceSession::start(
+            None,
+            &vec_args(&["--crate-name", "app", "--target", "aarch64-apple-darwin"]),
+        );
+        assert_eq!(session.target_triple(), Some("aarch64-apple-darwin"));
+        assert_eq!(session.link_mode(), None);
+        assert_eq!(session.shadow_proc_macro_count(), 0);
+        assert!(!session.debuginfo_enabled());
+
+        session.set_link_mode(Some("client_virtual_sysroot"));
+        session.set_shadow_proc_macro_count(3);
+        session.set_debuginfo_enabled(true);
+        assert_eq!(session.link_mode(), Some("client_virtual_sysroot"));
+        assert_eq!(session.shadow_proc_macro_count(), 3);
+        assert!(session.debuginfo_enabled());
     }
 }

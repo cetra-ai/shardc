@@ -40,7 +40,9 @@ pub struct ShadowSubstitutionEntry {
 /// Selects a Linux worker host triple and minimum glibc version capable of shadow-compiling
 /// proc-macros and cross-compiling for `target_triple`. When `require_darwin_lld` is true,
 /// restricts eligible workers to toolchains that ALSO advertise `supports_darwin_lld_linking`
-/// (used when a Darwin `bin`/`--test` crate both uses proc-macros and links remotely).
+/// (used when a Darwin `bin`/`--test` crate both uses proc-macros and links remotely). When
+/// `require_darwin_dsymutil` is true, also restricts eligible workers to those advertising
+/// `supports_darwin_dsymutil` (used when Darwin debug linking requires `.dSYM`).
 /// Prefers `x86_64-unknown-linux-gnu` over `aarch64-unknown-linux-gnu`.
 pub fn select_shadow_worker_host_for_link(
     workers: &[WorkerSummary],
@@ -49,6 +51,7 @@ pub fn select_shadow_worker_host_for_link(
     llvm_version: &str,
     target_triple: &str,
     require_darwin_lld: bool,
+    require_darwin_dsymutil: bool,
 ) -> Option<ShadowHostSelection> {
     if commit_hash.is_empty() || commit_hash == "unknown" {
         return None;
@@ -57,7 +60,11 @@ pub fn select_shadow_worker_host_for_link(
     let mut min_by_triple: HashMap<&str, (u32, u32)> = HashMap::new();
 
     for w in workers {
-        if w.max_concurrent_jobs == 0 || !w.supports_tree_bundles || !w.supports_native_linking {
+        if w.max_concurrent_jobs == 0
+            || !w.supports_tree_bundles
+            || !w.supports_native_linking
+            || (require_darwin_dsymutil && !w.supports_darwin_dsymutil)
+        {
             continue;
         }
         let Some(ref glibc) = w.glibc_version else {
@@ -123,6 +130,7 @@ pub fn select_shadow_worker_host(
         commit_hash,
         llvm_version,
         target_triple,
+        false,
         false,
     )
 }
@@ -1430,6 +1438,7 @@ mod tests {
                 "22.1",
                 "aarch64-apple-darwin",
                 false,
+                false,
             ),
             Some(ShadowHostSelection {
                 worker_host_triple: "x86_64-unknown-linux-gnu".to_string(),
@@ -1444,6 +1453,7 @@ mod tests {
                 "22.1",
                 "aarch64-apple-darwin",
                 true,
+                false,
             ),
             Some(ShadowHostSelection {
                 worker_host_triple: "aarch64-unknown-linux-gnu".to_string(),
@@ -1459,6 +1469,94 @@ mod tests {
                 "abc123",
                 "22.1",
                 "aarch64-apple-darwin",
+                true,
+                false,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn select_shadow_worker_host_for_link_filters_on_darwin_dsymutil_capability() {
+        let mut tc_x86 = make_toolchain(
+            "x86_64-unknown-linux-gnu",
+            &["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"],
+            "1.99.0",
+            "abc123",
+            "22.1",
+        );
+        tc_x86.supports_darwin_lld_linking = true;
+        let mut tc_arm = make_toolchain(
+            "aarch64-unknown-linux-gnu",
+            &["aarch64-unknown-linux-gnu", "aarch64-apple-darwin"],
+            "1.99.0",
+            "abc123",
+            "22.1",
+        );
+        tc_arm.supports_darwin_lld_linking = true;
+
+        let w_no_dsym = make_worker(
+            "w-x86-no-dsym",
+            8,
+            true,
+            true,
+            Some((2, 35)),
+            vec![tc_x86],
+        );
+        let mut w_with_dsym = make_worker(
+            "w-arm-with-dsym",
+            8,
+            true,
+            true,
+            Some((2, 31)),
+            vec![tc_arm],
+        );
+        w_with_dsym.supports_darwin_dsymutil = true;
+        let workers = vec![w_no_dsym.clone(), w_with_dsym];
+
+        // When require_darwin_dsymutil = false, prefers x86_64.
+        assert_eq!(
+            select_shadow_worker_host_for_link(
+                &workers,
+                "1.99.0",
+                "abc123",
+                "22.1",
+                "aarch64-apple-darwin",
+                true,
+                false,
+            ),
+            Some(ShadowHostSelection {
+                worker_host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                min_native_linking_glibc: (2, 35),
+            })
+        );
+
+        // When require_darwin_dsymutil = true, skips w-x86-no-dsym and selects w-arm-with-dsym.
+        assert_eq!(
+            select_shadow_worker_host_for_link(
+                &workers,
+                "1.99.0",
+                "abc123",
+                "22.1",
+                "aarch64-apple-darwin",
+                true,
+                true,
+            ),
+            Some(ShadowHostSelection {
+                worker_host_triple: "aarch64-unknown-linux-gnu".to_string(),
+                min_native_linking_glibc: (2, 31),
+            })
+        );
+
+        // When no worker has supports_darwin_dsymutil = true, returns None.
+        assert_eq!(
+            select_shadow_worker_host_for_link(
+                &[w_no_dsym],
+                "1.99.0",
+                "abc123",
+                "22.1",
+                "aarch64-apple-darwin",
+                true,
                 true,
             ),
             None
