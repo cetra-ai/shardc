@@ -320,9 +320,19 @@ pub struct PackedTreeMeta {
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CachedBaseSysrootMeta {
+    /// Primary TreeBundle digest (`"sysroot"` on Linux, `"sysroot/sdk"` on Darwin).
     pub digest: String,
     pub byte_len: u64,
     pub metadata: crate::client::sysroot::SysrootMetadata,
+    /// Darwin-only: `"sysroot/metadata.json"` regular-file digest.
+    #[serde(default)]
+    pub metadata_digest: Option<String>,
+    /// Darwin-only: optional `"sysroot/ext"` TreeBundle digest.
+    #[serde(default)]
+    pub ext_digest: Option<String>,
+    /// Darwin-only: optional `"sysroot/ext"` TreeBundle byte length.
+    #[serde(default)]
+    pub ext_byte_len: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -425,6 +435,8 @@ pub enum DaemonRequest {
         commit_hash: String,
         llvm_version: String,
         target_triple: String,
+        #[serde(default)]
+        require_darwin_lld: bool,
     },
     CheckShadowNegative {
         coordinator_url: String,
@@ -451,14 +463,20 @@ pub enum DaemonRequest {
     },
     GetBaseSysroot {
         target_triple: String,
+        #[serde(default)]
+        min_macos_version: Option<String>,
     },
     BuildAugmentedSysroot {
         target_triple: String,
         external_search_dirs: Vec<PathBuf>,
+        #[serde(default)]
+        external_framework_search_dirs: Vec<PathBuf>,
         in_target_native_dirs: Vec<PathBuf>,
         libs: Vec<crate::client::sysroot::ExternalLibRequest>,
         allow_external_dylibs: bool,
         max_external_static_bytes: u64,
+        #[serde(default)]
+        min_macos_version: Option<String>,
     },
     CollectInTargetNativeStubs {
         dir: PathBuf,
@@ -3047,6 +3065,28 @@ impl DaemonState {
         }
     }
 
+    fn pin_base_sysroot_bytes(&self, bundle: &crate::client::sysroot::BaseSysrootBundle) {
+        let mut bytes_guard = self
+            .base_sysroot_bytes
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        bytes_guard.insert(bundle.digest.clone(), Arc::new(bundle.bytes.clone()));
+        if let (Some(meta_digest), Some(meta_bytes)) =
+            (bundle.metadata_digest.as_ref(), bundle.metadata_bytes.as_ref())
+        {
+            bytes_guard.insert(meta_digest.clone(), Arc::new(meta_bytes.clone()));
+        }
+    }
+
+    fn cache_augmented_blob_if_unpinned(&self, digest: String, bytes: Vec<u8>) {
+        if self.get_base_sysroot_bytes(&digest).is_none() {
+            self.in_memory_blobs
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(digest, Arc::new(bytes));
+        }
+    }
+
     async fn get_or_build_base_sysroot_data(
         &self,
         target_triple: &str,
@@ -3062,12 +3102,7 @@ impl DaemonState {
         .await;
         let cached = match built {
             Ok(Ok(data)) => {
-                let bytes = Arc::new(data.bundle.bytes.clone());
-                let mut bytes_guard = self
-                    .base_sysroot_bytes
-                    .write()
-                    .unwrap_or_else(|p| p.into_inner());
-                bytes_guard.insert(data.bundle.digest.clone(), bytes);
+                self.pin_base_sysroot_bytes(&data.bundle);
                 Some(Arc::new(data))
             }
             Ok(Err(err)) => {
@@ -3094,14 +3129,36 @@ impl DaemonState {
     async fn get_or_build_base_sysroot(
         &self,
         target_triple: &str,
+        min_macos_version: Option<&str>,
     ) -> Option<CachedBaseSysrootMeta> {
-        self.get_or_build_base_sysroot_data(target_triple)
-            .await
-            .map(|data| CachedBaseSysrootMeta {
-                digest: data.bundle.digest.clone(),
-                byte_len: data.bundle.byte_len,
-                metadata: data.bundle.metadata.clone(),
-            })
+        let base_data = self.get_or_build_base_sysroot_data(target_triple).await?;
+        if base_data.bundle.metadata.flavor == crate::client::sysroot::SysrootFlavor::Darwin
+            && min_macos_version.is_some()
+        {
+            let (metadata, meta_digest, meta_bytes) =
+                crate::client::sysroot::darwin::build_darwin_metadata_override(
+                    &base_data,
+                    min_macos_version,
+                )
+                .ok()?;
+            self.cache_augmented_blob_if_unpinned(meta_digest.clone(), meta_bytes);
+            return Some(CachedBaseSysrootMeta {
+                digest: base_data.bundle.digest.clone(),
+                byte_len: base_data.bundle.byte_len,
+                metadata,
+                metadata_digest: Some(meta_digest),
+                ext_digest: None,
+                ext_byte_len: None,
+            });
+        }
+        Some(CachedBaseSysrootMeta {
+            digest: base_data.bundle.digest.clone(),
+            byte_len: base_data.bundle.byte_len,
+            metadata: base_data.bundle.metadata.clone(),
+            metadata_digest: base_data.bundle.metadata_digest.clone(),
+            ext_digest: None,
+            ext_byte_len: None,
+        })
     }
 
     fn get_base_sysroot_bytes(&self, digest: &str) -> Option<Arc<Vec<u8>>> {
@@ -3350,15 +3407,14 @@ impl DaemonState {
 
     /// Spawns a single-flight background task that synthesizes and session-pinned
     /// pre-uploads the client's base `ClientVirtualSysroot` bundle when the target
-    /// cluster advertises `has_sysroot_lld_worker`.
+    /// cluster advertises `has_sysroot_lld_worker` (Linux) or `has_darwin_lld_worker` (macOS).
     fn spawn_sysroot_prewarm(
         state: Arc<Self>,
         coordinator_url: String,
         target_triple: String,
     ) {
-        if !cfg!(target_os = "linux")
-            || coordinator_url.is_empty()
-            || !target_triple.contains("-linux-gnu")
+        if coordinator_url.is_empty()
+            || !should_prewarm_sysroot_for_host(std::env::consts::OS, &target_triple)
         {
             return;
         }
@@ -3372,10 +3428,17 @@ impl DaemonState {
             }
         }
         tokio::spawn(async move {
+            let is_darwin = crate::worker::toolchain::is_darwin_target(&target_triple);
             let has_sysroot_lld = state
                 .resolve_cluster_host_snapshot(&coordinator_url)
                 .await
-                .is_some_and(|s| s.capabilities.has_sysroot_lld_worker);
+                .is_some_and(|s| {
+                    if is_darwin {
+                        s.capabilities.has_darwin_lld_worker
+                    } else {
+                        s.capabilities.has_sysroot_lld_worker
+                    }
+                });
             if !has_sysroot_lld {
                 state.clear_sysroot_prewarm_started(&coordinator_url, &target_triple);
                 return;
@@ -3385,8 +3448,15 @@ impl DaemonState {
                 state.clear_sysroot_prewarm_started(&coordinator_url, &target_triple);
                 return;
             };
-            let digest = base_data.bundle.digest.clone();
-            if state.is_remote_digest_known(&coordinator_url, &digest) {
+            let mut candidate_digests = vec![base_data.bundle.digest.clone()];
+            if let Some(ref meta_digest) = base_data.bundle.metadata_digest {
+                candidate_digests.push(meta_digest.clone());
+            }
+            let unchecked: Vec<String> = candidate_digests
+                .into_iter()
+                .filter(|d| !state.is_remote_digest_known(&coordinator_url, d))
+                .collect();
+            if unchecked.is_empty() {
                 return;
             }
 
@@ -3427,7 +3497,7 @@ impl DaemonState {
             let find_started = Instant::now();
             let missing = match cas_client
                 .find_missing_blobs(FindMissingBlobsRequest {
-                    digests: vec![digest.clone()],
+                    digests: unchecked.clone(),
                     crates_io_hints: Vec::new(),
                     session_id: session_id.clone(),
                 })
@@ -3456,7 +3526,7 @@ impl DaemonState {
             };
 
             if missing.is_empty() {
-                state.mark_remote_digests_known(&coordinator_url, [digest]);
+                state.mark_remote_digests_known(&coordinator_url, unchecked);
                 return;
             }
 
@@ -3475,7 +3545,7 @@ impl DaemonState {
             .await
             {
                 Ok(_) => {
-                    state.mark_remote_digests_known(&coordinator_url, [digest]);
+                    state.mark_remote_digests_known(&coordinator_url, unchecked);
                 }
                 Err(UploadError::Transport(status)) => {
                     state
@@ -3501,6 +3571,37 @@ impl DaemonState {
             }
         });
     }
+
+    fn maybe_auto_prewarm_sysroot(
+        state: &Arc<Self>,
+        coordinator_url: &str,
+        exec_req: &ExecuteRequest,
+    ) {
+        if !exec_req.omit_output_blobs {
+            return;
+        }
+        let Some(snap) = state.cached_usable_cluster_snapshot(coordinator_url) else {
+            return;
+        };
+        let linux_ok = exec_req.target_triple == exec_req.host_triple
+            && exec_req.client_glibc.is_some()
+            && snap.capabilities.has_sysroot_lld_worker;
+        let darwin_ok = cfg!(target_os = "macos")
+            && exec_req.target_triple == "aarch64-apple-darwin"
+            && snap.capabilities.has_darwin_lld_worker;
+        if linux_ok || darwin_ok {
+            DaemonState::spawn_sysroot_prewarm(
+                Arc::clone(state),
+                coordinator_url.to_string(),
+                exec_req.target_triple.clone(),
+            );
+        }
+    }
+}
+
+fn should_prewarm_sysroot_for_host(host_os: &str, target_triple: &str) -> bool {
+    (host_os == "linux" && target_triple.contains("-linux-gnu"))
+        || (host_os == "macos" && target_triple == "aarch64-apple-darwin")
 }
 
 struct ConnGuard {
@@ -4069,19 +4170,7 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                     return Ok(());
                 }
             };
-            if exec_req.omit_output_blobs
-                && exec_req.target_triple == exec_req.host_triple
-                && exec_req.client_glibc.is_some()
-                && state
-                    .cached_usable_cluster_snapshot(&coordinator_url)
-                    .is_some_and(|s| s.capabilities.has_sysroot_lld_worker)
-            {
-                DaemonState::spawn_sysroot_prewarm(
-                    Arc::clone(&state),
-                    coordinator_url.clone(),
-                    exec_req.target_triple.clone(),
-                );
-            }
+            DaemonState::maybe_auto_prewarm_sysroot(&state, &coordinator_url, &exec_req);
             let best_speed =
                 state.cached_best_eligible_worker_speed(&coordinator_url, &exec_req, None, false);
             let estimated_duration_ms = crate_time_key
@@ -4337,19 +4426,7 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                     return Ok(());
                 }
             };
-            if exec_req.omit_output_blobs
-                && exec_req.target_triple == exec_req.host_triple
-                && exec_req.client_glibc.is_some()
-                && state
-                    .cached_usable_cluster_snapshot(&coordinator_url)
-                    .is_some_and(|s| s.capabilities.has_sysroot_lld_worker)
-            {
-                DaemonState::spawn_sysroot_prewarm(
-                    Arc::clone(&state),
-                    coordinator_url.clone(),
-                    exec_req.target_triple.clone(),
-                );
-            }
+            DaemonState::maybe_auto_prewarm_sysroot(&state, &coordinator_url, &exec_req);
             let best_speed = state.cached_best_eligible_worker_speed(
                 &coordinator_url,
                 &exec_req,
@@ -4577,17 +4654,19 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
             commit_hash,
             llvm_version,
             target_triple,
+            require_darwin_lld,
         } => {
             let (worker_host_triple, min_native_linking_glibc, probe_unavailable) = match state
                 .resolve_cluster_host_snapshot(&coordinator_url)
                 .await
             {
-                Some(snap) => match crate::client::shadow::select_shadow_worker_host(
+                Some(snap) => match crate::client::shadow::select_shadow_worker_host_for_link(
                     &snap.workers,
                     &rustc_release,
                     &commit_hash,
                     &llvm_version,
                     &target_triple,
+                    require_darwin_lld,
                 ) {
                     Some(sel) => (
                         Some(sel.worker_host_triple),
@@ -4712,18 +4791,25 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
             }
         }
 
-        DaemonRequest::GetBaseSysroot { target_triple } => {
-            let result = state.get_or_build_base_sysroot(&target_triple).await;
+        DaemonRequest::GetBaseSysroot {
+            target_triple,
+            min_macos_version,
+        } => {
+            let result = state
+                .get_or_build_base_sysroot(&target_triple, min_macos_version.as_deref())
+                .await;
             write_json_frame(&mut write_half, &DaemonResponse::BaseSysroot { result }).await?;
         }
 
         DaemonRequest::BuildAugmentedSysroot {
             target_triple,
             external_search_dirs,
+            external_framework_search_dirs,
             in_target_native_dirs,
             libs,
             allow_external_dylibs,
             max_external_static_bytes,
+            min_macos_version,
         } => {
             let result = match state.get_or_build_base_sysroot_data(&target_triple).await {
                 None => Err("client base sysroot unavailable".to_string()),
@@ -4732,12 +4818,12 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                     match tokio::task::spawn_blocking(move || {
                         let req = crate::client::sysroot::AugmentedSysrootRequest {
                             external_search_dirs: &external_search_dirs,
-                            external_framework_search_dirs: &[],
+                            external_framework_search_dirs: &external_framework_search_dirs,
                             in_target_native_dirs: &in_target_native_dirs,
                             libs: &libs,
                             allow_external_dylibs,
                             max_external_static_bytes,
-                            min_macos_version: None,
+                            min_macos_version: min_macos_version.as_deref(),
                         };
                         let mut guard = stub_cache.lock().unwrap_or_else(|p| p.into_inner());
                         crate::client::sysroot::build_augmented_sysroot(
@@ -4750,17 +4836,27 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                     .await
                     {
                         Ok(Ok(bundle)) => {
-                            if state.get_base_sysroot_bytes(&bundle.digest).is_none() {
-                                let mut blobs = state
-                                    .in_memory_blobs
-                                    .write()
-                                    .unwrap_or_else(|p| p.into_inner());
-                                blobs.insert(bundle.digest.clone(), Arc::new(bundle.bytes));
+                            state.cache_augmented_blob_if_unpinned(
+                                bundle.digest.clone(),
+                                bundle.bytes,
+                            );
+                            if let (Some(md), Some(mb)) =
+                                (bundle.metadata_digest.as_ref(), bundle.metadata_bytes)
+                            {
+                                state.cache_augmented_blob_if_unpinned(md.clone(), mb);
+                            }
+                            if let (Some(ed), Some(eb)) =
+                                (bundle.ext_digest.as_ref(), bundle.ext_bytes)
+                            {
+                                state.cache_augmented_blob_if_unpinned(ed.clone(), eb);
                             }
                             Ok(CachedBaseSysrootMeta {
                                 digest: bundle.digest,
                                 byte_len: bundle.byte_len,
                                 metadata: bundle.metadata,
+                                metadata_digest: bundle.metadata_digest,
+                                ext_digest: bundle.ext_digest,
+                                ext_byte_len: bundle.ext_byte_len,
                             })
                         }
                         Ok(Err(msg)) => Err(msg),
@@ -9879,6 +9975,26 @@ impl DaemonClient {
         llvm_version: &str,
         target_triple: &str,
     ) -> anyhow::Result<Option<crate::client::shadow::ShadowHostSelection>> {
+        self.resolve_shadow_host_for_link(
+            coordinator_url,
+            rustc_release,
+            commit_hash,
+            llvm_version,
+            target_triple,
+            false,
+        )
+        .await
+    }
+
+    pub async fn resolve_shadow_host_for_link(
+        &self,
+        coordinator_url: &str,
+        rustc_release: &str,
+        commit_hash: &str,
+        llvm_version: &str,
+        target_triple: &str,
+        require_darwin_lld: bool,
+    ) -> anyhow::Result<Option<crate::client::shadow::ShadowHostSelection>> {
         let mut stream = UnixStream::connect(&self.socket_path)
             .await
             .with_context(|| {
@@ -9895,6 +10011,7 @@ impl DaemonClient {
                 commit_hash: commit_hash.to_string(),
                 llvm_version: llvm_version.to_string(),
                 target_triple: target_triple.to_string(),
+                require_darwin_lld,
             },
         )
         .await?;
@@ -10185,6 +10302,15 @@ impl DaemonClient {
         &self,
         target_triple: &str,
     ) -> anyhow::Result<Option<CachedBaseSysrootMeta>> {
+        self.get_base_sysroot_with_options(target_triple, None)
+            .await
+    }
+
+    pub async fn get_base_sysroot_with_options(
+        &self,
+        target_triple: &str,
+        min_macos_version: Option<String>,
+    ) -> anyhow::Result<Option<CachedBaseSysrootMeta>> {
         let mut stream = UnixStream::connect(&self.socket_path)
             .await
             .with_context(|| {
@@ -10197,6 +10323,7 @@ impl DaemonClient {
             &mut stream,
             &DaemonRequest::GetBaseSysroot {
                 target_triple: target_triple.to_string(),
+                min_macos_version,
             },
         )
         .await?;
@@ -10217,6 +10344,31 @@ impl DaemonClient {
         allow_external_dylibs: bool,
         max_external_static_bytes: u64,
     ) -> anyhow::Result<Result<CachedBaseSysrootMeta, String>> {
+        self.build_augmented_sysroot_with_options(
+            target_triple,
+            external_search_dirs,
+            Vec::new(),
+            in_target_native_dirs,
+            libs,
+            allow_external_dylibs,
+            max_external_static_bytes,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn build_augmented_sysroot_with_options(
+        &self,
+        target_triple: &str,
+        external_search_dirs: Vec<PathBuf>,
+        external_framework_search_dirs: Vec<PathBuf>,
+        in_target_native_dirs: Vec<PathBuf>,
+        libs: Vec<crate::client::sysroot::ExternalLibRequest>,
+        allow_external_dylibs: bool,
+        max_external_static_bytes: u64,
+        min_macos_version: Option<String>,
+    ) -> anyhow::Result<Result<CachedBaseSysrootMeta, String>> {
         let mut stream = UnixStream::connect(&self.socket_path)
             .await
             .with_context(|| {
@@ -10230,10 +10382,12 @@ impl DaemonClient {
             &DaemonRequest::BuildAugmentedSysroot {
                 target_triple: target_triple.to_string(),
                 external_search_dirs,
+                external_framework_search_dirs,
                 in_target_native_dirs,
                 libs,
                 allow_external_dylibs,
                 max_external_static_bytes,
+                min_macos_version,
             },
         )
         .await?;
@@ -24505,6 +24659,390 @@ esac
             .expect("known capabilities");
         assert!(roundtrip_caps.has_darwin_lld_worker);
         assert!(!roundtrip_caps.has_sysroot_lld_worker);
+
+        accept_task.abort();
+        server_task.abort();
+    }
+
+    #[test]
+    fn daemon_darwin_should_prewarm_sysroot_for_host_gates_os_and_target() {
+        assert!(should_prewarm_sysroot_for_host(
+            "linux",
+            "x86_64-unknown-linux-gnu"
+        ));
+        assert!(!should_prewarm_sysroot_for_host(
+            "linux",
+            "aarch64-apple-darwin"
+        ));
+        assert!(should_prewarm_sysroot_for_host(
+            "macos",
+            "aarch64-apple-darwin"
+        ));
+        assert!(!should_prewarm_sysroot_for_host(
+            "macos",
+            "x86_64-apple-darwin"
+        ));
+        assert!(!should_prewarm_sysroot_for_host(
+            "macos",
+            "x86_64-unknown-linux-gnu"
+        ));
+    }
+
+    #[tokio::test]
+    async fn daemon_darwin_two_mount_sysroot_rpc_caches_metadata_and_ext_blobs() {
+        use crate::client::sysroot::{
+            ExternalLibKind, ExternalLibRequest, SysrootFlavor, darwin,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let sdk_dir = dir.path().join("MacOSX.sdk");
+        std::fs::create_dir_all(sdk_dir.join("usr/lib")).unwrap();
+        std::fs::write(
+            sdk_dir.join("usr/lib/libSystem.tbd"),
+            b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\n...\n",
+        )
+        .unwrap();
+        let cf_dir = sdk_dir.join("System/Library/Frameworks/CoreFoundation.framework");
+        std::fs::create_dir_all(&cf_dir).unwrap();
+        std::fs::write(
+            cf_dir.join("CoreFoundation.tbd"),
+            b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: '/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation'\n...\n",
+        )
+        .unwrap();
+
+        let base_data = darwin::build_darwin_base_sysroot_from_sdk_dir(
+            &sdk_dir,
+            "14.5",
+            "13.0",
+            "aarch64-apple-darwin",
+        )
+        .expect("build synthetic Darwin base sysroot");
+        let base_digest = base_data.bundle.digest.clone();
+        let base_meta_digest = base_data
+            .bundle
+            .metadata_digest
+            .clone()
+            .expect("Darwin metadata_digest");
+
+        let state = make_daemon_state_for_test(dir.path());
+        state.pin_base_sysroot_bytes(&base_data.bundle);
+        state
+            .base_sysroots
+            .lock()
+            .await
+            .insert("aarch64-apple-darwin".to_string(), Some(Arc::new(base_data)));
+
+        let sock_path = dir.path().join("daemon.sock");
+        let uds_listener = UnixListener::bind(&sock_path).unwrap();
+        let accept_state = Arc::clone(&state);
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = uds_listener.accept().await else {
+                    break;
+                };
+                let conn_state = Arc::clone(&accept_state);
+                tokio::spawn(async move {
+                    let _ = handle_connection(conn_state, stream).await;
+                });
+            }
+        });
+        let client = DaemonClient::for_socket(&sock_path);
+
+        // 1. Default GetBaseSysroot returns pinned sdk + base metadata.json.
+        let base_meta = client
+            .get_base_sysroot_with_options("aarch64-apple-darwin", None)
+            .await
+            .unwrap()
+            .expect("base Darwin sysroot meta");
+        assert_eq!(base_meta.digest, base_digest);
+        assert_eq!(base_meta.metadata.flavor, SysrootFlavor::Darwin);
+        assert_eq!(base_meta.metadata.min_macos_version.as_deref(), Some("13.0"));
+        assert_eq!(
+            base_meta.metadata_digest.as_deref(),
+            Some(base_meta_digest.as_str())
+        );
+        assert!(base_meta.ext_digest.is_none());
+        assert!(state.get_base_sysroot_bytes(&base_digest).is_some());
+        assert!(state.get_base_sysroot_bytes(&base_meta_digest).is_some());
+
+        // 2. Overridden min_macos_version = "14.0" caches updated metadata.json without copying sdk.
+        let override_meta = client
+            .get_base_sysroot_with_options("aarch64-apple-darwin", Some("14.0".to_string()))
+            .await
+            .unwrap()
+            .expect("overridden Darwin sysroot meta");
+        assert_eq!(override_meta.digest, base_digest);
+        assert_eq!(
+            override_meta.metadata.min_macos_version.as_deref(),
+            Some("14.0")
+        );
+        let override_meta_digest = override_meta
+            .metadata_digest
+            .as_ref()
+            .expect("overridden metadata_digest");
+        assert_ne!(override_meta_digest, &base_meta_digest);
+        assert!(state.get_base_sysroot_bytes(&base_digest).is_some());
+        assert!(
+            state
+                .in_memory_blobs
+                .read()
+                .unwrap()
+                .get(&base_digest)
+                .is_none()
+        );
+        assert!(
+            state
+                .get_in_memory_blob_bytes(override_meta_digest)
+                .is_some()
+        );
+
+        // 3. Invalid min_macos_version = "10.15" fails validation -> None.
+        assert_eq!(
+            client
+                .get_base_sysroot_with_options("aarch64-apple-darwin", Some("10.15".to_string()))
+                .await
+                .unwrap(),
+            None
+        );
+
+        // 4. BuildAugmentedSysroot with external .a and .framework caches sysroot/ext & metadata.json.
+        let ext_dir = dir.path().join("ext");
+        let fw_dir = dir.path().join("fw");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::create_dir_all(fw_dir.join("MyExt.framework")).unwrap();
+        std::fs::write(ext_dir.join("libstat.a"), b"!<arch>\n0123456789abcdef").unwrap();
+        std::fs::write(
+            fw_dir.join("MyExt.framework/MyExt.tbd"),
+            b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: '@rpath/MyExt.framework/MyExt'\n...\n",
+        )
+        .unwrap();
+
+        let aug_meta = client
+            .build_augmented_sysroot_with_options(
+                "aarch64-apple-darwin",
+                vec![ext_dir],
+                vec![fw_dir],
+                vec![],
+                vec![
+                    ExternalLibRequest {
+                        kind: ExternalLibKind::Static,
+                        name: "stat".to_string(),
+                        verbatim: false,
+                    },
+                    ExternalLibRequest {
+                        kind: ExternalLibKind::Framework,
+                        name: "MyExt".to_string(),
+                        verbatim: false,
+                    },
+                ],
+                true,
+                1024 * 1024,
+                Some("14.0".to_string()),
+            )
+            .await
+            .unwrap()
+            .expect("Darwin augmented sysroot");
+        assert_eq!(aug_meta.digest, base_digest);
+        assert_eq!(aug_meta.metadata.min_macos_version.as_deref(), Some("14.0"));
+        assert_eq!(aug_meta.metadata.ext_dirs, vec!["ext/0".to_string()]);
+        assert_eq!(
+            aug_meta.metadata.framework_dirs,
+            vec!["ext/frameworks/0".to_string()]
+        );
+        let aug_meta_digest = aug_meta
+            .metadata_digest
+            .as_ref()
+            .expect("augmented metadata_digest");
+        let aug_ext_digest = aug_meta
+            .ext_digest
+            .as_ref()
+            .expect("augmented ext_digest");
+        let aug_ext_byte_len = aug_meta.ext_byte_len.expect("augmented ext_byte_len");
+        assert!(state.get_base_sysroot_bytes(&base_digest).is_some());
+        assert!(state.get_in_memory_blob_bytes(aug_meta_digest).is_some());
+        let ext_bytes = state
+            .get_in_memory_blob_bytes(aug_ext_digest)
+            .expect("sysroot/ext cached in in_memory_blobs");
+        assert_eq!(ext_bytes.len() as u64, aug_ext_byte_len);
+
+        accept_task.abort();
+    }
+
+    #[tokio::test]
+    async fn daemon_resolve_shadow_host_for_link_honors_require_darwin_lld() {
+        use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
+        use crate::proto::{
+            ClusterStatus, ExecuteEvent, ExecuteShardsEvent, ExecuteShardsRequest,
+            GetActionResultRequest, GetActionResultResponse, GetClusterStatusRequest,
+            GlibcVersion, ToolchainInfo, WorkerSummary,
+        };
+        use tonic::transport::Server;
+
+        struct DarwinShadowMockExec;
+
+        #[tonic::async_trait]
+        impl ExecutionService for DarwinShadowMockExec {
+            type ExecuteStream =
+                tokio_stream::wrappers::ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
+            async fn execute(
+                &self,
+                _req: tonic::Request<ExecuteRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type ExecuteShardsStream =
+                tokio_stream::wrappers::ReceiverStream<Result<ExecuteShardsEvent, tonic::Status>>;
+            async fn execute_shards(
+                &self,
+                _req: tonic::Request<ExecuteShardsRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteShardsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn get_cluster_status(
+                &self,
+                _req: tonic::Request<GetClusterStatusRequest>,
+            ) -> Result<tonic::Response<ClusterStatus>, tonic::Status> {
+                let make_tc = |host: &str, darwin_lld: bool| ToolchainInfo {
+                    rustc_release: "1.99.1".to_string(),
+                    commit_hash: "abc123".to_string(),
+                    commit_date: "2026-10-01".to_string(),
+                    host_triple: host.to_string(),
+                    llvm_version: "22.1".to_string(),
+                    target_triples: vec![host.to_string(), "aarch64-apple-darwin".to_string()],
+                    cgu_sharding_supported: false,
+                    supports_sysroot_lld_linking: true,
+                    bitcode_sharding_supported: false,
+                    llvm_targets: Vec::new(),
+                    parallel_frontend_supported: false,
+                    cranelift_supported: false,
+                    supports_darwin_lld_linking: darwin_lld,
+                };
+                let make_w = |id: &str, host: &str, minor: u32, darwin_lld: bool| WorkerSummary {
+                    worker_id: id.to_string(),
+                    cpu_cores: 8,
+                    max_concurrent_jobs: 8,
+                    active_jobs: 0,
+                    toolchains: vec![make_tc(host, darwin_lld)],
+                    glibc_version: Some(GlibcVersion { major: 2, minor }),
+                    speed_score: 5.0,
+                    auto_install_toolchains: false,
+                    last_heartbeat_ms_ago: 0,
+                    rtt_ms: 1.0,
+                    supports_tree_bundles: true,
+                    supports_native_linking: true,
+                    supports_manifest_dir_mount: false,
+                    supports_workspace_layout: false,
+                };
+                Ok(tonic::Response::new(ClusterStatus {
+                    workers: vec![
+                        make_w("w-x86-no-darwin-lld", "x86_64-unknown-linux-gnu", 35, false),
+                        make_w("w-arm-darwin-lld", "aarch64-unknown-linux-gnu", 31, true),
+                    ],
+                    cluster_cores: 16,
+                    total_active_jobs: 0,
+                    cas_blob_count: 0,
+                    cas_total_bytes: 0,
+                    action_cache_entries: 0,
+                    action_cache_hits: 0,
+                    action_cache_misses: 0,
+                    supports_crates_io_fetch: true,
+                }))
+            }
+
+            async fn get_action_result(
+                &self,
+                _req: tonic::Request<GetActionResultRequest>,
+            ) -> Result<tonic::Response<GetActionResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn prepare_action(
+                &self,
+                _request: tonic::Request<crate::proto::PrepareActionRequest>,
+            ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn get_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::GetCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::GetCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn put_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::PutCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::PutCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let server_task = tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(ExecutionServiceServer::new(DarwinShadowMockExec))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("daemon.sock");
+        let uds_listener = UnixListener::bind(&sock_path).unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+        let accept_state = Arc::clone(&state);
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = uds_listener.accept().await else {
+                    break;
+                };
+                let conn_state = Arc::clone(&accept_state);
+                tokio::spawn(async move {
+                    let _ = handle_connection(conn_state, stream).await;
+                });
+            }
+        });
+        let client = DaemonClient::for_socket(&sock_path);
+
+        let without_darwin_lld = client
+            .resolve_shadow_host_for_link(
+                &coord_url,
+                "1.99.1",
+                "abc123",
+                "22.1",
+                "aarch64-apple-darwin",
+                false,
+            )
+            .await
+            .unwrap()
+            .expect("x86_64 selected when require_darwin_lld = false");
+        assert_eq!(
+            without_darwin_lld.worker_host_triple,
+            "x86_64-unknown-linux-gnu"
+        );
+        assert_eq!(without_darwin_lld.min_native_linking_glibc, (2, 35));
+
+        let with_darwin_lld = client
+            .resolve_shadow_host_for_link(
+                &coord_url,
+                "1.99.1",
+                "abc123",
+                "22.1",
+                "aarch64-apple-darwin",
+                true,
+            )
+            .await
+            .unwrap()
+            .expect("aarch64 selected when require_darwin_lld = true");
+        assert_eq!(
+            with_darwin_lld.worker_host_triple,
+            "aarch64-unknown-linux-gnu"
+        );
+        assert_eq!(with_darwin_lld.min_native_linking_glibc, (2, 31));
 
         accept_task.abort();
         server_task.abort();

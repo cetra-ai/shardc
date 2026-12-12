@@ -38,14 +38,17 @@ pub struct ShadowSubstitutionEntry {
 }
 
 /// Selects a Linux worker host triple and minimum glibc version capable of shadow-compiling
-/// proc-macros for `rustc_release`/`commit_hash`/`llvm_version` and cross-compiling for
-/// `target_triple`. Prefers `x86_64-unknown-linux-gnu` over `aarch64-unknown-linux-gnu`.
-pub fn select_shadow_worker_host(
+/// proc-macros and cross-compiling for `target_triple`. When `require_darwin_lld` is true,
+/// restricts eligible workers to toolchains that ALSO advertise `supports_darwin_lld_linking`
+/// (used when a Darwin `bin`/`--test` crate both uses proc-macros and links remotely).
+/// Prefers `x86_64-unknown-linux-gnu` over `aarch64-unknown-linux-gnu`.
+pub fn select_shadow_worker_host_for_link(
     workers: &[WorkerSummary],
     rustc_release: &str,
     commit_hash: &str,
     llvm_version: &str,
     target_triple: &str,
+    require_darwin_lld: bool,
 ) -> Option<ShadowHostSelection> {
     if commit_hash.is_empty() || commit_hash == "unknown" {
         return None;
@@ -68,6 +71,9 @@ pub fn select_shadow_worker_host(
                 || tc.commit_hash != commit_hash
                 || tc.llvm_version != llvm_version
             {
+                continue;
+            }
+            if require_darwin_lld && !tc.supports_darwin_lld_linking {
                 continue;
             }
             let Some(&supported_triple) = SUPPORTED_SHADOW_WORKER_TRIPLES
@@ -99,6 +105,26 @@ pub fn select_shadow_worker_host(
     }
 
     None
+}
+
+/// Selects a Linux worker host triple and minimum glibc version capable of shadow-compiling
+/// proc-macros for `rustc_release`/`commit_hash`/`llvm_version` and cross-compiling for
+/// `target_triple`. Prefers `x86_64-unknown-linux-gnu` over `aarch64-unknown-linux-gnu`.
+pub fn select_shadow_worker_host(
+    workers: &[WorkerSummary],
+    rustc_release: &str,
+    commit_hash: &str,
+    llvm_version: &str,
+    target_triple: &str,
+) -> Option<ShadowHostSelection> {
+    select_shadow_worker_host_for_link(
+        workers,
+        rustc_release,
+        commit_hash,
+        llvm_version,
+        target_triple,
+        false,
+    )
 }
 
 fn has_darwin_cfg_token(val: &str) -> bool {
@@ -1367,6 +1393,71 @@ mod tests {
         );
         assert_eq!(
             select_shadow_worker_host(&workers, "1.99.0", "", "22.1", "aarch64-apple-darwin"),
+            None
+        );
+    }
+
+    #[test]
+    fn select_shadow_worker_host_for_link_filters_on_darwin_lld_capability() {
+        let mut tc_arm = make_toolchain(
+            "aarch64-unknown-linux-gnu",
+            &["aarch64-unknown-linux-gnu", "aarch64-apple-darwin"],
+            "1.99.0",
+            "abc123",
+            "22.1",
+        );
+        tc_arm.supports_darwin_lld_linking = true;
+        let tc_x86 = make_toolchain(
+            "x86_64-unknown-linux-gnu",
+            &["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"],
+            "1.99.0",
+            "abc123",
+            "22.1",
+        );
+        let workers = vec![
+            make_worker("w-x86-no-darwin-lld", 8, true, true, Some((2, 35)), vec![tc_x86.clone()]),
+            make_worker("w-arm-darwin-lld", 8, true, true, Some((2, 31)), vec![tc_arm]),
+        ];
+
+        assert_eq!(
+            select_shadow_worker_host_for_link(
+                &workers,
+                "1.99.0",
+                "abc123",
+                "22.1",
+                "aarch64-apple-darwin",
+                false,
+            ),
+            Some(ShadowHostSelection {
+                worker_host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                min_native_linking_glibc: (2, 35),
+            })
+        );
+        assert_eq!(
+            select_shadow_worker_host_for_link(
+                &workers,
+                "1.99.0",
+                "abc123",
+                "22.1",
+                "aarch64-apple-darwin",
+                true,
+            ),
+            Some(ShadowHostSelection {
+                worker_host_triple: "aarch64-unknown-linux-gnu".to_string(),
+                min_native_linking_glibc: (2, 31),
+            })
+        );
+
+        let no_darwin_lld = vec![workers[0].clone()];
+        assert_eq!(
+            select_shadow_worker_host_for_link(
+                &no_darwin_lld,
+                "1.99.0",
+                "abc123",
+                "22.1",
+                "aarch64-apple-darwin",
+                true,
+            ),
             None
         );
     }

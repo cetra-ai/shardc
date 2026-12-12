@@ -908,25 +908,40 @@ fn resolve_effective_target(
         .or_else(|| host_triple.map(str::to_string))
 }
 
+fn prewarm_target_for_cargo_on_host(
+    host_os: &str,
+    bwob_enabled: bool,
+    cargo_args: &[String],
+    client_env: &HashMap<String, String>,
+    host_triple: Option<&str>,
+) -> Option<String> {
+    if !bwob_enabled || is_non_project_cargo_invocation(cargo_args) {
+        return None;
+    }
+    let host = host_triple?;
+    let effective = resolve_effective_target(cargo_args, client_env, Some(host))?;
+    match host_os {
+        "linux" if effective == host && effective.contains("-linux-gnu") => Some(effective),
+        "macos" if effective == "aarch64-apple-darwin" && host == "aarch64-apple-darwin" => {
+            Some(effective)
+        }
+        _ => None,
+    }
+}
+
 fn prewarm_target_for_cargo(
     bwob_enabled: bool,
     cargo_args: &[String],
     client_env: &HashMap<String, String>,
     host_triple: Option<&str>,
 ) -> Option<String> {
-    if !cfg!(target_os = "linux")
-        || !bwob_enabled
-        || is_non_project_cargo_invocation(cargo_args)
-    {
-        return None;
-    }
-    let host = host_triple?;
-    let effective = resolve_effective_target(cargo_args, client_env, Some(host))?;
-    if effective == host && effective.contains("-linux-gnu") {
-        Some(effective)
-    } else {
-        None
-    }
+    prewarm_target_for_cargo_on_host(
+        std::env::consts::OS,
+        bwob_enabled,
+        cargo_args,
+        client_env,
+        host_triple,
+    )
 }
 
 fn resolve_trace_file_for_cargo(trace_file: Option<&Path>, cwd: &Path) -> Option<PathBuf> {
@@ -1867,12 +1882,83 @@ mod tests {
             prewarm_target_for_cargo(true, &vec_args(&["build"]), &cross_env, Some(host)),
             None
         );
+        let expected_darwin = if cfg!(target_os = "macos") {
+            Some("aarch64-apple-darwin".to_string())
+        } else {
+            None
+        };
         assert_eq!(
             prewarm_target_for_cargo(
                 true,
                 &vec_args(&["build"]),
                 &empty_env,
                 Some("aarch64-apple-darwin")
+            ),
+            expected_darwin
+        );
+    }
+
+    #[test]
+    fn prewarm_target_for_cargo_on_host_supports_apple_silicon_macos() {
+        let empty_env = HashMap::new();
+        let arm_mac = "aarch64-apple-darwin";
+        assert_eq!(
+            prewarm_target_for_cargo_on_host(
+                "macos",
+                true,
+                &vec_args(&["build", "--release"]),
+                &empty_env,
+                Some(arm_mac),
+            ),
+            Some(arm_mac.to_string())
+        );
+        assert_eq!(
+            prewarm_target_for_cargo_on_host(
+                "macos",
+                true,
+                &vec_args(&["check"]),
+                &empty_env,
+                Some(arm_mac),
+            ),
+            Some(arm_mac.to_string())
+        );
+        assert_eq!(
+            prewarm_target_for_cargo_on_host(
+                "macos",
+                true,
+                &vec_args(&["--version"]),
+                &empty_env,
+                Some(arm_mac),
+            ),
+            None
+        );
+        assert_eq!(
+            prewarm_target_for_cargo_on_host(
+                "macos",
+                false,
+                &vec_args(&["build", "--release"]),
+                &empty_env,
+                Some(arm_mac),
+            ),
+            None
+        );
+        assert_eq!(
+            prewarm_target_for_cargo_on_host(
+                "macos",
+                true,
+                &vec_args(&["build", "--target", "x86_64-unknown-linux-gnu"]),
+                &empty_env,
+                Some(arm_mac),
+            ),
+            None
+        );
+        assert_eq!(
+            prewarm_target_for_cargo_on_host(
+                "macos",
+                true,
+                &vec_args(&["build"]),
+                &empty_env,
+                Some("x86_64-apple-darwin"),
             ),
             None
         );

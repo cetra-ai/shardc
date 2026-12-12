@@ -68,6 +68,8 @@ pub struct ClassifiedRemote {
     pub requires_external_native_linking: bool,
     /// True iff user supplied a `--remap-path-prefix` whose source matched `manifest_dir`.
     pub has_user_src_remap: bool,
+    /// True when `-g` or `-C debuginfo=<non-zero>` is active (last flag wins).
+    pub debuginfo_enabled: bool,
     pub normalized_args: Vec<String>,
 }
 
@@ -532,6 +534,24 @@ fn maybe_update_split_debuginfo(val: &str, split_debuginfo: &mut Option<String>)
     }
 }
 
+/// Parses `-C debuginfo[=<val>]` (and underscore/hyphen spellings `debug_info` / `debug-info`):
+/// bare `debuginfo` enables it; `"0"` or `"none"` disables it; any other level (`"1"`, `"2"`,
+/// `"limited"`, `"full"`, `"line-tables-only"`, `"line-directives-only"`) enables it.
+/// Last flag wins.
+fn maybe_update_debuginfo(val: &str, debuginfo_enabled: &mut bool) {
+    let (raw_key, opt_rhs) = match val.split_once('=') {
+        Some((k, v)) => (k, Some(v)),
+        None => (val, None),
+    };
+    if !matches!(raw_key.replace('_', "-").as_str(), "debuginfo" | "debug-info") {
+        return;
+    }
+    *debuginfo_enabled = match opt_rhs {
+        None => true,
+        Some(v) => !matches!(v.to_ascii_lowercase().as_str(), "0" | "none"),
+    };
+}
+
 fn is_cgu_off_value(v: &str) -> bool {
     matches!(v.to_ascii_lowercase().as_str(), "off" | "false" | "no" | "n")
 }
@@ -944,6 +964,7 @@ pub fn classify_rustc_args_for_host(
     let mut crate_name: Option<String> = None;
     let mut opt_level = "0".to_string();
     let mut split_debuginfo: Option<String> = None;
+    let mut debuginfo_enabled = false;
     let mut saw_out_dir = false;
     let mut has_user_src_remap = false;
     let mut is_test_crate = false;
@@ -1185,6 +1206,7 @@ pub fn classify_rustc_args_for_host(
             }
             maybe_update_opt_level(val, &mut opt_level);
             maybe_update_split_debuginfo(val, &mut split_debuginfo);
+            maybe_update_debuginfo(val, &mut debuginfo_enabled);
             update_cgu_codegen_flags(
                 val,
                 &mut explicit_lto,
@@ -1218,6 +1240,7 @@ pub fn classify_rustc_args_for_host(
             }
             maybe_update_opt_level(val, &mut opt_level);
             maybe_update_split_debuginfo(val, &mut split_debuginfo);
+            maybe_update_debuginfo(val, &mut debuginfo_enabled);
             update_cgu_codegen_flags(
                 val,
                 &mut explicit_lto,
@@ -1248,6 +1271,7 @@ pub fn classify_rustc_args_for_host(
             }
             maybe_update_opt_level(val, &mut opt_level);
             maybe_update_split_debuginfo(val, &mut split_debuginfo);
+            maybe_update_debuginfo(val, &mut debuginfo_enabled);
             update_cgu_codegen_flags(
                 val,
                 &mut explicit_lto,
@@ -1657,6 +1681,8 @@ pub fn classify_rustc_args_for_host(
         if arg.starts_with('-') {
             if arg == "-O" {
                 opt_level = "2".to_string();
+            } else if arg == "-g" {
+                debuginfo_enabled = true;
             }
             normalized_args.push(arg.clone());
             i += 1;
@@ -1753,6 +1779,7 @@ pub fn classify_rustc_args_for_host(
             external_framework_search_dirs,
             requires_external_native_linking: false,
             has_user_src_remap,
+            debuginfo_enabled,
             normalized_args,
         });
     }
@@ -1809,6 +1836,7 @@ pub fn classify_rustc_args_for_host(
             external_framework_search_dirs,
             requires_external_native_linking: false,
             has_user_src_remap,
+            debuginfo_enabled,
             normalized_args,
         });
     }
@@ -1961,6 +1989,7 @@ pub fn classify_rustc_args_for_host(
                 external_framework_search_dirs: Vec::new(),
                 requires_external_native_linking: false,
                 has_user_src_remap,
+                debuginfo_enabled,
                 normalized_args: filtered_args,
             },
             dag_ctx: shard_dag_ctx,
@@ -2040,6 +2069,7 @@ pub fn classify_rustc_args_for_host(
             external_framework_search_dirs,
             requires_external_native_linking,
             has_user_src_remap,
+            debuginfo_enabled,
             normalized_args,
         };
 
@@ -4651,5 +4681,47 @@ mod tests {
             }
             other => panic!("expected RemoteEligible for rlib with framework, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn classify_parses_debuginfo_enabled_last_flag_wins() {
+        let dir = TempDir::new().unwrap();
+        let cwd = dir.path();
+        fs::write(cwd.join("main.rs"), "fn main() {}\n").unwrap();
+
+        let assert_debuginfo = |extra: &[&str], expected: bool| {
+            let mut args = s(&["--crate-name", "app", "--crate-type", "bin"]);
+            args.extend(extra.iter().map(|v| (*v).to_string()));
+            args.push("main.rs".to_string());
+            match classify_rustc_args(&args, cwd, Some(cwd), None, None, &[]) {
+                Classification::RemoteLinkable {
+                    remote,
+                    shardable_fallback,
+                    ..
+                } => {
+                    assert_eq!(
+                        remote.debuginfo_enabled, expected,
+                        "args {extra:?} remote.debuginfo_enabled"
+                    );
+                    if let Some(fb) = shardable_fallback {
+                        assert_eq!(
+                            fb.remote_shard.debuginfo_enabled, expected,
+                            "args {extra:?} shardable_fallback.debuginfo_enabled"
+                        );
+                    }
+                }
+                other => panic!("expected RemoteLinkable for {extra:?}, got {other:?}"),
+            }
+        };
+
+        assert_debuginfo(&[], false);
+        assert_debuginfo(&["-g"], true);
+        assert_debuginfo(&["-C", "debuginfo=2"], true);
+        assert_debuginfo(&["--codegen=debuginfo=limited"], true);
+        assert_debuginfo(&["-Cdebug_info=full"], true);
+        assert_debuginfo(&["-C", "debuginfo"], true);
+        assert_debuginfo(&["-g", "-C", "debuginfo=0"], false);
+        assert_debuginfo(&["-C", "debuginfo=2", "-C", "debuginfo=none"], false);
+        assert_debuginfo(&["-C", "debuginfo=0", "-g"], true);
     }
 }

@@ -11720,6 +11720,7 @@ mod tests {
             external_framework_search_dirs: Vec::new(),
             requires_external_native_linking: false,
             has_user_src_remap: false,
+            debuginfo_enabled: false,
             normalized_args: Vec::new(),
         };
 
@@ -13881,6 +13882,7 @@ mod tests {
             external_framework_search_dirs: Vec::new(),
             requires_external_native_linking: false,
             has_user_src_remap: false,
+            debuginfo_enabled: false,
             normalized_args: Vec::new(),
         };
         let pm_classified = ClassifiedRemote {
