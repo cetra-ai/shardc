@@ -17,7 +17,7 @@ use crate::action_key::compute_action_key;
 use crate::cas::{CasStore, decode_inline_blob, decompress_chunk, encode_blob_chunks};
 use crate::client::classify::{
     Classification, ClassifiedLocalLink, ClassifiedRemote, CrateTimeKind, DagLocalContext,
-    RemoteLinkKind, SearchDir, classify_rustc_args, crate_time_key, expand_response_files,
+    RemoteLinkKind, SearchDir, classify_rustc_args_for_host, crate_time_key, expand_response_files,
     lexical_normalize,
 };
 use crate::client::collect::{
@@ -31,7 +31,8 @@ use crate::client::daemon::{
 };
 use crate::client::dag::{
     ArtifactKind, BUILD_RECIPE_VERSION, BuildRecipe, DagStore, DepEntry, NativeLibKind,
-    NativeLibSpec, RecipeExtern, filter_native_libs_for_dag_record, is_standard_os_runtime_lib,
+    NativeLibSpec, RecipeExtern, filter_native_libs_for_dag_record,
+    is_standard_os_runtime_lib_for_target,
 };
 use crate::client::shadow::{
     ShadowResolveContext, apply_shadow_substitutions_to_resolved_deps, resolve_shadow_proc_macros,
@@ -836,6 +837,7 @@ fn build_proactive_external_lib_requests(
         let kind = match spec.kind {
             NativeLibKind::Dylib => ExternalLibKind::Dylib,
             NativeLibKind::Static => ExternalLibKind::Static,
+            NativeLibKind::Framework => ExternalLibKind::Framework,
         };
         let req = ExternalLibRequest {
             kind,
@@ -852,15 +854,21 @@ fn build_proactive_external_lib_requests(
 fn compute_needs_external_sysroot(
     classified: &ClassifiedRemote,
     proactive_libs: &[ExternalLibRequest],
+    target_triple: &str,
 ) -> (bool, bool) {
     let proc_macro_has_external_dylib = classified.is_proc_macro_crate
-        && proactive_libs.iter().any(|l| {
-            l.kind == ExternalLibKind::Dylib
-                && (l.verbatim || !is_standard_os_runtime_lib(&l.name))
+        && proactive_libs.iter().any(|l| match l.kind {
+            ExternalLibKind::Dylib => {
+                l.verbatim || !is_standard_os_runtime_lib_for_target(&l.name, target_triple)
+            }
+            ExternalLibKind::Framework => true,
+            ExternalLibKind::Static | ExternalLibKind::AnyHint => false,
         });
     let needs_external = classified.requires_external_native_linking
         || proactive_libs.iter().any(|l| match l.kind {
-            ExternalLibKind::Dylib => l.verbatim || !is_standard_os_runtime_lib(&l.name),
+            ExternalLibKind::Dylib => {
+                l.verbatim || !is_standard_os_runtime_lib_for_target(&l.name, target_triple)
+            }
             ExternalLibKind::Static => {
                 let filename = if l.verbatim {
                     l.name.clone()
@@ -871,6 +879,10 @@ fn compute_needs_external_sysroot(
                     .native_search_dirs
                     .iter()
                     .any(|d| d.path.join(&filename).is_file())
+            }
+            ExternalLibKind::Framework => {
+                !crate::worker::toolchain::is_darwin_target(target_triple)
+                    || !classified.external_framework_search_dirs.is_empty()
             }
             ExternalLibKind::AnyHint => true,
         });
@@ -917,7 +929,13 @@ fn has_non_portable_local_so_dep(files: &[crate::client::dag::ResolvedDepFile]) 
 }
 
 fn missing_lib_token_to_request(token: &str) -> ExternalLibRequest {
-    if let Some(v) = token.strip_prefix(':') {
+    if let Some(name) = token.strip_prefix("framework:").filter(|s| !s.is_empty()) {
+        ExternalLibRequest {
+            kind: ExternalLibKind::Framework,
+            name: name.to_string(),
+            verbatim: false,
+        }
+    } else if let Some(v) = token.strip_prefix(':') {
         ExternalLibRequest {
             kind: ExternalLibKind::AnyHint,
             name: v.to_string(),
@@ -1364,13 +1382,15 @@ async fn run_wrap_traced(
     let bwob_enabled = config.resolved_bwob(false);
 
     let classify_started = trace.is_some().then(Instant::now);
-    let classification = classify_rustc_args(
+    let classification = classify_rustc_args_for_host(
         args,
         cwd,
         manifest_dir,
         out_dir_env,
         cargo_target_dir_env,
         &config.client.exclude_crates,
+        cfg!(all(target_os = "macos", target_arch = "aarch64"))
+            .then_some("aarch64-apple-darwin"),
     );
     if let (Some(t), Some(started)) = (trace.as_mut(), classify_started) {
         t.set_classify_ms(started.elapsed().as_millis() as u64);
@@ -1917,7 +1937,7 @@ async fn run_wrap_traced(
         &resolved_deps.native_libs,
     );
     let (needs_external_sysroot, proc_macro_has_external_dylib) =
-        compute_needs_external_sysroot(&classified, &proactive_libs);
+        compute_needs_external_sysroot(&classified, &proactive_libs, &target_triple);
     if is_remote_link && proc_macro_has_external_dylib {
         tracing::debug!(
             "proc-macro crate has external dynamic library dependency; falling back locally"
@@ -8616,6 +8636,8 @@ mod tests {
     use super::*;
     use std::time::Instant;
 
+    use crate::client::classify::classify_rustc_args;
+
     use crate::client::dag::ResolvedDeps;
     use crate::coordinator::{CoordinatorState, serve_coordinator_on_listener};
     use crate::proto::{InputKind, OutputFile};
@@ -11692,6 +11714,7 @@ mod tests {
             verbatim_static_files: Vec::new(),
             cli_native_libs: Vec::new(),
             external_native_search_dirs: Vec::new(),
+            external_framework_search_dirs: Vec::new(),
             requires_external_native_linking: false,
             has_user_src_remap: false,
             normalized_args: Vec::new(),
@@ -11699,7 +11722,11 @@ mod tests {
 
         // Standard OS runtime dylib + in-target static archive -> (false, false).
         assert_eq!(
-            compute_needs_external_sysroot(&base_classified, &proactive[..2]),
+            compute_needs_external_sysroot(
+                &base_classified,
+                &proactive[..2],
+                "x86_64-unknown-linux-gnu",
+            ),
             (false, false)
         );
         // Transitive external static archive not in native_search_dirs -> (true, false) even for proc-macro!
@@ -11709,16 +11736,28 @@ mod tests {
             ..base_classified.clone()
         };
         assert_eq!(
-            compute_needs_external_sysroot(&pm_classified, &proactive[3..4]),
+            compute_needs_external_sysroot(
+                &pm_classified,
+                &proactive[3..4],
+                "x86_64-unknown-linux-gnu",
+            ),
             (true, false)
         );
         // Transitive external dylib -> (true, false) for bin, (true, true) for proc-macro.
         assert_eq!(
-            compute_needs_external_sysroot(&base_classified, &proactive[2..3]),
+            compute_needs_external_sysroot(
+                &base_classified,
+                &proactive[2..3],
+                "x86_64-unknown-linux-gnu",
+            ),
             (true, false)
         );
         assert_eq!(
-            compute_needs_external_sysroot(&pm_classified, &proactive[2..3]),
+            compute_needs_external_sysroot(
+                &pm_classified,
+                &proactive[2..3],
+                "x86_64-unknown-linux-gnu",
+            ),
             (true, true)
         );
         // Verbatim dylib even named "c" -> (true, true) on proc-macro.
@@ -11728,7 +11767,11 @@ mod tests {
             verbatim: true,
         }];
         assert_eq!(
-            compute_needs_external_sysroot(&pm_classified, &verbatim_c),
+            compute_needs_external_sysroot(
+                &pm_classified,
+                &verbatim_c,
+                "x86_64-unknown-linux-gnu",
+            ),
             (true, true)
         );
         // requires_external_native_linking alone -> (true, false).
@@ -11737,7 +11780,11 @@ mod tests {
             ..base_classified
         };
         assert_eq!(
-            compute_needs_external_sysroot(&ext_flag_classified, &[]),
+            compute_needs_external_sysroot(
+                &ext_flag_classified,
+                &[],
+                "x86_64-unknown-linux-gnu",
+            ),
             (true, false)
         );
 
@@ -13800,6 +13847,208 @@ mod tests {
         assert_eq!(
             dag_store.load_build_recipe(&rlib_digest).unwrap().as_ref(),
             Some(&recipe)
+        );
+    }
+
+    #[test]
+    fn compute_needs_external_sysroot_uses_darwin_os_runtime_libs_and_framework_token() {
+        let tmp = TempDir::new().unwrap();
+        let base_classified = ClassifiedRemote {
+            input_rs_abs: tmp.path().join("src/main.rs"),
+            input_rs_arg_idx: 0,
+            input_rs_is_relative: true,
+            client_out_dir: tmp.path().join("target/debug"),
+            derived_target_root: None,
+            cargo_target_dir: None,
+            target_triple: Some("aarch64-apple-darwin".to_string()),
+            crate_name: Some("app".to_string()),
+            opt_level: "0".to_string(),
+            split_debuginfo: None,
+            is_metadata_only: false,
+            is_proc_macro_crate: false,
+            crate_time_kind: CrateTimeKind::Bin,
+            remote_link_kind: RemoteLinkKind::Bin,
+            json_artifacts_requested: false,
+            direct_externs: Vec::new(),
+            dep_search_dirs: Vec::new(),
+            native_search_dirs: Vec::new(),
+            verbatim_static_files: Vec::new(),
+            cli_native_libs: Vec::new(),
+            external_native_search_dirs: Vec::new(),
+            external_framework_search_dirs: Vec::new(),
+            requires_external_native_linking: false,
+            has_user_src_remap: false,
+            normalized_args: Vec::new(),
+        };
+        let pm_classified = ClassifiedRemote {
+            is_proc_macro_crate: true,
+            remote_link_kind: RemoteLinkKind::ProcMacro,
+            ..base_classified.clone()
+        };
+
+        // Proactive mapping preserves NativeLibKind::Framework -> ExternalLibKind::Framework.
+        let proactive_fw = build_proactive_external_lib_requests(
+            &[NativeLibSpec {
+                kind: NativeLibKind::Framework,
+                name: "Security".to_string(),
+                verbatim: false,
+                bundle: false,
+            }],
+            &[NativeLibSpec {
+                kind: NativeLibKind::Dylib,
+                name: "System".to_string(),
+                verbatim: false,
+                bundle: false,
+            }],
+        );
+        assert_eq!(
+            proactive_fw,
+            vec![
+                ExternalLibRequest {
+                    kind: ExternalLibKind::Framework,
+                    name: "Security".to_string(),
+                    verbatim: false,
+                },
+                ExternalLibRequest {
+                    kind: ExternalLibKind::Dylib,
+                    name: "System".to_string(),
+                    verbatim: false,
+                },
+            ]
+        );
+
+        // On Darwin: standard OS runtime libs (System/iconv/resolv/objc) and SDK frameworks
+        // (with empty external_framework_search_dirs) do NOT trigger external sysroot.
+        let darwin_std_libs = build_proactive_external_lib_requests(
+            &[
+                NativeLibSpec {
+                    kind: NativeLibKind::Dylib,
+                    name: "System".to_string(),
+                    verbatim: false,
+                    bundle: false,
+                },
+                NativeLibSpec {
+                    kind: NativeLibKind::Dylib,
+                    name: "iconv".to_string(),
+                    verbatim: false,
+                    bundle: false,
+                },
+                NativeLibSpec {
+                    kind: NativeLibKind::Dylib,
+                    name: "resolv".to_string(),
+                    verbatim: false,
+                    bundle: false,
+                },
+                NativeLibSpec {
+                    kind: NativeLibKind::Dylib,
+                    name: "objc".to_string(),
+                    verbatim: false,
+                    bundle: false,
+                },
+            ],
+            &[],
+        );
+        assert_eq!(
+            compute_needs_external_sysroot(
+                &base_classified,
+                &darwin_std_libs,
+                "aarch64-apple-darwin",
+            ),
+            (false, false)
+        );
+        assert_eq!(
+            compute_needs_external_sysroot(
+                &base_classified,
+                &proactive_fw,
+                "aarch64-apple-darwin",
+            ),
+            (false, false)
+        );
+        // Proc-macro on Darwin treats Framework as disallowed external dylib -> proc_macro_has_external_dylib = true
+        // (needs_external remains false when external_framework_search_dirs is empty, and becomes true when non-empty).
+        assert_eq!(
+            compute_needs_external_sysroot(&pm_classified, &proactive_fw, "aarch64-apple-darwin"),
+            (false, true)
+        );
+        let pm_ext_fw_classified = ClassifiedRemote {
+            is_proc_macro_crate: true,
+            remote_link_kind: RemoteLinkKind::ProcMacro,
+            external_framework_search_dirs: vec![PathBuf::from("/opt/homebrew/Frameworks")],
+            ..base_classified.clone()
+        };
+        assert_eq!(
+            compute_needs_external_sysroot(
+                &pm_ext_fw_classified,
+                &proactive_fw,
+                "aarch64-apple-darwin",
+            ),
+            (true, true)
+        );
+
+        // External framework search dir triggers needs_external on Darwin even for Framework dep.
+        let ext_fw_classified = ClassifiedRemote {
+            external_framework_search_dirs: vec![PathBuf::from("/opt/homebrew/Frameworks")],
+            ..base_classified.clone()
+        };
+        assert_eq!(
+            compute_needs_external_sysroot(
+                &ext_fw_classified,
+                &proactive_fw[..1],
+                "aarch64-apple-darwin",
+            ),
+            (true, false)
+        );
+
+        // Linux lib `c` is NOT a Darwin standard runtime lib -> needs_external = true on Darwin.
+        let linux_c = vec![ExternalLibRequest {
+            kind: ExternalLibKind::Dylib,
+            name: "c".to_string(),
+            verbatim: false,
+        }];
+        assert_eq!(
+            compute_needs_external_sysroot(&base_classified, &linux_c, "aarch64-apple-darwin"),
+            (true, false)
+        );
+        assert_eq!(
+            compute_needs_external_sysroot(&pm_classified, &linux_c, "aarch64-apple-darwin"),
+            (true, true)
+        );
+
+        // On Linux: Darwin `System` and any stray `Framework` DAG dep require external sysroot
+        // (so Linux augmented sysroot fails closed on Framework).
+        assert_eq!(
+            compute_needs_external_sysroot(
+                &base_classified,
+                &proactive_fw[1..2],
+                "x86_64-unknown-linux-gnu",
+            ),
+            (true, false)
+        );
+        assert_eq!(
+            compute_needs_external_sysroot(
+                &base_classified,
+                &proactive_fw[..1],
+                "x86_64-unknown-linux-gnu",
+            ),
+            (true, false)
+        );
+
+        // missing_lib_token_to_request parses `framework:<Name>` and ignores empty `framework:`.
+        assert_eq!(
+            missing_lib_token_to_request("framework:Security"),
+            ExternalLibRequest {
+                kind: ExternalLibKind::Framework,
+                name: "Security".to_string(),
+                verbatim: false,
+            }
+        );
+        assert_eq!(
+            missing_lib_token_to_request("framework:"),
+            ExternalLibRequest {
+                kind: ExternalLibKind::AnyHint,
+                name: "framework:".to_string(),
+                verbatim: false,
+            }
         );
     }
 }

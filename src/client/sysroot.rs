@@ -165,6 +165,9 @@ pub enum ExternalLibKind {
     Dylib,
     /// Static library (`-l static=foo`): searches `.a` only.
     Static,
+    /// Apple framework (`-l framework=Foo`): handled by Darwin sysroot builder (`sysroot/ext`),
+    /// rejected on Linux.
+    Framework,
     /// Reactive `missing_native_libs` hint (kind unknown): if `allow_external_dylibs`,
     /// captures `.so` stub AND (if a sibling `.a` exists in the same dir within cap) `.a`;
     /// if `!allow_external_dylibs`, captures `.a` only.
@@ -585,7 +588,6 @@ mod linux {
         &["Scrt1.o", "crti.o", "crtn.o", "crtbeginS.o", "crtendS.o"];
     const OPTIONAL_NON_PIE_CRTS: &[&str] = &["crt1.o", "crtbegin.o", "crtend.o"];
     const COMPILER_RUNTIME_ARCHIVES: &[&str] = &["libgcc.a", "libgcc_eh.a", "libc_nonshared.a"];
-    const STANDARD_RUNTIME_LIBS: &[&str] = &["c", "m", "pthread", "dl", "rt", "util", "gcc_s"];
 
     pub(super) fn validate_single_filename(name: &str, label: &str) -> anyhow::Result<()> {
         anyhow::ensure!(
@@ -924,7 +926,7 @@ mod linux {
         }
 
         // 4. Standard C runtime libraries.
-        for lib in STANDARD_RUNTIME_LIBS {
+        for lib in crate::client::dag::LINUX_STANDARD_RUNTIME_LIBS {
             let so_name = format!("lib{lib}.so");
             if let Some(path) = cc_print_file_name(&so_name) {
                 capture_library_file(
@@ -1309,7 +1311,7 @@ mod linux {
                                 reason: e.to_string(),
                             },
                         )?;
-                        if verbatim || !STANDARD_RUNTIME_LIBS.contains(&subname) {
+                        if verbatim || !crate::client::dag::is_standard_os_runtime_lib(subname) {
                             local_followups.push(ExternalLibRequest {
                                 kind: ExternalLibKind::Dylib,
                                 name: subname.to_string(),
@@ -1344,6 +1346,7 @@ mod linux {
     ) -> bool {
         for dir in in_target_native_dirs {
             match lib.kind {
+                ExternalLibKind::Framework => return false,
                 ExternalLibKind::Static => {
                     let fname = if lib.verbatim {
                         lib.name.clone()
@@ -1454,6 +1457,13 @@ mod linux {
             .collect();
 
         while let Some(lib) = queue.pop_front() {
+            if lib.kind == ExternalLibKind::Framework {
+                return Err(ExternalSysrootError::InvalidLibrary {
+                    path: lib.name.clone(),
+                    reason: "framework libraries require darwin sysroot".to_string(),
+                });
+            }
+
             // 2. Skip standard OS runtime libs and base sysroot archives unless overridden
             // in a non-system external search dir.
             if !lib.verbatim {
@@ -1467,7 +1477,9 @@ mod linux {
                     if in_base_archive && !in_ext_dirs {
                         continue;
                     }
-                } else if STANDARD_RUNTIME_LIBS.contains(&lib.name.as_str()) || in_base_archive {
+                } else if crate::client::dag::is_standard_os_runtime_lib(&lib.name)
+                    || in_base_archive
+                {
                     let so_name = format!("lib{}.so", lib.name);
                     let in_ext_dirs = non_system_ext_dirs
                         .iter()
@@ -1498,6 +1510,12 @@ mod linux {
 
                 for dir in dirs {
                     match lib.kind {
+                        ExternalLibKind::Framework => {
+                            return Err(ExternalSysrootError::InvalidLibrary {
+                                path: lib.name.clone(),
+                                reason: "framework libraries require darwin sysroot".to_string(),
+                            });
+                        }
                         ExternalLibKind::Static => {
                             let fname = if lib.verbatim {
                                 lib.name.clone()
@@ -2949,6 +2967,35 @@ int main(void) {
             thin_in_target_err,
             ExternalSysrootError::InvalidLibrary { .. }
         ));
+
+        // ExternalLibKind::Framework is rejected on Linux even if name happens to match a
+        // standard Linux runtime lib (check must precede the standard-runtime skip!).
+        for fw_name in ["Security", "c"] {
+            let fw_err = build_augmented_sysroot(
+                &base,
+                &AugmentedSysrootRequest {
+                    external_search_dirs: &ext_dirs_slice,
+                    in_target_native_dirs: &[],
+                    libs: &[ExternalLibRequest {
+                        kind: ExternalLibKind::Framework,
+                        name: fw_name.to_string(),
+                        verbatim: false,
+                    }],
+                    allow_external_dylibs: true,
+                    max_external_static_bytes: 64 * 1024 * 1024,
+                },
+                &mut stub_cache,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    fw_err,
+                    ExternalSysrootError::InvalidLibrary { ref reason, .. }
+                        if reason == "framework libraries require darwin sysroot"
+                ),
+                "unexpected error for framework {fw_name}: {fw_err:?}"
+            );
+        }
 
         // Non-regular file (FIFO) named *.so in in-target dir -> Err without blocking.
         let fifo_dir = tempdir.path().join("fifo_target");

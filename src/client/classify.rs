@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use crate::client::dag::{NativeLibKind, NativeLibSpec, is_standard_os_runtime_lib};
+use crate::client::dag::{NativeLibKind, NativeLibSpec, is_standard_os_runtime_lib_for_target};
 use crate::coordinator::validate::{DarwinLinkArgValidator, is_allowed_link_arg_token};
 use crate::proto::CANONICAL_PREFIX;
 
@@ -64,6 +64,7 @@ pub struct ClassifiedRemote {
     pub verbatim_static_files: Vec<String>,
     pub cli_native_libs: Vec<NativeLibSpec>,
     pub external_native_search_dirs: Vec<PathBuf>,
+    pub external_framework_search_dirs: Vec<PathBuf>,
     pub requires_external_native_linking: bool,
     /// True iff user supplied a `--remap-path-prefix` whose source matched `manifest_dir`.
     pub has_user_src_remap: bool,
@@ -300,6 +301,16 @@ fn parse_link_lib_value(val: &str) -> ParsedLinkLib {
                     kind: NativeLibKind::Dylib,
                     name: lookup_name.to_string(),
                     verbatim,
+                    bundle: false,
+                },
+                safe,
+            }
+        } else if kind == "framework" {
+            ParsedLinkLib::Spec {
+                spec: NativeLibSpec {
+                    kind: NativeLibKind::Framework,
+                    name: lookup_name.to_string(),
+                    verbatim: false,
                     bundle: false,
                 },
                 safe,
@@ -944,8 +955,10 @@ pub fn classify_rustc_args_for_host(
     let mut native_search_dirs: Vec<SearchDir> = Vec::new();
     let mut cli_native_libs: Vec<NativeLibSpec> = Vec::new();
     let mut external_native_search_dirs: Vec<PathBuf> = Vec::new();
+    let mut external_framework_search_dirs: Vec<PathBuf> = Vec::new();
     let mut has_external_native_search_dir = false;
     let mut has_external_dylib_lib = false;
+    let mut has_framework_lib = false;
     let mut pending_static_libs: Vec<(String, bool)> = Vec::new();
     let mut remote_link_static_libs: Vec<(String, bool)> = Vec::new();
     let mut remote_link_disqualified = false;
@@ -1348,8 +1361,14 @@ pub fn classify_rustc_args_for_host(
                     if d.is_empty() {
                         local_only!("empty -L framework dir");
                     }
-                    remote_link_disqualified = true;
-                    // Strip -L framework=<dir>; frameworks are resolved during final local linking.
+                    let dir_abs = lexical_normalize(&cwd.join(d));
+                    if !external_framework_search_dirs.contains(&dir_abs) {
+                        external_framework_search_dirs.push(dir_abs);
+                    }
+                    if !is_darwin {
+                        remote_link_disqualified = true;
+                    }
+                    // Strip -L framework=<dir>; frameworks are resolved via sysroot/ext or locally.
                 }
                 LibSearchKind::Dependency(d) => {
                     if d.is_empty() {
@@ -1450,8 +1469,24 @@ pub fn classify_rustc_args_for_host(
                             if !safe {
                                 remote_link_disqualified = true;
                             } else {
-                                if spec.verbatim || !is_standard_os_runtime_lib(&spec.name) {
+                                if spec.verbatim
+                                    || !is_standard_os_runtime_lib_for_target(
+                                        &spec.name,
+                                        effective_target,
+                                    )
+                                {
                                     has_external_dylib_lib = true;
+                                }
+                                cli_native_libs.push(spec);
+                            }
+                        }
+                        NativeLibKind::Framework => {
+                            if !safe {
+                                remote_link_disqualified = true;
+                            } else {
+                                has_framework_lib = true;
+                                if !is_darwin {
+                                    remote_link_disqualified = true;
                                 }
                                 cli_native_libs.push(spec);
                             }
@@ -1715,6 +1750,7 @@ pub fn classify_rustc_args_for_host(
             verbatim_static_files,
             cli_native_libs,
             external_native_search_dirs,
+            external_framework_search_dirs,
             requires_external_native_linking: false,
             has_user_src_remap,
             normalized_args,
@@ -1770,6 +1806,7 @@ pub fn classify_rustc_args_for_host(
             verbatim_static_files,
             cli_native_libs,
             external_native_search_dirs,
+            external_framework_search_dirs,
             requires_external_native_linking: false,
             has_user_src_remap,
             normalized_args,
@@ -1791,7 +1828,7 @@ pub fn classify_rustc_args_for_host(
         };
 
     let proc_macro_disqualified =
-        remote_link_kind == RemoteLinkKind::ProcMacro && has_external_dylib_lib;
+        remote_link_kind == RemoteLinkKind::ProcMacro && (has_external_dylib_lib || has_framework_lib);
     let remote_link_eligible = remote_link_kind != RemoteLinkKind::None
         && !remote_link_disqualified
         && !proc_macro_disqualified
@@ -1801,8 +1838,10 @@ pub fn classify_rustc_args_for_host(
     } else {
         (Vec::new(), false)
     };
-    let requires_external_native_linking =
-        has_external_native_search_dir || has_external_dylib_lib || has_external_static_lib;
+    let requires_external_native_linking = has_external_native_search_dir
+        || has_external_dylib_lib
+        || has_external_static_lib
+        || !external_framework_search_dirs.is_empty();
 
     let is_local_link_crate_type = !crate_types
         .iter()
@@ -1919,6 +1958,7 @@ pub fn classify_rustc_args_for_host(
                 verbatim_static_files: Vec::new(),
                 cli_native_libs: Vec::new(),
                 external_native_search_dirs: Vec::new(),
+                external_framework_search_dirs: Vec::new(),
                 requires_external_native_linking: false,
                 has_user_src_remap,
                 normalized_args: filtered_args,
@@ -1997,6 +2037,7 @@ pub fn classify_rustc_args_for_host(
             verbatim_static_files: in_target_verbatim_static_files,
             cli_native_libs,
             external_native_search_dirs,
+            external_framework_search_dirs,
             requires_external_native_linking,
             has_user_src_remap,
             normalized_args,
@@ -3501,9 +3542,59 @@ mod tests {
             other => panic!("expected LocalOnly for incremental rlib, got {other:?}"),
         }
 
-        // 6. -l framework=Security and unsafe -l ../evil / -l . still disqualify RemoteLinkable,
-        //    and unsafe names are excluded from DagLocalContext.cli_native_libs.
-        for bad_l in ["framework=Security", "../evil", "."] {
+        // 6. On Linux, -l framework=Security still disqualifies RemoteLinkable while recording
+        //    NativeLibKind::Framework in DagLocalContext.cli_native_libs; unsafe -l ../evil / -l .
+        //    also disqualify and are excluded from cli_native_libs.
+        let bin_fw = s(&[
+            "--crate-name",
+            "app_fw",
+            "--crate-type",
+            "bin",
+            "-l",
+            "framework=Security",
+            "src/main.rs",
+        ]);
+        match classify_rustc_args(&bin_fw, cwd, Some(cwd), None, None, &[]) {
+            Classification::ShardableLocalLink(ll) => {
+                assert_eq!(
+                    ll.dag_ctx.cli_native_libs,
+                    vec![NativeLibSpec {
+                        kind: NativeLibKind::Framework,
+                        name: "Security".to_string(),
+                        verbatim: false,
+                        bundle: false,
+                    }]
+                );
+            }
+            other => {
+                panic!("expected ShardableLocalLink for Linux bin with -l framework=Security, got {other:?}")
+            }
+        }
+        let pm_fw = s(&[
+            "--crate-name",
+            "pm_fw",
+            "--crate-type",
+            "proc-macro",
+            "-l",
+            "framework=Security",
+            "src/lib.rs",
+        ]);
+        match classify_rustc_args(&pm_fw, cwd, Some(cwd), None, None, &[]) {
+            Classification::LocalOnly { dag_ctx, .. } => {
+                assert_eq!(
+                    dag_ctx.cli_native_libs,
+                    vec![NativeLibSpec {
+                        kind: NativeLibKind::Framework,
+                        name: "Security".to_string(),
+                        verbatim: false,
+                        bundle: false,
+                    }]
+                );
+            }
+            other => panic!("expected LocalOnly for proc-macro with -l framework=Security, got {other:?}"),
+        }
+
+        for bad_l in ["../evil", "."] {
             let bin_bad = s(&[
                 "--crate-name",
                 "app_bad",
@@ -3517,7 +3608,7 @@ mod tests {
                 Classification::ShardableLocalLink(ll) => {
                     assert!(
                         ll.dag_ctx.cli_native_libs.is_empty(),
-                        "expected unsafe/framework -l {bad_l} omitted from cli_native_libs"
+                        "expected unsafe -l {bad_l} omitted from cli_native_libs"
                     );
                 }
                 other => {
@@ -4354,6 +4445,211 @@ mod tests {
                 matches!(res, Classification::ShardableLocalLink(_)),
                 "expected ShardableLocalLink disqualification for {bad:?}, got {res:?}"
             );
+        }
+    }
+
+    #[test]
+    fn classify_parses_framework_lib_and_handles_target_flag_after_dash_l() {
+        let dir = TempDir::new().unwrap();
+        let cwd = dir.path();
+        fs::create_dir_all(cwd.join("src")).unwrap();
+        fs::write(cwd.join("src/main.rs"), "fn main() {}\n").unwrap();
+        fs::write(cwd.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+
+        // 1. Darwin bin with -l framework= and -l dylib=System BEFORE --target aarch64-apple-darwin:
+        //    Pass 1 detects Darwin before Pass 2 evaluates -l and -L framework=, so standard SDK
+        //    frameworks + Darwin runtime libs keep requires_external_native_linking == false.
+        let sdk_only_args = s(&[
+            "--crate-name",
+            "mac_sdk",
+            "--crate-type",
+            "bin",
+            "-l",
+            "framework=CoreFoundation",
+            "-l",
+            "framework=Security:Sec",
+            "-l",
+            "dylib=System",
+            "--target",
+            "aarch64-apple-darwin",
+            "src/main.rs",
+        ]);
+        match classify_rustc_args(&sdk_only_args, cwd, Some(cwd), None, None, &[]) {
+            Classification::RemoteLinkable {
+                remote, dag_ctx, ..
+            } => {
+                assert!(!remote.requires_external_native_linking);
+                assert!(remote.external_framework_search_dirs.is_empty());
+                let expected = vec![
+                    NativeLibSpec {
+                        kind: NativeLibKind::Framework,
+                        name: "CoreFoundation".to_string(),
+                        verbatim: false,
+                        bundle: false,
+                    },
+                    NativeLibSpec {
+                        kind: NativeLibKind::Framework,
+                        name: "Sec".to_string(),
+                        verbatim: false,
+                        bundle: false,
+                    },
+                    NativeLibSpec {
+                        kind: NativeLibKind::Dylib,
+                        name: "System".to_string(),
+                        verbatim: false,
+                        bundle: false,
+                    },
+                ];
+                assert_eq!(remote.cli_native_libs, expected);
+                assert_eq!(dag_ctx.cli_native_libs, expected);
+            }
+            other => panic!("expected RemoteLinkable for Darwin bin, got {other:?}"),
+        }
+
+        // 2. Adding -L framework=<dir> (even before --target, and with duplicate unnormalized path)
+        //    sets requires_external_native_linking = true, deduplicates/normalizes into
+        //    external_framework_search_dirs, and strips -L framework= from normalized_args.
+        let ext_fw_args = s(&[
+            "--crate-name",
+            "mac_ext_fw",
+            "--crate-type",
+            "bin",
+            "-L",
+            "framework=/opt/homebrew/./Frameworks",
+            "-Lframework=/opt/homebrew/Frameworks",
+            "-l",
+            "framework=Sparkle",
+            "--target",
+            "aarch64-apple-darwin",
+            "src/main.rs",
+        ]);
+        match classify_rustc_args(&ext_fw_args, cwd, Some(cwd), None, None, &[]) {
+            Classification::RemoteLinkable { remote, .. } => {
+                assert!(remote.requires_external_native_linking);
+                assert_eq!(
+                    remote.external_framework_search_dirs,
+                    vec![PathBuf::from("/opt/homebrew/Frameworks")]
+                );
+                assert!(
+                    !remote
+                        .normalized_args
+                        .iter()
+                        .any(|a| a.contains("homebrew")),
+                    "expected -L framework= stripped: {:?}",
+                    remote.normalized_args
+                );
+            }
+            other => panic!("expected RemoteLinkable with -L framework=, got {other:?}"),
+        }
+
+        // 3. Target-aware OS runtime libs:
+        //    - `-l dylib=c` on Darwin is NOT a Darwin standard runtime lib -> requires_external_native_linking = true.
+        //    - `-l dylib=System` on Linux is NOT a Linux standard runtime lib -> requires_external_native_linking = true.
+        let darwin_lib_c = s(&[
+            "--crate-name",
+            "mac_c",
+            "--crate-type",
+            "bin",
+            "-l",
+            "dylib=c",
+            "--target",
+            "aarch64-apple-darwin",
+            "src/main.rs",
+        ]);
+        match classify_rustc_args(&darwin_lib_c, cwd, Some(cwd), None, None, &[]) {
+            Classification::RemoteLinkable { remote, .. } => {
+                assert!(remote.requires_external_native_linking);
+            }
+            other => panic!("expected RemoteLinkable for Darwin -l dylib=c, got {other:?}"),
+        }
+
+        let linux_lib_sys = s(&[
+            "--crate-name",
+            "lin_sys",
+            "--crate-type",
+            "bin",
+            "-l",
+            "dylib=System",
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "src/main.rs",
+        ]);
+        match classify_rustc_args(&linux_lib_sys, cwd, Some(cwd), None, None, &[]) {
+            Classification::RemoteLinkable { remote, .. } => {
+                assert!(remote.requires_external_native_linking);
+            }
+            other => panic!("expected RemoteLinkable for Linux -l dylib=System, got {other:?}"),
+        }
+
+        // 4. On Linux, -L framework= disqualifies RemoteLinkable -> ShardableLocalLink.
+        let linux_fw_dir = s(&[
+            "--crate-name",
+            "lin_fw_dir",
+            "--crate-type",
+            "bin",
+            "-L",
+            "framework=/opt/fw",
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "src/main.rs",
+        ]);
+        assert!(matches!(
+            classify_rustc_args(&linux_fw_dir, cwd, Some(cwd), None, None, &[]),
+            Classification::ShardableLocalLink(_)
+        ));
+
+        // 5. On Darwin, proc-macro with -l framework=Security is disqualified -> LocalOnly.
+        let darwin_pm_fw = s(&[
+            "--crate-name",
+            "mac_pm_fw",
+            "--crate-type",
+            "proc-macro",
+            "-l",
+            "framework=Security",
+            "--target",
+            "aarch64-apple-darwin",
+            "src/lib.rs",
+        ]);
+        match classify_rustc_args(&darwin_pm_fw, cwd, Some(cwd), None, None, &[]) {
+            Classification::LocalOnly { dag_ctx, .. } => {
+                assert_eq!(
+                    dag_ctx.cli_native_libs,
+                    vec![NativeLibSpec {
+                        kind: NativeLibKind::Framework,
+                        name: "Security".to_string(),
+                        verbatim: false,
+                        bundle: false,
+                    }]
+                );
+            }
+            other => panic!("expected LocalOnly for Darwin proc-macro with framework, got {other:?}"),
+        }
+
+        // 6. rlib with -l framework=CoreFoundation -> RemoteEligible preserving Framework spec.
+        let rlib_fw = s(&[
+            "--crate-name",
+            "fw_rlib",
+            "--crate-type",
+            "rlib",
+            "-l",
+            "framework=CoreFoundation",
+            "--target",
+            "aarch64-apple-darwin",
+            "src/lib.rs",
+        ]);
+        match classify_rustc_args(&rlib_fw, cwd, Some(cwd), None, None, &[]) {
+            Classification::RemoteEligible(remote) => {
+                assert_eq!(
+                    remote.cli_native_libs,
+                    vec![NativeLibSpec {
+                        kind: NativeLibKind::Framework,
+                        name: "CoreFoundation".to_string(),
+                        verbatim: false,
+                        bundle: false,
+                    }]
+                );
+            }
+            other => panic!("expected RemoteEligible for rlib with framework, got {other:?}"),
         }
     }
 }
