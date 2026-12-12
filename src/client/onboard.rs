@@ -31,6 +31,40 @@ use crate::worker::toolchain::{
 
 static ATOMIC_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) fn format_trial_status_line(
+    active_compile_ms: u64,
+    max_active_compile_ms: u64,
+    expires_at_unix_secs: u64,
+    limit_reached: bool,
+    now_unix_secs: u64,
+) -> Option<String> {
+    if !limit_reached && max_active_compile_ms == 0 && expires_at_unix_secs == 0 {
+        return None;
+    }
+    if limit_reached {
+        return Some(
+            "TRIAL LIMIT REACHED — upgrade at https://shardc.dev/dashboard".to_string(),
+        );
+    }
+    let mut parts = Vec::with_capacity(2);
+    if max_active_compile_ms > 0 {
+        parts.push(format!(
+            "{:.1} / {:.1} min used",
+            active_compile_ms as f64 / 60_000.0,
+            max_active_compile_ms as f64 / 60_000.0
+        ));
+    }
+    if expires_at_unix_secs > 0 {
+        if expires_at_unix_secs <= now_unix_secs {
+            parts.push("expired".to_string());
+        } else {
+            let days = (expires_at_unix_secs - now_unix_secs).div_ceil(86_400);
+            parts.push(format!("{days}d left"));
+        }
+    }
+    Some(parts.join(" · "))
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct LoginResultJson {
     pub coordinator_url: String,
@@ -1089,6 +1123,19 @@ pub async fn run_login(
                 quotas.max_concurrent_jobs, quotas.fair_share_weight
             );
         }
+        let now_unix_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if let Some(line) = format_trial_status_line(
+            resp.trial_active_compile_ms,
+            resp.trial_max_active_compile_ms,
+            resp.trial_expires_at_unix_secs,
+            resp.trial_limit_reached,
+            now_unix_secs,
+        ) {
+            println!("Trial: {line}");
+        }
         if resp.suspended {
             println!("WARNING: tenant account is currently suspended (check billing status)");
         }
@@ -1792,16 +1839,39 @@ pub async fn run_doctor(
                                         ),
                                     });
                                     None
+                                } else if resp.trial_limit_reached {
+                                    checks.push(DoctorCheck {
+                                        name: "coordinator_auth".to_string(),
+                                        status: CheckStatus::Fail,
+                                        detail: format!(
+                                            "authenticated as tenant {tenant}, but free trial limit reached (upgrade at https://shardc.dev/dashboard)"
+                                        ),
+                                    });
+                                    None
                                 } else {
+                                    let now_unix_secs = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map(|d| d.as_secs())
+                                        .unwrap_or(0);
+                                    let mut detail = format!(
+                                        "role={}, tenant_id={tenant}, multi_tenant={}, rtt={}ms",
+                                        role.as_str(),
+                                        resp.multi_tenant,
+                                        rtt_ms
+                                    );
+                                    if let Some(trial_line) = format_trial_status_line(
+                                        resp.trial_active_compile_ms,
+                                        resp.trial_max_active_compile_ms,
+                                        resp.trial_expires_at_unix_secs,
+                                        resp.trial_limit_reached,
+                                        now_unix_secs,
+                                    ) {
+                                        detail.push_str(&format!(", trial={trial_line}"));
+                                    }
                                     checks.push(DoctorCheck {
                                         name: "coordinator_auth".to_string(),
                                         status: CheckStatus::Pass,
-                                        detail: format!(
-                                            "role={}, tenant_id={tenant}, multi_tenant={}, rtt={}ms",
-                                            role.as_str(),
-                                            resp.multi_tenant,
-                                            rtt_ms
-                                        ),
+                                        detail,
                                     });
                                     Some((ch, role, resp))
                                 }
@@ -2321,5 +2391,36 @@ k = 1";
             "https://coord.example:9443"
         );
         assert_eq!(disabled_cfg.client.auth_token_file, Some(token_path));
+    }
+
+    #[test]
+    fn format_trial_status_line_handles_active_expired_and_limit_reached() {
+        assert_eq!(format_trial_status_line(0, 0, 0, false, 1_000), None);
+
+        assert_eq!(
+            format_trial_status_line(3_600_000, 3_600_000, 10_000, true, 1_000).as_deref(),
+            Some("TRIAL LIMIT REACHED — upgrade at https://shardc.dev/dashboard")
+        );
+
+        assert_eq!(
+            format_trial_status_line(750_000, 3_600_000, 1_000 + 3 * 86_400 - 10, false, 1_000)
+                .as_deref(),
+            Some("12.5 / 60.0 min used · 3d left")
+        );
+
+        assert_eq!(
+            format_trial_status_line(900_000, 3_600_000, 900, false, 1_000).as_deref(),
+            Some("15.0 / 60.0 min used · expired")
+        );
+
+        assert_eq!(
+            format_trial_status_line(300_000, 3_600_000, 0, false, 1_000).as_deref(),
+            Some("5.0 / 60.0 min used")
+        );
+
+        assert_eq!(
+            format_trial_status_line(0, 0, 1_000 + 86_400 + 1, false, 1_000).as_deref(),
+            Some("2d left")
+        );
     }
 }
