@@ -546,6 +546,8 @@ struct WorkerSessionEntry {
     supports_manifest_dir_mount: bool,
     supports_workspace_layout: bool,
     supports_conditional_overlapped_upload: bool,
+    supports_darwin_dsymutil: bool,
+    supports_darwin_llvm_ar: bool,
     cas_advertise_url: Option<String>,
     direct_fetch_hmac_secret: Option<DirectFetchSecret>,
     last_heartbeat: Instant,
@@ -776,6 +778,7 @@ struct RustWaiterSpec {
     requires_manifest_dir_mount: bool,
     requires_workspace_layout: bool,
     require_cranelift: bool,
+    require_darwin_dsymutil: bool,
 }
 
 #[derive(Debug)]
@@ -1347,6 +1350,7 @@ impl CoordinatorState {
         let requires_manifest_dir_mount = requested_manifest_dir_mount(req).is_some();
         let requires_workspace_layout = canonical_ws_rel_dir(req).is_some();
         let require_cranelift = request_requires_cranelift(req);
+        let require_darwin_dsymutil = crate::action_key::request_requires_darwin_dsymutil(req);
         let clamped_est_ms = req
             .estimated_duration_ms
             .min(self.config.max_estimated_duration_ms);
@@ -1365,6 +1369,7 @@ impl CoordinatorState {
             requires_manifest_dir_mount,
             requires_workspace_layout,
             require_cranelift,
+            require_darwin_dsymutil,
         }));
         self.insert_waiter_entry_locked(inner, kind, exclude_worker_id, clamped_est_ms, access)
     }
@@ -1574,6 +1579,8 @@ impl CoordinatorState {
                 supports_manifest_dir_mount,
                 supports_workspace_layout: reg.supports_workspace_layout,
                 supports_conditional_overlapped_upload: reg.supports_conditional_overlapped_upload,
+                supports_darwin_dsymutil: reg.supports_darwin_dsymutil,
+                supports_darwin_llvm_ar: reg.supports_darwin_llvm_ar,
                 cas_advertise_url,
                 direct_fetch_hmac_secret,
                 last_heartbeat: Instant::now(),
@@ -2004,6 +2011,8 @@ impl CoordinatorState {
                 auto_install_history
                     .retain(|_, ts| now.saturating_duration_since(*ts) < AUTO_INSTALL_COOLDOWN);
                 let effective_min_glibc = req.min_worker_glibc.as_ref().or(req.client_glibc.as_ref());
+                let requires_darwin_dsymutil =
+                    crate::action_key::request_requires_darwin_dsymutil(req);
                 for w in workers.values() {
                     if !w.auto_install_toolchains || !worker_matches_access(w, access) {
                         continue;
@@ -2015,6 +2024,9 @@ impl CoordinatorState {
                         continue;
                     }
                     if requires_workspace_layout && !w.supports_workspace_layout {
+                        continue;
+                    }
+                    if requires_darwin_dsymutil && !w.supports_darwin_dsymutil {
                         continue;
                     }
                     if needs_glibc && !glibc_at_least(w.glibc_version.as_ref(), effective_min_glibc)
@@ -2728,6 +2740,9 @@ impl CoordinatorState {
         let requires_manifest_dir_mount = requested_manifest_dir_mount(req).is_some();
         let requires_workspace_layout = canonical_ws_rel_dir(req).is_some();
         let require_cranelift = request_requires_cranelift(req);
+        let require_darwin_dsymutil = crate::action_key::request_requires_darwin_dsymutil(req);
+        let require_darwin_llvm_ar = crate::worker::toolchain::is_darwin_target(&req.target_triple)
+            && req.link_mode == crate::proto::LinkMode::None as i32;
         let effective_min_glibc = req.min_worker_glibc.as_ref().or(req.client_glibc.as_ref());
 
         let clamped_est_ms = req
@@ -2768,6 +2783,8 @@ impl CoordinatorState {
                         false,
                         require_cranelift,
                         Some(target_arch),
+                        require_darwin_dsymutil,
+                        require_darwin_llvm_ar,
                     ) && w.cpu_cores > 0
                     && w.max_concurrent_jobs > 0
                     && worker_active_load(w) < w.max_concurrent_jobs as usize
@@ -3302,8 +3319,8 @@ impl CoordinatorState {
                     supports_manifest_dir_mount: w.supports_manifest_dir_mount,
                     supports_workspace_layout: w.supports_workspace_layout,
                     clang: w.clang.clone(),
-                    supports_darwin_dsymutil: false,
-                    supports_darwin_llvm_ar: false,
+                    supports_darwin_dsymutil: w.supports_darwin_dsymutil,
+                    supports_darwin_llvm_ar: w.supports_darwin_llvm_ar,
                 });
             }
             workers.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
@@ -3452,6 +3469,8 @@ impl CoordinatorState {
                     bool,
                     bool,
                     bool,
+                    bool,
+                    bool,
                     Option<CanonicalClangKey>,
                 );
 
@@ -3477,6 +3496,8 @@ impl CoordinatorState {
                             w.supports_native_linking,
                             w.supports_manifest_dir_mount,
                             w.supports_workspace_layout,
+                            w.supports_darwin_dsymutil,
+                            w.supports_darwin_llvm_ar,
                             clang_key,
                         );
                         let acc = map.entry(key).or_default();
@@ -3504,6 +3525,8 @@ impl CoordinatorState {
                             supports_native_linking,
                             supports_manifest_dir_mount,
                             supports_workspace_layout,
+                            supports_darwin_dsymutil,
+                            supports_darwin_llvm_ar,
                             clang_key,
                         ),
                         acc,
@@ -3534,8 +3557,8 @@ impl CoordinatorState {
                         supports_manifest_dir_mount,
                         supports_workspace_layout,
                         clang: clang_key.as_ref().map(CanonicalClangKey::to_proto),
-                        supports_darwin_dsymutil: false,
-                        supports_darwin_llvm_ar: false,
+                        supports_darwin_dsymutil,
+                        supports_darwin_llvm_ar,
                     });
                 }
 
@@ -4672,6 +4695,8 @@ fn worker_matches_spec(
     require_cgu_sharding: bool,
     require_cranelift: bool,
     require_bitcode_target_arch: Option<&str>,
+    require_darwin_dsymutil: bool,
+    require_darwin_llvm_ar: bool,
 ) -> bool {
     if worker.max_concurrent_jobs == 0 {
         return false;
@@ -4683,6 +4708,11 @@ fn worker_matches_spec(
         return false;
     }
     if requires_workspace_layout && !worker.supports_workspace_layout {
+        return false;
+    }
+    if (require_darwin_dsymutil && !worker.supports_darwin_dsymutil)
+        || (require_darwin_llvm_ar && !worker.supports_darwin_llvm_ar)
+    {
         return false;
     }
     if rustc_commit_hash == "unknown" || rustc_commit_hash.is_empty() {
@@ -4816,6 +4846,7 @@ fn matches_requirements(
     let effective_min_glibc = req.min_worker_glibc.as_ref().or(req.client_glibc.as_ref());
     let requires_manifest_dir_mount = requested_manifest_dir_mount(req).is_some();
     let requires_workspace_layout = canonical_ws_rel_dir(req).is_some();
+    let require_darwin_dsymutil = crate::action_key::request_requires_darwin_dsymutil(req);
     worker_matches_spec(
         worker,
         &req.rustc_release,
@@ -4834,6 +4865,8 @@ fn matches_requirements(
         require_cgu_sharding,
         require_cranelift,
         None,
+        require_darwin_dsymutil,
+        false,
     )
 }
 
@@ -4883,6 +4916,8 @@ fn waiter_matches_worker(waiter: &QueuedWaiter, worker: &WorkerSessionEntry) -> 
             false,
             spec.require_cranelift,
             None,
+            spec.require_darwin_dsymutil,
+            false,
         ),
         WaiterKind::C {
             target_triple,
@@ -6815,6 +6850,7 @@ mod tests {
                 supports_native_linking: false,
                 cas_advertise_url: String::new(),
                 supports_conditional_overlapped_upload: false,
+                supports_darwin_llvm_ar: true,
                 ..Default::default()
             },
             tx,
@@ -6934,6 +6970,7 @@ mod tests {
                 supports_native_linking: false,
                 cas_advertise_url: String::new(),
                 supports_conditional_overlapped_upload: false,
+                supports_darwin_llvm_ar: true,
                 ..Default::default()
             },
             tx2,
@@ -7048,6 +7085,8 @@ mod tests {
                 cas_advertise_url: None,
                 direct_fetch_hmac_secret: None,
                 supports_conditional_overlapped_upload: false,
+                supports_darwin_dsymutil: false,
+                supports_darwin_llvm_ar: false,
                 last_heartbeat: Instant::now(),
                 tx,
                 shutdown_tx: Some(sd_tx),
@@ -9673,6 +9712,7 @@ mod tests {
                     toolchains: vec![tc.clone()],
                     sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
                     tenant_pool: "default".to_string(),
+                    supports_darwin_llvm_ar: true,
                     ..Default::default()
                 },
                 tx,
@@ -10366,5 +10406,209 @@ mod tests {
             Some(JobEvent::CCompleted { duration_ms: 12, .. })
         ));
         state.cancel_job_sync(&job_a.job_id, "cleanup");
+    }
+
+    #[test]
+    fn worker_matching_enforces_darwin_dsymutil_and_llvm_ar_and_preserves_in_anonymized_status() {
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                require_sandboxed_workers: Some(false),
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+
+        let worker_token = AuthPrincipal::Worker {
+            token_id: "tok_w".to_string(),
+            allowed_pools: vec![crate::config::DEFAULT_TENANT_POOL.to_string()],
+            worker_id_prefix: None,
+        };
+        let darwin_tc = ToolchainInfo {
+            rustc_release: "1.99.1".to_string(),
+            commit_hash: "abcdef1234567890".to_string(),
+            commit_date: "2026-01-01".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "21.1.0".to_string(),
+            target_triples: vec![
+                "x86_64-unknown-linux-gnu".to_string(),
+                "aarch64-apple-darwin".to_string(),
+            ],
+            cgu_sharding_supported: false,
+            supports_sysroot_lld_linking: true,
+            supports_darwin_lld_linking: true,
+            bitcode_sharding_supported: true,
+            llvm_targets: vec!["x86_64".to_string(), "aarch64".to_string()],
+            parallel_frontend_supported: false,
+            cranelift_supported: false,
+        };
+
+        let register = |id: &str, dsymutil: bool, llvm_ar: bool| {
+            let sid = state.alloc_session_id();
+            let (tx, rx) = mpsc::channel(8);
+            let (sd_tx, sd_rx) = oneshot::channel();
+            state
+                .register_worker_for_principal(
+                    &worker_token,
+                    sid,
+                    WorkerRegister {
+                        worker_id: id.to_string(),
+                        cpu_cores: 8,
+                        max_concurrent_jobs: 8,
+                        toolchains: vec![darwin_tc.clone()],
+                        glibc_version: None,
+                        auto_install_toolchains: false,
+                        speed_score: if !dsymutil && !llvm_ar { 10.0 } else { 4.0 },
+                        rtt_ms: 0.0,
+                        supports_tree_bundles: true,
+                        supports_native_linking: false,
+                        cas_advertise_url: String::new(),
+                        supports_conditional_overlapped_upload: false,
+                        tenant_pool: crate::config::DEFAULT_TENANT_POOL.to_string(),
+                        sandbox_mode: crate::config::SANDBOX_MODE_NONE.to_string(),
+                        supports_manifest_dir_mount: false,
+                        supports_workspace_layout: false,
+                        clang: None,
+                        supports_darwin_dsymutil: dsymutil,
+                        supports_darwin_llvm_ar: llvm_ar,
+                    },
+                    tx,
+                    sd_tx,
+                )
+                .unwrap();
+            (sid, rx, sd_rx)
+        };
+
+        // Fastest worker lacks both dsymutil and llvm-ar; two others provide one each.
+        let (_sid_plain, _rx_plain, _sd_plain) = register("w-darwin-plain", false, false);
+        let (sid_dsym, _rx_dsym, _sd_dsym) = register("w-darwin-dsym", true, false);
+        let (sid_ar, _rx_ar, _sd_ar) = register("w-darwin-ar", false, true);
+
+        let tenant = AuthPrincipal::Tenant {
+            token_id: "tok_acme".to_string(),
+            tenant_id: "acme".to_string(),
+            allowed_pools: vec![crate::config::DEFAULT_TENANT_POOL.to_string()],
+            quotas: Default::default(),
+            suspended: false,
+        };
+        let access = state.dispatch_access_for_principal(&tenant);
+
+        // 1. Darwin debug packed link requires supports_darwin_dsymutil (routes to w-darwin-dsym).
+        let dsym_req = ExecuteRequest {
+            protocol_version: crate::proto::PROTOCOL_VERSION,
+            rustc_release: "1.99.1".to_string(),
+            rustc_commit_hash: "abcdef1234567890".to_string(),
+            host_triple: "aarch64-apple-darwin".to_string(),
+            target_triple: "aarch64-apple-darwin".to_string(),
+            llvm_version: "21.1.0".to_string(),
+            link_mode: crate::proto::LinkMode::ClientVirtualSysroot as i32,
+            normalized_args: vec![
+                "-C".to_string(),
+                "debuginfo=2".to_string(),
+                "-C".to_string(),
+                "split-debuginfo=packed".to_string(),
+            ],
+            ..Default::default()
+        };
+        match state.try_assign_job_for_waiter_with_access(&dsym_req, None, None, false, &access) {
+            AssignDecision::Assigned(job) => {
+                assert_eq!(job.worker_id, "w-darwin-dsym");
+                assert_eq!(job.session_id, sid_dsym);
+                state.cancel_job_sync(&job.job_id, "test cleanup");
+            }
+            other => panic!("expected w-darwin-dsym assignment, got {other:?}"),
+        }
+
+        // Waiter matching also enforces require_darwin_dsymutil.
+        let waiter = state.register_queue_waiter_with_access(&dsym_req, None, access.clone());
+        {
+            let inner = state.inner.lock().unwrap();
+            let q_waiter = inner.wait_queue.get(&waiter.key).unwrap();
+            assert!(!waiter_matches_worker(q_waiter, &inner.workers["w-darwin-plain"]));
+            assert!(!waiter_matches_worker(q_waiter, &inner.workers["w-darwin-ar"]));
+            assert!(waiter_matches_worker(q_waiter, &inner.workers["w-darwin-dsym"]));
+        }
+        drop(waiter);
+
+        // 2. Darwin debuginfo=0 link does not require dsymutil (routes to fastest w-darwin-plain).
+        let nodbg_req = ExecuteRequest {
+            normalized_args: vec!["-C".to_string(), "debuginfo=0".to_string()],
+            ..dsym_req.clone()
+        };
+        match state.try_assign_job_for_waiter_with_access(&nodbg_req, None, None, false, &access) {
+            AssignDecision::Assigned(job) => {
+                assert_eq!(job.worker_id, "w-darwin-plain");
+                state.cancel_job_sync(&job.job_id, "test cleanup");
+            }
+            other => panic!("expected w-darwin-plain assignment, got {other:?}"),
+        }
+
+        // 3. Darwin .rlib bitcode Shard 0 requires supports_darwin_llvm_ar (routes to w-darwin-ar).
+        let darwin_rlib_req = ExecuteRequest {
+            protocol_version: crate::proto::PROTOCOL_VERSION,
+            rustc_release: "1.99.1".to_string(),
+            rustc_commit_hash: "abcdef1234567890".to_string(),
+            host_triple: "aarch64-apple-darwin".to_string(),
+            target_triple: "aarch64-apple-darwin".to_string(),
+            llvm_version: "21.1.0".to_string(),
+            link_mode: crate::proto::LinkMode::None as i32,
+            ..Default::default()
+        };
+        let shard0 = state
+            .try_assign_bitcode_shard0_with_access(&darwin_rlib_req, &access)
+            .expect("darwin rlib shard0 should assign to llvm-ar worker");
+        assert_eq!(shard0.worker_id, "w-darwin-ar");
+        assert_eq!(shard0.session_id, sid_ar);
+        state.cancel_job_sync(&shard0.job_id, "test cleanup");
+
+        // Linux .rlib bitcode Shard 0 does not require supports_darwin_llvm_ar (fastest wins).
+        let linux_rlib_req = ExecuteRequest {
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            ..darwin_rlib_req
+        };
+        let linux_shard0 = state
+            .try_assign_bitcode_shard0_with_access(&linux_rlib_req, &access)
+            .expect("linux rlib shard0 should assign");
+        assert_eq!(linux_shard0.worker_id, "w-darwin-plain");
+        state.cancel_job_sync(&linux_shard0.job_id, "test cleanup");
+
+        // 4. Both capability flags propagate in Admin cluster_status and stay distinct in anonymized GroupKey.
+        let admin_status = state
+            .cluster_status_for_principal(&AuthPrincipal::Admin { token_id: "adm".to_string() }, None)
+            .unwrap();
+        assert_eq!(admin_status.workers.len(), 3);
+        let admin_dsym = admin_status
+            .workers
+            .iter()
+            .find(|w| w.worker_id == "w-darwin-dsym")
+            .unwrap();
+        assert!(admin_dsym.supports_darwin_dsymutil);
+        assert!(!admin_dsym.supports_darwin_llvm_ar);
+        let admin_ar = admin_status
+            .workers
+            .iter()
+            .find(|w| w.worker_id == "w-darwin-ar")
+            .unwrap();
+        assert!(!admin_ar.supports_darwin_dsymutil);
+        assert!(admin_ar.supports_darwin_llvm_ar);
+
+        let tenant_status = state.cluster_status_for_principal(&tenant, None).unwrap();
+        assert_eq!(
+            tenant_status.workers.len(),
+            3,
+            "workers differing only in (supports_darwin_dsymutil, supports_darwin_llvm_ar) must not collapse"
+        );
+        let flags: Vec<(bool, bool)> = tenant_status
+            .workers
+            .iter()
+            .map(|w| (w.supports_darwin_dsymutil, w.supports_darwin_llvm_ar))
+            .collect();
+        assert!(flags.contains(&(false, false)));
+        assert!(flags.contains(&(true, false)));
+        assert!(flags.contains(&(false, true)));
     }
 }

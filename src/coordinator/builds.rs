@@ -25,6 +25,7 @@ const MAX_LIST_LIMIT: u32 = 200;
 const MAX_BUILD_WALL_MS: u64 = 86_400_000;
 const MAX_BUILD_ESTIMATED_LOCAL_MS: u64 = 86_400_000 * 1024;
 const MAX_BWOB_BYTES_SKIPPED: u64 = 100 * 1024 * 1024 * 1024;
+const MAX_COUNT_MAP_KEYS: usize = 32;
 
 const BUILDS_SCHEMA_SQL: &str = "
 PRAGMA journal_mode = WAL;
@@ -49,6 +50,8 @@ CREATE TABLE IF NOT EXISTS builds (
     peak_cores INTEGER NOT NULL,
     crate_names_index TEXT NOT NULL,
     spans_json TEXT NOT NULL,
+    offload_category_counts_json TEXT NOT NULL DEFAULT '{}',
+    fallback_reason_counts_json TEXT NOT NULL DEFAULT '{}',
     created_at_unix_secs INTEGER NOT NULL,
     PRIMARY KEY (tenant_id, build_id)
 );
@@ -69,6 +72,14 @@ struct StoredCrateSpan {
     fallback_reason: String,
     stderr_snippet: String,
     fix_hint: String,
+    #[serde(default)]
+    target_triple: String,
+    #[serde(default)]
+    link_mode: String,
+    #[serde(default)]
+    shadow_proc_macro_count: u32,
+    #[serde(default)]
+    offload_category: String,
 }
 
 struct TokenBucket {
@@ -163,6 +174,47 @@ fn escape_like_pattern(query: &str) -> String {
     escaped
 }
 
+fn migrate_builds_schema(conn: &Connection) -> anyhow::Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(builds)")?;
+    let existing_cols: std::collections::HashSet<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<_, _>>()?;
+    for (col, ddl) in [
+        (
+            "offload_category_counts_json",
+            "ALTER TABLE builds ADD COLUMN offload_category_counts_json TEXT NOT NULL DEFAULT '{}'",
+        ),
+        (
+            "fallback_reason_counts_json",
+            "ALTER TABLE builds ADD COLUMN fallback_reason_counts_json TEXT NOT NULL DEFAULT '{}'",
+        ),
+    ] {
+        if !existing_cols.contains(col) {
+            conn.execute(ddl, [])?;
+        }
+    }
+    Ok(())
+}
+
+fn sanitize_count_map(raw: &HashMap<String, u32>, cap: usize) -> HashMap<String, u32> {
+    let mut merged: HashMap<String, u32> = HashMap::new();
+    for (raw_key, &count) in raw {
+        if count == 0 {
+            continue;
+        }
+        let scrubbed = scrub_secrets_and_paths(raw_key, &[], MAX_REASON_STR_BYTES);
+        if scrubbed.is_empty() {
+            continue;
+        }
+        let entry = merged.entry(scrubbed).or_insert(0);
+        *entry = entry.saturating_add(count);
+    }
+    let mut entries: Vec<(String, u32)> = merged.into_iter().collect();
+    entries.sort_by(|(ka, ca), (kb, cb)| cb.cmp(ca).then_with(|| ka.cmp(kb)));
+    entries.truncate(cap);
+    entries.into_iter().collect()
+}
+
 fn summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BuildSummaryProto> {
     let build_id: String = row.get(0)?;
     let tenant_id: String = row.get(1)?;
@@ -179,6 +231,12 @@ fn summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BuildSummaryPro
     let total_crates: i64 = row.get(12)?;
     let bwob_bytes_skipped: i64 = row.get(13)?;
     let peak_cores: i64 = row.get(14)?;
+    let offload_category_counts_json: String = row.get(15)?;
+    let fallback_reason_counts_json: String = row.get(16)?;
+    let offload_category_counts: HashMap<String, u32> =
+        serde_json::from_str(&offload_category_counts_json).unwrap_or_default();
+    let fallback_reason_counts: HashMap<String, u32> =
+        serde_json::from_str(&fallback_reason_counts_json).unwrap_or_default();
 
     Ok(BuildSummaryProto {
         build_id,
@@ -196,8 +254,8 @@ fn summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BuildSummaryPro
         total_crates: u32::try_from(total_crates.max(0)).unwrap_or(u32::MAX),
         bwob_bytes_skipped: u64::try_from(bwob_bytes_skipped.max(0)).unwrap_or(0),
         peak_cores: u32::try_from(peak_cores.max(0)).unwrap_or(u32::MAX),
-        offload_category_counts: std::collections::HashMap::new(),
-        fallback_reason_counts: std::collections::HashMap::new(),
+        offload_category_counts,
+        fallback_reason_counts,
     })
 }
 
@@ -238,6 +296,9 @@ impl BuildStore {
         conn.execute_batch(BUILDS_SCHEMA_SQL).with_context(|| {
             format!("failed to initialize builds schema in {}", path.display())
         })?;
+        migrate_builds_schema(&conn).with_context(|| {
+            format!("failed to migrate builds schema in {}", path.display())
+        })?;
 
         Ok(Arc::new(Self {
             db: Mutex::new(conn),
@@ -261,6 +322,7 @@ impl BuildStore {
         let conn = Connection::open_in_memory().expect("failed to open in-memory builds sqlite db");
         conn.execute_batch(BUILDS_SCHEMA_SQL)
             .expect("failed to initialize in-memory builds schema");
+        migrate_builds_schema(&conn).expect("failed to migrate in-memory builds schema");
         let safe_burst = if burst.is_finite() {
             burst.max(0.0)
         } else {
@@ -342,6 +404,42 @@ impl BuildStore {
                 crate_names.insert(normalized_name);
             }
         }
+        let offload_category_counts = if req.offload_category_counts.is_empty() {
+            let mut tallied: HashMap<String, u32> = HashMap::new();
+            for span in bounded_in {
+                let cat = scrub_secrets_and_paths(&span.offload_category, &[], MAX_REASON_STR_BYTES);
+                if !cat.is_empty() {
+                    let entry = tallied.entry(cat).or_insert(0);
+                    *entry = entry.saturating_add(1);
+                }
+            }
+            sanitize_count_map(&tallied, MAX_COUNT_MAP_KEYS)
+        } else {
+            sanitize_count_map(&req.offload_category_counts, MAX_COUNT_MAP_KEYS)
+        };
+        let fallback_reason_counts = if req.fallback_reason_counts.is_empty() {
+            let mut tallied: HashMap<String, u32> = HashMap::new();
+            for span in bounded_in {
+                if normalize_crate_outcome(span.outcome)
+                    == CrateOutcomeProto::CrateOutcomeLocalFallback as i32
+                {
+                    let reason =
+                        scrub_secrets_and_paths(&span.fallback_reason, &[], MAX_REASON_STR_BYTES);
+                    if !reason.is_empty() {
+                        let entry = tallied.entry(reason).or_insert(0);
+                        *entry = entry.saturating_add(1);
+                    }
+                }
+            }
+            sanitize_count_map(&tallied, MAX_COUNT_MAP_KEYS)
+        } else {
+            sanitize_count_map(&req.fallback_reason_counts, MAX_COUNT_MAP_KEYS)
+        };
+        let offload_category_counts_json = serde_json::to_string(&offload_category_counts)
+            .context("failed to serialize offload_category_counts")?;
+        let fallback_reason_counts_json = serde_json::to_string(&fallback_reason_counts)
+            .context("failed to serialize fallback_reason_counts")?;
+
         let selected_indices = crate::telemetry::select_priority_span_indices(
             bounded_in,
             MAX_BUILD_SPANS,
@@ -381,6 +479,18 @@ impl BuildStore {
                     MAX_STDERR_SNIPPET_BYTES,
                 ),
                 fix_hint: scrub_secrets_and_paths(&span.fix_hint, &[], MAX_REASON_STR_BYTES),
+                target_triple: scrub_secrets_and_paths(
+                    &span.target_triple,
+                    &[],
+                    MAX_METADATA_STR_BYTES,
+                ),
+                link_mode: scrub_secrets_and_paths(&span.link_mode, &[], MAX_REASON_STR_BYTES),
+                shadow_proc_macro_count: span.shadow_proc_macro_count,
+                offload_category: scrub_secrets_and_paths(
+                    &span.offload_category,
+                    &[],
+                    MAX_REASON_STR_BYTES,
+                ),
             });
         }
         let crate_names_index = crate_names.into_iter().collect::<Vec<_>>().join(" ");
@@ -411,8 +521,10 @@ impl BuildStore {
                 peak_cores,
                 crate_names_index,
                 spans_json,
-                created_at_unix_secs
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                created_at_unix_secs,
+                offload_category_counts_json,
+                fallback_reason_counts_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             params![
                 tenant_id,
                 build_id,
@@ -432,6 +544,8 @@ impl BuildStore {
                 crate_names_index,
                 spans_json,
                 created_at_unix_secs,
+                offload_category_counts_json,
+                fallback_reason_counts_json,
             ],
         )?;
 
@@ -540,7 +654,9 @@ impl BuildStore {
                 cache_hits,
                 total_crates,
                 bwob_bytes_skipped,
-                peak_cores
+                peak_cores,
+                offload_category_counts_json,
+                fallback_reason_counts_json
              FROM builds
              WHERE tenant_id = ?1
                AND (?2 IS NULL OR started_at_unix_ms >= ?2)
@@ -606,11 +722,13 @@ impl BuildStore {
                     total_crates,
                     bwob_bytes_skipped,
                     peak_cores,
+                    offload_category_counts_json,
+                    fallback_reason_counts_json,
                     spans_json
                  FROM builds
                  WHERE tenant_id = ?1 AND build_id = ?2",
                 params![tenant_id, build_id],
-                |row| Ok((summary_from_row(row)?, row.get::<_, String>(15)?)),
+                |row| Ok((summary_from_row(row)?, row.get::<_, String>(17)?)),
             )
             .optional()?;
 
@@ -632,10 +750,10 @@ impl BuildStore {
                 fallback_reason: s.fallback_reason,
                 stderr_snippet: s.stderr_snippet,
                 fix_hint: s.fix_hint,
-                target_triple: String::new(),
-                link_mode: String::new(),
-                shadow_proc_macro_count: 0,
-                offload_category: String::new(),
+                target_triple: s.target_triple,
+                link_mode: s.link_mode,
+                shadow_proc_macro_count: s.shadow_proc_macro_count,
+                offload_category: s.offload_category,
             })
             .collect();
 
@@ -1023,5 +1141,232 @@ mod tests {
             .unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].build_id, build_id);
+    }
+
+    #[test]
+    fn builds_store_persists_m13d_span_fields_and_category_counts_and_migrates_legacy_db() {
+        let store = BuildStore::in_memory();
+
+        // 1. Synthesis across >512 spans + M13d span fields + CRATE_KIND_C_OBJECT.
+        let mut synth_req = sample_req("org/darwin-app", 1_700_000_020_000);
+        synth_req.spans.clear();
+        for idx in 0..550u64 {
+            synth_req.spans.push(CrateSpanProto {
+                crate_name: format!("dep_{idx}"),
+                kind: if idx == 0 {
+                    CrateKindProto::CrateKindCObject as i32
+                } else {
+                    CrateKindProto::CrateKindLib as i32
+                },
+                outcome: CrateOutcomeProto::CrateOutcomeRemoteHit as i32,
+                start_ms: idx,
+                duration_ms: 10,
+                estimated_local_ms: 40,
+                fallback_reason: "should_be_ignored_non_fallback".to_string(),
+                stderr_snippet: String::new(),
+                fix_hint: String::new(),
+                target_triple: "aarch64-apple-darwin".to_string(),
+                link_mode: "none".to_string(),
+                shadow_proc_macro_count: 0,
+                offload_category: if idx == 0 {
+                    "c_object_remote".to_string()
+                } else {
+                    "rust_rlib_remote".to_string()
+                },
+            });
+        }
+        synth_req.spans.push(CrateSpanProto {
+            crate_name: "app_bin".to_string(),
+            kind: CrateKindProto::CrateKindBin as i32,
+            outcome: CrateOutcomeProto::CrateOutcomeLocalFallback as i32,
+            start_ms: 600,
+            duration_ms: 50,
+            estimated_local_ms: 100,
+            fallback_reason: "darwin_debuginfo_local_link".to_string(),
+            stderr_snippet: String::new(),
+            fix_hint: String::new(),
+            target_triple: "aarch64-apple-darwin sc_live_secret999".to_string(),
+            link_mode: "client_virtual_sysroot ghp_tok123".to_string(),
+            shadow_proc_macro_count: 3,
+            offload_category: "darwin_dsym_fallback".to_string(),
+        });
+
+        let synth_id = store.record_build("acme", synth_req).unwrap();
+        let (synth_summary, synth_spans) = store.get_build("acme", &synth_id).unwrap().unwrap();
+        assert_eq!(synth_spans.len(), MAX_BUILD_SPANS);
+        assert_eq!(
+            synth_summary.offload_category_counts.get("rust_rlib_remote"),
+            Some(&549),
+            "synthesized counts must reflect all bounded_in spans beyond 512-span cap"
+        );
+        assert_eq!(
+            synth_summary.offload_category_counts.get("c_object_remote"),
+            Some(&1)
+        );
+        assert_eq!(
+            synth_summary.offload_category_counts.get("darwin_dsym_fallback"),
+            Some(&1)
+        );
+        assert_eq!(synth_summary.fallback_reason_counts.len(), 1);
+        assert_eq!(
+            synth_summary
+                .fallback_reason_counts
+                .get("darwin_debuginfo_local_link"),
+            Some(&1)
+        );
+
+        let app_span = synth_spans
+            .iter()
+            .find(|s| s.crate_name == "app_bin")
+            .unwrap();
+        assert_eq!(app_span.target_triple, "aarch64-apple-darwin [REDACTED]");
+        assert_eq!(app_span.link_mode, "client_virtual_sysroot [REDACTED]");
+        assert_eq!(app_span.shadow_proc_macro_count, 3);
+        assert_eq!(app_span.offload_category, "darwin_dsym_fallback");
+
+        // CRATE_KIND_C_OBJECT persists without falling back to CrateKindUnspecified.
+        let mut c_req = sample_req("org/c-obj", 1_700_000_021_000);
+        c_req.spans = vec![CrateSpanProto {
+            crate_name: "ring_aes".to_string(),
+            kind: CrateKindProto::CrateKindCObject as i32,
+            outcome: CrateOutcomeProto::CrateOutcomeRemoteMiss as i32,
+            start_ms: 0,
+            duration_ms: 42,
+            estimated_local_ms: 120,
+            fallback_reason: String::new(),
+            stderr_snippet: String::new(),
+            fix_hint: String::new(),
+            target_triple: "aarch64-apple-darwin".to_string(),
+            link_mode: "none".to_string(),
+            shadow_proc_macro_count: 0,
+            offload_category: "c_object_remote".to_string(),
+        }];
+        let c_id = store.record_build("acme", c_req).unwrap();
+        let (_, c_spans) = store.get_build("acme", &c_id).unwrap().unwrap();
+        assert_eq!(c_spans[0].kind, CrateKindProto::CrateKindCObject as i32);
+
+        // 2. Explicit count maps: scrubbing, colliding key sum, zero/empty drop, deterministic >32 cap.
+        let mut cap_req = sample_req("org/capped", 1_700_000_022_000);
+        cap_req.offload_category_counts.insert("".to_string(), 10);
+        cap_req
+            .offload_category_counts
+            .insert("zero_cat".to_string(), 0);
+        cap_req
+            .offload_category_counts
+            .insert("cat sc_live_alpha".to_string(), 7);
+        cap_req
+            .offload_category_counts
+            .insert("cat sc_live_beta".to_string(), 5);
+        for i in 0..40u32 {
+            // Tie at count=2: lexicographically smallest keys ("k_00".."k_30") survive after "cat [REDACTED]" (12).
+            cap_req
+                .offload_category_counts
+                .insert(format!("k_{i:02}"), 2);
+        }
+        cap_req
+            .fallback_reason_counts
+            .insert("Authorization: Bearer secret_xyz".to_string(), 3);
+        let cap_id = store.record_build("acme", cap_req).unwrap();
+        let (cap_summary, _) = store.get_build("acme", &cap_id).unwrap().unwrap();
+        assert_eq!(cap_summary.offload_category_counts.len(), 32);
+        assert_eq!(
+            cap_summary.offload_category_counts.get("cat [REDACTED]"),
+            Some(&12)
+        );
+        assert!(!cap_summary.offload_category_counts.contains_key(""));
+        assert!(!cap_summary.offload_category_counts.contains_key("zero_cat"));
+        assert!(cap_summary.offload_category_counts.contains_key("k_00"));
+        assert!(cap_summary.offload_category_counts.contains_key("k_30"));
+        assert!(!cap_summary.offload_category_counts.contains_key("k_31"));
+        assert_eq!(
+            cap_summary
+                .fallback_reason_counts
+                .get("Authorization: Bearer [REDACTED]"),
+            Some(&3)
+        );
+
+        let (listed, _) = store.list_builds("acme", 10, None, None, None, None).unwrap();
+        let listed_cap = listed.iter().find(|b| b.build_id == cap_id).unwrap();
+        assert_eq!(
+            listed_cap.offload_category_counts,
+            cap_summary.offload_category_counts
+        );
+        assert_eq!(
+            listed_cap.fallback_reason_counts,
+            cap_summary.fallback_reason_counts
+        );
+
+        // 3. Idempotent migration of a pre-M13d SQLite DB lacking the two count columns.
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_path = dir.path().join("legacy_builds.db");
+        {
+            let conn = Connection::open(&legacy_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE builds (
+                    tenant_id TEXT NOT NULL,
+                    build_id TEXT NOT NULL,
+                    repo TEXT NOT NULL,
+                    branch TEXT NOT NULL,
+                    commit_sha TEXT NOT NULL,
+                    command TEXT NOT NULL,
+                    source INTEGER NOT NULL,
+                    status INTEGER NOT NULL,
+                    started_at_unix_ms INTEGER NOT NULL,
+                    wall_ms INTEGER NOT NULL,
+                    estimated_local_ms INTEGER NOT NULL,
+                    cache_hits INTEGER NOT NULL,
+                    total_crates INTEGER NOT NULL,
+                    bwob_bytes_skipped INTEGER NOT NULL,
+                    peak_cores INTEGER NOT NULL,
+                    crate_names_index TEXT NOT NULL,
+                    spans_json TEXT NOT NULL,
+                    created_at_unix_secs INTEGER NOT NULL,
+                    PRIMARY KEY (tenant_id, build_id)
+                );",
+            )
+            .unwrap();
+            let legacy_spans_json = serde_json::json!([{
+                "crate_name": "old_crate",
+                "kind": CrateKindProto::CrateKindLib as i32,
+                "outcome": CrateOutcomeProto::CrateOutcomeRemoteHit as i32,
+                "start_ms": 1,
+                "duration_ms": 20,
+                "estimated_local_ms": 50,
+                "fallback_reason": "",
+                "stderr_snippet": "",
+                "fix_hint": ""
+            }])
+            .to_string();
+            conn.execute(
+                "INSERT INTO builds VALUES (
+                    'legacy_tenant', 'bld_old', 'org/old', 'main', 'abc', 'cargo build',
+                    1, 1, 1700000000000, 100, 300, 1, 1, 0, 4, 'old_crate', ?1, 1700000000
+                )",
+                params![legacy_spans_json],
+            )
+            .unwrap();
+        }
+
+        let migrated = BuildStore::open(&legacy_path).unwrap();
+        let (legacy_sum, legacy_spans) = migrated
+            .get_build("legacy_tenant", "bld_old")
+            .unwrap()
+            .unwrap();
+        assert!(legacy_sum.offload_category_counts.is_empty());
+        assert!(legacy_sum.fallback_reason_counts.is_empty());
+        assert_eq!(legacy_spans.len(), 1);
+        assert_eq!(legacy_spans[0].crate_name, "old_crate");
+        assert_eq!(legacy_spans[0].target_triple, "");
+        assert_eq!(legacy_spans[0].link_mode, "");
+        assert_eq!(legacy_spans[0].shadow_proc_macro_count, 0);
+        assert_eq!(legacy_spans[0].offload_category, "");
+
+        // Re-opening again runs migrate_builds_schema idempotently without error.
+        drop(migrated);
+        let reopened = BuildStore::open(&legacy_path).unwrap();
+        let new_id = reopened
+            .record_build("legacy_tenant", sample_req("org/new", 1_700_000_030_000))
+            .unwrap();
+        assert!(reopened.get_build("legacy_tenant", &new_id).unwrap().is_some());
     }
 }
