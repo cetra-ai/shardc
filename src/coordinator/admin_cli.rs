@@ -161,6 +161,10 @@ struct TenantQuotasJson {
     max_concurrent_jobs: u32,
     max_private_cas_bytes: u64,
     max_session_pin_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_active_compile_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trial_expires_at_unix_secs: Option<u64>,
 }
 
 impl From<&TenantQuotas> for TenantQuotasJson {
@@ -170,6 +174,8 @@ impl From<&TenantQuotas> for TenantQuotasJson {
             max_concurrent_jobs: q.max_concurrent_jobs,
             max_private_cas_bytes: q.max_private_cas_bytes,
             max_session_pin_bytes: q.max_session_pin_bytes,
+            max_active_compile_ms: q.max_active_compile_ms,
+            trial_expires_at_unix_secs: q.trial_expires_at_unix_secs,
         }
     }
 }
@@ -181,6 +187,8 @@ impl From<&TenantQuotasProto> for TenantQuotasJson {
             max_concurrent_jobs: q.max_concurrent_jobs,
             max_private_cas_bytes: q.max_private_cas_bytes,
             max_session_pin_bytes: q.max_session_pin_bytes,
+            max_active_compile_ms: q.max_active_compile_ms.filter(|&v| v > 0),
+            trial_expires_at_unix_secs: q.trial_expires_at_unix_secs.filter(|&v| v > 0),
         }
     }
 }
@@ -200,6 +208,7 @@ struct UsageBucketJson {
     cas_upload_bytes: u64,
     cas_download_bytes: u64,
     peak_private_cas_bytes: u64,
+    active_compile_ms: u64,
 }
 
 impl From<&UsageBucketProto> for UsageBucketJson {
@@ -218,6 +227,7 @@ impl From<&UsageBucketProto> for UsageBucketJson {
             cas_upload_bytes: b.cas_upload_bytes,
             cas_download_bytes: b.cas_download_bytes,
             peak_private_cas_bytes: b.peak_private_cas_bytes,
+            active_compile_ms: b.active_compile_ms,
         }
     }
 }
@@ -232,6 +242,10 @@ struct UsageResponseJson {
     current_session_pinned_bytes: u64,
     current_active_jobs: u32,
     quotas: Option<TenantQuotasJson>,
+    trial_active_compile_ms: u64,
+    trial_max_active_compile_ms: u64,
+    trial_expires_at_unix_secs: u64,
+    trial_limit_reached: bool,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -874,6 +888,19 @@ pub fn format_whoami_response(resp: &WhoAmIResponse) -> String {
     }
     let _ = writeln!(out, "Multi-tenant: {}", resp.multi_tenant);
     let _ = writeln!(out, "ActionKey version: {}", resp.action_key_version);
+    if resp.trial_max_active_compile_ms > 0
+        || resp.trial_expires_at_unix_secs > 0
+        || resp.trial_limit_reached
+    {
+        let _ = writeln!(
+            out,
+            "Trial: active_compile_ms={}, max_active_compile_ms={}, expires_at_unix_secs={}, limit_reached={}",
+            resp.trial_active_compile_ms,
+            resp.trial_max_active_compile_ms,
+            resp.trial_expires_at_unix_secs,
+            resp.trial_limit_reached
+        );
+    }
     if resp.suspended {
         let _ = writeln!(out, "Suspended: true");
     }
@@ -936,6 +963,19 @@ pub fn format_usage_response(resp: &GetUsageResponse) -> String {
             q.max_session_pin_bytes
         );
     }
+    if resp.trial_max_active_compile_ms > 0
+        || resp.trial_expires_at_unix_secs > 0
+        || resp.trial_limit_reached
+    {
+        let _ = writeln!(
+            out,
+            "Trial: active_compile_ms={}, max_active_compile_ms={}, expires_at_unix_secs={}, limit_reached={}",
+            resp.trial_active_compile_ms,
+            resp.trial_max_active_compile_ms,
+            resp.trial_expires_at_unix_secs,
+            resp.trial_limit_reached
+        );
+    }
     if let Some(t) = &resp.totals {
         let _ = writeln!(
             out,
@@ -947,6 +987,9 @@ pub fn format_usage_response(resp: &GetUsageResponse) -> String {
             "Remote CPU: {} ms (wall: {} ms)",
             t.remote_cpu_ms, t.remote_wall_ms
         );
+        if t.active_compile_ms > 0 {
+            let _ = writeln!(out, "Active compile: {} ms", t.active_compile_ms);
+        }
         let _ = writeln!(
             out,
             "Action cache: {} private hits, {} public hits, {} misses, C-AC: {} hits / {} misses",
@@ -997,6 +1040,10 @@ fn usage_response_to_json(resp: &GetUsageResponse) -> UsageResponseJson {
         current_session_pinned_bytes: resp.current_session_pinned_bytes,
         current_active_jobs: resp.current_active_jobs,
         quotas: resp.quotas.as_ref().map(TenantQuotasJson::from),
+        trial_active_compile_ms: resp.trial_active_compile_ms,
+        trial_max_active_compile_ms: resp.trial_max_active_compile_ms,
+        trial_expires_at_unix_secs: resp.trial_expires_at_unix_secs,
+        trial_limit_reached: resp.trial_limit_reached,
     }
 }
 

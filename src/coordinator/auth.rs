@@ -487,16 +487,113 @@ struct LastUsedState {
 }
 
 /// Durable SQLite-backed hashed bearer token registry with an in-memory `RwLock` lookup cache.
-/// Strict lock order across held locks: `db` -> `policies` -> `cache` (and `db` -> `last_used_state`).
+/// Strict lock order across held locks: `db` -> `policies` -> `pending_trial_compile_ms` -> `cache`
+/// (and `db` -> `last_used_state`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrialLimitViolation {
+    Expired {
+        expires_at_unix_secs: u64,
+    },
+    CompileCap {
+        used_ms: u64,
+        max_ms: u64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LiveTrialStatus {
+    pub active_compile_ms: u64,
+    pub max_active_compile_ms: u64,
+    pub expires_at_unix_secs: u64,
+    pub limit_reached: bool,
+}
+
+fn evaluate_trial_limit(
+    policy: &TenantPolicy,
+    live_in_flight_ms: u64,
+    now_unix_secs: u64,
+) -> Result<(), TrialLimitViolation> {
+    let q = &policy.quotas;
+    if q.max_active_compile_ms.is_none() && q.trial_expires_at_unix_secs.is_none() {
+        return Ok(());
+    }
+    if let Some(exp) = q.trial_expires_at_unix_secs
+        && now_unix_secs >= exp
+    {
+        return Err(TrialLimitViolation::Expired {
+            expires_at_unix_secs: exp,
+        });
+    }
+    if let Some(max) = q.max_active_compile_ms {
+        let used = policy.trial_active_compile_ms.saturating_add(live_in_flight_ms);
+        if used >= max {
+            return Err(TrialLimitViolation::CompileCap {
+                used_ms: used,
+                max_ms: max,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn flush_pending_trial_ms_locked(
+    conn: &mut Connection,
+    pending: &Mutex<HashMap<String, u64>>,
+) -> anyhow::Result<usize> {
+    let drained = {
+        let mut guard = pending
+            .lock()
+            .map_err(|_| anyhow::anyhow!("auth pending_trial_compile_ms mutex poisoned"))?;
+        if guard.is_empty() {
+            return Ok(0);
+        }
+        std::mem::take(&mut *guard)
+    };
+    let count = drained.len();
+    let res: anyhow::Result<()> = (|| {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE tenant_policies
+                 SET trial_active_compile_ms = CASE
+                     WHEN trial_active_compile_ms > 9223372036854775807 - ?1 THEN 9223372036854775807
+                     ELSE trial_active_compile_ms + ?1
+                 END
+                 WHERE tenant_id = ?2",
+            )?;
+            for (tenant_id, delta) in &drained {
+                let delta_i64 = i64::try_from(*delta).unwrap_or(i64::MAX);
+                stmt.execute(params![delta_i64, tenant_id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    })();
+    if let Err(err) = res {
+        if let Ok(mut guard) = pending.lock() {
+            for (tenant_id, delta) in drained {
+                guard
+                    .entry(tenant_id)
+                    .and_modify(|cur| *cur = cur.saturating_add(delta))
+                    .or_insert(delta);
+            }
+        }
+        return Err(err);
+    }
+    Ok(count)
+}
+
 pub struct TokenStore {
     db: Mutex<Connection>,
     policies: RwLock<HashMap<String, TenantPolicy>>,
+    pending_trial_compile_ms: Mutex<HashMap<String, u64>>,
     cache: RwLock<HashMap<[u8; 32], CachedToken>>,
     last_used_state: Mutex<LastUsedState>,
 }
 
 impl Drop for TokenStore {
     fn drop(&mut self) {
+        let _ = self.flush_trial_active_compile_ms();
         let _ = self.flush_last_used();
     }
 }
@@ -1145,6 +1242,7 @@ impl TokenStore {
         Ok(Arc::new(Self {
             db: Mutex::new(conn),
             policies: RwLock::new(policies_map),
+            pending_trial_compile_ms: Mutex::new(HashMap::new()),
             cache: RwLock::new(cache),
             last_used_state: Mutex::new(LastUsedState {
                 recorded: recorded_last_used,
@@ -1548,6 +1646,8 @@ impl TokenStore {
             .db
             .lock()
             .map_err(|_| TokenStoreError::Internal(anyhow::anyhow!("auth db mutex poisoned")))?;
+        flush_pending_trial_ms_locked(&mut db, &self.pending_trial_compile_ms)
+            .map_err(TokenStoreError::Internal)?;
         let tx = db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| TokenStoreError::Internal(e.into()))?;
@@ -1600,7 +1700,7 @@ impl TokenStore {
 
         tx.commit().map_err(|e| TokenStoreError::Internal(e.into()))?;
 
-        let policy = TenantPolicy {
+        let mut policy = TenantPolicy {
             tenant_id: tenant_id.to_string(),
             quotas,
             suspended,
@@ -1608,11 +1708,20 @@ impl TokenStore {
             updated_at_unix_secs,
         };
 
-        // Strict lock order: db -> policies -> cache.
-        let mut policies = self.policies.write().map_err(|_| {
-            TokenStoreError::Internal(anyhow::anyhow!("auth policies lock poisoned"))
-        })?;
-        policies.insert(tenant_id.to_string(), policy.clone());
+        // Strict lock order: db -> policies -> pending_trial_compile_ms -> cache.
+        {
+            let mut policies = self.policies.write().map_err(|_| {
+                TokenStoreError::Internal(anyhow::anyhow!("auth policies lock poisoned"))
+            })?;
+            let pending = self.pending_trial_compile_ms.lock().map_err(|_| {
+                TokenStoreError::Internal(anyhow::anyhow!(
+                    "auth pending_trial_compile_ms lock poisoned"
+                ))
+            })?;
+            policy.trial_active_compile_ms =
+                trial_active_compile_ms.saturating_add(pending.get(tenant_id).copied().unwrap_or(0));
+            policies.insert(tenant_id.to_string(), policy.clone());
+        }
 
         let mut cache = self
             .cache
@@ -1648,11 +1757,13 @@ impl TokenStore {
             .db
             .lock()
             .map_err(|_| TokenStoreError::Internal(anyhow::anyhow!("auth db mutex poisoned")))?;
+        flush_pending_trial_ms_locked(&mut db, &self.pending_trial_compile_ms)
+            .map_err(TokenStoreError::Internal)?;
         let tx = db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| TokenStoreError::Internal(e.into()))?;
 
-        let policy = if let Some(mut existing) = read_tenant_policy_row(&tx, tenant_id)? {
+        let mut policy = if let Some(mut existing) = read_tenant_policy_row(&tx, tenant_id)? {
             tx.execute(
                 "UPDATE tenant_policies
                  SET suspended = ?1, updated_at_unix_secs = ?2
@@ -1724,12 +1835,22 @@ impl TokenStore {
         };
 
         tx.commit().map_err(|e| TokenStoreError::Internal(e.into()))?;
+        let sql_trial_ms = policy.trial_active_compile_ms;
 
-        // Strict lock order: db -> policies -> cache.
-        let mut policies = self.policies.write().map_err(|_| {
-            TokenStoreError::Internal(anyhow::anyhow!("auth policies lock poisoned"))
-        })?;
-        policies.insert(tenant_id.to_string(), policy.clone());
+        // Strict lock order: db -> policies -> pending_trial_compile_ms -> cache.
+        {
+            let mut policies = self.policies.write().map_err(|_| {
+                TokenStoreError::Internal(anyhow::anyhow!("auth policies lock poisoned"))
+            })?;
+            let pending = self.pending_trial_compile_ms.lock().map_err(|_| {
+                TokenStoreError::Internal(anyhow::anyhow!(
+                    "auth pending_trial_compile_ms lock poisoned"
+                ))
+            })?;
+            policy.trial_active_compile_ms =
+                sql_trial_ms.saturating_add(pending.get(tenant_id).copied().unwrap_or(0));
+            policies.insert(tenant_id.to_string(), policy.clone());
+        }
 
         let mut cache = self
             .cache
@@ -1770,6 +1891,86 @@ impl TokenStore {
             .read()
             .map(|p| p.values().cloned().collect())
             .unwrap_or_default()
+    }
+
+    /// Credits active cloud compile milliseconds to `tenant_id` in memory (zero I/O).
+    pub fn record_trial_active_compile_ms(&self, tenant_id: &str, delta_ms: u64) {
+        if tenant_id.is_empty() || delta_ms == 0 {
+            return;
+        }
+        let Ok(mut policies) = self.policies.write() else {
+            return;
+        };
+        let Some(policy) = policies.get_mut(tenant_id) else {
+            return;
+        };
+        if policy.quotas.max_active_compile_ms.is_none()
+            && policy.quotas.trial_expires_at_unix_secs.is_none()
+        {
+            return;
+        }
+        policy.trial_active_compile_ms = policy.trial_active_compile_ms.saturating_add(delta_ms);
+        if let Ok(mut pending) = self.pending_trial_compile_ms.lock() {
+            pending
+                .entry(tenant_id.to_string())
+                .and_modify(|cur| *cur = cur.saturating_add(delta_ms))
+                .or_insert(delta_ms);
+        }
+    }
+
+    /// Flushes pending `trial_active_compile_ms` increments to SQLite in a single `IMMEDIATE` transaction.
+    pub fn flush_trial_active_compile_ms(&self) -> anyhow::Result<usize> {
+        let mut db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("auth db mutex poisoned"))?;
+        flush_pending_trial_ms_locked(&mut db, &self.pending_trial_compile_ms)
+    }
+
+    /// Returns live trial telemetry for `tenant_id` under a single read guard on `policies`.
+    pub fn live_trial_status(
+        &self,
+        tenant_id: &str,
+        live_in_flight_ms: u64,
+        now_unix_secs: u64,
+    ) -> LiveTrialStatus {
+        let Ok(policies) = self.policies.read() else {
+            return LiveTrialStatus::default();
+        };
+        let Some(policy) = policies.get(tenant_id) else {
+            return LiveTrialStatus::default();
+        };
+        let has_trial_cap = policy.quotas.max_active_compile_ms.is_some()
+            || policy.quotas.trial_expires_at_unix_secs.is_some();
+        let active_compile_ms = if has_trial_cap {
+            policy
+                .trial_active_compile_ms
+                .saturating_add(live_in_flight_ms)
+        } else {
+            policy.trial_active_compile_ms
+        };
+        LiveTrialStatus {
+            active_compile_ms,
+            max_active_compile_ms: policy.quotas.max_active_compile_ms.unwrap_or(0),
+            expires_at_unix_secs: policy.quotas.trial_expires_at_unix_secs.unwrap_or(0),
+            limit_reached: evaluate_trial_limit(policy, live_in_flight_ms, now_unix_secs).is_err(),
+        }
+    }
+
+    /// Evaluates whether `tenant_id` is currently within its trial expiry and compile cap.
+    pub fn check_trial_limit(
+        &self,
+        tenant_id: &str,
+        live_in_flight_ms: u64,
+        now_unix_secs: u64,
+    ) -> Result<(), TrialLimitViolation> {
+        let Ok(policies) = self.policies.read() else {
+            return Ok(());
+        };
+        let Some(policy) = policies.get(tenant_id) else {
+            return Ok(());
+        };
+        evaluate_trial_limit(policy, live_in_flight_ms, now_unix_secs)
     }
 }
 
@@ -2675,5 +2876,115 @@ mod tests {
             ..TenantQuotas::starter()
         };
         assert!(too_big.validate().is_err());
+    }
+
+    #[test]
+    fn check_trial_limit_enforces_expiry_and_compile_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("trial-limit-auth.db");
+        let store = TokenStore::open(&db_path).unwrap();
+
+        let trial_quotas = TenantQuotas {
+            max_active_compile_ms: Some(10_000),
+            trial_expires_at_unix_secs: Some(2_000),
+            ..TenantQuotas::starter()
+        };
+        store.update_tenant_quotas("t1", trial_quotas).unwrap();
+
+        // Within both deadlines.
+        assert_eq!(store.check_trial_limit("t1", 5_000, 1_500), Ok(()));
+        assert_eq!(
+            store.live_trial_status("t1", 5_000, 1_500),
+            LiveTrialStatus {
+                active_compile_ms: 5_000,
+                max_active_compile_ms: 10_000,
+                expires_at_unix_secs: 2_000,
+                limit_reached: false,
+            }
+        );
+
+        // Compile cap reached via live in-flight ms.
+        assert_eq!(
+            store.check_trial_limit("t1", 10_000, 1_500),
+            Err(TrialLimitViolation::CompileCap {
+                used_ms: 10_000,
+                max_ms: 10_000,
+            })
+        );
+        assert!(store.live_trial_status("t1", 10_000, 1_500).limit_reached);
+
+        // Expiry checked before compile cap.
+        assert_eq!(
+            store.check_trial_limit("t1", 10_000, 2_000),
+            Err(TrialLimitViolation::Expired {
+                expires_at_unix_secs: 2_000,
+            })
+        );
+        assert!(store.live_trial_status("t1", 0, 2_000).limit_reached);
+
+        // Upgrading to a paid plan (caps cleared) lifts limits and stops adding live_in_flight_ms.
+        store.record_trial_active_compile_ms("t1", 400);
+        store.update_tenant_quotas("t1", TenantQuotas::pro()).unwrap();
+        assert_eq!(store.check_trial_limit("t1", 50_000, 3_000), Ok(()));
+        assert_eq!(
+            store.live_trial_status("t1", 50_000, 3_000),
+            LiveTrialStatus {
+                active_compile_ms: 400,
+                max_active_compile_ms: 0,
+                expires_at_unix_secs: 0,
+                limit_reached: false,
+            }
+        );
+    }
+
+    #[test]
+    fn flush_trial_active_compile_ms_persists_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("trial-flush-auth.db");
+        let store = TokenStore::open(&db_path).unwrap();
+
+        let trial_quotas = TenantQuotas {
+            max_active_compile_ms: Some(10_000),
+            trial_expires_at_unix_secs: Some(2_000_000_000),
+            ..TenantQuotas::starter()
+        };
+        store.update_tenant_quotas("t1", trial_quotas).unwrap();
+
+        store.record_trial_active_compile_ms("t1", 250);
+        store.record_trial_active_compile_ms("t1", 150);
+        assert_eq!(
+            store.live_trial_status("t1", 50, 1_000_000_000),
+            LiveTrialStatus {
+                active_compile_ms: 450,
+                max_active_compile_ms: 10_000,
+                expires_at_unix_secs: 2_000_000_000,
+                limit_reached: false,
+            }
+        );
+
+        assert_eq!(store.flush_trial_active_compile_ms().unwrap(), 1);
+        store.record_trial_active_compile_ms("t1", 100);
+
+        // update_tenant_quotas flushes pending before SQLite tx and preserves monotonic sum.
+        let (pol, _) = store
+            .update_tenant_quotas(
+                "t1",
+                TenantQuotas {
+                    max_active_compile_ms: Some(20_000),
+                    ..trial_quotas
+                },
+            )
+            .unwrap();
+        assert_eq!(pol.trial_active_compile_ms, 500);
+
+        // Record another increment and rely on Drop (or reopen) to persist.
+        store.record_trial_active_compile_ms("t1", 75);
+        drop(store);
+
+        let reopened = TokenStore::open(&db_path).unwrap();
+        assert_eq!(
+            reopened.get_tenant_policy("t1").unwrap().trial_active_compile_ms,
+            575
+        );
     }
 }

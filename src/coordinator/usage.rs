@@ -349,6 +349,15 @@ impl UsageStore {
         });
     }
 
+    pub fn record_active_compile_ms(&self, tenant_id: &str, delta_ms: u64) {
+        if tenant_id.is_empty() || delta_ms == 0 {
+            return;
+        }
+        self.apply_update(tenant_id, current_hour_bucket_unix_secs(), |c| {
+            c.active_compile_ms = c.active_compile_ms.saturating_add(delta_ms);
+        });
+    }
+
     /// Flushes all pending hourly rollup deltas to SQLite in a single transaction.
     ///
     /// Acquires `db` before briefly locking `pending` to drain it, then drops `pending`

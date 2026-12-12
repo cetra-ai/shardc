@@ -29,8 +29,8 @@ use crate::cas::{
 };
 use crate::config::{Config, MAX_C_OBJECT_STDIO_BYTES};
 use crate::coordinator::auth::{
-    AuthPrincipal, AuthRole, CreateTokenParams, TenantQuotas, TokenRecord, TokenStore,
-    TokenStoreError, now_unix_secs,
+    AuthPrincipal, AuthRole, CreateTokenParams, LiveTrialStatus, TenantQuotas, TokenRecord,
+    TokenStore, TokenStoreError, TrialLimitViolation, now_unix_secs,
 };
 use crate::coordinator::prewarm::extract_prewarm_spec_from_request;
 use crate::coordinator::state::{
@@ -173,6 +173,29 @@ fn require_not_suspended(principal: &AuthPrincipal) -> Result<(), Status> {
     } else {
         Ok(())
     }
+}
+
+fn trial_violation_to_status(v: TrialLimitViolation) -> Status {
+    match v {
+        TrialLimitViolation::CompileCap { .. } => Status::resource_exhausted(
+            "trial_limit_reached:compile_cap: Free trial compile limit (60 min) reached. Upgrade at https://shardc.dev/dashboard",
+        ),
+        TrialLimitViolation::Expired { .. } => Status::resource_exhausted(
+            "trial_limit_reached:expired: 7-day free trial expired. Upgrade at https://shardc.dev/dashboard",
+        ),
+    }
+}
+
+fn require_trial_within_limits(
+    state: &CoordinatorState,
+    principal: &AuthPrincipal,
+) -> Result<(), Status> {
+    if let Some(tid) = principal.tenant_id() {
+        state
+            .check_trial_limit(tid)
+            .map_err(trial_violation_to_status)?;
+    }
+    Ok(())
 }
 
 fn require_admin_store(
@@ -997,6 +1020,7 @@ impl CasService for CasServiceImpl {
             "CasService/FindMissingBlobs",
         )?;
         require_not_suspended(&principal)?;
+        require_trial_within_limits(&self.state, &principal)?;
         let req = request.into_inner();
         let ns = principal_namespace(&principal);
         let max_pin_bytes = principal_max_pin_bytes(&principal);
@@ -1028,6 +1052,7 @@ impl CasService for CasServiceImpl {
             "CasService/UploadBlob",
         )?;
         require_not_suspended(&principal)?;
+        require_trial_within_limits(&self.state, &principal)?;
         register_principal_cas_quota(&self.state, &principal);
         let mut stream = request.into_inner();
         let first = stream
@@ -1382,6 +1407,7 @@ impl CasService for CasServiceImpl {
             "CasService/DownloadBlob",
         )?;
         require_not_suspended(&principal)?;
+        require_trial_within_limits(&self.state, &principal)?;
         let req = request.into_inner();
         let digest = req.digest;
         let preferred_zstd_level = req.preferred_zstd_level;
@@ -1426,6 +1452,7 @@ impl CasService for CasServiceImpl {
             "CasService/BatchUploadBlobs",
         )?;
         require_not_suspended(&principal)?;
+        require_trial_within_limits(&self.state, &principal)?;
         register_principal_cas_quota(&self.state, &principal);
         let mut stream = request.into_inner();
         let (chunk_tx, mut chunk_rx) = mpsc::channel::<Option<BlobChunk>>(8);
@@ -1511,6 +1538,7 @@ impl CasService for CasServiceImpl {
             "CasService/BatchDownloadBlobs",
         )?;
         require_not_suspended(&principal)?;
+        require_trial_within_limits(&self.state, &principal)?;
         let req = request.into_inner();
         let digests = req.digests;
         let preferred_zstd_level = req.preferred_zstd_level;
@@ -1576,6 +1604,7 @@ impl CasService for CasServiceImpl {
             "CasService/RenewSessionLease",
         )?;
         require_not_suspended(&principal)?;
+        require_trial_within_limits(&self.state, &principal)?;
         let req = request.into_inner();
         let ns = principal_namespace(&principal);
         let ttl_secs = self
@@ -2628,6 +2657,7 @@ impl ExecutionService for ExecutionServiceImpl {
             "ExecutionService/GetActionResult",
         )?;
         require_not_suspended(&principal)?;
+        require_trial_within_limits(&self.state, &principal)?;
         let req = request.into_inner();
         let ns = principal_namespace(&principal);
         let max_pin_bytes = principal_max_pin_bytes(&principal);
@@ -2677,6 +2707,7 @@ impl ExecutionService for ExecutionServiceImpl {
             "ExecutionService/PrepareAction",
         )?;
         require_not_suspended(&principal)?;
+        require_trial_within_limits(&self.state, &principal)?;
         let req = request.into_inner();
         let ns = principal_namespace(&principal);
         let max_pin_bytes = principal_max_pin_bytes(&principal);
@@ -2763,6 +2794,7 @@ impl ExecutionService for ExecutionServiceImpl {
             "ExecutionService/GetCObjectResult",
         )?;
         require_not_suspended(&principal)?;
+        require_trial_within_limits(&self.state, &principal)?;
         let req = request.into_inner();
         let ns = principal_namespace(&principal);
         let max_pin_bytes = principal_max_pin_bytes(&principal);
@@ -2829,6 +2861,7 @@ impl ExecutionService for ExecutionServiceImpl {
             "ExecutionService/PutCObjectResult",
         )?;
         require_not_suspended(&principal)?;
+        require_trial_within_limits(&self.state, &principal)?;
         register_principal_cas_quota(&self.state, &principal);
         let req = request.into_inner();
         let ns = principal_namespace(&principal);
@@ -2996,6 +3029,7 @@ impl ExecutionService for ExecutionServiceImpl {
             "ExecutionService/ExecuteC",
         )?;
         require_not_suspended(&principal)?;
+        require_trial_within_limits(&self.state, &principal)?;
         register_principal_cas_quota(&self.state, &principal);
 
         let req = request.into_inner();
@@ -3155,9 +3189,16 @@ impl ExecutionService for ExecutionServiceImpl {
 
             let mut waiter: Option<QueueWaiterGuard> = None;
             let mut assigned: AssignedCJob = loop {
-                if waiter.as_ref().is_some_and(QueueWaiterGuard::is_canceled)
-                    || self.state.is_tenant_suspended(ns)
-                {
+                if self.state.is_tenant_suspended(ns) {
+                    drop(waiter);
+                    return Err(Status::permission_denied("tenant account suspended"));
+                }
+                if let Err(v) = self.state.check_trial_limit(ns) {
+                    drop(waiter);
+                    self.state.cancel_tenant_queued_waiters(ns);
+                    return Err(trial_violation_to_status(v));
+                }
+                if waiter.as_ref().is_some_and(QueueWaiterGuard::is_canceled) {
                     drop(waiter);
                     return Err(Status::permission_denied("tenant account suspended"));
                 }
@@ -3207,6 +3248,10 @@ impl ExecutionService for ExecutionServiceImpl {
                             if self.state.is_tenant_suspended(ns) {
                                 return Err(Status::permission_denied("tenant account suspended"));
                             }
+                            if let Err(v) = self.state.check_trial_limit(ns) {
+                                self.state.cancel_tenant_queued_waiters(ns);
+                                return Err(trial_violation_to_status(v));
+                            }
                             match self.state.enqueue_c_waiter(
                                 access.clone(),
                                 &req.target_triple,
@@ -3235,9 +3280,16 @@ impl ExecutionService for ExecutionServiceImpl {
                                 }));
                             }
                             _ = notified_fut => {
-                                if waiter.as_ref().is_some_and(QueueWaiterGuard::is_canceled)
-                                    || self.state.is_tenant_suspended(ns)
-                                {
+                                if self.state.is_tenant_suspended(ns) {
+                                    drop(waiter);
+                                    return Err(Status::permission_denied("tenant account suspended"));
+                                }
+                                if let Err(v) = self.state.check_trial_limit(ns) {
+                                    drop(waiter);
+                                    self.state.cancel_tenant_queued_waiters(ns);
+                                    return Err(trial_violation_to_status(v));
+                                }
+                                if waiter.as_ref().is_some_and(QueueWaiterGuard::is_canceled) {
                                     drop(waiter);
                                     return Err(Status::permission_denied("tenant account suspended"));
                                 }
@@ -3532,6 +3584,7 @@ impl ExecutionService for ExecutionServiceImpl {
             "ExecutionService/Execute",
         )?;
         require_not_suspended(&principal)?;
+        require_trial_within_limits(&self.state, &principal)?;
         register_principal_cas_quota(&self.state, &principal);
         let req = request.into_inner();
         if req.protocol_version != PROTOCOL_VERSION {
@@ -3582,6 +3635,7 @@ impl ExecutionService for ExecutionServiceImpl {
             "ExecutionService/ExecuteShards",
         )?;
         require_not_suspended(&principal)?;
+        require_trial_within_limits(&self.state, &principal)?;
         register_principal_cas_quota(&self.state, &principal);
         let req = request.into_inner();
         let Some(base_req) = req.base_request.clone() else {
@@ -6009,9 +6063,20 @@ async fn run_execute_task(
 
         let mut waiter: Option<QueueWaiterGuard> = None;
         let assigned = loop {
-            if waiter.as_ref().is_some_and(QueueWaiterGuard::is_canceled)
-                || state.is_tenant_suspended(&caller_namespace)
-            {
+            if state.is_tenant_suspended(&caller_namespace) {
+                drop(waiter);
+                let _ = tx
+                    .send(Err(Status::permission_denied("tenant account suspended")))
+                    .await;
+                return;
+            }
+            if let Err(v) = state.check_trial_limit(&caller_namespace) {
+                drop(waiter);
+                state.cancel_tenant_queued_waiters(&caller_namespace);
+                let _ = tx.send(Err(trial_violation_to_status(v))).await;
+                return;
+            }
+            if waiter.as_ref().is_some_and(QueueWaiterGuard::is_canceled) {
                 drop(waiter);
                 let _ = tx
                     .send(Err(Status::permission_denied("tenant account suspended")))
@@ -6067,6 +6132,11 @@ async fn run_execute_task(
                                 .await;
                             return;
                         }
+                        if let Err(v) = state.check_trial_limit(&caller_namespace) {
+                            state.cancel_tenant_queued_waiters(&caller_namespace);
+                            let _ = tx.send(Err(trial_violation_to_status(v))).await;
+                            return;
+                        }
                         match state.try_register_queue_waiter_with_access(
                             &req,
                             exclude_worker_id.as_deref(),
@@ -6108,9 +6178,20 @@ async fn run_execute_task(
                             return;
                         }
                         _ = notified_fut => {
-                            if waiter.as_ref().is_some_and(QueueWaiterGuard::is_canceled)
-                                || state.is_tenant_suspended(&caller_namespace)
-                            {
+                            if state.is_tenant_suspended(&caller_namespace) {
+                                drop(waiter);
+                                let _ = tx
+                                    .send(Err(Status::permission_denied("tenant account suspended")))
+                                    .await;
+                                return;
+                            }
+                            if let Err(v) = state.check_trial_limit(&caller_namespace) {
+                                drop(waiter);
+                                state.cancel_tenant_queued_waiters(&caller_namespace);
+                                let _ = tx.send(Err(trial_violation_to_status(v))).await;
+                                return;
+                            }
+                            if waiter.as_ref().is_some_and(QueueWaiterGuard::is_canceled) {
                                 drop(waiter);
                                 let _ = tx
                                     .send(Err(Status::permission_denied("tenant account suspended")))
@@ -7066,20 +7147,38 @@ impl IdentityService for IdentityServiceImpl {
             ],
             "IdentityService/WhoAmI",
         )?;
+        let authoritative_quotas = match &principal {
+            AuthPrincipal::Tenant {
+                tenant_id, quotas, ..
+            } => {
+                let policy_quotas = self
+                    .state
+                    .auth_store
+                    .as_ref()
+                    .and_then(|s| s.get_tenant_policy(tenant_id))
+                    .map(|p| p.quotas);
+                Some(policy_quotas.unwrap_or(*quotas).to_proto())
+            }
+            _ => principal.quotas().as_ref().map(TenantQuotas::to_proto),
+        };
+        let trial_status = match principal.tenant_id() {
+            Some(tid) => self.state.live_trial_status(tid),
+            None => LiveTrialStatus::default(),
+        };
         Ok(Response::new(WhoAmIResponse {
             role: principal.role().to_proto() as i32,
             token_id: principal.token_id().unwrap_or_default().to_string(),
             tenant_id: principal.tenant_id().unwrap_or_default().to_string(),
             allowed_pools: principal.allowed_pools().to_vec(),
-            quotas: principal.quotas().as_ref().map(TenantQuotas::to_proto),
+            quotas: authoritative_quotas,
             multi_tenant: self.state.is_multi_tenant(),
             action_key_version: 2,
             supports_crates_io_fetch: self.state.crates_io_fetcher.is_some(),
             suspended: principal.is_suspended(),
-            trial_active_compile_ms: 0,
-            trial_max_active_compile_ms: 0,
-            trial_expires_at_unix_secs: 0,
-            trial_limit_reached: false,
+            trial_active_compile_ms: trial_status.active_compile_ms,
+            trial_max_active_compile_ms: trial_status.max_active_compile_ms,
+            trial_expires_at_unix_secs: trial_status.expires_at_unix_secs,
+            trial_limit_reached: trial_status.limit_reached,
         }))
     }
 }
@@ -7189,6 +7288,7 @@ impl AdminService for AdminServiceImpl {
             .ok_or_else(|| Status::invalid_argument("quotas is required"))?;
         let quotas = TenantQuotas::from_proto(&quotas_proto)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        self.state.checkpoint_active_compile_ms(Some(&tenant_id));
         let (policy, updated_active_tokens) =
             tokio::task::spawn_blocking(move || store.update_tenant_quotas(&tenant_id, quotas))
                 .await
@@ -7292,7 +7392,14 @@ impl UsageService for UsageServiceImpl {
                         "tenant tokens may only query their own usage",
                     ));
                 }
-                (tenant_id.clone(), Some(quotas.to_proto()))
+                let auth_quotas = self
+                    .state
+                    .auth_store
+                    .as_ref()
+                    .and_then(|s| s.get_tenant_policy(tenant_id))
+                    .map(|p| p.quotas)
+                    .unwrap_or(*quotas);
+                (tenant_id.clone(), Some(auth_quotas.to_proto()))
             }
             AuthPrincipal::Admin { .. } => {
                 let target_tenant = req
@@ -7342,6 +7449,9 @@ impl UsageService for UsageServiceImpl {
             }
         };
 
+        self.state
+            .checkpoint_active_compile_ms(Some(&target_tenant));
+
         let usage = Arc::clone(&self.state.usage);
         let tenant_c = target_tenant.clone();
         let from = req.from_unix_secs;
@@ -7364,6 +7474,7 @@ impl UsageService for UsageServiceImpl {
             .state
             .session_lease_pinned_bytes_in(&target_tenant);
         let current_active_jobs = self.state.tenant_active_job_count(&target_tenant);
+        let trial_status = self.state.live_trial_status(&target_tenant);
 
         Ok(Response::new(GetUsageResponse {
             tenant_id: target_tenant,
@@ -7377,10 +7488,10 @@ impl UsageService for UsageServiceImpl {
             current_session_pinned_bytes,
             current_active_jobs,
             quotas,
-            trial_active_compile_ms: 0,
-            trial_max_active_compile_ms: 0,
-            trial_expires_at_unix_secs: 0,
-            trial_limit_reached: false,
+            trial_active_compile_ms: trial_status.active_compile_ms,
+            trial_max_active_compile_ms: trial_status.max_active_compile_ms,
+            trial_expires_at_unix_secs: trial_status.expires_at_unix_secs,
+            trial_limit_reached: trial_status.limit_reached,
         }))
     }
 }
@@ -7677,13 +7788,53 @@ pub async fn run_coordinator(config: &Config) -> anyhow::Result<()> {
         multi_tenant = config.coordinator.multi_tenant,
         "coordinator listening"
     );
-    serve_coordinator_on_listener(listener, state).await
+    let shutdown = async {
+        #[cfg(unix)]
+        {
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(mut sigterm) => {
+                    tokio::select! {
+                        res = tokio::signal::ctrl_c() => {
+                            if let Err(err) = res {
+                                tracing::warn!(error = %err, "failed listening for SIGINT");
+                            }
+                        }
+                        _ = sigterm.recv() => {}
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to install SIGTERM handler; falling back to SIGINT only");
+                    if let Err(err) = tokio::signal::ctrl_c().await {
+                        tracing::warn!(error = %err, "failed listening for SIGINT");
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if let Err(err) = tokio::signal::ctrl_c().await {
+                tracing::warn!(error = %err, "failed listening for SIGINT");
+            }
+        }
+    };
+    serve_coordinator_on_listener_with_shutdown(listener, state, shutdown).await
 }
 
 pub async fn serve_coordinator_on_listener(
     listener: TcpListener,
     state: Arc<CoordinatorState>,
 ) -> anyhow::Result<()> {
+    serve_coordinator_on_listener_with_shutdown(listener, state, std::future::pending::<()>()).await
+}
+
+pub async fn serve_coordinator_on_listener_with_shutdown<F>(
+    listener: TcpListener,
+    state: Arc<CoordinatorState>,
+    shutdown: F,
+) -> anyhow::Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     let transport =
         crate::transport::CoordinatorServerTransport::from_coordinator_config_with_auth_store(
             &state.config,
@@ -7742,16 +7893,23 @@ pub async fn serve_coordinator_on_listener(
                 let should_prune_builds = last_builds_prune.elapsed() >= Duration::from_secs(60);
                 let maintenance_state = Arc::clone(&reaper_state);
                 let _ = tokio::task::spawn_blocking(move || {
+                    maintenance_state.checkpoint_active_compile_ms(None);
                     if let Err(err) = maintenance_state.usage.flush() {
                         tracing::warn!(error = %err, "periodic usage rollup flush failed");
                     }
-                    if let Some(ref store) = maintenance_state.auth_store
-                        && let Err(err) = store.flush_last_used()
-                    {
-                        tracing::warn!(
-                            error = %err,
-                            "failed to flush auth token last_used timestamps"
-                        );
+                    if let Some(ref store) = maintenance_state.auth_store {
+                        if let Err(err) = store.flush_trial_active_compile_ms() {
+                            tracing::warn!(
+                                error = %err,
+                                "failed to flush trial active compile ms"
+                            );
+                        }
+                        if let Err(err) = store.flush_last_used() {
+                            tracing::warn!(
+                                error = %err,
+                                "failed to flush auth token last_used timestamps"
+                            );
+                        }
                     }
                     let evicted = maintenance_state.sweep_all_tenant_private_cas_quotas();
                     if evicted > 0 {
@@ -7842,7 +8000,9 @@ pub async fn serve_coordinator_on_listener(
     );
 
     let prewarm_svc = tonic::service::interceptor::InterceptedService::new(
-        PrewarmServiceServer::new(PrewarmServiceImpl { state })
+        PrewarmServiceServer::new(PrewarmServiceImpl {
+            state: Arc::clone(&state),
+        })
             .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES),
         transport.auth_interceptor,
@@ -7861,7 +8021,13 @@ pub async fn serve_coordinator_on_listener(
             .tls_config(tls_cfg)
             .context("failed to configure coordinator server TLS")?;
     }
-    builder
+    let shutdown_state = Arc::clone(&state);
+    let shutdown_signal = async move {
+        shutdown.await;
+        shutdown_state.checkpoint_active_compile_ms(None);
+        shutdown_state.shutdown_all_workers();
+    };
+    let serve_res = builder
         .add_service(cas_svc)
         .add_service(exec_svc)
         .add_service(worker_svc)
@@ -7870,10 +8036,36 @@ pub async fn serve_coordinator_on_listener(
         .add_service(usage_svc)
         .add_service(build_telemetry_svc)
         .add_service(prewarm_svc)
-        .serve_with_incoming(incoming)
-        .await?;
+        .serve_with_incoming_shutdown(incoming, shutdown_signal)
+        .await;
 
-    Ok(())
+    drop(_reaper_guard);
+    drop(_metrics_guard);
+
+    let flush_state = Arc::clone(&state);
+    let _ = tokio::task::spawn_blocking(move || {
+        flush_state.checkpoint_active_compile_ms(None);
+        if let Err(err) = flush_state.usage.flush() {
+            tracing::warn!(error = %err, "shutdown usage rollup flush failed");
+        }
+        if let Some(ref store) = flush_state.auth_store {
+            if let Err(err) = store.flush_trial_active_compile_ms() {
+                tracing::warn!(
+                    error = %err,
+                    "shutdown trial active compile ms flush failed"
+                );
+            }
+            if let Err(err) = store.flush_last_used() {
+                tracing::warn!(
+                    error = %err,
+                    "shutdown auth token last_used flush failed"
+                );
+            }
+        }
+    })
+    .await;
+
+    serve_res.map_err(Into::into)
 }
 
 #[cfg(test)]
@@ -21362,5 +21554,185 @@ mod tests {
         }
         assert_eq!(coord.state.tenant_active_job_count("acme"), 0);
         drop(w_tx);
+    }
+
+    #[tokio::test]
+    async fn serve_coordinator_graceful_shutdown_flushes_active_compile_ms() {
+        use crate::proto::ClangToolchainInfo;
+        use crate::proto::execution_service_client::ExecutionServiceClient;
+        use crate::proto::worker_service_client::WorkerServiceClient;
+        use crate::transport::BearerAuthInterceptor;
+        use tonic::service::interceptor::InterceptedService;
+
+        let dir = TempDir::new().unwrap();
+        let mut config = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        config.coordinator.multi_tenant = true;
+        config.coordinator.require_sandboxed_workers = Some(true);
+        let state = CoordinatorState::open(&config).unwrap();
+        let store = state.auth_store.as_ref().unwrap();
+
+        let trial_quotas = TenantQuotas {
+            max_active_compile_ms: Some(60_000),
+            trial_expires_at_unix_secs: Some(u64::MAX / 4),
+            ..TenantQuotas::starter()
+        };
+        store.update_tenant_quotas("acme", trial_quotas).unwrap();
+        let worker_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Worker,
+                tenant_id: None,
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "w".to_string(),
+            })
+            .unwrap();
+        let acme_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("acme".to_string()),
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "acme".to_string(),
+            })
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let server_state = Arc::clone(&state);
+        let server_task = tokio::spawn(async move {
+            serve_coordinator_on_listener_with_shutdown(listener, server_state, async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+        });
+
+        let channel = Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut worker_client = WorkerServiceClient::new(InterceptedService::new(
+            channel.clone(),
+            BearerAuthInterceptor::from_optional_token(Some(&worker_tok.plaintext_token)).unwrap(),
+        ));
+        let (w_tx, w_rx) = mpsc::channel(16);
+        w_tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::Register(
+                crate::proto::WorkerRegister {
+                    worker_id: "w-shutdown-flush".to_string(),
+                    cpu_cores: 4,
+                    max_concurrent_jobs: 4,
+                    toolchains: Vec::new(),
+                    glibc_version: None,
+                    auto_install_toolchains: false,
+                    speed_score: 5.0,
+                    rtt_ms: 1.0,
+                    supports_tree_bundles: true,
+                    supports_native_linking: false,
+                    cas_advertise_url: String::new(),
+                    supports_conditional_overlapped_upload: false,
+                    tenant_pool: "default".to_string(),
+                    sandbox_mode: crate::config::SANDBOX_MODE_LINUX_NS.to_string(),
+                    supports_manifest_dir_mount: false,
+                    supports_workspace_layout: false,
+                    clang: Some(ClangToolchainInfo {
+                        clang_version: "19.1.7".to_string(),
+                        version_banner: "Ubuntu clang version 19.1.7".to_string(),
+                        supported_targets: vec!["aarch64-apple-darwin".to_string()],
+                        supported_languages: vec!["c".to_string()],
+                    }),
+                },
+            )),
+        })
+        .await
+        .unwrap();
+        let mut w_stream = worker_client
+            .worker_session(ReceiverStream::new(w_rx))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(matches!(
+            w_stream.message().await.unwrap().unwrap().msg,
+            Some(coordinator_to_worker::Msg::Registered(_))
+        ));
+
+        let pp_bytes = b"int graceful_flush(void) { return 42; }\n".to_vec();
+        let pp_digest = blake3::hash(&pp_bytes).to_hex().to_string();
+        let req = ExecuteCRequest {
+            protocol_version: PROTOCOL_VERSION,
+            target_triple: "aarch64-apple-darwin".to_string(),
+            deployment_target: "14.0".to_string(),
+            language: "c".to_string(),
+            compile_flags: vec!["-O2".to_string()],
+            preprocessed_digest: pp_digest.clone(),
+            preprocessed_size_bytes: pp_bytes.len() as u64,
+            inline_preprocessed: Some(InlineBlob {
+                digest: pp_digest,
+                data: pp_bytes.clone(),
+                is_zstd: false,
+                raw_len: pp_bytes.len() as u64,
+            }),
+            output_rel_path: "flush.o".to_string(),
+            no_cache: true,
+            session_id: String::new(),
+            local_idle_slots: 0,
+            prefer_remote_queue: true,
+        };
+        let mut acme_exec = ExecutionServiceClient::new(InterceptedService::new(
+            channel,
+            BearerAuthInterceptor::from_optional_token(Some(&acme_tok.plaintext_token)).unwrap(),
+        ));
+        let client_task = tokio::spawn(async move { acme_exec.execute_c(req).await });
+
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(3), w_stream.message())
+                .await
+                .expect("timed out waiting for AssignCJob")
+                .unwrap()
+                .unwrap()
+                .msg,
+            Some(coordinator_to_worker::Msg::AssignCJob(_))
+        ));
+        assert_eq!(state.tenant_active_job_count("acme"), 1);
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let _ = shutdown_tx.send(());
+
+        tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("graceful shutdown must not hang with open WorkerSession")
+            .unwrap()
+            .unwrap();
+        let _ = client_task.await;
+        drop(w_tx);
+        drop(state);
+
+        let auth_reopened = TokenStore::open(&config.coordinator_auth_db_path()).unwrap();
+        let persisted_trial_ms = auth_reopened
+            .get_tenant_policy("acme")
+            .unwrap()
+            .trial_active_compile_ms;
+        assert!(
+            persisted_trial_ms >= 20,
+            "expected persisted trial_active_compile_ms >= 20, got {persisted_trial_ms}"
+        );
+
+        let usage_reopened =
+            crate::coordinator::usage::UsageStore::open(&config.coordinator_usage_db_path())
+                .unwrap();
+        let (totals, _) = usage_reopened.query_usage("acme", None, None, 24).unwrap();
+        assert!(
+            totals.active_compile_ms >= 20,
+            "expected persisted usage active_compile_ms >= 20, got {}",
+            totals.active_compile_ms
+        );
     }
 }
