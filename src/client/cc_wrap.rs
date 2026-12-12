@@ -10,7 +10,7 @@ use std::process::Stdio;
 use anyhow::Context;
 
 use crate::client::classify::lexical_normalize;
-use crate::client::daemon::DaemonClient;
+use crate::client::daemon::{DaemonClient, ExecuteCRemoteOutcome};
 use crate::config::{Config, MAX_C_OBJECT_STDIO_BYTES};
 use crate::worker::codegen_plugin::is_safe_filename;
 
@@ -53,6 +53,7 @@ const SEPARATE_VALUE_FLAGS: &[&str] = &[
     "-MQ",
     "-x",
     "-target",
+    "--target",
     "-arch",
     "-Xclang",
     "-mllvm",
@@ -82,10 +83,11 @@ const STRIPPED_VALUE_FLAGS: &[&str] = &[
     "-MF",
     "-MT",
     "-MQ",
+    "-isysroot",
 ];
 
 const NON_STRIPPED_VALUE_FLAGS: &[&str] = &[
-    "-x", "-target", "-arch", "-Xclang", "-mllvm", "-param", "--param", "-G",
+    "-x", "-target", "--target", "-arch", "-Xclang", "-mllvm", "-param", "--param", "-G",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,10 +100,13 @@ pub enum CcClassification {
 pub struct CcInvocation {
     pub input_path: PathBuf,
     pub output_path: PathBuf,
-    pub language_mode: String, // "c" or "c++"
+    pub language_mode: String, // "c" | "c++" | "objective-c" | "objective-c++"
     pub depfile_path: Option<PathBuf>,
     pub has_mt_or_mq: bool,
     pub debuginfo_enabled: bool,
+    pub explicit_target: Option<String>,
+    pub explicit_arch: Option<String>,
+    pub deployment_target: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -231,7 +236,6 @@ fn is_rejected_flag(arg: &str) -> bool {
             | "-dumpversion"
             | "-B"
             | "--sysroot"
-            | "-isysroot"
     ) || arg.starts_with("-save-temps=")
         || arg.starts_with("-fcoverage-")
         || arg.starts_with("-fprofile-")
@@ -243,11 +247,45 @@ fn is_rejected_flag(arg: &str) -> bool {
         || arg.starts_with("-B")
         || arg.starts_with("-specs=")
         || arg.starts_with("--sysroot=")
-        || arg.starts_with("-isysroot")
 }
 
-/// Classifies a C/C++ compiler invocation as eligible for `-E` preprocessed
-/// action caching or pass-through to the real local compiler.
+fn parse_supported_x_lang(lang: &str) -> Option<&'static str> {
+    match lang {
+        "c" => Some("c"),
+        "c++" => Some("c++"),
+        "objective-c" => Some("objective-c"),
+        "objective-c++" => Some("objective-c++"),
+        _ => None,
+    }
+}
+
+fn is_pure_dotted_version(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('.')
+        && !s.ends_with('.')
+        && !s.contains("..")
+        && s.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+}
+
+fn extract_macos_deployment_flag(arg: &str) -> Option<&str> {
+    if let Some(ver) = arg
+        .strip_prefix("-mmacosx-version-min=")
+        .or_else(|| arg.strip_prefix("-mmacos-version-min="))
+        .or_else(|| arg.strip_prefix("-mtargetos=macos"))
+    {
+        return is_pure_dotted_version(ver).then_some(ver);
+    }
+    None
+}
+
+fn is_darwin_deployment_cli_flag(arg: &str) -> bool {
+    arg.starts_with("-mmacosx-version-min=")
+        || arg.starts_with("-mmacos-version-min=")
+        || arg.starts_with("-mtargetos=macos")
+}
+
+/// Classifies a C/C++/Objective-C compiler invocation as eligible for `-E`
+/// preprocessed caching / remote execution or pass-through to the real local compiler.
 pub fn classify_cc_args(
     args: &[String],
     is_cxx: bool,
@@ -267,6 +305,9 @@ pub fn classify_cc_args(
     let mut depfile_path: Option<PathBuf> = None;
     let mut has_mt_or_mq = false;
     let mut debuginfo_enabled = false;
+    let mut explicit_target: Option<String> = None;
+    let mut explicit_arch: Option<String> = None;
+    let mut cli_deployment_target: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -348,18 +389,47 @@ pub fn classify_cc_args(
             let Some(lang) = args.get(i + 1).map(String::as_str) else {
                 return CcClassification::PassThrough("dangling flag value");
             };
-            if lang != "c" && lang != "c++" {
+            let Some(canon) = parse_supported_x_lang(lang) else {
                 return CcClassification::PassThrough("unsupported -x language");
-            }
-            explicit_lang = Some(if lang == "c++" { "c++" } else { "c" });
+            };
+            explicit_lang = Some(canon);
             i += 2;
             continue;
         }
         if let Some(lang) = arg.strip_prefix("-x") {
-            if lang != "c" && lang != "c++" {
+            let Some(canon) = parse_supported_x_lang(lang) else {
                 return CcClassification::PassThrough("unsupported -x language");
+            };
+            explicit_lang = Some(canon);
+            i += 1;
+            continue;
+        }
+
+        // Must run BEFORE SEPARATE_VALUE_FLAGS so -arch/-target/--target are recorded.
+        if arg == "-arch" {
+            let Some(val) = args.get(i + 1) else {
+                return CcClassification::PassThrough("dangling flag value");
+            };
+            if explicit_arch.is_some() {
+                return CcClassification::PassThrough("universal multi-arch build");
             }
-            explicit_lang = Some(if lang == "c++" { "c++" } else { "c" });
+            explicit_arch = Some(val.clone());
+            i += 2;
+            continue;
+        }
+        if arg == "-target" || arg == "--target" {
+            let Some(val) = args.get(i + 1) else {
+                return CcClassification::PassThrough("dangling flag value");
+            };
+            explicit_target = Some(val.clone());
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--target=") {
+            if val.is_empty() {
+                return CcClassification::PassThrough("empty --target value");
+            }
+            explicit_target = Some(val.to_string());
             i += 1;
             continue;
         }
@@ -374,6 +444,12 @@ pub fn classify_cc_args(
 
         if arg == "-c" {
             saw_c = true;
+            i += 1;
+            continue;
+        }
+
+        if let Some(ver) = extract_macos_deployment_flag(arg) {
+            cli_deployment_target = Some(ver.to_string());
             i += 1;
             continue;
         }
@@ -409,7 +485,7 @@ pub fn classify_cc_args(
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("");
-    if !matches!(ext, "c" | "cc" | "cpp" | "cxx" | "C") {
+    if !matches!(ext, "c" | "cc" | "cpp" | "cxx" | "C" | "m" | "mm") {
         return CcClassification::PassThrough("non-C/C++ input extension");
     }
     if has_md_or_mmd && depfile_path.is_none() {
@@ -418,11 +494,26 @@ pub fn classify_cc_args(
 
     let language_mode = if let Some(lang) = explicit_lang {
         lang.to_string()
+    } else if ext == "m" {
+        if is_cxx {
+            "objective-c++".to_string()
+        } else {
+            "objective-c".to_string()
+        }
+    } else if ext == "mm" {
+        "objective-c++".to_string()
     } else if is_cxx || ext != "c" {
         "c++".to_string()
     } else {
         "c".to_string()
     };
+
+    let deployment_target = cli_deployment_target.or_else(|| {
+        env.get("MACOSX_DEPLOYMENT_TARGET")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    });
 
     CcClassification::Eligible(CcInvocation {
         input_path,
@@ -431,6 +522,9 @@ pub fn classify_cc_args(
         depfile_path,
         has_mt_or_mq,
         debuginfo_enabled,
+        explicit_target,
+        explicit_arch,
+        deployment_target,
     })
 }
 
@@ -454,6 +548,43 @@ async fn run_probe_cmd(
             args.join(" ")
         )
     })
+}
+
+fn should_resolve_via_xcrun(path: &Path) -> bool {
+    let normalized = lexical_normalize(path);
+    matches!(
+        normalized.to_str(),
+        Some("/usr/bin/cc" | "/usr/bin/c++" | "/usr/bin/clang" | "/usr/bin/clang++")
+    )
+}
+
+async fn resolve_macos_xcrun_compiler(real_compiler: &Path, language_mode: &str) -> PathBuf {
+    if !cfg!(target_os = "macos") || !should_resolve_via_xcrun(real_compiler) {
+        return real_compiler.to_path_buf();
+    }
+    let is_cxx_tool = matches!(
+        real_compiler.file_name().and_then(|n| n.to_str()),
+        Some("c++" | "clang++")
+    ) || matches!(language_mode, "c++" | "objective-c++");
+    let tool = if is_cxx_tool { "clang++" } else { "clang" };
+    let mut cmd = tokio::process::Command::new("xcrun");
+    cmd.args(["--find", tool])
+        .env_remove("SHARDC_AUTH_TOKEN")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    match cmd.output().await {
+        Ok(out) if out.status.success() => {
+            let resolved = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if resolved.is_empty() {
+                real_compiler.to_path_buf()
+            } else {
+                PathBuf::from(resolved)
+            }
+        }
+        _ => real_compiler.to_path_buf(),
+    }
 }
 
 fn compiler_probe_cache_key(real_compiler: &Path, language_mode: &str) -> anyhow::Result<String> {
@@ -519,7 +650,8 @@ pub async fn probe_compiler_identity(
         .resolved_data_dir()
         .join("client")
         .join("cc_probe_cache.json");
-    let cache_key = compiler_probe_cache_key(real_compiler, language_mode)?;
+    let probe_key_compiler = resolve_macos_xcrun_compiler(real_compiler, language_mode).await;
+    let cache_key = compiler_probe_cache_key(&probe_key_compiler, language_mode)?;
 
     let mut cache_map: HashMap<String, CompilerIdentity> = match std::fs::read(&cache_path) {
         Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
@@ -948,6 +1080,181 @@ pub fn compute_cc_cache_key(
     h.finalize().to_hex().to_string()
 }
 
+fn normalize_darwin_triple(raw: &str) -> Option<(&'static str, Option<String>)> {
+    let rest = raw
+        .strip_prefix("arm64-apple-")
+        .or_else(|| raw.strip_prefix("aarch64-apple-"))?;
+    if let Some(darwin_ver) = rest.strip_prefix("darwin") {
+        if darwin_ver.is_empty() {
+            return Some(("aarch64-apple-darwin", None));
+        }
+        if !is_pure_dotted_version(darwin_ver) {
+            return None;
+        }
+        let major: u32 = darwin_ver.split('.').next()?.parse().ok()?;
+        let inferred = (major >= 20).then(|| format!("{}.0", major - 9));
+        return Some(("aarch64-apple-darwin", inferred));
+    }
+    if let Some(macos_ver) = rest
+        .strip_prefix("macosx")
+        .or_else(|| rest.strip_prefix("macos"))
+    {
+        if macos_ver.is_empty() {
+            return Some(("aarch64-apple-darwin", None));
+        }
+        if !is_pure_dotted_version(macos_ver) {
+            return None;
+        }
+        return Some(("aarch64-apple-darwin", Some(macos_ver.to_string())));
+    }
+    None
+}
+
+fn normalize_linux_host_triple(raw: &str) -> Option<&'static str> {
+    if raw == "x86_64-linux-gnu" || (raw.starts_with("x86_64-") && raw.ends_with("-linux-gnu")) {
+        Some("x86_64-unknown-linux-gnu")
+    } else if raw == "aarch64-linux-gnu"
+        || (raw.starts_with("aarch64-") && raw.ends_with("-linux-gnu"))
+    {
+        Some("aarch64-unknown-linux-gnu")
+    } else {
+        None
+    }
+}
+
+/// Builds a pre-validated remote `ExecuteCRequest` when the invocation targets an
+/// allowlisted Darwin or Linux target with remote-safe flags, or returns `None`
+/// to stay on the local compiler.
+#[allow(clippy::too_many_arguments)]
+pub fn build_remote_c_request(
+    args: &[String],
+    inv: &CcInvocation,
+    identity: &CompilerIdentity,
+    roots: &[(String, &'static str)],
+    env: &HashMap<String, String>,
+    normalized_preprocessed: &[u8],
+    output_rel_path: &str,
+    no_cache: bool,
+) -> Option<crate::proto::ExecuteCRequest> {
+    for var in [
+        "IPHONEOS_DEPLOYMENT_TARGET",
+        "TVOS_DEPLOYMENT_TARGET",
+        "WATCHOS_DEPLOYMENT_TARGET",
+    ] {
+        if env.get(var).is_some_and(|v| !v.trim().is_empty()) {
+            return None;
+        }
+    }
+
+    let has_darwin_cli_deploy_flag = args.iter().any(|a| is_darwin_deployment_cli_flag(a));
+
+    let (target_triple, deployment_target) = if let Some(t) = inv.explicit_target.as_deref() {
+        if let Some((canon, inferred_deploy)) = normalize_darwin_triple(t) {
+            if !inv
+                .explicit_arch
+                .as_deref()
+                .is_none_or(|a| a == "arm64" || a == "aarch64")
+            {
+                return None;
+            }
+            let deploy = inv
+                .deployment_target
+                .clone()
+                .or(inferred_deploy)
+                .unwrap_or_default();
+            (canon.to_string(), deploy)
+        } else if matches!(t, "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu")
+            && inv.explicit_arch.is_none()
+        {
+            if has_darwin_cli_deploy_flag {
+                return None;
+            }
+            (t.to_string(), String::new())
+        } else {
+            return None;
+        }
+    } else if let Some((canon, inferred_deploy)) = normalize_darwin_triple(&identity.target_triple)
+    {
+        if !inv
+            .explicit_arch
+            .as_deref()
+            .is_none_or(|a| a == "arm64" || a == "aarch64")
+        {
+            return None;
+        }
+        let deploy = inv
+            .deployment_target
+            .clone()
+            .or(inferred_deploy)
+            .unwrap_or_default();
+        (canon.to_string(), deploy)
+    } else if let Some(canon) = normalize_linux_host_triple(&identity.target_triple)
+        && inv.explicit_arch.is_none()
+    {
+        if has_darwin_cli_deploy_flag {
+            return None;
+        }
+        (canon.to_string(), String::new())
+    } else {
+        return None;
+    };
+
+    let (normalized_flags, _) = normalize_compile_flags_and_placeholders(args, inv, roots);
+    let mut remote_compile_flags = Vec::with_capacity(normalized_flags.len());
+    let mut idx = 0;
+    while idx < normalized_flags.len() {
+        let flag = normalized_flags[idx].as_str();
+        if matches!(flag, "-arch" | "-target" | "--target" | "-x") {
+            idx += 2;
+            continue;
+        }
+        if flag == "-c"
+            || flag.starts_with("--target=")
+            || flag.starts_with("-mmacosx-version-min=")
+            || flag.starts_with("-mmacos-version-min=")
+            || flag
+                .strip_prefix("-mtargetos=macos")
+                .is_some_and(is_pure_dotted_version)
+            || flag.starts_with("-x")
+            || flag.starts_with("-fdebug-prefix-map=")
+            || flag.starts_with("-ffile-prefix-map=")
+            || matches!(flag, "-nostdinc" | "-nostdinc++" | "-nobuiltininc")
+        {
+            idx += 1;
+            continue;
+        }
+        remote_compile_flags.push(normalized_flags[idx].clone());
+        idx += 1;
+    }
+
+    let preprocessed_digest = blake3::hash(normalized_preprocessed).to_hex().to_string();
+    let req = crate::proto::ExecuteCRequest {
+        protocol_version: crate::proto::PROTOCOL_VERSION,
+        target_triple,
+        deployment_target,
+        language: inv.language_mode.clone(),
+        compile_flags: remote_compile_flags,
+        preprocessed_digest,
+        preprocessed_size_bytes: normalized_preprocessed.len() as u64,
+        inline_preprocessed: None,
+        output_rel_path: output_rel_path.to_string(),
+        no_cache,
+        session_id: String::new(),
+        local_idle_slots: 0,
+        prefer_remote_queue: false,
+    };
+
+    if let Err(reason) = crate::coordinator::validate::validate_execute_c_request(&req) {
+        tracing::debug!(
+            reason,
+            "ExecuteC request failed local pre-validation; falling back locally"
+        );
+        return None;
+    }
+
+    Some(req)
+}
+
 fn write_stdio(stdout: &[u8], stderr: &[u8]) -> std::io::Result<()> {
     if !stdout.is_empty() {
         let mut out = std::io::stdout().lock();
@@ -1051,9 +1358,11 @@ pub async fn run_cc_wrapper(
         path_env.as_deref(),
     )?;
 
+    let allow_local_c_cache = config.client.cache_c_compiles && !config.client.no_cache;
+    let allow_remote_c = config.client.remote_c_compiles;
+
     if config.client.disable
-        || config.client.no_cache
-        || !config.client.cache_c_compiles
+        || (!allow_local_c_cache && !allow_remote_c)
         || config.client.coordinator_url.trim().is_empty()
     {
         return exec_local_passthrough(&real_compiler, args, cwd).await;
@@ -1096,7 +1405,9 @@ pub async fn run_cc_wrapper(
 
     let roots = build_normalization_roots(cwd, &env);
     let normalized_pp = normalize_preprocessed_lines(&raw_preprocessed, &roots);
-    let cache_key = compute_cc_cache_key(args, &inv, &identity, &roots, &env, &normalized_pp);
+    let cache_key = allow_local_c_cache.then(|| {
+        compute_cc_cache_key(args, &inv, &identity, &roots, &env, &normalized_pp)
+    });
 
     let abs_obj_path = lexical_normalize(&cwd.join(&inv.output_path));
     let staging_dir = abs_obj_path.parent().unwrap_or(cwd);
@@ -1116,30 +1427,87 @@ pub async fn run_cc_wrapper(
         }
     };
 
-    match dc
-        .get_c_object(&config.client.coordinator_url, &cache_key, staging_dir)
-        .await
-    {
-        Ok(Some(hit)) => {
-            let move_res = move_staged_object_to_dest(&hit.staged_path, &abs_obj_path);
-            drop(hit.uds_claim_guard);
-            match move_res {
-                Ok(()) => {
-                    let _ = write_stdio(&hit.stdout, &hit.stderr);
-                    return Ok(hit.exit_code);
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        dest = %abs_obj_path.display(),
-                        "failed to move staged C object into place; compiling locally"
-                    );
+    if let Some(ref local_cache_key) = cache_key {
+        match dc
+            .get_c_object(&config.client.coordinator_url, local_cache_key, staging_dir)
+            .await
+        {
+            Ok(Some(hit)) => {
+                let move_res = move_staged_object_to_dest(&hit.staged_path, &abs_obj_path);
+                drop(hit.uds_claim_guard);
+                match move_res {
+                    Ok(()) => {
+                        let _ = write_stdio(&hit.stdout, &hit.stderr);
+                        return Ok(hit.exit_code);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            dest = %abs_obj_path.display(),
+                            "failed to move staged C object into place; compiling locally"
+                        );
+                    }
                 }
             }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::debug!(error = %err, "get_c_object failed open; compiling locally");
+            }
         }
-        Ok(None) => {}
-        Err(err) => {
-            tracing::debug!(error = %err, "get_c_object failed open; compiling locally");
+    }
+
+    if allow_remote_c
+        && let Some(remote_req) = build_remote_c_request(
+            args,
+            &inv,
+            &identity,
+            &roots,
+            &env,
+            &normalized_pp,
+            rel_path,
+            config.client.no_cache,
+        )
+        && dc
+            .has_clang_worker(
+                &config.client.coordinator_url,
+                &remote_req.target_triple,
+                &remote_req.language,
+            )
+            .await
+            .unwrap_or(false)
+    {
+        match dc
+            .execute_c_remote(
+                &config.client.coordinator_url,
+                &remote_req,
+                &normalized_pp,
+                staging_dir,
+            )
+            .await
+        {
+            Ok(ExecuteCRemoteOutcome::Completed { hit, .. }) => {
+                let move_res = move_staged_object_to_dest(&hit.staged_path, &abs_obj_path);
+                drop(hit.uds_claim_guard);
+                match move_res {
+                    Ok(()) => {
+                        let _ = write_stdio(&hit.stdout, &hit.stderr);
+                        return Ok(hit.exit_code);
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            error = %err,
+                            dest = %abs_obj_path.display(),
+                            "failed to move remote clang object into place; falling back locally"
+                        );
+                    }
+                }
+            }
+            Ok(ExecuteCRemoteOutcome::Fallback(reason)) => {
+                tracing::debug!(reason, "remote clang compile fell back to local compiler");
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "remote clang compile failed; falling back to local compiler");
+            }
         }
     }
 
@@ -1149,13 +1517,14 @@ pub async fn run_cc_wrapper(
     let code = exit_code_from_status(out.status);
 
     if code == 0
+        && let Some(ref local_cache_key) = cache_key
         && std::fs::symlink_metadata(&abs_obj_path).is_ok_and(|m| m.is_file())
         && out.stdout.len() <= MAX_C_OBJECT_STDIO_BYTES
         && out.stderr.len() <= MAX_C_OBJECT_STDIO_BYTES
         && let Err(err) = dc
             .put_c_object_with_mode(
                 &config.client.coordinator_url,
-                &cache_key,
+                local_cache_key,
                 0,
                 out.stdout,
                 out.stderr,
@@ -1251,7 +1620,7 @@ mod tests {
             other => panic!("expected Eligible, got {other:?}"),
         }
 
-        // -x c overrides is_cxx=true; -x objective-c rejected
+        // -x c overrides is_cxx=true; -x objective-c is eligible; -xc-header rejected
         match classify_cc_args(
             &sargs(&["-x", "c", "-c", "foo.cc", "-o", "foo.o"]),
             true,
@@ -1260,14 +1629,14 @@ mod tests {
             CcClassification::Eligible(inv) => assert_eq!(inv.language_mode, "c"),
             other => panic!("expected Eligible, got {other:?}"),
         }
-        assert!(matches!(
-            classify_cc_args(
-                &sargs(&["-x", "objective-c", "-c", "foo.m", "-o", "foo.o"]),
-                false,
-                &env
-            ),
-            CcClassification::PassThrough(_)
-        ));
+        match classify_cc_args(
+            &sargs(&["-x", "objective-c", "-c", "foo.m", "-o", "foo.o"]),
+            false,
+            &env,
+        ) {
+            CcClassification::Eligible(inv) => assert_eq!(inv.language_mode, "objective-c"),
+            other => panic!("expected Eligible, got {other:?}"),
+        }
         assert!(matches!(
             classify_cc_args(
                 &sargs(&["-xc-header", "-c", "foo.h", "-o", "foo.pch"]),
@@ -1295,8 +1664,6 @@ mod tests {
             sargs(&["-gsplit-dwarf=single", "-c", "foo.c", "-o", "foo.o"]),
             sargs(&["-include-pch", "a.pch", "-c", "foo.c", "-o", "foo.o"]),
             sargs(&["-include-pcha.pch", "-c", "foo.c", "-o", "foo.o"]),
-            sargs(&["-isysroot", "/sdk", "-c", "foo.c", "-o", "foo.o"]),
-            sargs(&["-isysroot/sdk", "-c", "foo.c", "-o", "foo.o"]),
             sargs(&["--sysroot=/sys", "-c", "foo.c", "-o", "foo.o"]),
             sargs(&["-B/custom/bin", "-c", "foo.c", "-o", "foo.o"]),
             sargs(&["-specs=nano.specs", "-c", "foo.c", "-o", "foo.o"]),
@@ -1655,5 +2022,413 @@ mod tests {
         let out_pos = maps.iter().position(|m| m.ends_with("=/__mr_out__")).unwrap();
         let tgt_pos = maps.iter().position(|m| m.ends_with("=/__mr_target__")).unwrap();
         assert!(tgt_pos < out_pos, "shortest root must precede longest root: {maps:?}");
+    }
+
+    #[test]
+    fn should_resolve_via_xcrun_detects_apple_usr_bin_shims_only() {
+        for shim in [
+            "/usr/bin/cc",
+            "/usr/bin/c++",
+            "/usr/bin/clang",
+            "/usr/bin/clang++",
+            "/usr/bin/./cc",
+        ] {
+            assert!(
+                should_resolve_via_xcrun(Path::new(shim)),
+                "expected {shim} to resolve via xcrun"
+            );
+        }
+        for non_shim in [
+            "/opt/homebrew/bin/gcc-14",
+            "/usr/local/bin/clang",
+            "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang",
+            "cc",
+            "/usr/bin/gcc",
+        ] {
+            assert!(
+                !should_resolve_via_xcrun(Path::new(non_shim)),
+                "expected {non_shim} NOT to resolve via xcrun"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_cc_args_accepts_isysroot_objc_single_arch_and_rejects_universal_pch_modules() {
+        let mut env = HashMap::new();
+        env.insert("MACOSX_DEPLOYMENT_TARGET".to_string(), " 13.5 ".to_string());
+
+        // -isysroot (separate & attached), .m, single -arch arm64, --target <val>, env deployment target
+        match classify_cc_args(
+            &sargs(&[
+                "-isysroot",
+                "/Applications/Xcode.app/SDKs/MacOSX.sdk",
+                "-arch",
+                "arm64",
+                "--target",
+                "arm64-apple-darwin",
+                "-fobjc-arc",
+                "-c",
+                "src/view.m",
+                "-o",
+                "out/view.o",
+            ]),
+            false,
+            &env,
+        ) {
+            CcClassification::Eligible(inv) => {
+                assert_eq!(inv.language_mode, "objective-c");
+                assert_eq!(inv.explicit_arch.as_deref(), Some("arm64"));
+                assert_eq!(inv.explicit_target.as_deref(), Some("arm64-apple-darwin"));
+                assert_eq!(inv.deployment_target.as_deref(), Some("13.5"));
+            }
+            other => panic!("expected Eligible, got {other:?}"),
+        }
+
+        // .mm + -isysroot/sdk + CLI -mmacosx-version-min overrides env
+        match classify_cc_args(
+            &sargs(&[
+                "-isysroot/sdk",
+                "-target",
+                "aarch64-apple-darwin",
+                "-mmacosx-version-min=14.0",
+                "-c",
+                "src/bridge.mm",
+                "-o",
+                "out/bridge.o",
+            ]),
+            false,
+            &env,
+        ) {
+            CcClassification::Eligible(inv) => {
+                assert_eq!(inv.language_mode, "objective-c++");
+                assert_eq!(
+                    inv.explicit_target.as_deref(),
+                    Some("aarch64-apple-darwin")
+                );
+                assert_eq!(inv.deployment_target.as_deref(), Some("14.0"));
+            }
+            other => panic!("expected Eligible, got {other:?}"),
+        }
+
+        // -x objective-c++ and -mtargetos=macos14.2
+        match classify_cc_args(
+            &sargs(&[
+                "-xobjective-c++",
+                "--target=arm64-apple-macos14.2",
+                "-mtargetos=macos15.1",
+                "-c",
+                "src/foo.c",
+                "-o",
+                "out/foo.o",
+            ]),
+            false,
+            &HashMap::new(),
+        ) {
+            CcClassification::Eligible(inv) => {
+                assert_eq!(inv.language_mode, "objective-c++");
+                assert_eq!(
+                    inv.explicit_target.as_deref(),
+                    Some("arm64-apple-macos14.2")
+                );
+                assert_eq!(inv.deployment_target.as_deref(), Some("15.1"));
+            }
+            other => panic!("expected Eligible, got {other:?}"),
+        }
+
+        // Non-macOS -mtargetos does NOT populate deployment_target
+        match classify_cc_args(
+            &sargs(&[
+                "-mtargetos=macos14.0-simulator",
+                "-c",
+                "foo.c",
+                "-o",
+                "foo.o",
+            ]),
+            false,
+            &HashMap::new(),
+        ) {
+            CcClassification::Eligible(inv) => {
+                assert_eq!(inv.deployment_target, None);
+            }
+            other => panic!("expected Eligible, got {other:?}"),
+        }
+
+        // Universal multi-arch, PCH, Clang modules, @rsp, .s/.S are PassThrough
+        for rejected in [
+            sargs(&[
+                "-arch",
+                "arm64",
+                "-arch",
+                "x86_64",
+                "-c",
+                "foo.c",
+                "-o",
+                "foo.o",
+            ]),
+            sargs(&["-include-pch", "prefix.pch", "-c", "foo.c", "-o", "foo.o"]),
+            sargs(&["-fmodules", "-c", "foo.m", "-o", "foo.o"]),
+            sargs(&["-fmodule-name=MyMod", "-c", "foo.c", "-o", "foo.o"]),
+            sargs(&["@flags.rsp", "-c", "foo.c", "-o", "foo.o"]),
+            sargs(&["-c", "boot.S", "-o", "boot.o"]),
+            sargs(&["-c", "boot.s", "-o", "boot.o"]),
+        ] {
+            assert!(
+                matches!(
+                    classify_cc_args(&rejected, false, &env),
+                    CcClassification::PassThrough(_)
+                ),
+                "expected PassThrough for {rejected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_remote_c_request_translates_darwin_arch_and_deployment_target_and_strips_isysroot() {
+        let darwin_identity = CompilerIdentity {
+            version_banner: "Apple clang version 16.0.0".to_string(),
+            target_triple: "arm64-apple-darwin23.6.0".to_string(),
+            default_defines_digest: "a".repeat(64),
+            supports_debug_prefix_map: true,
+        };
+        let env = HashMap::new();
+        let roots = vec![("/ws".to_string(), "/__mr_cwd__")];
+        let pp = b"# 1 \"/__mr_cwd__/foo.m\"\nint f(void) { return 1; }\n";
+
+        // 1. Darwin host + -arch arm64 + -isysroot + prefix-map + -nostdinc -> inferred 14.0, stripped flags, valid ExecuteCRequest
+        let args_darwin = sargs(&[
+            "-isysroot",
+            "/Applications/Xcode.app/SDKs/MacOSX.sdk",
+            "-arch",
+            "arm64",
+            "-O2",
+            "-g",
+            "-fobjc-arc",
+            "-fdebug-prefix-map=/ws=/src",
+            "-ffile-prefix-map=/ws=/src",
+            "-nostdinc",
+            "-c",
+            "foo.m",
+            "-o",
+            "foo.o",
+        ]);
+        let inv_darwin = match classify_cc_args(&args_darwin, false, &env) {
+            CcClassification::Eligible(inv) => inv,
+            other => panic!("expected Eligible, got {other:?}"),
+        };
+        let req_darwin = build_remote_c_request(
+            &args_darwin,
+            &inv_darwin,
+            &darwin_identity,
+            &roots,
+            &env,
+            pp,
+            "foo.o",
+            false,
+        )
+        .expect("darwin invocation should build valid ExecuteCRequest");
+        assert_eq!(req_darwin.target_triple, "aarch64-apple-darwin");
+        assert_eq!(req_darwin.deployment_target, "14.0");
+        assert_eq!(req_darwin.language, "objective-c");
+        assert_eq!(req_darwin.compile_flags, vec!["-O2", "-g", "-fobjc-arc"]);
+        assert_eq!(
+            crate::coordinator::validate::validate_execute_c_request(&req_darwin),
+            Ok(())
+        );
+
+        // 2. Explicit -target arm64-apple-macos15.1 + -mmacos-version-min=14.5 + -x objective-c++
+        let args_macos = sargs(&[
+            "-target",
+            "arm64-apple-macos15.1",
+            "-mmacos-version-min=14.5",
+            "-x",
+            "objective-c++",
+            "-std=c++20",
+            "-isysroot/sdk",
+            "-c",
+            "foo.mm",
+            "-o",
+            "foo.o",
+        ]);
+        let inv_macos = match classify_cc_args(&args_macos, false, &env) {
+            CcClassification::Eligible(inv) => inv,
+            other => panic!("expected Eligible, got {other:?}"),
+        };
+        let req_macos = build_remote_c_request(
+            &args_macos,
+            &inv_macos,
+            &darwin_identity,
+            &roots,
+            &env,
+            pp,
+            "foo.o",
+            true,
+        )
+        .expect("explicit macos target should build valid ExecuteCRequest");
+        assert_eq!(req_macos.target_triple, "aarch64-apple-darwin");
+        assert_eq!(req_macos.deployment_target, "14.5");
+        assert_eq!(req_macos.language, "objective-c++");
+        assert!(req_macos.no_cache);
+        assert_eq!(req_macos.compile_flags, vec!["-std=c++20"]);
+        assert_eq!(
+            crate::coordinator::validate::validate_execute_c_request(&req_macos),
+            Ok(())
+        );
+
+        // 3. -mtargetos=macos14.2 stripped cleanly; simulator / ios rejected
+        let args_mtarget = sargs(&[
+            "-mtargetos=macos14.2",
+            "-O2",
+            "-c",
+            "foo.c",
+            "-o",
+            "foo.o",
+        ]);
+        let inv_mtarget = match classify_cc_args(&args_mtarget, false, &env) {
+            CcClassification::Eligible(inv) => inv,
+            other => panic!("expected Eligible, got {other:?}"),
+        };
+        let req_mtarget = build_remote_c_request(
+            &args_mtarget,
+            &inv_mtarget,
+            &darwin_identity,
+            &roots,
+            &env,
+            pp,
+            "foo.o",
+            false,
+        )
+        .expect("-mtargetos=macos14.2 should build valid ExecuteCRequest");
+        assert_eq!(req_mtarget.deployment_target, "14.2");
+        assert_eq!(req_mtarget.compile_flags, vec!["-O2"]);
+        assert_eq!(
+            crate::coordinator::validate::validate_execute_c_request(&req_mtarget),
+            Ok(())
+        );
+
+        for bad_args in [
+            sargs(&["-mtargetos=macos14.0-simulator", "-c", "foo.c", "-o", "foo.o"]),
+            sargs(&["-mtargetos=ios17.0", "-c", "foo.c", "-o", "foo.o"]),
+            sargs(&[
+                "-target",
+                "aarch64-apple-darwin",
+                "-arch",
+                "x86_64",
+                "-c",
+                "foo.c",
+                "-o",
+                "foo.o",
+            ]),
+        ] {
+            let inv = match classify_cc_args(&bad_args, false, &env) {
+                CcClassification::Eligible(inv) => inv,
+                other => panic!("expected Eligible for {bad_args:?}, got {other:?}"),
+            };
+            assert!(
+                build_remote_c_request(
+                    &bad_args,
+                    &inv,
+                    &darwin_identity,
+                    &roots,
+                    &env,
+                    pp,
+                    "foo.o",
+                    false,
+                )
+                .is_none(),
+                "expected None for {bad_args:?}"
+            );
+        }
+
+        // 4. Non-macOS Apple deployment env var forces None
+        let mut ios_env = HashMap::new();
+        ios_env.insert("IPHONEOS_DEPLOYMENT_TARGET".to_string(), "17.0".to_string());
+        assert!(
+            build_remote_c_request(
+                &args_darwin,
+                &inv_darwin,
+                &darwin_identity,
+                &roots,
+                &ios_env,
+                pp,
+                "foo.o",
+                false,
+            )
+            .is_none()
+        );
+
+        // 5. Linux host + --target x86_64-unknown-linux-gnu (also verifies --target value isn't dropped!)
+        let linux_identity = CompilerIdentity {
+            version_banner: "Ubuntu clang version 19.1.7".to_string(),
+            target_triple: "x86_64-linux-gnu".to_string(),
+            default_defines_digest: "b".repeat(64),
+            supports_debug_prefix_map: true,
+        };
+        let mut mac_env = HashMap::new();
+        mac_env.insert("MACOSX_DEPLOYMENT_TARGET".to_string(), "14.0".to_string());
+        let args_linux = sargs(&[
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "-O2",
+            "-c",
+            "foo.c",
+            "-o",
+            "foo.o",
+        ]);
+        let inv_linux = match classify_cc_args(&args_linux, false, &mac_env) {
+            CcClassification::Eligible(inv) => inv,
+            other => panic!("expected Eligible, got {other:?}"),
+        };
+        let req_linux = build_remote_c_request(
+            &args_linux,
+            &inv_linux,
+            &linux_identity,
+            &roots,
+            &mac_env,
+            pp,
+            "foo.o",
+            false,
+        )
+        .expect("linux target should ignore MACOSX_DEPLOYMENT_TARGET env var");
+        assert_eq!(req_linux.target_triple, "x86_64-unknown-linux-gnu");
+        assert_eq!(req_linux.deployment_target, "");
+        assert_eq!(
+            crate::coordinator::validate::validate_execute_c_request(&req_linux),
+            Ok(())
+        );
+        // Also verify compute_cc_cache_key keeps both tokens of `--target <val>`.
+        let (norm_local_flags, _) =
+            normalize_compile_flags_and_placeholders(&args_linux, &inv_linux, &roots);
+        assert_eq!(
+            norm_local_flags,
+            vec!["--target", "x86_64-unknown-linux-gnu", "-O2", "-c"]
+        );
+
+        // Explicit Darwin CLI deployment flag on Linux target returns None.
+        let args_linux_bad = sargs(&[
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "-mmacosx-version-min=14.0",
+            "-c",
+            "foo.c",
+            "-o",
+            "foo.o",
+        ]);
+        let inv_linux_bad = match classify_cc_args(&args_linux_bad, false, &env) {
+            CcClassification::Eligible(inv) => inv,
+            other => panic!("expected Eligible, got {other:?}"),
+        };
+        assert!(
+            build_remote_c_request(
+                &args_linux_bad,
+                &inv_linux_bad,
+                &linux_identity,
+                &roots,
+                &env,
+                pp,
+                "foo.o",
+                false,
+            )
+            .is_none()
+        );
     }
 }

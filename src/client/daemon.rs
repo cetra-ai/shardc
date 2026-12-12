@@ -50,6 +50,7 @@ use crate::proto::{
     MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile, PrepareActionRequest, PutCObjectResultRequest,
     ReleaseSessionLeaseRequest, RemapOverride, RenewSessionLeaseRequest, ReportBuildRequest,
     ShardObjectsEvent, batch_download_blob_event, execute_event, execute_shards_event,
+    ExecuteCRequest,
 };
 use crate::stub::{StubMetadata, hydrate_stub_from_file, is_stub_eligible_output};
 use crate::transport::{CoordinatorChannel, CoordinatorClientTransport};
@@ -501,6 +502,17 @@ pub enum DaemonRequest {
         #[serde(default)]
         async_mode: bool,
     },
+    HasClangWorker {
+        coordinator_url: String,
+        target_triple: String,
+        language: String,
+    },
+    ExecuteCRemote {
+        coordinator_url: String,
+        request: SerializedExecuteCRequest,
+        preprocessed_path: PathBuf,
+        staging_dir: PathBuf,
+    },
     StartBuild {
         build_id: String,
         coordinator_url: String,
@@ -732,6 +744,19 @@ pub enum DaemonResponse {
     CObjectStored {
         stored: bool,
     },
+    ClangWorkerAvailable {
+        available: bool,
+    },
+    ExecuteCRemoteResult {
+        cache_hit: bool,
+        exit_code: i32,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+        staged_path: Option<PathBuf>,
+        digest: Option<String>,
+        size_bytes: u64,
+        fallback_reason: Option<String>,
+    },
     Ack,
     ShutdownAck,
     Error { message: String },
@@ -746,6 +771,30 @@ pub struct CObjectHitOutcome {
     pub digest: String,
     pub size_bytes: u64,
     pub uds_claim_guard: UdsClaimGuard,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SerializedExecuteCRequest {
+    pub protocol_version: u32,
+    pub target_triple: String,
+    pub deployment_target: String,
+    pub language: String,
+    pub compile_flags: Vec<String>,
+    pub preprocessed_digest: String,
+    pub preprocessed_size_bytes: u64,
+    pub output_rel_path: String,
+    pub no_cache: bool,
+    pub local_idle_slots: u32,
+    pub prefer_remote_queue: bool,
+}
+
+#[derive(Debug)]
+pub enum ExecuteCRemoteOutcome {
+    Completed {
+        hit: CObjectHitOutcome,
+        cache_hit: bool,
+    },
+    Fallback(String),
 }
 
 #[derive(Debug, Clone)]
@@ -2391,6 +2440,7 @@ struct DaemonState {
     swept_staging_dirs: std::sync::Mutex<HashSet<PathBuf>>,
     prepare_action_unsupported: std::sync::Mutex<HashMap<String, u64>>,
     c_object_cache_unsupported: std::sync::Mutex<HashMap<String, u64>>,
+    execute_c_unsupported: std::sync::Mutex<HashMap<String, u64>>,
     build_telemetry: Mutex<BuildTelemetryAggregator>,
     build_telemetry_unsupported: std::sync::Mutex<HashMap<String, u64>>,
     bg_telemetry_in_flight: AtomicUsize,
@@ -2703,6 +2753,11 @@ impl DaemonState {
                 guard.remove(coordinator_url);
             }
             if let Ok(mut guard) = self.c_object_cache_unsupported.lock()
+                && guard.get(coordinator_url).copied() == Some(expected_gen)
+            {
+                guard.remove(coordinator_url);
+            }
+            if let Ok(mut guard) = self.execute_c_unsupported.lock()
                 && guard.get(coordinator_url).copied() == Some(expected_gen)
             {
                 guard.remove(coordinator_url);
@@ -3351,6 +3406,22 @@ impl DaemonState {
             .insert(coordinator_url.to_string(), channel_gen);
     }
 
+    fn is_execute_c_unsupported(&self, coordinator_url: &str, channel_gen: u64) -> bool {
+        self.execute_c_unsupported
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(coordinator_url)
+            .copied()
+            == Some(channel_gen)
+    }
+
+    fn mark_execute_c_unsupported(&self, coordinator_url: &str, channel_gen: u64) {
+        self.execute_c_unsupported
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(coordinator_url.to_string(), channel_gen);
+    }
+
     fn is_build_telemetry_unsupported(&self, coordinator_url: &str, channel_gen: u64) -> bool {
         self.build_telemetry_unsupported
             .lock()
@@ -3810,6 +3881,7 @@ pub async fn run_daemon_with_shutdown(
         swept_staging_dirs: std::sync::Mutex::new(HashSet::from([staging_dir])),
         prepare_action_unsupported: std::sync::Mutex::new(HashMap::new()),
         c_object_cache_unsupported: std::sync::Mutex::new(HashMap::new()),
+        execute_c_unsupported: std::sync::Mutex::new(HashMap::new()),
         build_telemetry: Mutex::new(BuildTelemetryAggregator::default()),
         build_telemetry_unsupported: std::sync::Mutex::new(HashMap::new()),
         bg_telemetry_in_flight: AtomicUsize::new(0),
@@ -4997,6 +5069,76 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
             write_json_frame(&mut write_half, &resp).await?;
         }
 
+        DaemonRequest::HasClangWorker {
+            coordinator_url,
+            target_triple,
+            language,
+        } => {
+            let available = state
+                .resolve_cluster_host_snapshot(&coordinator_url)
+                .await
+                .is_some_and(|snap| {
+                    snap.workers.iter().any(|w| {
+                        w.clang.as_ref().is_some_and(|c| {
+                            c.supported_targets.iter().any(|t| t == &target_triple)
+                                && c.supported_languages.iter().any(|l| l == &language)
+                        })
+                    })
+                });
+            write_json_frame(
+                &mut write_half,
+                &DaemonResponse::ClangWorkerAvailable { available },
+            )
+            .await?;
+        }
+
+        DaemonRequest::ExecuteCRemote {
+            coordinator_url,
+            request,
+            preprocessed_path,
+            staging_dir,
+        } => {
+            let effective_staging_dir =
+                if staging_dir.is_absolute() && std::fs::create_dir_all(&staging_dir).is_ok() {
+                    staging_dir
+                } else {
+                    state.staging_dir.clone()
+                };
+            maybe_sweep_staging_dir(&state, &effective_staging_dir);
+            let staged_tracker = SharedStagedTracker::new();
+            let _staged_guard = StagedFilesGuard {
+                tracker: staged_tracker.clone(),
+            };
+
+            let resp = tokio::select! {
+                biased;
+                () = wait_for_uds_eof(&mut read_half) => {
+                    tracing::debug!("UDS disconnected during ExecuteCRemote; request cancelled");
+                    return Ok(());
+                }
+                resp = handle_execute_c_remote(
+                    &state,
+                    &coordinator_url,
+                    request,
+                    &preprocessed_path,
+                    &effective_staging_dir,
+                    &staged_tracker,
+                ) => resp,
+            };
+
+            let has_staged = matches!(
+                resp,
+                DaemonResponse::ExecuteCRemoteResult {
+                    staged_path: Some(_),
+                    ..
+                }
+            );
+            write_json_frame(&mut write_half, &resp).await?;
+            if has_staged {
+                wait_for_uds_eof(&mut read_half).await;
+            }
+        }
+
         DaemonRequest::StartBuild {
             build_id,
             coordinator_url,
@@ -5159,6 +5301,425 @@ async fn enqueue_async_put_c_object(
     DaemonResponse::CObjectStored { stored: true }
 }
 
+async fn stage_c_object_output(
+    state: &DaemonState,
+    coordinator_url: &str,
+    obj: &OutputFile,
+    inline_object: Option<InlineBlob>,
+    effective_staging_dir: &Path,
+    staged_tracker: &SharedStagedTracker,
+    log_ctx: &str,
+) -> Result<PathBuf, &'static str> {
+    if CasStore::validate_digest(&obj.digest).is_err() || obj.is_executable {
+        return Err("invalid object_file metadata");
+    }
+
+    if let Some(inline) = inline_object {
+        if inline.digest != obj.digest {
+            return Err("inline object digest mismatch");
+        }
+        let staging_dir_clone = effective_staging_dir.to_path_buf();
+        let expected_size = obj.size_bytes;
+        let tracker_clone = staged_tracker.clone();
+        let log_ctx_owned = log_ctx.to_string();
+        match tokio::task::spawn_blocking(move || -> anyhow::Result<PathBuf> {
+            struct UnlinkOnDrop {
+                path: Option<PathBuf>,
+            }
+            impl Drop for UnlinkOnDrop {
+                fn drop(&mut self) {
+                    if let Some(p) = self.path.take() {
+                        let _ = std::fs::remove_file(p);
+                    }
+                }
+            }
+
+            let (_digest, bytes) = decode_inline_blob(inline, MAX_INLINE_OUTPUT_FILE_BYTES)?;
+            if bytes.len() as u64 != expected_size {
+                anyhow::bail!(
+                    "inline C object size mismatch: expected {expected_size}, got {}",
+                    bytes.len()
+                );
+            }
+            std::fs::create_dir_all(&staging_dir_clone).with_context(|| {
+                format!(
+                    "failed to create client staging directory {}",
+                    staging_dir_clone.display()
+                )
+            })?;
+            let staged_path = staging_dir_clone.join(format!(
+                "{STAGING_FILE_PREFIX}{}-{}",
+                std::process::id(),
+                Uuid::new_v4()
+            ));
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&staged_path)
+                .with_context(|| {
+                    format!("failed to create staging file {}", staged_path.display())
+                })?;
+            let mut unlink_guard = UnlinkOnDrop {
+                path: Some(staged_path.clone()),
+            };
+            file.write_all(&bytes)?;
+            file.flush()?;
+            drop(file);
+            #[cfg(unix)]
+            std::fs::set_permissions(&staged_path, std::fs::Permissions::from_mode(0o644))?;
+            if !tracker_clone.record(staged_path.clone()) {
+                anyhow::bail!("staging guard already closed");
+            }
+            unlink_guard.path = None;
+            Ok(staged_path)
+        })
+        .await
+        {
+            Ok(Ok(path)) => Ok(path),
+            Ok(Err(err)) => {
+                tracing::debug!(error = %err, "{log_ctx_owned} inline staging failed");
+                Err("inline staging failed")
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "{log_ctx_owned} inline staging task panicked");
+                Err("inline staging panicked")
+            }
+        }
+    } else {
+        let cas_pool = match state.get_or_connect_cas_pool(coordinator_url).await {
+            Ok(pool) => pool,
+            Err(err) => {
+                tracing::debug!(%coordinator_url, error = %err, "{log_ctx} CAS pool connect failed");
+                return Err("cas pool connect failed");
+            }
+        };
+        match download_verified_blob_to_file(
+            &cas_pool.next_client(),
+            &obj.digest,
+            obj.size_bytes,
+            effective_staging_dir,
+            Some(staged_tracker),
+            state.preferred_download_zstd_level(coordinator_url),
+        )
+        .await
+        {
+            Ok(path) => Ok(path),
+            Err(OutputDownloadError::Transport(status)) => {
+                tracing::debug!(%coordinator_url, %status, "{log_ctx} CAS download transport error");
+                state
+                    .evict_cas_pool(coordinator_url, cas_pool.channel_gen)
+                    .await;
+                Err("cas download transport error")
+            }
+            Err(OutputDownloadError::NotFound(_)) | Err(OutputDownloadError::Other(_)) => {
+                Err("cas download failed")
+            }
+        }
+    }
+}
+
+async fn stream_upload_blob_from_path(
+    state: &DaemonState,
+    coordinator_url: &str,
+    digest: &str,
+    file_path: &Path,
+    size_bytes: u64,
+    session_id: &str,
+    log_ctx: &str,
+) -> Result<(), String> {
+    let cas_pool = state
+        .get_or_connect_cas_pool(coordinator_url)
+        .await
+        .map_err(|err| {
+            tracing::debug!(%coordinator_url, error = %err, "{log_ctx} CAS pool connect failed");
+            format!("CAS pool connect failed: {err}")
+        })?;
+
+    let (res_tx, mut res_rx) = mpsc::channel::<Result<BlobChunk, CasError>>(8);
+    let (chunk_tx, chunk_rx) = mpsc::channel::<BlobChunk>(8);
+    let enc_err: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+    let mut enc_guard = AbortOnDrop(spawn_stream_encode_file_chunks(
+        digest.to_string(),
+        file_path.to_path_buf(),
+        size_bytes,
+        session_id.to_string(),
+        None,
+        res_tx,
+    ));
+    let enc_err_c = Arc::clone(&enc_err);
+    let mut bridge_guard = AbortOnDrop(tokio::spawn(async move {
+        while let Some(res) = res_rx.recv().await {
+            match res {
+                Ok(chunk) => {
+                    if chunk_tx.send(chunk).await.is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    *enc_err_c.lock().unwrap_or_else(|p| p.into_inner()) = Some(e.to_string());
+                    break;
+                }
+            }
+        }
+        drop(chunk_tx);
+    }));
+
+    let rpc_res = cas_pool
+        .next_client()
+        .upload_blob(ReceiverStream::new(chunk_rx))
+        .await;
+    if let Some(err) = enc_err.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+        tracing::debug!(%digest, error = %err, "{log_ctx} stream encode failed");
+        return Err(format!("stream encode failed: {err}"));
+    }
+    if let Err(status) = rpc_res {
+        tracing::debug!(%coordinator_url, %digest, %status, "{log_ctx} UploadBlob failed");
+        if is_transport_status(&status) {
+            state
+                .evict_cas_pool(coordinator_url, cas_pool.channel_gen)
+                .await;
+        }
+        return Err(format!("UploadBlob failed: {status}"));
+    }
+    let _ = (&mut bridge_guard.0).await;
+    let _ = (&mut enc_guard.0).await;
+    if let Some(err) = enc_err.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+        tracing::debug!(%digest, error = %err, "{log_ctx} stream encode failed after UploadBlob");
+        return Err(format!("stream encode failed: {err}"));
+    }
+    Ok(())
+}
+
+fn execute_c_fallback(reason: impl Into<String>) -> DaemonResponse {
+    DaemonResponse::ExecuteCRemoteResult {
+        cache_hit: false,
+        exit_code: 0,
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+        staged_path: None,
+        digest: None,
+        size_bytes: 0,
+        fallback_reason: Some(reason.into()),
+    }
+}
+
+async fn handle_execute_c_remote(
+    state: &DaemonState,
+    coordinator_url: &str,
+    request: SerializedExecuteCRequest,
+    preprocessed_path: &Path,
+    effective_staging_dir: &Path,
+    staged_tracker: &SharedStagedTracker,
+) -> DaemonResponse {
+    let (channel_gen, channel) = match state.get_or_connect_channel(coordinator_url).await {
+        Ok(c) => c,
+        Err(err) => {
+            tracing::debug!(%coordinator_url, error = %err, "ExecuteCRemote channel connect failed");
+            return execute_c_fallback(format!("coordinator connect failed: {err}"));
+        }
+    };
+    if state.is_execute_c_unsupported(coordinator_url, channel_gen) {
+        return execute_c_fallback("ExecuteC unsupported");
+    }
+
+    let mut lease_cas_client = CasServiceClient::new(channel.clone())
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+    let mut exec_client = ExecutionServiceClient::new(channel)
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+
+    let session_id = state
+        .ensure_session_lease(coordinator_url, channel_gen, &lease_cas_client)
+        .await;
+
+    let inline_preprocessed = if request.preprocessed_size_bytes
+        <= MAX_INLINE_INPUT_FILE_BYTES as u64
+    {
+        let pp_path = preprocessed_path.to_path_buf();
+        let expected_size = request.preprocessed_size_bytes;
+        let expected_digest = request.preprocessed_digest.clone();
+        match tokio::task::spawn_blocking(move || -> anyhow::Result<InlineBlob> {
+            let bytes = std::fs::read(&pp_path)?;
+            if bytes.len() as u64 != expected_size {
+                anyhow::bail!(
+                    "preprocessed size mismatch: expected {expected_size}, got {}",
+                    bytes.len()
+                );
+            }
+            let actual_digest = blake3::hash(&bytes).to_hex().to_string();
+            if actual_digest != expected_digest {
+                anyhow::bail!(
+                    "preprocessed digest mismatch: expected {expected_digest}, got {actual_digest}"
+                );
+            }
+            Ok(encode_inline_blob(expected_digest, bytes))
+        })
+        .await
+        {
+            Ok(Ok(blob)) => Some(blob),
+            Ok(Err(err)) => {
+                return execute_c_fallback(format!("inline preprocessed read failed: {err}"));
+            }
+            Err(err) => {
+                return execute_c_fallback(format!("inline preprocessed task panicked: {err}"));
+            }
+        }
+    } else {
+        let missing = match lease_cas_client
+            .find_missing_blobs(FindMissingBlobsRequest {
+                digests: vec![request.preprocessed_digest.clone()],
+                crates_io_hints: Vec::new(),
+                session_id: session_id.clone(),
+            })
+            .await
+        {
+            Ok(resp) => resp.into_inner().missing_digests,
+            Err(status) => {
+                tracing::debug!(%coordinator_url, %status, "ExecuteCRemote FindMissingBlobs failed");
+                if is_transport_status(&status) {
+                    state.evict_channel(coordinator_url, channel_gen).await;
+                }
+                return execute_c_fallback(format!("FindMissingBlobs failed: {status}"));
+            }
+        };
+        if !missing.is_empty() {
+            let Some(_permit) = state
+                .upload_scheduler
+                .acquire(UploadPriority::Foreground)
+                .await
+            else {
+                return execute_c_fallback("upload scheduler closed");
+            };
+            if let Err(reason) = stream_upload_blob_from_path(
+                state,
+                coordinator_url,
+                &request.preprocessed_digest,
+                preprocessed_path,
+                request.preprocessed_size_bytes,
+                &session_id,
+                "ExecuteCRemote",
+            )
+            .await
+            {
+                return execute_c_fallback(reason);
+            }
+        }
+        None
+    };
+
+    let proto_req = ExecuteCRequest {
+        protocol_version: request.protocol_version,
+        target_triple: request.target_triple,
+        deployment_target: request.deployment_target,
+        language: request.language,
+        compile_flags: request.compile_flags,
+        preprocessed_digest: request.preprocessed_digest.clone(),
+        preprocessed_size_bytes: request.preprocessed_size_bytes,
+        inline_preprocessed,
+        output_rel_path: request.output_rel_path,
+        no_cache: request.no_cache,
+        session_id: session_id.clone(),
+        local_idle_slots: request.local_idle_slots,
+        prefer_remote_queue: request.prefer_remote_queue,
+    };
+
+    for attempt in 0..2 {
+        let resp = match exec_client.execute_c(proto_req.clone()).await {
+            Ok(r) => r.into_inner(),
+            Err(status) if status.code() == Code::Unimplemented => {
+                state.mark_execute_c_unsupported(coordinator_url, channel_gen);
+                return execute_c_fallback("ExecuteC unimplemented");
+            }
+            Err(status) => {
+                tracing::debug!(%coordinator_url, %status, "ExecuteC RPC failed");
+                if is_transport_status(&status) {
+                    state.evict_channel(coordinator_url, channel_gen).await;
+                }
+                return execute_c_fallback(format!("ExecuteC RPC failed: {status}"));
+            }
+        };
+
+        if resp.fallback_reason == "missing_preprocessed_blob" && attempt == 0 {
+            let Some(_permit) = state
+                .upload_scheduler
+                .acquire(UploadPriority::Foreground)
+                .await
+            else {
+                return execute_c_fallback("upload scheduler closed");
+            };
+            if let Err(reason) = stream_upload_blob_from_path(
+                state,
+                coordinator_url,
+                &request.preprocessed_digest,
+                preprocessed_path,
+                request.preprocessed_size_bytes,
+                &session_id,
+                "ExecuteCRemote-retry",
+            )
+            .await
+            {
+                return execute_c_fallback(reason);
+            }
+            continue;
+        }
+
+        if !resp.fallback_reason.is_empty() {
+            return execute_c_fallback(resp.fallback_reason);
+        }
+
+        let Some(result) = resp.result else {
+            return execute_c_fallback("ExecuteC response missing result");
+        };
+        if result.exit_code != 0 {
+            return DaemonResponse::ExecuteCRemoteResult {
+                cache_hit: resp.cache_hit,
+                exit_code: result.exit_code,
+                stdout: result.stdout,
+                stderr: result.stderr,
+                staged_path: None,
+                digest: None,
+                size_bytes: 0,
+                fallback_reason: Some(format!(
+                    "remote clang exited with code {}",
+                    result.exit_code
+                )),
+            };
+        }
+        let Some(obj) = result.object_file else {
+            return execute_c_fallback("ExecuteC response missing object_file");
+        };
+
+        let staged_path = match stage_c_object_output(
+            state,
+            coordinator_url,
+            &obj,
+            resp.inline_object,
+            effective_staging_dir,
+            staged_tracker,
+            "ExecuteCRemote",
+        )
+        .await
+        {
+            Ok(path) => path,
+            Err(reason) => return execute_c_fallback(reason),
+        };
+
+        return DaemonResponse::ExecuteCRemoteResult {
+            cache_hit: resp.cache_hit,
+            exit_code: result.exit_code,
+            stdout: result.stdout,
+            stderr: result.stderr,
+            staged_path: Some(staged_path),
+            digest: Some(obj.digest),
+            size_bytes: obj.size_bytes,
+            fallback_reason: None,
+        };
+    }
+
+    execute_c_fallback("missing_preprocessed_blob")
+}
+
 async fn handle_get_c_object(
     state: &DaemonState,
     coordinator_url: &str,
@@ -5221,110 +5782,19 @@ async fn handle_get_c_object(
     let Some(obj) = result.object_file else {
         return DaemonResponse::CObjectMiss;
     };
-    if CasStore::validate_digest(&obj.digest).is_err() || obj.is_executable {
+
+    let Ok(staged_path) = stage_c_object_output(
+        state,
+        coordinator_url,
+        &obj,
+        resp.inline_object,
+        effective_staging_dir,
+        staged_tracker,
+        "GetCObject",
+    )
+    .await
+    else {
         return DaemonResponse::CObjectMiss;
-    }
-
-    let staged_path = if let Some(inline) = resp.inline_object {
-        if inline.digest != obj.digest {
-            return DaemonResponse::CObjectMiss;
-        }
-        let staging_dir_clone = effective_staging_dir.to_path_buf();
-        let expected_size = obj.size_bytes;
-        let tracker_clone = staged_tracker.clone();
-        match tokio::task::spawn_blocking(move || -> anyhow::Result<PathBuf> {
-            struct UnlinkOnDrop {
-                path: Option<PathBuf>,
-            }
-            impl Drop for UnlinkOnDrop {
-                fn drop(&mut self) {
-                    if let Some(p) = self.path.take() {
-                        let _ = std::fs::remove_file(p);
-                    }
-                }
-            }
-
-            let (_digest, bytes) = decode_inline_blob(inline, MAX_INLINE_OUTPUT_FILE_BYTES)?;
-            if bytes.len() as u64 != expected_size {
-                anyhow::bail!(
-                    "inline C object size mismatch: expected {expected_size}, got {}",
-                    bytes.len()
-                );
-            }
-            std::fs::create_dir_all(&staging_dir_clone).with_context(|| {
-                format!(
-                    "failed to create client staging directory {}",
-                    staging_dir_clone.display()
-                )
-            })?;
-            let staged_path = staging_dir_clone.join(format!(
-                "{STAGING_FILE_PREFIX}{}-{}",
-                std::process::id(),
-                Uuid::new_v4()
-            ));
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&staged_path)
-                .with_context(|| {
-                    format!("failed to create staging file {}", staged_path.display())
-                })?;
-            let mut unlink_guard = UnlinkOnDrop {
-                path: Some(staged_path.clone()),
-            };
-            file.write_all(&bytes)?;
-            file.flush()?;
-            drop(file);
-            #[cfg(unix)]
-            std::fs::set_permissions(&staged_path, std::fs::Permissions::from_mode(0o644))?;
-            if !tracker_clone.record(staged_path.clone()) {
-                anyhow::bail!("staging guard already closed");
-            }
-            unlink_guard.path = None;
-            Ok(staged_path)
-        })
-        .await
-        {
-            Ok(Ok(path)) => path,
-            Ok(Err(err)) => {
-                tracing::debug!(error = %err, "GetCObject inline staging failed");
-                return DaemonResponse::CObjectMiss;
-            }
-            Err(err) => {
-                tracing::debug!(error = %err, "GetCObject inline staging task panicked");
-                return DaemonResponse::CObjectMiss;
-            }
-        }
-    } else {
-        let cas_pool = match state.get_or_connect_cas_pool(coordinator_url).await {
-            Ok(pool) => pool,
-            Err(err) => {
-                tracing::debug!(%coordinator_url, error = %err, "GetCObject CAS pool connect failed");
-                return DaemonResponse::CObjectMiss;
-            }
-        };
-        match download_verified_blob_to_file(
-            &cas_pool.next_client(),
-            &obj.digest,
-            obj.size_bytes,
-            effective_staging_dir,
-            Some(staged_tracker),
-            state.preferred_download_zstd_level(coordinator_url),
-        )
-        .await
-        {
-            Ok(path) => path,
-            Err(OutputDownloadError::Transport(status)) => {
-                tracing::debug!(%coordinator_url, %status, "GetCObject CAS download transport error");
-                state
-                    .evict_cas_pool(coordinator_url, cas_pool.channel_gen)
-                    .await;
-                return DaemonResponse::CObjectMiss;
-            }
-            Err(OutputDownloadError::NotFound(_)) | Err(OutputDownloadError::Other(_)) => {
-                return DaemonResponse::CObjectMiss;
-            }
-        }
     };
 
     DaemonResponse::CObjectHit {
@@ -5455,69 +5925,20 @@ async fn handle_put_c_object(
             }
         };
 
-        if !missing.is_empty() {
-            let cas_pool = match state.get_or_connect_cas_pool(coordinator_url).await {
-                Ok(pool) => pool,
-                Err(err) => {
-                    tracing::debug!(%coordinator_url, error = %err, "PutCObject CAS pool connect failed");
-                    return DaemonResponse::CObjectStored { stored: false };
-                }
-            };
-
-            let (res_tx, mut res_rx) = mpsc::channel::<Result<BlobChunk, CasError>>(8);
-            let (chunk_tx, chunk_rx) = mpsc::channel::<BlobChunk>(8);
-            let enc_err: Arc<std::sync::Mutex<Option<String>>> =
-                Arc::new(std::sync::Mutex::new(None));
-            let mut enc_guard = AbortOnDrop(spawn_stream_encode_file_chunks(
-                digest.clone(),
-                object_path.clone(),
+        if !missing.is_empty()
+            && stream_upload_blob_from_path(
+                state,
+                coordinator_url,
+                &digest,
+                &object_path,
                 size_bytes,
-                session_id.clone(),
-                None,
-                res_tx,
-            ));
-            let enc_err_c = Arc::clone(&enc_err);
-            let mut bridge_guard = AbortOnDrop(tokio::spawn(async move {
-                while let Some(res) = res_rx.recv().await {
-                    match res {
-                        Ok(chunk) => {
-                            if chunk_tx.send(chunk).await.is_err() {
-                                break;
-                            }
-                        }
-                        Err(e) => {
-                            *enc_err_c.lock().unwrap_or_else(|p| p.into_inner()) =
-                                Some(e.to_string());
-                            break;
-                        }
-                    }
-                }
-                drop(chunk_tx);
-            }));
-
-            let rpc_res = cas_pool
-                .next_client()
-                .upload_blob(ReceiverStream::new(chunk_rx))
-                .await;
-            if let Some(err) = enc_err.lock().unwrap_or_else(|p| p.into_inner()).clone() {
-                tracing::debug!(%digest, error = %err, "PutCObject stream encode failed");
-                return DaemonResponse::CObjectStored { stored: false };
-            }
-            if let Err(status) = rpc_res {
-                tracing::debug!(%coordinator_url, %digest, %status, "PutCObject UploadBlob failed");
-                if is_transport_status(&status) {
-                    state
-                        .evict_cas_pool(coordinator_url, cas_pool.channel_gen)
-                        .await;
-                }
-                return DaemonResponse::CObjectStored { stored: false };
-            }
-            let _ = (&mut bridge_guard.0).await;
-            let _ = (&mut enc_guard.0).await;
-            if let Some(err) = enc_err.lock().unwrap_or_else(|p| p.into_inner()).clone() {
-                tracing::debug!(%digest, error = %err, "PutCObject stream encode failed after UploadBlob");
-                return DaemonResponse::CObjectStored { stored: false };
-            }
+                &session_id,
+                "PutCObject",
+            )
+            .await
+            .is_err()
+        {
+            return DaemonResponse::CObjectStored { stored: false };
         }
         None
     };
@@ -10596,6 +11017,135 @@ impl DaemonClient {
         }
     }
 
+    pub async fn has_clang_worker(
+        &self,
+        coordinator_url: &str,
+        target_triple: &str,
+        language: &str,
+    ) -> anyhow::Result<bool> {
+        let mut stream = UnixStream::connect(&self.socket_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to connect to daemon socket {}",
+                    self.socket_path.display()
+                )
+            })?;
+        write_json_frame(
+            &mut stream,
+            &DaemonRequest::HasClangWorker {
+                coordinator_url: coordinator_url.to_string(),
+                target_triple: target_triple.to_string(),
+                language: language.to_string(),
+            },
+        )
+        .await?;
+        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            DaemonResponse::ClangWorkerAvailable { available } => Ok(available),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn execute_c_remote(
+        &self,
+        coordinator_url: &str,
+        request: &ExecuteCRequest,
+        preprocessed_bytes: &[u8],
+        staging_dir: &Path,
+    ) -> anyhow::Result<ExecuteCRemoteOutcome> {
+        let abs_staging_dir = if staging_dir.is_absolute() {
+            staging_dir.to_path_buf()
+        } else {
+            lexical_normalize(&std::env::current_dir()?.join(staging_dir))
+        };
+        std::fs::create_dir_all(&abs_staging_dir).with_context(|| {
+            format!(
+                "failed to create ExecuteC staging directory {}",
+                abs_staging_dir.display()
+            )
+        })?;
+        let mut pp_file = tempfile::NamedTempFile::new_in(&abs_staging_dir).with_context(|| {
+            format!(
+                "failed to create preprocessed temp file in {}",
+                abs_staging_dir.display()
+            )
+        })?;
+        pp_file.write_all(preprocessed_bytes)?;
+        pp_file.flush()?;
+        let preprocessed_path = pp_file.path().to_path_buf();
+
+        let serialized_request = SerializedExecuteCRequest {
+            protocol_version: request.protocol_version,
+            target_triple: request.target_triple.clone(),
+            deployment_target: request.deployment_target.clone(),
+            language: request.language.clone(),
+            compile_flags: request.compile_flags.clone(),
+            preprocessed_digest: request.preprocessed_digest.clone(),
+            preprocessed_size_bytes: request.preprocessed_size_bytes,
+            output_rel_path: request.output_rel_path.clone(),
+            no_cache: request.no_cache,
+            local_idle_slots: request.local_idle_slots,
+            prefer_remote_queue: request.prefer_remote_queue,
+        };
+
+        let mut stream = UnixStream::connect(&self.socket_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to connect to daemon socket {}",
+                    self.socket_path.display()
+                )
+            })?;
+        write_json_frame(
+            &mut stream,
+            &DaemonRequest::ExecuteCRemote {
+                coordinator_url: coordinator_url.to_string(),
+                request: serialized_request,
+                preprocessed_path,
+                staging_dir: abs_staging_dir,
+            },
+        )
+        .await?;
+        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            DaemonResponse::ExecuteCRemoteResult {
+                cache_hit,
+                exit_code,
+                stdout,
+                stderr,
+                staged_path,
+                digest,
+                size_bytes,
+                fallback_reason,
+            } => {
+                if let Some(reason) = fallback_reason.filter(|r| !r.is_empty()) {
+                    return Ok(ExecuteCRemoteOutcome::Fallback(reason));
+                }
+                if exit_code == 0
+                    && let (Some(staged_path), Some(digest)) = (staged_path, digest)
+                {
+                    return Ok(ExecuteCRemoteOutcome::Completed {
+                        hit: CObjectHitOutcome {
+                            exit_code,
+                            stdout,
+                            stderr,
+                            staged_path,
+                            digest,
+                            size_bytes,
+                            uds_claim_guard: UdsClaimGuard { _stream: stream },
+                        },
+                        cache_hit,
+                    });
+                }
+                Ok(ExecuteCRemoteOutcome::Fallback(format!(
+                    "remote clang exited with code {exit_code}"
+                )))
+            }
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
     pub async fn shutdown(&self) -> anyhow::Result<()> {
         let mut stream = UnixStream::connect(&self.socket_path)
             .await
@@ -11242,6 +11792,7 @@ esac
             swept_staging_dirs: std::sync::Mutex::new(HashSet::new()),
             prepare_action_unsupported: std::sync::Mutex::new(HashMap::new()),
             c_object_cache_unsupported: std::sync::Mutex::new(HashMap::new()),
+            execute_c_unsupported: std::sync::Mutex::new(HashMap::new()),
             build_telemetry: Mutex::new(BuildTelemetryAggregator::default()),
             build_telemetry_unsupported: std::sync::Mutex::new(HashMap::new()),
             bg_telemetry_in_flight: AtomicUsize::new(0),
@@ -11353,6 +11904,7 @@ esac
             swept_staging_dirs: std::sync::Mutex::new(HashSet::new()),
             prepare_action_unsupported: std::sync::Mutex::new(HashMap::new()),
             c_object_cache_unsupported: std::sync::Mutex::new(HashMap::new()),
+            execute_c_unsupported: std::sync::Mutex::new(HashMap::new()),
             build_telemetry: Mutex::new(BuildTelemetryAggregator::default()),
             build_telemetry_unsupported: std::sync::Mutex::new(HashMap::new()),
             bg_telemetry_in_flight: AtomicUsize::new(0),
@@ -11538,6 +12090,7 @@ esac
             swept_staging_dirs: std::sync::Mutex::new(HashSet::new()),
             prepare_action_unsupported: std::sync::Mutex::new(HashMap::new()),
             c_object_cache_unsupported: std::sync::Mutex::new(HashMap::new()),
+            execute_c_unsupported: std::sync::Mutex::new(HashMap::new()),
             build_telemetry: Mutex::new(BuildTelemetryAggregator::default()),
             build_telemetry_unsupported: std::sync::Mutex::new(HashMap::new()),
             bg_telemetry_in_flight: AtomicUsize::new(0),
@@ -12527,6 +13080,7 @@ esac
             swept_staging_dirs: std::sync::Mutex::new(HashSet::new()),
             prepare_action_unsupported: std::sync::Mutex::new(HashMap::new()),
             c_object_cache_unsupported: std::sync::Mutex::new(HashMap::new()),
+            execute_c_unsupported: std::sync::Mutex::new(HashMap::new()),
             build_telemetry: Mutex::new(BuildTelemetryAggregator::default()),
             build_telemetry_unsupported: std::sync::Mutex::new(HashMap::new()),
             bg_telemetry_in_flight: AtomicUsize::new(0),
@@ -23692,6 +24246,549 @@ esac
         assert_eq!(state.jobserver.free_slots_estimate(), initial_free_slots);
 
         unimpl_task.abort();
+        accept_task.abort();
+        coord_task.abort();
+    }
+
+    #[tokio::test]
+    async fn daemon_has_clang_worker_and_execute_c_remote_stages_and_handles_fallback() {
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
+        use crate::proto::{
+            BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
+            ClangToolchainInfo, ExecuteCResponse, ExecuteEvent, ExecuteShardsEvent,
+            FindMissingBlobsResponse, GetActionResultResponse, GetCObjectResultResponse,
+            PutCObjectResultResponse, ReleaseSessionLeaseResponse, RenewSessionLeaseResponse,
+            UploadBlobResponse, WorkerSummary,
+        };
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        #[derive(Default, Clone)]
+        struct MockExecuteCCoord {
+            cas_blobs: Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>>,
+            find_missing_calls: Arc<AtomicUsize>,
+            upload_calls: Arc<AtomicUsize>,
+            download_calls: Arc<AtomicUsize>,
+            execute_c_calls: Arc<AtomicUsize>,
+            seen_requests: Arc<std::sync::Mutex<Vec<ExecuteCRequest>>>,
+            workers: Arc<std::sync::Mutex<Vec<WorkerSummary>>>,
+            mode: Arc<std::sync::Mutex<String>>,
+            large_obj_bytes: Arc<Vec<u8>>,
+        }
+
+        #[tonic::async_trait]
+        impl CasService for MockExecuteCCoord {
+            async fn find_missing_blobs(
+                &self,
+                request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                self.find_missing_calls.fetch_add(1, Ordering::SeqCst);
+                let mode = self.mode.lock().unwrap().clone();
+                if mode == "missing_once" {
+                    return Ok(tonic::Response::new(FindMissingBlobsResponse {
+                        missing_digests: Vec::new(),
+                    }));
+                }
+                let blobs = self.cas_blobs.lock().unwrap();
+                let missing_digests = request
+                    .into_inner()
+                    .digests
+                    .into_iter()
+                    .filter(|d| !blobs.contains_key(d))
+                    .collect();
+                Ok(tonic::Response::new(FindMissingBlobsResponse {
+                    missing_digests,
+                }))
+            }
+
+            async fn upload_blob(
+                &self,
+                request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                self.upload_calls.fetch_add(1, Ordering::SeqCst);
+                let mut stream = request.into_inner();
+                let mut digest = String::new();
+                let mut expected_total = 0u64;
+                let mut raw = Vec::new();
+                while let Some(chunk) = stream.message().await? {
+                    if digest.is_empty() {
+                        digest = chunk.digest;
+                        expected_total = chunk.total_size;
+                    }
+                    let part = decompress_chunk(&chunk.zstd_data, chunk.raw_len as usize)
+                        .map_err(|e| tonic::Status::invalid_argument(e.to_string()))?;
+                    raw.extend_from_slice(&part);
+                }
+                assert_eq!(raw.len() as u64, expected_total);
+                let actual = blake3::hash(&raw).to_hex().to_string();
+                assert_eq!(actual, digest);
+                self.cas_blobs
+                    .lock()
+                    .unwrap()
+                    .insert(digest.clone(), raw);
+                Ok(tonic::Response::new(UploadBlobResponse {
+                    digest,
+                    committed_bytes: expected_total,
+                }))
+            }
+
+            type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::UploadBlobLiveAck, tonic::Status>,
+            >;
+
+            async fn upload_blob_live(
+                &self,
+                _request: tonic::Request<tonic::Streaming<crate::proto::BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type DownloadBlobStream =
+                tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+            async fn download_blob(
+                &self,
+                request: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                self.download_calls.fetch_add(1, Ordering::SeqCst);
+                let d = request.into_inner().digest;
+                let bytes = self
+                    .cas_blobs
+                    .lock()
+                    .unwrap()
+                    .get(&d)
+                    .cloned()
+                    .ok_or_else(|| tonic::Status::not_found(d.clone()))?;
+                let chunks = encode_blob_chunks(&d, &bytes).unwrap();
+                let (tx, rx) = mpsc::channel(4);
+                tokio::spawn(async move {
+                    for chunk in chunks {
+                        let _ = tx.send(Ok(chunk)).await;
+                    }
+                });
+                Ok(tonic::Response::new(ReceiverStream::new(rx)))
+            }
+
+            async fn batch_upload_blobs(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<BatchUploadBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type BatchDownloadBlobsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<BatchDownloadBlobEvent, tonic::Status>,
+            >;
+
+            async fn batch_download_blobs(
+                &self,
+                _request: tonic::Request<BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn renew_session_lease(
+                &self,
+                _request: tonic::Request<RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<RenewSessionLeaseResponse>, tonic::Status> {
+                Ok(tonic::Response::new(RenewSessionLeaseResponse {
+                    ttl_secs: 60,
+                }))
+            }
+
+            async fn release_session_lease(
+                &self,
+                _request: tonic::Request<ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<ReleaseSessionLeaseResponse>, tonic::Status> {
+                Ok(tonic::Response::new(ReleaseSessionLeaseResponse {}))
+            }
+        }
+
+        #[tonic::async_trait]
+        impl ExecutionService for MockExecuteCCoord {
+            async fn get_cluster_status(
+                &self,
+                _request: tonic::Request<GetClusterStatusRequest>,
+            ) -> Result<tonic::Response<ClusterStatus>, tonic::Status> {
+                Ok(tonic::Response::new(ClusterStatus {
+                    workers: self.workers.lock().unwrap().clone(),
+                    ..Default::default()
+                }))
+            }
+
+            async fn get_action_result(
+                &self,
+                _request: tonic::Request<GetActionResultRequest>,
+            ) -> Result<tonic::Response<GetActionResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn prepare_action(
+                &self,
+                _request: tonic::Request<crate::proto::PrepareActionRequest>,
+            ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type ExecuteStream =
+                tokio_stream::wrappers::ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
+
+            async fn execute(
+                &self,
+                _request: tonic::Request<ExecuteRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type ExecuteShardsStream =
+                tokio_stream::wrappers::ReceiverStream<Result<ExecuteShardsEvent, tonic::Status>>;
+
+            async fn execute_shards(
+                &self,
+                _request: tonic::Request<ExecuteShardsRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteShardsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn get_c_object_result(
+                &self,
+                _request: tonic::Request<GetCObjectResultRequest>,
+            ) -> Result<tonic::Response<GetCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn put_c_object_result(
+                &self,
+                _request: tonic::Request<PutCObjectResultRequest>,
+            ) -> Result<tonic::Response<PutCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn execute_c(
+                &self,
+                request: tonic::Request<ExecuteCRequest>,
+            ) -> Result<tonic::Response<ExecuteCResponse>, tonic::Status> {
+                self.execute_c_calls.fetch_add(1, Ordering::SeqCst);
+                let req = request.into_inner();
+                self.seen_requests.lock().unwrap().push(req.clone());
+
+                let mode = self.mode.lock().unwrap().clone();
+                match mode.as_str() {
+                    "unimplemented" => {
+                        Err(tonic::Status::unimplemented("ExecuteC not implemented"))
+                    }
+                    "nonzero_exit" => Ok(tonic::Response::new(ExecuteCResponse {
+                        cache_hit: false,
+                        result: Some(CObjectResult {
+                            exit_code: 1,
+                            stdout: Vec::new(),
+                            stderr: b"error: apple extension unsupported".to_vec(),
+                            object_file: None,
+                        }),
+                        inline_object: None,
+                        fallback_reason: String::new(),
+                        worker_clang_version: "19.1.7".to_string(),
+                        duration_ms: 5,
+                    })),
+                    "path_leak" => Ok(tonic::Response::new(ExecuteCResponse {
+                        cache_hit: false,
+                        result: None,
+                        inline_object: None,
+                        fallback_reason: "embeds_canonical_path".to_string(),
+                        worker_clang_version: "19.1.7".to_string(),
+                        duration_ms: 5,
+                    })),
+                    "missing_once" => {
+                        let has_blob = self
+                            .cas_blobs
+                            .lock()
+                            .unwrap()
+                            .contains_key(&req.preprocessed_digest);
+                        if !has_blob {
+                            return Ok(tonic::Response::new(ExecuteCResponse {
+                                fallback_reason: "missing_preprocessed_blob".to_string(),
+                                ..Default::default()
+                            }));
+                        }
+                        let large_bytes = (*self.large_obj_bytes).clone();
+                        let large_digest = blake3::hash(&large_bytes).to_hex().to_string();
+                        let large_size = large_bytes.len() as u64;
+                        self.cas_blobs
+                            .lock()
+                            .unwrap()
+                            .insert(large_digest.clone(), large_bytes);
+                        Ok(tonic::Response::new(ExecuteCResponse {
+                            cache_hit: true,
+                            result: Some(CObjectResult {
+                                exit_code: 0,
+                                stdout: Vec::new(),
+                                stderr: b"remote cas ok".to_vec(),
+                                object_file: Some(OutputFile {
+                                    rel_path: req.output_rel_path,
+                                    digest: large_digest,
+                                    size_bytes: large_size,
+                                    is_executable: false,
+                                }),
+                            }),
+                            inline_object: None,
+                            fallback_reason: String::new(),
+                            worker_clang_version: "19.1.7".to_string(),
+                            duration_ms: 12,
+                        }))
+                    }
+                    _ => {
+                        let obj_bytes = b"macho-small-obj".to_vec();
+                        let obj_digest = blake3::hash(&obj_bytes).to_hex().to_string();
+                        let obj_size = obj_bytes.len() as u64;
+                        Ok(tonic::Response::new(ExecuteCResponse {
+                            cache_hit: false,
+                            result: Some(CObjectResult {
+                                exit_code: 0,
+                                stdout: b"ok".to_vec(),
+                                stderr: Vec::new(),
+                                object_file: Some(OutputFile {
+                                    rel_path: req.output_rel_path,
+                                    digest: obj_digest.clone(),
+                                    size_bytes: obj_size,
+                                    is_executable: false,
+                                }),
+                            }),
+                            inline_object: Some(encode_inline_blob(obj_digest, obj_bytes)),
+                            fallback_reason: String::new(),
+                            worker_clang_version: "19.1.7".to_string(),
+                            duration_ms: 8,
+                        }))
+                    }
+                }
+            }
+        }
+
+        let large_obj_bytes: Vec<u8> =
+            (0..(320 * 1024)).map(|i| ((i * 11 + 5) % 251) as u8).collect();
+        let large_obj_digest = blake3::hash(&large_obj_bytes).to_hex().to_string();
+        let coord = MockExecuteCCoord {
+            large_obj_bytes: Arc::new(large_obj_bytes.clone()),
+            ..Default::default()
+        };
+        *coord.workers.lock().unwrap() = vec![WorkerSummary {
+            worker_id: "w-clang".to_string(),
+            cpu_cores: 8,
+            max_concurrent_jobs: 8,
+            clang: Some(ClangToolchainInfo {
+                clang_version: "19.1.7".to_string(),
+                version_banner: "clang version 19.1.7".to_string(),
+                supported_targets: vec![
+                    "aarch64-apple-darwin".to_string(),
+                    "x86_64-unknown-linux-gnu".to_string(),
+                ],
+                supported_languages: vec![
+                    "c".to_string(),
+                    "c++".to_string(),
+                    "objective-c".to_string(),
+                    "objective-c++".to_string(),
+                ],
+            }),
+            ..Default::default()
+        }];
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let coord_task = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(coord.clone()))
+                .add_service(ExecutionServiceServer::new(coord.clone()))
+                .serve_with_incoming(incoming),
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+        let sock_path = dir.path().join("daemon.sock");
+        let uds_listener = UnixListener::bind(&sock_path).unwrap();
+        let accept_state = Arc::clone(&state);
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let (stream, _) = uds_listener.accept().await.unwrap();
+                let conn_state = Arc::clone(&accept_state);
+                tokio::spawn(async move {
+                    let _ = handle_connection(conn_state, stream).await;
+                });
+            }
+        });
+
+        let client = DaemonClient::for_socket(sock_path);
+        let staging_dir = dir.path().join("staging_out");
+        std::fs::create_dir_all(&staging_dir).unwrap();
+
+        // 1. has_clang_worker checks target_triple + language in cluster snapshot.
+        assert!(
+            client
+                .has_clang_worker(&coord_url, "aarch64-apple-darwin", "objective-c")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !client
+                .has_clang_worker(&coord_url, "aarch64-unknown-linux-gnu", "c")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !client
+                .has_clang_worker(&coord_url, "aarch64-apple-darwin", "fortran")
+                .await
+                .unwrap()
+        );
+
+        // 2. Inline preprocessed + inline object staging & claim.
+        *coord.mode.lock().unwrap() = "inline".to_string();
+        let small_pp = b"int objc_fn(void) { return 42; }\n";
+        let small_pp_digest = blake3::hash(small_pp).to_hex().to_string();
+        let small_req = ExecuteCRequest {
+            protocol_version: crate::proto::PROTOCOL_VERSION,
+            target_triple: "aarch64-apple-darwin".to_string(),
+            deployment_target: "14.0".to_string(),
+            language: "objective-c".to_string(),
+            compile_flags: vec!["-O2".to_string(), "-fobjc-arc".to_string()],
+            preprocessed_digest: small_pp_digest.clone(),
+            preprocessed_size_bytes: small_pp.len() as u64,
+            inline_preprocessed: None,
+            output_rel_path: "foo.o".to_string(),
+            no_cache: false,
+            session_id: String::new(),
+            local_idle_slots: 0,
+            prefer_remote_queue: false,
+        };
+        match client
+            .execute_c_remote(&coord_url, &small_req, small_pp, &staging_dir)
+            .await
+            .unwrap()
+        {
+            ExecuteCRemoteOutcome::Completed { hit, cache_hit } => {
+                assert!(!cache_hit);
+                assert_eq!(hit.exit_code, 0);
+                assert_eq!(hit.stdout, b"ok");
+                assert_eq!(std::fs::read(&hit.staged_path).unwrap(), b"macho-small-obj");
+                let dest = dir.path().join("claimed_foo.o");
+                std::fs::rename(&hit.staged_path, &dest).unwrap();
+                drop(hit.uds_claim_guard);
+                assert_eq!(std::fs::read(&dest).unwrap(), b"macho-small-obj");
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+        assert_eq!(coord.find_missing_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(coord.upload_calls.load(Ordering::SeqCst), 0);
+        assert!(
+            coord
+                .seen_requests
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .inline_preprocessed
+                .is_some()
+        );
+
+        // 3. Large preprocessed (> MAX_INLINE_INPUT_FILE_BYTES) + missing_preprocessed_blob retry
+        //    + CAS-downloaded large object + UdsClaimGuard cleanup.
+        *coord.mode.lock().unwrap() = "missing_once".to_string();
+        let large_pp: Vec<u8> =
+            (0..(MAX_INLINE_INPUT_FILE_BYTES + 256)).map(|i| b'a' + (i % 26) as u8).collect();
+        let large_pp_digest = blake3::hash(&large_pp).to_hex().to_string();
+        let large_req = ExecuteCRequest {
+            protocol_version: crate::proto::PROTOCOL_VERSION,
+            target_triple: "aarch64-apple-darwin".to_string(),
+            deployment_target: "14.0".to_string(),
+            language: "c".to_string(),
+            compile_flags: vec!["-O2".to_string()],
+            preprocessed_digest: large_pp_digest.clone(),
+            preprocessed_size_bytes: large_pp.len() as u64,
+            inline_preprocessed: None,
+            output_rel_path: "big.o".to_string(),
+            no_cache: false,
+            session_id: String::new(),
+            local_idle_slots: 0,
+            prefer_remote_queue: false,
+        };
+        let unclaimed_path = match client
+            .execute_c_remote(&coord_url, &large_req, &large_pp, &staging_dir)
+            .await
+            .unwrap()
+        {
+            ExecuteCRemoteOutcome::Completed { hit, cache_hit } => {
+                assert!(cache_hit);
+                assert_eq!(hit.digest, large_obj_digest);
+                assert_eq!(hit.size_bytes, large_obj_bytes.len() as u64);
+                assert_eq!(std::fs::read(&hit.staged_path).unwrap(), large_obj_bytes);
+                let path = hit.staged_path.clone();
+                drop(hit.uds_claim_guard);
+                path
+            }
+            other => panic!("expected Completed on retry, got {other:?}"),
+        };
+        assert_eq!(coord.find_missing_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(coord.upload_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(coord.download_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(coord.execute_c_calls.load(Ordering::SeqCst), 3);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while unclaimed_path.exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "unclaimed ExecuteC staged file was not unlinked after UdsClaimGuard drop"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // 4. Non-zero exit_code & fallback_reason produce Fallback without staging.
+        *coord.mode.lock().unwrap() = "nonzero_exit".to_string();
+        let fb1 = client
+            .execute_c_remote(&coord_url, &small_req, small_pp, &staging_dir)
+            .await
+            .unwrap();
+        assert!(matches!(fb1, ExecuteCRemoteOutcome::Fallback(_)));
+
+        *coord.mode.lock().unwrap() = "path_leak".to_string();
+        let fb2 = client
+            .execute_c_remote(&coord_url, &small_req, small_pp, &staging_dir)
+            .await
+            .unwrap();
+        assert!(
+            matches!(fb2, ExecuteCRemoteOutcome::Fallback(ref r) if r == "embeds_canonical_path")
+        );
+
+        // 5. UNIMPLEMENTED negative cache per channel_gen, cleared by evict_channel.
+        *coord.mode.lock().unwrap() = "unimplemented".to_string();
+        let before_unimpl = coord.execute_c_calls.load(Ordering::SeqCst);
+        let fb3 = client
+            .execute_c_remote(&coord_url, &small_req, small_pp, &staging_dir)
+            .await
+            .unwrap();
+        assert!(matches!(fb3, ExecuteCRemoteOutcome::Fallback(_)));
+        let fb4 = client
+            .execute_c_remote(&coord_url, &small_req, small_pp, &staging_dir)
+            .await
+            .unwrap();
+        assert!(matches!(fb4, ExecuteCRemoteOutcome::Fallback(_)));
+        assert_eq!(
+            coord.execute_c_calls.load(Ordering::SeqCst),
+            before_unimpl + 1,
+            "second ExecuteC on same channel_gen must short-circuit via execute_c_unsupported"
+        );
+
+        let (cgen, _) = state.get_or_connect_channel(&coord_url).await.unwrap();
+        state.evict_channel(&coord_url, cgen).await;
+        let fb5 = client
+            .execute_c_remote(&coord_url, &small_req, small_pp, &staging_dir)
+            .await
+            .unwrap();
+        assert!(matches!(fb5, ExecuteCRemoteOutcome::Fallback(_)));
+        assert_eq!(
+            coord.execute_c_calls.load(Ordering::SeqCst),
+            before_unimpl + 2,
+            "evict_channel must clear execute_c_unsupported"
+        );
+
         accept_task.abort();
         coord_task.abort();
     }
