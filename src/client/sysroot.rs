@@ -159,11 +159,11 @@ impl ElfStubCache {
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.entries.len() + self.tbd_stubs.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.is_empty() && self.tbd_stubs.is_empty()
     }
 
     pub fn get(&self, key: &StubCacheKey) -> Option<&crate::elf_stub::SynthesizedElfStub> {
@@ -2499,6 +2499,14 @@ pub mod darwin {
             }
         }
 
+        fn insert_dir_prefixes(path: &str, dirs: &mut HashSet<String>) {
+            for (idx, b) in path.bytes().enumerate() {
+                if b == b'/' {
+                    dirs.insert(path[..idx].to_string());
+                }
+            }
+        }
+
         let regular_paths: HashSet<String> = state
             .regular_entries
             .iter()
@@ -2506,11 +2514,7 @@ pub mod darwin {
             .collect();
         let mut regular_dirs: HashSet<String> = HashSet::new();
         for p in &regular_paths {
-            for (idx, b) in p.bytes().enumerate() {
-                if b == b'/' {
-                    regular_dirs.insert(p[..idx].to_string());
-                }
-            }
+            insert_dir_prefixes(p, &mut regular_dirs);
         }
 
         let mut candidate_symlinks: HashMap<String, String> = HashMap::new();
@@ -2525,19 +2529,59 @@ pub mod darwin {
             }
         }
 
+        // Pass A (upward fixed-point, max 16 iterations): retain symlinks whose
+        // virtual resolution lands on a regular path or a retained directory,
+        // propagating directory prefixes of newly retained symlinks.
+        let mut retained_dirs = regular_dirs.clone();
+        let mut retained: HashMap<String, String> = HashMap::new();
+        for _ in 0..16 {
+            let mut added = false;
+            for (rel, target) in &candidate_symlinks {
+                if retained.contains_key(rel) {
+                    continue;
+                }
+                if let Some(final_path) = resolve_virtual_path(rel, &candidate_symlinks)
+                    && (regular_paths.contains(&final_path) || retained_dirs.contains(&final_path))
+                {
+                    retained.insert(rel.clone(), target.clone());
+                    insert_dir_prefixes(rel, &mut retained_dirs);
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+
+        // Pass B (downward pruning, max 16 iterations): ensure zero prefix
+        // collisions with active directories and ensure every retained symlink
+        // resolves strictly through retained symlinks.
+        for _ in 0..16 {
+            let prev_len = retained.len();
+            let mut active_dirs = regular_dirs.clone();
+            for rel in retained.keys() {
+                insert_dir_prefixes(rel, &mut active_dirs);
+            }
+            let snapshot = retained.clone();
+            retained.retain(|rel, _| {
+                !active_dirs.contains(rel)
+                    && resolve_virtual_path(rel, &snapshot).is_some_and(|final_path| {
+                        regular_paths.contains(&final_path) || active_dirs.contains(&final_path)
+                    })
+            });
+            if retained.len() == prev_len {
+                break;
+            }
+        }
+
         let mut entries = state.regular_entries;
-        let mut symlink_paths: Vec<String> = candidate_symlinks.keys().cloned().collect();
-        symlink_paths.sort();
-        for rel_path in symlink_paths {
-            if let Some(final_path) = resolve_virtual_path(&rel_path, &candidate_symlinks)
-                && (regular_paths.contains(&final_path) || regular_dirs.contains(&final_path))
-                && let Some(target) = candidate_symlinks.get(&rel_path)
-            {
+        let mut retained_paths: Vec<String> = retained.keys().cloned().collect();
+        retained_paths.sort();
+        for rel_path in retained_paths {
+            if let Some(target) = retained.remove(&rel_path) {
                 entries.push(TreeEntry {
                     rel_path,
-                    kind: TreeEntryKind::Symlink {
-                        target: target.clone(),
-                    },
+                    kind: TreeEntryKind::Symlink { target },
                 });
             }
         }
@@ -5414,5 +5458,72 @@ reexported-libraries:
         .unwrap();
         assert_eq!(entries_2, entries);
         assert_eq!(stubify_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn darwin_symlink_only_framework_and_stub_cache_len_reflects_tbd() {
+        let tempdir = TempDir::new().unwrap();
+        let sdk_dir = tempdir.path().join("MacOSX.sdk");
+
+        fs::create_dir_all(sdk_dir.join("usr/lib")).unwrap();
+        fs::write(
+            sdk_dir.join("usr/lib/libSystem.tbd"),
+            b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\n...\n",
+        )
+        .unwrap();
+
+        // Symlink-only framework (no regular files inside Foo.framework):
+        // Versions/A/Foo.tbd -> ../../../../../../usr/lib/libSystem.tbd
+        // Versions/Current -> A
+        // Foo.tbd -> Versions/Current/Foo.tbd
+        let foo_dir = sdk_dir.join("System/Library/Frameworks/Foo.framework");
+        fs::create_dir_all(foo_dir.join("Versions/A")).unwrap();
+        symlink(
+            "../../../../../../usr/lib/libSystem.tbd",
+            foo_dir.join("Versions/A/Foo.tbd"),
+        )
+        .unwrap();
+        symlink("A", foo_dir.join("Versions/Current")).unwrap();
+        symlink("Versions/Current/Foo.tbd", foo_dir.join("Foo.tbd")).unwrap();
+        // Dangling symlink in the same framework must be pruned.
+        symlink("Versions/Current/Missing.tbd", foo_dir.join("Missing.tbd")).unwrap();
+
+        let data = darwin::build_darwin_base_sysroot_from_sdk_dir(
+            &sdk_dir,
+            "14.5",
+            "13.0",
+            "aarch64-apple-darwin",
+        )
+        .expect("build Darwin base sysroot with symlink-only framework");
+
+        let decoded = crate::tree_bundle::decode_tree_bundle(
+            &data.bundle.bytes,
+            crate::tree_bundle::MAX_TREE_BUNDLE_EXTRACT_BYTES,
+        )
+        .expect("decode Darwin sdk bundle");
+        let paths: Vec<&str> = decoded.iter().map(|e| e.rel_path.as_str()).collect();
+        assert!(paths.contains(&"System/Library/Frameworks/Foo.framework/Versions/A/Foo.tbd"));
+        assert!(paths.contains(&"System/Library/Frameworks/Foo.framework/Versions/Current"));
+        assert!(paths.contains(&"System/Library/Frameworks/Foo.framework/Foo.tbd"));
+        assert!(!paths.contains(&"System/Library/Frameworks/Foo.framework/Missing.tbd"));
+
+        // Verify ElfStubCache::len() and is_empty() reflect tbd_stubs.
+        let mut cache = ElfStubCache::new();
+        assert!(cache.is_empty());
+        assert_eq!(cache.len(), 0);
+        cache.insert_tbd(
+            StubCacheKey {
+                canonical_path: PathBuf::from("/tmp/libfoo.1.dylib"),
+                fallback_soname: "libfoo.1.dylib".to_string(),
+                len: 42,
+                mtime_secs: 1,
+                mtime_nanos: 2,
+                dev: 3,
+                ino: 4,
+            },
+            b"--- !tapi-tbd\n...\n".to_vec(),
+        );
+        assert!(!cache.is_empty());
+        assert_eq!(cache.len(), 1);
     }
 }

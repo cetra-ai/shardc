@@ -260,6 +260,7 @@ fn is_target_macho_section(segname: &[u8], sectname: &[u8]) -> bool {
     matches!(
         (segname, sectname),
         (b"__TEXT", b"__cstring")
+            | (b"__TEXT", b"__literals")
             | (b"__TEXT", b"__const")
             | (b"__DATA_CONST", b"__const")
             | (b"__DATA", b"__const")
@@ -1706,5 +1707,26 @@ mod tests {
 
         let file_res = scan_file_for_canonical_path_leaks(&file, file_len, &needles);
         assert_eq!(file_res, bytes_res);
+    }
+
+    #[test]
+    fn macho64_le_detects_src_in_text_literals() {
+        let needles = PathLeakNeedles::canonical_bwrap();
+        let macho = build_synthetic_macho64(
+            Endian::Little,
+            &[SyntheticMachoSection {
+                segname: b"__TEXT",
+                sectname: b"__literals",
+                flags: 0,
+                data: b"/__shardc__/src/crate/lib.rs\0",
+            }],
+        );
+        assert_eq!(
+            scan_bytes_for_canonical_path_leaks(&macho, &needles),
+            CanonicalPathLeaks {
+                embeds_src: true,
+                embeds_out: false,
+            }
+        );
     }
 }
