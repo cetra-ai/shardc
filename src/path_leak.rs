@@ -21,6 +21,20 @@ const ELFDATA2MSB: u8 = 2;
 const AR_MAGIC: &[u8; 8] = b"!<arch>\n";
 const AR_HEADER_LEN: u64 = 60;
 
+const MACHO_MAGIC_64_LE: &[u8; 4] = &[0xcf, 0xfa, 0xed, 0xfe]; // MH_MAGIC_64 (0xfeedfacf LE)
+const MACHO_MAGIC_64_BE: &[u8; 4] = &[0xfe, 0xed, 0xfa, 0xcf]; // MH_CIGAM_64 (0xfeedfacf BE)
+const MACHO_FAT_MAGIC: &[u8; 4] = &[0xca, 0xfe, 0xba, 0xbe];
+const MACHO_FAT_CIGAM: &[u8; 4] = &[0xbe, 0xba, 0xfe, 0xca];
+const MACHO_HEADER_64_LEN: u64 = 32;
+const LC_SEGMENT_64: u32 = 0x19;
+const SEGMENT_COMMAND_64_LEN: u64 = 72;
+const SECTION_64_LEN: u64 = 80;
+const MACHO_SECTION_TYPE_MASK: u32 = 0xff;
+const S_ZEROFILL: u32 = 0x01;
+const S_GB_ZEROFILL: u32 = 0x0c;
+const S_THREAD_LOCAL_ZEROFILL: u32 = 0x12;
+const MAX_MACHO_LOAD_COMMANDS: u32 = 65_536;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CanonicalPathLeaks {
     pub embeds_src: bool,
@@ -233,6 +247,47 @@ fn cstr_at(table: &[u8], offset: usize) -> Option<&[u8]> {
     Some(&tail[..nul])
 }
 
+fn trim_cstr_field(raw: &[u8]) -> &[u8] {
+    match raw.iter().position(|&b| b == 0) {
+        Some(pos) => &raw[..pos],
+        None => raw,
+    }
+}
+
+fn is_target_macho_section(segname: &[u8], sectname: &[u8]) -> bool {
+    matches!(
+        (segname, sectname),
+        (b"__TEXT", b"__cstring")
+            | (b"__TEXT", b"__const")
+            | (b"__DATA_CONST", b"__const")
+            | (b"__DATA", b"__const")
+            | (b"__DATA", b"__data")
+    )
+}
+
+fn scan_object_range(
+    reader: &dyn RandomRead,
+    base: u64,
+    len: u64,
+    needles: &PathLeakNeedles,
+    out: &mut CanonicalPathLeaks,
+) {
+    if len < 4 || out.both() {
+        return;
+    }
+    let mut magic = [0u8; 4];
+    if !reader.read_exact_at(base, &mut magic) {
+        return;
+    }
+    if &magic == ELF_MAGIC {
+        scan_elf_range(reader, base, len, needles, out);
+    } else if &magic == MACHO_MAGIC_64_LE || &magic == MACHO_MAGIC_64_BE {
+        scan_macho64_range(reader, base, len, needles, out);
+    } else if &magic == MACHO_FAT_MAGIC || &magic == MACHO_FAT_CIGAM {
+        // Fat/universal Mach-O headers are ignored; only single-arch Mach-O 64-bit objects are scanned.
+    }
+}
+
 fn scan_reader(reader: &dyn RandomRead, needles: &PathLeakNeedles) -> CanonicalPathLeaks {
     let mut out = CanonicalPathLeaks::default();
     let total_len = reader.len();
@@ -248,17 +303,120 @@ fn scan_reader(reader: &dyn RandomRead, needles: &PathLeakNeedles) -> CanonicalP
             scan_ar_archive(reader, needles, &mut out);
             return out;
         }
-        if &head[..4] == ELF_MAGIC {
-            scan_elf_range(reader, 0, total_len, needles, &mut out);
-            return out;
-        }
+        scan_object_range(reader, 0, total_len, needles, &mut out);
         return out;
     }
-    let mut head = [0u8; 4];
-    if reader.read_exact_at(0, &mut head) && &head == ELF_MAGIC {
-        scan_elf_range(reader, 0, total_len, needles, &mut out);
-    }
+    scan_object_range(reader, 0, total_len, needles, &mut out);
     out
+}
+
+fn scan_macho64_range(
+    reader: &dyn RandomRead,
+    base: u64,
+    len: u64,
+    needles: &PathLeakNeedles,
+    out: &mut CanonicalPathLeaks,
+) {
+    if len < MACHO_HEADER_64_LEN
+        || base.checked_add(len).is_none_or(|end| end > reader.len())
+        || out.both()
+    {
+        return;
+    }
+
+    let mut hdr = [0u8; 32];
+    if !reader.read_exact_at(base, &mut hdr) {
+        return;
+    }
+
+    let endian = if &hdr[..4] == MACHO_MAGIC_64_LE {
+        Endian::Little
+    } else if &hdr[..4] == MACHO_MAGIC_64_BE {
+        Endian::Big
+    } else {
+        return;
+    };
+
+    let ncmds = endian.read_u32(&hdr, 16);
+    let sizeofcmds = u64::from(endian.read_u32(&hdr, 20));
+    if ncmds > MAX_MACHO_LOAD_COMMANDS {
+        return;
+    }
+    let Some(cmds_end) = MACHO_HEADER_64_LEN.checked_add(sizeofcmds) else {
+        return;
+    };
+    if cmds_end > len {
+        return;
+    }
+
+    let mut cmd_rel = MACHO_HEADER_64_LEN;
+    let mut cmd_idx = 0u32;
+    let mut total_sections = 0u64;
+
+    while cmd_idx < ncmds && cmd_rel.checked_add(8).is_some_and(|e| e <= cmds_end) && !out.both() {
+        let mut cmd_hdr = [0u8; 8];
+        if !reader.read_exact_at(base + cmd_rel, &mut cmd_hdr) {
+            break;
+        }
+        let cmd = endian.read_u32(&cmd_hdr, 0);
+        let cmdsize = endian.read_u32(&cmd_hdr, 4);
+        let cmdsize_u64 = u64::from(cmdsize);
+        if cmdsize < 8 || cmd_rel.checked_add(cmdsize_u64).is_none_or(|end| end > cmds_end) {
+            break;
+        }
+
+        if cmd == LC_SEGMENT_64 && cmdsize_u64 >= SEGMENT_COMMAND_64_LEN {
+            let mut nsects_buf = [0u8; 4];
+            if !reader.read_exact_at(base + cmd_rel + 64, &mut nsects_buf) {
+                break;
+            }
+            let nsects = endian.read_u32(&nsects_buf, 0);
+            let sects_fit = u64::from(nsects)
+                .checked_mul(SECTION_64_LEN)
+                .and_then(|b| SEGMENT_COMMAND_64_LEN.checked_add(b))
+                .is_some_and(|need| need <= cmdsize_u64);
+            if sects_fit {
+                for i in 0..nsects {
+                    if out.both() {
+                        break;
+                    }
+                    total_sections += 1;
+                    if total_sections > MAX_SECTIONS {
+                        return;
+                    }
+                    let sec_off =
+                        base + cmd_rel + SEGMENT_COMMAND_64_LEN + u64::from(i) * SECTION_64_LEN;
+                    let mut sec = [0u8; 80];
+                    if !reader.read_exact_at(sec_off, &mut sec) {
+                        break;
+                    }
+                    let sectname = trim_cstr_field(&sec[0..16]);
+                    let segname = trim_cstr_field(&sec[16..32]);
+                    let size = endian.read_u64(&sec, 40);
+                    let offset = u64::from(endian.read_u32(&sec, 48));
+                    let flags = endian.read_u32(&sec, 64);
+
+                    if !is_target_macho_section(segname, sectname)
+                        || size == 0
+                        || offset == 0
+                        || matches!(
+                            flags & MACHO_SECTION_TYPE_MASK,
+                            S_ZEROFILL | S_GB_ZEROFILL | S_THREAD_LOCAL_ZEROFILL
+                        )
+                    {
+                        continue;
+                    }
+                    if !offset.checked_add(size).is_some_and(|end| end <= len) {
+                        continue;
+                    }
+                    scan_range_streaming(reader, base + offset, size, needles, out);
+                }
+            }
+        }
+
+        cmd_rel += cmdsize_u64;
+        cmd_idx += 1;
+    }
 }
 
 fn scan_elf_range(
@@ -525,16 +683,17 @@ fn scan_ar_archive(
             &name_field[..end]
         };
 
-        if resolved_name == b"lib.rmeta" || resolved_name.ends_with(b".rmeta") {
+        if resolved_name == b"lib.rmeta"
+            || resolved_name.ends_with(b".rmeta")
+            || resolved_name == b"__.SYMDEF"
+            || resolved_name == b"__.SYMDEF SORTED"
+        {
             offset = next_offset;
             continue;
         }
 
         if member_data_len >= 4 {
-            let mut magic = [0u8; 4];
-            if reader.read_exact_at(member_data_start, &mut magic) && &magic == ELF_MAGIC {
-                scan_elf_range(reader, member_data_start, member_data_len, needles, out);
-            }
+            scan_object_range(reader, member_data_start, member_data_len, needles, out);
         }
 
         offset = next_offset;
@@ -1213,5 +1372,337 @@ mod tests {
             scan_bytes_for_canonical_path_leaks(&giant_ext_ar, &needles),
             CanonicalPathLeaks::default()
         );
+    }
+
+    struct SyntheticMachoSection<'a> {
+        segname: &'a [u8],
+        sectname: &'a [u8],
+        flags: u32,
+        data: &'a [u8],
+    }
+
+    fn write_fixed_16(out: &mut Vec<u8>, name: &[u8]) {
+        let mut buf = [0u8; 16];
+        let n = name.len().min(16);
+        buf[..n].copy_from_slice(&name[..n]);
+        out.extend_from_slice(&buf);
+    }
+
+    fn build_synthetic_macho64(
+        endian: Endian,
+        sections: &[SyntheticMachoSection<'_>],
+    ) -> Vec<u8> {
+        let cmdsize =
+            SEGMENT_COMMAND_64_LEN as usize + sections.len() * (SECTION_64_LEN as usize);
+        let data_start = (MACHO_HEADER_64_LEN as usize) + cmdsize;
+
+        let mut out = Vec::new();
+        // mach_header_64 (32 bytes)
+        match endian {
+            Endian::Little => out.extend_from_slice(MACHO_MAGIC_64_LE),
+            Endian::Big => out.extend_from_slice(MACHO_MAGIC_64_BE),
+        }
+        push_u32(&mut out, endian, 0x0100_000c); // CPU_TYPE_ARM64
+        push_u32(&mut out, endian, 0); // cpusubtype
+        push_u32(&mut out, endian, 1); // MH_OBJECT
+        push_u32(&mut out, endian, 1); // ncmds
+        push_u32(&mut out, endian, cmdsize as u32); // sizeofcmds
+        push_u32(&mut out, endian, 0); // flags
+        push_u32(&mut out, endian, 0); // reserved
+
+        // segment_command_64 (72 bytes)
+        push_u32(&mut out, endian, LC_SEGMENT_64);
+        push_u32(&mut out, endian, cmdsize as u32);
+        write_fixed_16(&mut out, b"");
+        push_u64(&mut out, endian, 0); // vmaddr
+        push_u64(&mut out, endian, 0); // vmsize
+        push_u64(&mut out, endian, data_start as u64); // fileoff
+        let total_data: usize = sections.iter().map(|s| s.data.len()).sum();
+        push_u64(&mut out, endian, total_data as u64); // filesize
+        push_u32(&mut out, endian, 0); // maxprot
+        push_u32(&mut out, endian, 0); // initprot
+        push_u32(&mut out, endian, sections.len() as u32); // nsects
+        push_u32(&mut out, endian, 0); // flags
+
+        let mut cur_off = data_start;
+        for s in sections {
+            write_fixed_16(&mut out, s.sectname);
+            write_fixed_16(&mut out, s.segname);
+            push_u64(&mut out, endian, 0); // addr
+            push_u64(&mut out, endian, s.data.len() as u64); // size
+            push_u32(&mut out, endian, cur_off as u32); // offset
+            push_u32(&mut out, endian, 0); // align
+            push_u32(&mut out, endian, 0); // reloff
+            push_u32(&mut out, endian, 0); // nreloc
+            push_u32(&mut out, endian, s.flags); // flags
+            push_u32(&mut out, endian, 0); // reserved1
+            push_u32(&mut out, endian, 0); // reserved2
+            push_u32(&mut out, endian, 0); // reserved3
+            cur_off += s.data.len();
+        }
+
+        for s in sections {
+            out.extend_from_slice(s.data);
+        }
+        out
+    }
+
+    #[test]
+    fn macho64_le_detects_src_in_cstring_and_out_in_data_const() {
+        let needles = PathLeakNeedles::canonical_bwrap();
+        let macho = build_synthetic_macho64(
+            Endian::Little,
+            &[
+                SyntheticMachoSection {
+                    segname: b"__TEXT",
+                    sectname: b"__cstring",
+                    flags: 0x02, // S_CSTRING_LITERALS
+                    data: b"prefix/__shardc__/src/foo.rs\0",
+                },
+                SyntheticMachoSection {
+                    segname: b"__DATA_CONST",
+                    sectname: b"__const",
+                    flags: 0,
+                    data: b"path=/__shardc__/out/gen.rs\0",
+                },
+            ],
+        );
+        assert_eq!(
+            scan_bytes_for_canonical_path_leaks(&macho, &needles),
+            CanonicalPathLeaks {
+                embeds_src: true,
+                embeds_out: true,
+            }
+        );
+    }
+
+    #[test]
+    fn macho64_ignores_debug_and_code_and_zerofill_sections() {
+        let needles = PathLeakNeedles::canonical_bwrap();
+        let macho = build_synthetic_macho64(
+            Endian::Little,
+            &[
+                SyntheticMachoSection {
+                    segname: b"__DWARF",
+                    sectname: b"__debug_str",
+                    flags: 0,
+                    data: b"/__shardc__/src/debug.rs\0",
+                },
+                SyntheticMachoSection {
+                    segname: b"__TEXT",
+                    sectname: b"__text",
+                    flags: 0,
+                    data: b"/__shardc__/out/code.rs\0",
+                },
+                SyntheticMachoSection {
+                    segname: b"__DATA",
+                    sectname: b"__bss",
+                    flags: S_ZEROFILL,
+                    data: b"/__shardc__/src/zerofill_bss.rs\0",
+                },
+                SyntheticMachoSection {
+                    segname: b"__DATA",
+                    sectname: b"__data",
+                    flags: S_ZEROFILL,
+                    data: b"/__shardc__/out/zerofill_data.rs\0",
+                },
+                SyntheticMachoSection {
+                    segname: b"__DATA",
+                    sectname: b"__const",
+                    flags: S_GB_ZEROFILL,
+                    data: b"/__shardc__/src/gb_zerofill.rs\0",
+                },
+                SyntheticMachoSection {
+                    segname: b"__DATA",
+                    sectname: b"__data",
+                    flags: S_THREAD_LOCAL_ZEROFILL,
+                    data: b"/__shardc__/out/tls_zerofill.rs\0",
+                },
+            ],
+        );
+        assert_eq!(
+            scan_bytes_for_canonical_path_leaks(&macho, &needles),
+            CanonicalPathLeaks::default()
+        );
+    }
+
+    #[test]
+    fn macho64_ar_rlib_with_bsd_long_name_and_symdef_detects_leak_and_skips_rmeta() {
+        let needles = PathLeakNeedles::canonical_bwrap();
+        let symdef_macho = build_synthetic_macho64(
+            Endian::Little,
+            &[SyntheticMachoSection {
+                segname: b"__TEXT",
+                sectname: b"__cstring",
+                flags: 0,
+                data: b"/__shardc__/out/must_ignore_symdef.rs\0",
+            }],
+        );
+        let rmeta_macho = build_synthetic_macho64(
+            Endian::Little,
+            &[SyntheticMachoSection {
+                segname: b"__TEXT",
+                sectname: b"__cstring",
+                flags: 0,
+                data: b"/__shardc__/out/must_ignore_rmeta.rs\0",
+            }],
+        );
+        let obj_macho = build_synthetic_macho64(
+            Endian::Little,
+            &[SyntheticMachoSection {
+                segname: b"__TEXT",
+                sectname: b"__cstring",
+                flags: 0,
+                data: b"/__shardc__/ws/crate/src/lib.rs\0",
+            }],
+        );
+
+        let mut archive = AR_MAGIC.to_vec();
+
+        // #1/16: "__.SYMDEF SORTED" (16 bytes)
+        let symdef_name = b"__.SYMDEF SORTED";
+        assert_eq!(symdef_name.len(), 16);
+        let mut symdef_member = symdef_name.to_vec();
+        symdef_member.extend_from_slice(&symdef_macho);
+        push_ar_member(&mut archive, b"#1/16           ", &symdef_member);
+
+        // lib.rmeta
+        push_ar_member(&mut archive, b"lib.rmeta/      ", &rmeta_macho);
+
+        // #1/28: "very_long_crate-01234.rcgu.o" (28 bytes)
+        let obj_name = b"very_long_crate-01234.rcgu.o";
+        assert_eq!(obj_name.len(), 28);
+        let mut obj_member = obj_name.to_vec();
+        obj_member.extend_from_slice(&obj_macho);
+        push_ar_member(&mut archive, b"#1/28           ", &obj_member);
+
+        assert_eq!(
+            scan_bytes_for_canonical_path_leaks(&archive, &needles),
+            CanonicalPathLeaks {
+                embeds_src: true,
+                embeds_out: false,
+            }
+        );
+    }
+
+    #[test]
+    fn macho64_fat_universal_and_truncated_and_corrupt_cmdsize_fail_closed_no_panic() {
+        let needles = PathLeakNeedles::canonical_bwrap();
+
+        // Universal / fat Mach-O (0xcafebabe) with embedded LE Mach-O payload
+        let inner_macho = build_synthetic_macho64(
+            Endian::Little,
+            &[SyntheticMachoSection {
+                segname: b"__TEXT",
+                sectname: b"__cstring",
+                flags: 0,
+                data: b"/__shardc__/src/in_fat.rs\0",
+            }],
+        );
+        let mut fat = Vec::new();
+        fat.extend_from_slice(MACHO_FAT_MAGIC);
+        fat.extend_from_slice(&1u32.to_be_bytes());
+        fat.extend_from_slice(&[0u8; 20]);
+        fat.extend_from_slice(&inner_macho);
+        assert_eq!(
+            scan_bytes_for_canonical_path_leaks(&fat, &needles),
+            CanonicalPathLeaks::default()
+        );
+
+        // Truncated Mach-O (< 32 bytes)
+        let mut trunc = MACHO_MAGIC_64_LE.to_vec();
+        trunc.extend_from_slice(&[0u8; 12]);
+        assert_eq!(
+            scan_bytes_for_canonical_path_leaks(&trunc, &needles),
+            CanonicalPathLeaks::default()
+        );
+
+        // Corrupt cmdsize == 0
+        let mut zero_cmdsize = build_synthetic_macho64(
+            Endian::Little,
+            &[SyntheticMachoSection {
+                segname: b"__TEXT",
+                sectname: b"__cstring",
+                flags: 0,
+                data: b"/__shardc__/src/ignored.rs\0",
+            }],
+        );
+        // cmdsize is at offset 32 + 4 = 36
+        zero_cmdsize[36..40].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            scan_bytes_for_canonical_path_leaks(&zero_cmdsize, &needles),
+            CanonicalPathLeaks::default()
+        );
+
+        // Corrupt nsects == u32::MAX
+        let mut giant_nsects = build_synthetic_macho64(
+            Endian::Little,
+            &[SyntheticMachoSection {
+                segname: b"__TEXT",
+                sectname: b"__cstring",
+                flags: 0,
+                data: b"/__shardc__/src/ignored.rs\0",
+            }],
+        );
+        // nsects is at offset 32 + 64 = 96
+        giant_nsects[96..100].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(
+            scan_bytes_for_canonical_path_leaks(&giant_nsects, &needles),
+            CanonicalPathLeaks::default()
+        );
+
+        // Out-of-bounds section offset + size
+        let mut oob_sec = build_synthetic_macho64(
+            Endian::Little,
+            &[SyntheticMachoSection {
+                segname: b"__TEXT",
+                sectname: b"__cstring",
+                flags: 0,
+                data: b"/__shardc__/src/ignored.rs\0",
+            }],
+        );
+        // First section_64 starts at 32 + 72 = 104; size is at 104 + 40 = 144
+        oob_sec[144..152].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(
+            scan_bytes_for_canonical_path_leaks(&oob_sec, &needles),
+            CanonicalPathLeaks::default()
+        );
+    }
+
+    #[test]
+    fn macho64_file_scanner_matches_bytes_scanner_across_chunk_boundary() {
+        let needles = PathLeakNeedles::canonical_bwrap();
+        let mut sec_data = vec![b'B'; 70 * 1024];
+        let needle = b"/__shardc__/src";
+        let split_offset = CHUNK_SIZE - 6;
+        sec_data[split_offset..split_offset + needle.len()].copy_from_slice(needle);
+
+        let macho = build_synthetic_macho64(
+            Endian::Little,
+            &[SyntheticMachoSection {
+                segname: b"__TEXT",
+                sectname: b"__const",
+                flags: 0,
+                data: &sec_data,
+            }],
+        );
+
+        let bytes_res = scan_bytes_for_canonical_path_leaks(&macho, &needles);
+        assert_eq!(
+            bytes_res,
+            CanonicalPathLeaks {
+                embeds_src: true,
+                embeds_out: false,
+            }
+        );
+
+        let mut tmp = NamedTempFile::new().expect("create temp file");
+        tmp.write_all(&macho).expect("write synthetic Mach-O");
+        tmp.flush().expect("flush temp file");
+        let file = tmp.reopen().expect("reopen temp file");
+        let file_len = file.metadata().expect("metadata").len();
+
+        let file_res = scan_file_for_canonical_path_leaks(&file, file_len, &needles);
+        assert_eq!(file_res, bytes_res);
     }
 }
