@@ -26,8 +26,9 @@ use crate::client::collect::{
     collect_cargo_inputs_with_options, detect_crates_io_hint, detect_is_workspace_crate,
 };
 use crate::client::daemon::{
-    ClientShardsEvent, ClusterCapabilities, CrateSpanWire, DaemonClient, ExecuteRemoteStreamEvent,
-    LocalPermitHandle, PipelinedMetadataDelivery, RemoteDaemonOutcome, WireRemapOverride,
+    CachedBaseSysrootMeta, ClientShardsEvent, ClusterCapabilities, CrateSpanWire, DaemonClient,
+    ExecuteRemoteStreamEvent, LocalPermitHandle, PipelinedMetadataDelivery, RemoteDaemonOutcome,
+    WireRemapOverride,
 };
 use crate::client::dag::{
     ArtifactKind, BUILD_RECIPE_VERSION, BuildRecipe, DagStore, DepEntry, NativeLibKind,
@@ -56,7 +57,8 @@ use crate::client::rewrite::{
 };
 use crate::client::sysroot::{
     AugmentedSysrootRequest, BaseSysrootCacheData, ElfStubCache, ExternalLibKind,
-    ExternalLibRequest, build_augmented_sysroot, build_client_base_sysroot_with_data,
+    ExternalLibRequest, SysrootFlavor, build_augmented_sysroot,
+    build_client_base_sysroot_with_data,
 };
 use crate::client::trace::TraceSession;
 use crate::config::Config;
@@ -684,15 +686,67 @@ fn collect_crates_io_hints(
     }
 }
 
-fn is_native_linux_glibc_link_eligible(
+/// Tracks the active sysroot manifest digests across initial setup and reactive retry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SysrootManifestDigests {
+    /// `"sysroot"` on Linux, `"sysroot/sdk"` on Darwin.
+    primary: String,
+    /// Darwin-only `"sysroot/metadata.json"` digest.
+    metadata: Option<String>,
+    /// Darwin-only optional `"sysroot/ext"` digest.
+    ext: Option<String>,
+}
+
+impl SysrootManifestDigests {
+    fn from_cached_meta(meta: &CachedBaseSysrootMeta) -> Self {
+        Self {
+            primary: meta.digest.clone(),
+            metadata: meta.metadata_digest.clone(),
+            ext: meta.ext_digest.clone(),
+        }
+    }
+
+    fn from_bundle(bundle: &crate::client::sysroot::BaseSysrootBundle) -> Self {
+        Self {
+            primary: bundle.digest.clone(),
+            metadata: bundle.metadata_digest.clone(),
+            ext: bundle.ext_digest.clone(),
+        }
+    }
+}
+
+/// Checks whether a `bin`/`--test`/`proc-macro` linking invocation is eligible for remote linking.
+/// - Linux glibc: native `target == host`, `client_glibc.is_some()`, non-musl Linux.
+/// - Apple Silicon macOS (Option B): native `aarch64-apple-darwin`, NOT `proc-macro`,
+///   and `debuginfo_enabled == false` (`--release` / `-C debuginfo=0`).
+fn is_remote_link_target_eligible(
     host_triple: &str,
     target_triple: &str,
     client_glibc: Option<GlibcVersion>,
-) -> bool {
-    target_triple == host_triple
+    is_proc_macro_crate: bool,
+    debuginfo_enabled: bool,
+) -> Result<(), &'static str> {
+    if crate::worker::toolchain::is_darwin_target(target_triple) {
+        if target_triple != "aarch64-apple-darwin" || host_triple != "aarch64-apple-darwin" {
+            return Err("ineligible_remote_link_target");
+        }
+        if is_proc_macro_crate {
+            return Err("ineligible_remote_link_target");
+        }
+        if debuginfo_enabled {
+            return Err("darwin_debuginfo_local_link");
+        }
+        return Ok(());
+    }
+    if target_triple == host_triple
         && client_glibc.is_some()
         && target_triple.contains("linux")
         && !target_triple.contains("musl")
+    {
+        Ok(())
+    } else {
+        Err("ineligible_remote_link_target")
+    }
 }
 
 fn is_native_worker_glibc_compatible(
@@ -965,21 +1019,66 @@ fn merge_reactive_lib_requests(
     added_any
 }
 
-fn upsert_sysroot_manifest_entry(input_manifest: &mut Vec<InputFile>, digest: String) {
-    if let Some(sys_entry) = input_manifest
-        .iter_mut()
-        .find(|e| e.canonical_path == "sysroot" && e.kind == InputKind::TreeBundle as i32)
-    {
-        sys_entry.digest = digest;
+/// Upserts either Linux single-mount `"sysroot"` (when `digests.metadata.is_none()`)
+/// or Darwin two-mount `"sysroot/sdk"` + `"sysroot/metadata.json"` + optional `"sysroot/ext"`
+/// into `input_manifest`, removing any stale conflicting entries and keeping `input_manifest`
+/// sorted by `canonical_path`.
+fn upsert_sysroot_manifest_entries(
+    input_manifest: &mut Vec<InputFile>,
+    digests: &SysrootManifestDigests,
+) {
+    input_manifest.retain(|e| {
+        !matches!(
+            e.canonical_path.as_str(),
+            "sysroot" | "sysroot/sdk" | "sysroot/metadata.json" | "sysroot/ext"
+        )
+    });
+    if let Some(meta_digest) = &digests.metadata {
+        input_manifest.push(InputFile {
+            canonical_path: "sysroot/sdk".to_string(),
+            kind: InputKind::TreeBundle as i32,
+            is_executable: false,
+            digest: digests.primary.clone(),
+            symlink_target: String::new(),
+        });
+        input_manifest.push(InputFile {
+            canonical_path: "sysroot/metadata.json".to_string(),
+            kind: InputKind::Regular as i32,
+            is_executable: false,
+            digest: meta_digest.clone(),
+            symlink_target: String::new(),
+        });
+        if let Some(ext_digest) = &digests.ext {
+            input_manifest.push(InputFile {
+                canonical_path: "sysroot/ext".to_string(),
+                kind: InputKind::TreeBundle as i32,
+                is_executable: false,
+                digest: ext_digest.clone(),
+                symlink_target: String::new(),
+            });
+        }
     } else {
         input_manifest.push(InputFile {
             canonical_path: "sysroot".to_string(),
             kind: InputKind::TreeBundle as i32,
             is_executable: false,
-            digest,
+            digest: digests.primary.clone(),
             symlink_target: String::new(),
         });
-        input_manifest.sort_by(|a, b| a.canonical_path.cmp(&b.canonical_path));
+    }
+    input_manifest.sort_by(|a, b| a.canonical_path.cmp(&b.canonical_path));
+}
+
+fn insert_sysroot_bundle_blobs(
+    blobs: &mut HashMap<String, Vec<u8>>,
+    bundle: crate::client::sysroot::BaseSysrootBundle,
+) {
+    blobs.insert(bundle.digest, bundle.bytes);
+    if let (Some(md), Some(mb)) = (bundle.metadata_digest, bundle.metadata_bytes) {
+        blobs.insert(md, mb);
+    }
+    if let (Some(ed), Some(eb)) = (bundle.ext_digest, bundle.ext_bytes) {
+        blobs.insert(ed, eb);
     }
 }
 
@@ -1823,16 +1922,25 @@ async fn run_wrap_traced(
         None => detect_glibc_version(),
     };
     if is_remote_link
-        && !is_native_linux_glibc_link_eligible(&toolchain.host_triple, &target_triple, client_glibc)
+        && let Err(reason) = is_remote_link_target_eligible(
+            &toolchain.host_triple,
+            &target_triple,
+            client_glibc,
+            classified.is_proc_macro_crate,
+            classified.debuginfo_enabled,
+        )
     {
         tracing::debug!(
             host_triple = %toolchain.host_triple,
             %target_triple,
             ?client_glibc,
-            "target not eligible for native Linux glibc remote linking; falling back"
+            is_proc_macro = classified.is_proc_macro_crate,
+            debuginfo_enabled = classified.debuginfo_enabled,
+            reason,
+            "target not eligible for remote linking; falling back"
         );
         if let Some(t) = trace.as_mut() {
-            t.set_fallback("ineligible_remote_link_target");
+            t.set_fallback(reason);
         }
         return run_shardable_or_local_fallback(
             shardable_fallback,
@@ -1850,12 +1958,22 @@ async fn run_wrap_traced(
             out_dir_env,
             None,
             None,
-            Some("ineligible_remote_link_target"),
+            Some(reason),
             host_build_recipe.as_ref(),
             trace.as_mut(),
         )
         .await;
     }
+
+    let min_macos_version_override: Option<String> =
+        if crate::worker::toolchain::is_darwin_target(&target_triple) {
+            client_env
+                .get("MACOSX_DEPLOYMENT_TARGET")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
 
     let prefer_rmeta = !is_remote_link;
     let resolved_deps_opt = if let Some(dc) = daemon {
@@ -1974,7 +2092,9 @@ async fn run_wrap_traced(
     let mut shadow_worker_host: Option<String> = None;
 
     if resolved_deps.has_dylib_inputs
-        && !is_remote_link
+        && (!is_remote_link
+            || (crate::worker::toolchain::is_darwin_target(&target_triple)
+                && !classified.is_proc_macro_crate))
         && let Some(dc) = daemon
         && matches!(
             dc.has_matching_host_worker(&config.client.coordinator_url, &toolchain.host_triple)
@@ -1982,12 +2102,13 @@ async fn run_wrap_traced(
             Ok(Some(false))
         )
         && let Ok(Some(selection)) = dc
-            .resolve_shadow_host(
+            .resolve_shadow_host_for_link(
                 &config.client.coordinator_url,
                 &toolchain.release,
                 &toolchain.commit_hash,
                 &toolchain.llvm_version,
                 &target_triple,
+                is_remote_link && crate::worker::toolchain::is_darwin_target(&target_triple),
             )
             .await
     {
@@ -2166,13 +2287,15 @@ async fn run_wrap_traced(
         ) {
             if needs_external_sysroot {
                 match dc
-                    .build_augmented_sysroot(
+                    .build_augmented_sysroot_with_options(
                         &target_triple,
                         classified.external_native_search_dirs.clone(),
+                        classified.external_framework_search_dirs.clone(),
                         in_target_native_dirs.clone(),
                         proactive_libs.clone(),
                         !classified.is_proc_macro_crate,
                         config.client.bwob_max_external_static_bytes,
+                        min_macos_version_override.clone(),
                     )
                     .await
                 {
@@ -2193,7 +2316,13 @@ async fn run_wrap_traced(
                     }
                 }
             } else {
-                dc.get_base_sysroot(&target_triple).await.ok().flatten()
+                dc.get_base_sysroot_with_options(
+                    &target_triple,
+                    min_macos_version_override.clone(),
+                )
+                .await
+                .ok()
+                .flatten()
             }
         } else {
             None
@@ -2379,7 +2508,8 @@ async fn run_wrap_traced(
 
     let allow_cgu_sharding = (!is_remote_link
         || (selected_link_mode == Some(LinkMode::ClientVirtualSysroot)
-            && !classified.is_proc_macro_crate))
+            && !classified.is_proc_macro_crate
+            && !crate::worker::toolchain::is_darwin_target(&target_triple)))
         && should_allow_cgu_sharding(config.client.cgu_sharding, classified.is_metadata_only);
 
     let rustup_toolchain_hint = client_env
@@ -2502,9 +2632,10 @@ async fn run_wrap_traced(
             if selected_link_mode == Some(LinkMode::ClientVirtualSysroot)
                 && let Some(ref sysroot_meta) = base_sysroot_meta
             {
-                upsert_sysroot_manifest_entry(
+                let initial_digests = SysrootManifestDigests::from_cached_meta(sysroot_meta);
+                upsert_sysroot_manifest_entries(
                     &mut collected.input_manifest,
-                    sysroot_meta.digest.clone(),
+                    &initial_digests,
                 );
             }
             if selected_link_mode == Some(LinkMode::ClientVirtualSysroot)
@@ -2628,7 +2759,8 @@ async fn run_wrap_traced(
             let mut env_retry_count: u8 = 0;
             let mut manifest_retry_done = false;
             let mut effective_libs = proactive_libs.clone();
-            let mut current_sysroot_digest = base_sysroot_meta.as_ref().map(|m| m.digest.clone());
+            let mut current_sysroot_digests =
+                base_sysroot_meta.as_ref().map(SysrootManifestDigests::from_cached_meta);
             let mut pipelined_emitted: Option<EmittedPipelinedMetadata> = None;
 
             let attempt_outcome = 'reactive: loop {
@@ -3353,29 +3485,30 @@ async fn run_wrap_traced(
                             && merge_reactive_lib_requests(&mut effective_libs, &missing_native_libs)
                         {
                             match dc
-                                .build_augmented_sysroot(
+                                .build_augmented_sysroot_with_options(
                                     &target_triple,
                                     classified.external_native_search_dirs.clone(),
+                                    classified.external_framework_search_dirs.clone(),
                                     in_target_native_dirs.clone(),
                                     effective_libs.clone(),
                                     !classified.is_proc_macro_crate,
                                     config.client.bwob_max_external_static_bytes,
+                                    min_macos_version_override.clone(),
                                 )
                                 .await
                             {
-                                Ok(Ok(new_meta))
-                                    if current_sysroot_digest.as_deref()
-                                        != Some(new_meta.digest.as_str()) =>
-                                {
-                                    upsert_sysroot_manifest_entry(
-                                        &mut req.input_manifest,
-                                        new_meta.digest.clone(),
-                                    );
-                                    current_sysroot_digest = Some(new_meta.digest);
-                                    reactive_retry_count = 1;
-                                    continue 'reactive;
-                                }
-                                Ok(Ok(_)) => {
+                                Ok(Ok(new_meta)) => {
+                                    let new_digests =
+                                        SysrootManifestDigests::from_cached_meta(&new_meta);
+                                    if current_sysroot_digests.as_ref() != Some(&new_digests) {
+                                        upsert_sysroot_manifest_entries(
+                                            &mut req.input_manifest,
+                                            &new_digests,
+                                        );
+                                        current_sysroot_digests = Some(new_digests);
+                                        reactive_retry_count = 1;
+                                        continue 'reactive;
+                                    }
                                     tracing::debug!(
                                         ?missing_native_libs,
                                         "reactive augmented sysroot digest unchanged; falling back locally"
@@ -3610,9 +3743,11 @@ async fn run_wrap_traced(
         is_test_crate,
         &direct_manifest_env_ctx,
         &classified.external_native_search_dirs,
+        &classified.external_framework_search_dirs,
         &classified.native_search_dirs,
         &proactive_libs,
         needs_external_sysroot,
+        min_macos_version_override.as_deref(),
         &dag_native_libs,
         &mut mapping,
         manifest_dir,
@@ -7203,10 +7338,12 @@ fn find_missing_stubs_direct(
 async fn build_augmented_sysroot_direct(
     base_data: &Arc<BaseSysrootCacheData>,
     external_search_dirs: &[PathBuf],
+    external_framework_search_dirs: &[PathBuf],
     in_target_native_dirs: &[PathBuf],
     libs: &[ExternalLibRequest],
     allow_external_dylibs: bool,
     max_external_static_bytes: u64,
+    min_macos_version: Option<&str>,
     stub_cache: &mut ElfStubCache,
 ) -> anyhow::Result<
     Result<
@@ -7216,20 +7353,22 @@ async fn build_augmented_sysroot_direct(
 > {
     let bd = Arc::clone(base_data);
     let ext_dirs = external_search_dirs.to_vec();
+    let ext_fw_dirs = external_framework_search_dirs.to_vec();
     let in_target = in_target_native_dirs.to_vec();
     let libs_owned = libs.to_vec();
+    let min_macos = min_macos_version.map(str::to_string);
     let mut moved_cache = std::mem::take(stub_cache);
     let (res, returned_cache) = tokio::task::spawn_blocking(move || {
         let r = build_augmented_sysroot(
             &bd,
             &AugmentedSysrootRequest {
                 external_search_dirs: &ext_dirs,
-                external_framework_search_dirs: &[],
+                external_framework_search_dirs: &ext_fw_dirs,
                 in_target_native_dirs: &in_target,
                 libs: &libs_owned,
                 allow_external_dylibs,
                 max_external_static_bytes,
-                min_macos_version: None,
+                min_macos_version: min_macos.as_deref(),
             },
             &mut moved_cache,
         );
@@ -7331,9 +7470,11 @@ async fn try_remote_execute(
     is_test_crate: bool,
     manifest_env_ctx: &DirectManifestEnvCtx<'_>,
     external_search_dirs: &[PathBuf],
+    external_framework_search_dirs: &[PathBuf],
     in_target_native_dirs: &[SearchDir],
     proactive_libs: &[ExternalLibRequest],
     needs_external_sysroot: bool,
+    min_macos_version: Option<&str>,
     dag_native_libs: &[NativeLibSpec],
     mapping: &mut PathMapping,
     manifest_dir: Option<&Path>,
@@ -7371,7 +7512,7 @@ async fn try_remote_execute(
     let mut base_data: Option<Arc<BaseSysrootCacheData>> = None;
     let mut stub_cache = ElfStubCache::new();
     let mut effective_libs: Vec<ExternalLibRequest> = proactive_libs.to_vec();
-    let mut current_sysroot_digest: Option<String> = None;
+    let mut current_sysroot_digests: Option<SysrootManifestDigests> = None;
     let mut selected_mode: Option<LinkMode> = None;
 
     let caps = if is_remote_link
@@ -7477,10 +7618,12 @@ async fn try_remote_execute(
                 match build_augmented_sysroot_direct(
                     bd,
                     external_search_dirs,
+                    external_framework_search_dirs,
                     &in_target_native_paths,
                     &effective_libs,
                     !is_proc_macro_crate,
                     config.client.bwob_max_external_static_bytes,
+                    min_macos_version,
                     &mut stub_cache,
                 )
                 .await
@@ -7497,6 +7640,29 @@ async fn try_remote_execute(
                         tracing::debug!(
                             error = %err,
                             "direct proactive build_augmented_sysroot task failed; falling back"
+                        );
+                        None
+                    }
+                }
+            } else if bd.bundle.metadata.flavor == SysrootFlavor::Darwin
+                && min_macos_version.is_some()
+            {
+                match crate::client::sysroot::darwin::build_darwin_metadata_override(
+                    bd,
+                    min_macos_version,
+                ) {
+                    Ok((metadata, md, mb)) => {
+                        let mut bundle = bd.bundle.clone();
+                        bundle.metadata = metadata;
+                        bundle.metadata_digest = Some(md);
+                        bundle.metadata_bytes = Some(mb);
+                        Some(bundle)
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            error = %err,
+                            ?min_macos_version,
+                            "direct Darwin metadata override failed; falling back"
                         );
                         None
                     }
@@ -7542,14 +7708,17 @@ async fn try_remote_execute(
             None
         };
         if selected == LinkMode::ClientVirtualSysroot {
-            if !is_proc_macro_crate {
+            if !is_proc_macro_crate
+                && !crate::worker::toolchain::is_darwin_target(&req.target_triple)
+            {
                 req.allow_cgu_sharding =
                     should_allow_cgu_sharding(config.client.cgu_sharding, false);
             }
             if let Some(bundle) = initial_sysroot_bundle {
-                upsert_sysroot_manifest_entry(&mut req.input_manifest, bundle.digest.clone());
-                blobs.insert(bundle.digest.clone(), bundle.bytes);
-                current_sysroot_digest = Some(bundle.digest);
+                let digests = SysrootManifestDigests::from_bundle(&bundle);
+                upsert_sysroot_manifest_entries(&mut req.input_manifest, &digests);
+                insert_sysroot_bundle_blobs(blobs, bundle);
+                current_sysroot_digests = Some(digests);
             }
             if !is_proc_macro_crate
                 && !in_target_native_dirs.is_empty()
@@ -7935,34 +8104,43 @@ async fn try_remote_execute(
                             match build_augmented_sysroot_direct(
                                 bd,
                                 external_search_dirs,
+                                external_framework_search_dirs,
                                 &in_target_native_paths,
                                 &effective_libs,
                                 !is_proc_macro_crate,
                                 config.client.bwob_max_external_static_bytes,
+                                min_macos_version,
                                 &mut stub_cache,
                             )
                             .await
                             {
-                                Ok(Ok(new_bundle))
-                                    if current_sysroot_digest.as_deref()
-                                        != Some(new_bundle.digest.as_str()) =>
-                                {
-                                    upsert_sysroot_manifest_entry(
-                                        &mut req.input_manifest,
-                                        new_bundle.digest.clone(),
-                                    );
-                                    if let Some(old_digest) = current_sysroot_digest.take()
-                                        && old_digest != new_bundle.digest
-                                        && !req.input_manifest.iter().any(|e| e.digest == old_digest)
-                                    {
-                                        blobs.remove(&old_digest);
+                                Ok(Ok(new_bundle)) => {
+                                    let new_digests =
+                                        SysrootManifestDigests::from_bundle(&new_bundle);
+                                    if current_sysroot_digests.as_ref() != Some(&new_digests) {
+                                        upsert_sysroot_manifest_entries(
+                                            &mut req.input_manifest,
+                                            &new_digests,
+                                        );
+                                        if let Some(old_digests) = current_sysroot_digests.take() {
+                                            for old_digest in std::iter::once(old_digests.primary)
+                                                .chain(old_digests.metadata)
+                                                .chain(old_digests.ext)
+                                            {
+                                                if !req
+                                                    .input_manifest
+                                                    .iter()
+                                                    .any(|e| e.digest == old_digest)
+                                                {
+                                                    blobs.remove(&old_digest);
+                                                }
+                                            }
+                                        }
+                                        insert_sysroot_bundle_blobs(blobs, new_bundle);
+                                        current_sysroot_digests = Some(new_digests);
+                                        reactive_retry_count = 1;
+                                        continue 'reactive;
                                     }
-                                    blobs.insert(new_bundle.digest.clone(), new_bundle.bytes);
-                                    current_sysroot_digest = Some(new_bundle.digest);
-                                    reactive_retry_count = 1;
-                                    continue 'reactive;
-                                }
-                                Ok(Ok(_)) => {
                                     tracing::debug!(
                                         missing_native_libs = ?fb.missing_native_libs,
                                         "direct reactive augmented sysroot digest unchanged; falling back locally"
@@ -8229,6 +8407,85 @@ fn validate_output_rel_path(rel_path: &str) -> anyhow::Result<PathBuf> {
     Ok(path.to_path_buf())
 }
 
+/// Platform-independent testable inner codesign helper (gated `#[cfg(any(target_os = "macos", test))]`
+/// so Linux non-test `clippy --all-targets -- -D warnings` has zero `dead_code` warnings).
+#[cfg(any(target_os = "macos", test))]
+fn codesign_macho_file_with_runner<F>(
+    path: &Path,
+    is_executable: bool,
+    run_codesign: F,
+) -> anyhow::Result<bool>
+where
+    F: FnOnce(&Path) -> anyhow::Result<()>,
+{
+    use std::io::Read;
+
+    if !is_executable {
+        return Ok(false);
+    }
+    let mut file = fs::File::open(path)?;
+    let mut magic = [0u8; 4];
+    let mut read = 0usize;
+    while read < magic.len() {
+        match file.read(&mut magic[read..]) {
+            Ok(0) => return Ok(false),
+            Ok(n) => read += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    if magic != [0xcf, 0xfa, 0xed, 0xfe] {
+        return Ok(false);
+    }
+    run_codesign(path)?;
+    Ok(true)
+}
+
+/// Runs `codesign --force --sign - <path>` on a staged executable file BEFORE atomic
+/// `persist`/`rename` when `is_executable` is true and the file starts with `MH_MAGIC_64`
+/// (`[0xcf, 0xfa, 0xed, 0xfe]`). Zero-cost no-op on non-macOS hosts.
+fn maybe_codesign_staged_macho(path: &Path, is_executable: bool) -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        codesign_macho_file_with_runner(path, is_executable, |p| {
+            let run = |prog: &str| {
+                std::process::Command::new(prog)
+                    .args(["--force", "--sign", "-"])
+                    .arg(p)
+                    .stdin(Stdio::null())
+                    .env_remove("SHARDC_AUTH_TOKEN")
+                    .output()
+            };
+            let output = match run("/usr/bin/codesign") {
+                Ok(out) => out,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => run("codesign")
+                    .with_context(|| format!("failed to invoke codesign on {}", p.display()))?,
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("failed to invoke /usr/bin/codesign on {}", p.display())
+                    });
+                }
+            };
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                anyhow::bail!(
+                    "codesign --force --sign - {} failed ({}): {}",
+                    p.display(),
+                    output.status,
+                    stderr.trim()
+                );
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (path, is_executable);
+        Ok(())
+    }
+}
+
 fn copy_staged_to_dest_atomic(
     staged_path: &Path,
     dest: &Path,
@@ -8245,7 +8502,9 @@ fn copy_staged_to_dest_atomic(
     let mode = if is_executable { 0o755 } else { 0o644 };
     tmp.as_file()
         .set_permissions(fs::Permissions::from_mode(mode))?;
-    tmp.persist(dest).map_err(|e| e.error)?;
+    let tmp_path = tmp.into_temp_path();
+    maybe_codesign_staged_macho(&tmp_path, is_executable)?;
+    tmp_path.persist(dest).map_err(|e| e.error)?;
     if unlink_staged {
         let _ = fs::remove_file(staged_path);
     }
@@ -8428,7 +8687,11 @@ fn materialize_remote_outputs(
                 tmp.as_file()
                     .set_permissions(fs::Permissions::from_mode(mode))
                     .map_err(|e| MaterializeError::Other(e.into()))?;
-                tmp.persist(&dest)
+                let tmp_path = tmp.into_temp_path();
+                maybe_codesign_staged_macho(&tmp_path, *is_executable)
+                    .map_err(MaterializeError::Other)?;
+                tmp_path
+                    .persist(&dest)
                     .map_err(|e| MaterializeError::Other(e.error.into()))?;
             }
             StagedContent::StagedFile {
@@ -8450,6 +8713,8 @@ fn materialize_remote_outputs(
                     let mode = if *is_executable { 0o755 } else { 0o644 };
                     fs::set_permissions(path, fs::Permissions::from_mode(mode))
                         .map_err(|e| MaterializeError::Other(e.into()))?;
+                    maybe_codesign_staged_macho(path, *is_executable)
+                        .map_err(MaterializeError::Other)?;
                     match fs::rename(path, &dest) {
                         Ok(()) => {}
                         Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
@@ -14055,5 +14320,267 @@ mod tests {
                 verbatim: false,
             }
         );
+    }
+
+    #[test]
+    fn is_remote_link_target_eligible_gates_darwin_debuginfo_and_proc_macro() {
+        let darwin = "aarch64-apple-darwin";
+        let linux = "x86_64-unknown-linux-gnu";
+        let musl = "x86_64-unknown-linux-musl";
+        let glibc = Some(GlibcVersion {
+            major: 2,
+            minor: 35,
+        });
+
+        // Native Apple Silicon bin/--test with debuginfo=0 is eligible (no glibc needed).
+        assert_eq!(
+            is_remote_link_target_eligible(darwin, darwin, None, false, false),
+            Ok(())
+        );
+        // Option B: debuginfo enabled falls back locally with darwin_debuginfo_local_link.
+        assert_eq!(
+            is_remote_link_target_eligible(darwin, darwin, None, false, true),
+            Err("darwin_debuginfo_local_link")
+        );
+        // Proc-macros on Darwin remain ineligible for remote linking.
+        assert_eq!(
+            is_remote_link_target_eligible(darwin, darwin, None, true, false),
+            Err("ineligible_remote_link_target")
+        );
+        // Non-arm64 Darwin and cross-host Darwin targets are ineligible.
+        assert_eq!(
+            is_remote_link_target_eligible(
+                "x86_64-apple-darwin",
+                "x86_64-apple-darwin",
+                None,
+                false,
+                false
+            ),
+            Err("ineligible_remote_link_target")
+        );
+        assert_eq!(
+            is_remote_link_target_eligible(linux, darwin, glibc, false, false),
+            Err("ineligible_remote_link_target")
+        );
+
+        // Linux glibc behavior unchanged (both bin and proc-macro eligible, debuginfo allowed).
+        assert_eq!(
+            is_remote_link_target_eligible(linux, linux, glibc, false, true),
+            Ok(())
+        );
+        assert_eq!(
+            is_remote_link_target_eligible(linux, linux, glibc, true, true),
+            Ok(())
+        );
+        assert_eq!(
+            is_remote_link_target_eligible(linux, linux, None, false, false),
+            Err("ineligible_remote_link_target")
+        );
+        assert_eq!(
+            is_remote_link_target_eligible(musl, musl, glibc, false, false),
+            Err("ineligible_remote_link_target")
+        );
+        assert_eq!(
+            is_remote_link_target_eligible(linux, "aarch64-unknown-linux-gnu", glibc, false, false),
+            Err("ineligible_remote_link_target")
+        );
+    }
+
+    #[test]
+    fn upsert_sysroot_manifest_entries_handles_linux_and_darwin_two_mount_and_reactive_upgrade() {
+        let mut manifest = vec![
+            InputFile {
+                canonical_path: "src/main.rs".to_string(),
+                kind: InputKind::Regular as i32,
+                is_executable: false,
+                digest: "src_digest".to_string(),
+                symlink_target: String::new(),
+            },
+            InputFile {
+                canonical_path: "sysroot/ext".to_string(),
+                kind: InputKind::TreeBundle as i32,
+                is_executable: false,
+                digest: "stale_ext".to_string(),
+                symlink_target: String::new(),
+            },
+        ];
+
+        // Linux single-mount: removes stale Darwin entries and inserts `"sysroot"`.
+        let linux_meta = CachedBaseSysrootMeta {
+            digest: "linux_sysroot_1".to_string(),
+            byte_len: 100,
+            metadata: crate::client::sysroot::SysrootMetadata {
+                version: 1,
+                flavor: SysrootFlavor::Linux,
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                client_glibc: Some((2, 35)),
+                pt_interp: Some("/lib64/ld-linux-x86-64.so.2".to_string()),
+                has_pie_crt: true,
+                has_non_pie_crt: false,
+                sdk_version: None,
+                min_macos_version: None,
+                arch: None,
+                ext_dirs: Vec::new(),
+                framework_dirs: Vec::new(),
+            },
+            metadata_digest: None,
+            ext_digest: None,
+            ext_byte_len: None,
+        };
+        let linux_digests = SysrootManifestDigests::from_cached_meta(&linux_meta);
+        upsert_sysroot_manifest_entries(&mut manifest, &linux_digests);
+        assert_eq!(manifest.len(), 2);
+        assert_eq!(manifest[0].canonical_path, "src/main.rs");
+        assert_eq!(manifest[1].canonical_path, "sysroot");
+        assert_eq!(manifest[1].kind, InputKind::TreeBundle as i32);
+        assert_eq!(manifest[1].digest, "linux_sysroot_1");
+
+        // Darwin base SDK: removes `"sysroot"`, emits `"sysroot/metadata.json"` + `"sysroot/sdk"`.
+        let darwin_base = CachedBaseSysrootMeta {
+            digest: "darwin_sdk_digest".to_string(),
+            byte_len: 200,
+            metadata: crate::client::sysroot::SysrootMetadata {
+                version: 1,
+                flavor: SysrootFlavor::Darwin,
+                target_triple: "aarch64-apple-darwin".to_string(),
+                client_glibc: None,
+                pt_interp: None,
+                has_pie_crt: false,
+                has_non_pie_crt: false,
+                sdk_version: Some("14.5".to_string()),
+                min_macos_version: Some("13.0".to_string()),
+                arch: Some("arm64".to_string()),
+                ext_dirs: Vec::new(),
+                framework_dirs: Vec::new(),
+            },
+            metadata_digest: Some("darwin_meta_v1".to_string()),
+            ext_digest: None,
+            ext_byte_len: None,
+        };
+        let darwin_base_digests = SysrootManifestDigests::from_cached_meta(&darwin_base);
+        upsert_sysroot_manifest_entries(&mut manifest, &darwin_base_digests);
+        let paths: Vec<(&str, i32, &str)> = manifest
+            .iter()
+            .map(|e| (e.canonical_path.as_str(), e.kind, e.digest.as_str()))
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                ("src/main.rs", InputKind::Regular as i32, "src_digest"),
+                (
+                    "sysroot/metadata.json",
+                    InputKind::Regular as i32,
+                    "darwin_meta_v1"
+                ),
+                (
+                    "sysroot/sdk",
+                    InputKind::TreeBundle as i32,
+                    "darwin_sdk_digest"
+                ),
+            ]
+        );
+
+        // Darwin reactive upgrade: adds `"sysroot/ext"` + updates `"sysroot/metadata.json"` while
+        // keeping `"sysroot/sdk"` digest unchanged; SysrootManifestDigests detects the upgrade.
+        let darwin_aug = CachedBaseSysrootMeta {
+            metadata: crate::client::sysroot::SysrootMetadata {
+                ext_dirs: vec!["ext/0".to_string()],
+                ..darwin_base.metadata.clone()
+            },
+            metadata_digest: Some("darwin_meta_v2".to_string()),
+            ext_digest: Some("darwin_ext_v1".to_string()),
+            ext_byte_len: Some(64),
+            ..darwin_base
+        };
+        let darwin_aug_digests = SysrootManifestDigests::from_cached_meta(&darwin_aug);
+        assert_ne!(darwin_base_digests, darwin_aug_digests);
+        assert_eq!(darwin_base_digests.primary, darwin_aug_digests.primary);
+
+        upsert_sysroot_manifest_entries(&mut manifest, &darwin_aug_digests);
+        let paths: Vec<(&str, i32, &str)> = manifest
+            .iter()
+            .map(|e| (e.canonical_path.as_str(), e.kind, e.digest.as_str()))
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                ("src/main.rs", InputKind::Regular as i32, "src_digest"),
+                ("sysroot/ext", InputKind::TreeBundle as i32, "darwin_ext_v1"),
+                (
+                    "sysroot/metadata.json",
+                    InputKind::Regular as i32,
+                    "darwin_meta_v2"
+                ),
+                (
+                    "sysroot/sdk",
+                    InputKind::TreeBundle as i32,
+                    "darwin_sdk_digest"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn codesign_macho_file_with_runner_signs_only_macho_executables_and_propagates_failure() {
+        let dir = TempDir::new().unwrap();
+        let macho = dir.path().join("app");
+        let mut macho_bytes = vec![0xcf, 0xfa, 0xed, 0xfe];
+        macho_bytes.extend_from_slice(&[0u8; 28]);
+        fs::write(&macho, &macho_bytes).unwrap();
+
+        let elf = dir.path().join("linux_bin");
+        fs::write(&elf, b"\x7fELF\x02\x01\x01\x00").unwrap();
+
+        let tiny = dir.path().join("tiny");
+        fs::write(&tiny, [0xcf, 0xfa, 0xed]).unwrap();
+
+        // Non-executable Mach-O skips runner.
+        let mut called = false;
+        assert!(
+            !codesign_macho_file_with_runner(&macho, false, |_| {
+                called = true;
+                Ok(())
+            })
+            .unwrap()
+        );
+        assert!(!called);
+
+        // < 4-byte executable skips runner cleanly (no UnexpectedEof).
+        assert!(
+            !codesign_macho_file_with_runner(&tiny, true, |_| {
+                called = true;
+                Ok(())
+            })
+            .unwrap()
+        );
+        assert!(!called);
+
+        // ELF executable skips runner.
+        assert!(
+            !codesign_macho_file_with_runner(&elf, true, |_| {
+                called = true;
+                Ok(())
+            })
+            .unwrap()
+        );
+        assert!(!called);
+
+        // Executable MH_MAGIC_64 invokes runner and returns Ok(true).
+        let mut signed_path: Option<PathBuf> = None;
+        assert!(
+            codesign_macho_file_with_runner(&macho, true, |p| {
+                signed_path = Some(p.to_path_buf());
+                Ok(())
+            })
+            .unwrap()
+        );
+        assert_eq!(signed_path.as_deref(), Some(macho.as_path()));
+
+        // Runner failure propagates as Err (preventing persist/rename of unsigned output).
+        let err = codesign_macho_file_with_runner(&macho, true, |_| {
+            anyhow::bail!("codesign failed")
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("codesign failed"));
     }
 }

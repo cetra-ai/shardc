@@ -106,6 +106,10 @@ pub fn format_hydration_reason(raw_reason: &str) -> String {
         "no_compatible_link_worker" => "no compatible remote link worker online".to_string(),
         "dag_closure_incomplete" => "incomplete dependency DAG metadata".to_string(),
         "ineligible_remote_link_target" => "target not eligible for remote linking".to_string(),
+        "darwin_debuginfo_local_link" => {
+            "macOS debuginfo link (runs locally; use --release or debuginfo=0 for remote linking)"
+                .to_string()
+        }
         "materialize_env_dep_mismatch" => "compile-time env var mismatch".to_string(),
         "compile_error_local_fallback" => "compile error local retry".to_string(),
         "out_dir_path_baked_in_output" => "compiled output embeds OUT_DIR path".to_string(),
@@ -2557,6 +2561,10 @@ mod tests {
         assert_eq!(
             format_hydration_reason("ineligible_remote_link_target"),
             "target not eligible for remote linking"
+        );
+        assert_eq!(
+            format_hydration_reason("darwin_debuginfo_local_link"),
+            "macOS debuginfo link (runs locally; use --release or debuginfo=0 for remote linking)"
         );
         assert_eq!(
             format_hydration_reason("materialize_env_dep_mismatch"),
