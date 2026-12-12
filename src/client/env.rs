@@ -986,15 +986,14 @@ pub struct EnvDiscoveryOptions<'a> {
     pub canonical_manifest_dir: Option<&'a str>,
 }
 
-/// Returns `true` when a workspace crate can safely bind-mount its real
-/// `CARGO_MANIFEST_DIR` read-only inside a `linux-ns` (`bwrap`) worker.
-pub fn can_use_real_manifest_dir_mount(
+/// Path-safe real `CARGO_MANIFEST_DIR` bind-mount check for ANY crate (including
+/// crates.io / git registry crates like `openssl-src`), used ONLY for daemon
+/// `learned_manifest_env` and reactive `embeds_canonical_src_path` retry — NOT for
+/// proactive `.rs` scanning or `reject_manifest_path_env_dep`.
+pub fn can_use_real_manifest_dir_mount_any_crate(
     manifest_dir: Option<&Path>,
     client_env: &HashMap<String, String>,
 ) -> bool {
-    if !crate::client::collect::detect_is_workspace_crate(manifest_dir, client_env) {
-        return false;
-    }
     let Some(mdir_str) = manifest_dir.and_then(Path::to_str) else {
         return false;
     };
@@ -1015,6 +1014,16 @@ pub fn can_use_real_manifest_dir_mount(
     true
 }
 
+/// Returns `true` when a workspace crate can safely bind-mount its real
+/// `CARGO_MANIFEST_DIR` read-only inside a `linux-ns` (`bwrap`) worker.
+pub fn can_use_real_manifest_dir_mount(
+    manifest_dir: Option<&Path>,
+    client_env: &HashMap<String, String>,
+) -> bool {
+    crate::client::collect::detect_is_workspace_crate(manifest_dir, client_env)
+        && can_use_real_manifest_dir_mount_any_crate(manifest_dir, client_env)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CollectedEnvResult {
     pub env_vars: Vec<EnvVar>,
@@ -1022,6 +1031,13 @@ pub struct CollectedEnvResult {
     /// NOT hard-denied, NOT already allowlisted/from_build_script/explicitly forwarded,
     /// and blocked specifically by `is_secret_env(key)`.
     pub blocked_secret_keys: Vec<String>,
+    /// True when the crate's `.rs` files directly reference `env!`/`option_env!` for
+    /// `CARGO_MANIFEST_DIR`, `CARGO_MANIFEST_PATH`, or `OUT_DIR`, OR when
+    /// `direct_extern_crates` includes `rust_embed` / `rust_embed_impl`.
+    /// Used on Attempt 1 (when `!preserve_manifest_env_paths`) to defer early
+    /// `JobPipelinedMetadata` emission until `ActionResult` passes `.rodata` leak checks,
+    /// preventing downstream `error[E0460]` SVH mismatch races on cold builds.
+    pub uses_canonical_path_env_macro: bool,
 }
 
 pub fn collect_normalized_env(
@@ -1113,6 +1129,14 @@ pub fn collect_normalized_env_with_options(
         options.auto_discovery,
     );
 
+    let uses_canonical_path_env_macro = rs_scan.discovered_keys.contains("CARGO_MANIFEST_DIR")
+        || rs_scan.discovered_keys.contains("CARGO_MANIFEST_PATH")
+        || rs_scan.discovered_keys.contains("OUT_DIR")
+        || options
+            .direct_extern_crates
+            .iter()
+            .any(|c| matches!(*c, "rust_embed" | "rust_embed_impl"));
+
     let mut auto_discovered_keys: HashSet<String> = HashSet::new();
     let mut config_relative_keys: HashSet<String> = HashSet::new();
     if options.auto_discovery {
@@ -1183,6 +1207,7 @@ pub fn collect_normalized_env_with_options(
             .map(|(key, value)| EnvVar { key, value })
             .collect(),
         blocked_secret_keys: blocked_secret_keys.into_iter().collect(),
+        uses_canonical_path_env_macro,
     }
 }
 
@@ -2202,5 +2227,176 @@ fn main() {
                 "expected {reserved} to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn can_use_real_manifest_dir_mount_any_crate_allows_registry_and_rejects_reserved() {
+        let tmp = TempDir::new().unwrap();
+        let cargo_home = tmp.path().join("cargo-home");
+        let reg_crate = cargo_home.join("registry/src/index.crates.io/openssl-src-300.0.0");
+        fs::create_dir_all(&reg_crate).unwrap();
+        fs::write(reg_crate.join(".cargo-ok"), "{}").unwrap();
+
+        let reg_str = reg_crate.to_string_lossy().into_owned();
+        let mut reg_env = HashMap::new();
+        reg_env.insert(
+            "CARGO_HOME".to_string(),
+            cargo_home.to_string_lossy().into_owned(),
+        );
+        reg_env.insert("CARGO_MANIFEST_DIR".to_string(), reg_str.clone());
+        reg_env.insert(
+            "CARGO_MANIFEST_PATH".to_string(),
+            format!("{reg_str}/Cargo.toml"),
+        );
+
+        assert!(!can_use_real_manifest_dir_mount(Some(&reg_crate), &reg_env));
+        assert!(can_use_real_manifest_dir_mount_any_crate(
+            Some(&reg_crate),
+            &reg_env
+        ));
+
+        let mut mismatch_env = reg_env.clone();
+        mismatch_env.insert(
+            "CARGO_MANIFEST_DIR".to_string(),
+            tmp.path().join("other").to_string_lossy().into_owned(),
+        );
+        assert!(!can_use_real_manifest_dir_mount_any_crate(
+            Some(&reg_crate),
+            &mismatch_env
+        ));
+
+        for reserved in ["/etc/foo", "/usr/local/src", "/__shardc__/src", "/tmp"] {
+            let mut reserved_env = HashMap::new();
+            reserved_env.insert(
+                "CARGO_HOME".to_string(),
+                cargo_home.to_string_lossy().into_owned(),
+            );
+            reserved_env.insert("CARGO_MANIFEST_DIR".to_string(), reserved.to_string());
+            reserved_env.insert(
+                "CARGO_MANIFEST_PATH".to_string(),
+                format!("{reserved}/Cargo.toml"),
+            );
+            assert!(
+                !can_use_real_manifest_dir_mount_any_crate(
+                    Some(Path::new(reserved)),
+                    &reserved_env
+                ),
+                "expected {reserved} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn collect_normalized_env_sets_uses_canonical_path_env_macro() {
+        let tmp = TempDir::new().unwrap();
+        let plain_dir = tmp.path().join("plain");
+        let mdir_crate = tmp.path().join("uses_mdir");
+        let mpath_crate = tmp.path().join("uses_mpath");
+        let out_crate = tmp.path().join("uses_out");
+        for d in [&plain_dir, &mdir_crate, &mpath_crate, &out_crate] {
+            fs::create_dir_all(d.join("src")).unwrap();
+        }
+        let plain_rs = plain_dir.join("src/lib.rs");
+        let mdir_rs = mdir_crate.join("src/lib.rs");
+        let mpath_rs = mpath_crate.join("src/lib.rs");
+        let out_rs = out_crate.join("src/lib.rs");
+        fs::write(&plain_rs, "pub fn f() -> u32 { 42 }\n").unwrap();
+        fs::write(
+            &mdir_rs,
+            "pub fn f() -> &'static str { env!(\"CARGO_MANIFEST_DIR\") }\n",
+        )
+        .unwrap();
+        fs::write(
+            &mpath_rs,
+            "pub fn f() -> Option<&'static str> { option_env!(\"CARGO_MANIFEST_PATH\") }\n",
+        )
+        .unwrap();
+        fs::write(
+            &out_rs,
+            "pub fn f() -> &'static str { env!(\"OUT_DIR\") }\n",
+        )
+        .unwrap();
+
+        let client_env = HashMap::new();
+
+        let plain = collect_normalized_env_with_options(
+            &client_env,
+            Some(&plain_dir),
+            None,
+            &[],
+            &EnvDiscoveryOptions {
+                input_rs: Some(&plain_rs),
+                auto_discovery: true,
+                ..Default::default()
+            },
+        );
+        assert!(!plain.uses_canonical_path_env_macro);
+
+        let with_mdir = collect_normalized_env_with_options(
+            &client_env,
+            Some(&mdir_crate),
+            None,
+            &[],
+            &EnvDiscoveryOptions {
+                input_rs: Some(&mdir_rs),
+                auto_discovery: true,
+                ..Default::default()
+            },
+        );
+        assert!(with_mdir.uses_canonical_path_env_macro);
+
+        let with_mpath = collect_normalized_env_with_options(
+            &client_env,
+            Some(&mpath_crate),
+            None,
+            &[],
+            &EnvDiscoveryOptions {
+                input_rs: Some(&mpath_rs),
+                auto_discovery: true,
+                ..Default::default()
+            },
+        );
+        assert!(with_mpath.uses_canonical_path_env_macro);
+
+        let with_out = collect_normalized_env_with_options(
+            &client_env,
+            Some(&out_crate),
+            None,
+            &[],
+            &EnvDiscoveryOptions {
+                input_rs: Some(&out_rs),
+                auto_discovery: true,
+                ..Default::default()
+            },
+        );
+        assert!(with_out.uses_canonical_path_env_macro);
+
+        let with_rust_embed = collect_normalized_env_with_options(
+            &client_env,
+            Some(&plain_dir),
+            None,
+            &[],
+            &EnvDiscoveryOptions {
+                input_rs: Some(&plain_rs),
+                direct_extern_crates: &["rust_embed"],
+                auto_discovery: true,
+                ..Default::default()
+            },
+        );
+        assert!(with_rust_embed.uses_canonical_path_env_macro);
+
+        let with_rust_embed_impl = collect_normalized_env_with_options(
+            &client_env,
+            Some(&plain_dir),
+            None,
+            &[],
+            &EnvDiscoveryOptions {
+                input_rs: Some(&plain_rs),
+                direct_extern_crates: &["rust_embed_impl"],
+                auto_discovery: true,
+                ..Default::default()
+            },
+        );
+        assert!(with_rust_embed_impl.uses_canonical_path_env_macro);
     }
 }

@@ -108,6 +108,8 @@ pub fn format_hydration_reason(raw_reason: &str) -> String {
         "ineligible_remote_link_target" => "target not eligible for remote linking".to_string(),
         "materialize_env_dep_mismatch" => "compile-time env var mismatch".to_string(),
         "compile_error_local_fallback" => "compile error local retry".to_string(),
+        "out_dir_path_baked_in_output" => "compiled output embeds OUT_DIR path".to_string(),
+        "src_dir_path_baked_in_output" => "compiled output embeds CARGO_MANIFEST_DIR path".to_string(),
         "" => "local fallback".to_string(),
         other => other.to_string(),
     }
@@ -2566,6 +2568,18 @@ mod tests {
         );
         assert_eq!(format_hydration_reason(""), "local fallback");
         assert_eq!(format_hydration_reason("  custom_reason  "), "custom_reason");
+    }
+
+    #[test]
+    fn format_hydration_reason_covers_baked_path_reasons() {
+        assert_eq!(
+            format_hydration_reason("out_dir_path_baked_in_output"),
+            "compiled output embeds OUT_DIR path"
+        );
+        assert_eq!(
+            format_hydration_reason("src_dir_path_baked_in_output"),
+            "compiled output embeds CARGO_MANIFEST_DIR path"
+        );
     }
 
     #[test]

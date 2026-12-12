@@ -1,0 +1,1179 @@
+#![cfg(all(target_os = "linux", target_env = "gnu"))]
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::Output;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use shardc::client::daemon::{DaemonClient, DaemonRequest};
+use shardc::client::hydrate::HYDRATION_LOG_FILENAME;
+use shardc::client::trace::TraceRecord;
+use shardc::config::{Config, SANDBOX_MODE_LINUX_NS};
+use shardc::coordinator::{CoordinatorState, serve_coordinator_on_listener};
+use shardc::proto::execution_service_client::ExecutionServiceClient;
+use shardc::proto::{ClusterStatus, GetClusterStatusRequest, MAX_GRPC_MESSAGE_BYTES, WorkerSummary};
+use shardc::stub::{STUB_FILE_LEN, read_stub_file};
+use shardc::worker::run_worker_with_shutdown_with_driver_exe;
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio::process::Command;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+use tonic::transport::{Channel, Endpoint};
+
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
+
+const SANITIZED_ENV_VARS: &[&str] = &[
+    "RUSTFLAGS",
+    "CARGO_ENCODED_RUSTFLAGS",
+    "CARGO_BUILD_RUSTFLAGS",
+    "CARGO_INCREMENTAL",
+    "CARGO_BUILD_INCREMENTAL",
+    "CARGO_TARGET_DIR",
+    "CARGO_BUILD_TARGET_DIR",
+    "CARGO_BUILD_TARGET",
+    "CARGO_BUILD_JOBS",
+    "RUSTUP_TOOLCHAIN",
+    "SHARDC_DISABLE",
+    "SHARDC_NO_CACHE",
+    "SHARDC_CONFIG",
+    "SHARDC_WRAPPER_MODE",
+    "SHARDC_COLOCATED_WORKER",
+    "SHARDC_MAX_LOCAL_JOBS",
+    "SHARDC_MAX_CARGO_JOBS",
+    "SHARDC_HEDGE_DELAY_MS",
+    "SHARDC_CGU_SHARDING",
+    "SHARDC_WORKER_CGU_SHARDING",
+    "SHARDC_COORDINATOR",
+    "SHARDC_CLIENT_CACHE_LINKED_BINARIES",
+    "SHARDC_TRACE_FILE",
+    "SHARDC_WORKER_MAX_JOBS",
+    "SHARDC_WORKER_AUTO_INSTALL",
+    "SHARDC_WORKER_ID",
+    "SHARDC_WORK_DIR",
+    "SHARDC_DATA_DIR",
+    "SHARDC_DAEMON_SOCKET",
+    "SHARDC_BWOB",
+    "SHARDC_BWOB_LOCAL_OVERFLOW",
+    "SHARDC_DIRECT_FETCH",
+    "SHARDC_HYDRATION_RUN_ID",
+    "SHARDC_SUMMARY",
+    "RUSTDOC",
+    "SHARDC_REAL_RUSTDOC",
+    "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "RUSTC",
+    "MAKEFLAGS",
+    "CARGO_MAKEFLAGS",
+    "MFLAGS",
+    "CARGO_MANIFEST_DIR",
+    "CARGO_MANIFEST_PATH",
+    "OUT_DIR",
+];
+
+struct TestCoordinator {
+    _owned_dir: TempDir,
+    coord_url: String,
+    exec_client: ExecutionServiceClient<Channel>,
+    coord_task: Option<JoinHandle<()>>,
+}
+
+impl Drop for TestCoordinator {
+    fn drop(&mut self) {
+        if let Some(task) = self.coord_task.take() {
+            task.abort();
+        }
+    }
+}
+
+impl TestCoordinator {
+    async fn start() -> Self {
+        let dir = TempDir::new().unwrap();
+        let coord_cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&coord_cfg).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr: SocketAddr = listener.local_addr().unwrap();
+        let coord_url = format!("http://{addr}");
+
+        let server_state = Arc::clone(&state);
+        let coord_task = tokio::spawn(async move {
+            let _ = serve_coordinator_on_listener(listener, server_state).await;
+        });
+
+        let channel = Endpoint::from_shared(coord_url.clone())
+            .unwrap()
+            .connect_timeout(Duration::from_secs(5))
+            .connect()
+            .await
+            .unwrap();
+        let exec_client = ExecutionServiceClient::new(channel)
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+
+        Self {
+            _owned_dir: dir,
+            coord_url,
+            exec_client,
+            coord_task: Some(coord_task),
+        }
+    }
+
+    async fn status(&mut self) -> ClusterStatus {
+        self.exec_client
+            .get_cluster_status(GetClusterStatusRequest { host_triple: None })
+            .await
+            .expect("get_cluster_status failed")
+            .into_inner()
+    }
+
+    async fn wait_for_linux_ns_worker_ready(&mut self, worker_id: &str) -> WorkerSummary {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let st = self.status().await;
+            if let Some(w) = st.workers.iter().find(|w| w.worker_id == worker_id)
+                && w.supports_tree_bundles
+                && w.toolchains
+                    .iter()
+                    .any(|tc| tc.supports_sysroot_lld_linking)
+            {
+                assert!(
+                    w.supports_manifest_dir_mount,
+                    "expected linux-ns worker {worker_id} to advertise supports_manifest_dir_mount=true, got {w:?}"
+                );
+                assert!(
+                    w.supports_workspace_layout,
+                    "expected linux-ns worker {worker_id} to advertise supports_workspace_layout=true, got {w:?}"
+                );
+                return w.clone();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for worker {worker_id} readiness; last status: {st:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+}
+
+struct RealWorkerHandle {
+    _owned_dir: TempDir,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    task: Option<JoinHandle<anyhow::Result<()>>>,
+}
+
+impl Drop for RealWorkerHandle {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.task.take() {
+            handle.abort();
+        }
+    }
+}
+
+impl RealWorkerHandle {
+    fn spawn_linux_ns(coord_url: &str, worker_id: &str) -> Self {
+        let owned = TempDir::new().unwrap();
+        let mut worker_cfg = Config {
+            data_dir: Some(owned.path().to_path_buf()),
+            ..Config::default()
+        };
+        worker_cfg.worker.coordinator_url = coord_url.to_string();
+        worker_cfg.worker.worker_id = Some(worker_id.to_string());
+        worker_cfg.worker.max_concurrent_jobs = 4;
+        worker_cfg.worker.allow_root = true;
+        worker_cfg.worker.sandbox_mode = SANDBOX_MODE_LINUX_NS.to_string();
+        worker_cfg.worker.auto_install_toolchains = false;
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            run_worker_with_shutdown_with_driver_exe(
+                &worker_cfg,
+                shutdown_rx,
+                Some(PathBuf::from(SHARDC_BIN)),
+            )
+            .await
+        });
+
+        Self {
+            _owned_dir: owned,
+            shutdown_tx: Some(shutdown_tx),
+            task: Some(task),
+        }
+    }
+
+    async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.task.take() {
+            handle
+                .await
+                .expect("real worker task panicked")
+                .expect("real worker exited with error");
+        }
+    }
+}
+
+fn send_sync_daemon_shutdown(socket_path: &Path) {
+    let Ok(mut stream) = std::os::unix::net::UnixStream::connect(socket_path) else {
+        return;
+    };
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let Ok(payload) = serde_json::to_vec(&DaemonRequest::Shutdown) else {
+        return;
+    };
+    let Ok(len) = u32::try_from(payload.len()) else {
+        return;
+    };
+    if stream.write_all(&len.to_be_bytes()).is_err() {
+        return;
+    }
+    if stream.write_all(&payload).is_err() {
+        return;
+    }
+    let _ = stream.flush();
+    let mut ack = [0u8; 64];
+    let _ = stream.read(&mut ack);
+}
+
+struct ClientTestEnv {
+    _client_dir: TempDir,
+    client_data_dir: PathBuf,
+    daemon_socket: PathBuf,
+    xdg_config_home: PathBuf,
+    cargo_home: PathBuf,
+}
+
+impl Drop for ClientTestEnv {
+    fn drop(&mut self) {
+        send_sync_daemon_shutdown(&self.daemon_socket);
+    }
+}
+
+impl ClientTestEnv {
+    fn new() -> Self {
+        let client_dir = TempDir::new().unwrap();
+        let client_data_dir = client_dir.path().join("data");
+        let daemon_socket = client_dir.path().join("daemon.sock");
+        let xdg_config_home = client_dir.path().join("xdg_config");
+        let cargo_home = client_dir.path().join("cargo_home");
+        fs::create_dir_all(&client_data_dir).unwrap();
+        fs::create_dir_all(&xdg_config_home).unwrap();
+        fs::create_dir_all(&cargo_home).unwrap();
+
+        Self {
+            _client_dir: client_dir,
+            client_data_dir,
+            daemon_socket,
+            xdg_config_home,
+            cargo_home,
+        }
+    }
+
+    fn shardc_command(&self, cwd: &Path, args: &[&str]) -> Command {
+        let mut cmd = Command::new(SHARDC_BIN);
+        cmd.current_dir(cwd).args(args);
+        for key in SANITIZED_ENV_VARS {
+            cmd.env_remove(key);
+        }
+        cmd.env("SHARDC_COLOCATED_WORKER", "1")
+            .env("SHARDC_DATA_DIR", &self.client_data_dir)
+            .env("SHARDC_DAEMON_SOCKET", &self.daemon_socket)
+            .env("XDG_CONFIG_HOME", &self.xdg_config_home)
+            .env("CARGO_HOME", &self.cargo_home);
+        cmd
+    }
+
+    async fn shutdown_daemon(&self) {
+        let _ = DaemonClient::for_socket(&self.daemon_socket)
+            .shutdown()
+            .await;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if !self.daemon_socket.exists()
+                || tokio::net::UnixStream::connect(&self.daemon_socket)
+                    .await
+                    .is_err()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+fn write_file(path: &Path, contents: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, contents).unwrap();
+}
+
+fn write_client_config(scratch: &Path, name: &str, coord_url: &str, bwob: bool) -> PathBuf {
+    let cfg_path = scratch.join(name);
+    write_file(
+        &cfg_path,
+        &format!(
+            "[client]\ncoordinator_url = \"{coord_url}\"\ncolocated_worker = true\nbwob = {bwob}\nspeculative_hedge_delay_ms = 0\n"
+        ),
+    );
+    cfg_path
+}
+
+fn assert_output_ok(out: &Output, label: &str) {
+    assert!(
+        out.status.success(),
+        "{label} failed (status={}):\n--- stdout ---\n{}\n--- stderr ---\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+fn parse_trace_jsonl(path: &Path) -> Vec<TraceRecord> {
+    let raw = fs::read_to_string(path)
+        .unwrap_or_else(|e| panic!("failed to read trace file {}: {e}", path.display()));
+    raw.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            serde_json::from_str::<TraceRecord>(l)
+                .unwrap_or_else(|e| panic!("failed to parse trace line {l:?}: {e}"))
+        })
+        .collect()
+}
+
+fn find_trace_record<'a>(
+    recs: &'a [TraceRecord],
+    crate_name: &str,
+    crate_types: &[&str],
+) -> &'a TraceRecord {
+    recs.iter()
+        .find(|r| {
+            r.crate_name.as_deref() == Some(crate_name)
+                && r.crate_type
+                    .as_deref()
+                    .is_some_and(|ct| crate_types.contains(&ct))
+        })
+        .unwrap_or_else(|| {
+            panic!("expected trace record for {crate_name} ({crate_types:?}), got {recs:?}")
+        })
+}
+
+fn find_rlib_stub_with_prefix(deps_dir: &Path, prefix: &str) -> Option<PathBuf> {
+    let entries = fs::read_dir(deps_dir).ok()?;
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with(prefix)
+            && name.ends_with(".rlib")
+            && fs::metadata(&path).is_ok_and(|m| m.len() == STUB_FILE_LEN as u64)
+            && read_stub_file(&path).ok().flatten().is_some()
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+// Bug #2 (`askama`): workspace with a proc-macro reading Span::call_site().local_file()
+// and CARGO_MANIFEST_DIR inside the proc-macro to load a template for a nested member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_ws_layout_preserves_relative_span_local_file_for_proc_macro_member() {
+    let mut coord = TestCoordinator::start().await;
+    let worker = RealWorkerHandle::spawn_linux_ns(&coord.coord_url, "w-m2-ws");
+    coord.wait_for_linux_ns_worker_ready("w-m2-ws").await;
+
+    let env = ClientTestEnv::new();
+    let ws = TempDir::new().unwrap();
+    let scratch = TempDir::new().unwrap();
+
+    write_file(
+        &ws.path().join("Cargo.toml"),
+        r#"[workspace]
+members = [
+    "crates/askama-sim",
+    "testing",
+]
+resolver = "2"
+"#,
+    );
+    write_file(
+        &ws.path().join("crates/askama-sim/Cargo.toml"),
+        r#"[package]
+name = "askama-sim"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+proc-macro = true
+"#,
+    );
+    write_file(
+        &ws.path().join("crates/askama-sim/src/lib.rs"),
+        r#"use proc_macro::{Span, TokenStream};
+
+#[proc_macro]
+pub fn render_with_caller(_input: TokenStream) -> TokenStream {
+    let caller = Span::call_site()
+        .local_file()
+        .expect("Span::call_site().local_file() must be Some")
+        .to_string_lossy()
+        .into_owned();
+    let mdir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR in proc-macro");
+    let tpl = std::fs::read_to_string(std::path::Path::new(&mdir).join("templates/hello.txt"))
+        .expect("read template from CARGO_MANIFEST_DIR");
+    format!("({caller:?}, {tpl:?})").parse().unwrap()
+}
+"#,
+    );
+
+    write_file(
+        &ws.path().join("testing/Cargo.toml"),
+        r#"[package]
+name = "testing"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+askama-sim = { path = "../crates/askama-sim" }
+"#,
+    );
+    write_file(
+        &ws.path().join("testing/templates/hello.txt"),
+        "hello-template-ok",
+    );
+    write_file(
+        &ws.path().join("testing/src/lib.rs"),
+        "pub fn marker() -> u32 { 1 }\n",
+    );
+    // Intentionally does NOT contain `env!("CARGO_MANIFEST_DIR")` so proactive
+    // manifest-dir mounting stays off and `/__shardc__/ws/testing` is exercised.
+    write_file(
+        &ws.path().join("testing/tests/paths.rs"),
+        r#"#[test]
+fn span_local_file_is_workspace_relative_and_template_loads() {
+    let (caller_file, template) = askama_sim::render_with_caller!();
+    assert_eq!(caller_file, "testing/tests/paths.rs");
+    assert_eq!(template, "hello-template-ok");
+}
+"#,
+    );
+
+    // Local baseline: plain `cargo test` without shardc.
+    let local_target = scratch.path().join("target_local");
+    let mut local_cmd = Command::new("cargo");
+    local_cmd
+        .current_dir(ws.path())
+        .args(["test", "-p", "testing", "--test", "paths"]);
+    for key in SANITIZED_ENV_VARS {
+        local_cmd.env_remove(key);
+    }
+    local_cmd
+        .env("CARGO_HOME", &env.cargo_home)
+        .env("CARGO_TARGET_DIR", &local_target);
+    let local_out = local_cmd.output().await.unwrap();
+    assert_output_ok(&local_out, "local baseline cargo test -p testing --test paths");
+
+    // Remote via shardc with `/__shardc__/ws` layout.
+    let cfg_path = write_client_config(scratch.path(), "shardc.toml", &coord.coord_url, true);
+    let cfg_arg = cfg_path.to_str().unwrap();
+    let remote_target = scratch.path().join("target_remote");
+    let trace_file = scratch.path().join("traces/ws_layout.jsonl");
+
+    let mut remote_cmd = env.shardc_command(
+        ws.path(),
+        &[
+            "--config",
+            cfg_arg,
+            "--bwob",
+            "cargo",
+            "test",
+            "-p",
+            "testing",
+            "--test",
+            "paths",
+        ],
+    );
+    remote_cmd
+        .env("CARGO_TARGET_DIR", &remote_target)
+        .env("SHARDC_TRACE_FILE", &trace_file);
+    let remote_out = remote_cmd.output().await.unwrap();
+    assert_output_ok(
+        &remote_out,
+        "remote shardc --bwob cargo test -p testing --test paths",
+    );
+
+    let remote_stdout = String::from_utf8_lossy(&remote_out.stdout);
+    assert!(
+        remote_stdout.contains("span_local_file_is_workspace_relative_and_template_loads ... ok"),
+        "expected test pass in stdout:\n{remote_stdout}"
+    );
+
+    let recs = parse_trace_jsonl(&trace_file);
+    let paths_rec = find_trace_record(&recs, "paths", &["test", "bin"]);
+    assert!(
+        matches!(paths_rec.outcome.as_str(), "remote_miss" | "remote_hit"),
+        "expected paths integration test to compile remotely, got {paths_rec:?}"
+    );
+
+    env.shutdown_daemon().await;
+    worker.shutdown().await;
+}
+
+// Bug #10 (`pathfinding`): universal portable `--remap-path-prefix` for local absolute-path
+// dependencies (simulating `trybuild`) and simulated registry crates never leaks `/__shardc__/`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_path_dep_and_registry_remap_never_leaks_shardc_prefix() {
+    let mut coord = TestCoordinator::start().await;
+    let worker = RealWorkerHandle::spawn_linux_ns(&coord.coord_url, "w-m2-remap");
+    coord.wait_for_linux_ns_worker_ready("w-m2-remap").await;
+
+    let env = ClientTestEnv::new();
+    let ws = TempDir::new().unwrap();
+    let scratch = TempDir::new().unwrap();
+    let cfg_path = write_client_config(scratch.path(), "shardc.toml", &coord.coord_url, false);
+    let cfg_arg = cfg_path.to_str().unwrap();
+
+    // 1. Local path dependency outside workspace with absolute `input_rs` (like `trybuild`).
+    let trybuild_dir = scratch.path().join("trybuild_case");
+    write_file(
+        &trybuild_dir.join("Cargo.toml"),
+        "[package]\nname = \"trybuild_case\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    let trybuild_rs = trybuild_dir.join("src/lib.rs");
+    write_file(
+        &trybuild_rs,
+        r#"#[track_caller]
+fn inner_caller_file() -> &'static str {
+    std::panic::Location::caller().file()
+}
+
+pub fn caller_file() -> &'static str {
+    inner_caller_file()
+}
+
+pub fn macro_file() -> &'static str {
+    file!()
+}
+
+pub fn explode() -> ! {
+    panic!("trybuild panic at {}", file!());
+}
+"#,
+    );
+
+    let trybuild_out_dir = scratch.path().join("trybuild_out");
+    fs::create_dir_all(&trybuild_out_dir).unwrap();
+    let trace_trybuild = scratch.path().join("traces/trybuild.jsonl");
+
+    let mut cmd_tb = env.shardc_command(
+        ws.path(),
+        &[
+            "--config",
+            cfg_arg,
+            "wrap",
+            "rustc",
+            "--crate-name",
+            "trybuild_case",
+            "--crate-type",
+            "rlib",
+            "--edition",
+            "2021",
+            "--emit=dep-info,link",
+            "--out-dir",
+            trybuild_out_dir.to_str().unwrap(),
+            trybuild_rs.to_str().unwrap(),
+        ],
+    );
+    cmd_tb
+        .env("CARGO_MANIFEST_DIR", &trybuild_dir)
+        .env("CARGO_MANIFEST_PATH", trybuild_dir.join("Cargo.toml"))
+        .env("SHARDC_TRACE_FILE", &trace_trybuild);
+    let out_tb = cmd_tb.output().await.unwrap();
+    assert_output_ok(&out_tb, "wrap rustc trybuild_case");
+
+    let tb_recs = parse_trace_jsonl(&trace_trybuild);
+    assert_eq!(tb_recs[0].outcome, "remote_miss", "got {:?}", tb_recs[0]);
+
+    // 2. Simulated registry crate under CARGO_HOME/registry/src/... with `.cargo-ok`.
+    let reg_dir = env
+        .cargo_home
+        .join("registry/src/index.crates.io-test/pathfinding-4.9.1");
+    write_file(&reg_dir.join(".cargo-ok"), "{}");
+    write_file(
+        &reg_dir.join("Cargo.toml"),
+        "[package]\nname = \"pathfinding\"\nversion = \"4.9.1\"\nedition = \"2021\"\n",
+    );
+    let reg_rs = reg_dir.join("src/lib.rs");
+    write_file(
+        &reg_rs,
+        r#"pub fn reg_file() -> &'static str {
+    file!()
+}
+
+pub fn reg_panic() -> ! {
+    panic!("registry panic");
+}
+"#,
+    );
+
+    let reg_out_dir = scratch.path().join("reg_out");
+    fs::create_dir_all(&reg_out_dir).unwrap();
+    let trace_reg = scratch.path().join("traces/reg.jsonl");
+
+    let mut cmd_reg = env.shardc_command(
+        ws.path(),
+        &[
+            "--config",
+            cfg_arg,
+            "wrap",
+            "rustc",
+            "--crate-name",
+            "pathfinding",
+            "--crate-type",
+            "rlib",
+            "--edition",
+            "2021",
+            "--emit=dep-info,link",
+            "--out-dir",
+            reg_out_dir.to_str().unwrap(),
+            reg_rs.to_str().unwrap(),
+        ],
+    );
+    cmd_reg
+        .env("CARGO_MANIFEST_DIR", &reg_dir)
+        .env("CARGO_MANIFEST_PATH", reg_dir.join("Cargo.toml"))
+        .env("SHARDC_TRACE_FILE", &trace_reg);
+    let out_reg = cmd_reg.output().await.unwrap();
+    assert_output_ok(&out_reg, "wrap rustc pathfinding");
+
+    let reg_recs = parse_trace_jsonl(&trace_reg);
+    assert_eq!(reg_recs[0].outcome, "remote_miss", "got {:?}", reg_recs[0]);
+
+    // Link and execute a local harness checking both file!() and panic location strings.
+    let harness_rs = scratch.path().join("harness/main.rs");
+    let harness_bin = scratch.path().join("harness/bin");
+    write_file(
+        &harness_rs,
+        r#"use std::sync::{Arc, Mutex};
+
+fn capture_panic_location<F: FnOnce() + std::panic::UnwindSafe>(f: F) -> String {
+    let loc = Arc::new(Mutex::new(String::new()));
+    let loc_c = Arc::clone(&loc);
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let s = match info.location() {
+            Some(l) => l.file().to_string(),
+            None => String::new(),
+        };
+        *loc_c.lock().unwrap() = s;
+    }));
+    let res = std::panic::catch_unwind(f);
+    std::panic::set_hook(prev);
+    assert!(res.is_err());
+    let out = loc.lock().unwrap().clone();
+    out
+}
+
+fn main() {
+    let tb_file = trybuild_case::macro_file();
+    let tb_caller = trybuild_case::caller_file();
+    let tb_panic_loc = capture_panic_location(|| trybuild_case::explode());
+    let pf_file = pathfinding::reg_file();
+    let pf_panic_loc = capture_panic_location(|| pathfinding::reg_panic());
+    println!("{tb_file}|{tb_caller}|{tb_panic_loc}|{pf_file}|{pf_panic_loc}");
+}
+"#,
+    );
+    let link_out = Command::new("rustc")
+        .args([
+            "--edition",
+            "2021",
+            "--extern",
+            &format!(
+                "trybuild_case={}",
+                trybuild_out_dir.join("libtrybuild_case.rlib").display()
+            ),
+            "--extern",
+            &format!(
+                "pathfinding={}",
+                reg_out_dir.join("libpathfinding.rlib").display()
+            ),
+            "-o",
+            harness_bin.to_str().unwrap(),
+            harness_rs.to_str().unwrap(),
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(&link_out, "link remap verification harness");
+
+    let run_out = Command::new(&harness_bin).output().await.unwrap();
+    assert_output_ok(&run_out, "run remap verification harness");
+    let line = String::from_utf8_lossy(&run_out.stdout).trim().to_string();
+    let parts: Vec<&str> = line.split('|').collect();
+    assert_eq!(parts.len(), 5, "unexpected output: {line:?}");
+    assert_eq!(parts[0], "src/lib.rs");
+    assert_eq!(parts[1], "src/lib.rs");
+    assert_eq!(parts[2], "src/lib.rs");
+    assert_eq!(parts[3], "pathfinding-4.9.1/src/lib.rs");
+    assert_eq!(parts[4], "pathfinding-4.9.1/src/lib.rs");
+    assert!(!line.contains("/__shardc__/"), "leaked /__shardc__/: {line:?}");
+    assert!(
+        !line.contains(&*trybuild_dir.to_string_lossy()),
+        "leaked trybuild host path: {line:?}"
+    );
+    assert!(
+        !line.contains(&*reg_dir.to_string_lossy()),
+        "leaked registry host path: {line:?}"
+    );
+
+    env.shutdown_daemon().await;
+    worker.shutdown().await;
+}
+
+// Bugs #12 (`openssl-src`) & #8 (`rage` / `rust-embed`):
+// 1. Crate A (`include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/msg.txt"))` + panic) in two
+//    separate simulated registry directories stays cached across checkouts (`remote_miss` -> `remote_hit`).
+// 2. Crate B (`env!("CARGO_MANIFEST_DIR")` baked into `.rodata`) in a simulated registry directory,
+//    depended on by a downstream workspace test crate with parallel cargo jobs, triggers `.rodata`
+//    leak reaction -> remote real-manifest retry without E0460 SVH race -> learns CARGO_MANIFEST_DIR
+//    so Build 2 skips Attempt 1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_rodata_src_path_leak_retries_remotely_and_learns_while_include_str_stays_cached() {
+    let mut coord = TestCoordinator::start().await;
+    let worker = RealWorkerHandle::spawn_linux_ns(&coord.coord_url, "w-m2-rodata-src");
+    coord.wait_for_linux_ns_worker_ready("w-m2-rodata-src").await;
+
+    let env = ClientTestEnv::new();
+    let scratch = TempDir::new().unwrap();
+    let neutral_cwd = TempDir::new().unwrap();
+    let cfg_no_bwob = write_client_config(scratch.path(), "shardc_no_bwob.toml", &coord.coord_url, false);
+    let cfg_no_bwob_arg = cfg_no_bwob.to_str().unwrap();
+
+    // Part 1: Crate A (`include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/msg.txt"))` + panic)
+    // in two separate simulated registry checkouts with identical crate dir name `inc_crate-0.1.0`.
+    let ch1 = scratch.path().join("cargo_home_1");
+    let ch2 = scratch.path().join("cargo_home_2");
+    let inc1 = ch1.join("registry/src/index.crates.io-test/inc_crate-0.1.0");
+    let inc2 = ch2.join("registry/src/index.crates.io-test/inc_crate-0.1.0");
+    let inc_src = r#"pub fn msg() -> &'static str {
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/msg.txt"))
+}
+
+pub fn boom() -> ! {
+    panic!("inc_crate panic");
+}
+"#;
+    for (ch, inc_dir) in [(&ch1, &inc1), (&ch2, &inc2)] {
+        fs::create_dir_all(ch).unwrap();
+        write_file(&inc_dir.join(".cargo-ok"), "{}");
+        write_file(
+            &inc_dir.join("Cargo.toml"),
+            "[package]\nname = \"inc_crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write_file(&inc_dir.join("msg.txt"), "cached-include-str-ok\n");
+        write_file(&inc_dir.join("src/lib.rs"), inc_src);
+    }
+
+    let out_inc1 = scratch.path().join("inc_out_1");
+    let out_inc2 = scratch.path().join("inc_out_2");
+    fs::create_dir_all(&out_inc1).unwrap();
+    fs::create_dir_all(&out_inc2).unwrap();
+    let trace_inc1 = scratch.path().join("traces/inc1.jsonl");
+    let trace_inc2 = scratch.path().join("traces/inc2.jsonl");
+
+    let ac_before_inc1 = coord.status().await.action_cache_entries;
+    let mut cmd_inc1 = env.shardc_command(
+        neutral_cwd.path(),
+        &[
+            "--config",
+            cfg_no_bwob_arg,
+            "wrap",
+            "rustc",
+            "--crate-name",
+            "inc_crate",
+            "--crate-type",
+            "rlib",
+            "--edition",
+            "2021",
+            "--emit=dep-info,link",
+            "--out-dir",
+            out_inc1.to_str().unwrap(),
+            inc1.join("src/lib.rs").to_str().unwrap(),
+        ],
+    );
+    cmd_inc1
+        .env("CARGO_HOME", &ch1)
+        .env("CARGO_MANIFEST_DIR", &inc1)
+        .env("CARGO_MANIFEST_PATH", inc1.join("Cargo.toml"))
+        .env("SHARDC_TRACE_FILE", &trace_inc1);
+    let res_inc1 = cmd_inc1.output().await.unwrap();
+    assert_output_ok(&res_inc1, "Crate A checkout 1");
+    let ac_after_inc1 = coord.status().await.action_cache_entries;
+    assert_eq!(
+        ac_after_inc1 - ac_before_inc1,
+        1,
+        "expected Crate A checkout 1 to insert exactly 1 AC entry (no retries)"
+    );
+    let recs_inc1 = parse_trace_jsonl(&trace_inc1);
+    assert_eq!(recs_inc1[0].outcome, "remote_miss", "got {:?}", recs_inc1[0]);
+
+    let mut cmd_inc2 = env.shardc_command(
+        neutral_cwd.path(),
+        &[
+            "--config",
+            cfg_no_bwob_arg,
+            "wrap",
+            "rustc",
+            "--crate-name",
+            "inc_crate",
+            "--crate-type",
+            "rlib",
+            "--edition",
+            "2021",
+            "--emit=dep-info,link",
+            "--out-dir",
+            out_inc2.to_str().unwrap(),
+            inc2.join("src/lib.rs").to_str().unwrap(),
+        ],
+    );
+    cmd_inc2
+        .env("CARGO_HOME", &ch2)
+        .env("CARGO_MANIFEST_DIR", &inc2)
+        .env("CARGO_MANIFEST_PATH", inc2.join("Cargo.toml"))
+        .env("SHARDC_TRACE_FILE", &trace_inc2);
+    let res_inc2 = cmd_inc2.output().await.unwrap();
+    assert_output_ok(&res_inc2, "Crate A checkout 2");
+    let ac_after_inc2 = coord.status().await.action_cache_entries;
+    assert_eq!(
+        ac_after_inc2 - ac_after_inc1,
+        0,
+        "expected Crate A checkout 2 to hit Action Cache with 0 new entries"
+    );
+    let recs_inc2 = parse_trace_jsonl(&trace_inc2);
+    assert_eq!(recs_inc2[0].outcome, "remote_hit", "got {:?}", recs_inc2[0]);
+
+    // Part 2: Crate B (`env!("CARGO_MANIFEST_DIR")` baked into `.rodata`) in simulated registry
+    // `<cargo_home>/registry/src/index.crates.io-test/src_leak-0.1.0` with `.cargo-ok`,
+    // plus downstream workspace test crate `app_test` compiled under parallel Cargo jobs (`-j 4`)
+    // to exercise pipelined `.rmeta` deferral (`defer_pipelined_metadata`) and learned env reuse.
+    let src_leak_dir = env
+        .cargo_home
+        .join("registry/src/index.crates.io-test/src_leak-0.1.0");
+    write_file(&src_leak_dir.join(".cargo-ok"), "{}");
+    write_file(
+        &src_leak_dir.join("Cargo.toml"),
+        "[package]\nname = \"src_leak\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    let src_leak_rs = src_leak_dir.join("src/lib.rs");
+    write_file(
+        &src_leak_rs,
+        "pub fn dir() -> &'static str {\n    env!(\"CARGO_MANIFEST_DIR\")\n}\n",
+    );
+
+    let ws = TempDir::new().unwrap();
+    write_file(
+        &ws.path().join("Cargo.toml"),
+        &format!(
+            r#"[package]
+name = "app_test"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+src_leak = {{ path = "{}" }}
+"#,
+            src_leak_dir.display()
+        ),
+    );
+    write_file(
+        &ws.path().join("src/lib.rs"),
+        r#"#[test]
+fn registry_crate_returns_real_manifest_dir_without_svh_race() {
+    let expected = std::env::var("EXPECTED_SRC_LEAK_DIR").unwrap();
+    assert_eq!(src_leak::dir(), expected);
+}
+"#,
+    );
+
+    let cfg_bwob = write_client_config(scratch.path(), "shardc_bwob.toml", &coord.coord_url, true);
+    let cfg_bwob_arg = cfg_bwob.to_str().unwrap();
+    let target_dir = scratch.path().join("target_ws");
+    let trace_b1 = scratch.path().join("traces/build1.jsonl");
+
+    let mut cmd_b1 = env.shardc_command(
+        ws.path(),
+        &[
+            "--config",
+            cfg_bwob_arg,
+            "--bwob",
+            "cargo",
+            "test",
+            "--lib",
+            "--tests",
+            "-j",
+            "4",
+        ],
+    );
+    cmd_b1
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .env("SHARDC_TRACE_FILE", &trace_b1)
+        .env("EXPECTED_SRC_LEAK_DIR", &src_leak_dir);
+    let out_b1 = cmd_b1.output().await.unwrap();
+    assert_output_ok(&out_b1, "Build 1: cargo test with src_leak registry crate");
+
+    let stdout_b1 = String::from_utf8_lossy(&out_b1.stdout);
+    assert!(
+        stdout_b1.contains("registry_crate_returns_real_manifest_dir_without_svh_race ... ok"),
+        "expected test pass on Build 1, stdout:\n{stdout_b1}"
+    );
+    let recs_b1 = parse_trace_jsonl(&trace_b1);
+    let src_leak_rec_1 = find_trace_record(&recs_b1, "src_leak", &["lib", "rlib"]);
+    assert_eq!(
+        src_leak_rec_1.outcome, "remote_miss",
+        "expected src_leak to complete remotely via reactive retry, got {src_leak_rec_1:?}"
+    );
+    let app_rec_1 = find_trace_record(&recs_b1, "app_test", &["test", "bin"]);
+    assert!(
+        matches!(app_rec_1.outcome.as_str(), "remote_miss" | "remote_hit"),
+        "expected app_test to compile remotely without E0460 SVH mismatch, got {app_rec_1:?}"
+    );
+    assert!(
+        !target_dir.join(HYDRATION_LOG_FILENAME).exists(),
+        "expected zero hydrations on Build 1"
+    );
+
+    let entries_after_build1 = coord.status().await.action_cache_entries;
+
+    // Modify a comment in src_leak/src/lib.rs so only src_leak recompiles on Build 2.
+    let mut updated_src = fs::read_to_string(&src_leak_rs).unwrap();
+    updated_src.push_str("\n// comment to force src_leak rebuild\n");
+    fs::write(&src_leak_rs, updated_src).unwrap();
+
+    // Use a fresh CARGO_TARGET_DIR for Build 2 because Cargo skips dep-info mtime
+    // re-checks for crates inside $CARGO_HOME/registry/src, while the comment edit
+    // changes the source digest so Build 2 must execute remotely (rather than hitting AC).
+    let target_dir_2 = scratch.path().join("target_ws_2");
+    let trace_b2 = scratch.path().join("traces/build2.jsonl");
+    let mut cmd_b2 = env.shardc_command(
+        ws.path(),
+        &[
+            "--config",
+            cfg_bwob_arg,
+            "--bwob",
+            "cargo",
+            "build",
+            "--lib",
+            "-p",
+            "src_leak",
+        ],
+    );
+    cmd_b2
+        .env("CARGO_TARGET_DIR", &target_dir_2)
+        .env("SHARDC_TRACE_FILE", &trace_b2);
+    let out_b2 = cmd_b2.output().await.unwrap();
+    assert_output_ok(&out_b2, "Build 2: cargo build --lib -p src_leak");
+
+    let recs_b2 = parse_trace_jsonl(&trace_b2);
+    let src_leak_rec_2 = find_trace_record(&recs_b2, "src_leak", &["lib", "rlib"]);
+    assert_eq!(
+        src_leak_rec_2.outcome, "remote_miss",
+        "expected src_leak to complete remotely on Build 2, got {src_leak_rec_2:?}"
+    );
+
+    let entries_after_build2 = coord.status().await.action_cache_entries;
+    assert_eq!(
+        entries_after_build2 - entries_after_build1,
+        1,
+        "expected Build 2 to insert exactly 1 AC entry using learned CARGO_MANIFEST_DIR (before={entries_after_build1}, after={entries_after_build2})"
+    );
+
+    env.shutdown_daemon().await;
+    worker.shutdown().await;
+}
+
+// Bug #5 (`cxx` / `scratch`): `env!("OUT_DIR")` baked into `.rodata` sets
+// `embeds_canonical_out_path = true`, triggering local fallback (`out_dir_path_baked_in_output`),
+// hydrating BwoB dependency stubs, and surfacing `"compiled output embeds OUT_DIR path"` in `hydrate --why`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_rodata_out_dir_path_leak_falls_back_locally_with_reason() {
+    let mut coord = TestCoordinator::start().await;
+    let worker = RealWorkerHandle::spawn_linux_ns(&coord.coord_url, "w-m2-rodata-out");
+    coord.wait_for_linux_ns_worker_ready("w-m2-rodata-out").await;
+
+    let env = ClientTestEnv::new();
+    let ws = TempDir::new().unwrap();
+    let scratch = TempDir::new().unwrap();
+
+    write_file(
+        &ws.path().join("Cargo.toml"),
+        r#"[workspace]
+members = [
+    "crates/helper_dep",
+    "crates/out_leak_crate",
+]
+resolver = "2"
+"#,
+    );
+    write_file(
+        &ws.path().join("crates/helper_dep/Cargo.toml"),
+        "[package]\nname = \"helper_dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        &ws.path().join("crates/helper_dep/src/lib.rs"),
+        "pub fn dep_tag() -> &'static str {\n    \"helper-ok\"\n}\n",
+    );
+
+    write_file(
+        &ws.path().join("crates/out_leak_crate/Cargo.toml"),
+        r#"[package]
+name = "out_leak_crate"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+helper_dep = { path = "../helper_dep" }
+"#,
+    );
+    write_file(
+        &ws.path().join("crates/out_leak_crate/build.rs"),
+        r#"use std::path::PathBuf;
+
+fn main() {
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    std::fs::write(out_dir.join("marker.txt"), "out-marker-ok").unwrap();
+}
+"#,
+    );
+    write_file(
+        &ws.path().join("crates/out_leak_crate/src/lib.rs"),
+        r#"pub fn leaked_out_dir() -> &'static str {
+    env!("OUT_DIR")
+}
+
+#[test]
+fn out_dir_fallback_reads_marker_and_calls_helper_dep() {
+    assert_eq!(helper_dep::dep_tag(), "helper-ok");
+    let marker = std::path::Path::new(leaked_out_dir()).join("marker.txt");
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), "out-marker-ok");
+}
+"#,
+    );
+
+    let cfg_path = write_client_config(scratch.path(), "shardc.toml", &coord.coord_url, true);
+    let cfg_arg = cfg_path.to_str().unwrap();
+    let target_dir = scratch.path().join("target");
+
+    // 1. Build `helper_dep` remotely with BwoB so its `.rlib` is an MRSTUB01 stub on disk.
+    let mut build_dep = env.shardc_command(
+        ws.path(),
+        &[
+            "--config",
+            cfg_arg,
+            "--bwob",
+            "cargo",
+            "build",
+            "--lib",
+            "-p",
+            "helper_dep",
+        ],
+    );
+    build_dep.env("CARGO_TARGET_DIR", &target_dir);
+    let dep_out = build_dep.output().await.unwrap();
+    assert_output_ok(&dep_out, "cargo build --lib -p helper_dep");
+
+    let deps_dir = target_dir.join("debug/deps");
+    find_rlib_stub_with_prefix(&deps_dir, "libhelper_dep")
+        .unwrap_or_else(|| panic!("expected MRSTUB01 stub for helper_dep in {}", deps_dir.display()));
+
+    // 2. Run `cargo test -p out_leak_crate` with BwoB enabled and trace recording.
+    let trace_file = scratch.path().join("traces/out_leak.jsonl");
+    let mut test_cmd = env.shardc_command(
+        ws.path(),
+        &[
+            "--config",
+            cfg_arg,
+            "--bwob",
+            "cargo",
+            "test",
+            "-p",
+            "out_leak_crate",
+        ],
+    );
+    test_cmd
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .env("SHARDC_TRACE_FILE", &trace_file)
+        .env("SHARDC_SUMMARY", "1");
+    let test_out = test_cmd.output().await.unwrap();
+    assert_output_ok(&test_out, "cargo test -p out_leak_crate");
+
+    let test_stdout = String::from_utf8_lossy(&test_out.stdout);
+    assert!(
+        test_stdout.contains("out_dir_fallback_reads_marker_and_calls_helper_dep ... ok"),
+        "expected test pass, stdout:\n{test_stdout}"
+    );
+
+    let recs = parse_trace_jsonl(&trace_file);
+    let leak_rec = find_trace_record(&recs, "out_leak_crate", &["lib", "rlib", "test"]);
+    assert_eq!(leak_rec.outcome, "local_fallback", "got {leak_rec:?}");
+    assert_eq!(
+        leak_rec.fallback_reason.as_deref(),
+        Some("out_dir_path_baked_in_output"),
+        "got {leak_rec:?}"
+    );
+    assert!(
+        target_dir.join(HYDRATION_LOG_FILENAME).is_file(),
+        "expected hydration log to exist after local fallback"
+    );
+
+    // 3. Verify `shardc hydrate --why` explains `"compiled output embeds OUT_DIR path"`.
+    let target_arg = target_dir.to_str().unwrap();
+    let mut why_json_cmd = env.shardc_command(
+        ws.path(),
+        &["--config", cfg_arg, "hydrate", "--why", "--json", target_arg],
+    );
+    let why_json_out = why_json_cmd.output().await.unwrap();
+    assert_output_ok(&why_json_out, "shardc hydrate --why --json");
+    let report: serde_json::Value = serde_json::from_slice(&why_json_out.stdout).unwrap();
+    assert!(
+        report["total_hydrated_bytes"].as_u64().unwrap_or(0) > 0,
+        "expected total_hydrated_bytes > 0, got {report:?}"
+    );
+    let entries = report["entries"].as_array().expect("entries array");
+    assert!(
+        entries.iter().any(|e| {
+            e["crate_name"].as_str() == Some("out_leak_crate")
+                && e["reason"].as_str() == Some("compiled output embeds OUT_DIR path")
+                && e["hydrated_bytes"].as_u64().unwrap_or(0) > 0
+        }),
+        "expected out_leak_crate hydration entry with OUT_DIR reason, got {entries:?}"
+    );
+
+    let mut why_text_cmd = env.shardc_command(
+        ws.path(),
+        &["--config", cfg_arg, "hydrate", "--why", target_arg],
+    );
+    let why_text_out = why_text_cmd.output().await.unwrap();
+    assert_output_ok(&why_text_out, "shardc hydrate --why");
+    let why_text = String::from_utf8_lossy(&why_text_out.stdout);
+    assert!(
+        why_text.contains("compiled output embeds OUT_DIR path"),
+        "expected OUT_DIR baked path explanation in `hydrate --why`, got:\n{why_text}"
+    );
+
+    env.shutdown_daemon().await;
+    worker.shutdown().await;
+}
