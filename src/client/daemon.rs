@@ -5785,7 +5785,7 @@ fn find_missing_stub_inputs(
 /// Verifies client-side that an ActionResult's `linked_glibc` is compatible with the
 /// request's `max_worker_glibc` (for `WorkerNativeLibc`) or `client_glibc` (for
 /// `ClientVirtualSysroot`).
-pub(crate) fn linked_glibc_compatible_for_request(
+pub fn linked_glibc_compatible_for_request(
     req: &ExecuteRequest,
     result: &ActionResult,
 ) -> bool {
@@ -5795,10 +5795,16 @@ pub(crate) fn linked_glibc_compatible_for_request(
             (result.linked_glibc, req.max_worker_glibc),
             (Some(built), Some(max_g)) if (built.major, built.minor) <= (max_g.major, max_g.minor)
         ),
-        Ok(crate::proto::LinkMode::ClientVirtualSysroot) => matches!(
-            (result.linked_glibc, req.client_glibc),
-            (Some(built), Some(c)) if (built.major, built.minor) <= (c.major, c.minor)
-        ),
+        Ok(crate::proto::LinkMode::ClientVirtualSysroot) => {
+            if crate::worker::toolchain::is_darwin_target(&req.target_triple) {
+                req.client_glibc.is_none() && result.linked_glibc.is_none()
+            } else {
+                matches!(
+                    (result.linked_glibc, req.client_glibc),
+                    (Some(built), Some(c)) if (built.major, built.minor) <= (c.major, c.minor)
+                )
+            }
+        }
         Err(_) => false,
     }
 }
@@ -17351,6 +17357,71 @@ esac
         ));
     }
 
+    #[test]
+    fn linked_glibc_compatible_allows_none_for_darwin_sysroot_and_fails_closed_for_linux() {
+        let g235 = GlibcVersion {
+            major: 2,
+            minor: 35,
+        };
+        let make_res = |linked_glibc: Option<GlibcVersion>| ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: Vec::new(),
+            linked_glibc,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
+        };
+
+        // Darwin ClientVirtualSysroot requires (None, None) and rejects any glibc version.
+        let mut darwin_req = make_client_test_request("1.99.1", false);
+        darwin_req.target_triple = "aarch64-apple-darwin".to_string();
+        darwin_req.link_mode = crate::proto::LinkMode::ClientVirtualSysroot as i32;
+        darwin_req.client_glibc = None;
+        assert!(linked_glibc_compatible_for_request(
+            &darwin_req,
+            &make_res(None)
+        ));
+        assert!(!linked_glibc_compatible_for_request(
+            &darwin_req,
+            &make_res(Some(g235))
+        ));
+        darwin_req.client_glibc = Some(g235);
+        assert!(!linked_glibc_compatible_for_request(
+            &darwin_req,
+            &make_res(None)
+        ));
+        assert!(!linked_glibc_compatible_for_request(
+            &darwin_req,
+            &make_res(Some(g235))
+        ));
+
+        // Linux ClientVirtualSysroot fails closed when either side is None.
+        let mut linux_req = make_client_test_request("1.99.1", false);
+        linux_req.target_triple = "x86_64-unknown-linux-gnu".to_string();
+        linux_req.link_mode = crate::proto::LinkMode::ClientVirtualSysroot as i32;
+        linux_req.client_glibc = None;
+        assert!(!linked_glibc_compatible_for_request(
+            &linux_req,
+            &make_res(None)
+        ));
+        assert!(!linked_glibc_compatible_for_request(
+            &linux_req,
+            &make_res(Some(g235))
+        ));
+        linux_req.client_glibc = Some(g235);
+        assert!(!linked_glibc_compatible_for_request(
+            &linux_req,
+            &make_res(None)
+        ));
+        assert!(linked_glibc_compatible_for_request(
+            &linux_req,
+            &make_res(Some(g235))
+        ));
+    }
+
     #[tokio::test]
     async fn in_memory_sysroot_input_source_resolves_and_caches() {
         use crate::proto::cas_service_server::{CasService, CasServiceServer};
@@ -24229,7 +24300,7 @@ esac
         use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
         use crate::proto::{
             ExecuteEvent, ExecuteShardsEvent, ExecuteShardsRequest, GetActionResultResponse,
-            LinkMode, ToolchainInfo, WorkerSummary,
+            ToolchainInfo, WorkerSummary,
         };
         use tokio::net::TcpListener;
         use tonic::transport::server::TcpIncoming;
@@ -24316,7 +24387,7 @@ esac
         darwin_req.llvm_version = "23.1.5".to_string();
         darwin_req.host_triple = "x86_64-unknown-linux-gnu".to_string();
         darwin_req.target_triple = "aarch64-apple-darwin".to_string();
-        darwin_req.link_mode = LinkMode::ClientVirtualSysroot as i32;
+        darwin_req.link_mode = crate::proto::LinkMode::ClientVirtualSysroot as i32;
         assert_eq!(
             snap.best_eligible_worker_speed(&darwin_req, None, false),
             Some(4.0)

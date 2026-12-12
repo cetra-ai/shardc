@@ -10,20 +10,89 @@ pub const SYSROOT_METADATA_REL_PATH: &str = "metadata.json";
 pub const SYSROOT_METADATA_VERSION: u32 = 1;
 pub const MAX_SYSROOT_METADATA_BYTES: usize = 64 * 1024;
 pub const MAX_SYSROOT_EXT_DIRS: usize = 128;
+pub const MAX_SYSROOT_FRAMEWORK_DIRS: usize = 128;
 pub const MAX_ELF_STUB_CACHE_ENTRIES: usize = 512;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SysrootFlavor {
+    #[default]
+    Linux,
+    Darwin,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SysrootMetadata {
     pub version: u32,
+    #[serde(default)]
+    pub flavor: SysrootFlavor,
     pub target_triple: String,
-    pub client_glibc: (u32, u32),
-    pub pt_interp: String,
+    /// Linux-only: client glibc `(major, minor)`. `None` for Darwin.
+    #[serde(default)]
+    pub client_glibc: Option<(u32, u32)>,
+    /// Linux-only: PT_INTERP dynamic linker path. `None` for Darwin.
+    #[serde(default)]
+    pub pt_interp: Option<String>,
+    /// Linux-only: whether `Scrt1.o` PIE CRT objects are present.
+    #[serde(default)]
     pub has_pie_crt: bool,
+    /// Linux-only: whether `crt1.o` non-PIE CRT objects are present.
+    #[serde(default)]
     pub has_non_pie_crt: bool,
-    /// Ordered external library subdirs inside the sysroot TreeBundle (e.g. `["ext/0", "ext/1"]`),
-    /// passed to `ld.lld` via `-L <sysroot>/<dir>` in exact order ahead of `-L <sysroot>/lib`.
+    /// Darwin-only: macOS SDK version (e.g. `"14.5"`). `None` for Linux.
+    #[serde(default)]
+    pub sdk_version: Option<String>,
+    /// Darwin-only: minimum macOS deployment version (e.g. `"13.0"`). `None` for Linux.
+    #[serde(default)]
+    pub min_macos_version: Option<String>,
+    /// Darwin-only: Mach-O architecture (e.g. `"arm64"`). `None` for Linux.
+    #[serde(default)]
+    pub arch: Option<String>,
+    /// Ordered external library subdirs inside the sysroot (`ext/0`, `ext/1`, ...).
     #[serde(default)]
     pub ext_dirs: Vec<String>,
+    /// Darwin-only: ordered external framework subdirs (`ext/frameworks/0`, ...).
+    #[serde(default)]
+    pub framework_dirs: Vec<String>,
+}
+
+impl SysrootMetadata {
+    pub fn linux_client_glibc(&self) -> Option<(u32, u32)> {
+        (self.flavor == SysrootFlavor::Linux)
+            .then_some(self.client_glibc)
+            .flatten()
+    }
+
+    pub fn expected_flavor_for_target(target_triple: &str) -> SysrootFlavor {
+        if crate::worker::toolchain::is_darwin_target(target_triple) {
+            SysrootFlavor::Darwin
+        } else {
+            SysrootFlavor::Linux
+        }
+    }
+}
+
+/// Validates `meta.flavor` and `meta.target_triple` match `req_target_triple`
+/// (prevents cross-flavor spoofing on the worker).
+pub fn validate_sysroot_flavor_matches_target(
+    meta: &SysrootMetadata,
+    req_target_triple: &str,
+) -> anyhow::Result<()> {
+    let expected = SysrootMetadata::expected_flavor_for_target(req_target_triple);
+    anyhow::ensure!(
+        meta.flavor == expected,
+        "sysroot flavor {:?} does not match request target {:?} (expected {:?})",
+        meta.flavor,
+        req_target_triple,
+        expected
+    );
+    anyhow::ensure!(
+        meta.target_triple == req_target_triple,
+        "sysroot target_triple {:?} does not match request target_triple {:?}",
+        meta.target_triple,
+        req_target_triple
+    );
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -207,36 +276,87 @@ fn validate_pt_interp(pt_interp: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn validate_ext_dirs(ext_dirs: &[String]) -> anyhow::Result<()> {
+fn validate_indexed_subdirs(
+    dirs: &[String],
+    prefix: &str,
+    max_len: usize,
+    label: &str,
+) -> anyhow::Result<()> {
     anyhow::ensure!(
-        ext_dirs.len() <= MAX_SYSROOT_EXT_DIRS,
-        "sysroot metadata ext_dirs count {} exceeds max {MAX_SYSROOT_EXT_DIRS}",
-        ext_dirs.len()
+        dirs.len() <= max_len,
+        "sysroot metadata {label} count {} exceeds max {max_len}",
+        dirs.len()
     );
     let mut prev_idx: Option<u32> = None;
-    for dir in ext_dirs {
-        let idx_str = dir
-            .strip_prefix("ext/")
-            .ok_or_else(|| anyhow::anyhow!("invalid sysroot ext_dir {dir:?} (expected ext/<idx>)"))?;
+    for dir in dirs {
+        let idx_str = dir.strip_prefix(prefix).ok_or_else(|| {
+            anyhow::anyhow!("invalid sysroot {label} entry {dir:?} (expected {prefix}<idx>)")
+        })?;
         anyhow::ensure!(
             !idx_str.is_empty() && idx_str.bytes().all(|b| b.is_ascii_digit()),
-            "invalid sysroot ext_dir index in {dir:?}"
+            "invalid sysroot {label} index in {dir:?}"
         );
         anyhow::ensure!(
             idx_str == "0" || !idx_str.starts_with('0'),
-            "sysroot ext_dir index must not have leading zeros: {dir:?}"
+            "sysroot {label} index must not have leading zeros: {dir:?}"
         );
         let idx: u32 = idx_str
             .parse()
-            .with_context(|| format!("invalid sysroot ext_dir index in {dir:?}"))?;
+            .with_context(|| format!("invalid sysroot {label} index in {dir:?}"))?;
         if let Some(prev) = prev_idx {
             anyhow::ensure!(
                 idx > prev,
-                "sysroot ext_dirs must have strictly increasing indices (got {dir:?} after ext/{prev})"
+                "sysroot {label} must have strictly increasing indices (got {dir:?} after {prefix}{prev})"
             );
         }
         prev_idx = Some(idx);
     }
+    Ok(())
+}
+
+fn validate_ext_dirs(ext_dirs: &[String]) -> anyhow::Result<()> {
+    validate_indexed_subdirs(ext_dirs, "ext/", MAX_SYSROOT_EXT_DIRS, "ext_dirs")
+}
+
+fn validate_framework_dirs(framework_dirs: &[String]) -> anyhow::Result<()> {
+    validate_indexed_subdirs(
+        framework_dirs,
+        "ext/frameworks/",
+        MAX_SYSROOT_FRAMEWORK_DIRS,
+        "framework_dirs",
+    )
+}
+
+fn validate_darwin_dotted_version(label: &str, v: &str, min_major: u32) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !v.is_empty() && v.len() <= 16,
+        "invalid sysroot {label} {v:?} (must be 1..=16 bytes)"
+    );
+    let parts: Vec<&str> = v.split('.').collect();
+    anyhow::ensure!(
+        (1..=3).contains(&parts.len()),
+        "invalid sysroot {label} {v:?} (expected 1 to 3 numeric segments)"
+    );
+    for seg in &parts {
+        anyhow::ensure!(
+            !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()),
+            "invalid sysroot {label} segment {seg:?} in {v:?}"
+        );
+        anyhow::ensure!(
+            *seg == "0" || !seg.starts_with('0'),
+            "sysroot {label} segment {seg:?} in {v:?} must not have leading zeros"
+        );
+        let _: u32 = seg
+            .parse()
+            .with_context(|| format!("sysroot {label} segment {seg:?} overflows u32"))?;
+    }
+    let major: u32 = parts[0]
+        .parse()
+        .with_context(|| format!("invalid sysroot {label} major in {v:?}"))?;
+    anyhow::ensure!(
+        major >= min_major,
+        "sysroot {label} {v:?} major {major} is below minimum {min_major}"
+    );
     Ok(())
 }
 
@@ -247,22 +367,72 @@ fn validate_sysroot_metadata(meta: &SysrootMetadata) -> anyhow::Result<()> {
         meta.version
     );
     anyhow::ensure!(
-        crate::worker::toolchain::validate_toolchain_spec(&meta.target_triple),
+        crate::worker::toolchain::validate_toolchain_spec(&meta.target_triple)
+            && !meta.target_triple.to_ascii_lowercase().ends_with(".json"),
         "invalid sysroot target_triple: {:?}",
         meta.target_triple
     );
-    anyhow::ensure!(
-        meta.client_glibc.0 >= 2,
-        "invalid sysroot client_glibc major version: {}.{}",
-        meta.client_glibc.0,
-        meta.client_glibc.1
-    );
-    validate_pt_interp(&meta.pt_interp)?;
-    anyhow::ensure!(
-        meta.has_pie_crt,
-        "sysroot metadata must provide PIE CRT objects (has_pie_crt == true)"
-    );
     validate_ext_dirs(&meta.ext_dirs)?;
+
+    match meta.flavor {
+        SysrootFlavor::Linux => {
+            anyhow::ensure!(
+                !crate::worker::toolchain::is_darwin_target(&meta.target_triple),
+                "Linux sysroot metadata cannot target Darwin {:?}",
+                meta.target_triple
+            );
+            let Some((major, minor)) = meta.client_glibc else {
+                anyhow::bail!("Linux sysroot metadata requires client_glibc");
+            };
+            anyhow::ensure!(
+                major >= 2,
+                "invalid sysroot client_glibc major version: {major}.{minor}"
+            );
+            let Some(ref pt_interp) = meta.pt_interp else {
+                anyhow::bail!("Linux sysroot metadata requires pt_interp");
+            };
+            validate_pt_interp(pt_interp)?;
+            anyhow::ensure!(
+                meta.has_pie_crt,
+                "sysroot metadata must provide PIE CRT objects (has_pie_crt == true)"
+            );
+            anyhow::ensure!(
+                meta.sdk_version.is_none()
+                    && meta.min_macos_version.is_none()
+                    && meta.arch.is_none()
+                    && meta.framework_dirs.is_empty(),
+                "Linux sysroot metadata must not set Darwin-only fields"
+            );
+        }
+        SysrootFlavor::Darwin => {
+            anyhow::ensure!(
+                meta.target_triple == "aarch64-apple-darwin",
+                "Darwin sysroot metadata target_triple must be \"aarch64-apple-darwin\", got {:?}",
+                meta.target_triple
+            );
+            anyhow::ensure!(
+                meta.client_glibc.is_none()
+                    && meta.pt_interp.is_none()
+                    && !meta.has_pie_crt
+                    && !meta.has_non_pie_crt,
+                "Darwin sysroot metadata must not set Linux-only fields"
+            );
+            let Some(ref sdk_version) = meta.sdk_version else {
+                anyhow::bail!("Darwin sysroot metadata requires sdk_version");
+            };
+            validate_darwin_dotted_version("sdk_version", sdk_version, 13)?;
+            let Some(ref min_macos_version) = meta.min_macos_version else {
+                anyhow::bail!("Darwin sysroot metadata requires min_macos_version");
+            };
+            validate_darwin_dotted_version("min_macos_version", min_macos_version, 11)?;
+            anyhow::ensure!(
+                meta.arch.as_deref() == Some("arm64"),
+                "Darwin sysroot metadata arch must be Some(\"arm64\"), got {:?}",
+                meta.arch
+            );
+            validate_framework_dirs(&meta.framework_dirs)?;
+        }
+    }
     Ok(())
 }
 
@@ -398,8 +568,8 @@ mod linux {
         AugmentedSysrootRequest, BaseSysrootBundle, BaseSysrootCacheData, ElfStubCache,
         ExternalLibKind, ExternalLibRequest, ExternalSysrootError, InTargetNativeEntry,
         MAX_SYSROOT_EXT_DIRS, MAX_SYSROOT_METADATA_BYTES, SYSROOT_METADATA_REL_PATH,
-        SYSROOT_METADATA_VERSION, StubCacheKey, SysrootMetadata, is_shared_library_filename,
-        validate_pt_interp,
+        SYSROOT_METADATA_VERSION, StubCacheKey, SysrootFlavor, SysrootMetadata,
+        is_shared_library_filename, validate_pt_interp,
     };
     use crate::client::linker_script::{
         MAX_LINKER_SCRIPT_BYTES, looks_like_gnu_linker_script, parse_gnu_linker_script,
@@ -785,12 +955,17 @@ mod linux {
         // 5. Manifest & deterministic packing.
         let metadata = SysrootMetadata {
             version: SYSROOT_METADATA_VERSION,
+            flavor: SysrootFlavor::Linux,
             target_triple: target_triple.to_string(),
-            client_glibc: (glibc.major, glibc.minor),
-            pt_interp,
+            client_glibc: Some((glibc.major, glibc.minor)),
+            pt_interp: Some(pt_interp),
             has_pie_crt: true,
             has_non_pie_crt,
+            sdk_version: None,
+            min_macos_version: None,
+            arch: None,
             ext_dirs: Vec::new(),
+            framework_dirs: Vec::new(),
         };
         let meta_bytes =
             serde_json::to_vec_pretty(&metadata).context("failed to serialize SysrootMetadata")?;
@@ -1745,12 +1920,34 @@ mod tests {
     fn valid_sample_metadata() -> SysrootMetadata {
         SysrootMetadata {
             version: SYSROOT_METADATA_VERSION,
+            flavor: SysrootFlavor::Linux,
             target_triple: "x86_64-unknown-linux-gnu".to_string(),
-            client_glibc: (2, 39),
-            pt_interp: "/lib64/ld-linux-x86-64.so.2".to_string(),
+            client_glibc: Some((2, 39)),
+            pt_interp: Some("/lib64/ld-linux-x86-64.so.2".to_string()),
             has_pie_crt: true,
             has_non_pie_crt: true,
+            sdk_version: None,
+            min_macos_version: None,
+            arch: None,
             ext_dirs: Vec::new(),
+            framework_dirs: Vec::new(),
+        }
+    }
+
+    fn valid_darwin_sample_metadata() -> SysrootMetadata {
+        SysrootMetadata {
+            version: SYSROOT_METADATA_VERSION,
+            flavor: SysrootFlavor::Darwin,
+            target_triple: "aarch64-apple-darwin".to_string(),
+            client_glibc: None,
+            pt_interp: None,
+            has_pie_crt: false,
+            has_non_pie_crt: false,
+            sdk_version: Some("14.5".to_string()),
+            min_macos_version: Some("13.0".to_string()),
+            arch: Some("arm64".to_string()),
+            ext_dirs: Vec::new(),
+            framework_dirs: Vec::new(),
         }
     }
 
@@ -1919,7 +2116,15 @@ mod tests {
         }
 
         let mut m = valid.clone();
-        m.client_glibc = (1, 99);
+        m.client_glibc = Some((1, 99));
+        bad_cases.push(m);
+
+        let mut m = valid.clone();
+        m.client_glibc = None;
+        bad_cases.push(m);
+
+        let mut m = valid.clone();
+        m.pt_interp = None;
         bad_cases.push(m);
 
         for bad_interp in [
@@ -1931,12 +2136,24 @@ mod tests {
             format!("/{}", "a".repeat(256)),
         ] {
             let mut m = valid.clone();
-            m.pt_interp = bad_interp;
+            m.pt_interp = Some(bad_interp);
             bad_cases.push(m);
         }
 
-        let mut m = valid;
+        let mut m = valid.clone();
         m.has_pie_crt = false;
+        bad_cases.push(m);
+
+        let mut m = valid.clone();
+        m.target_triple = "aarch64-apple-darwin".to_string();
+        bad_cases.push(m);
+
+        let mut m = valid.clone();
+        m.sdk_version = Some("14.5".to_string());
+        bad_cases.push(m);
+
+        let mut m = valid;
+        m.framework_dirs = vec!["ext/frameworks/0".to_string()];
         bad_cases.push(m);
 
         for case in bad_cases {
@@ -2072,8 +2289,9 @@ mod tests {
         let meta = load_sysroot_metadata(&unpacked).expect("load_sysroot_metadata");
         let host_glibc =
             crate::worker::toolchain::detect_glibc_version().expect("host glibc version");
-        assert_eq!(meta.client_glibc, (host_glibc.major, host_glibc.minor));
-        assert!(!meta.pt_interp.is_empty());
+        assert_eq!(meta.client_glibc, Some((host_glibc.major, host_glibc.minor)));
+        let pt_interp = meta.pt_interp.as_deref().expect("pt_interp");
+        assert!(!pt_interp.is_empty());
         assert!(meta.has_pie_crt);
 
         assert!(unpacked.join("crt/Scrt1.o").is_file());
@@ -2137,7 +2355,7 @@ int main(void) {
         lld_cmd
             .arg(format!("--sysroot={}", unpacked.display()))
             .arg("-pie")
-            .arg(format!("--dynamic-linker={}", meta.pt_interp))
+            .arg(format!("--dynamic-linker={pt_interp}"))
             .arg("-L")
             .arg(unpacked.join("lib"))
             .arg(unpacked.join("crt/Scrt1.o"))
@@ -2180,7 +2398,7 @@ int main(void) {
             }
             lld_cmd
                 .arg(format!("--sysroot={}", unpacked.display()))
-                .arg(format!("--dynamic-linker={}", meta.pt_interp))
+                .arg(format!("--dynamic-linker={pt_interp}"))
                 .arg("-L")
                 .arg(unpacked.join("lib"))
                 .arg(unpacked.join("crt/crt1.o"))
@@ -2742,5 +2960,163 @@ int main(void) {
             .expect("mkfifo");
         assert!(mkfifo_st.success());
         assert!(collect_in_target_native_so_entries(&fifo_dir, &mut stub_cache).is_err());
+    }
+
+    #[test]
+    fn sysroot_metadata_v1_linux_json_without_flavor_deserializes_as_linux() {
+        let dir = TempDir::new().unwrap();
+        let meta_path = dir.path().join(SYSROOT_METADATA_REL_PATH);
+        let legacy_json = r#"{
+            "version": 1,
+            "target_triple": "x86_64-unknown-linux-gnu",
+            "client_glibc": [2, 36],
+            "pt_interp": "/lib64/ld-linux-x86-64.so.2",
+            "has_pie_crt": true,
+            "has_non_pie_crt": true
+        }"#;
+        fs::write(&meta_path, legacy_json).unwrap();
+        let loaded = load_sysroot_metadata(dir.path()).expect("legacy v1 Linux JSON must load");
+        assert_eq!(loaded.flavor, SysrootFlavor::Linux);
+        assert_eq!(loaded.client_glibc, Some((2, 36)));
+        assert_eq!(loaded.linux_client_glibc(), Some((2, 36)));
+        assert_eq!(
+            loaded.pt_interp.as_deref(),
+            Some("/lib64/ld-linux-x86-64.so.2")
+        );
+        assert!(loaded.sdk_version.is_none());
+        assert!(loaded.min_macos_version.is_none());
+        assert!(loaded.arch.is_none());
+        assert!(loaded.framework_dirs.is_empty());
+    }
+
+    #[test]
+    fn sysroot_metadata_darwin_validates_sdk_floor_arch_and_rejects_linux_fields() {
+        let dir = TempDir::new().unwrap();
+        let meta_path = dir.path().join(SYSROOT_METADATA_REL_PATH);
+
+        let mut ok = valid_darwin_sample_metadata();
+        ok.ext_dirs = vec!["ext/0".to_string(), "ext/2".to_string()];
+        ok.framework_dirs = vec![
+            "ext/frameworks/0".to_string(),
+            "ext/frameworks/3".to_string(),
+        ];
+        fs::write(&meta_path, serde_json::to_vec_pretty(&ok).unwrap()).unwrap();
+        let loaded = load_sysroot_metadata(dir.path()).expect("valid Darwin metadata");
+        assert_eq!(loaded, ok);
+        assert_eq!(loaded.linux_client_glibc(), None);
+
+        let mut bad_cases: Vec<SysrootMetadata> = Vec::new();
+        // Wrong target triple (non-Apple-Silicon)
+        for bad_target in ["x86_64-apple-darwin", "x86_64-unknown-linux-gnu"] {
+            let mut m = ok.clone();
+            m.target_triple = bad_target.to_string();
+            bad_cases.push(m);
+        }
+        // Linux-only fields set on Darwin
+        let mut m = ok.clone();
+        m.client_glibc = Some((2, 36));
+        bad_cases.push(m);
+        let mut m = ok.clone();
+        m.pt_interp = Some("/lib64/ld-linux-x86-64.so.2".to_string());
+        bad_cases.push(m);
+        let mut m = ok.clone();
+        m.has_pie_crt = true;
+        bad_cases.push(m);
+        let mut m = ok.clone();
+        m.has_non_pie_crt = true;
+        bad_cases.push(m);
+
+        // Invalid or below-floor sdk_version
+        let mut m = ok.clone();
+        m.sdk_version = None;
+        bad_cases.push(m);
+        for bad_sdk in ["12.9", "014.5", "14.05", "14.", "", "14.5.1.2", "14.a"] {
+            let mut m = ok.clone();
+            m.sdk_version = Some(bad_sdk.to_string());
+            bad_cases.push(m);
+        }
+
+        // Invalid or below-floor min_macos_version
+        let mut m = ok.clone();
+        m.min_macos_version = None;
+        bad_cases.push(m);
+        for bad_min in ["10.15", "013.0", "13.01", ""] {
+            let mut m = ok.clone();
+            m.min_macos_version = Some(bad_min.to_string());
+            bad_cases.push(m);
+        }
+
+        // Invalid arch
+        let mut m = ok.clone();
+        m.arch = None;
+        bad_cases.push(m);
+        let mut m = ok.clone();
+        m.arch = Some("x86_64".to_string());
+        bad_cases.push(m);
+
+        // Invalid framework_dirs
+        for bad_fw in [
+            vec!["ext/frameworks/1".into(), "ext/frameworks/0".into()],
+            vec!["ext/frameworks/0".into(), "ext/frameworks/0".into()],
+            vec!["ext/frameworks/01".into()],
+            vec!["ext/0".into()],
+            vec!["ext/frameworks/../0".into()],
+            (0..=MAX_SYSROOT_FRAMEWORK_DIRS)
+                .map(|i| format!("ext/frameworks/{i}"))
+                .collect(),
+        ] {
+            let mut m = ok.clone();
+            m.framework_dirs = bad_fw;
+            bad_cases.push(m);
+        }
+
+        for case in bad_cases {
+            fs::write(&meta_path, serde_json::to_vec_pretty(&case).unwrap()).unwrap();
+            assert!(
+                load_sysroot_metadata(dir.path()).is_err(),
+                "expected rejection for Darwin metadata: {case:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_sysroot_flavor_matches_target_rejects_cross_flavor_spoofing() {
+        let linux_meta = valid_sample_metadata();
+        let darwin_meta = valid_darwin_sample_metadata();
+
+        assert!(validate_sysroot_flavor_matches_target(
+            &linux_meta,
+            "x86_64-unknown-linux-gnu"
+        )
+        .is_ok());
+        assert!(validate_sysroot_flavor_matches_target(
+            &darwin_meta,
+            "aarch64-apple-darwin"
+        )
+        .is_ok());
+
+        // Cross-flavor spoofing
+        assert!(validate_sysroot_flavor_matches_target(
+            &linux_meta,
+            "aarch64-apple-darwin"
+        )
+        .is_err());
+        assert!(validate_sysroot_flavor_matches_target(
+            &darwin_meta,
+            "x86_64-unknown-linux-gnu"
+        )
+        .is_err());
+
+        // Same flavor but mismatched target_triple
+        assert!(validate_sysroot_flavor_matches_target(
+            &linux_meta,
+            "aarch64-unknown-linux-gnu"
+        )
+        .is_err());
+        assert!(validate_sysroot_flavor_matches_target(
+            &darwin_meta,
+            "x86_64-apple-darwin"
+        )
+        .is_err());
     }
 }

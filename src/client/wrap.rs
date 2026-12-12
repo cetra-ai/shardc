@@ -695,22 +695,37 @@ fn is_native_linux_glibc_link_eligible(
 }
 
 fn is_native_worker_glibc_compatible(
-    client_glibc: GlibcVersion,
+    client_glibc: Option<GlibcVersion>,
     caps: ClusterCapabilities,
 ) -> bool {
-    let client_ver = (client_glibc.major, client_glibc.minor);
+    let Some(cg) = client_glibc else {
+        return false;
+    };
+    let client_ver = (cg.major, cg.minor);
     caps.has_native_linking_worker
         && caps.min_native_linking_glibc.is_some_and(|w| w <= client_ver)
 }
 
 fn should_prepare_base_sysroot(
     is_proc_macro: bool,
-    client_glibc: GlibcVersion,
+    target_triple: &str,
+    client_glibc: Option<GlibcVersion>,
     caps: ClusterCapabilities,
     requires_virtual_sysroot: bool,
 ) -> bool {
-    caps.has_tree_bundle_worker
-        && caps.has_sysroot_lld_worker
+    let is_darwin = crate::worker::toolchain::is_darwin_target(target_triple);
+    let has_lld = if is_darwin {
+        caps.has_darwin_lld_worker
+    } else {
+        caps.has_sysroot_lld_worker
+    };
+    if !caps.has_tree_bundle_worker || !has_lld {
+        return false;
+    }
+    if is_darwin {
+        return !is_proc_macro;
+    }
+    client_glibc.is_some()
         && (requires_virtual_sysroot
             || !is_proc_macro
             || !is_native_worker_glibc_compatible(client_glibc, caps))
@@ -718,30 +733,36 @@ fn should_prepare_base_sysroot(
 
 fn select_remote_link_mode(
     is_proc_macro: bool,
-    client_glibc: GlibcVersion,
+    target_triple: &str,
+    client_glibc: Option<GlibcVersion>,
     caps: ClusterCapabilities,
     has_base_sysroot: bool,
     requires_virtual_sysroot: bool,
 ) -> Option<LinkMode> {
-    let sysroot_compatible =
-        caps.has_tree_bundle_worker && caps.has_sysroot_lld_worker && has_base_sysroot;
+    let is_darwin = crate::worker::toolchain::is_darwin_target(target_triple);
+    let has_lld = if is_darwin {
+        caps.has_darwin_lld_worker
+    } else {
+        caps.has_sysroot_lld_worker
+    };
+    let sysroot_compatible = caps.has_tree_bundle_worker && has_lld && has_base_sysroot;
+    if is_darwin {
+        return (!is_proc_macro && sysroot_compatible).then_some(LinkMode::ClientVirtualSysroot);
+    }
     if requires_virtual_sysroot {
-        return if sysroot_compatible {
-            Some(LinkMode::ClientVirtualSysroot)
-        } else {
-            None
-        };
+        return (client_glibc.is_some() && sysroot_compatible)
+            .then_some(LinkMode::ClientVirtualSysroot);
     }
     let native_compatible = is_native_worker_glibc_compatible(client_glibc, caps);
     if is_proc_macro {
         if native_compatible {
             Some(LinkMode::WorkerNativeLibc)
-        } else if sysroot_compatible {
+        } else if client_glibc.is_some() && sysroot_compatible {
             Some(LinkMode::ClientVirtualSysroot)
         } else {
             None
         }
-    } else if sysroot_compatible {
+    } else if client_glibc.is_some() && sysroot_compatible {
         Some(LinkMode::ClientVirtualSysroot)
     } else if native_compatible {
         Some(LinkMode::WorkerNativeLibc)
@@ -752,21 +773,33 @@ fn select_remote_link_mode(
 
 fn should_prepare_base_sysroot_opt(
     is_proc_macro: bool,
-    client_glibc: GlibcVersion,
+    target_triple: &str,
+    client_glibc: Option<GlibcVersion>,
     caps: Option<ClusterCapabilities>,
     requires_virtual_sysroot: bool,
 ) -> bool {
     match caps {
-        Some(c) => {
-            should_prepare_base_sysroot(is_proc_macro, client_glibc, c, requires_virtual_sysroot)
+        Some(c) => should_prepare_base_sysroot(
+            is_proc_macro,
+            target_triple,
+            client_glibc,
+            c,
+            requires_virtual_sysroot,
+        ),
+        None => {
+            if crate::worker::toolchain::is_darwin_target(target_triple) {
+                !is_proc_macro
+            } else {
+                client_glibc.is_some()
+            }
         }
-        None => true, // Optimistically prepare sysroot on probe_unavailable
     }
 }
 
 fn select_remote_link_mode_opt(
     is_proc_macro: bool,
-    client_glibc: GlibcVersion,
+    target_triple: &str,
+    client_glibc: Option<GlibcVersion>,
     caps: Option<ClusterCapabilities>,
     has_base_sysroot: bool,
     requires_virtual_sysroot: bool,
@@ -774,15 +807,17 @@ fn select_remote_link_mode_opt(
     match caps {
         Some(c) => select_remote_link_mode(
             is_proc_macro,
+            target_triple,
             client_glibc,
             c,
             has_base_sysroot,
             requires_virtual_sysroot,
         ),
         None => {
-            if has_base_sysroot {
+            let is_darwin = crate::worker::toolchain::is_darwin_target(target_triple);
+            if has_base_sysroot && (is_darwin || client_glibc.is_some()) && (!is_darwin || !is_proc_macro) {
                 Some(LinkMode::ClientVirtualSysroot)
-            } else if !requires_virtual_sysroot {
+            } else if !is_darwin && !requires_virtual_sysroot && client_glibc.is_some() {
                 Some(LinkMode::WorkerNativeLibc)
             } else {
                 None
@@ -2101,10 +2136,10 @@ async fn run_wrap_traced(
     let (base_sysroot_meta, selected_link_mode) = if is_remote_link
         && let Some(dc) = daemon
     {
-        let cg = client_glibc.expect("is_native_linux_glibc_link_eligible guarantees client_glibc");
         let sysroot_meta = if should_prepare_base_sysroot_opt(
             classified.is_proc_macro_crate,
-            cg,
+            &target_triple,
+            client_glibc,
             daemon_caps,
             needs_external_sysroot,
         ) {
@@ -2144,7 +2179,8 @@ async fn run_wrap_traced(
         };
         let selected = select_remote_link_mode_opt(
             classified.is_proc_macro_crate,
-            cg,
+            &target_triple,
+            client_glibc,
             daemon_caps,
             sysroot_meta.is_some(),
             needs_external_sysroot,
@@ -7397,12 +7433,10 @@ async fn try_remote_execute(
     );
 
     if is_remote_link {
-        let client_glibc = req
-            .client_glibc
-            .expect("is_native_linux_glibc_link_eligible guarantees client_glibc");
         base_data = if should_prepare_base_sysroot(
             is_proc_macro_crate,
-            client_glibc,
+            &req.target_triple,
+            req.client_glibc,
             caps,
             needs_external_sysroot,
         ) {
@@ -7452,7 +7486,8 @@ async fn try_remote_execute(
         };
         let Some(selected) = select_remote_link_mode(
             is_proc_macro_crate,
-            client_glibc,
+            &req.target_triple,
+            req.client_glibc,
             caps,
             initial_sysroot_bundle.is_some(),
             needs_external_sysroot,
@@ -11101,10 +11136,12 @@ mod tests {
 
     #[test]
     fn select_remote_link_mode_artifact_aware_precedence() {
-        let client_glibc = GlibcVersion {
+        let linux_target = "x86_64-unknown-linux-gnu";
+        let darwin_target = "aarch64-apple-darwin";
+        let client_glibc = Some(GlibcVersion {
             major: 2,
             minor: 35,
-        };
+        });
         let older_or_equal_caps = ClusterCapabilities {
             has_tree_bundle_worker: true,
             supports_crates_io_fetch: false,
@@ -11141,19 +11178,23 @@ mod tests {
             min_native_linking_glibc: Some((2, 31)),
             ..older_or_equal_caps
         };
+        let darwin_lld_caps = ClusterCapabilities {
+            has_darwin_lld_worker: true,
+            ..older_or_equal_caps
+        };
 
         // 1. bin / --test (`is_proc_macro == false`): prefers CLIENT_VIRTUAL_SYSROOT whenever
         //    sysroot_compatible, even if an equal/older-glibc WORKER_NATIVE_LIBC worker exists.
         assert_eq!(
-            select_remote_link_mode(false, client_glibc, older_or_equal_caps, true, false),
+            select_remote_link_mode(false, linux_target, client_glibc, older_or_equal_caps, true, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode(false, client_glibc, newer_worker_caps, true, false),
+            select_remote_link_mode(false, linux_target, client_glibc, newer_worker_caps, true, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode(false, client_glibc, no_native_caps, true, false),
+            select_remote_link_mode(false, linux_target, client_glibc, no_native_caps, true, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
 
@@ -11161,25 +11202,26 @@ mod tests {
         // sysroot is unavailable or lld/bundles are unsupported, iff worker_glibc <= client_glibc
         // AND requires_virtual_sysroot == false.
         assert_eq!(
-            select_remote_link_mode(false, client_glibc, older_or_equal_caps, false, false),
+            select_remote_link_mode(false, linux_target, client_glibc, older_or_equal_caps, false, false),
             Some(LinkMode::WorkerNativeLibc)
         );
         assert_eq!(
-            select_remote_link_mode(false, client_glibc, no_lld_caps, true, false),
+            select_remote_link_mode(false, linux_target, client_glibc, no_lld_caps, true, false),
             Some(LinkMode::WorkerNativeLibc)
         );
         assert_eq!(
-            select_remote_link_mode(false, client_glibc, no_bundle_caps, true, false),
+            select_remote_link_mode(false, linux_target, client_glibc, no_bundle_caps, true, false),
             Some(LinkMode::WorkerNativeLibc)
         );
         // Newer worker + no sysroot/lld -> None (local fallback).
         assert_eq!(
-            select_remote_link_mode(false, client_glibc, newer_worker_caps, false, false),
+            select_remote_link_mode(false, linux_target, client_glibc, newer_worker_caps, false, false),
             None
         );
         assert_eq!(
             select_remote_link_mode(
                 false,
+                linux_target,
                 client_glibc,
                 ClusterCapabilities {
                     has_sysroot_lld_worker: false,
@@ -11195,41 +11237,42 @@ mod tests {
         //    min_native_linking_glibc <= client_glibc, even if sysroot_lld + base_sysroot exist
         //    (when requires_virtual_sysroot == false).
         assert_eq!(
-            select_remote_link_mode(true, client_glibc, older_or_equal_caps, true, false),
+            select_remote_link_mode(true, linux_target, client_glibc, older_or_equal_caps, true, false),
             Some(LinkMode::WorkerNativeLibc)
         );
         assert_eq!(
-            select_remote_link_mode(true, client_glibc, older_or_equal_caps, false, false),
+            select_remote_link_mode(true, linux_target, client_glibc, older_or_equal_caps, false, false),
             Some(LinkMode::WorkerNativeLibc)
         );
         assert_eq!(
-            select_remote_link_mode(true, client_glibc, no_lld_caps, false, false),
+            select_remote_link_mode(true, linux_target, client_glibc, no_lld_caps, false, false),
             Some(LinkMode::WorkerNativeLibc)
         );
 
         // proc-macro falls back to CLIENT_VIRTUAL_SYSROOT when only newer-glibc workers exist
         // (or no native-linking workers exist) and sysroot_compatible is true.
         assert_eq!(
-            select_remote_link_mode(true, client_glibc, newer_worker_caps, true, false),
+            select_remote_link_mode(true, linux_target, client_glibc, newer_worker_caps, true, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode(true, client_glibc, no_native_caps, true, false),
+            select_remote_link_mode(true, linux_target, client_glibc, no_native_caps, true, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
 
         // proc-macro returns None when neither native_compatible nor sysroot_compatible holds.
         assert_eq!(
-            select_remote_link_mode(true, client_glibc, newer_worker_caps, false, false),
+            select_remote_link_mode(true, linux_target, client_glibc, newer_worker_caps, false, false),
             None
         );
         assert_eq!(
-            select_remote_link_mode(true, client_glibc, no_native_caps, false, false),
+            select_remote_link_mode(true, linux_target, client_glibc, no_native_caps, false, false),
             None
         );
         assert_eq!(
             select_remote_link_mode(
                 true,
+                linux_target,
                 client_glibc,
                 ClusterCapabilities {
                     has_sysroot_lld_worker: false,
@@ -11241,71 +11284,71 @@ mod tests {
             None
         );
         assert_eq!(
-            select_remote_link_mode(true, client_glibc, ClusterCapabilities::default(), true, false),
+            select_remote_link_mode(true, linux_target, client_glibc, ClusterCapabilities::default(), true, false),
             None
         );
 
         // Native-linking worker with unknown glibc (`min_native_linking_glibc: None`) is treated as
         // incompatible for native linking and falls back to ClientVirtualSysroot / None.
         assert_eq!(
-            select_remote_link_mode(true, client_glibc, unknown_native_glibc_caps, true, false),
+            select_remote_link_mode(true, linux_target, client_glibc, unknown_native_glibc_caps, true, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode(true, client_glibc, unknown_native_glibc_caps, false, false),
+            select_remote_link_mode(true, linux_target, client_glibc, unknown_native_glibc_caps, false, false),
             None
         );
         assert_eq!(
-            select_remote_link_mode(false, client_glibc, unknown_native_glibc_caps, true, false),
+            select_remote_link_mode(false, linux_target, client_glibc, unknown_native_glibc_caps, true, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode(false, client_glibc, unknown_native_glibc_caps, false, false),
+            select_remote_link_mode(false, linux_target, client_glibc, unknown_native_glibc_caps, false, false),
             None
         );
 
         // Strictly older worker glibc (2.31 < 2.35): proc-macro picks WorkerNativeLibc, bin picks ClientVirtualSysroot.
         assert_eq!(
-            select_remote_link_mode(true, client_glibc, strictly_older_worker_caps, true, false),
+            select_remote_link_mode(true, linux_target, client_glibc, strictly_older_worker_caps, true, false),
             Some(LinkMode::WorkerNativeLibc)
         );
         assert_eq!(
-            select_remote_link_mode(false, client_glibc, strictly_older_worker_caps, true, false),
+            select_remote_link_mode(false, linux_target, client_glibc, strictly_older_worker_caps, true, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
 
         // 3. When requires_virtual_sysroot == true, NEVER selects WorkerNativeLibc for either
         //    bin/--test or proc-macro!
         assert_eq!(
-            select_remote_link_mode(false, client_glibc, older_or_equal_caps, true, true),
+            select_remote_link_mode(false, linux_target, client_glibc, older_or_equal_caps, true, true),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode(false, client_glibc, older_or_equal_caps, false, true),
+            select_remote_link_mode(false, linux_target, client_glibc, older_or_equal_caps, false, true),
             None
         );
         assert_eq!(
-            select_remote_link_mode(false, client_glibc, no_lld_caps, true, true),
+            select_remote_link_mode(false, linux_target, client_glibc, no_lld_caps, true, true),
             None
         );
         assert_eq!(
-            select_remote_link_mode(false, client_glibc, no_bundle_caps, true, true),
+            select_remote_link_mode(false, linux_target, client_glibc, no_bundle_caps, true, true),
             None
         );
         assert_eq!(
-            select_remote_link_mode(true, client_glibc, older_or_equal_caps, true, true),
+            select_remote_link_mode(true, linux_target, client_glibc, older_or_equal_caps, true, true),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode(true, client_glibc, older_or_equal_caps, false, true),
+            select_remote_link_mode(true, linux_target, client_glibc, older_or_equal_caps, false, true),
             None
         );
         assert_eq!(
-            select_remote_link_mode(true, client_glibc, strictly_older_worker_caps, true, true),
+            select_remote_link_mode(true, linux_target, client_glibc, strictly_older_worker_caps, true, true),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode(true, client_glibc, no_lld_caps, true, true),
+            select_remote_link_mode(true, linux_target, client_glibc, no_lld_caps, true, true),
             None
         );
 
@@ -11314,66 +11357,77 @@ mod tests {
         //    or when sysroot_lld/tree_bundles are missing.
         assert!(should_prepare_base_sysroot(
             false,
+            linux_target,
             client_glibc,
             older_or_equal_caps,
             false
         ));
         assert!(should_prepare_base_sysroot(
             false,
+            linux_target,
             client_glibc,
             newer_worker_caps,
             false
         ));
         assert!(!should_prepare_base_sysroot(
             false,
+            linux_target,
             client_glibc,
             no_lld_caps,
             false
         ));
         assert!(!should_prepare_base_sysroot(
             false,
+            linux_target,
             client_glibc,
             no_bundle_caps,
             false
         ));
         assert!(!should_prepare_base_sysroot(
             true,
+            linux_target,
             client_glibc,
             older_or_equal_caps,
             false
         ));
         assert!(should_prepare_base_sysroot(
             true,
+            linux_target,
             client_glibc,
             older_or_equal_caps,
             true
         ));
         assert!(!should_prepare_base_sysroot(
             true,
+            linux_target,
             client_glibc,
             no_lld_caps,
             true
         ));
         assert!(!should_prepare_base_sysroot(
             false,
+            linux_target,
             client_glibc,
             no_bundle_caps,
             true
         ));
         assert!(should_prepare_base_sysroot(
             true,
+            linux_target,
             client_glibc,
             newer_worker_caps,
             false
         ));
         assert!(should_prepare_base_sysroot(
             true,
+            linux_target,
             client_glibc,
             no_native_caps,
             false
         ));
         assert!(!should_prepare_base_sysroot(
             true,
+            linux_target,
             client_glibc,
             ClusterCapabilities {
                 has_sysroot_lld_worker: false,
@@ -11381,37 +11435,90 @@ mod tests {
             },
             false,
         ));
+
+        // 5. Darwin target with client_glibc = None: uses has_darwin_lld_worker, rejects proc-macro,
+        //    and Linux target fails closed when client_glibc = None.
+        assert!(!should_prepare_base_sysroot(
+            false,
+            darwin_target,
+            None,
+            older_or_equal_caps,
+            false
+        ));
+        assert!(should_prepare_base_sysroot(
+            false,
+            darwin_target,
+            None,
+            darwin_lld_caps,
+            false
+        ));
+        assert!(!should_prepare_base_sysroot(
+            true,
+            darwin_target,
+            None,
+            darwin_lld_caps,
+            true
+        ));
+        assert_eq!(
+            select_remote_link_mode(false, darwin_target, None, darwin_lld_caps, true, false),
+            Some(LinkMode::ClientVirtualSysroot)
+        );
+        assert_eq!(
+            select_remote_link_mode(false, darwin_target, None, older_or_equal_caps, true, false),
+            None
+        );
+        assert_eq!(
+            select_remote_link_mode(true, darwin_target, None, darwin_lld_caps, true, false),
+            None
+        );
+        assert!(!should_prepare_base_sysroot(
+            false,
+            linux_target,
+            None,
+            older_or_equal_caps,
+            false
+        ));
+        assert_eq!(
+            select_remote_link_mode(false, linux_target, None, older_or_equal_caps, true, false),
+            None
+        );
     }
 
     #[test]
     fn select_remote_link_mode_opt_optimistic_on_unknown_and_respects_external_sysroot() {
-        let client_glibc = GlibcVersion {
+        let linux_target = "x86_64-unknown-linux-gnu";
+        let darwin_target = "aarch64-apple-darwin";
+        let client_glibc = Some(GlibcVersion {
             major: 2,
             minor: 35,
-        };
+        });
 
         // Unknown capabilities (None) optimistically prepare base sysroot regardless of
         // is_proc_macro or requires_virtual_sysroot.
         assert!(should_prepare_base_sysroot_opt(
             false,
+            linux_target,
             client_glibc,
             None,
             false
         ));
         assert!(should_prepare_base_sysroot_opt(
             false,
+            linux_target,
             client_glibc,
             None,
             true
         ));
         assert!(should_prepare_base_sysroot_opt(
             true,
+            linux_target,
             client_glibc,
             None,
             false
         ));
         assert!(should_prepare_base_sysroot_opt(
             true,
+            linux_target,
             client_glibc,
             None,
             true
@@ -11421,31 +11528,59 @@ mod tests {
         // WorkerNativeLibc when base sysroot is missing and !requires_virtual_sysroot;
         // None when base sysroot is missing and requires_virtual_sysroot.
         assert_eq!(
-            select_remote_link_mode_opt(false, client_glibc, None, true, false),
+            select_remote_link_mode_opt(false, linux_target, client_glibc, None, true, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode_opt(false, client_glibc, None, true, true),
+            select_remote_link_mode_opt(false, linux_target, client_glibc, None, true, true),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode_opt(true, client_glibc, None, true, false),
+            select_remote_link_mode_opt(true, linux_target, client_glibc, None, true, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode_opt(false, client_glibc, None, false, false),
+            select_remote_link_mode_opt(false, linux_target, client_glibc, None, false, false),
             Some(LinkMode::WorkerNativeLibc)
         );
         assert_eq!(
-            select_remote_link_mode_opt(true, client_glibc, None, false, false),
+            select_remote_link_mode_opt(true, linux_target, client_glibc, None, false, false),
             Some(LinkMode::WorkerNativeLibc)
         );
         assert_eq!(
-            select_remote_link_mode_opt(false, client_glibc, None, false, true),
+            select_remote_link_mode_opt(false, linux_target, client_glibc, None, false, true),
             None
         );
         assert_eq!(
-            select_remote_link_mode_opt(true, client_glibc, None, false, true),
+            select_remote_link_mode_opt(true, linux_target, client_glibc, None, false, true),
+            None
+        );
+
+        // Darwin with unknown capabilities (None): prepares non-proc-macro sysroot, never selects WorkerNativeLibc.
+        assert!(should_prepare_base_sysroot_opt(
+            false,
+            darwin_target,
+            None,
+            None,
+            false
+        ));
+        assert!(!should_prepare_base_sysroot_opt(
+            true,
+            darwin_target,
+            None,
+            None,
+            false
+        ));
+        assert_eq!(
+            select_remote_link_mode_opt(false, darwin_target, None, None, true, false),
+            Some(LinkMode::ClientVirtualSysroot)
+        );
+        assert_eq!(
+            select_remote_link_mode_opt(false, darwin_target, None, None, false, false),
+            None
+        );
+        assert_eq!(
+            select_remote_link_mode_opt(true, darwin_target, None, None, true, false),
             None
         );
 
@@ -11453,12 +11588,13 @@ mod tests {
         let empty_caps = ClusterCapabilities::default();
         assert!(!should_prepare_base_sysroot_opt(
             false,
+            linux_target,
             client_glibc,
             Some(empty_caps),
             false
         ));
         assert_eq!(
-            select_remote_link_mode_opt(false, client_glibc, Some(empty_caps), true, false),
+            select_remote_link_mode_opt(false, linux_target, client_glibc, Some(empty_caps), true, false),
             None
         );
     }

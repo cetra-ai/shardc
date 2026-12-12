@@ -4452,6 +4452,7 @@ async fn run_assigned_job(
                         crate::worker::executor::SysrootLldConfig {
                             lld_bin,
                             driver_bin,
+                            target_triple: req.target_triple.clone(),
                         }
                     })
                 } else {
