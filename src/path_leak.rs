@@ -94,9 +94,11 @@ fn push_unique(list: &mut Vec<Vec<u8>>, item: Vec<u8>) {
     }
 }
 
-/// Scans an in-memory ELF binary/object/dylib or Unix `ar` `.rlib` archive for
-/// canonical-path needles in allocated `.rodata*` / `.data*` / `.data.rel.ro*` sections.
-/// Non-ELF/non-ar bytes or malformed headers safely return `CanonicalPathLeaks::default()`.
+/// Scans an in-memory ELF binary/object/dylib, Mach-O 64-bit (`MH_MAGIC_64` / `MH_CIGAM_64`)
+/// binary/object/dylib, or Unix GNU/BSD `ar` `.rlib` archive for canonical-path needles in
+/// allocated data/const sections (`.rodata*` / `.data*` / `.data.rel.ro*` for ELF;
+/// `__TEXT,{__cstring,__const}`, `__DATA_CONST,__const`, `__DATA,{__const,__data}` for Mach-O 64-bit).
+/// Non-ELF/non-Mach-O/non-ar bytes or malformed headers safely return `CanonicalPathLeaks::default()`.
 pub fn scan_bytes_for_canonical_path_leaks(
     data: &[u8],
     needles: &PathLeakNeedles,
@@ -104,10 +106,10 @@ pub fn scan_bytes_for_canonical_path_leaks(
     scan_reader(&data, needles)
 }
 
-/// Scans an already-opened regular file (ELF or Unix `ar` `.rlib`) using bounded
-/// positioned reads (`FileExt::read_at` / chunked 64 KiB buffer with `max_needle_len - 1`
-/// overlap; never loads whole binaries or sections into RAM).
-/// Non-ELF/non-ar files, I/O errors, or malformed headers safely return partial/no-leak
+/// Scans an already-opened regular file (ELF, Mach-O 64-bit `MH_MAGIC_64` / `MH_CIGAM_64`,
+/// or Unix GNU/BSD `ar` `.rlib` archive) using bounded positioned reads (`FileExt::read_at` /
+/// chunked 64 KiB buffer with `max_needle_len - 1` overlap; never loads whole binaries or sections into RAM).
+/// Non-ELF/non-Mach-O/non-ar files, I/O errors, or malformed headers safely return partial/no-leak
 /// (`CanonicalPathLeaks`) without failing compilation.
 pub fn scan_file_for_canonical_path_leaks(
     file: &File,

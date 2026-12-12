@@ -112,11 +112,15 @@ fn has_darwin_cfg_token(val: &str) -> bool {
         })
 }
 
-fn is_link_arg_codegen_val(val: &str) -> bool {
+fn is_unsupported_shadow_codegen_val(val: &str) -> bool {
     val.starts_with("link-arg=")
         || val.starts_with("link-args=")
         || val.starts_with("link_arg=")
         || val.starts_with("link_args=")
+        || val.starts_with("target-cpu=")
+        || val.starts_with("target_cpu=")
+        || val.starts_with("target-feature=")
+        || val.starts_with("target_feature=")
 }
 
 /// Checks whether a persisted `BuildRecipe` is eligible for Linux shadow compilation.
@@ -148,16 +152,16 @@ pub fn check_recipe_shadow_eligibility(recipe: &BuildRecipe) -> Result<(), &'sta
             }
         } else if arg == "-C" || arg == "--codegen" {
             if let Some(val) = args.get(i + 1)
-                && is_link_arg_codegen_val(val)
+                && is_unsupported_shadow_codegen_val(val)
             {
                 return Err("darwin_specific_cfg_or_link_arg");
             }
         } else if let Some(val) = arg.strip_prefix("-C") {
-            if is_link_arg_codegen_val(val) {
+            if is_unsupported_shadow_codegen_val(val) {
                 return Err("darwin_specific_cfg_or_link_arg");
             }
         } else if let Some(val) = arg.strip_prefix("--codegen=") {
-            if is_link_arg_codegen_val(val) {
+            if is_unsupported_shadow_codegen_val(val) {
                 return Err("darwin_specific_cfg_or_link_arg");
             }
         } else if arg == "-l" || arg.starts_with("-l") {
@@ -346,7 +350,10 @@ fn is_shadow_mapping_usable(
         && mapping.rustc_commit_hash == ctx.rustc_commit_hash
         && mapping.worker_host_triple == ctx.selection.worker_host_triple
         && if require_so {
-            mapping.so.is_some() && mapping.linked_glibc.is_some()
+            mapping.so.is_some()
+                && mapping
+                    .linked_glibc
+                    .is_some_and(|g| g <= ctx.selection.min_native_linking_glibc)
         } else {
             mapping.rlib.is_some() || mapping.rmeta.is_some()
         }
@@ -395,6 +402,58 @@ fn remove_shadow_mapping_and_pairs(
     }
     if let Ok(Some(rmeta_pair)) = dag_store.load_rmeta_pair(macos_digest) {
         let _ = dag_store.remove_shadow_mapping(&rmeta_pair.digest, worker_host_triple);
+    }
+}
+
+fn invalidate_evicted_shadow_mappings(
+    dag_store: &DagStore,
+    worker_host_triple: &str,
+    missing: &[(String, PathBuf)],
+    resolved: &HashMap<String, ShadowMapping>,
+    shadow_digest_to_macos: &HashMap<String, Vec<String>>,
+) {
+    let evicted_set: HashSet<&str> = missing.iter().map(|(d, _)| d.as_str()).collect();
+    for (evicted_digest, _) in missing {
+        if let Some(macos_digests) = shadow_digest_to_macos.get(evicted_digest) {
+            for macos_digest in macos_digests {
+                remove_shadow_mapping_and_pairs(dag_store, macos_digest, worker_host_triple);
+            }
+        }
+    }
+    for (owner_macos, mapping) in resolved {
+        let references_evicted = [&mapping.rlib, &mapping.rmeta, &mapping.so]
+            .into_iter()
+            .flatten()
+            .any(|own| evicted_set.contains(own.digest.as_str()))
+            || mapping
+                .transitive_rlibs
+                .iter()
+                .any(|entry| evicted_set.contains(entry.digest.as_str()));
+        if !references_evicted {
+            continue;
+        }
+        remove_shadow_mapping_and_pairs(dag_store, owner_macos, worker_host_triple);
+        for own in [&mapping.rlib, &mapping.rmeta, &mapping.so]
+            .into_iter()
+            .flatten()
+        {
+            if !own.source_macos_digest.is_empty() {
+                remove_shadow_mapping_and_pairs(
+                    dag_store,
+                    &own.source_macos_digest,
+                    worker_host_triple,
+                );
+            }
+        }
+        for entry in &mapping.transitive_rlibs {
+            if !entry.source_macos_digest.is_empty() {
+                remove_shadow_mapping_and_pairs(
+                    dag_store,
+                    &entry.source_macos_digest,
+                    worker_host_triple,
+                );
+            }
+        }
     }
 }
 
@@ -678,6 +737,9 @@ async fn resolve_shadow_node_inner(
     } else {
         let meta = std::fs::metadata(&recipe.input_rs_abs)
             .map_err(|e| ShadowNodeErr::Fatal(format!("input_rs_metadata_failed: {e}")))?;
+        if meta.len() > ctx.config.client.max_source_bytes {
+            return Err(ShadowNodeErr::Fatal("source_bytes_exceeded".to_string()));
+        }
         let is_executable = (meta.permissions().mode() & 0o111) != 0;
         source_bytes = source_bytes.saturating_add(meta.len());
         let file_digest = DagStore::hash_file(&recipe.input_rs_abs)
@@ -700,14 +762,20 @@ async fn resolve_shadow_node_inner(
     }
 
     if let Some(ref odir_norm) = out_dir_norm {
+        let out_meta = std::fs::symlink_metadata(odir_norm)
+            .map_err(|e| ShadowNodeErr::Fatal(format!("out_dir_metadata_failed: {e}")))?;
+        if out_meta.file_type().is_symlink() {
+            return Err(ShadowNodeErr::Fatal("out_dir_is_symlink".to_string()));
+        }
         let out_exclusions = TreePackExclusions::default();
+        let remaining_budget = ctx.config.client.max_source_bytes.saturating_sub(source_bytes);
         let packed = ctx
             .daemon
             .pack_tree_bundle(
                 odir_norm,
                 &out_exclusions,
                 None,
-                ctx.config.client.max_source_bytes,
+                remaining_budget,
             )
             .await
             .map_err(|e| ShadowNodeErr::Fatal(format!("pack_out_tree_bundle_rpc_failed: {e}")))?
@@ -719,7 +787,7 @@ async fn resolve_shadow_node_inner(
                 .or_insert(TreeBundleSpec {
                     root: odir_norm.clone(),
                     exclusions: out_exclusions,
-                    max_bytes: ctx.config.client.max_source_bytes,
+                    max_bytes: remaining_budget,
                     byte_len: packed.byte_len,
                 });
             input_manifest.push(InputFile {
@@ -816,6 +884,11 @@ async fn resolve_shadow_node_inner(
                     "shadow_compile_failed_exit_{}",
                     result.exit_code
                 )));
+            }
+            if result.embeds_canonical_src_path || result.embeds_canonical_out_path {
+                return Err(ShadowNodeErr::Fatal(
+                    "shadow_canonical_path_leak".to_string(),
+                ));
             }
             let mut rlib: Option<ShadowArtifactEntry> = None;
             let mut rmeta: Option<ShadowArtifactEntry> = None;
@@ -985,6 +1058,14 @@ pub async fn resolve_shadow_proc_macros(
             .map_err(|e| format!("shadow_lock_join_failed: {e}"))?
             .map_err(|e| format!("shadow_lock_acquire_failed: {e}"))?;
 
+        if let Ok(Some(reason)) = ctx
+            .daemon
+            .check_shadow_negative(ctx.coordinator_url, &dylib_digest, worker_host_triple)
+            .await
+        {
+            return Err(reason);
+        }
+
         let mut resolved_mapping: Option<ShadowMapping> = None;
         for attempt in 0..=1 {
             let mut visiting = HashSet::new();
@@ -1004,17 +1085,13 @@ pub async fn resolve_shadow_proc_macros(
                     break;
                 }
                 Err(ShadowNodeErr::MissingStubs(missing)) if attempt == 0 => {
-                    for (evicted_digest, _) in &missing {
-                        if let Some(macos_digests) = shadow_digest_to_macos.get(evicted_digest) {
-                            for macos_digest in macos_digests {
-                                remove_shadow_mapping_and_pairs(
-                                    ctx.dag_store,
-                                    macos_digest,
-                                    worker_host_triple,
-                                );
-                            }
-                        }
-                    }
+                    invalidate_evicted_shadow_mappings(
+                        ctx.dag_store,
+                        worker_host_triple,
+                        &missing,
+                        &resolved,
+                        &shadow_digest_to_macos,
+                    );
                     resolved.clear();
                     shadow_digest_to_macos.clear();
                 }
@@ -1334,7 +1411,7 @@ mod tests {
             );
         }
 
-        // Rejects all link-arg / -l spellings.
+        // Rejects all link-arg / target-cpu / target-feature / -l spellings.
         for bad_link in [
             vec!["-C".to_string(), "link-arg=-Wl,-dead_strip".to_string()],
             vec!["-C".to_string(), "link_args=-framework Cocoa".to_string()],
@@ -1342,6 +1419,10 @@ mod tests {
             vec!["-Clink_args=-bar".to_string()],
             vec!["--codegen".to_string(), "link-args=-baz".to_string()],
             vec!["--codegen=link_arg=-qux".to_string()],
+            vec!["-C".to_string(), "target-cpu=apple-m1".to_string()],
+            vec!["-Ctarget-feature=+neon".to_string()],
+            vec!["--codegen".to_string(), "target_cpu=apple-m1".to_string()],
+            vec!["--codegen=target_feature=+neon".to_string()],
             vec!["-l".to_string(), "framework=Security".to_string()],
             vec!["-lssl".to_string()],
         ] {
@@ -2294,20 +2375,21 @@ mod tests {
             native_libs: Vec::new(),
         };
 
-        // Call 1: fails pre-dispatch eligibility and records negative cache entry once.
+        // Call 1: fails pre-dispatch eligibility and records negative cache entry once
+        // (checks negative cache before and after acquiring the shadow lock).
         let err1 = resolve_shadow_proc_macros(&ctx, &resolved_deps)
             .await
             .unwrap_err();
         assert_eq!(err1, "darwin_specific_cfg_or_link_arg");
-        assert_eq!(check_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(check_calls.load(Ordering::SeqCst), 2);
         assert_eq!(record_calls.load(Ordering::SeqCst), 1);
 
-        // Call 2: hits negative cache immediately without calling RecordShadowNegative (no TTL reset).
+        // Call 2: hits negative cache immediately before lock without calling RecordShadowNegative (no TTL reset).
         let err2 = resolve_shadow_proc_macros(&ctx, &resolved_deps)
             .await
             .unwrap_err();
         assert_eq!(err2, "darwin_specific_cfg_or_link_arg");
-        assert_eq!(check_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(check_calls.load(Ordering::SeqCst), 3);
         assert_eq!(
             record_calls.load(Ordering::SeqCst),
             1,
@@ -2317,5 +2399,163 @@ mod tests {
         proxy_task.abort();
         let _ = shutdown_tx.send(());
         let _ = daemon_task.await;
+    }
+
+    #[test]
+    fn shadow_missing_stubs_invalidates_deep_intermediate_cached_mappings() {
+        let tmp = TempDir::new().unwrap();
+        let dag_store = DagStore::new(tmp.path().join("dag"));
+        let worker_host = "x86_64-unknown-linux-gnu";
+
+        let syn_macos = blake3::hash(b"macos-syn").to_hex().to_string();
+        let quote_macos = blake3::hash(b"macos-quote").to_hex().to_string();
+        let pm2_macos = blake3::hash(b"macos-proc-macro2").to_hex().to_string();
+        let ui_macos = blake3::hash(b"macos-unicode-ident").to_hex().to_string();
+
+        let mk_entry = |filename: &str, seed: &[u8], source_macos: &str| ShadowArtifactEntry {
+            filename: filename.to_string(),
+            digest: blake3::hash(seed).to_hex().to_string(),
+            size_bytes: 128,
+            is_executable: false,
+            artifact_kind: ArtifactKind::Rlib,
+            source_macos_digest: source_macos.to_string(),
+        };
+
+        let ui_entry = mk_entry("libunicode_ident.rlib", b"shadow-ui", &ui_macos);
+        let pm2_entry = mk_entry("libproc_macro2.rlib", b"shadow-pm2", &pm2_macos);
+        let quote_entry = mk_entry("libquote.rlib", b"shadow-quote", &quote_macos);
+        let syn_entry = mk_entry("libsyn.rlib", b"shadow-syn", &syn_macos);
+
+        let mk_mapping =
+            |rlib: ShadowArtifactEntry, transitive_rlibs: Vec<ShadowArtifactEntry>| ShadowMapping {
+                version: SHADOW_MAPPING_VERSION,
+                worker_host_triple: worker_host.to_string(),
+                rustc_release: "1.99.0".to_string(),
+                rustc_commit_hash: "abc123".to_string(),
+                rlib: Some(rlib),
+                rmeta: None,
+                so: None,
+                linked_glibc: None,
+                transitive_rlibs,
+            };
+
+        let ui_mapping = mk_mapping(ui_entry.clone(), vec![]);
+        let pm2_mapping = mk_mapping(pm2_entry.clone(), vec![ui_entry.clone()]);
+        let quote_mapping = mk_mapping(
+            quote_entry.clone(),
+            vec![pm2_entry.clone(), ui_entry.clone()],
+        );
+        let syn_mapping = mk_mapping(
+            syn_entry.clone(),
+            vec![quote_entry.clone(), pm2_entry.clone(), ui_entry.clone()],
+        );
+
+        dag_store
+            .record_shadow_mapping(&ui_macos, worker_host, &ui_mapping)
+            .unwrap();
+        dag_store
+            .record_shadow_mapping(&pm2_macos, worker_host, &pm2_mapping)
+            .unwrap();
+        dag_store
+            .record_shadow_mapping(&quote_macos, worker_host, &quote_mapping)
+            .unwrap();
+        dag_store
+            .record_shadow_mapping(&syn_macos, worker_host, &syn_mapping)
+            .unwrap();
+
+        // Simulate cached syn hit: resolved only holds syn (with transitive_rlibs), while
+        // quote/proc-macro2/unicode-ident were never descended into in this attempt.
+        let mut resolved = HashMap::new();
+        resolved.insert(syn_macos.clone(), syn_mapping.clone());
+        let mut shadow_digest_to_macos = HashMap::new();
+        record_shadow_reverse_index(&mut shadow_digest_to_macos, &syn_macos, &syn_mapping);
+
+        let missing = vec![(ui_entry.digest.clone(), PathBuf::from("libunicode_ident.rlib"))];
+        invalidate_evicted_shadow_mappings(
+            &dag_store,
+            worker_host,
+            &missing,
+            &resolved,
+            &shadow_digest_to_macos,
+        );
+
+        for (label, digest) in [
+            ("syn", &syn_macos),
+            ("quote", &quote_macos),
+            ("proc-macro2", &pm2_macos),
+            ("unicode-ident", &ui_macos),
+        ] {
+            assert!(
+                dag_store
+                    .load_shadow_mapping(digest, worker_host)
+                    .unwrap()
+                    .is_none(),
+                "{label} ShadowMapping should have been invalidated on disk"
+            );
+        }
+    }
+
+    #[test]
+    fn shadow_mapping_usability_rejects_stale_higher_glibc_so() {
+        let tmp = TempDir::new().unwrap();
+        let config = Config::default();
+        let daemon = DaemonClient::for_socket(tmp.path().join("unused.sock"));
+        let dag_store = DagStore::new(tmp.path().join("dag"));
+
+        let selection_2_38 = ShadowHostSelection {
+            worker_host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            min_native_linking_glibc: (2, 38),
+        };
+        let selection_2_35 = ShadowHostSelection {
+            worker_host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            min_native_linking_glibc: (2, 35),
+        };
+        let ctx_2_38 = ShadowResolveContext {
+            config: &config,
+            daemon: &daemon,
+            dag_store: &dag_store,
+            coordinator_url: "http://127.0.0.1:1",
+            selection: &selection_2_38,
+            rustc_release: "1.99.0",
+            rustc_commit_hash: "abc123",
+        };
+        let ctx_2_35 = ShadowResolveContext {
+            config: &config,
+            daemon: &daemon,
+            dag_store: &dag_store,
+            coordinator_url: "http://127.0.0.1:1",
+            selection: &selection_2_35,
+            rustc_release: "1.99.0",
+            rustc_commit_hash: "abc123",
+        };
+
+        let make_so_mapping = |linked_glibc: Option<(u32, u32)>| ShadowMapping {
+            version: SHADOW_MAPPING_VERSION,
+            worker_host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            rustc_release: "1.99.0".to_string(),
+            rustc_commit_hash: "abc123".to_string(),
+            rlib: None,
+            rmeta: None,
+            so: Some(ShadowArtifactEntry {
+                filename: "libpm.so".to_string(),
+                digest: blake3::hash(b"so").to_hex().to_string(),
+                size_bytes: 256,
+                is_executable: true,
+                artifact_kind: ArtifactKind::So,
+                source_macos_digest: blake3::hash(b"dylib").to_hex().to_string(),
+            }),
+            linked_glibc,
+            transitive_rlibs: Vec::new(),
+        };
+
+        let m_2_35 = make_so_mapping(Some((2, 35)));
+        let m_2_38 = make_so_mapping(Some((2, 38)));
+        let m_none = make_so_mapping(None);
+
+        assert!(is_shadow_mapping_usable(&m_2_35, &ctx_2_38, true));
+        assert!(is_shadow_mapping_usable(&m_2_38, &ctx_2_38, true));
+        assert!(is_shadow_mapping_usable(&m_2_35, &ctx_2_35, true));
+        assert!(!is_shadow_mapping_usable(&m_2_38, &ctx_2_35, true));
+        assert!(!is_shadow_mapping_usable(&m_none, &ctx_2_38, true));
     }
 }

@@ -49,7 +49,7 @@ USER 1000:1000
 
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
     | sh -s -- -y --default-toolchain "${RUST_TOOLCHAIN}" --profile minimal --no-modify-path \
-    && for target in ${RUST_EXTRA_TARGETS}; do rustup target add --toolchain "${RUST_TOOLCHAIN}" "${target}"; done \
+    && for target in ${RUST_EXTRA_TARGETS}; do rustup target add --toolchain "${RUST_TOOLCHAIN}" "${target}" || exit 1; done \
     && bwrap --version \
     && rustc -vV \
     && rustup target list --installed \

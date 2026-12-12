@@ -696,7 +696,10 @@ pub fn prune_expired_dag_files(dag_dir: &Path, max_age: Duration) -> usize {
         if !entry.file_type().is_file() {
             continue;
         }
-        if entry.path().extension().and_then(|e| e.to_str()) != Some("json") {
+        if !matches!(
+            entry.path().extension().and_then(|e| e.to_str()),
+            Some("json" | "lock")
+        ) {
             continue;
         }
         let Ok(meta) = entry.metadata() else {

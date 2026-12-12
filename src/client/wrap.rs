@@ -2656,6 +2656,7 @@ async fn run_wrap_traced(
                                                 &dag_store,
                                                 &resolved_deps.direct_dep_entries,
                                                 &dag_native_libs,
+                                                host_build_recipe.as_ref(),
                                                 stream_stdio,
                                             )
                                         {
@@ -2796,6 +2797,7 @@ async fn run_wrap_traced(
                                                         &dag_store,
                                                         &resolved_deps.direct_dep_entries,
                                                         &dag_native_libs,
+                                                        host_build_recipe.as_ref(),
                                                     ) {
                                                         Ok(out) => {
                                                             if let Some(t) = trace.as_mut() {
@@ -2920,6 +2922,7 @@ async fn run_wrap_traced(
                                             &dag_store,
                                             &resolved_deps.direct_dep_entries,
                                             &dag_native_libs,
+                                            host_build_recipe.as_ref(),
                                         ) {
                                             Ok(out) => {
                                                 if let Some(t) = trace.as_mut() {
@@ -2993,6 +2996,7 @@ async fn run_wrap_traced(
                                                 &dag_store,
                                                 &resolved_deps.direct_dep_entries,
                                                 &dag_native_libs,
+                                                host_build_recipe.as_ref(),
                                                 stream_stdio,
                                             )
                                         {
@@ -4113,6 +4117,7 @@ fn promote_speculative_result(
     dag_store: &DagStore,
     direct_dep_entries: &[DepEntry],
     dag_native_libs: &[NativeLibSpec],
+    host_build_recipe: Option<&BuildRecipe>,
 ) -> anyhow::Result<WrapOutput> {
     let staging_path = res.staging_dir.path().to_path_buf();
     let emit_bytes = emit_root.as_os_str().as_encoded_bytes();
@@ -4137,6 +4142,7 @@ fn promote_speculative_result(
 
     if res.exit_code == 0 {
         let mut emitted = Vec::new();
+        let mut recipe_targets = Vec::new();
         for entry in walkdir::WalkDir::new(&staging_path).follow_links(false) {
             let entry = entry?;
             if !entry.file_type().is_file() {
@@ -4160,34 +4166,57 @@ fn promote_speculative_result(
                 tmp.persist(&dest).map_err(|e| e.error)?;
             } else {
                 let kind = ArtifactKind::from_path(rel_path);
-                let digest = if matches!(kind, ArtifactKind::Rmeta | ArtifactKind::Rlib) {
+                let hash_for_dag = matches!(kind, ArtifactKind::Rmeta | ArtifactKind::Rlib);
+                let hash_for_recipe = host_build_recipe.is_some()
+                    && matches!(
+                        kind,
+                        ArtifactKind::Rmeta | ArtifactKind::Rlib | ArtifactKind::Dylib
+                    );
+                let digest = if hash_for_dag || hash_for_recipe {
                     DagStore::hash_file(entry.path()).ok()
                 } else {
                     None
                 };
                 fs::rename(entry.path(), &dest)?;
                 if let Some(d) = digest {
-                    if let Err(err) = dag_store.record(&d, direct_dep_entries) {
-                        tracing::warn!(
-                            error = %err,
-                            output = %rel_path.display(),
-                            digest = %d,
-                            "failed to record speculative local DAG entry"
-                        );
+                    if hash_for_dag {
+                        if let Err(err) = dag_store.record(&d, direct_dep_entries) {
+                            tracing::warn!(
+                                error = %err,
+                                output = %rel_path.display(),
+                                digest = %d,
+                                "failed to record speculative local DAG entry"
+                            );
+                        }
+                        if let Err(err) = dag_store.record_native_libs(&d, dag_native_libs) {
+                            tracing::warn!(
+                                error = %err,
+                                output = %rel_path.display(),
+                                digest = %d,
+                                "failed to record speculative local DAG native_libs"
+                            );
+                        }
+                        emitted.push((rel_path.to_path_buf(), kind, d.clone()));
                     }
-                    if let Err(err) = dag_store.record_native_libs(&d, dag_native_libs) {
-                        tracing::warn!(
-                            error = %err,
-                            output = %rel_path.display(),
-                            digest = %d,
-                            "failed to record speculative local DAG native_libs"
-                        );
+                    if hash_for_recipe {
+                        recipe_targets.push((rel_path.to_path_buf(), d));
                     }
-                    emitted.push((rel_path.to_path_buf(), kind, d));
                 }
             }
         }
         record_emitted_rmeta_pairs(dag_store, &emitted);
+        if let Some(recipe) = host_build_recipe {
+            for (rel_path, digest) in &recipe_targets {
+                if let Err(err) = dag_store.record_build_recipe(digest, recipe) {
+                    tracing::warn!(
+                        error = %err,
+                        output = %rel_path.display(),
+                        %digest,
+                        "failed to record speculative local host BuildRecipe"
+                    );
+                }
+            }
+        }
     }
 
     drop(res.staging_dir);
@@ -4536,6 +4565,7 @@ fn handle_pipelined_metadata(
     dag_store: &DagStore,
     direct_dep_entries: &[DepEntry],
     dag_native_libs: &[NativeLibSpec],
+    host_build_recipe: Option<&BuildRecipe>,
     stream_stdio: bool,
 ) -> Option<EmittedPipelinedMetadata> {
     let rel_path = validate_output_rel_path(&delivery.rel_path).ok()?;
@@ -4588,6 +4618,16 @@ fn handle_pipelined_metadata(
             output = %rel_path.display(),
             digest = %delivery.digest,
             "failed to record pipelined remote DAG native_libs"
+        );
+    }
+    if let Some(recipe) = host_build_recipe
+        && let Err(err) = dag_store.record_build_recipe(&delivery.digest, recipe)
+    {
+        tracing::warn!(
+            error = %err,
+            output = %rel_path.display(),
+            digest = %delivery.digest,
+            "failed to record pipelined remote host BuildRecipe"
         );
     }
 
@@ -13545,5 +13585,75 @@ mod tests {
         let t = trace.unwrap();
         assert_eq!(t.outcome(), "local_fallback");
         assert_eq!(t.fallback_reason(), Some("shadow_proc_macro_cas_evicted"));
+    }
+
+    #[test]
+    fn promote_speculative_result_records_host_build_recipe() {
+        let tmp = TempDir::new().unwrap();
+        let dag_dir = tmp.path().join("dag");
+        let dag_store = DagStore::new(dag_dir.clone());
+        let emit_root = tmp.path().join("emit");
+        let staging_dir = tempfile::TempDir::new().unwrap();
+
+        let rlib_path = staging_dir.path().join("libfoo.rlib");
+        fs::write(&rlib_path, b"fake-rlib-bytes").unwrap();
+        let rlib_digest = DagStore::hash_file(&rlib_path).unwrap();
+
+        let recipe = BuildRecipe {
+            version: BUILD_RECIPE_VERSION,
+            crate_name: "foo".to_string(),
+            is_proc_macro: false,
+            host_triple: "aarch64-apple-darwin".to_string(),
+            target_triple: "aarch64-apple-darwin".to_string(),
+            rustc_release: "1.99.0".to_string(),
+            rustc_commit_hash: "abc123".to_string(),
+            rustc_commit_date: "2026-10-01".to_string(),
+            llvm_version: "22.1".to_string(),
+            normalized_args: vec![
+                "--crate-name".to_string(),
+                "foo".to_string(),
+                "/__shardc__/src/lib.rs".to_string(),
+            ],
+            input_rs_abs: tmp.path().join("src/lib.rs"),
+            input_rs_arg_idx: 2,
+            input_rs_is_relative: false,
+            manifest_dir: Some(tmp.path().to_path_buf()),
+            cwd: tmp.path().to_path_buf(),
+            out_dir_env: None,
+            normalized_env: Vec::new(),
+            direct_externs: Vec::new(),
+            cli_native_libs: Vec::new(),
+            has_untracked_externs: false,
+            has_native_search_dirs: false,
+        };
+
+        let spec_res = SpeculativeCompileResult {
+            staging_dir,
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr_raw: Vec::new(),
+            duration_ms: 12,
+        };
+        let out = promote_speculative_result(
+            spec_res,
+            &emit_root,
+            &dag_store,
+            &[],
+            &[],
+            Some(&recipe),
+        )
+        .unwrap();
+
+        assert_eq!(out.exit_code, 0);
+        assert!(emit_root.join("libfoo.rlib").is_file());
+        let recipe_file = dag_dir
+            .join(&rlib_digest[0..2])
+            .join(&rlib_digest[2..4])
+            .join(format!("{rlib_digest}.recipe.json"));
+        assert!(recipe_file.is_file());
+        assert_eq!(
+            dag_store.load_build_recipe(&rlib_digest).unwrap().as_ref(),
+            Some(&recipe)
+        );
     }
 }
