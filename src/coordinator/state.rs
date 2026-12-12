@@ -549,8 +549,21 @@ struct WorkerSessionEntry {
     cas_advertise_url: Option<String>,
     direct_fetch_hmac_secret: Option<DirectFetchSecret>,
     last_heartbeat: Instant,
+    draining: bool,
+    connected_at_unix_secs: u64,
+    idle_since_unix_secs: Option<u64>,
     tx: mpsc::Sender<Result<CoordinatorToWorker, Status>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
+}
+
+fn mark_worker_busy_locked(worker: &mut WorkerSessionEntry) {
+    worker.idle_since_unix_secs = None;
+}
+
+fn refresh_worker_idle_locked(worker: &mut WorkerSessionEntry, now_secs: u64) {
+    if worker.active_jobs.is_empty() && worker.active_bitcode_tasks.is_empty() {
+        worker.idle_since_unix_secs = Some(now_secs);
+    }
 }
 
 fn worker_active_load(w: &WorkerSessionEntry) -> usize {
@@ -839,6 +852,7 @@ struct RegistryInner {
     auto_install_history: HashMap<(String, String, String, bool), Instant>,
     wait_queue: BTreeMap<u64, QueuedWaiter>,
     next_waiter_seq: u64,
+    last_cluster_activity_unix_secs: u64,
 }
 
 #[derive(Debug, Default)]
@@ -887,12 +901,48 @@ impl Drop for WorkerDigestLease {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminWorkerSnapshot {
+    pub worker_id: String,
+    pub pool: String,
+    pub cpu_cores: u32,
+    pub max_concurrent_jobs: u32,
+    pub active_jobs: u32,
+    pub active_bitcode_tasks: u32,
+    pub occupied_slots: u32,
+    pub draining: bool,
+    pub connected_at_unix_secs: u64,
+    pub idle_since_unix_secs: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AdminWorkersSnapshot {
+    pub workers: Vec<AdminWorkerSnapshot>,
+    pub wait_queue_depth: u64,
+    pub dispatchable_wait_queue_depth: u64,
+    pub ready_occupied_slots: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct DrainWorkerOutcome {
+    pub found: bool,
+    pub draining: bool,
+    pub active_jobs: u32,
+    pub active_bitcode_tasks: u32,
+    pub worker_tx: Option<mpsc::Sender<Result<CoordinatorToWorker, Status>>>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CoordinatorMetricsSnapshot {
     pub workers_connected: usize,
+    pub workers_draining: usize,
     pub cluster_cores: u32,
     pub active_jobs: usize,
     pub wait_queue_depth: usize,
+    pub cluster_idle_seconds: u64,
+    /// pool -> (ready_count, draining_count)
+    pub pool_workers: std::collections::BTreeMap<String, (usize, usize)>,
+    pub pool_wait_queue_depth: std::collections::BTreeMap<String, usize>,
     pub cas_bytes: u64,
     pub cas_blobs: u64,
     pub tenant_active_jobs: HashMap<String, usize>,
@@ -924,6 +974,7 @@ pub struct CoordinatorState {
     action_cache_hits: AtomicU64,
     action_cache_misses: AtomicU64,
     next_session_id: AtomicU64,
+    started_at_unix_secs: u64,
 }
 
 fn build_crates_io_fetcher(config: &CoordinatorConfig) -> Option<Arc<CratesIoFetcher>> {
@@ -1122,6 +1173,7 @@ impl CoordinatorState {
             action_cache_hits: AtomicU64::new(0),
             action_cache_misses: AtomicU64::new(0),
             next_session_id: AtomicU64::new(1),
+            started_at_unix_secs: current_unix_secs(),
         })
     }
 
@@ -1552,6 +1604,7 @@ impl CoordinatorState {
             inner
                 .auto_install_history
                 .retain(|(wid, _, _, _), _| wid != &reg.worker_id);
+            let connected_at_unix_secs = current_unix_secs();
             let new_entry = WorkerSessionEntry {
                 worker_id: reg.worker_id.clone(),
                 session_id,
@@ -1577,6 +1630,9 @@ impl CoordinatorState {
                 cas_advertise_url,
                 direct_fetch_hmac_secret,
                 last_heartbeat: Instant::now(),
+                draining: false,
+                connected_at_unix_secs,
+                idle_since_unix_secs: Some(connected_at_unix_secs),
                 tx,
                 shutdown_tx: Some(shutdown_tx),
             };
@@ -1985,7 +2041,7 @@ impl CoordinatorState {
             })
             .filter(|w| {
                 has_matching_worker = true;
-                worker_active_load(w) < w.max_concurrent_jobs as usize
+                !w.draining && worker_active_load(w) < w.max_concurrent_jobs as usize
             })
             .collect();
 
@@ -2005,7 +2061,7 @@ impl CoordinatorState {
                     .retain(|_, ts| now.saturating_duration_since(*ts) < AUTO_INSTALL_COOLDOWN);
                 let effective_min_glibc = req.min_worker_glibc.as_ref().or(req.client_glibc.as_ref());
                 for w in workers.values() {
-                    if !w.auto_install_toolchains || !worker_matches_access(w, access) {
+                    if w.draining || !w.auto_install_toolchains || !worker_matches_access(w, access) {
                         continue;
                     }
                     if requires_tree_bundles && !w.supports_tree_bundles {
@@ -2236,6 +2292,7 @@ impl CoordinatorState {
                 None,
             );
         worker.active_jobs.insert(job_id.clone());
+        mark_worker_busy_locked(worker);
         let worker_id = worker.worker_id.clone();
         let speed_score = effective_worker_speed(worker.last_speed_score);
         let session_id = worker.session_id;
@@ -2323,7 +2380,7 @@ impl CoordinatorState {
             })
             .filter(|w| {
                 has_matching_worker = true;
-                worker_active_load(w) < w.max_concurrent_jobs as usize
+                !w.draining && worker_active_load(w) < w.max_concurrent_jobs as usize
             })
             .collect();
 
@@ -2405,6 +2462,7 @@ impl CoordinatorState {
             .clone()
             .expect("chosen worker matched worker_supports_c_job");
         worker.active_jobs.insert(job_id.clone());
+        mark_worker_busy_locked(worker);
         let worker_id = worker.worker_id.clone();
         let session_id = worker.session_id;
         let owner_token_id = worker.owner_token_id.clone();
@@ -2480,7 +2538,8 @@ impl CoordinatorState {
             .workers
             .values()
             .filter(|w| {
-                worker_matches_access(w, access)
+                !w.draining
+                    && worker_matches_access(w, access)
                     && matches_requirements(
                         w,
                         req,
@@ -2526,6 +2585,7 @@ impl CoordinatorState {
             let (event_tx, event_rx) = mpsc::unbounded_channel();
             let worker = inner.workers.get_mut(&wid).expect("chosen worker exists");
             worker.active_jobs.insert(job_id.clone());
+            mark_worker_busy_locked(worker);
             let worker_id = worker.worker_id.clone();
             let session_id = worker.session_id;
             let owner_token_id = worker.owner_token_id.clone();
@@ -2618,7 +2678,8 @@ impl CoordinatorState {
             .workers
             .values()
             .filter(|w| {
-                worker_matches_access(w, access)
+                !w.draining
+                    && worker_matches_access(w, access)
                     && exclude_worker_id.is_none_or(|ex| w.worker_id != ex)
                     && matches_requirements(
                         w,
@@ -2664,6 +2725,7 @@ impl CoordinatorState {
             let (event_tx, event_rx) = mpsc::unbounded_channel();
             let worker = inner.workers.get_mut(&wid).expect("chosen worker exists");
             worker.active_jobs.insert(job_id.clone());
+            mark_worker_busy_locked(worker);
             let worker_id = worker.worker_id.clone();
             let session_id = worker.session_id;
             let owner_token_id = worker.owner_token_id.clone();
@@ -2749,7 +2811,8 @@ impl CoordinatorState {
             .workers
             .values()
             .filter(|w| {
-                worker_matches_access(w, access)
+                !w.draining
+                    && worker_matches_access(w, access)
                     && worker_matches_spec(
                         w,
                         &req.rustc_release,
@@ -2772,7 +2835,8 @@ impl CoordinatorState {
                     && w.max_concurrent_jobs > 0
                     && worker_active_load(w) < w.max_concurrent_jobs as usize
                     && inner.workers.values().any(|other| {
-                        other.worker_id != w.worker_id
+                        !other.draining
+                            && other.worker_id != w.worker_id
                             && worker_matches_access(other, access)
                             && other.cpu_cores > 0
                             && other.max_concurrent_jobs > 0
@@ -2824,6 +2888,7 @@ impl CoordinatorState {
                 Some(target_arch),
             );
         worker.active_jobs.insert(job_id.clone());
+        mark_worker_busy_locked(worker);
         let worker_id = worker.worker_id.clone();
         let speed_score = effective_worker_speed(worker.last_speed_score);
         let session_id = worker.session_id;
@@ -3014,7 +3079,8 @@ impl CoordinatorState {
             .workers
             .values()
             .filter(|w| {
-                worker_matches_access(w, access)
+                !w.draining
+                    && worker_matches_access(w, access)
                     && w.worker_id != shard0_worker_id
                     && exclude_worker_id != Some(w.worker_id.as_str())
                     && worker_matches_bitcode_cgu(w, commit_hash, llvm_version, target_arch)
@@ -3029,6 +3095,7 @@ impl CoordinatorState {
         let (done_tx, done_rx) = oneshot::channel();
         let worker = inner.workers.get_mut(&chosen_id).expect("chosen worker exists");
         worker.active_bitcode_tasks.insert(task_id.clone());
+        mark_worker_busy_locked(worker);
         let worker_id = worker.worker_id.clone();
         let session_id = worker.session_id;
         let owner_token_id = worker.owner_token_id.clone();
@@ -3066,12 +3133,15 @@ impl CoordinatorState {
             }
             let task = inner.bitcode_tasks.remove(&done.task_id).expect("checked above");
             dec_tenant_active(&mut inner, &task.namespace, 1);
+            let now_secs = current_unix_secs();
             if let Some(worker) = inner.workers.get_mut(&task.worker_id)
                 && worker.session_id == task.session_id
             {
                 worker.active_bitcode_tasks.remove(&done.task_id);
+                refresh_worker_idle_locked(worker, now_secs);
                 worker.last_heartbeat = Instant::now();
             }
+            inner.last_cluster_activity_unix_secs = now_secs;
             wake_eligible_waiters_locked(&mut inner);
             task.done_tx
         };
@@ -3085,14 +3155,17 @@ impl CoordinatorState {
                 return;
             };
             dec_tenant_active(&mut inner, &task.namespace, 1);
+            let now_secs = current_unix_secs();
             let tx = if let Some(worker) = inner.workers.get_mut(&task.worker_id)
                 && worker.session_id == task.session_id
             {
                 worker.active_bitcode_tasks.remove(task_id);
+                refresh_worker_idle_locked(worker, now_secs);
                 Some(worker.tx.clone())
             } else {
                 None
             };
+            inner.last_cluster_activity_unix_secs = now_secs;
             wake_eligible_waiters_locked(&mut inner);
             tx
         };
@@ -3121,6 +3194,7 @@ impl CoordinatorState {
                 .collect();
             let had_tasks = !task_ids.is_empty();
             let mut targets = Vec::new();
+            let now_secs = current_unix_secs();
             for task_id in task_ids {
                 if let Some(task) = inner.bitcode_tasks.remove(&task_id) {
                     dec_tenant_active(&mut inner, &task.namespace, 1);
@@ -3128,9 +3202,13 @@ impl CoordinatorState {
                         && worker.session_id == task.session_id
                     {
                         worker.active_bitcode_tasks.remove(&task_id);
+                        refresh_worker_idle_locked(worker, now_secs);
                         targets.push((task_id, worker.tx.clone()));
                     }
                 }
+            }
+            if had_tasks {
+                inner.last_cluster_activity_unix_secs = now_secs;
             }
             if removed_parent || had_tasks {
                 wake_eligible_waiters_locked(&mut inner);
@@ -3201,13 +3279,16 @@ impl CoordinatorState {
             }
             let job = inner.in_flight_jobs.remove(job_id).expect("checked above");
             dec_tenant_active(&mut inner, &job.namespace, job.reserved_slots);
+            let now_secs = current_unix_secs();
             if let Some(worker) = inner.workers.get_mut(&job.worker_id)
                 && worker.session_id == job.session_id
             {
                 worker.active_jobs.remove(job_id);
                 worker.reserved_extra_slots.remove(job_id);
+                refresh_worker_idle_locked(worker, now_secs);
                 worker.last_heartbeat = Instant::now();
             }
+            inner.last_cluster_activity_unix_secs = now_secs;
             wake_eligible_waiters_locked(&mut inner);
             job.event_tx
         };
@@ -3225,15 +3306,18 @@ impl CoordinatorState {
                 return;
             };
             dec_tenant_active(&mut inner, &job.namespace, job.reserved_slots);
+            let now_secs = current_unix_secs();
             let tx = if let Some(worker) = inner.workers.get_mut(&job.worker_id)
                 && worker.session_id == job.session_id
             {
                 worker.active_jobs.remove(job_id);
                 worker.reserved_extra_slots.remove(job_id);
+                refresh_worker_idle_locked(worker, now_secs);
                 Some(worker.tx.clone())
             } else {
                 None
             };
+            inner.last_cluster_activity_unix_secs = now_secs;
             wake_eligible_waiters_locked(&mut inner);
             tx
         };
@@ -3271,6 +3355,9 @@ impl CoordinatorState {
             let mut total_active_jobs = 0u32;
 
             for w in inner.workers.values() {
+                if w.draining {
+                    continue;
+                }
                 if require_sandboxed && w.sandbox_mode != SANDBOX_MODE_LINUX_NS {
                     continue;
                 }
@@ -3321,7 +3408,11 @@ impl CoordinatorState {
             action_cache_hits: self.cache_hits(),
             action_cache_misses: self.cache_misses(),
             supports_crates_io_fetch: self.crates_io_fetcher.is_some(),
-            advertised_burst_cores: 0,
+            advertised_burst_cores: effective_advertised_burst_cores(
+                self.config.advertised_burst_cores,
+                cluster_cores,
+                None,
+            ),
         })
     }
 
@@ -3458,7 +3549,7 @@ impl CoordinatorState {
                     let inner = self.inner.lock().expect("coordinator state mutex poisoned");
                     let mut map: BTreeMap<GroupKey, GroupAcc> = BTreeMap::new();
                     for w in inner.workers.values() {
-                        if !worker_matches_access(w, &access) {
+                        if w.draining || !worker_matches_access(w, &access) {
                             continue;
                         }
                         let mut canonical_toolchains: Vec<CanonicalToolchainKey> = w
@@ -3644,10 +3735,81 @@ impl CoordinatorState {
                     action_cache_hits,
                     action_cache_misses,
                     supports_crates_io_fetch: self.crates_io_fetcher.is_some(),
-                    advertised_burst_cores: 0,
+                    advertised_burst_cores: effective_advertised_burst_cores(
+                        self.config.advertised_burst_cores,
+                        cluster_cores,
+                        slot_cap,
+                    ),
                 })
             }
         }
+    }
+
+    pub fn list_workers_admin(&self) -> AdminWorkersSnapshot {
+        let inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        let mut workers = Vec::with_capacity(inner.workers.len());
+        let mut ready_occupied_slots = 0u64;
+        for w in inner.workers.values() {
+            let occupied = worker_active_load(w);
+            if !w.draining {
+                ready_occupied_slots = ready_occupied_slots.saturating_add(occupied as u64);
+            }
+            workers.push(AdminWorkerSnapshot {
+                worker_id: w.worker_id.clone(),
+                pool: w.tenant_pool.clone(),
+                cpu_cores: w.cpu_cores,
+                max_concurrent_jobs: w.max_concurrent_jobs,
+                active_jobs: u32::try_from(w.active_jobs.len()).unwrap_or(u32::MAX),
+                active_bitcode_tasks: u32::try_from(w.active_bitcode_tasks.len())
+                    .unwrap_or(u32::MAX),
+                occupied_slots: u32::try_from(occupied).unwrap_or(u32::MAX),
+                draining: w.draining,
+                connected_at_unix_secs: w.connected_at_unix_secs,
+                idle_since_unix_secs: w.idle_since_unix_secs.unwrap_or(0),
+            });
+        }
+        workers.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
+        AdminWorkersSnapshot {
+            workers,
+            wait_queue_depth: inner.wait_queue.len() as u64,
+            dispatchable_wait_queue_depth: compute_dispatchable_wait_queue_depth_locked(&inner)
+                as u64,
+            ready_occupied_slots,
+        }
+    }
+
+    pub fn drain_worker(&self, worker_id: &str) -> DrainWorkerOutcome {
+        let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        let Some(worker) = inner.workers.get_mut(worker_id) else {
+            return DrainWorkerOutcome {
+                found: false,
+                draining: false,
+                active_jobs: 0,
+                active_bitcode_tasks: 0,
+                worker_tx: None,
+            };
+        };
+        worker.draining = true;
+        DrainWorkerOutcome {
+            found: true,
+            draining: true,
+            active_jobs: u32::try_from(worker.active_jobs.len()).unwrap_or(u32::MAX),
+            active_bitcode_tasks: u32::try_from(worker.active_bitcode_tasks.len())
+                .unwrap_or(u32::MAX),
+            worker_tx: Some(worker.tx.clone()),
+        }
+    }
+
+    pub fn mark_worker_draining(&self, worker_id: &str, session_id: u64) -> bool {
+        let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        let Some(worker) = inner.workers.get_mut(worker_id) else {
+            return false;
+        };
+        if worker.session_id != session_id {
+            return false;
+        }
+        worker.draining = true;
+        true
     }
 
     pub fn renew_session_lease(&self, session_id: &str, now: Instant) -> Result<u64, &'static str> {
@@ -4244,24 +4406,66 @@ impl CoordinatorState {
     pub fn metrics_snapshot(&self) -> CoordinatorMetricsSnapshot {
         let (
             workers_connected,
+            workers_draining,
             cluster_cores,
             active_jobs,
             wait_queue_depth,
+            cluster_idle_seconds,
+            pool_workers,
+            pool_wait_queue_depth,
             tenant_active_jobs,
             tenant_queued_jobs,
         ) = {
             let inner = self.inner.lock().expect("coordinator state mutex poisoned");
+            let workers_draining = inner.workers.values().filter(|w| w.draining).count();
             let cluster_cores = inner
                 .workers
                 .values()
+                .filter(|w| !w.draining)
                 .map(|w| w.max_concurrent_jobs)
                 .fold(0u32, u32::saturating_add);
             let active_jobs = inner.in_flight_jobs.len() + inner.bitcode_tasks.len();
+            let cluster_idle_seconds = if !inner.in_flight_jobs.is_empty()
+                || !inner.bitcode_tasks.is_empty()
+                || !inner.wait_queue.is_empty()
+            {
+                0
+            } else {
+                current_unix_secs().saturating_sub(
+                    inner
+                        .last_cluster_activity_unix_secs
+                        .max(self.started_at_unix_secs),
+                )
+            };
+            let mut pool_workers: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+            for w in inner.workers.values() {
+                let entry = pool_workers.entry(w.tenant_pool.clone()).or_default();
+                if w.draining {
+                    entry.1 += 1;
+                } else {
+                    entry.0 += 1;
+                }
+            }
+            let mut pool_wait_queue_depth: BTreeMap<String, usize> = BTreeMap::new();
+            for waiter in inner.wait_queue.values() {
+                let pool = waiter
+                    .access
+                    .allowed_pools
+                    .as_deref()
+                    .and_then(|p| p.first())
+                    .map(String::as_str)
+                    .unwrap_or(crate::config::DEFAULT_TENANT_POOL);
+                *pool_wait_queue_depth.entry(pool.to_string()).or_insert(0) += 1;
+            }
             (
                 inner.workers.len(),
+                workers_draining,
                 cluster_cores,
                 active_jobs,
                 inner.wait_queue.len(),
+                cluster_idle_seconds,
+                pool_workers,
+                pool_wait_queue_depth,
                 inner.tenant_active_jobs.clone(),
                 inner.tenant_queued_waiters.clone(),
             )
@@ -4296,9 +4500,13 @@ impl CoordinatorState {
 
         CoordinatorMetricsSnapshot {
             workers_connected,
+            workers_draining,
             cluster_cores,
             active_jobs,
             wait_queue_depth,
+            cluster_idle_seconds,
+            pool_workers,
+            pool_wait_queue_depth,
             cas_bytes: cas_stats.total_bytes,
             cas_blobs: cas_stats.blob_count,
             tenant_active_jobs,
@@ -4308,6 +4516,48 @@ impl CoordinatorState {
             tenant_usage_totals,
             prewarm_queue_counts,
         }
+    }
+}
+
+fn compute_dispatchable_wait_queue_depth_locked(inner: &RegistryInner) -> usize {
+    let mut queued_by_ns: HashMap<&str, (usize, Option<u32>)> = HashMap::new();
+    for waiter in inner.wait_queue.values() {
+        let entry = queued_by_ns
+            .entry(waiter.access.namespace.as_str())
+            .or_insert((0, waiter.access.max_concurrent_jobs));
+        entry.0 += 1;
+        entry.1 = match (entry.1, waiter.access.max_concurrent_jobs) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+    }
+    let mut dispatchable = 0usize;
+    for (ns, (queued, cap_opt)) in queued_by_ns {
+        let add = match cap_opt {
+            Some(cap) => {
+                let active = inner.tenant_active_jobs.get(ns).copied().unwrap_or(0);
+                let remaining = (cap as usize).saturating_sub(active);
+                queued.min(remaining)
+            }
+            None => queued,
+        };
+        dispatchable = dispatchable.saturating_add(add);
+    }
+    dispatchable
+}
+
+fn effective_advertised_burst_cores(
+    configured: u32,
+    cluster_cores: u32,
+    slot_cap: Option<u32>,
+) -> u32 {
+    if configured == 0 || cluster_cores == 0 {
+        return 0;
+    }
+    match slot_cap {
+        Some(cap) => configured.min(cap),
+        None => configured,
     }
 }
 
@@ -4533,6 +4783,9 @@ fn free_worker_slot_counts(
     workers
         .iter()
         .filter_map(|(id, w)| {
+            if w.draining {
+                return None;
+            }
             let free = (w.max_concurrent_jobs as usize).saturating_sub(worker_active_load(w));
             (free > 0).then(|| (id.clone(), free))
         })
@@ -4756,6 +5009,9 @@ fn drain_worker_orphans_locked(
     job_senders: &mut Vec<mpsc::UnboundedSender<JobEvent>>,
     bitcode_orphans: &mut Vec<OrphanedBitcodeTask>,
 ) {
+    if !old.active_jobs.is_empty() || !old.active_bitcode_tasks.is_empty() {
+        inner.last_cluster_activity_unix_secs = current_unix_secs();
+    }
     let session_id = old.session_id;
     for job_id in old.active_jobs {
         if let Some(existing) = inner.in_flight_jobs.get(&job_id)
@@ -7047,6 +7303,9 @@ mod tests {
                 direct_fetch_hmac_secret: None,
                 supports_conditional_overlapped_upload: false,
                 last_heartbeat: Instant::now(),
+                draining: false,
+                connected_at_unix_secs: 0,
+                idle_since_unix_secs: Some(0),
                 tx,
                 shutdown_tx: Some(sd_tx),
             }
@@ -10358,5 +10617,536 @@ mod tests {
             Some(JobEvent::CCompleted { duration_ms: 12, .. })
         ));
         state.cancel_job_sync(&job_a.job_id, "cleanup");
+    }
+
+    #[tokio::test]
+    async fn drain_worker_excludes_all_dispatch_paths_and_preserves_waiters_and_slot_grants() {
+        let (_dir, state) = test_state();
+
+        let commit = "abcdef1234567890".to_string();
+        let llvm_ver = "21.1".to_string();
+        let tc = ToolchainInfo {
+            rustc_release: "1.99.0-nightly".to_string(),
+            commit_hash: commit.clone(),
+            commit_date: "2026-11-03".to_string(),
+            host_triple: "aarch64-apple-darwin".to_string(),
+            llvm_version: llvm_ver.clone(),
+            target_triples: vec!["aarch64-apple-darwin".to_string()],
+            cgu_sharding_supported: true,
+            supports_sysroot_lld_linking: false,
+            bitcode_sharding_supported: true,
+            llvm_targets: vec!["aarch64".to_string()],
+            parallel_frontend_supported: true,
+            cranelift_supported: false,
+            supports_darwin_lld_linking: false,
+        };
+        let clang = ClangToolchainInfo {
+            clang_version: "19.1.7".to_string(),
+            version_banner: "clang 19.1.7".to_string(),
+            supported_targets: vec!["aarch64-apple-darwin".to_string()],
+            supported_languages: vec!["c".to_string()],
+        };
+
+        let reg = |id: &str, auto_install: bool| {
+            let sid = state.alloc_session_id();
+            let (tx, _rx) = mpsc::channel(16);
+            let (sd_tx, _sd_rx) = oneshot::channel();
+            state.register_worker(
+                sid,
+                WorkerRegister {
+                    worker_id: id.to_string(),
+                    cpu_cores: 4,
+                    max_concurrent_jobs: 4,
+                    toolchains: vec![tc.clone()],
+                    clang: Some(clang.clone()),
+                    auto_install_toolchains: auto_install,
+                    speed_score: 5.0,
+                    ..Default::default()
+                },
+                tx,
+                sd_tx,
+            );
+            sid
+        };
+
+        // 1. Unknown worker drain returns found: false; stale session_id mark_worker_draining returns false.
+        let missing = state.drain_worker("w-missing");
+        assert!(!missing.found);
+        assert!(!missing.draining);
+        assert!(missing.worker_tx.is_none());
+
+        let s1 = reg("w-1", true);
+        let s2 = reg("w-2", false);
+        assert!(!state.mark_worker_draining("w-1", s1 + 999));
+
+        // 2. Start a job on w-1 and a bitcode parent/task on w-1 -> w-2 before draining w-2.
+        let mut req = sharding_request();
+        req.estimated_duration_ms = 100;
+        req.parallel_frontend_threads = 2;
+        let access = state.dispatch_access_for_principal(&AuthPrincipal::Legacy);
+
+        let running_job = match state.try_assign_job_for_waiter_with_access(
+            &req,
+            Some("w-2"),
+            None,
+            true,
+            &access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned on w-1, got {other:?}"),
+        };
+        assert_eq!(running_job.worker_id, "w-1");
+
+        // Drain w-1: idempotent, reports active_jobs = 1, excludes w-1 from free_worker_slot_counts & cluster_status.
+        let d1 = state.drain_worker("w-1");
+        assert!(d1.found);
+        assert!(d1.draining);
+        assert_eq!(d1.active_jobs, 1);
+        assert!(d1.worker_tx.is_some());
+        let d1_again = state.drain_worker("w-1");
+        assert!(d1_again.found && d1_again.draining);
+
+        {
+            let inner = state.inner.lock().unwrap();
+            let free = free_worker_slot_counts(&inner.workers);
+            assert!(!free.contains_key("w-1"));
+            assert!(free.contains_key("w-2"));
+        }
+        let status = state.cluster_status(None).unwrap();
+        assert_eq!(status.workers.len(), 1);
+        assert_eq!(status.workers[0].worker_id, "w-2");
+
+        // Already-running job on draining w-1 still receives grant_extra_job_slots.
+        let (granted, grant_tx) = state.grant_extra_job_slots(s1, &running_job.job_id, 1);
+        assert_eq!(granted, 1);
+        assert!(grant_tx.is_some());
+
+        // Sharded & client-shards & bitcode shard0 require non-draining workers:
+        // With w-1 draining and w-2 ready, sharded has <2 ready workers -> None;
+        // client_shards excluding w-2 -> None; bitcode shard0 has no ready secondary worker -> None.
+        assert!(
+            state
+                .try_assign_sharded_job_with_access(&req, None, &access)
+                .is_none()
+        );
+        assert!(
+            state
+                .try_assign_client_shards_with_access(&req, Some("w-2"), 2, None, &access)
+                .is_none()
+        );
+        assert!(
+            state
+                .try_assign_bitcode_shard0_with_access(&req, &access)
+                .is_none()
+        );
+
+        // With w-1 draining, bitcode CGU task cannot be assigned to w-1 (even if w-2 is parent).
+        let _emit_rx = state.register_bitcode_parent("bc-parent".to_string());
+        assert!(
+            state
+                .try_assign_bitcode_cgu_task_with_access(
+                    "bc-parent",
+                    "cgu.0",
+                    "w-2",
+                    None,
+                    &commit,
+                    &llvm_ver,
+                    "aarch64",
+                    &access,
+                )
+                .is_none()
+        );
+        state.cleanup_bitcode_parent_and_tasks("bc-parent", "cleanup");
+
+        // Now mark w-2 draining via mark_worker_draining with matching session_id.
+        assert!(state.mark_worker_draining("w-2", s2));
+
+        // Both workers draining:
+        // - Rust dispatch returns Busy (preserving waiter, not NoEligibleWorker)
+        // - C dispatch returns AllWorkersBusy (not NoMatchingWorker)
+        // - Unmatched Rust toolchain does NOT send auto_install to draining w-1
+        assert!(matches!(
+            state.try_assign_job_for_waiter_with_access(&req, None, None, false, &access),
+            AssignDecision::Busy
+        ));
+        assert!(matches!(
+            state.try_assign_c_job(&access, "aarch64-apple-darwin", "c", None, None),
+            AssignCJobOutcome::AllWorkersBusy
+        ));
+        let mut unmatched_req = req.clone();
+        unmatched_req.rustc_commit_hash = "9999999999999999".to_string();
+        match state.try_assign_job_for_waiter_with_access(
+            &unmatched_req,
+            None,
+            None,
+            false,
+            &access,
+        ) {
+            AssignDecision::NoEligibleWorker {
+                auto_install_targets,
+            } => assert!(
+                auto_install_targets.is_empty(),
+                "draining workers must not receive auto_install_targets"
+            ),
+            other => panic!("expected NoEligibleWorker, got {other:?}"),
+        }
+
+        // Queued waiter is NOT fast-failed while matching draining worker is connected,
+        // and wakes when a replacement ready worker registers.
+        let waiter = state.register_queue_waiter_with_access(&req, None, access.clone());
+        let notified = waiter.notified_owned();
+        // Finishing running_job on draining w-1 calls wake_eligible_waiters_locked:
+        // Pass 1 keeps waiter queued (not woken), Pass 2 sees 0 free ready slots.
+        state.finish_job(s1, &running_job.job_id, JobEvent::Failed("done".to_string()));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), notified)
+                .await
+                .is_err(),
+            "waiter must stay queued while matching draining worker is connected"
+        );
+        let notified2 = waiter.notified_owned();
+        let _s3 = reg("w-3", false);
+        tokio::time::timeout(Duration::from_secs(1), notified2)
+            .await
+            .expect("waiter should wake when replacement ready worker connects");
+        drop(waiter);
+    }
+
+    #[test]
+    fn list_workers_admin_tracks_idleness_bitcode_occupied_slots_and_dispatchable_queue() {
+        use crate::coordinator::auth::TenantQuotas;
+        let (_dir, state) = test_state();
+
+        let commit = "abcdef1234567890".to_string();
+        let llvm_ver = "21.1".to_string();
+        let tc = ToolchainInfo {
+            rustc_release: "1.99.0-nightly".to_string(),
+            commit_hash: commit.clone(),
+            commit_date: "2026-11-03".to_string(),
+            host_triple: "aarch64-apple-darwin".to_string(),
+            llvm_version: llvm_ver.clone(),
+            target_triples: vec!["aarch64-apple-darwin".to_string()],
+            cgu_sharding_supported: true,
+            supports_sysroot_lld_linking: false,
+            bitcode_sharding_supported: true,
+            llvm_targets: vec!["aarch64".to_string()],
+            parallel_frontend_supported: true,
+            cranelift_supported: false,
+            supports_darwin_lld_linking: false,
+        };
+
+        let reg = |id: &str| {
+            let sid = state.alloc_session_id();
+            let (tx, _rx) = mpsc::channel(16);
+            let (sd_tx, _sd_rx) = oneshot::channel();
+            state.register_worker(
+                sid,
+                WorkerRegister {
+                    worker_id: id.to_string(),
+                    cpu_cores: 8,
+                    max_concurrent_jobs: 8,
+                    toolchains: vec![tc.clone()],
+                    speed_score: 5.0,
+                    ..Default::default()
+                },
+                tx,
+                sd_tx,
+            );
+            sid
+        };
+
+        let s_a = reg("w-a");
+        let s_b = reg("w-b");
+
+        // Connected workers start idle with non-zero idle_since_unix_secs.
+        let snap0 = state.list_workers_admin();
+        assert_eq!(snap0.workers.len(), 2);
+        assert!(snap0.workers[0].connected_at_unix_secs > 0);
+        assert_eq!(
+            snap0.workers[0].idle_since_unix_secs,
+            snap0.workers[0].connected_at_unix_secs
+        );
+        assert_eq!(snap0.ready_occupied_slots, 0);
+
+        // Assign a job on w-a and grant 2 extra slots -> idle_since becomes 0, occupied_slots = 3.
+        let mut req = sharding_request();
+        req.estimated_duration_ms = 100;
+        req.parallel_frontend_threads = 2;
+        let legacy_access = state.dispatch_access_for_principal(&AuthPrincipal::Legacy);
+        let job_a = match state.try_assign_job_for_waiter_with_access(
+            &req,
+            Some("w-b"),
+            None,
+            false,
+            &legacy_access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned on w-a, got {other:?}"),
+        };
+        let (granted, _) = state.grant_extra_job_slots(s_a, &job_a.job_id, 2);
+        assert_eq!(granted, 2);
+
+        let snap1 = state.list_workers_admin();
+        let wa1 = snap1.workers.iter().find(|w| w.worker_id == "w-a").unwrap();
+        assert_eq!(wa1.active_jobs, 1);
+        assert_eq!(wa1.occupied_slots, 3);
+        assert_eq!(wa1.idle_since_unix_secs, 0);
+        assert_eq!(snap1.ready_occupied_slots, 3);
+
+        // Drain w-a while job is active -> ready_occupied_slots excludes draining w-a.
+        assert!(state.drain_worker("w-a").draining);
+        let snap2 = state.list_workers_admin();
+        let wa2 = snap2.workers.iter().find(|w| w.worker_id == "w-a").unwrap();
+        assert!(wa2.draining);
+        assert_eq!(wa2.occupied_slots, 3);
+        assert_eq!(snap2.ready_occupied_slots, 0);
+
+        // Finish job_a -> w-a idle_since_unix_secs restored (> 0).
+        state.finish_job(s_a, &job_a.job_id, JobEvent::Failed("done".to_string()));
+        let snap3 = state.list_workers_admin();
+        let wa3 = snap3.workers.iter().find(|w| w.worker_id == "w-a").unwrap();
+        assert_eq!(wa3.active_jobs, 0);
+        assert_eq!(wa3.occupied_slots, 0);
+        assert!(wa3.idle_since_unix_secs > 0);
+
+        // Bitcode CGU task on w-b clears idle_since_unix_secs and restores on finish.
+        let _emit_rx = state.register_bitcode_parent("bc-p".to_string());
+        let bc_task = state
+            .try_assign_bitcode_cgu_task_with_access(
+                "bc-p",
+                "cgu.0",
+                "w-a",
+                None,
+                &commit,
+                &llvm_ver,
+                "aarch64",
+                &legacy_access,
+            )
+            .expect("w-b should take bitcode CGU task");
+        let snap4 = state.list_workers_admin();
+        let wb4 = snap4.workers.iter().find(|w| w.worker_id == "w-b").unwrap();
+        assert_eq!(wb4.active_bitcode_tasks, 1);
+        assert_eq!(wb4.occupied_slots, 1);
+        assert_eq!(wb4.idle_since_unix_secs, 0);
+        assert_eq!(snap4.ready_occupied_slots, 1);
+
+        state.finish_bitcode_cgu_task(
+            s_b,
+            BitcodeCguDone {
+                task_id: bc_task.task_id,
+                parent_job_id: "bc-p".to_string(),
+                cgu_id: "cgu.0".to_string(),
+                ok: true,
+                ..Default::default()
+            },
+        );
+        state.cleanup_bitcode_parent_and_tasks("bc-p", "done");
+        let snap5 = state.list_workers_admin();
+        let wb5 = snap5.workers.iter().find(|w| w.worker_id == "w-b").unwrap();
+        assert_eq!(wb5.active_bitcode_tasks, 0);
+        assert_eq!(wb5.occupied_slots, 0);
+        assert!(wb5.idle_since_unix_secs > 0);
+
+        // Dispatchable wait queue depth:
+        // - Starter tenant "sat" at 32/32 active + 50 queued -> 0 dispatchable
+        // - Starter tenant "part" at 30/32 active + 5 queued -> 2 dispatchable
+        // - Pro tenant "pro" at 10/128 active + 4 queued -> 4 dispatchable
+        // - Legacy (uncapped) + 3 queued -> 3 dispatchable
+        // Total wait_queue_depth = 62, dispatchable_wait_queue_depth = 9.
+        {
+            let mut inner = state.inner.lock().unwrap();
+            inner.tenant_active_jobs.insert("sat".to_string(), 32);
+            inner.tenant_active_jobs.insert("part".to_string(), 30);
+            inner.tenant_active_jobs.insert("pro".to_string(), 10);
+        }
+        let mk_tenant_access = |ns: &str, quotas: TenantQuotas| {
+            state.dispatch_access_for_principal(&AuthPrincipal::Tenant {
+                token_id: format!("tok-{ns}"),
+                tenant_id: ns.to_string(),
+                allowed_pools: vec!["default".to_string()],
+                quotas,
+                suspended: false,
+            })
+        };
+        let sat_access = mk_tenant_access("sat", TenantQuotas::starter());
+        let part_access = mk_tenant_access("part", TenantQuotas::starter());
+        let pro_access = mk_tenant_access("pro", TenantQuotas::pro());
+
+        let mut guards = Vec::new();
+        for _ in 0..50 {
+            guards.push(state.register_queue_waiter_with_access(&req, None, sat_access.clone()));
+        }
+        for _ in 0..5 {
+            guards.push(state.register_queue_waiter_with_access(&req, None, part_access.clone()));
+        }
+        for _ in 0..4 {
+            guards.push(state.register_queue_waiter_with_access(&req, None, pro_access.clone()));
+        }
+        for _ in 0..3 {
+            guards.push(state.register_queue_waiter_with_access(&req, None, legacy_access.clone()));
+        }
+
+        let snap6 = state.list_workers_admin();
+        assert_eq!(snap6.wait_queue_depth, 62);
+        assert_eq!(snap6.dispatchable_wait_queue_depth, 9);
+        drop(guards);
+    }
+
+    #[test]
+    fn advertised_burst_cores_respects_roles_quotas_host_triple_and_draining() {
+        use crate::config::SANDBOX_MODE_NONE;
+        use crate::coordinator::auth::TenantQuotas;
+        let dir = TempDir::new().unwrap();
+        let make_state_with_burst = |advertised_burst_cores: u32, sub: &str| {
+            let mut cfg = Config {
+                data_dir: Some(dir.path().join(sub)),
+                ..Config::default()
+            };
+            cfg.coordinator.advertised_burst_cores = advertised_burst_cores;
+            cfg.coordinator.multi_tenant = true;
+            cfg.coordinator.require_sandboxed_workers = Some(false);
+            CoordinatorState::open(&cfg).unwrap()
+        };
+
+        let tc_x86 = ToolchainInfo {
+            rustc_release: "1.99.0".to_string(),
+            commit_hash: "abcdef1234567890".to_string(),
+            commit_date: "2026-11-03".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "21.1".to_string(),
+            target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+            ..Default::default()
+        };
+
+        let admin = AuthPrincipal::Admin {
+            token_id: "tok_admin".to_string(),
+        };
+        let prewarmer = AuthPrincipal::Prewarmer {
+            token_id: "tok_pw".to_string(),
+            allowed_pools: vec!["default".to_string()],
+        };
+        let starter = AuthPrincipal::Tenant {
+            token_id: "tok_starter".to_string(),
+            tenant_id: "t-starter".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            quotas: TenantQuotas::starter(),
+            suspended: false,
+        };
+        let pro = AuthPrincipal::Tenant {
+            token_id: "tok_pro".to_string(),
+            tenant_id: "t-pro".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            quotas: TenantQuotas::pro(),
+            suspended: false,
+        };
+
+        // 1. Disabled (advertised_burst_cores == 0) returns 0 even with a matching worker online.
+        let disabled_state = make_state_with_burst(0, "disabled");
+        let worker_tok = AuthPrincipal::Worker {
+            token_id: "tok_w".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            worker_id_prefix: None,
+        };
+        let sid_dis = disabled_state.alloc_session_id();
+        let (tx_dis, _rx_dis) = mpsc::channel(8);
+        let (sd_dis, _sd_rx_dis) = oneshot::channel();
+        disabled_state
+            .register_worker_for_principal(
+                &worker_tok,
+                sid_dis,
+                WorkerRegister {
+                    worker_id: "w-dis".to_string(),
+                    cpu_cores: 4,
+                    max_concurrent_jobs: 4,
+                    toolchains: vec![tc_x86.clone()],
+                    tenant_pool: "default".to_string(),
+                    sandbox_mode: SANDBOX_MODE_NONE.to_string(),
+                    ..Default::default()
+                },
+                tx_dis,
+                sd_dis,
+            )
+            .unwrap();
+        assert_eq!(
+            disabled_state
+                .cluster_status_for_principal(&pro, Some("x86_64-unknown-linux-gnu"))
+                .unwrap()
+                .advertised_burst_cores,
+            0
+        );
+
+        // 2. Enabled (128), 0 workers -> 0 for all roles.
+        let state = make_state_with_burst(128, "enabled");
+        for p in [&admin, &prewarmer, &starter, &pro, &AuthPrincipal::Legacy] {
+            let st = state
+                .cluster_status_for_principal(p, Some("x86_64-unknown-linux-gnu"))
+                .unwrap();
+            assert_eq!(st.cluster_cores, 0);
+            assert_eq!(st.advertised_burst_cores, 0);
+        }
+
+        // 3. Connect 4-core x86_64 worker ->
+        //    mismatched host_triple returns 0; matching host_triple returns:
+        //    Starter = min(128, 32) = 32, Pro = 128, Admin/Prewarmer/Legacy = 128.
+        let sid = state.alloc_session_id();
+        let (tx, _rx) = mpsc::channel(8);
+        let (sd_tx, _sd_rx) = oneshot::channel();
+        state
+            .register_worker_for_principal(
+                &worker_tok,
+                sid,
+                WorkerRegister {
+                    worker_id: "w-base".to_string(),
+                    cpu_cores: 4,
+                    max_concurrent_jobs: 4,
+                    toolchains: vec![tc_x86],
+                    tenant_pool: "default".to_string(),
+                    sandbox_mode: SANDBOX_MODE_NONE.to_string(),
+                    ..Default::default()
+                },
+                tx,
+                sd_tx,
+            )
+            .unwrap();
+
+        for p in [&admin, &prewarmer, &starter, &pro, &AuthPrincipal::Legacy] {
+            let mismatched = state
+                .cluster_status_for_principal(p, Some("aarch64-unknown-linux-gnu"))
+                .unwrap();
+            assert_eq!(mismatched.cluster_cores, 0);
+            assert_eq!(mismatched.advertised_burst_cores, 0);
+        }
+
+        assert_eq!(
+            state
+                .cluster_status_for_principal(&starter, Some("x86_64-unknown-linux-gnu"))
+                .unwrap()
+                .advertised_burst_cores,
+            32
+        );
+        assert_eq!(
+            state
+                .cluster_status_for_principal(&pro, Some("x86_64-unknown-linux-gnu"))
+                .unwrap()
+                .advertised_burst_cores,
+            128
+        );
+        for p in [&admin, &prewarmer, &AuthPrincipal::Legacy] {
+            let st = state
+                .cluster_status_for_principal(p, Some("x86_64-unknown-linux-gnu"))
+                .unwrap();
+            assert_eq!(st.cluster_cores, 4);
+            assert_eq!(st.advertised_burst_cores, 128);
+        }
+
+        // 4. Once sole worker is draining -> cluster_cores == 0 and advertised_burst_cores == 0.
+        assert!(state.drain_worker("w-base").draining);
+        for p in [&admin, &prewarmer, &starter, &pro, &AuthPrincipal::Legacy] {
+            let st = state
+                .cluster_status_for_principal(p, Some("x86_64-unknown-linux-gnu"))
+                .unwrap();
+            assert_eq!(st.cluster_cores, 0);
+            assert_eq!(st.advertised_burst_cores, 0);
+        }
     }
 }

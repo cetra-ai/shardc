@@ -49,6 +49,9 @@ pub fn render_prometheus_metrics(state: &CoordinatorState) -> String {
         snap.workers_connected
     );
 
+    let _ = writeln!(out, "# TYPE shardc_workers_draining gauge");
+    let _ = writeln!(out, "shardc_workers_draining {}", snap.workers_draining);
+
     let _ = writeln!(out, "# TYPE shardc_cluster_cores gauge");
     let _ = writeln!(out, "shardc_cluster_cores {}", snap.cluster_cores);
 
@@ -57,6 +60,35 @@ pub fn render_prometheus_metrics(state: &CoordinatorState) -> String {
 
     let _ = writeln!(out, "# TYPE shardc_wait_queue_depth gauge");
     let _ = writeln!(out, "shardc_wait_queue_depth {}", snap.wait_queue_depth);
+
+    let _ = writeln!(out, "# TYPE shardc_cluster_idle_seconds gauge");
+    let _ = writeln!(
+        out,
+        "shardc_cluster_idle_seconds {}",
+        snap.cluster_idle_seconds
+    );
+
+    let _ = writeln!(out, "# TYPE shardc_pool_workers gauge");
+    for (pool, (ready, draining)) in &snap.pool_workers {
+        let escaped = escape_prom_label(pool);
+        let _ = writeln!(
+            out,
+            "shardc_pool_workers{{pool=\"{escaped}\",state=\"ready\"}} {ready}"
+        );
+        let _ = writeln!(
+            out,
+            "shardc_pool_workers{{pool=\"{escaped}\",state=\"draining\"}} {draining}"
+        );
+    }
+
+    let _ = writeln!(out, "# TYPE shardc_pool_wait_queue_depth gauge");
+    for (pool, depth) in &snap.pool_wait_queue_depth {
+        let _ = writeln!(
+            out,
+            "shardc_pool_wait_queue_depth{{pool=\"{}\"}} {depth}",
+            escape_prom_label(pool)
+        );
+    }
 
     let _ = writeln!(out, "# TYPE shardc_cas_bytes gauge");
     let _ = writeln!(out, "shardc_cas_bytes {}", snap.cas_bytes);
@@ -793,5 +825,96 @@ mod tests {
                 "missing `{expected}` in:\n{rendered}"
             );
         }
+    }
+
+    #[test]
+    fn prometheus_metrics_renders_drain_pool_and_idle_gauges() {
+        use crate::config::SANDBOX_MODE_NONE;
+        use crate::coordinator::auth::{AuthPrincipal, TenantQuotas};
+        use crate::proto::{ExecuteRequest, WorkerRegister};
+        use tokio::sync::{mpsc, oneshot};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(
+            tmp.path().join("cas"),
+            crate::cas::CasKeyMode::DigestOnly,
+            1024 * 1024,
+        )
+        .unwrap();
+        let ac = Arc::new(
+            ActionCache::open(&tmp.path().join("ac.db"), 100, 1024 * 1024).unwrap(),
+        );
+        let state = CoordinatorState::new(cas, ac, CoordinatorConfig::default());
+
+        let reg_worker = |id: &str, pool: &str, max_jobs: u32| {
+            let sid = state.alloc_session_id();
+            let (tx, _rx) = mpsc::channel(8);
+            let (sd_tx, _sd_rx) = oneshot::channel();
+            state.register_worker(
+                sid,
+                WorkerRegister {
+                    worker_id: id.to_string(),
+                    cpu_cores: max_jobs,
+                    max_concurrent_jobs: max_jobs,
+                    tenant_pool: pool.to_string(),
+                    sandbox_mode: SANDBOX_MODE_NONE.to_string(),
+                    ..Default::default()
+                },
+                tx,
+                sd_tx,
+            );
+            sid
+        };
+
+        let _s1 = reg_worker("w-base-1", "base", 4);
+        let _s2 = reg_worker("w-base-2", "base", 4);
+        let _s3 = reg_worker("w-burst-1", "burst", 48);
+
+        assert!(state.drain_worker("w-base-2").draining);
+
+        let tenant_access = state.dispatch_access_for_principal(&AuthPrincipal::Tenant {
+            token_id: "tok".to_string(),
+            tenant_id: "acme".to_string(),
+            allowed_pools: vec!["burst".to_string()],
+            quotas: TenantQuotas::starter(),
+            suspended: false,
+        });
+        let waiter = state.register_queue_waiter_with_access(
+            &ExecuteRequest::default(),
+            None,
+            tenant_access,
+        );
+
+        let busy_rendered = render_prometheus_metrics(&state);
+        for expected in [
+            "# TYPE shardc_workers_connected gauge",
+            "shardc_workers_connected 3",
+            "# TYPE shardc_workers_draining gauge",
+            "shardc_workers_draining 1",
+            "# TYPE shardc_cluster_cores gauge",
+            "shardc_cluster_cores 52",
+            "# TYPE shardc_cluster_idle_seconds gauge",
+            "shardc_cluster_idle_seconds 0",
+            "# TYPE shardc_pool_workers gauge",
+            "shardc_pool_workers{pool=\"base\",state=\"ready\"} 1",
+            "shardc_pool_workers{pool=\"base\",state=\"draining\"} 1",
+            "shardc_pool_workers{pool=\"burst\",state=\"ready\"} 1",
+            "shardc_pool_workers{pool=\"burst\",state=\"draining\"} 0",
+            "# TYPE shardc_pool_wait_queue_depth gauge",
+            "shardc_pool_wait_queue_depth{pool=\"burst\"} 1",
+        ] {
+            assert!(
+                busy_rendered.contains(expected),
+                "missing `{expected}` in:\n{busy_rendered}"
+            );
+        }
+
+        drop(waiter);
+        let idle_snap = state.metrics_snapshot();
+        assert_eq!(idle_snap.wait_queue_depth, 0);
+        assert!(idle_snap.pool_wait_queue_depth.is_empty());
+        let idle_rendered = render_prometheus_metrics(&state);
+        assert!(idle_rendered.contains("shardc_cluster_idle_seconds "));
+        assert!(!idle_rendered.contains("shardc_pool_wait_queue_depth{"));
     }
 }
