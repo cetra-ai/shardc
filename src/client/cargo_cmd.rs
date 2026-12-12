@@ -1206,9 +1206,9 @@ pub async fn run_cargo(
         !cargo_args_specify_jobs(cargo_args) && std::env::var_os("CARGO_BUILD_JOBS").is_none();
 
     let effective_no_cache = cli_no_cache || config.client.no_cache;
-    let cc_cache_eligible = config.client.cache_c_compiles
+    let cc_wrapper_eligible = ((config.client.cache_c_compiles && !effective_no_cache)
+        || config.client.remote_c_compiles)
         && !config.client.disable
-        && !effective_no_cache
         && !config.client.coordinator_url.trim().is_empty()
         && !is_non_project_cargo_invocation(cargo_args);
 
@@ -1282,11 +1282,11 @@ pub async fn run_cargo(
     }
     .filter(|s| !s.is_empty());
 
-    if cc_cache_eligible && host_triple.is_none() {
+    if cc_wrapper_eligible && host_triple.is_none() {
         host_triple = probe_host_triple_via_rustc(&rustc_bin, cwd).await;
     }
 
-    if cc_cache_eligible && let Some(ref triple) = host_triple {
+    if cc_wrapper_eligible && let Some(ref triple) = host_triple {
         match ensure_cc_wrapper_symlinks(&config.client_bin_dir(), &exe) {
             Ok((cc_link, cxx_link)) => {
                 let triple_underscores = triple.replace('-', "_");

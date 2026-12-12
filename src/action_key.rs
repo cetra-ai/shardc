@@ -2416,6 +2416,9 @@ mod tests {
             depfile_path: None,
             has_mt_or_mq: false,
             debuginfo_enabled: false,
+            explicit_target: None,
+            explicit_arch: None,
+            deployment_target: None,
         };
         let local_id = crate::client::cc_wrap::CompilerIdentity {
             version_banner: clang_19.version_banner.clone(),

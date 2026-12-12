@@ -103,6 +103,7 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "DEPENDENCIES_OUTPUT",
     "SUNPRO_DEPENDENCIES",
     "SHARDC_CLIENT_CACHE_C_COMPILES",
+    "SHARDC_CLIENT_REMOTE_C_COMPILES",
     "SHARDC_CLIENT_ASYNC_C_CACHE_PUTS",
     "SHARDC_COORDINATOR_MAX_CACHED_C_OBJECT_BYTES",
     "SHARDC_COORDINATOR_ALLOW_CLIENT_C_CACHE_WRITES",
@@ -1478,6 +1479,7 @@ async fn m8c1_e2e_policy_caps_client_opt_out_and_user_cc_preserved() {
         cmd_opt_out
             .env("CARGO_TARGET_DIR", &target_opt_out)
             .env("SHARDC_CLIENT_CACHE_C_COMPILES", "0")
+            .env("SHARDC_CLIENT_REMOTE_C_COMPILES", "0")
             .env("M8C1_ASSERT_NO_INJECTED_CC", "1");
         let out_opt_out = cmd_opt_out.output().await.unwrap();
         assert_output_ok(&out_opt_out, "m8c1 t4c client opt-out");
