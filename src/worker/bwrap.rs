@@ -32,6 +32,12 @@ pub struct BwrapMountSpec<'a> {
     pub in_sandbox_args: &'a [String],
     pub max_job_fsize_bytes: u64,
     pub real_manifest_dir_mount: Option<&'a str>,
+    /// Optional workspace-relative subdirectory (`""` for `/__shardc__/ws`,
+    /// or `"crates/foo"` for `/__shardc__/ws/crates/foo`). When `Some(rel)`,
+    /// bwrap mounts `<job_dir>/src` RO at `/__shardc__/ws[/<rel>]` (in addition
+    /// to `/__shardc__/src`); the caller sets `in_sandbox_cwd = "/__shardc__/ws"`
+    /// for `--chdir`.
+    pub canonical_ws_rel_dir: Option<&'a str>,
     pub cpu_slots: u32,
     pub cgroup_cpu: &'a CgroupCpuController,
 }
@@ -695,6 +701,26 @@ mod imp {
             args.push(OsString::from("--ro-bind-try"));
             args.push(spec.job_dir.join(sub).into_os_string());
             args.push(OsString::from(format!("{CANONICAL_PREFIX}/{sub}")));
+        }
+
+        if spec.real_manifest_dir_mount.is_some() && spec.canonical_ws_rel_dir.is_some() {
+            anyhow::bail!("real_manifest_dir_mount and canonical_ws_rel_dir cannot both be set");
+        }
+        if let Some(ws_rel) = spec.canonical_ws_rel_dir {
+            let ws_dest = if ws_rel.is_empty() {
+                format!("{CANONICAL_PREFIX}/ws")
+            } else {
+                format!("{CANONICAL_PREFIX}/ws/{ws_rel}")
+            };
+            crate::coordinator::validate::validate_canonical_ws_manifest_dir(&ws_dest)
+                .map_err(|e| anyhow::anyhow!("invalid canonical_ws_rel_dir: {e}"))?;
+            if !ws_rel.is_empty() {
+                args.push(OsString::from("--dir"));
+                args.push(OsString::from(format!("{CANONICAL_PREFIX}/ws")));
+            }
+            args.push(OsString::from("--ro-bind"));
+            args.push(spec.job_dir.join("src").into_os_string());
+            args.push(OsString::from(ws_dest));
         }
 
         // Read-write ephemeral job output, scratch, and control directories.
@@ -1708,6 +1734,7 @@ exit 0
                 in_sandbox_args: &args,
                 max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
                 real_manifest_dir_mount: mount,
+                canonical_ws_rel_dir: None,
                 cpu_slots: 1,
                 cgroup_cpu: &CgroupCpuController::Disabled,
             };
@@ -1941,5 +1968,101 @@ fn main() {
             msg.contains("bwrap bitcode helper exceeded worker memory limit (32 MiB)"),
             "expected bitcode OOM diagnostic, got: {msg}"
         );
+    }
+
+    #[test]
+    fn bwrap_command_mounts_canonical_ws_root_and_member_and_sets_chdir() {
+        let dir = TempDir::new().unwrap();
+        let fake_tc = dir.path().join("fake-tc");
+        let rustc_sysroot = fake_tc.join("sysroot");
+        let rustc_bin_dir = fake_tc.join("bin");
+        let rustc_bin = rustc_bin_dir.join("rustc");
+        std::fs::create_dir_all(&rustc_sysroot).unwrap();
+        std::fs::create_dir_all(&rustc_bin_dir).unwrap();
+        std::fs::write(&rustc_bin, b"#!/bin/sh\n").unwrap();
+
+        let job_dir = dir.path().join("job");
+        let ctl_dir = dir.path().join("ctl");
+        let bwrap_bin = Path::new("/usr/bin/bwrap");
+        let args: Vec<String> = Vec::new();
+        let env: Vec<(String, String)> = Vec::new();
+
+        let build_with_ws = |ws_rel: Option<&str>| {
+            let spec = BwrapMountSpec {
+                bwrap_bin,
+                job_dir: &job_dir,
+                ctl_dir: &ctl_dir,
+                rustc_bin: &rustc_bin,
+                rustc_sysroot: &rustc_sysroot,
+                lld_driver_host_exe: None,
+                lld_bin_host: None,
+                bc_objs_host_dir: None,
+                bc_lld_sock_host_path: None,
+                lld_boost_sock_host_path: None,
+                env_vars: &env,
+                jobserver_fifo_in_sandbox: None,
+                in_sandbox_cwd: "/__shardc__/ws",
+                in_sandbox_args: &args,
+                max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+                real_manifest_dir_mount: None,
+                canonical_ws_rel_dir: ws_rel,
+                cpu_slots: 1,
+                cgroup_cpu: &CgroupCpuController::Disabled,
+            };
+            build_bwrap_rustc_command(&spec)
+        };
+
+        let job_src = job_dir.join("src").to_string_lossy().into_owned();
+
+        let (cmd_root, _) = build_with_ws(Some("")).unwrap();
+        let root_args: Vec<String> = cmd_root
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            root_args
+                .windows(3)
+                .any(|w| w == ["--ro-bind", job_src.as_str(), "/__shardc__/ws"]),
+            "expected --ro-bind <job>/src /__shardc__/ws in {root_args:?}"
+        );
+        assert!(
+            !root_args.windows(2).any(|w| w == ["--dir", "/__shardc__/ws"]),
+            "unexpected --dir /__shardc__/ws for workspace root in {root_args:?}"
+        );
+        assert!(
+            root_args
+                .windows(2)
+                .any(|w| w == ["--chdir", "/__shardc__/ws"]),
+            "expected --chdir /__shardc__/ws in {root_args:?}"
+        );
+
+        let (cmd_member, _) = build_with_ws(Some("crates/foo")).unwrap();
+        let member_args: Vec<String> = cmd_member
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            member_args
+                .windows(2)
+                .any(|w| w == ["--dir", "/__shardc__/ws"]),
+            "expected --dir /__shardc__/ws in {member_args:?}"
+        );
+        assert!(
+            member_args
+                .windows(3)
+                .any(|w| w == ["--ro-bind", job_src.as_str(), "/__shardc__/ws/crates/foo"]),
+            "expected --ro-bind <job>/src /__shardc__/ws/crates/foo in {member_args:?}"
+        );
+        assert!(
+            member_args
+                .windows(2)
+                .any(|w| w == ["--chdir", "/__shardc__/ws"]),
+            "expected --chdir /__shardc__/ws in {member_args:?}"
+        );
+
+        assert!(build_with_ws(Some("../escape")).is_err());
+        assert!(build_with_ws(Some("crates/")).is_err());
     }
 }

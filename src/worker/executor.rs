@@ -1683,15 +1683,63 @@ async fn reconcile_and_repack_bitcode_rlibs(
     Ok(())
 }
 
+/// Prepares `<job_dir>/ws[/<rel>]` for non-ns workers when `canonical_ws_rel_dir` is `Some(rel)`:
+/// - `rel == ""`: renames `<job_dir>/src` -> `<job_dir>/ws` and symlinks `<job_dir>/src -> ws`
+///   (so `<job_dir>/ws` is a real directory and `getcwd() == CARGO_MANIFEST_DIR == <job_dir>/ws`).
+/// - `rel == "a/b"` (`k` segments): creates `<job_dir>/ws/a` real directories and symlinks
+///   `<job_dir>/ws/a/b -> ../../src` (`"../" * k + "src"`).
+///
+/// Returns `<job_dir>/ws` as the child working directory.
+fn setup_non_ns_workspace_layout(job_dir: &Path, rel: &str) -> anyhow::Result<PathBuf> {
+    let ws_dest = if rel.is_empty() {
+        crate::action_key::CANONICAL_WS_DIR.to_string()
+    } else {
+        format!("{}/{rel}", crate::action_key::CANONICAL_WS_DIR)
+    };
+    crate::coordinator::validate::validate_canonical_ws_manifest_dir(&ws_dest)
+        .map_err(|e| anyhow::anyhow!("invalid canonical_ws_rel_dir: {e}"))?;
+
+    let ws_dir = job_dir.join("ws");
+    if rel.is_empty() {
+        std::fs::rename(job_dir.join("src"), &ws_dir).with_context(|| {
+            format!(
+                "failed renaming {} to {}",
+                job_dir.join("src").display(),
+                ws_dir.display()
+            )
+        })?;
+        std::os::unix::fs::symlink("ws", job_dir.join("src")).with_context(|| {
+            format!("failed symlinking {} -> ws", job_dir.join("src").display())
+        })?;
+    } else {
+        let k = rel.split('/').count();
+        let link_path = ws_dir.join(rel);
+        if let Some(parent) = link_path.parent() {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "failed creating workspace member parent dir {}",
+                    parent.display()
+                )
+            })?;
+        }
+        let target = format!("{}src", "../".repeat(k));
+        std::os::unix::fs::symlink(&target, &link_path)
+            .with_context(|| format!("failed symlinking {} -> {target}", link_path.display()))?;
+    }
+    Ok(ws_dir)
+}
+
 enum CollectedEmitFile {
     Small {
         is_executable: bool,
         data: Vec<u8>,
+        leaks: crate::path_leak::CanonicalPathLeaks,
     },
     Large {
         is_executable: bool,
         digest: String,
         size_bytes: u64,
+        leaks: crate::path_leak::CanonicalPathLeaks,
     },
 }
 
@@ -2053,6 +2101,14 @@ impl Executor for LocalProcessExecutor {
 
         let real_manifest_dir_mount =
             crate::action_key::requested_manifest_dir_mount_from_env(&ctx.normalized_env);
+        let canonical_ws_rel_dir =
+            crate::action_key::canonical_ws_rel_dir_from_env(&ctx.normalized_env);
+        if real_manifest_dir_mount.is_some() && canonical_ws_rel_dir.is_some() {
+            return ExecutionOutcome::ExecutionError(
+                "real manifest dir mount and canonical workspace layout cannot both be set"
+                    .to_string(),
+            );
+        }
         let effective_cpu_slots = ctx.cpu_slots.max(1);
 
         let (mut cmd, private_fifo, cgroup_guard) =
@@ -2136,7 +2192,11 @@ impl Executor for LocalProcessExecutor {
                     format!("{CANONICAL_PREFIX}/lld_boost.sock"),
                 ));
             }
-            let in_sandbox_cwd = format!("{CANONICAL_PREFIX}/src");
+            let in_sandbox_cwd = if canonical_ws_rel_dir.is_some() {
+                format!("{CANONICAL_PREFIX}/ws")
+            } else {
+                format!("{CANONICAL_PREFIX}/src")
+            };
             let spec = BwrapMountSpec {
                 bwrap_bin,
                 job_dir: &ctx.sandbox.job_dir,
@@ -2156,6 +2216,7 @@ impl Executor for LocalProcessExecutor {
                 in_sandbox_args: &spawn_args,
                 max_job_fsize_bytes,
                 real_manifest_dir_mount,
+                canonical_ws_rel_dir,
                 cpu_slots: effective_cpu_slots,
                 cgroup_cpu,
             };
@@ -2173,10 +2234,22 @@ impl Executor for LocalProcessExecutor {
                     "real manifest dir mount requires linux-ns sandbox mode".to_string(),
                 );
             }
+            let child_cwd = if let Some(ws_rel) = canonical_ws_rel_dir {
+                match setup_non_ns_workspace_layout(&ctx.sandbox.job_dir, ws_rel) {
+                    Ok(ws_dir) => ws_dir,
+                    Err(e) => {
+                        return ExecutionOutcome::ExecutionError(format!(
+                            "failed setting up non-ns workspace layout: {e:#}"
+                        ));
+                    }
+                }
+            } else {
+                ctx.sandbox.src_dir.clone()
+            };
             let mut cmd = tokio::process::Command::new(&ctx.rustc_bin);
             cmd.args(&spawn_args)
                 .env_clear()
-                .current_dir(&ctx.sandbox.src_dir);
+                .current_dir(&child_cwd);
             for env in &ctx.normalized_env {
                 cmd.env(&env.key, env.value.replace(CANONICAL_PREFIX, sandbox_root_str));
             }
@@ -3677,6 +3750,12 @@ impl Executor for LocalProcessExecutor {
         let enforce_os_dt_needed = ctx.link_mode == LinkMode::WorkerNativeLibc
             || (ctx.link_mode == LinkMode::ClientVirtualSysroot
                 && crate::action_key::args_are_proc_macro(&ctx.normalized_args));
+        let leak_needles = Arc::new(if is_linux_ns {
+            crate::path_leak::PathLeakNeedles::canonical_bwrap()
+        } else {
+            crate::path_leak::PathLeakNeedles::for_non_ns_sandbox(sandbox_root_str)
+        });
+        let mut path_leaks = crate::path_leak::CanonicalPathLeaks::default();
         let mut to_upload: Vec<OutputUploadEntry> = Vec::with_capacity(emitted.len());
         let mut outputs = Vec::with_capacity(emitted.len());
         for (rel_path, rel_buf, full_path) in emitted {
@@ -3686,6 +3765,9 @@ impl Executor for LocalProcessExecutor {
             let full_c = full_path.clone();
             let link_mode = ctx.link_mode;
             let is_depfile = rel_path.ends_with(".d");
+            let should_scan_leak =
+                !is_depfile && !rel_path.ends_with(".rmeta") && !path_leaks.both();
+            let needles_c = Arc::clone(&leak_needles);
 
             #[allow(clippy::result_large_err)]
             let collected_res = tokio::task::spawn_blocking(
@@ -3721,9 +3803,15 @@ impl Executor for LocalProcessExecutor {
                                     full_c.display()
                                 ))
                             })?;
+                        let leaks = if should_scan_leak {
+                            crate::path_leak::scan_bytes_for_canonical_path_leaks(&data, &needles_c)
+                        } else {
+                            crate::path_leak::CanonicalPathLeaks::default()
+                        };
                         Ok(CollectedEmitFile::Small {
                             is_executable,
                             data,
+                            leaks,
                         })
                     } else {
                         if matches!(
@@ -3739,10 +3827,20 @@ impl Executor for LocalProcessExecutor {
                                     full_c.display()
                                 ))
                             })?;
+                        let leaks = if should_scan_leak {
+                            crate::path_leak::scan_file_for_canonical_path_leaks(
+                                &file,
+                                actual_size,
+                                &needles_c,
+                            )
+                        } else {
+                            crate::path_leak::CanonicalPathLeaks::default()
+                        };
                         Ok(CollectedEmitFile::Large {
                             is_executable,
                             digest,
                             size_bytes: actual_size,
+                            leaks,
                         })
                     }
                 },
@@ -3763,7 +3861,9 @@ impl Executor for LocalProcessExecutor {
                 CollectedEmitFile::Small {
                     is_executable,
                     mut data,
+                    leaks,
                 } => {
+                    path_leaks.merge(leaks);
                     if is_depfile {
                         data = replace_bytes(
                             &data,
@@ -3843,7 +3943,9 @@ impl Executor for LocalProcessExecutor {
                     is_executable,
                     digest,
                     size_bytes,
+                    leaks,
                 } => {
+                    path_leaks.merge(leaks);
                     if seen_digests.insert(digest.clone()) && !already_uploaded.contains(&digest) {
                         to_upload.push(OutputUploadEntry {
                             digest: digest.clone(),
@@ -3908,8 +4010,8 @@ impl Executor for LocalProcessExecutor {
                 },
                 orig_compile_ms: 0,
                 orig_worker_speed_score: 0.0,
-                embeds_canonical_src_path: false,
-                embeds_canonical_out_path: false,
+                embeds_canonical_src_path: path_leaks.embeds_src,
+                embeds_canonical_out_path: path_leaks.embeds_out,
             },
             inline_outputs,
         }
@@ -8462,6 +8564,422 @@ print("FORK_CONTAINED")
                 );
             }
             other => panic!("expected Completed(0), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn setup_non_ns_workspace_layout_root_and_nested_member() {
+        let dir = TempDir::new().unwrap();
+
+        let job_root = dir.path().join("job_root");
+        std::fs::create_dir_all(job_root.join("src")).unwrap();
+        std::fs::write(job_root.join("src/lib.rs"), b"root").unwrap();
+        let ws_root = setup_non_ns_workspace_layout(&job_root, "").unwrap();
+        assert_eq!(ws_root, job_root.join("ws"));
+        assert!(
+            std::fs::symlink_metadata(&ws_root)
+                .unwrap()
+                .file_type()
+                .is_dir()
+        );
+        let src_link = job_root.join("src");
+        assert!(
+            std::fs::symlink_metadata(&src_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_link(&src_link).unwrap(), Path::new("ws"));
+        assert_eq!(std::fs::read(ws_root.join("lib.rs")).unwrap(), b"root");
+        assert_eq!(std::fs::read(src_link.join("lib.rs")).unwrap(), b"root");
+
+        let job_member = dir.path().join("job_member");
+        std::fs::create_dir_all(job_member.join("src")).unwrap();
+        std::fs::write(job_member.join("src/lib.rs"), b"member").unwrap();
+        let ws_member = setup_non_ns_workspace_layout(&job_member, "a/b").unwrap();
+        assert_eq!(ws_member, job_member.join("ws"));
+        assert!(
+            std::fs::symlink_metadata(job_member.join("src"))
+                .unwrap()
+                .file_type()
+                .is_dir()
+        );
+        assert!(
+            std::fs::symlink_metadata(ws_member.join("a"))
+                .unwrap()
+                .file_type()
+                .is_dir()
+        );
+        let member_link = ws_member.join("a/b");
+        assert!(
+            std::fs::symlink_metadata(&member_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read_link(&member_link).unwrap(),
+            Path::new("../../src")
+        );
+        assert_eq!(
+            std::fs::canonicalize(&member_link).unwrap(),
+            std::fs::canonicalize(job_member.join("src")).unwrap()
+        );
+        assert_eq!(
+            std::fs::read(member_link.join("lib.rs")).unwrap(),
+            b"member"
+        );
+
+        assert!(setup_non_ns_workspace_layout(&job_member, "../escape").is_err());
+        assert!(setup_non_ns_workspace_layout(&job_member, "a/").is_err());
+    }
+
+    #[tokio::test]
+    async fn executor_real_rustc_sets_embeds_canonical_src_and_out_path_flags_and_ws_layout() {
+        let tc = discover_toolchains()
+            .into_iter()
+            .next()
+            .expect("at least one local rustc toolchain required");
+
+        let dir = TempDir::new().unwrap();
+        let mgr = SandboxManager::new(
+            dir.path().join("cas"),
+            dir.path().join("work"),
+            20 * 1024 * 1024,
+            true,
+        )
+        .unwrap();
+
+        let src_leak_code = b"pub fn s() -> &'static str { env!(\"CARGO_MANIFEST_DIR\") }\n";
+        let large_src_leak_code =
+            b"pub static PAD: [u8; 300 * 1024] = [0x42; 300 * 1024];\npub fn s() -> &'static str { env!(\"CARGO_MANIFEST_DIR\") }\n";
+        let out_leak_code = b"pub fn o() -> &'static str { env!(\"OUT_DIR\") }\n";
+        let include_code =
+            b"pub fn d() -> &'static str { include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/data.txt\")) }\n";
+        let data_bytes = b"hello_included_data\n";
+        let ws_member_code = b"pub fn w() -> &'static str { env!(\"CARGO_MANIFEST_DIR\") }\n";
+
+        let src_leak_digest = mgr
+            .cas
+            .put_bytes(None, false, src_leak_code, Duration::from_secs(30))
+            .unwrap();
+        let large_src_leak_digest = mgr
+            .cas
+            .put_bytes(None, false, large_src_leak_code, Duration::from_secs(30))
+            .unwrap();
+        let out_leak_digest = mgr
+            .cas
+            .put_bytes(None, false, out_leak_code, Duration::from_secs(30))
+            .unwrap();
+        let include_digest = mgr
+            .cas
+            .put_bytes(None, false, include_code, Duration::from_secs(30))
+            .unwrap();
+        let data_digest = mgr
+            .cas
+            .put_bytes(None, false, data_bytes, Duration::from_secs(30))
+            .unwrap();
+        let ws_member_digest = mgr
+            .cas
+            .put_bytes(None, false, ws_member_code, Duration::from_secs(30))
+            .unwrap();
+
+        async fn run_case(
+            mgr: &SandboxManager,
+            rustc_bin: &Path,
+            executor: &LocalProcessExecutor,
+            job_id: String,
+            files: Vec<InputFile>,
+            normalized_args: Vec<String>,
+            normalized_env: Vec<EnvVar>,
+        ) -> (ActionResult, Vec<InlineBlob>, Arc<MockUploader>) {
+            let sb = mgr.materialize(&job_id, &files).unwrap();
+            let uploader = Arc::new(MockUploader::default());
+            let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+            let outcome = executor
+                .execute(
+                    ExecutionContext {
+                        job_id,
+                        rustc_bin: rustc_bin.to_path_buf(),
+                        sandbox: sb,
+                        normalized_args,
+                        normalized_env,
+                        timeout: Duration::from_secs(30),
+                        jobserver_fifo: None,
+                        pipelined_tx: None,
+                        shard_execution: None,
+                        link_mode: LinkMode::None,
+                        worker_glibc: None,
+                        sysroot_lld: None,
+                        bitcode_shard: None,
+                        parallel_frontend_threads: 0,
+                        cpu_slots: 1,
+                        slot_control_tx: None,
+                    },
+                    cancel_rx,
+                    uploader.clone(),
+                )
+                .await;
+            match outcome {
+                ExecutionOutcome::Completed {
+                    result,
+                    inline_outputs,
+                } => (result, inline_outputs, uploader),
+                other => panic!("expected Completed, got {other:?}"),
+            }
+        }
+
+        let mut modes: Vec<(&str, LocalProcessExecutor)> =
+            vec![("non_ns", LocalProcessExecutor::new())];
+        if let Ok(bwrap_bin) = crate::worker::bwrap::probe_bwrap_sandbox(None) {
+            modes.push((
+                "bwrap",
+                LocalProcessExecutor::with_sandbox_mode(WorkerSandboxMode::LinuxNs {
+                    bwrap_bin,
+                    max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+                    helper_exe: None,
+                    cgroup_cpu: crate::worker::cgroup::CgroupCpuController::Disabled,
+                }),
+            ));
+        }
+
+        for (mode_name, executor) in modes {
+            // 1. env!("CARGO_MANIFEST_DIR") embeds src path (small + large rlib).
+            let (res1, _, _) = run_case(
+                &mgr,
+                &tc.rustc_bin,
+                &executor,
+                format!("scan_src_{mode_name}"),
+                vec![InputFile {
+                    canonical_path: "src/lib.rs".to_string(),
+                    kind: InputKind::Regular as i32,
+                    is_executable: false,
+                    digest: src_leak_digest.clone(),
+                    symlink_target: String::new(),
+                }],
+                vec![
+                    "--crate-name".to_string(),
+                    "src_leak".to_string(),
+                    "--crate-type".to_string(),
+                    "rlib".to_string(),
+                    "--emit=link".to_string(),
+                    "--out-dir".to_string(),
+                    format!("{CANONICAL_PREFIX}/emit"),
+                    format!("{CANONICAL_PREFIX}/src/lib.rs"),
+                ],
+                vec![EnvVar {
+                    key: "CARGO_MANIFEST_DIR".to_string(),
+                    value: format!("{CANONICAL_PREFIX}/src"),
+                }],
+            )
+            .await;
+            assert_eq!(res1.exit_code, 0, "{mode_name} case 1 failed");
+            assert!(
+                res1.embeds_canonical_src_path && !res1.embeds_canonical_out_path,
+                "{mode_name} case 1 expected src=true out=false, got src={} out={}",
+                res1.embeds_canonical_src_path,
+                res1.embeds_canonical_out_path
+            );
+
+            let (res1_large, _, _) = run_case(
+                &mgr,
+                &tc.rustc_bin,
+                &executor,
+                format!("scan_src_large_{mode_name}"),
+                vec![InputFile {
+                    canonical_path: "src/lib.rs".to_string(),
+                    kind: InputKind::Regular as i32,
+                    is_executable: false,
+                    digest: large_src_leak_digest.clone(),
+                    symlink_target: String::new(),
+                }],
+                vec![
+                    "--crate-name".to_string(),
+                    "src_leak_large".to_string(),
+                    "--crate-type".to_string(),
+                    "rlib".to_string(),
+                    "--emit=link".to_string(),
+                    "--out-dir".to_string(),
+                    format!("{CANONICAL_PREFIX}/emit"),
+                    format!("{CANONICAL_PREFIX}/src/lib.rs"),
+                ],
+                vec![EnvVar {
+                    key: "CARGO_MANIFEST_DIR".to_string(),
+                    value: format!("{CANONICAL_PREFIX}/src"),
+                }],
+            )
+            .await;
+            assert_eq!(res1_large.exit_code, 0, "{mode_name} case 1_large failed");
+            assert!(
+                res1_large
+                    .outputs
+                    .iter()
+                    .any(|o| o.rel_path.ends_with(".rlib")
+                        && o.size_bytes > MAX_INLINE_OUTPUT_FILE_BYTES as u64),
+                "{mode_name} expected large .rlib > MAX_INLINE_OUTPUT_FILE_BYTES, got {:?}",
+                res1_large.outputs
+            );
+            assert!(
+                res1_large.embeds_canonical_src_path && !res1_large.embeds_canonical_out_path,
+                "{mode_name} case 1_large expected src=true out=false, got src={} out={}",
+                res1_large.embeds_canonical_src_path,
+                res1_large.embeds_canonical_out_path
+            );
+
+            // 2. env!("OUT_DIR") embeds out path.
+            let (res2, _, _) = run_case(
+                &mgr,
+                &tc.rustc_bin,
+                &executor,
+                format!("scan_out_{mode_name}"),
+                vec![InputFile {
+                    canonical_path: "src/lib.rs".to_string(),
+                    kind: InputKind::Regular as i32,
+                    is_executable: false,
+                    digest: out_leak_digest.clone(),
+                    symlink_target: String::new(),
+                }],
+                vec![
+                    "--crate-name".to_string(),
+                    "out_leak".to_string(),
+                    "--crate-type".to_string(),
+                    "rlib".to_string(),
+                    "--emit=link".to_string(),
+                    "--out-dir".to_string(),
+                    format!("{CANONICAL_PREFIX}/emit"),
+                    format!("{CANONICAL_PREFIX}/src/lib.rs"),
+                ],
+                vec![
+                    EnvVar {
+                        key: "CARGO_MANIFEST_DIR".to_string(),
+                        value: format!("{CANONICAL_PREFIX}/src"),
+                    },
+                    EnvVar {
+                        key: "OUT_DIR".to_string(),
+                        value: format!("{CANONICAL_PREFIX}/out"),
+                    },
+                ],
+            )
+            .await;
+            assert_eq!(res2.exit_code, 0, "{mode_name} case 2 failed");
+            assert!(
+                res2.embeds_canonical_out_path && !res2.embeds_canonical_src_path,
+                "{mode_name} case 2 expected src=false out=true, got src={} out={}",
+                res2.embeds_canonical_src_path,
+                res2.embeds_canonical_out_path
+            );
+
+            // 3. include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/data.txt")) with --remap-path-prefix
+            // does NOT leak canonical src or out paths into .rodata.
+            let (res3, _, _) = run_case(
+                &mgr,
+                &tc.rustc_bin,
+                &executor,
+                format!("scan_inc_{mode_name}"),
+                vec![
+                    InputFile {
+                        canonical_path: "src/lib.rs".to_string(),
+                        kind: InputKind::Regular as i32,
+                        is_executable: false,
+                        digest: include_digest.clone(),
+                        symlink_target: String::new(),
+                    },
+                    InputFile {
+                        canonical_path: "src/data.txt".to_string(),
+                        kind: InputKind::Regular as i32,
+                        is_executable: false,
+                        digest: data_digest.clone(),
+                        symlink_target: String::new(),
+                    },
+                ],
+                vec![
+                    "--remap-path-prefix".to_string(),
+                    format!("{CANONICAL_PREFIX}/src=crate"),
+                    "--crate-name".to_string(),
+                    "inc_ok".to_string(),
+                    "--crate-type".to_string(),
+                    "rlib".to_string(),
+                    "--emit=link".to_string(),
+                    "--out-dir".to_string(),
+                    format!("{CANONICAL_PREFIX}/emit"),
+                    format!("{CANONICAL_PREFIX}/src/lib.rs"),
+                ],
+                vec![EnvVar {
+                    key: "CARGO_MANIFEST_DIR".to_string(),
+                    value: format!("{CANONICAL_PREFIX}/src"),
+                }],
+            )
+            .await;
+            assert_eq!(res3.exit_code, 0, "{mode_name} case 3 failed");
+            assert!(
+                !res3.embeds_canonical_src_path && !res3.embeds_canonical_out_path,
+                "{mode_name} case 3 expected src=false out=false, got src={} out={}",
+                res3.embeds_canonical_src_path,
+                res3.embeds_canonical_out_path
+            );
+
+            // 4. Workspace-member crate compiled with CARGO_MANIFEST_DIR=/__shardc__/ws/testing
+            // and relative testing/src/lib.rs keeps testing/src/lib.rs in .d.
+            let (res4, inline4, uploader4) = run_case(
+                &mgr,
+                &tc.rustc_bin,
+                &executor,
+                format!("scan_ws_{mode_name}"),
+                vec![InputFile {
+                    canonical_path: "src/src/lib.rs".to_string(),
+                    kind: InputKind::Regular as i32,
+                    is_executable: false,
+                    digest: ws_member_digest.clone(),
+                    symlink_target: String::new(),
+                }],
+                vec![
+                    "--crate-name".to_string(),
+                    "ws_member".to_string(),
+                    "--crate-type".to_string(),
+                    "rlib".to_string(),
+                    "--emit=dep-info,link".to_string(),
+                    "--out-dir".to_string(),
+                    format!("{CANONICAL_PREFIX}/emit"),
+                    "testing/src/lib.rs".to_string(),
+                ],
+                vec![EnvVar {
+                    key: "CARGO_MANIFEST_DIR".to_string(),
+                    value: format!("{CANONICAL_PREFIX}/ws/testing"),
+                }],
+            )
+            .await;
+            assert_eq!(
+                res4.exit_code,
+                0,
+                "{mode_name} case 4 failed: {}",
+                String::from_utf8_lossy(&res4.stderr)
+            );
+            assert!(
+                res4.embeds_canonical_src_path && !res4.embeds_canonical_out_path,
+                "{mode_name} case 4 expected src=true out=false for ws env!, got src={} out={}",
+                res4.embeds_canonical_src_path,
+                res4.embeds_canonical_out_path
+            );
+            let d_out = res4
+                .outputs
+                .iter()
+                .find(|o| o.rel_path.ends_with(".d"))
+                .expect("expected .d output in case 4");
+            let d_bytes = inline4
+                .iter()
+                .find(|b| b.digest == d_out.digest)
+                .map(|b| {
+                    decode_inline_blob(b.clone(), MAX_INLINE_OUTPUT_TOTAL_BYTES)
+                        .unwrap()
+                        .1
+                })
+                .or_else(|| uploader4.blobs.lock().unwrap().get(&d_out.digest).cloned())
+                .expect(".d bytes");
+            let d_text = String::from_utf8(d_bytes).unwrap();
+            assert!(
+                d_text.contains("testing/src/lib.rs"),
+                "{mode_name} case 4 .d must contain testing/src/lib.rs, got:\n{d_text}"
+            );
         }
     }
 }

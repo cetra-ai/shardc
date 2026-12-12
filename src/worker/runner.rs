@@ -2134,7 +2134,7 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                 tenant_pool: config.worker.tenant_pool.clone(),
                 sandbox_mode: sandbox_mode.clone(),
                 supports_manifest_dir_mount: is_linux_ns,
-                supports_workspace_layout: false,
+                supports_workspace_layout: true,
             })),
         };
         if out_tx.send(reg_msg).await.is_err() {
