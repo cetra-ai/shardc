@@ -10,6 +10,7 @@ pub mod hydrate;
 pub mod linker_script;
 pub mod onboard;
 pub mod rewrite;
+pub mod shadow;
 pub mod sysroot;
 pub mod trace;
 pub mod wrap;
