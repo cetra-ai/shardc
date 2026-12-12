@@ -3321,6 +3321,7 @@ impl CoordinatorState {
             action_cache_hits: self.cache_hits(),
             action_cache_misses: self.cache_misses(),
             supports_crates_io_fetch: self.crates_io_fetcher.is_some(),
+            advertised_burst_cores: 0,
         })
     }
 
@@ -3643,6 +3644,7 @@ impl CoordinatorState {
                     action_cache_hits,
                     action_cache_misses,
                     supports_crates_io_fetch: self.crates_io_fetcher.is_some(),
+                    advertised_burst_cores: 0,
                 })
             }
         }

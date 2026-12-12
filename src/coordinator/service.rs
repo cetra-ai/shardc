@@ -55,7 +55,8 @@ use crate::proto::{
     BatchUploadBlobsResponse, BitcodeCguResult, BitcodeCguTask, BitcodeShardSpec, BlobChunk,
     BuildSourceProto, BuildStatusProto, CHUNK_SIZE_BYTES, CObjectResult, ClusterStatus,
     CoordinatorToWorker, CratesIoHint, CreateTokenRequest, CreateTokenResponse, DeliverShardObjects,
-    DirectBlobHint, DownloadBlobRequest, ExecuteCRequest, ExecuteCResponse, ExecuteEvent,
+    DirectBlobHint, DownloadBlobRequest, DrainWorkerRequest, DrainWorkerResponse, ExecuteCRequest,
+    ExecuteCResponse, ExecuteEvent,
     ExecuteRequest, ExecuteShardsEvent, ExecuteShardsRequest, FindMissingBlobsRequest,
     FindMissingBlobsResponse, GetActionResultRequest, GetActionResultResponse, GetBuildRequest,
     GetBuildResponse, GetCObjectResultRequest, GetCObjectResultResponse, GetClusterStatusRequest,
@@ -63,7 +64,8 @@ use crate::proto::{
     GlibcVersion, HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, HeartbeatAck, InlineBlob,
     InputFile, InputKind, InstallToolchain, JobSlotsGrant, LeasePrewarmSpecsRequest,
     LeasePrewarmSpecsResponse, LinkFallbackEvent, LinkMode, ListBuildsRequest, ListBuildsResponse,
-    ListTokensRequest, ListTokensResponse, MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_INPUT_FILE_BYTES,
+    ListTokensRequest, ListTokensResponse, ListWorkersRequest, ListWorkersResponse,
+    MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_INPUT_FILE_BYTES,
     MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, MissingBlobsEvent, OutputFile,
     PROTOCOL_VERSION, PipelinedMetadataEvent, PrepareActionRequest, PrepareActionResponse,
     PrewarmReportOutcomeProto, PutCObjectResultRequest, PutCObjectResultResponse,
@@ -7033,6 +7035,9 @@ impl WorkerService for WorkerServiceImpl {
                                     };
                                     state.finish_job(session_id, &done.job_id, event);
                                 }
+                                Some(worker_to_coordinator::Msg::Draining(_)) => {
+                                    state.touch_worker_liveness(&worker_id, session_id);
+                                }
                                 None => {}
                             },
                             Ok(None) | Err(_) => break,
@@ -7230,6 +7235,20 @@ impl AdminService for AdminServiceImpl {
             canceled_waiters,
             released_session_leases,
         }))
+    }
+
+    async fn list_workers(
+        &self,
+        _request: Request<ListWorkersRequest>,
+    ) -> Result<Response<ListWorkersResponse>, Status> {
+        Err(Status::unimplemented("M11a Phase 3"))
+    }
+
+    async fn drain_worker(
+        &self,
+        _request: Request<DrainWorkerRequest>,
+    ) -> Result<Response<DrainWorkerResponse>, Status> {
+        Err(Status::unimplemented("M11a Phase 3"))
     }
 }
 

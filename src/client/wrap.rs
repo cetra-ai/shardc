@@ -9634,6 +9634,7 @@ mod tests {
             action_cache_hits: 0,
             action_cache_misses: 0,
             supports_crates_io_fetch: false,
+            advertised_burst_cores: 0,
         };
         let empty_text = format_cluster_status("http://127.0.0.1:9876", &empty_status);
         assert!(empty_text.contains("Coordinator: http://127.0.0.1:9876\n"));
@@ -9706,6 +9707,7 @@ mod tests {
             action_cache_hits: 3,
             action_cache_misses: 1,
             supports_crates_io_fetch: false,
+            advertised_burst_cores: 0,
         };
         let text = format_cluster_status("http://10.0.0.1:9876", &populated_status);
         assert!(text.contains("Coordinator: http://10.0.0.1:9876\n"));
@@ -9745,6 +9747,7 @@ mod tests {
             action_cache_hits: 0,
             action_cache_misses: 0,
             supports_crates_io_fetch: false,
+            advertised_burst_cores: 0,
         };
         let rtt_text = format_cluster_status("http://10.0.0.1:9876", &rtt_status);
         assert!(rtt_text.contains("w-wan: 0/16 jobs, 16 cores, speed=3.62, rtt=191.0ms, glibc=n/a"));
@@ -10114,6 +10117,7 @@ mod tests {
             action_cache_hits: 0,
             action_cache_misses: 0,
             supports_crates_io_fetch: false,
+            advertised_burst_cores: 0,
         };
         let rendered = format_cluster_status("http://127.0.0.1:9876", &status);
         assert!(rendered.contains("1.90.0 (x86_64-unknown-linux-gnu [+aarch64-apple-darwin])"));
@@ -10263,6 +10267,7 @@ mod tests {
             action_cache_hits: 0,
             action_cache_misses: 0,
             supports_crates_io_fetch: false,
+            advertised_burst_cores: 0,
         };
 
         let rendered = format_cluster_status("http://127.0.0.1:9876", &status);
@@ -10522,6 +10527,7 @@ mod tests {
                     action_cache_hits: 0,
                     action_cache_misses: 0,
                     supports_crates_io_fetch: false,
+                    advertised_burst_cores: 0,
                 }))
             }
 

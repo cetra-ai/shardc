@@ -1494,6 +1494,7 @@ mod tests {
             action_cache_hits: 0,
             action_cache_misses: 0,
             supports_crates_io_fetch: false,
+            advertised_burst_cores: 0,
         };
 
         assert_eq!(
@@ -1630,6 +1631,7 @@ mod tests {
             action_cache_hits: 0,
             action_cache_misses: 0,
             supports_crates_io_fetch: false,
+            advertised_burst_cores: 0,
         };
 
         assert_eq!(

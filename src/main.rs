@@ -231,6 +231,7 @@ fn run() -> anyhow::Result<i32> {
                     auth_db,
                     require_sandboxed_workers,
                     metrics_listen,
+                    advertised_burst_cores,
                 } => {
                     if let Some(l) = listen {
                         config.coordinator.listen_addr = l;
@@ -271,6 +272,9 @@ fn run() -> anyhow::Result<i32> {
                             config.coordinator.metrics_listen_addr = Some(trimmed.to_string());
                         }
                     }
+                    if let Some(cores) = advertised_burst_cores {
+                        config.coordinator.advertised_burst_cores = cores;
+                    }
                     anyhow::ensure!(
                         !(config.coordinator.multi_tenant
                             && config.coordinator.auth_token_file.is_some()),
@@ -296,6 +300,8 @@ fn run() -> anyhow::Result<i32> {
                     bwrap_path,
                     cgroup_cpu_mode,
                     cgroup_root,
+                    drain_timeout_secs,
+                    imds_spot_monitor,
                 } => {
                     if let Some(c) = coordinator {
                         config.worker.coordinator_url = c;
@@ -359,6 +365,21 @@ fn run() -> anyhow::Result<i32> {
                         } else {
                             Some(root)
                         };
+                    }
+                    if let Some(secs) = drain_timeout_secs {
+                        anyhow::ensure!(
+                            (shardc::config::MIN_WORKER_DRAIN_TIMEOUT_SECS
+                                ..=shardc::config::MAX_WORKER_DRAIN_TIMEOUT_SECS)
+                                .contains(&secs),
+                            "worker.drain_timeout_secs must be in {}..={}, got {}",
+                            shardc::config::MIN_WORKER_DRAIN_TIMEOUT_SECS,
+                            shardc::config::MAX_WORKER_DRAIN_TIMEOUT_SECS,
+                            secs
+                        );
+                        config.worker.drain_timeout_secs = secs;
+                    }
+                    if imds_spot_monitor {
+                        config.worker.imds_spot_monitor = true;
                     }
                     shardc::direct_fetch::validate_worker_direct_cas_config(
                         &config.worker.cas_listen,

@@ -42,6 +42,9 @@ pub const MAX_ALLOWED_CPU_SLOTS_PER_JOB: u32 = 64;
 pub const CGROUP_CPU_MODE_AUTO: &str = "auto";
 pub const CGROUP_CPU_MODE_REQUIRED: &str = "required";
 pub const CGROUP_CPU_MODE_OFF: &str = "off";
+pub const DEFAULT_WORKER_DRAIN_TIMEOUT_SECS: u64 = 110;
+pub const MIN_WORKER_DRAIN_TIMEOUT_SECS: u64 = 1;
+pub const MAX_WORKER_DRAIN_TIMEOUT_SECS: u64 = 3600;
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
@@ -204,6 +207,7 @@ pub struct CoordinatorConfig {
     pub prewarm_max_queue_entries: usize,
     pub prewarm_max_attempts: u32,
     pub max_cpu_slots_per_job: u32,
+    pub advertised_burst_cores: u32,
 }
 
 impl Default for CoordinatorConfig {
@@ -252,6 +256,7 @@ impl Default for CoordinatorConfig {
             prewarm_max_queue_entries: 50_000,
             prewarm_max_attempts: 3,
             max_cpu_slots_per_job: DEFAULT_MAX_CPU_SLOTS_PER_JOB,
+            advertised_burst_cores: 0,
         }
     }
 }
@@ -304,6 +309,8 @@ pub struct WorkerConfig {
     pub bitcode_job_pids: u32,
     pub cgroup_cpu_mode: String,
     pub cgroup_root: Option<PathBuf>,
+    pub drain_timeout_secs: u64,
+    pub imds_spot_monitor: bool,
 }
 
 impl Default for WorkerConfig {
@@ -340,6 +347,8 @@ impl Default for WorkerConfig {
             bitcode_job_pids: DEFAULT_BITCODE_JOB_PIDS,
             cgroup_cpu_mode: CGROUP_CPU_MODE_AUTO.to_string(),
             cgroup_root: None,
+            drain_timeout_secs: DEFAULT_WORKER_DRAIN_TIMEOUT_SECS,
+            imds_spot_monitor: false,
         }
     }
 }
@@ -774,6 +783,18 @@ impl Config {
             config.coordinator.max_cpu_slots_per_job =
                 parse_env_int("SHARDC_COORDINATOR_MAX_CPU_SLOTS_PER_JOB", &val)?;
         }
+        if let Some(val) = env("SHARDC_COORDINATOR_ADVERTISED_BURST_CORES") {
+            config.coordinator.advertised_burst_cores =
+                parse_env_int("SHARDC_COORDINATOR_ADVERTISED_BURST_CORES", &val)?;
+        }
+        if let Some(val) = env("SHARDC_WORKER_DRAIN_TIMEOUT_SECS") {
+            config.worker.drain_timeout_secs =
+                parse_env_int("SHARDC_WORKER_DRAIN_TIMEOUT_SECS", &val)?;
+        }
+        if let Some(val) = env("SHARDC_WORKER_IMDS_SPOT_MONITOR") {
+            config.worker.imds_spot_monitor =
+                parse_env_bool("SHARDC_WORKER_IMDS_SPOT_MONITOR", &val)?;
+        }
         if let Some(val) = env("SHARDC_WORKER_CGROUP_CPU_MODE") {
             config.worker.cgroup_cpu_mode = val;
         }
@@ -1019,6 +1040,12 @@ impl Config {
                 config.worker.bitcode_job_pids
             );
         }
+        anyhow::ensure!(
+            (MIN_WORKER_DRAIN_TIMEOUT_SECS..=MAX_WORKER_DRAIN_TIMEOUT_SECS)
+                .contains(&config.worker.drain_timeout_secs),
+            "worker.drain_timeout_secs must be in {MIN_WORKER_DRAIN_TIMEOUT_SECS}..={MAX_WORKER_DRAIN_TIMEOUT_SECS}, got {}",
+            config.worker.drain_timeout_secs
+        );
         if let Some(advertise) = &config.worker.cas_advertise {
             crate::direct_fetch::validate_direct_cas_url(advertise)?;
         }
@@ -3852,5 +3879,54 @@ async_c_cache_puts = false
         .unwrap();
         assert!(!env_cfg2.client.remote_c_compiles);
         assert!(env_cfg2.worker.clang_path.is_none());
+    }
+
+    #[test]
+    fn config_m11a_defaults_toml_env_and_validation() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert_eq!(default_cfg.coordinator.advertised_burst_cores, 0);
+        assert_eq!(default_cfg.worker.drain_timeout_secs, 110);
+        assert!(!default_cfg.worker.imds_spot_monitor);
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("m11a.toml");
+        std::fs::write(
+            &cfg_path,
+            "[coordinator]\n\
+             advertised_burst_cores = 64\n\
+             [worker]\n\
+             drain_timeout_secs = 90\n\
+             imds_spot_monitor = true\n",
+        )
+        .unwrap();
+
+        let toml_cfg = Config::load_with_env(Some(&cfg_path), &|_| None).unwrap();
+        assert_eq!(toml_cfg.coordinator.advertised_burst_cores, 64);
+        assert_eq!(toml_cfg.worker.drain_timeout_secs, 90);
+        assert!(toml_cfg.worker.imds_spot_monitor);
+
+        let mut vars = HashMap::new();
+        vars.insert("SHARDC_COORDINATOR_ADVERTISED_BURST_CORES", "128");
+        vars.insert("SHARDC_WORKER_DRAIN_TIMEOUT_SECS", "45");
+        vars.insert("SHARDC_WORKER_IMDS_SPOT_MONITOR", "false");
+        let env_cfg = Config::load_with_env(Some(&cfg_path), &|k| {
+            vars.get(k).map(|v| (*v).to_string())
+        })
+        .unwrap();
+        assert_eq!(env_cfg.coordinator.advertised_burst_cores, 128);
+        assert_eq!(env_cfg.worker.drain_timeout_secs, 45);
+        assert!(!env_cfg.worker.imds_spot_monitor);
+
+        for bad_timeout in ["0", "3601"] {
+            let err = Config::load_with_env(None, &|k| {
+                (k == "SHARDC_WORKER_DRAIN_TIMEOUT_SECS").then(|| bad_timeout.to_string())
+            })
+            .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("worker.drain_timeout_secs must be in 1..=3600"),
+                "unexpected error for drain_timeout_secs={bad_timeout}: {err}"
+            );
+        }
     }
 }

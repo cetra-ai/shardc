@@ -12474,6 +12474,7 @@ esac
             action_cache_hits: 0,
             action_cache_misses: 0,
             supports_crates_io_fetch: false,
+            advertised_burst_cores: 0,
         };
 
         let snap = ClusterHostSnapshot::from_status(&linux_only);
@@ -12616,6 +12617,7 @@ esac
             action_cache_hits: 0,
             action_cache_misses: 0,
             supports_crates_io_fetch: false,
+            advertised_burst_cores: 0,
         };
         let snap = ClusterHostSnapshot::from_status(&status);
 
@@ -14912,6 +14914,7 @@ esac
                     action_cache_hits: 0,
                     action_cache_misses: 0,
                     supports_crates_io_fetch: self.supports_crates_io_fetch.load(Ordering::Acquire),
+                    advertised_burst_cores: 0,
                 }))
             }
 
@@ -17318,6 +17321,7 @@ esac
                     action_cache_hits: 0,
                     action_cache_misses: 0,
                     supports_crates_io_fetch: false,
+                    advertised_burst_cores: 0,
                 }))
             }
 
@@ -17753,6 +17757,7 @@ esac
             action_cache_hits: 0,
             action_cache_misses: 0,
             supports_crates_io_fetch: false,
+            advertised_burst_cores: 0,
         };
         assert_eq!(
             ClusterCapabilities::from_status(&empty),
@@ -17791,6 +17796,7 @@ esac
             action_cache_hits: 0,
             action_cache_misses: 0,
             supports_crates_io_fetch: false,
+            advertised_burst_cores: 0,
         };
         assert_eq!(
             ClusterCapabilities::from_status(&gated_status),
@@ -17877,6 +17883,7 @@ esac
             action_cache_hits: 0,
             action_cache_misses: 0,
             supports_crates_io_fetch: true,
+            advertised_burst_cores: 0,
         };
         assert_eq!(
             ClusterCapabilities::from_status(&mixed_status),
@@ -19541,6 +19548,7 @@ esac
                     action_cache_hits: 0,
                     action_cache_misses: 0,
                     supports_crates_io_fetch: true,
+                    advertised_burst_cores: 0,
                 }))
             }
 
@@ -19806,6 +19814,7 @@ esac
                     action_cache_hits: 0,
                     action_cache_misses: 0,
                     supports_crates_io_fetch: true,
+                    advertised_burst_cores: 0,
                 }))
             }
 
@@ -20094,6 +20103,7 @@ esac
                     action_cache_hits: 0,
                     action_cache_misses: 0,
                     supports_crates_io_fetch: true,
+                    advertised_burst_cores: 0,
                 }))
             }
 
@@ -26222,6 +26232,7 @@ esac
                     action_cache_hits: 0,
                     action_cache_misses: 0,
                     supports_crates_io_fetch: true,
+                    advertised_burst_cores: 0,
                 }))
             }
 
