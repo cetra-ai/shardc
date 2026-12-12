@@ -5672,19 +5672,10 @@ async fn handle_execute_c_remote(
             return execute_c_fallback("ExecuteC response missing result");
         };
         if result.exit_code != 0 {
-            return DaemonResponse::ExecuteCRemoteResult {
-                cache_hit: resp.cache_hit,
-                exit_code: result.exit_code,
-                stdout: result.stdout,
-                stderr: result.stderr,
-                staged_path: None,
-                digest: None,
-                size_bytes: 0,
-                fallback_reason: Some(format!(
-                    "remote clang exited with code {}",
-                    result.exit_code
-                )),
-            };
+            return execute_c_fallback(format!(
+                "remote clang exited with code {}",
+                result.exit_code
+            ));
         }
         let Some(obj) = result.object_file else {
             return execute_c_fallback("ExecuteC response missing object_file");

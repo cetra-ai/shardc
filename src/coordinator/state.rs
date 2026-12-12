@@ -5062,12 +5062,12 @@ fn reset_waiter_woken_and_wake_locked(
     inner: &mut RegistryInner,
     waiter_guard: Option<&QueueWaiterGuard>,
 ) {
-    if let Some(g) = waiter_guard {
-        if let Some(w) = inner.wait_queue.get_mut(&g.key) {
-            w.woken = false;
-        }
-        wake_eligible_waiters_locked(inner);
+    if let Some(g) = waiter_guard
+        && let Some(w) = inner.wait_queue.get_mut(&g.key)
+    {
+        w.woken = false;
     }
+    wake_eligible_waiters_locked(inner);
 }
 
 fn tenant_active_for(inner: &RegistryInner, ns: &str) -> usize {

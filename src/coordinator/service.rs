@@ -3280,7 +3280,6 @@ impl ExecutionService for ExecutionServiceImpl {
             }
 
             let ev = assigned.event_rx.recv().await;
-            cancel_guard.disarm();
 
             match ev {
                 Some(JobEvent::CCompleted {
@@ -3289,6 +3288,7 @@ impl ExecutionService for ExecutionServiceImpl {
                     duration_ms,
                     embeds_canonical_path,
                 }) => {
+                    cancel_guard.disarm();
                     self.state.usage.record_job(
                         ns,
                         result.exit_code != 0 || embeds_canonical_path,
@@ -3484,7 +3484,22 @@ impl ExecutionService for ExecutionServiceImpl {
                         duration_ms,
                     }));
                 }
-                Some(JobEvent::Failed(_)) | Some(_) | None => {
+                Some(JobEvent::Failed(_)) | None => {
+                    cancel_guard.disarm();
+                    if attempt == 0 {
+                        exclude_worker_id = Some(assigned.worker_id);
+                        continue;
+                    }
+                    self.state.usage.record_job(ns, true, 0, 0);
+                    return Ok(Response::new(ExecuteCResponse {
+                        fallback_reason: "worker_execution_failed".to_string(),
+                        ..Default::default()
+                    }));
+                }
+                Some(_) => {
+                    cancel_guard.disarm();
+                    self.state
+                        .cancel_job_sync(&assigned.job_id, "unexpected non-terminal C job event");
                     if attempt == 0 {
                         exclude_worker_id = Some(assigned.worker_id);
                         continue;

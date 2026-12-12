@@ -1210,11 +1210,7 @@ pub fn build_remote_c_request(
         }
         if flag == "-c"
             || flag.starts_with("--target=")
-            || flag.starts_with("-mmacosx-version-min=")
-            || flag.starts_with("-mmacos-version-min=")
-            || flag
-                .strip_prefix("-mtargetos=macos")
-                .is_some_and(is_pure_dotted_version)
+            || extract_macos_deployment_flag(flag).is_some()
             || flag.starts_with("-x")
             || flag.starts_with("-fdebug-prefix-map=")
             || flag.starts_with("-ffile-prefix-map=")
@@ -2305,8 +2301,11 @@ mod tests {
             Ok(())
         );
 
+        assert!(extract_macos_deployment_flag("-mmacosx-version-min=14.0-simulator").is_none());
         for bad_args in [
             sargs(&["-mtargetos=macos14.0-simulator", "-c", "foo.c", "-o", "foo.o"]),
+            sargs(&["-mmacosx-version-min=14.0-simulator", "-c", "foo.c", "-o", "foo.o"]),
+            sargs(&["-mmacosx-version-min=bad", "-c", "foo.c", "-o", "foo.o"]),
             sargs(&["-mtargetos=ios17.0", "-c", "foo.c", "-o", "foo.o"]),
             sargs(&[
                 "-target",

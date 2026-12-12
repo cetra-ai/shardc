@@ -1258,6 +1258,7 @@ fn is_allowed_remote_c_flag(flag: &str) -> bool {
             | "-fstrict-overflow"
             | "-fno-strict-overflow"
             | "-fdelete-null-pointer-checks"
+            | "-fno-delete-null-pointer-checks"
             | "-fwrapv"
             | "-fno-common"
             | "-fcommon"
@@ -1344,7 +1345,11 @@ fn is_allowed_remote_c_flag(flag: &str) -> bool {
         .or_else(|| flag.strip_prefix("-mcpu="))
         .or_else(|| flag.strip_prefix("-mtune="))
     {
-        return is_safe_m_ident(val) && !val.eq_ignore_ascii_case("native");
+        return is_safe_m_ident(val)
+            && !val
+                .split('+')
+                .next()
+                .is_some_and(|base| base.eq_ignore_ascii_case("native"));
     }
     if let Some(val) = flag
         .strip_prefix("-mfpu=")
@@ -1483,7 +1488,10 @@ pub fn validate_execute_c_request(req: &crate::proto::ExecuteCRequest) -> Result
             req.preprocessed_size_bytes
         ));
     }
-    if !crate::worker::codegen_plugin::is_safe_filename(&req.output_rel_path) {
+    if !crate::worker::codegen_plugin::is_safe_filename(&req.output_rel_path)
+        || req.output_rel_path.len() > 255
+        || req.output_rel_path.bytes().any(|b| b == 0x7f)
+    {
         return Err(format!(
             "unsafe output_rel_path: {:?}",
             req.output_rel_path
@@ -2208,6 +2216,7 @@ mod tests {
                 "-fno-builtin-memcpy".to_string(),
                 "-falign-functions=16".to_string(),
                 "-mcpu=apple-m1".to_string(),
+                "-fno-delete-null-pointer-checks".to_string(),
                 "-pthread".to_string(),
                 "-stdlib=libc++".to_string(),
             ],
@@ -2330,7 +2339,9 @@ mod tests {
             "-emit-llvm",
             "-specs=/tmp/s",
             "-march=native",
+            "-march=native+crc",
             "-mcpu=native",
+            "-mcpu=native+crypto",
             "-mtune=native",
             "-Wl,-rpath,/tmp",
             "-Wa,--noexecstack",
@@ -2406,5 +2417,13 @@ mod tests {
         let mut bad_out = base_valid_execute_c_request();
         bad_out.output_rel_path = "../evil.o".to_string();
         assert!(validate_execute_c_request(&bad_out).is_err());
+
+        let mut long_out = base_valid_execute_c_request();
+        long_out.output_rel_path = "a".repeat(256);
+        assert!(validate_execute_c_request(&long_out).is_err());
+
+        let mut del_out = base_valid_execute_c_request();
+        del_out.output_rel_path = "bad\x7f.o".to_string();
+        assert!(validate_execute_c_request(&del_out).is_err());
     }
 }

@@ -3960,13 +3960,8 @@ async fn run_assigned_c_job(
     };
 
     let (exec_cancel_tx, exec_cancel_rx) = oneshot::channel();
-    let compile_res = tokio::select! {
-        biased;
-        _ = recv_cancel(&mut cancel_rx) => {
-            let _ = exec_cancel_tx.send(());
-            return;
-        }
-        res = async {
+    let compile_res = {
+        let compile_fut = async {
             match &sandbox_mode {
                 WorkerSandboxMode::LinuxNs {
                     bwrap_bin,
@@ -3999,7 +3994,17 @@ async fn run_assigned_c_job(
                     .await
                 }
             }
-        } => res,
+        };
+        tokio::pin!(compile_fut);
+        tokio::select! {
+            biased;
+            _ = recv_cancel(&mut cancel_rx) => {
+                let _ = exec_cancel_tx.send(());
+                let _ = compile_fut.await;
+                return;
+            }
+            res = &mut compile_fut => res,
+        }
     };
 
     let outcome = match compile_res {
@@ -4021,10 +4026,29 @@ async fn run_assigned_c_job(
             return;
         };
         let obj_size = obj_bytes.len() as u64;
-        let digest = blake3::hash(&obj_bytes).to_hex().to_string();
-        let inline_object = if obj_bytes.len() <= MAX_INLINE_OUTPUT_FILE_BYTES {
-            Some(encode_inline_blob(digest.clone(), obj_bytes))
-        } else {
+        let (digest, inline_object, upload_bytes) = match tokio::task::spawn_blocking(move || {
+            let digest = blake3::hash(&obj_bytes).to_hex().to_string();
+            if obj_bytes.len() <= MAX_INLINE_OUTPUT_FILE_BYTES {
+                let inline = encode_inline_blob(digest.clone(), obj_bytes);
+                (digest, Some(inline), None)
+            } else {
+                (digest, None, Some(obj_bytes))
+            }
+        })
+        .await
+        {
+            Ok(v) => v,
+            Err(err) => {
+                send_job_error(
+                    &out_tx,
+                    job_id,
+                    format!("clang object hash/encode task failed: {err}"),
+                )
+                .await;
+                return;
+            }
+        };
+        if let Some(obj_bytes) = upload_bytes {
             let upload_res = tokio::select! {
                 biased;
                 _ = recv_cancel(&mut cancel_rx) => return,
@@ -4039,8 +4063,7 @@ async fn run_assigned_c_job(
                 .await;
                 return;
             }
-            None
-        };
+        }
 
         if matches!(cancel_rx.try_recv(), Ok(())) {
             return;
@@ -9768,8 +9791,16 @@ mod tests {
 
     #[tokio::test]
     async fn run_assigned_c_job_compiles_inline_rejects_bad_inputs_and_handles_cancel() {
-        let clang = discover_clang(None)
-            .expect("host must have LLVM 19+ clang installed for worker::runner C tests");
+        let clang = match discover_clang(None) {
+            Some(c) => c,
+            None if !cfg!(target_os = "linux") => {
+                eprintln!(
+                    "skipping run_assigned_c_job_compiles_inline_rejects_bad_inputs_and_handles_cancel: no LLVM 19+ clang on non-Linux host"
+                );
+                return;
+            }
+            None => panic!("host must have LLVM 19+ clang installed for worker::runner C tests"),
+        };
         let dir = tempfile::tempdir().unwrap();
         let cas = CasStore::open(
             dir.path().join("cas"),

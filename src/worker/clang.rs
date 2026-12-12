@@ -240,6 +240,12 @@ pub fn discover_clang(explicit_path: Option<&Path>) -> Option<DiscoveredClang> {
         } else {
             path.to_path_buf()
         };
+        let resolved = if resolved.is_absolute() {
+            crate::client::classify::lexical_normalize(&resolved)
+        } else {
+            let cwd = std::env::current_dir().ok()?;
+            crate::client::classify::lexical_normalize(&cwd.join(&resolved))
+        };
         return probe_clang_candidate(resolved);
     }
 
@@ -295,8 +301,13 @@ pub fn build_remote_clang_args(
     Ok(args)
 }
 
-async fn recv_cancel(rx: &mut tokio::sync::oneshot::Receiver<()>) {
-    if rx.await.is_err() {
+async fn recv_cancel(rx: &mut Option<tokio::sync::oneshot::Receiver<()>>) {
+    let Some(inner) = rx.as_mut() else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    if inner.await.is_err() {
+        *rx = None;
         std::future::pending::<()>().await;
     }
 }
@@ -505,6 +516,12 @@ pub async fn run_direct_clang_compile(
         .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
+
+    let mut cancel_rx = match cancel_rx.try_recv() {
+        Ok(()) => anyhow::bail!("remote clang compile cancelled"),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty) => Some(cancel_rx),
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed) => None,
+    };
 
     let started = Instant::now();
     let mut child = cmd
@@ -824,8 +841,16 @@ mod tests {
 
     #[tokio::test]
     async fn direct_clang_compile_produces_valid_arm64_macho_and_detects_canonical_path_leak() {
-        let clang = discover_clang(None)
-            .expect("host must have LLVM 19+ clang installed for worker::clang tests");
+        let clang = match discover_clang(None) {
+            Some(c) => c,
+            None if !cfg!(target_os = "linux") => {
+                eprintln!(
+                    "skipping direct_clang_compile_produces_valid_arm64_macho_and_detects_canonical_path_leak: no LLVM 19+ clang on non-Linux host"
+                );
+                return;
+            }
+            None => panic!("host must have LLVM 19+ clang installed for worker::clang tests"),
+        };
         assert!(
             clang
                 .info

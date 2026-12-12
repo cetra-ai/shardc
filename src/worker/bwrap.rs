@@ -361,8 +361,13 @@ mod imp {
         }
     }
 
-    async fn recv_cancel(rx: &mut tokio::sync::oneshot::Receiver<()>) {
-        if rx.await.is_err() {
+    async fn recv_cancel(rx: &mut Option<tokio::sync::oneshot::Receiver<()>>) {
+        let Some(inner) = rx.as_mut() else {
+            std::future::pending::<()>().await;
+            return;
+        };
+        if inner.await.is_err() {
+            *rx = None;
             std::future::pending::<()>().await;
         }
     }
@@ -394,30 +399,37 @@ mod imp {
         }
     }
 
+    fn is_forbidden_clang_mount_root(path: &Path) -> bool {
+        matches!(
+            path.to_str(),
+            Some("/" | "/tmp" | "/var" | "/home" | "/opt" | "/usr" | "/etc" | "/run")
+        ) || path.as_os_str().is_empty()
+    }
+
     fn mount_clang_dir_and_libs(
         args: &mut Vec<OsString>,
         mounted_ro: &mut Vec<PathBuf>,
         dir: &Path,
     ) -> anyhow::Result<()> {
-        if matches!(
-            dir.to_str(),
-            Some("/" | "/tmp" | "/var" | "/home" | "/opt" | "/usr" | "/etc" | "/run")
-        ) || dir.as_os_str().is_empty()
-        {
+        let norm_dir = std::fs::canonicalize(dir)
+            .unwrap_or_else(|_| crate::client::classify::lexical_normalize(dir));
+        if is_forbidden_clang_mount_root(&norm_dir) || is_forbidden_clang_mount_root(dir) {
             return Ok(());
         }
         maybe_mount_ro_dir(args, mounted_ro, dir)?;
         if dir.file_name() == Some(OsStr::new("bin"))
             && let Some(prefix) = dir.parent()
-            && !matches!(
-                prefix.to_str(),
-                Some("/" | "/tmp" | "/var" | "/home" | "/opt" | "/usr" | "/etc" | "/run")
-            )
         {
-            for lib_sub in ["lib", "lib64"] {
-                let lib_dir = prefix.join(lib_sub);
-                if lib_dir.is_dir() {
-                    maybe_mount_ro_dir(args, mounted_ro, &lib_dir)?;
+            let norm_prefix = std::fs::canonicalize(prefix)
+                .unwrap_or_else(|_| crate::client::classify::lexical_normalize(prefix));
+            if !is_forbidden_clang_mount_root(&norm_prefix)
+                && !is_forbidden_clang_mount_root(prefix)
+            {
+                for lib_sub in ["lib", "lib64"] {
+                    let lib_dir = prefix.join(lib_sub);
+                    if lib_dir.is_dir() {
+                        maybe_mount_ro_dir(args, mounted_ro, &lib_dir)?;
+                    }
                 }
             }
         }
@@ -743,6 +755,14 @@ mod imp {
                     } else {
                         clang_bin_owned
                     };
+                let resolved_clang = if resolved_clang.is_absolute() {
+                    crate::client::classify::lexical_normalize(&resolved_clang)
+                } else {
+                    let cwd = std::env::current_dir().context(
+                        "failed to determine current working directory for clang_bin",
+                    )?;
+                    crate::client::classify::lexical_normalize(&cwd.join(&resolved_clang))
+                };
                 let canon_clang = std::fs::canonicalize(&resolved_clang).with_context(|| {
                     format!(
                         "failed to canonicalize clang binary {}",
@@ -848,6 +868,11 @@ mod imp {
             args.push(OsString::from(arg));
         }
 
+        let mut cancel_rx = match cancel_rx.try_recv() {
+            Ok(()) => anyhow::bail!("remote clang compile cancelled"),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => Some(cancel_rx),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => None,
+        };
         let (mut cmd, cg_guard) = cgroup_cpu.wrap_bwrap_command(1, bwrap_bin, &args)?;
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -908,27 +933,35 @@ mod imp {
         kill_guard.stdout_abort = None;
         kill_guard.stderr_abort = None;
 
+        if !status.success()
+            && let Some(limit_bytes) =
+                cg_guard.as_ref().and_then(|cg| cg.oom_kill_limit_bytes(status))
+        {
+            use std::os::unix::process::ExitStatusExt as _;
+            let detail = match (status.code(), status.signal()) {
+                (Some(code), _) => format!("exit code {code}"),
+                (None, Some(sig)) => format!("signal {sig}"),
+                _ => format!("status {status}"),
+            };
+            if limit_bytes > 0 {
+                let limit_mib = limit_bytes.div_ceil(1024 * 1024);
+                anyhow::bail!(
+                    "bwrap clang compile exceeded worker memory limit ({limit_mib} MiB) ({detail}): {}",
+                    String::from_utf8_lossy(&stderr_bytes).trim()
+                );
+            }
+            anyhow::bail!(
+                "bwrap clang compile exceeded worker memory limit ({detail}): {}",
+                String::from_utf8_lossy(&stderr_bytes).trim()
+            );
+        }
+
         if status.code().is_none() {
             use std::os::unix::process::ExitStatusExt as _;
             let detail = match status.signal() {
                 Some(sig) => format!("signal {sig}"),
                 None => format!("status {status}"),
             };
-            if let Some(limit_bytes) =
-                cg_guard.as_ref().and_then(|cg| cg.oom_kill_limit_bytes(status))
-            {
-                if limit_bytes > 0 {
-                    let limit_mib = limit_bytes.div_ceil(1024 * 1024);
-                    anyhow::bail!(
-                        "bwrap clang compile exceeded worker memory limit ({limit_mib} MiB) ({detail}): {}",
-                        String::from_utf8_lossy(&stderr_bytes).trim()
-                    );
-                }
-                anyhow::bail!(
-                    "bwrap clang compile exceeded worker memory limit ({detail}): {}",
-                    String::from_utf8_lossy(&stderr_bytes).trim()
-                );
-            }
             anyhow::bail!(
                 "bwrap clang compile terminated by {detail}: {}",
                 String::from_utf8_lossy(&stderr_bytes).trim()
