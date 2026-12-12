@@ -14,8 +14,8 @@ use uuid::Uuid;
 use crate::action_key::{request_link_mode, request_requires_host_abi};
 use crate::cas::{
     CasBlobKey, CasError, CasStore, CasWriter, PinGuard, decode_inline_blob, decompress_chunk,
-    encode_blob_chunks, resolve_download_zstd_level, spawn_stream_encode_file_chunks,
-    spawn_stream_encode_file_chunks_with_level,
+    encode_blob_chunks, encode_inline_blob, resolve_download_zstd_level,
+    spawn_stream_encode_file_chunks, spawn_stream_encode_file_chunks_with_level,
 };
 use crate::config::{Config, SANDBOX_MODE_LINUX_NS, normalize_and_validate_sandbox_mode};
 use crate::direct_fetch::{
@@ -28,18 +28,20 @@ use crate::proto::worker_service_client::WorkerServiceClient;
 use crate::proto::{
     BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BitcodeCguDone, BitcodeCguEmit,
     BitcodeCguResult, BitcodeCguTask, BitcodeShardSpec, BlobChunk, CANONICAL_PREFIX,
-    DeliverShardObjects, DownloadBlobRequest, ExecuteRequest, GlibcVersion, HTTP2_CONN_WINDOW_BYTES,
-    HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputFile, InputKind, JobCompleted, JobExecutionError,
-    JobLinkFallback, JobPipelinedMetadata, JobSlotsReleased, JobSlotsRequest, LinkMode,
-    MAX_CONCURRENT_CAS_TRANSFERS,
-    MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES,
-    ShardCompileError, ShardCompleted, ShardRole, ShardSpec, ToolchainInfo, UpdateToolchains,
-    UploadBlobLiveAck, UploadBlobLiveStage, WorkerHeartbeat, WorkerRegister, WorkerToCoordinator,
-    batch_download_blob_event, coordinator_to_worker, worker_to_coordinator,
+    CJobCompleted, CObjectResult, DeliverShardObjects, DownloadBlobRequest, ExecuteCRequest,
+    ExecuteRequest, GlibcVersion, HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, InlineBlob,
+    InputFile, InputKind, JobCompleted, JobExecutionError, JobLinkFallback, JobPipelinedMetadata,
+    JobSlotsReleased, JobSlotsRequest, LinkMode, MAX_CONCURRENT_CAS_TRANSFERS,
+    MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_INPUT_FILE_BYTES, MAX_INLINE_OUTPUT_FILE_BYTES,
+    MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile, ShardCompileError, ShardCompleted, ShardRole,
+    ShardSpec, ToolchainInfo, UpdateToolchains, UploadBlobLiveAck, UploadBlobLiveStage,
+    WorkerHeartbeat, WorkerRegister, WorkerToCoordinator, batch_download_blob_event,
+    coordinator_to_worker, worker_to_coordinator,
 };
 use crate::transport::{CoordinatorChannel, CoordinatorClientTransport};
 use crate::tree_bundle::MAX_TREE_BUNDLE_EXTRACT_BYTES;
 use crate::worker::bwrap::{WorkerSandboxMode, probe_bwrap_sandbox};
+use crate::worker::clang::{DiscoveredClang, discover_clang, run_direct_clang_compile};
 use crate::worker::codegen_plugin::{
     AssembleIpcBarrier, BarrierDecision, IMPORTED_MANIFEST_FILENAME, ShardManifestModule,
     cached_plugin_path, ensure_plugin_built, ensure_plugin_built_async, failed_marker_path,
@@ -1907,6 +1909,23 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
     let toolchain_gen = Arc::new(AtomicU64::new(0));
     let glibc_version = detect_glibc_version();
     let supports_native_linking = probe_native_linker_available();
+    let clang_path_cfg = config.worker.clang_path.clone();
+    let discovered_clang = Arc::new(
+        tokio::task::spawn_blocking(move || discover_clang(clang_path_cfg.as_deref()))
+            .await
+            .unwrap_or(None),
+    );
+    if let Some(ref clang) = *discovered_clang {
+        tracing::info!(
+            clang_bin = %clang.clang_bin.display(),
+            clang_version = %clang.info.clang_version,
+            targets = ?clang.info.supported_targets,
+            languages = ?clang.info.supported_languages,
+            "discovered remote clang toolchain"
+        );
+    } else {
+        tracing::debug!("no LLVM 19+ clang toolchain discovered; remote C execution disabled");
+    }
 
     let base_score = tokio::task::spawn_blocking(measure_cpu_speed_score)
         .await
@@ -2141,7 +2160,7 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                 sandbox_mode: sandbox_mode.clone(),
                 supports_manifest_dir_mount: is_linux_ns,
                 supports_workspace_layout: true,
-                clang: None,
+                clang: discovered_clang.as_ref().as_ref().map(|c| c.info.clone()),
             })),
         };
         if out_tx.send(reg_msg).await.is_err() {
@@ -2765,8 +2784,58 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                                     }
                                 }
                             }
-                            Some(coordinator_to_worker::Msg::AssignCJob(_)) => {
-                                tracing::debug!("ignoring AssignCJob before Phase 13c.2 wiring");
+                            Some(coordinator_to_worker::Msg::AssignCJob(assign)) => {
+                                let job_id = assign.job_id;
+                                let Some(req) = assign.request else {
+                                    let _ = out_tx
+                                        .send(WorkerToCoordinator {
+                                            msg: Some(worker_to_coordinator::Msg::JobError(
+                                                JobExecutionError {
+                                                    job_id,
+                                                    reason: "AssignCJob missing request"
+                                                        .to_string(),
+                                                },
+                                            )),
+                                        })
+                                        .await;
+                                    continue;
+                                };
+
+                                let (cancel_tx, cancel_rx) = oneshot::channel();
+                                active_cancels
+                                    .lock()
+                                    .expect("active_cancels mutex poisoned")
+                                    .insert(job_id.clone(), cancel_tx);
+                                let cancel_guard = CancelKeyGuard {
+                                    active_cancels: Arc::clone(&active_cancels),
+                                    key: job_id.clone(),
+                                };
+
+                                let discovered_clang_c = Arc::clone(&discovered_clang);
+                                let cas_pool_c = Arc::clone(&cas_pool);
+                                let cas_c = Arc::clone(&sandbox_mgr.cas);
+                                let semaphore_c = Arc::clone(&semaphore);
+                                let active_jobs_c = Arc::clone(&active_jobs);
+                                let out_tx_c = out_tx.clone();
+                                let sandbox_mode_c = resolved_sandbox_mode.clone();
+
+                                job_tasks.spawn(async move {
+                                    run_assigned_c_job(
+                                        job_id,
+                                        req,
+                                        discovered_clang_c,
+                                        cas_pool_c,
+                                        cas_c,
+                                        semaphore_c,
+                                        active_jobs_c,
+                                        out_tx_c,
+                                        sandbox_mode_c,
+                                        job_timeout,
+                                        cancel_rx,
+                                        cancel_guard,
+                                    )
+                                    .await;
+                                });
                             }
                             Some(coordinator_to_worker::Msg::Registered(_)) | None => {}
                         },
@@ -3702,6 +3771,324 @@ async fn run_bitcode_cgu_task(
             })),
         })
         .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_assigned_c_job(
+    job_id: String,
+    req: ExecuteCRequest,
+    discovered_clang: Arc<Option<DiscoveredClang>>,
+    cas_pool: Arc<WorkerCasPool>,
+    cas: Arc<CasStore>,
+    semaphore: Arc<Semaphore>,
+    active_jobs: Arc<AtomicU32>,
+    out_tx: mpsc::Sender<WorkerToCoordinator>,
+    sandbox_mode: WorkerSandboxMode,
+    job_timeout: Duration,
+    mut cancel_rx: oneshot::Receiver<()>,
+    _cancel_guard: CancelKeyGuard,
+) {
+    let _permit = tokio::select! {
+        biased;
+        _ = recv_cancel(&mut cancel_rx) => return,
+        res = semaphore.acquire_owned() => match res {
+            Ok(p) => p,
+            Err(_) => {
+                send_job_error(&out_tx, job_id, "worker semaphore closed".to_string()).await;
+                return;
+            }
+        },
+    };
+    let _active_guard = ActiveJobGuard::new(active_jobs);
+
+    let Some(clang) = discovered_clang.as_ref().as_ref() else {
+        send_job_error(
+            &out_tx,
+            job_id,
+            "worker has no capable LLVM 19+ clang toolchain".to_string(),
+        )
+        .await;
+        return;
+    };
+
+    if let Err(reason) = crate::coordinator::validate::validate_execute_c_request(&req) {
+        send_job_error(&out_tx, job_id, reason).await;
+        return;
+    }
+
+    if !clang
+        .info
+        .supported_targets
+        .iter()
+        .any(|t| t == &req.target_triple)
+        || !clang
+            .info
+            .supported_languages
+            .iter()
+            .any(|l| l == &req.language)
+    {
+        send_job_error(
+            &out_tx,
+            job_id,
+            format!(
+                "worker clang {} does not support target={} language={}",
+                clang.info.clang_version, req.target_triple, req.language
+            ),
+        )
+        .await;
+        return;
+    }
+
+    let uploader = GrpcOutputUploader {
+        cas_pool,
+        cas,
+        bg_uploads: None,
+        allow_overlapped_upload: false,
+        conditional_overlapped_upload_cap: None,
+        local_cas_for_direct_fetch: None,
+    };
+
+    let preprocessed_bytes = if let Some(inline) = req.inline_preprocessed.clone() {
+        let decode_res = tokio::select! {
+            biased;
+            _ = recv_cancel(&mut cancel_rx) => return,
+            res = tokio::task::spawn_blocking(move || {
+                decode_inline_blob(inline, MAX_INLINE_INPUT_FILE_BYTES)
+            }) => res,
+        };
+        let (decoded_digest, bytes) = match decode_res {
+            Ok(Ok(v)) => v,
+            Ok(Err(err)) => {
+                send_job_error(
+                    &out_tx,
+                    job_id,
+                    format!("invalid inline_preprocessed blob: {err}"),
+                )
+                .await;
+                return;
+            }
+            Err(err) => {
+                send_job_error(
+                    &out_tx,
+                    job_id,
+                    format!("inline_preprocessed decode task failed: {err}"),
+                )
+                .await;
+                return;
+            }
+        };
+        if decoded_digest != req.preprocessed_digest {
+            send_job_error(
+                &out_tx,
+                job_id,
+                format!(
+                    "inline_preprocessed digest {} != preprocessed_digest {}",
+                    decoded_digest, req.preprocessed_digest
+                ),
+            )
+            .await;
+            return;
+        }
+        if bytes.len() as u64 != req.preprocessed_size_bytes {
+            send_job_error(
+                &out_tx,
+                job_id,
+                format!(
+                    "inline_preprocessed length {} != preprocessed_size_bytes {}",
+                    bytes.len(),
+                    req.preprocessed_size_bytes
+                ),
+            )
+            .await;
+            return;
+        }
+        bytes
+    } else {
+        let dl_res = tokio::select! {
+            biased;
+            _ = recv_cancel(&mut cancel_rx) => return,
+            res = uploader.download_blob_bytes(
+                &req.preprocessed_digest,
+                req.preprocessed_size_bytes,
+            ) => res,
+        };
+        let bytes = match dl_res {
+            Ok(b) => b,
+            Err(err) => {
+                send_job_error(
+                    &out_tx,
+                    job_id,
+                    format!(
+                        "failed fetching preprocessed input {} from CAS: {err:#}",
+                        req.preprocessed_digest
+                    ),
+                )
+                .await;
+                return;
+            }
+        };
+        let expected_digest = req.preprocessed_digest.clone();
+        let (bytes, actual_digest) = match tokio::task::spawn_blocking(move || {
+            let digest = blake3::hash(&bytes).to_hex().to_string();
+            (bytes, digest)
+        })
+        .await
+        {
+            Ok(v) => v,
+            Err(err) => {
+                send_job_error(
+                    &out_tx,
+                    job_id,
+                    format!("preprocessed input hash check failed: {err}"),
+                )
+                .await;
+                return;
+            }
+        };
+        if actual_digest != expected_digest {
+            send_job_error(
+                &out_tx,
+                job_id,
+                format!(
+                    "CAS preprocessed input digest mismatch: expected {expected_digest}, got {actual_digest}"
+                ),
+            )
+            .await;
+            return;
+        }
+        bytes
+    };
+
+    let (exec_cancel_tx, exec_cancel_rx) = oneshot::channel();
+    let compile_res = tokio::select! {
+        biased;
+        _ = recv_cancel(&mut cancel_rx) => {
+            let _ = exec_cancel_tx.send(());
+            return;
+        }
+        res = async {
+            match &sandbox_mode {
+                WorkerSandboxMode::LinuxNs {
+                    bwrap_bin,
+                    max_job_fsize_bytes,
+                    cgroup_cpu,
+                    ..
+                } => {
+                    crate::worker::bwrap::run_bwrap_clang_compile_with_cgroup(
+                        bwrap_bin,
+                        &clang.clang_bin,
+                        &req,
+                        &preprocessed_bytes,
+                        job_timeout,
+                        *max_job_fsize_bytes,
+                        crate::coordinator::validate::MAX_REMOTE_C_OBJECT_BYTES,
+                        cgroup_cpu,
+                        exec_cancel_rx,
+                    )
+                    .await
+                }
+                WorkerSandboxMode::None => {
+                    run_direct_clang_compile(
+                        &clang.clang_bin,
+                        &req,
+                        &preprocessed_bytes,
+                        job_timeout,
+                        crate::coordinator::validate::MAX_REMOTE_C_OBJECT_BYTES,
+                        exec_cancel_rx,
+                    )
+                    .await
+                }
+            }
+        } => res,
+    };
+
+    let outcome = match compile_res {
+        Ok(o) => o,
+        Err(err) => {
+            send_job_error(&out_tx, job_id, format!("clang execution failed: {err:#}")).await;
+            return;
+        }
+    };
+
+    if outcome.exit_code == 0 {
+        let Some(obj_bytes) = outcome.object_bytes else {
+            send_job_error(
+                &out_tx,
+                job_id,
+                "clang exited 0 without producing object_bytes".to_string(),
+            )
+            .await;
+            return;
+        };
+        let obj_size = obj_bytes.len() as u64;
+        let digest = blake3::hash(&obj_bytes).to_hex().to_string();
+        let inline_object = if obj_bytes.len() <= MAX_INLINE_OUTPUT_FILE_BYTES {
+            Some(encode_inline_blob(digest.clone(), obj_bytes))
+        } else {
+            let upload_res = tokio::select! {
+                biased;
+                _ = recv_cancel(&mut cancel_rx) => return,
+                res = uploader.upload_blob(&digest, obj_bytes) => res,
+            };
+            if let Err(err) = upload_res {
+                send_job_error(
+                    &out_tx,
+                    job_id,
+                    format!("failed uploading clang object {digest} to CAS: {err:#}"),
+                )
+                .await;
+                return;
+            }
+            None
+        };
+
+        if matches!(cancel_rx.try_recv(), Ok(())) {
+            return;
+        }
+
+        let _ = out_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::CJobCompleted(CJobCompleted {
+                    job_id,
+                    result: Some(CObjectResult {
+                        exit_code: 0,
+                        stdout: outcome.stdout,
+                        stderr: outcome.stderr,
+                        object_file: Some(OutputFile {
+                            rel_path: req.output_rel_path,
+                            digest,
+                            size_bytes: obj_size,
+                            is_executable: false,
+                        }),
+                    }),
+                    duration_ms: outcome.duration_ms,
+                    inline_object,
+                    embeds_canonical_path: outcome.embeds_canonical_path,
+                })),
+            })
+            .await;
+    } else {
+        if matches!(cancel_rx.try_recv(), Ok(())) {
+            return;
+        }
+
+        let _ = out_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::CJobCompleted(CJobCompleted {
+                    job_id,
+                    result: Some(CObjectResult {
+                        exit_code: outcome.exit_code,
+                        stdout: outcome.stdout,
+                        stderr: outcome.stderr,
+                        object_file: None,
+                    }),
+                    duration_ms: outcome.duration_ms,
+                    inline_object: None,
+                    embeds_canonical_path: false,
+                })),
+            })
+            .await;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9373,6 +9760,157 @@ mod tests {
             Duration::from_secs(30),
             c_rx4,
             guard4,
+        )
+        .await;
+        assert!(active_cancels.lock().unwrap().is_empty());
+        assert!(out_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn run_assigned_c_job_compiles_inline_rejects_bad_inputs_and_handles_cancel() {
+        let clang = discover_clang(None)
+            .expect("host must have LLVM 19+ clang installed for worker::runner C tests");
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(
+            dir.path().join("cas"),
+            crate::cas::CasKeyMode::DigestAndExec,
+            1024 * 1024,
+        )
+        .unwrap();
+        let lazy_ch = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        let cas_pool = Arc::new(WorkerCasPool::from_single(CasServiceClient::new(
+            crate::transport::wrap_unauthenticated_channel(lazy_ch),
+        )));
+        let semaphore = Arc::new(Semaphore::new(2));
+        let active_jobs = Arc::new(AtomicU32::new(0));
+        let active_cancels = Arc::new(Mutex::new(HashMap::new()));
+        let (out_tx, mut out_rx) = mpsc::channel(8);
+
+        let src = b"int c_add(int a, int b) { return a + b; }\n";
+        let digest = blake3::hash(src).to_hex().to_string();
+        let valid_req = ExecuteCRequest {
+            protocol_version: crate::proto::PROTOCOL_VERSION,
+            target_triple: "aarch64-apple-darwin".to_string(),
+            deployment_target: "14.0".to_string(),
+            language: "c".to_string(),
+            compile_flags: vec!["-O2".to_string()],
+            preprocessed_digest: digest.clone(),
+            preprocessed_size_bytes: src.len() as u64,
+            inline_preprocessed: Some(encode_inline_blob(digest, src.to_vec())),
+            output_rel_path: "demo.o".to_string(),
+            no_cache: false,
+            session_id: String::new(),
+            local_idle_slots: 0,
+            prefer_remote_queue: false,
+        };
+
+        // (a) Valid inline C compile -> CJobCompleted with inline_object & valid Mach-O arm64.
+        let (c_tx1, c_rx1) = oneshot::channel();
+        active_cancels
+            .lock()
+            .unwrap()
+            .insert("c-job-1".to_string(), c_tx1);
+        let guard1 = CancelKeyGuard {
+            active_cancels: Arc::clone(&active_cancels),
+            key: "c-job-1".to_string(),
+        };
+        let discovered = Arc::new(Some(clang));
+        run_assigned_c_job(
+            "c-job-1".to_string(),
+            valid_req.clone(),
+            Arc::clone(&discovered),
+            Arc::clone(&cas_pool),
+            Arc::clone(&cas),
+            Arc::clone(&semaphore),
+            Arc::clone(&active_jobs),
+            out_tx.clone(),
+            WorkerSandboxMode::None,
+            Duration::from_secs(30),
+            c_rx1,
+            guard1,
+        )
+        .await;
+        match out_rx.recv().await.and_then(|m| m.msg) {
+            Some(worker_to_coordinator::Msg::CJobCompleted(done)) => {
+                assert_eq!(done.job_id, "c-job-1");
+                assert!(!done.embeds_canonical_path);
+                let res = done.result.expect("result");
+                assert_eq!(res.exit_code, 0);
+                let obj_file = res.object_file.expect("object_file");
+                assert_eq!(obj_file.rel_path, "demo.o");
+                let inline = done.inline_object.expect("inline_object");
+                let (dec_digest, dec_bytes) =
+                    decode_inline_blob(inline, MAX_INLINE_OUTPUT_FILE_BYTES).unwrap();
+                assert_eq!(dec_digest, obj_file.digest);
+                assert!(crate::worker::clang::is_valid_object_for_target(
+                    &dec_bytes,
+                    "aarch64-apple-darwin"
+                ));
+            }
+            other => panic!("expected CJobCompleted, got {other:?}"),
+        }
+        assert!(active_cancels.lock().unwrap().is_empty());
+
+        // (b) Forbidden flag -> JobError (defense-in-depth).
+        let mut bad_req = valid_req.clone();
+        bad_req.compile_flags = vec!["--config=/etc/passwd".to_string()];
+        let (c_tx2, c_rx2) = oneshot::channel();
+        active_cancels
+            .lock()
+            .unwrap()
+            .insert("c-job-bad".to_string(), c_tx2);
+        let guard2 = CancelKeyGuard {
+            active_cancels: Arc::clone(&active_cancels),
+            key: "c-job-bad".to_string(),
+        };
+        run_assigned_c_job(
+            "c-job-bad".to_string(),
+            bad_req,
+            Arc::clone(&discovered),
+            Arc::clone(&cas_pool),
+            Arc::clone(&cas),
+            Arc::clone(&semaphore),
+            Arc::clone(&active_jobs),
+            out_tx.clone(),
+            WorkerSandboxMode::None,
+            Duration::from_secs(30),
+            c_rx2,
+            guard2,
+        )
+        .await;
+        match out_rx.recv().await.and_then(|m| m.msg) {
+            Some(worker_to_coordinator::Msg::JobError(err)) => {
+                assert_eq!(err.job_id, "c-job-bad");
+            }
+            other => panic!("expected JobError, got {other:?}"),
+        }
+
+        // (c) Pre-signalled cancel_rx cleans up active_cancels without emitting anything.
+        let (c_tx3, c_rx3) = oneshot::channel();
+        active_cancels
+            .lock()
+            .unwrap()
+            .insert("c-job-cancel".to_string(), c_tx3);
+        let guard3 = CancelKeyGuard {
+            active_cancels: Arc::clone(&active_cancels),
+            key: "c-job-cancel".to_string(),
+        };
+        if let Some(tx) = active_cancels.lock().unwrap().remove("c-job-cancel") {
+            let _ = tx.send(());
+        }
+        run_assigned_c_job(
+            "c-job-cancel".to_string(),
+            valid_req,
+            discovered,
+            cas_pool,
+            cas,
+            semaphore,
+            active_jobs,
+            out_tx,
+            WorkerSandboxMode::None,
+            Duration::from_secs(30),
+            c_rx3,
+            guard3,
         )
         .await;
         assert!(active_cancels.lock().unwrap().is_empty());

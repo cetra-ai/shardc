@@ -42,26 +42,42 @@ pub struct BwrapMountSpec<'a> {
     pub cgroup_cpu: &'a CgroupCpuController,
 }
 
+#[derive(Debug, Clone)]
+pub struct ClangCompileOutcome {
+    pub exit_code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub object_bytes: Option<Vec<u8>>,
+    pub embeds_canonical_path: bool,
+    pub duration_ms: u64,
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
-    use std::ffi::OsString;
+    use std::ffi::{OsStr, OsString};
     use std::io::ErrorKind;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::process::Stdio;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use anyhow::Context;
 
+    use crate::coordinator::validate::clang_cpp_output_language;
+    use crate::path_leak::{PathLeakNeedles, scan_bytes_for_canonical_path_leaks};
     use crate::proto::CANONICAL_PREFIX;
     use crate::worker::bitcode::{
         BitcodeCodeGenSpec, INTERNAL_BITCODE_COMPILE_SUBCOMMAND, MAX_BITCODE_INPUT_BYTES,
         MAX_BITCODE_OBJECT_BYTES,
     };
     use crate::worker::cgroup::{CgroupCpuController, JobCgroupGuard};
+    use crate::worker::clang::{
+        MAX_C_OBJECT_STDIO_BYTES, build_remote_clang_args, is_valid_object_for_target,
+        spawn_bounded_pipe_reader,
+    };
     use crate::worker::safe_fs;
 
-    use super::BwrapMountSpec;
+    use super::{BwrapMountSpec, ClangCompileOutcome};
 
     const MAX_BWRAP_HELPER_STDERR_BYTES: usize = 16 * 1024;
     const BASE_SYSTEM_ENTRIES: &[&str] = &["/lib", "/lib64", "/bin", "/sbin"];
@@ -317,6 +333,7 @@ mod imp {
 
     struct ProcessGroupKillGuard {
         pgid: Option<i32>,
+        stdout_abort: Option<tokio::task::AbortHandle>,
         stderr_abort: Option<tokio::task::AbortHandle>,
     }
 
@@ -335,10 +352,76 @@ mod imp {
                     libc::kill(-pgid, libc::SIGKILL);
                 }
             }
+            if let Some(abort) = self.stdout_abort.take() {
+                abort.abort();
+            }
             if let Some(abort) = self.stderr_abort.take() {
                 abort.abort();
             }
         }
+    }
+
+    async fn recv_cancel(rx: &mut tokio::sync::oneshot::Receiver<()>) {
+        if rx.await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    async fn kill_child_and_reap(
+        child: &mut tokio::process::Child,
+        pgid: Option<i32>,
+        kill_guard: &mut ProcessGroupKillGuard,
+    ) {
+        if let Some(pgid) = pgid
+            && pgid > 0
+        {
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+        let _ = child.start_kill();
+        if tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .is_ok_and(|r| r.is_ok())
+        {
+            kill_guard.disarm();
+        }
+        if let Some(abort) = kill_guard.stdout_abort.take() {
+            abort.abort();
+        }
+        if let Some(abort) = kill_guard.stderr_abort.take() {
+            abort.abort();
+        }
+    }
+
+    fn mount_clang_dir_and_libs(
+        args: &mut Vec<OsString>,
+        mounted_ro: &mut Vec<PathBuf>,
+        dir: &Path,
+    ) -> anyhow::Result<()> {
+        if matches!(
+            dir.to_str(),
+            Some("/" | "/tmp" | "/var" | "/home" | "/opt" | "/usr" | "/etc" | "/run")
+        ) || dir.as_os_str().is_empty()
+        {
+            return Ok(());
+        }
+        maybe_mount_ro_dir(args, mounted_ro, dir)?;
+        if dir.file_name() == Some(OsStr::new("bin"))
+            && let Some(prefix) = dir.parent()
+            && !matches!(
+                prefix.to_str(),
+                Some("/" | "/tmp" | "/var" | "/home" | "/opt" | "/usr" | "/etc" | "/run")
+            )
+        {
+            for lib_sub in ["lib", "lib64"] {
+                let lib_dir = prefix.join(lib_sub);
+                if lib_dir.is_dir() {
+                    maybe_mount_ro_dir(args, mounted_ro, &lib_dir)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -511,6 +594,7 @@ mod imp {
             .filter(|&id| id > 0);
         let mut kill_guard = ProcessGroupKillGuard {
             pgid,
+            stdout_abort: None,
             stderr_abort: None,
         };
 
@@ -616,6 +700,293 @@ mod imp {
         })
         .await
         .context("bwrap bitcode output read task panicked")?
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_bwrap_clang_compile_with_cgroup(
+        bwrap_bin: &Path,
+        clang_bin: &Path,
+        req: &crate::proto::ExecuteCRequest,
+        preprocessed_bytes: &[u8],
+        timeout: Duration,
+        max_job_fsize_bytes: u64,
+        max_object_bytes: u64,
+        cgroup_cpu: &CgroupCpuController,
+        mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
+    ) -> anyhow::Result<ClangCompileOutcome> {
+        anyhow::ensure!(
+            !preprocessed_bytes.is_empty(),
+            "preprocessed C input is empty"
+        );
+        anyhow::ensure!(
+            !clang_bin.as_os_str().is_empty(),
+            "clang_bin must not be empty"
+        );
+        let (_cpp_lang, input_filename) = clang_cpp_output_language(&req.language)
+            .ok_or_else(|| anyhow::anyhow!("unsupported remote C language: {:?}", req.language))?;
+
+        let clang_bin_owned = clang_bin.to_path_buf();
+        let bytes_owned = preprocessed_bytes.to_vec();
+        let input_filename_owned = input_filename.to_string();
+
+        let (work_dir_guard, in_dir, out_dir, resolved_clang, canon_clang) =
+            tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                let resolved_clang =
+                    if clang_bin_owned.components().count() == 1 && !clang_bin_owned.is_absolute()
+                    {
+                        find_executable_in_path(&clang_bin_owned).ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "failed to locate {:?} on PATH",
+                                clang_bin_owned.display()
+                            )
+                        })?
+                    } else {
+                        clang_bin_owned
+                    };
+                let canon_clang = std::fs::canonicalize(&resolved_clang).with_context(|| {
+                    format!(
+                        "failed to canonicalize clang binary {}",
+                        resolved_clang.display()
+                    )
+                })?;
+                anyhow::ensure!(
+                    canon_clang.is_file(),
+                    "clang binary {} is not a regular file",
+                    canon_clang.display()
+                );
+
+                let work_dir = tempfile::Builder::new()
+                    .prefix("shardc-c-")
+                    .tempdir()
+                    .context("failed creating ephemeral bwrap clang tempdir")?;
+                let guard = WritableTempDirGuard(Some(work_dir));
+                let root = guard.0.as_ref().expect("guard holds TempDir").path();
+                let in_dir = root.join("in");
+                let out_dir = root.join("out");
+                std::fs::create_dir_all(&in_dir).with_context(|| {
+                    format!("failed creating bwrap clang in dir {}", in_dir.display())
+                })?;
+                std::fs::create_dir_all(&out_dir).with_context(|| {
+                    format!("failed creating bwrap clang out dir {}", out_dir.display())
+                })?;
+                std::fs::write(in_dir.join(&input_filename_owned), &bytes_owned).with_context(
+                    || {
+                        format!(
+                            "failed writing bwrap clang input {}",
+                            in_dir.join(&input_filename_owned).display()
+                        )
+                    },
+                )?;
+                Ok((guard, in_dir, out_dir, resolved_clang, canon_clang))
+            })
+            .await
+            .context("bwrap clang setup task panicked")??;
+
+        let mut args = vec![
+            OsString::from("--unshare-all"),
+            OsString::from("--cap-drop"),
+            OsString::from("ALL"),
+            OsString::from("--hostname"),
+            OsString::from("shardc"),
+            OsString::from("--die-with-parent"),
+            OsString::from("--new-session"),
+            OsString::from("--clearenv"),
+        ];
+        append_base_system_ro_mounts(&mut args)?;
+
+        let tmpfs_cap = if max_job_fsize_bytes > 0 {
+            max_job_fsize_bytes.min(512 * 1024 * 1024)
+        } else {
+            512 * 1024 * 1024
+        };
+        args.extend([
+            OsString::from("--size"),
+            OsString::from(tmpfs_cap.to_string()),
+            OsString::from("--tmpfs"),
+            OsString::from("/tmp"),
+            OsString::from("--proc"),
+            OsString::from("/proc"),
+            OsString::from("--dev"),
+            OsString::from("/dev"),
+        ]);
+
+        let mut mounted_ro = seed_base_mounted_ro();
+        if let Some(clang_parent) = resolved_clang.parent() {
+            mount_clang_dir_and_libs(&mut args, &mut mounted_ro, clang_parent)?;
+        }
+        if let Some(canon_parent) = canon_clang.parent() {
+            mount_clang_dir_and_libs(&mut args, &mut mounted_ro, canon_parent)?;
+        }
+
+        let in_mount = format!("{CANONICAL_PREFIX}/in");
+        let out_mount = format!("{CANONICAL_PREFIX}/emit");
+        let in_sandbox_input = PathBuf::from(format!("{in_mount}/{input_filename}"));
+        let in_sandbox_output = PathBuf::from(format!("{out_mount}/output.o"));
+        let clang_args = build_remote_clang_args(req, &in_sandbox_input, &in_sandbox_output)?;
+
+        args.extend([
+            OsString::from("--dir"),
+            OsString::from(CANONICAL_PREFIX),
+            OsString::from("--ro-bind"),
+            in_dir.into_os_string(),
+            OsString::from(&in_mount),
+            OsString::from("--bind"),
+            out_dir.clone().into_os_string(),
+            OsString::from(&out_mount),
+            OsString::from("--chdir"),
+            OsString::from(&out_mount),
+            OsString::from("--setenv"),
+            OsString::from("TMPDIR"),
+            OsString::from("/tmp"),
+            OsString::from("--setenv"),
+            OsString::from("PATH"),
+            OsString::from("/usr/bin:/bin"),
+            OsString::from("--"),
+            resolved_clang.into_os_string(),
+        ]);
+        for arg in &clang_args {
+            args.push(OsString::from(arg));
+        }
+
+        let (mut cmd, cg_guard) = cgroup_cpu.wrap_bwrap_command(1, bwrap_bin, &args)?;
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true);
+        apply_rlimit_fsize(&mut cmd, max_job_fsize_bytes);
+
+        let started = Instant::now();
+        let mut child = cmd.spawn().with_context(|| {
+            format!(
+                "failed to spawn bwrap clang compile via {}",
+                bwrap_bin.display()
+            )
+        })?;
+        let pgid = child
+            .id()
+            .and_then(|id| i32::try_from(id).ok())
+            .filter(|&id| id > 0);
+        let mut kill_guard = ProcessGroupKillGuard {
+            pgid,
+            stdout_abort: None,
+            stderr_abort: None,
+        };
+
+        let stdout_task =
+            spawn_bounded_pipe_reader(child.stdout.take(), MAX_C_OBJECT_STDIO_BYTES);
+        let stderr_task =
+            spawn_bounded_pipe_reader(child.stderr.take(), MAX_C_OBJECT_STDIO_BYTES);
+        kill_guard.stdout_abort = Some(stdout_task.abort_handle());
+        kill_guard.stderr_abort = Some(stderr_task.abort_handle());
+
+        let status = tokio::select! {
+            biased;
+            _ = recv_cancel(&mut cancel_rx) => {
+                kill_child_and_reap(&mut child, pgid, &mut kill_guard).await;
+                anyhow::bail!("bwrap clang compile cancelled");
+            }
+            wait_res = tokio::time::timeout(timeout, child.wait()) => {
+                match wait_res {
+                    Ok(Ok(status)) => {
+                        kill_guard.disarm();
+                        status
+                    }
+                    Ok(Err(err)) => {
+                        return Err(err).context("failed waiting for bwrap clang compile");
+                    }
+                    Err(_elapsed) => {
+                        kill_child_and_reap(&mut child, pgid, &mut kill_guard).await;
+                        anyhow::bail!("bwrap clang compile timed out after {timeout:?}");
+                    }
+                }
+            }
+        };
+
+        let stdout_bytes = stdout_task.await.unwrap_or_default();
+        let stderr_bytes = stderr_task.await.unwrap_or_default();
+        kill_guard.stdout_abort = None;
+        kill_guard.stderr_abort = None;
+
+        if status.code().is_none() {
+            use std::os::unix::process::ExitStatusExt as _;
+            let detail = match status.signal() {
+                Some(sig) => format!("signal {sig}"),
+                None => format!("status {status}"),
+            };
+            if let Some(limit_bytes) =
+                cg_guard.as_ref().and_then(|cg| cg.oom_kill_limit_bytes(status))
+            {
+                if limit_bytes > 0 {
+                    let limit_mib = limit_bytes.div_ceil(1024 * 1024);
+                    anyhow::bail!(
+                        "bwrap clang compile exceeded worker memory limit ({limit_mib} MiB) ({detail}): {}",
+                        String::from_utf8_lossy(&stderr_bytes).trim()
+                    );
+                }
+                anyhow::bail!(
+                    "bwrap clang compile exceeded worker memory limit ({detail}): {}",
+                    String::from_utf8_lossy(&stderr_bytes).trim()
+                );
+            }
+            anyhow::bail!(
+                "bwrap clang compile terminated by {detail}: {}",
+                String::from_utf8_lossy(&stderr_bytes).trim()
+            );
+        }
+
+        let exit_code = status.code().unwrap_or(-1);
+        let duration_ms = started.elapsed().as_millis() as u64;
+        if exit_code != 0 {
+            return Ok(ClangCompileOutcome {
+                exit_code,
+                stdout: stdout_bytes,
+                stderr: stderr_bytes,
+                object_bytes: None,
+                embeds_canonical_path: false,
+                duration_ms,
+            });
+        }
+
+        let target_triple = req.target_triple.clone();
+        let (obj_bytes, embeds_canonical_path) =
+            tokio::task::spawn_blocking(move || -> anyhow::Result<(Vec<u8>, bool)> {
+                let _keep_dir_alive = work_dir_guard;
+                let mut file = safe_fs::open_confined_regular_file(&out_dir, Path::new("output.o"))
+                    .with_context(|| {
+                        format!(
+                            "bwrap clang did not produce confined regular output.o in {}",
+                            out_dir.display()
+                        )
+                    })?;
+                let max_len = usize::try_from(max_object_bytes).unwrap_or(usize::MAX);
+                let obj_bytes = safe_fs::read_opened_file_bounded(&mut file, max_len)
+                    .context("failed reading bounded clang object output.o")?;
+                anyhow::ensure!(
+                    is_valid_object_for_target(&obj_bytes, &target_triple),
+                    "bwrap clang output.o is not a valid object file for target {target_triple} ({} bytes)",
+                    obj_bytes.len()
+                );
+                let leaks = scan_bytes_for_canonical_path_leaks(
+                    &obj_bytes,
+                    &PathLeakNeedles {
+                        src_needles: vec![CANONICAL_PREFIX.as_bytes().to_vec()],
+                        out_needles: Vec::new(),
+                    },
+                );
+                Ok((obj_bytes, leaks.any()))
+            })
+            .await
+            .context("bwrap clang output read task panicked")??;
+
+        Ok(ClangCompileOutcome {
+            exit_code: 0,
+            stdout: stdout_bytes,
+            stderr: stderr_bytes,
+            object_bytes: Some(obj_bytes),
+            embeds_canonical_path,
+            duration_ms,
+        })
     }
 
     pub fn build_bwrap_rustc_command(
@@ -817,7 +1188,7 @@ mod imp {
     use crate::worker::bitcode::BitcodeCodeGenSpec;
     use crate::worker::cgroup::{CgroupCpuController, JobCgroupGuard};
 
-    use super::BwrapMountSpec;
+    use super::{BwrapMountSpec, ClangCompileOutcome};
 
     pub fn probe_bwrap_sandbox(_bwrap_path: Option<&Path>) -> anyhow::Result<PathBuf> {
         anyhow::bail!("linux-ns bwrap worker sandbox is only supported on Linux")
@@ -841,6 +1212,21 @@ mod imp {
         _cgroup_cpu: &CgroupCpuController,
     ) -> anyhow::Result<Vec<u8>> {
         anyhow::bail!("linux-ns bwrap bitcode compile is only supported on Linux")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_bwrap_clang_compile_with_cgroup(
+        _bwrap_bin: &Path,
+        _clang_bin: &Path,
+        _req: &crate::proto::ExecuteCRequest,
+        _preprocessed_bytes: &[u8],
+        _timeout: Duration,
+        _max_job_fsize_bytes: u64,
+        _max_object_bytes: u64,
+        _cgroup_cpu: &CgroupCpuController,
+        _cancel_rx: tokio::sync::oneshot::Receiver<()>,
+    ) -> anyhow::Result<ClangCompileOutcome> {
+        anyhow::bail!("linux-ns bwrap clang compile is only supported on Linux")
     }
 }
 
@@ -906,6 +1292,35 @@ pub async fn run_bwrap_bitcode_compile(
         max_job_fsize_bytes,
         timeout,
         &CgroupCpuController::Disabled,
+    )
+    .await
+}
+
+/// Runs `clang` inside a fresh `bwrap --unshare-all --clearenv` sandbox + cgroup v2 (`cpu_slots = 1`),
+/// with bounded stdout/stderr draining, process-group timeout/cancel cleanup, `safe_fs` read-back,
+/// Mach-O/ELF object header verification, and canonical path-leak scanning.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_bwrap_clang_compile_with_cgroup(
+    bwrap_bin: &Path,
+    clang_bin: &Path,
+    req: &crate::proto::ExecuteCRequest,
+    preprocessed_bytes: &[u8],
+    timeout: Duration,
+    max_job_fsize_bytes: u64,
+    max_object_bytes: u64,
+    cgroup_cpu: &CgroupCpuController,
+    cancel_rx: tokio::sync::oneshot::Receiver<()>,
+) -> anyhow::Result<ClangCompileOutcome> {
+    imp::run_bwrap_clang_compile_with_cgroup(
+        bwrap_bin,
+        clang_bin,
+        req,
+        preprocessed_bytes,
+        timeout,
+        max_job_fsize_bytes,
+        max_object_bytes,
+        cgroup_cpu,
+        cancel_rx,
     )
     .await
 }
@@ -2064,5 +2479,110 @@ fn main() {
 
         assert!(build_with_ws(Some("../escape")).is_err());
         assert!(build_with_ws(Some("crates/")).is_err());
+    }
+
+    #[tokio::test]
+    async fn bwrap_clang_compile_produces_valid_arm64_macho_and_linux_elf_and_enforces_isolation() {
+        let bwrap_bin = probe_bwrap_sandbox(None)
+            .expect("probe_bwrap_sandbox(None) must succeed on Linux with bwrap installed");
+        let clang = crate::worker::clang::discover_clang(None)
+            .expect("host must have LLVM 19+ clang installed");
+
+        // 1. Darwin arm64 Mach-O Objective-C compile inside bwrap (dropping cancel_tx must not cancel).
+        let src = b"# 1 \"src/demo.m\"\nint objc_add(int a, int b) { return a + b; }\n";
+        let req = crate::proto::ExecuteCRequest {
+            protocol_version: crate::proto::PROTOCOL_VERSION,
+            target_triple: "aarch64-apple-darwin".to_string(),
+            deployment_target: "14.0".to_string(),
+            language: "objective-c".to_string(),
+            compile_flags: vec!["-O2".to_string()],
+            preprocessed_digest: blake3::hash(src).to_hex().to_string(),
+            preprocessed_size_bytes: src.len() as u64,
+            inline_preprocessed: None,
+            output_rel_path: "demo.o".to_string(),
+            no_cache: false,
+            session_id: String::new(),
+            local_idle_slots: 0,
+            prefer_remote_queue: false,
+        };
+        let (tx_drop, rx_drop) = tokio::sync::oneshot::channel();
+        drop(tx_drop);
+        let darwin_out = run_bwrap_clang_compile_with_cgroup(
+            &bwrap_bin,
+            &clang.clang_bin,
+            &req,
+            src,
+            Duration::from_secs(30),
+            crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+            crate::coordinator::validate::MAX_REMOTE_C_OBJECT_BYTES,
+            &CgroupCpuController::Disabled,
+            rx_drop,
+        )
+        .await
+        .expect("bwrap darwin clang compile must succeed");
+        assert_eq!(darwin_out.exit_code, 0);
+        assert!(!darwin_out.embeds_canonical_path);
+        let darwin_obj = darwin_out.object_bytes.expect("object bytes");
+        assert!(crate::worker::clang::is_valid_object_for_target(
+            &darwin_obj,
+            "aarch64-apple-darwin"
+        ));
+
+        // 2. Linux x86_64 ELF compile + canonical path-leak detection.
+        let leak_src = b"const char *leak(void) { return \"/__shardc__/in/secret.c\"; }\n";
+        let linux_req = crate::proto::ExecuteCRequest {
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            deployment_target: String::new(),
+            language: "c".to_string(),
+            preprocessed_digest: blake3::hash(leak_src).to_hex().to_string(),
+            preprocessed_size_bytes: leak_src.len() as u64,
+            ..req.clone()
+        };
+        let (_tx2, rx2) = tokio::sync::oneshot::channel();
+        let linux_out = run_bwrap_clang_compile_with_cgroup(
+            &bwrap_bin,
+            &clang.clang_bin,
+            &linux_req,
+            leak_src,
+            Duration::from_secs(30),
+            crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+            crate::coordinator::validate::MAX_REMOTE_C_OBJECT_BYTES,
+            &CgroupCpuController::Disabled,
+            rx2,
+        )
+        .await
+        .expect("bwrap linux clang compile must succeed");
+        assert_eq!(linux_out.exit_code, 0);
+        assert!(linux_out.embeds_canonical_path);
+        let linux_obj = linux_out.object_bytes.expect("object bytes");
+        assert!(crate::worker::clang::is_valid_object_for_target(
+            &linux_obj,
+            "x86_64-unknown-linux-gnu"
+        ));
+
+        // 3. Compiler syntax error returns exit_code != 0 with object_bytes == None.
+        let bad_src = b"int broken( { return ; }\n";
+        let bad_req = crate::proto::ExecuteCRequest {
+            preprocessed_digest: blake3::hash(bad_src).to_hex().to_string(),
+            preprocessed_size_bytes: bad_src.len() as u64,
+            ..linux_req
+        };
+        let (_tx3, rx3) = tokio::sync::oneshot::channel();
+        let err_out = run_bwrap_clang_compile_with_cgroup(
+            &bwrap_bin,
+            &clang.clang_bin,
+            &bad_req,
+            bad_src,
+            Duration::from_secs(30),
+            crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+            crate::coordinator::validate::MAX_REMOTE_C_OBJECT_BYTES,
+            &CgroupCpuController::Disabled,
+            rx3,
+        )
+        .await
+        .expect("compiler error should return Ok(ClangCompileOutcome)");
+        assert_ne!(err_out.exit_code, 0);
+        assert!(err_out.object_bytes.is_none());
+        assert!(!err_out.stderr.is_empty());
     }
 }
