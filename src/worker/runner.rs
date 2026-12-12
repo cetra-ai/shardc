@@ -2134,6 +2134,7 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                 tenant_pool: config.worker.tenant_pool.clone(),
                 sandbox_mode: sandbox_mode.clone(),
                 supports_manifest_dir_mount: is_linux_ns,
+                supports_workspace_layout: false,
             })),
         };
         if out_tx.send(reg_msg).await.is_err() {
@@ -8077,6 +8078,8 @@ mod tests {
                         linked_glibc: None,
                         orig_compile_ms: 0,
                         orig_worker_speed_score: 0.0,
+                        embeds_canonical_src_path: false,
+                        embeds_canonical_out_path: false,
                     },
                     inline_outputs: Vec::new(),
                 }

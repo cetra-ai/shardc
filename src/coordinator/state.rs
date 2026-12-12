@@ -11,8 +11,8 @@ use uuid::Uuid;
 
 use crate::action_cache::{ActionCache, LEGACY_NAMESPACE, PUBLIC_NAMESPACE};
 use crate::action_key::{
-    request_has_tree_bundles, request_needs_glibc, request_requires_cranelift,
-    request_requires_host_abi, requested_manifest_dir_mount,
+    canonical_ws_rel_dir, request_has_tree_bundles, request_needs_glibc,
+    request_requires_cranelift, request_requires_host_abi, requested_manifest_dir_mount,
 };
 use crate::cas::{CasKeyMode, CasStore, HotChunkCache};
 use crate::config::{
@@ -518,6 +518,7 @@ struct WorkerSessionEntry {
     supports_tree_bundles: bool,
     supports_native_linking: bool,
     supports_manifest_dir_mount: bool,
+    supports_workspace_layout: bool,
     supports_conditional_overlapped_upload: bool,
     cas_advertise_url: Option<String>,
     direct_fetch_hmac_secret: Option<DirectFetchSecret>,
@@ -747,6 +748,7 @@ struct QueuedWaiter {
     requires_host_abi: bool,
     requires_tree_bundles: bool,
     requires_manifest_dir_mount: bool,
+    requires_workspace_layout: bool,
     require_cranelift: bool,
     exclude_worker_id: Option<String>,
     clamped_est_ms: u64,
@@ -1264,6 +1266,7 @@ impl CoordinatorState {
         let requires_host_abi = request_requires_host_abi(req);
         let requires_tree_bundles = request_has_tree_bundles(req);
         let requires_manifest_dir_mount = requested_manifest_dir_mount(req).is_some();
+        let requires_workspace_layout = canonical_ws_rel_dir(req).is_some();
         let require_cranelift = request_requires_cranelift(req);
         let clamped_est_ms = req
             .estimated_duration_ms
@@ -1293,6 +1296,7 @@ impl CoordinatorState {
                 requires_host_abi,
                 requires_tree_bundles,
                 requires_manifest_dir_mount,
+                requires_workspace_layout,
                 require_cranelift,
                 exclude_worker_id: exclude_worker_id.map(str::to_string),
                 clamped_est_ms,
@@ -1483,6 +1487,7 @@ impl CoordinatorState {
                 supports_tree_bundles: reg.supports_tree_bundles,
                 supports_native_linking: reg.supports_native_linking,
                 supports_manifest_dir_mount,
+                supports_workspace_layout: reg.supports_workspace_layout,
                 supports_conditional_overlapped_upload: reg.supports_conditional_overlapped_upload,
                 cas_advertise_url,
                 direct_fetch_hmac_secret,
@@ -1869,6 +1874,7 @@ impl CoordinatorState {
         let requires_host_abi = request_requires_host_abi(req);
         let requires_tree_bundles = request_has_tree_bundles(req);
         let requires_manifest_dir_mount = requested_manifest_dir_mount(req).is_some();
+        let requires_workspace_layout = canonical_ws_rel_dir(req).is_some();
         let require_cranelift = request_requires_cranelift(req);
 
         let clamped_est_ms = req
@@ -1921,6 +1927,9 @@ impl CoordinatorState {
                         continue;
                     }
                     if requires_manifest_dir_mount && !w.supports_manifest_dir_mount {
+                        continue;
+                    }
+                    if requires_workspace_layout && !w.supports_workspace_layout {
                         continue;
                     }
                     if needs_glibc && !glibc_at_least(w.glibc_version.as_ref(), effective_min_glibc)
@@ -2600,6 +2609,7 @@ impl CoordinatorState {
         let requires_host_abi = request_requires_host_abi(req);
         let requires_tree_bundles = request_has_tree_bundles(req);
         let requires_manifest_dir_mount = requested_manifest_dir_mount(req).is_some();
+        let requires_workspace_layout = canonical_ws_rel_dir(req).is_some();
         let require_cranelift = request_requires_cranelift(req);
         let effective_min_glibc = req.min_worker_glibc.as_ref().or(req.client_glibc.as_ref());
 
@@ -2637,6 +2647,7 @@ impl CoordinatorState {
                         requires_host_abi,
                         requires_tree_bundles,
                         requires_manifest_dir_mount,
+                        requires_workspace_layout,
                         false,
                         require_cranelift,
                         Some(target_arch),
@@ -3165,6 +3176,7 @@ impl CoordinatorState {
                     supports_tree_bundles: w.supports_tree_bundles,
                     supports_native_linking: w.supports_native_linking,
                     supports_manifest_dir_mount: w.supports_manifest_dir_mount,
+                    supports_workspace_layout: w.supports_workspace_layout,
                 });
             }
             workers.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
@@ -3277,6 +3289,7 @@ impl CoordinatorState {
                     bool,
                     bool,
                     bool,
+                    bool,
                 );
 
                 let grouped: BTreeMap<GroupKey, GroupAcc> = {
@@ -3299,6 +3312,7 @@ impl CoordinatorState {
                             w.supports_tree_bundles,
                             w.supports_native_linking,
                             w.supports_manifest_dir_mount,
+                            w.supports_workspace_layout,
                         );
                         let acc = map.entry(key).or_default();
                         acc.raw_slots = acc.raw_slots.saturating_add(w.max_concurrent_jobs);
@@ -3324,6 +3338,7 @@ impl CoordinatorState {
                             supports_tree_bundles,
                             supports_native_linking,
                             supports_manifest_dir_mount,
+                            supports_workspace_layout,
                         ),
                         acc,
                     ),
@@ -3351,6 +3366,7 @@ impl CoordinatorState {
                         supports_tree_bundles,
                         supports_native_linking,
                         supports_manifest_dir_mount,
+                        supports_workspace_layout,
                     });
                 }
 
@@ -4479,6 +4495,7 @@ fn worker_matches_spec(
     requires_host_abi: bool,
     requires_tree_bundles: bool,
     requires_manifest_dir_mount: bool,
+    requires_workspace_layout: bool,
     require_cgu_sharding: bool,
     require_cranelift: bool,
     require_bitcode_target_arch: Option<&str>,
@@ -4490,6 +4507,9 @@ fn worker_matches_spec(
         return false;
     }
     if requires_manifest_dir_mount && !worker.supports_manifest_dir_mount {
+        return false;
+    }
+    if requires_workspace_layout && !worker.supports_workspace_layout {
         return false;
     }
     if rustc_commit_hash == "unknown" || rustc_commit_hash.is_empty() {
@@ -4622,6 +4642,7 @@ fn matches_requirements(
 ) -> bool {
     let effective_min_glibc = req.min_worker_glibc.as_ref().or(req.client_glibc.as_ref());
     let requires_manifest_dir_mount = requested_manifest_dir_mount(req).is_some();
+    let requires_workspace_layout = canonical_ws_rel_dir(req).is_some();
     worker_matches_spec(
         worker,
         &req.rustc_release,
@@ -4636,6 +4657,7 @@ fn matches_requirements(
         requires_host_abi,
         requires_tree_bundles,
         requires_manifest_dir_mount,
+        requires_workspace_layout,
         require_cgu_sharding,
         require_cranelift,
         None,
@@ -4670,6 +4692,7 @@ fn waiter_matches_worker(waiter: &QueuedWaiter, worker: &WorkerSessionEntry) -> 
             waiter.requires_host_abi,
             waiter.requires_tree_bundles,
             waiter.requires_manifest_dir_mount,
+            waiter.requires_workspace_layout,
             false,
             waiter.require_cranelift,
             None,
@@ -5051,6 +5074,8 @@ mod tests {
                     linked_glibc: None,
                     orig_compile_ms: 0,
                     orig_worker_speed_score: 0.0,
+                    embeds_canonical_src_path: false,
+                    embeds_canonical_out_path: false,
                 },
                 inline_outputs: Vec::new(),
                 duration_ms: 1200,
@@ -6639,6 +6664,7 @@ mod tests {
                 supports_tree_bundles: false,
                 supports_native_linking: false,
                 supports_manifest_dir_mount: false,
+                supports_workspace_layout: false,
                 cas_advertise_url: None,
                 direct_fetch_hmac_secret: None,
                 supports_conditional_overlapped_upload: false,
@@ -6932,6 +6958,7 @@ mod tests {
                 tenant_pool: pool.to_string(),
                 sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
                 supports_manifest_dir_mount: false,
+                supports_workspace_layout: false,
             }
         };
 
@@ -8627,6 +8654,7 @@ mod tests {
                 tenant_pool: "default".to_string(),
                 sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
                 supports_manifest_dir_mount: false,
+                supports_workspace_layout: false,
             }
         };
 
@@ -9356,5 +9384,189 @@ mod tests {
         assert_eq!(state.tenant_active_job_count("sym-tenant"), 8);
         state.unregister_worker_session("w-sym-1", sid1);
         assert_eq!(state.tenant_active_job_count("sym-tenant"), 0);
+    }
+
+    #[tokio::test]
+    async fn register_and_schedule_respect_supports_workspace_layout_across_non_ns_and_grouping() {
+        use crate::coordinator::auth::TenantQuotas;
+        use crate::proto::EnvVar;
+
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                require_sandboxed_workers: Some(false),
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+
+        let worker_token = AuthPrincipal::Worker {
+            token_id: "tok_w".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            worker_id_prefix: None,
+        };
+        let tenant = AuthPrincipal::Tenant {
+            tenant_id: "acme".to_string(),
+            token_id: "tok_acme".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            quotas: TenantQuotas {
+                fair_share_weight: 1,
+                max_concurrent_jobs: 16,
+                max_private_cas_bytes: 1024,
+                max_session_pin_bytes: 512,
+            },
+            suspended: false,
+        };
+        let access = state.dispatch_access_for_principal(&tenant);
+
+        let reg_worker = |id: &str,
+                          sandbox_mode: &str,
+                          supports_workspace_layout: bool,
+                          speed: f64| {
+            let (tx, _rx) = mpsc::channel(8);
+            let (sd_tx, _sd_rx) = oneshot::channel();
+            let sid = state.alloc_session_id();
+            state
+                .register_worker_for_principal(
+                    &worker_token,
+                    sid,
+                    WorkerRegister {
+                        worker_id: id.to_string(),
+                        cpu_cores: 4,
+                        max_concurrent_jobs: 1,
+                        toolchains: vec![sharding_toolchain(false)],
+                        auto_install_toolchains: true,
+                        speed_score: speed,
+                        tenant_pool: "default".to_string(),
+                        sandbox_mode: sandbox_mode.to_string(),
+                        supports_workspace_layout,
+                        ..Default::default()
+                    },
+                    tx,
+                    sd_tx,
+                )
+                .unwrap();
+            sid
+        };
+
+        // 1. Only worker without supports_workspace_layout online:
+        //    /__shardc__/ws/sub gets NoEligibleWorker AND auto_install_targets skips it.
+        let sid_no = reg_worker("w-no-ws", crate::config::SANDBOX_MODE_NONE, false, 100.0);
+
+        let mut ws_req = sharding_request();
+        ws_req.normalized_env = vec![EnvVar {
+            key: "CARGO_MANIFEST_DIR".to_string(),
+            value: "/__shardc__/ws/sub".to_string(),
+        }];
+        let mut missing_tc_ws_req = ws_req.clone();
+        missing_tc_ws_req.rustc_commit_hash = "deadbeefdeadbeef".to_string();
+
+        match state.try_assign_job_for_waiter_with_access(
+            &missing_tc_ws_req,
+            None,
+            None,
+            false,
+            &access,
+        ) {
+            AssignDecision::NoEligibleWorker {
+                auto_install_targets,
+            } => {
+                assert!(
+                    auto_install_targets.is_empty(),
+                    "auto_install_targets must skip workers without supports_workspace_layout"
+                );
+            }
+            other => panic!("expected NoEligibleWorker, got {other:?}"),
+        }
+
+        // 2. Register a non-ns worker with supports_workspace_layout=true:
+        //    it must NOT be clamped to false (unlike supports_manifest_dir_mount).
+        let sid_yes = reg_worker("w-non-ns-ws", crate::config::SANDBOX_MODE_NONE, true, 1.0);
+        let admin_status = state.cluster_status(None).unwrap();
+        let non_ns_summary = admin_status
+            .workers
+            .iter()
+            .find(|w| w.worker_id == "w-non-ns-ws")
+            .expect("w-non-ns-ws present");
+        assert!(
+            non_ns_summary.supports_workspace_layout,
+            "non-ns worker must keep supports_workspace_layout=true (not clamped)"
+        );
+
+        // Canonical /__shardc__/src request still routes to faster w-no-ws;
+        // /__shardc__/ws/sub routes ONLY to w-non-ns-ws.
+        let mut canonical_req = sharding_request();
+        canonical_req.normalized_env = vec![EnvVar {
+            key: "CARGO_MANIFEST_DIR".to_string(),
+            value: "/__shardc__/src".to_string(),
+        }];
+        let canonical_job = match state.try_assign_job_for_waiter_with_access(
+            &canonical_req,
+            None,
+            None,
+            false,
+            &access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected canonical job Assigned, got {other:?}"),
+        };
+        assert_eq!(canonical_job.worker_id, "w-no-ws");
+
+        let ws_job = match state.try_assign_job_for_waiter_with_access(
+            &ws_req,
+            None,
+            None,
+            false,
+            &access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected ws job Assigned, got {other:?}"),
+        };
+        assert_eq!(ws_job.worker_id, "w-non-ns-ws");
+
+        // 3. Queue waiter for ws_req wakes ONLY when w-non-ns-ws frees, not when w-no-ws frees.
+        let waiter = state.register_queue_waiter_with_access(&ws_req, None, access.clone());
+        let notified = waiter.notified_owned();
+        tokio::pin!(notified);
+
+        state.finish_job(
+            sid_no,
+            &canonical_job.job_id,
+            JobEvent::Failed("done".to_string()),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut notified)
+                .await
+                .is_err(),
+            "freeing non-ws worker must not wake workspace-layout waiter"
+        );
+
+        state.finish_job(
+            sid_yes,
+            &ws_job.job_id,
+            JobEvent::Failed("done".to_string()),
+        );
+        tokio::time::timeout(Duration::from_secs(1), &mut notified)
+            .await
+            .expect("freeing ws-capable worker must wake workspace-layout waiter");
+        drop(waiter);
+
+        // 4. cluster_status_for_principal keeps workers differing only by supports_workspace_layout distinct.
+        let status = state.cluster_status_for_principal(&tenant, None).unwrap();
+        assert_eq!(
+            status.workers.len(),
+            2,
+            "workers differing only by supports_workspace_layout must stay distinct in grouped status"
+        );
+        let flags: Vec<bool> = status
+            .workers
+            .iter()
+            .map(|w| w.supports_workspace_layout)
+            .collect();
+        assert!(flags.contains(&true));
+        assert!(flags.contains(&false));
     }
 }

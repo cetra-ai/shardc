@@ -63,6 +63,8 @@ message ActionResult {
   optional GlibcVersion linked_glibc = 5;
   uint64 orig_compile_ms = 6;
   double orig_worker_speed_score = 7;
+  bool embeds_canonical_src_path = 8;
+  bool embeds_canonical_out_path = 9;
 }
 
 message InlineBlob {
@@ -189,6 +191,7 @@ message WorkerSummary {
   bool supports_tree_bundles = 11;
   bool supports_native_linking = 12;
   bool supports_manifest_dir_mount = 13;
+  bool supports_workspace_layout = 14;
 }
 
 message ClusterStatus {
@@ -413,6 +416,7 @@ message WorkerRegister {
   // Worker execution sandbox mode: "" / "none" or "linux-ns".
   string sandbox_mode = 14;
   bool supports_manifest_dir_mount = 15;
+  bool supports_workspace_layout = 16;
 }
 
 message WorkerHeartbeat {

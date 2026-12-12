@@ -1644,6 +1644,8 @@ async fn m7c3_e2e_ssrf_invalid_advertise_url_rejected_across_layers() {
                         linked_glibc: None,
                         orig_compile_ms: 0,
                         orig_worker_speed_score: 0.0,
+                        embeds_canonical_src_path: false,
+                        embeds_canonical_out_path: false,
                     }),
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
