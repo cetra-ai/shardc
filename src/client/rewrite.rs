@@ -631,25 +631,33 @@ fn extract_missing_compile_env_keys_from_texts(
 ) -> Vec<String> {
     let mut keys = Vec::new();
     let mut seen = HashSet::new();
-    let not_def_needle = " not defined";
+    const NEEDLES: &[&str] = &[
+        " not defined",
+        " env variable not set",
+        " environment variable not set",
+        " env var not set",
+        " is not set",
+    ];
 
     for text in texts {
-        let mut search_from = 0;
-        while let Some(rel_pos) = text[search_from..].find(not_def_needle) {
-            let nd_idx = search_from + rel_pos;
-            if let Some(without_close) = text[..nd_idx].strip_suffix('`')
-                && let Some(open_idx) = without_close.rfind('`')
-            {
-                let key = &without_close[open_idx + 1..];
-                if !key.is_empty()
-                    && !key.contains(char::is_whitespace)
-                    && client_env.contains_key(key)
-                    && seen.insert(key.to_string())
+        for needle in NEEDLES {
+            let mut search_from = 0;
+            while let Some(rel_pos) = text[search_from..].find(needle) {
+                let nd_idx = search_from + rel_pos;
+                if let Some(without_close) = text[..nd_idx].strip_suffix('`')
+                    && let Some(open_idx) = without_close.rfind('`')
                 {
-                    keys.push(key.to_string());
+                    let key = &without_close[open_idx + 1..];
+                    if !key.is_empty()
+                        && !key.contains(char::is_whitespace)
+                        && client_env.contains_key(key)
+                        && seen.insert(key.to_string())
+                    {
+                        keys.push(key.to_string());
+                    }
                 }
+                search_from = nd_idx + needle.len();
             }
-            search_from = nd_idx + not_def_needle.len();
         }
     }
 
@@ -1374,6 +1382,31 @@ mod tests {
             Some(&crate_dir),
             ws_root,
             &env,
+        ));
+    }
+
+    #[test]
+    fn should_fallback_on_proc_macro_missing_env_variable_not_set() {
+        let mut client_env = HashMap::new();
+        client_env.insert("CARGO".to_string(), "/usr/bin/cargo".to_string());
+        let rstest_stderr = "error: proc-macro panicked\n  = help: message: rstest is present in `Cargo.toml` qed: `CARGO` env variable not set.\n";
+        assert_eq!(
+            extract_missing_compile_env_keys(rstest_stderr.as_bytes(), &client_env),
+            vec!["CARGO".to_string()]
+        );
+        assert!(should_fallback_on_compile_error(
+            rstest_stderr.as_bytes(),
+            None,
+            Path::new("/ws"),
+            &client_env,
+        ));
+
+        let empty_env = HashMap::new();
+        assert!(!should_fallback_on_compile_error(
+            rstest_stderr.as_bytes(),
+            None,
+            Path::new("/ws"),
+            &empty_env,
         ));
     }
 }
