@@ -96,6 +96,21 @@ const IMPLICIT_BUILD_IDLE_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 const EXPLICIT_BUILD_STALE_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_BUILD_STDERR_BYTES: usize = 64 * 1024;
 const MAX_IN_MEMORY_SPANS_PER_BUILD: usize = 4096;
+const TRIAL_NOTICE_COOLDOWN: Duration = Duration::from_secs(30);
+
+pub(crate) fn parse_trial_limit_notice(status: &tonic::Status) -> Option<String> {
+    if status.code() != Code::ResourceExhausted {
+        return None;
+    }
+    let msg = status.message();
+    let rest = msg.strip_prefix("trial_limit_reached:")?;
+    let clean_msg = rest
+        .split_once(": ")
+        .map(|(_, body)| body.trim())
+        .filter(|body| !body.is_empty())
+        .unwrap_or("Free trial limit reached. Upgrade at https://shardc.dev/dashboard");
+    Some(format!("{clean_msg} — falling back to local compilation"))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UploadPriority {
@@ -593,6 +608,7 @@ pub enum ClientShardsEvent {
     Unavailable {
         reason: String,
         retry_without_tree_bundles: bool,
+        user_notice: Option<String>,
     },
     MissingStubs {
         missing_stubs: Vec<(String, PathBuf)>,
@@ -623,6 +639,10 @@ pub enum RemoteDaemonOutcomeWire {
         missing_native_libs: Vec<String>,
         #[serde(default)]
         stats: RemoteTraceStats,
+        #[serde(default)]
+        user_notice: Option<String>,
+        #[serde(default)]
+        disable_shardable_fallback: bool,
     },
     MissingStubs {
         missing_stubs: Vec<(String, PathBuf)>,
@@ -671,6 +691,8 @@ pub enum DaemonResponse {
         reason: String,
         #[serde(default)]
         retry_without_tree_bundles: bool,
+        #[serde(default)]
+        user_notice: Option<String>,
     },
     ExecuteShardsMissingStubs {
         missing_stubs: Vec<(String, PathBuf)>,
@@ -741,8 +763,13 @@ pub enum DaemonResponse {
         size_bytes: u64,
     },
     CObjectMiss,
+    CObjectMissWithNotice {
+        user_notice: String,
+    },
     CObjectStored {
         stored: bool,
+        #[serde(default)]
+        user_notice: Option<String>,
     },
     ClangWorkerAvailable {
         available: bool,
@@ -756,6 +783,8 @@ pub enum DaemonResponse {
         digest: Option<String>,
         size_bytes: u64,
         fallback_reason: Option<String>,
+        #[serde(default)]
+        user_notice: Option<String>,
     },
     Ack,
     ShutdownAck,
@@ -789,12 +818,28 @@ pub struct SerializedExecuteCRequest {
 }
 
 #[derive(Debug)]
+pub enum CObjectGetOutcome {
+    Hit(CObjectHitOutcome),
+    Miss { user_notice: Option<String> },
+}
+
+#[derive(Debug)]
+pub struct CObjectPutOutcome {
+    pub stored: bool,
+    pub user_notice: Option<String>,
+}
+
+#[derive(Debug)]
 pub enum ExecuteCRemoteOutcome {
     Completed {
         hit: CObjectHitOutcome,
         cache_hit: bool,
     },
     Fallback(String),
+    FallbackWithNotice {
+        reason: String,
+        user_notice: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -835,6 +880,8 @@ pub enum RemoteDaemonOutcome {
         retry_without_tree_bundles: bool,
         missing_native_libs: Vec<String>,
         stats: RemoteTraceStats,
+        user_notice: Option<String>,
+        disable_shardable_fallback: bool,
     },
     MissingStubs {
         missing_stubs: Vec<(String, PathBuf)>,
@@ -1566,6 +1613,7 @@ fn pack_tree_bundle_with_cache(
 #[derive(Clone)]
 enum UploadOutcome {
     Transport(String),
+    TrialLimit { reason: String, notice: String },
     Other(String),
 }
 
@@ -2450,11 +2498,34 @@ struct DaemonState {
     wan_rtt_threshold_ms: u64,
     wan_zstd_level: u32,
     shadow_negative_cache: ShadowNegativeCache,
+    last_trial_notice_at: std::sync::Mutex<Option<Instant>>,
 }
 
 type ShadowNegativeCache = std::sync::Mutex<HashMap<(String, String, String), (String, Instant)>>;
 
 impl DaemonState {
+    fn maybe_emit_trial_notice_msg(&self, notice: String) -> Option<String> {
+        let now = Instant::now();
+        let mut guard = self
+            .last_trial_notice_at
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(prev) = *guard
+            && now.duration_since(prev) < TRIAL_NOTICE_COOLDOWN
+        {
+            return None;
+        }
+        *guard = Some(now);
+        Some(notice)
+    }
+
+    fn maybe_emit_trial_notice(&self, status: &tonic::Status) -> (bool, Option<String>) {
+        if let Some(notice) = parse_trial_limit_notice(status) {
+            (true, self.maybe_emit_trial_notice_msg(notice))
+        } else {
+            (false, None)
+        }
+    }
     fn channel_cache_key(&self, coordinator_url: &str) -> (String, String) {
         (
             coordinator_url.to_string(),
@@ -3630,6 +3701,15 @@ impl DaemonState {
                     );
                     state.clear_sysroot_prewarm_started(&coordinator_url, &target_triple);
                 }
+                Err(UploadError::TrialLimit { reason, .. }) => {
+                    tracing::debug!(
+                        %coordinator_url,
+                        %target_triple,
+                        %reason,
+                        "sysroot prewarm upload hit trial limit"
+                    );
+                    state.clear_sysroot_prewarm_started(&coordinator_url, &target_triple);
+                }
                 Err(UploadError::Other(reason)) => {
                     tracing::debug!(
                         %coordinator_url,
@@ -3891,6 +3971,7 @@ pub async fn run_daemon_with_shutdown(
         wan_rtt_threshold_ms: config.client.wan_rtt_threshold_ms,
         wan_zstd_level: config.client.wan_zstd_level,
         shadow_negative_cache: std::sync::Mutex::new(HashMap::new()),
+        last_trial_notice_at: std::sync::Mutex::new(None),
     });
 
     let tick_interval = idle_timeout
@@ -4446,6 +4527,8 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                     retry_without_tree_bundles,
                     missing_native_libs,
                     stats,
+                    user_notice,
+                    disable_shardable_fallback,
                 } => {
                     let resp = DaemonResponse::ExecuteRemoteResult {
                         outcome: RemoteDaemonOutcomeWire::Fallback {
@@ -4453,6 +4536,8 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                             retry_without_tree_bundles,
                             missing_native_libs,
                             stats,
+                            user_notice,
+                            disable_shardable_fallback,
                         },
                     };
                     write_json_frame(&mut write_half, &resp).await?;
@@ -4626,11 +4711,14 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                             .await?;
                         }
                         Err(err) => {
+                            let message = err
+                                .chain()
+                                .find_map(|c| c.downcast_ref::<tonic::Status>())
+                                .and_then(parse_trial_limit_notice)
+                                .unwrap_or_else(|| format!("HydrateStubs failed: {err:#}"));
                             write_json_frame(
                                 &mut write_half,
-                                &DaemonResponse::Error {
-                                    message: format!("HydrateStubs failed: {err:#}"),
-                                },
+                                &DaemonResponse::Error { message },
                             )
                             .await?;
                         }
@@ -5063,6 +5151,7 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                     stderr,
                     object_path,
                     rel_path,
+                    true,
                 )
                 .await
             };
@@ -5237,7 +5326,10 @@ async fn enqueue_async_put_c_object(
         || stdout.len() > MAX_C_OBJECT_STDIO_BYTES
         || stderr.len() > MAX_C_OBJECT_STDIO_BYTES
     {
-        return DaemonResponse::CObjectStored { stored: false };
+        return DaemonResponse::CObjectStored {
+            stored: false,
+            user_notice: None,
+        };
     }
 
     let key = state.channel_cache_key(&coordinator_url);
@@ -5250,12 +5342,18 @@ async fn enqueue_async_put_c_object(
             })
     };
     if c_cache_unsupported {
-        return DaemonResponse::CObjectStored { stored: false };
+        return DaemonResponse::CObjectStored {
+            stored: false,
+            user_notice: None,
+        };
     }
 
     let Ok(queue_permit) = state.bg_c_put_queue_sem.clone().try_acquire_owned() else {
         tracing::debug!("async PutCObject queue saturated; dropping cache write");
-        return DaemonResponse::CObjectStored { stored: false };
+        return DaemonResponse::CObjectStored {
+            stored: false,
+            user_notice: None,
+        };
     };
 
     let staging_dir = state.staging_dir.clone();
@@ -5267,11 +5365,17 @@ async fn enqueue_async_put_c_object(
         Ok(Ok(snapshot)) => snapshot,
         Ok(Err(err)) => {
             tracing::debug!(error = %err, "async PutCObject snapshot failed");
-            return DaemonResponse::CObjectStored { stored: false };
+            return DaemonResponse::CObjectStored {
+                stored: false,
+                user_notice: None,
+            };
         }
         Err(err) => {
             tracing::debug!(error = %err, "async PutCObject snapshot task panicked");
-            return DaemonResponse::CObjectStored { stored: false };
+            return DaemonResponse::CObjectStored {
+                stored: false,
+                user_notice: None,
+            };
         }
     };
 
@@ -5294,11 +5398,20 @@ async fn enqueue_async_put_c_object(
             stderr,
             snapshot_path,
             rel_path,
+            false,
         )
         .await;
     });
 
-    DaemonResponse::CObjectStored { stored: true }
+    DaemonResponse::CObjectStored {
+        stored: true,
+        user_notice: None,
+    }
+}
+
+struct StageCObjectError {
+    reason: &'static str,
+    trial_notice: Option<String>,
 }
 
 async fn stage_c_object_output(
@@ -5309,14 +5422,20 @@ async fn stage_c_object_output(
     effective_staging_dir: &Path,
     staged_tracker: &SharedStagedTracker,
     log_ctx: &str,
-) -> Result<PathBuf, &'static str> {
+) -> Result<PathBuf, StageCObjectError> {
     if CasStore::validate_digest(&obj.digest).is_err() || obj.is_executable {
-        return Err("invalid object_file metadata");
+        return Err(StageCObjectError {
+            reason: "invalid object_file metadata",
+            trial_notice: None,
+        });
     }
 
     if let Some(inline) = inline_object {
         if inline.digest != obj.digest {
-            return Err("inline object digest mismatch");
+            return Err(StageCObjectError {
+                reason: "inline object digest mismatch",
+                trial_notice: None,
+            });
         }
         let staging_dir_clone = effective_staging_dir.to_path_buf();
         let expected_size = obj.size_bytes;
@@ -5378,11 +5497,17 @@ async fn stage_c_object_output(
             Ok(Ok(path)) => Ok(path),
             Ok(Err(err)) => {
                 tracing::debug!(error = %err, "{log_ctx_owned} inline staging failed");
-                Err("inline staging failed")
+                Err(StageCObjectError {
+                    reason: "inline staging failed",
+                    trial_notice: None,
+                })
             }
             Err(err) => {
                 tracing::debug!(error = %err, "{log_ctx_owned} inline staging task panicked");
-                Err("inline staging panicked")
+                Err(StageCObjectError {
+                    reason: "inline staging panicked",
+                    trial_notice: None,
+                })
             }
         }
     } else {
@@ -5390,7 +5515,10 @@ async fn stage_c_object_output(
             Ok(pool) => pool,
             Err(err) => {
                 tracing::debug!(%coordinator_url, error = %err, "{log_ctx} CAS pool connect failed");
-                return Err("cas pool connect failed");
+                return Err(StageCObjectError {
+                    reason: "cas pool connect failed",
+                    trial_notice: None,
+                });
             }
         };
         match download_verified_blob_to_file(
@@ -5409,13 +5537,32 @@ async fn stage_c_object_output(
                 state
                     .evict_cas_pool(coordinator_url, cas_pool.channel_gen)
                     .await;
-                Err("cas download transport error")
+                Err(StageCObjectError {
+                    reason: "cas download transport error",
+                    trial_notice: None,
+                })
             }
-            Err(OutputDownloadError::NotFound(_)) | Err(OutputDownloadError::Other(_)) => {
-                Err("cas download failed")
+            Err(OutputDownloadError::NotFound(_)) => Err(StageCObjectError {
+                reason: "cas download failed",
+                trial_notice: None,
+            }),
+            Err(OutputDownloadError::Other(err)) => {
+                let trial_notice = err
+                    .chain()
+                    .find_map(|c| c.downcast_ref::<tonic::Status>())
+                    .and_then(parse_trial_limit_notice);
+                Err(StageCObjectError {
+                    reason: "cas download failed",
+                    trial_notice,
+                })
             }
         }
     }
+}
+
+struct StreamUploadError {
+    reason: String,
+    trial_notice: Option<String>,
 }
 
 async fn stream_upload_blob_from_path(
@@ -5426,13 +5573,16 @@ async fn stream_upload_blob_from_path(
     size_bytes: u64,
     session_id: &str,
     log_ctx: &str,
-) -> Result<(), String> {
+) -> Result<(), StreamUploadError> {
     let cas_pool = state
         .get_or_connect_cas_pool(coordinator_url)
         .await
         .map_err(|err| {
             tracing::debug!(%coordinator_url, error = %err, "{log_ctx} CAS pool connect failed");
-            format!("CAS pool connect failed: {err}")
+            StreamUploadError {
+                reason: format!("CAS pool connect failed: {err}"),
+                trial_notice: None,
+            }
         })?;
 
     let (res_tx, mut res_rx) = mpsc::channel::<Result<BlobChunk, CasError>>(8);
@@ -5470,7 +5620,10 @@ async fn stream_upload_blob_from_path(
         .await;
     if let Some(err) = enc_err.lock().unwrap_or_else(|p| p.into_inner()).clone() {
         tracing::debug!(%digest, error = %err, "{log_ctx} stream encode failed");
-        return Err(format!("stream encode failed: {err}"));
+        return Err(StreamUploadError {
+            reason: format!("stream encode failed: {err}"),
+            trial_notice: None,
+        });
     }
     if let Err(status) = rpc_res {
         tracing::debug!(%coordinator_url, %digest, %status, "{log_ctx} UploadBlob failed");
@@ -5479,18 +5632,31 @@ async fn stream_upload_blob_from_path(
                 .evict_cas_pool(coordinator_url, cas_pool.channel_gen)
                 .await;
         }
-        return Err(format!("UploadBlob failed: {status}"));
+        return Err(StreamUploadError {
+            reason: format!("UploadBlob failed: {status}"),
+            trial_notice: parse_trial_limit_notice(&status),
+        });
     }
     let _ = (&mut bridge_guard.0).await;
     let _ = (&mut enc_guard.0).await;
     if let Some(err) = enc_err.lock().unwrap_or_else(|p| p.into_inner()).clone() {
         tracing::debug!(%digest, error = %err, "{log_ctx} stream encode failed after UploadBlob");
-        return Err(format!("stream encode failed: {err}"));
+        return Err(StreamUploadError {
+            reason: format!("stream encode failed: {err}"),
+            trial_notice: None,
+        });
     }
     Ok(())
 }
 
 fn execute_c_fallback(reason: impl Into<String>) -> DaemonResponse {
+    execute_c_fallback_with_notice(reason, None)
+}
+
+fn execute_c_fallback_with_notice(
+    reason: impl Into<String>,
+    user_notice: Option<String>,
+) -> DaemonResponse {
     DaemonResponse::ExecuteCRemoteResult {
         cache_hit: false,
         exit_code: 0,
@@ -5500,6 +5666,7 @@ fn execute_c_fallback(reason: impl Into<String>) -> DaemonResponse {
         digest: None,
         size_bytes: 0,
         fallback_reason: Some(reason.into()),
+        user_notice,
     }
 }
 
@@ -5580,7 +5747,11 @@ async fn handle_execute_c_remote(
                 if is_transport_status(&status) {
                     state.evict_channel(coordinator_url, channel_gen).await;
                 }
-                return execute_c_fallback(format!("FindMissingBlobs failed: {status}"));
+                let (_, user_notice) = state.maybe_emit_trial_notice(&status);
+                return execute_c_fallback_with_notice(
+                    format!("FindMissingBlobs failed: {status}"),
+                    user_notice,
+                );
             }
         };
         if !missing.is_empty() {
@@ -5591,7 +5762,7 @@ async fn handle_execute_c_remote(
             else {
                 return execute_c_fallback("upload scheduler closed");
             };
-            if let Err(reason) = stream_upload_blob_from_path(
+            if let Err(err) = stream_upload_blob_from_path(
                 state,
                 coordinator_url,
                 &request.preprocessed_digest,
@@ -5602,7 +5773,10 @@ async fn handle_execute_c_remote(
             )
             .await
             {
-                return execute_c_fallback(reason);
+                let user_notice = err
+                    .trial_notice
+                    .and_then(|n| state.maybe_emit_trial_notice_msg(n));
+                return execute_c_fallback_with_notice(err.reason, user_notice);
             }
         }
         None
@@ -5636,7 +5810,11 @@ async fn handle_execute_c_remote(
                 if is_transport_status(&status) {
                     state.evict_channel(coordinator_url, channel_gen).await;
                 }
-                return execute_c_fallback(format!("ExecuteC RPC failed: {status}"));
+                let (_, user_notice) = state.maybe_emit_trial_notice(&status);
+                return execute_c_fallback_with_notice(
+                    format!("ExecuteC RPC failed: {status}"),
+                    user_notice,
+                );
             }
         };
 
@@ -5648,7 +5826,7 @@ async fn handle_execute_c_remote(
             else {
                 return execute_c_fallback("upload scheduler closed");
             };
-            if let Err(reason) = stream_upload_blob_from_path(
+            if let Err(err) = stream_upload_blob_from_path(
                 state,
                 coordinator_url,
                 &request.preprocessed_digest,
@@ -5659,7 +5837,10 @@ async fn handle_execute_c_remote(
             )
             .await
             {
-                return execute_c_fallback(reason);
+                let user_notice = err
+                    .trial_notice
+                    .and_then(|n| state.maybe_emit_trial_notice_msg(n));
+                return execute_c_fallback_with_notice(err.reason, user_notice);
             }
             continue;
         }
@@ -5693,7 +5874,12 @@ async fn handle_execute_c_remote(
         .await
         {
             Ok(path) => path,
-            Err(reason) => return execute_c_fallback(reason),
+            Err(err) => {
+                let user_notice = err
+                    .trial_notice
+                    .and_then(|n| state.maybe_emit_trial_notice_msg(n));
+                return execute_c_fallback_with_notice(err.reason, user_notice);
+            }
         };
 
         return DaemonResponse::ExecuteCRemoteResult {
@@ -5705,6 +5891,7 @@ async fn handle_execute_c_remote(
             digest: Some(obj.digest),
             size_bytes: obj.size_bytes,
             fallback_reason: None,
+            user_notice: None,
         };
     }
 
@@ -5757,6 +5944,9 @@ async fn handle_get_c_object(
             if is_transport_status(&status) {
                 state.evict_channel(coordinator_url, channel_gen).await;
             }
+            if let (_, Some(user_notice)) = state.maybe_emit_trial_notice(&status) {
+                return DaemonResponse::CObjectMissWithNotice { user_notice };
+            }
             return DaemonResponse::CObjectMiss;
         }
     };
@@ -5774,7 +5964,7 @@ async fn handle_get_c_object(
         return DaemonResponse::CObjectMiss;
     };
 
-    let Ok(staged_path) = stage_c_object_output(
+    let staged_path = match stage_c_object_output(
         state,
         coordinator_url,
         &obj,
@@ -5784,8 +5974,16 @@ async fn handle_get_c_object(
         "GetCObject",
     )
     .await
-    else {
-        return DaemonResponse::CObjectMiss;
+    {
+        Ok(path) => path,
+        Err(err) => {
+            if let Some(notice) = err.trial_notice
+                && let Some(user_notice) = state.maybe_emit_trial_notice_msg(notice)
+            {
+                return DaemonResponse::CObjectMissWithNotice { user_notice };
+            }
+            return DaemonResponse::CObjectMiss;
+        }
     };
 
     DaemonResponse::CObjectHit {
@@ -5808,23 +6006,33 @@ async fn handle_put_c_object(
     stderr: Vec<u8>,
     object_path: PathBuf,
     rel_path: String,
+    emit_notice: bool,
 ) -> DaemonResponse {
     if exit_code != 0
         || stdout.len() > MAX_C_OBJECT_STDIO_BYTES
         || stderr.len() > MAX_C_OBJECT_STDIO_BYTES
     {
-        return DaemonResponse::CObjectStored { stored: false };
+        return DaemonResponse::CObjectStored {
+            stored: false,
+            user_notice: None,
+        };
     }
 
     let (channel_gen, channel) = match state.get_or_connect_channel(coordinator_url).await {
         Ok(c) => c,
         Err(err) => {
             tracing::debug!(%coordinator_url, error = %err, "PutCObject channel connect failed");
-            return DaemonResponse::CObjectStored { stored: false };
+            return DaemonResponse::CObjectStored {
+                stored: false,
+                user_notice: None,
+            };
         }
     };
     if state.is_c_object_cache_unsupported(coordinator_url, channel_gen) {
-        return DaemonResponse::CObjectStored { stored: false };
+        return DaemonResponse::CObjectStored {
+            stored: false,
+            user_notice: None,
+        };
     }
 
     let Some(_permit) = state
@@ -5832,7 +6040,10 @@ async fn handle_put_c_object(
         .acquire(UploadPriority::BackgroundCacheWrite)
         .await
     else {
-        return DaemonResponse::CObjectStored { stored: false };
+        return DaemonResponse::CObjectStored {
+            stored: false,
+            user_notice: None,
+        };
     };
 
     let hash_path = object_path.clone();
@@ -5844,15 +6055,24 @@ async fn handle_put_c_object(
         Ok(Ok(pair)) => pair,
         Ok(Err(err)) => {
             tracing::debug!(error = %err, "PutCObject hash_file_streaming failed");
-            return DaemonResponse::CObjectStored { stored: false };
+            return DaemonResponse::CObjectStored {
+                stored: false,
+                user_notice: None,
+            };
         }
         Err(err) => {
             tracing::debug!(error = %err, "PutCObject hash task panicked");
-            return DaemonResponse::CObjectStored { stored: false };
+            return DaemonResponse::CObjectStored {
+                stored: false,
+                user_notice: None,
+            };
         }
     };
     if size_bytes > MAX_CLIENT_C_OBJECT_UPLOAD_BYTES {
-        return DaemonResponse::CObjectStored { stored: false };
+        return DaemonResponse::CObjectStored {
+            stored: false,
+            user_notice: None,
+        };
     }
 
     let mut lease_cas_client = CasServiceClient::new(channel.clone())
@@ -5890,11 +6110,17 @@ async fn handle_put_c_object(
             Ok(Ok(blob)) => Some(blob),
             Ok(Err(err)) => {
                 tracing::debug!(error = %err, "PutCObject inline read failed");
-                return DaemonResponse::CObjectStored { stored: false };
+                return DaemonResponse::CObjectStored {
+                    stored: false,
+                    user_notice: None,
+                };
             }
             Err(err) => {
                 tracing::debug!(error = %err, "PutCObject inline read task panicked");
-                return DaemonResponse::CObjectStored { stored: false };
+                return DaemonResponse::CObjectStored {
+                    stored: false,
+                    user_notice: None,
+                };
             }
         }
     } else {
@@ -5912,12 +6138,20 @@ async fn handle_put_c_object(
                 if is_transport_status(&status) {
                     state.evict_channel(coordinator_url, channel_gen).await;
                 }
-                return DaemonResponse::CObjectStored { stored: false };
+                let user_notice = if emit_notice {
+                    state.maybe_emit_trial_notice(&status).1
+                } else {
+                    None
+                };
+                return DaemonResponse::CObjectStored {
+                    stored: false,
+                    user_notice,
+                };
             }
         };
 
         if !missing.is_empty()
-            && stream_upload_blob_from_path(
+            && let Err(err) = stream_upload_blob_from_path(
                 state,
                 coordinator_url,
                 &digest,
@@ -5927,9 +6161,17 @@ async fn handle_put_c_object(
                 "PutCObject",
             )
             .await
-            .is_err()
         {
-            return DaemonResponse::CObjectStored { stored: false };
+            let user_notice = if emit_notice {
+                err.trial_notice
+                    .and_then(|n| state.maybe_emit_trial_notice_msg(n))
+            } else {
+                None
+            };
+            return DaemonResponse::CObjectStored {
+                stored: false,
+                user_notice,
+            };
         }
         None
     };
@@ -5954,17 +6196,29 @@ async fn handle_put_c_object(
     match exec_client.put_c_object_result(put_req).await {
         Ok(resp) => DaemonResponse::CObjectStored {
             stored: resp.into_inner().stored,
+            user_notice: None,
         },
         Err(status) if status.code() == Code::Unimplemented => {
             state.mark_c_object_cache_unsupported(coordinator_url, channel_gen);
-            DaemonResponse::CObjectStored { stored: false }
+            DaemonResponse::CObjectStored {
+                stored: false,
+                user_notice: None,
+            }
         }
         Err(status) => {
             tracing::debug!(%coordinator_url, %status, "PutCObjectResult RPC failed");
             if is_transport_status(&status) {
                 state.evict_channel(coordinator_url, channel_gen).await;
             }
-            DaemonResponse::CObjectStored { stored: false }
+            let user_notice = if emit_notice {
+                state.maybe_emit_trial_notice(&status).1
+            } else {
+                None
+            };
+            DaemonResponse::CObjectStored {
+                stored: false,
+                user_notice,
+            }
         }
     }
 }
@@ -6055,6 +6309,8 @@ enum RemotePipelineOutcome {
         retry_without_tree_bundles: bool,
         missing_native_libs: Vec<String>,
         stats: RemoteTraceStats,
+        user_notice: Option<String>,
+        disable_shardable_fallback: bool,
     },
     MissingStubs {
         missing_stubs: Vec<(String, PathBuf)>,
@@ -6071,6 +6327,7 @@ enum OutputDownloadError {
 
 enum UploadError {
     Transport(String),
+    TrialLimit { reason: String, notice: String },
     Other(String),
 }
 
@@ -6339,6 +6596,8 @@ async fn try_complete_from_ac_hit(
                 retry_without_tree_bundles: false,
                 missing_native_libs: Vec::new(),
                 stats: stats.clone(),
+                user_notice: None,
+                disable_shardable_fallback: false,
             });
         }
     };
@@ -6397,14 +6656,25 @@ async fn try_complete_from_ac_hit(
                 retry_without_tree_bundles: false,
                 missing_native_libs: Vec::new(),
                 stats: stats.clone(),
+                user_notice: None,
+                disable_shardable_fallback: false,
             })
         }
-        Err(OutputDownloadError::Other(err)) => Some(RemotePipelineOutcome::Fallback {
-            reason: format!("action cache output verification failed: {err:#}"),
-            retry_without_tree_bundles: false,
-            missing_native_libs: Vec::new(),
-            stats: stats.clone(),
-        }),
+        Err(OutputDownloadError::Other(err)) => {
+            let (disable_shardable_fallback, user_notice) = err
+                .chain()
+                .find_map(|c| c.downcast_ref::<tonic::Status>())
+                .map(|s| state.maybe_emit_trial_notice(s))
+                .unwrap_or((false, None));
+            Some(RemotePipelineOutcome::Fallback {
+                reason: format!("action cache output verification failed: {err:#}"),
+                retry_without_tree_bundles: false,
+                missing_native_libs: Vec::new(),
+                stats: stats.clone(),
+                user_notice,
+                disable_shardable_fallback,
+            })
+        }
     }
 }
 
@@ -6431,6 +6701,8 @@ async fn execute_remote_pipeline(
                 retry_without_tree_bundles: false,
                 missing_native_libs: Vec::new(),
                 stats,
+                user_notice: None,
+                disable_shardable_fallback: false,
             };
         }
     };
@@ -6455,6 +6727,8 @@ async fn execute_remote_pipeline(
                 retry_without_tree_bundles: false,
                 missing_native_libs: Vec::new(),
                 stats,
+                user_notice: None,
+                disable_shardable_fallback: false,
             };
         }
     };
@@ -6474,6 +6748,8 @@ async fn execute_remote_pipeline(
                 retry_without_tree_bundles: false,
                 missing_native_libs: Vec::new(),
                 stats,
+                user_notice: None,
+                disable_shardable_fallback: false,
             };
         }
     };
@@ -6505,6 +6781,8 @@ async fn execute_remote_pipeline(
                     retry_without_tree_bundles: false,
                     missing_native_libs: Vec::new(),
                     stats,
+                    user_notice: None,
+                    disable_shardable_fallback: false,
                 };
             }
             Err(err) => {
@@ -6513,6 +6791,8 @@ async fn execute_remote_pipeline(
                     retry_without_tree_bundles: false,
                     missing_native_libs: Vec::new(),
                     stats,
+                    user_notice: None,
+                    disable_shardable_fallback: false,
                 };
             }
         }
@@ -6534,6 +6814,8 @@ async fn execute_remote_pipeline(
                         retry_without_tree_bundles: false,
                         missing_native_libs: Vec::new(),
                         stats,
+                        user_notice: None,
+                        disable_shardable_fallback: false,
                     };
                 }
                 Err(err) => {
@@ -6542,6 +6824,8 @@ async fn execute_remote_pipeline(
                         retry_without_tree_bundles: false,
                         missing_native_libs: Vec::new(),
                         stats,
+                        user_notice: None,
+                        disable_shardable_fallback: false,
                     };
                 }
             }
@@ -6631,11 +6915,15 @@ async fn execute_remote_pipeline(
                     if is_transport_status(&status) {
                         state.evict_channel(coordinator_url, channel_gen).await;
                     }
+                    let (disable_shardable_fallback, user_notice) =
+                        state.maybe_emit_trial_notice(&status);
                     return RemotePipelineOutcome::Fallback {
                         reason: format!("PrepareAction failed: {status}"),
                         retry_without_tree_bundles: false,
                         missing_native_libs: Vec::new(),
                         stats,
+                        user_notice,
+                        disable_shardable_fallback,
                     };
                 }
             }
@@ -6686,11 +6974,15 @@ async fn execute_remote_pipeline(
                     if is_transport_status(&status) {
                         state.evict_channel(coordinator_url, channel_gen).await;
                     }
+                    let (disable_shardable_fallback, user_notice) =
+                        state.maybe_emit_trial_notice(&status);
                     return RemotePipelineOutcome::Fallback {
                         reason: format!("GetActionResult failed: {status}"),
                         retry_without_tree_bundles: false,
                         missing_native_libs: Vec::new(),
                         stats,
+                        user_notice,
+                        disable_shardable_fallback,
                     };
                 }
             }
@@ -6711,6 +7003,8 @@ async fn execute_remote_pipeline(
                         retry_without_tree_bundles: false,
                         missing_native_libs: Vec::new(),
                         stats,
+                        user_notice: None,
+                        disable_shardable_fallback: false,
                     };
                 }
                 Err(err) => {
@@ -6719,6 +7013,8 @@ async fn execute_remote_pipeline(
                         retry_without_tree_bundles: false,
                         missing_native_libs: Vec::new(),
                         stats,
+                        user_notice: None,
+                        disable_shardable_fallback: false,
                     };
                 }
             }
@@ -6752,11 +7048,15 @@ async fn execute_remote_pipeline(
                     if is_transport_status(&status) {
                         state.evict_channel(coordinator_url, channel_gen).await;
                     }
+                    let (disable_shardable_fallback, user_notice) =
+                        state.maybe_emit_trial_notice(&status);
                     return RemotePipelineOutcome::Fallback {
                         reason: format!("FindMissingBlobs failed: {status}"),
                         retry_without_tree_bundles: false,
                         missing_native_libs: Vec::new(),
                         stats,
+                        user_notice,
+                        disable_shardable_fallback,
                     };
                 }
             }
@@ -6816,6 +7116,19 @@ async fn execute_remote_pipeline(
                         retry_without_tree_bundles: false,
                         missing_native_libs: Vec::new(),
                         stats,
+                        user_notice: None,
+                        disable_shardable_fallback: false,
+                    };
+                }
+                UploadError::TrialLimit { reason, notice } => {
+                    let user_notice = state.maybe_emit_trial_notice_msg(notice);
+                    return RemotePipelineOutcome::Fallback {
+                        reason,
+                        retry_without_tree_bundles: false,
+                        missing_native_libs: Vec::new(),
+                        stats,
+                        user_notice,
+                        disable_shardable_fallback: true,
                     };
                 }
                 UploadError::Other(reason) => {
@@ -6824,6 +7137,8 @@ async fn execute_remote_pipeline(
                         retry_without_tree_bundles: false,
                         missing_native_libs: Vec::new(),
                         stats,
+                        user_notice: None,
+                        disable_shardable_fallback: false,
                     };
                 }
             },
@@ -6849,6 +7164,8 @@ async fn execute_remote_pipeline(
                 if is_transport_status(&status) {
                     state.evict_channel(coordinator_url, channel_gen).await;
                 }
+                let (disable_shardable_fallback, user_notice) =
+                    state.maybe_emit_trial_notice(&status);
                 let retry_without_tree_bundles = has_tree_bundles
                     && status.code() == Code::InvalidArgument
                     && req.link_mode != crate::proto::LinkMode::ClientVirtualSysroot as i32;
@@ -6857,6 +7174,8 @@ async fn execute_remote_pipeline(
                     retry_without_tree_bundles,
                     missing_native_libs: Vec::new(),
                     stats,
+                    user_notice,
+                    disable_shardable_fallback,
                 };
             }
         };
@@ -6871,6 +7190,8 @@ async fn execute_remote_pipeline(
                     if is_transport_status(&status) {
                         state.evict_channel(coordinator_url, channel_gen).await;
                     }
+                    let (disable_shardable_fallback, user_notice) =
+                        state.maybe_emit_trial_notice(&status);
                     let retry_without_tree_bundles = has_tree_bundles
                         && status.code() == Code::InvalidArgument
                         && req.link_mode != crate::proto::LinkMode::ClientVirtualSysroot as i32;
@@ -6879,6 +7200,8 @@ async fn execute_remote_pipeline(
                         retry_without_tree_bundles,
                         missing_native_libs: Vec::new(),
                         stats,
+                        user_notice,
+                        disable_shardable_fallback,
                     };
                 }
             };
@@ -7059,6 +7382,8 @@ async fn execute_remote_pipeline(
                                 retry_without_tree_bundles: false,
                                 missing_native_libs: Vec::new(),
                                 stats,
+                                user_notice: None,
+                                disable_shardable_fallback: false,
                             };
                         }
                         let mut preloaded = match verify_inline_blobs(ev.inline_blobs) {
@@ -7071,6 +7396,8 @@ async fn execute_remote_pipeline(
                                     retry_without_tree_bundles: false,
                                     missing_native_libs: Vec::new(),
                                     stats,
+                                    user_notice: None,
+                                    disable_shardable_fallback: false,
                                 };
                             }
                         };
@@ -7152,6 +7479,8 @@ async fn execute_remote_pipeline(
                                     retry_without_tree_bundles: false,
                                     missing_native_libs: Vec::new(),
                                     stats,
+                                    user_notice: None,
+                                    disable_shardable_fallback: false,
                                 };
                             }
                             Err(OutputDownloadError::Transport(status)) => {
@@ -7163,9 +7492,16 @@ async fn execute_remote_pipeline(
                                     retry_without_tree_bundles: false,
                                     missing_native_libs: Vec::new(),
                                     stats,
+                                    user_notice: None,
+                                    disable_shardable_fallback: false,
                                 };
                             }
                             Err(OutputDownloadError::Other(err)) => {
+                                let (disable_shardable_fallback, user_notice) = err
+                                    .chain()
+                                    .find_map(|c| c.downcast_ref::<tonic::Status>())
+                                    .map(|s| state.maybe_emit_trial_notice(s))
+                                    .unwrap_or((false, None));
                                 return RemotePipelineOutcome::Fallback {
                                     reason: format!(
                                         "executed output verification failed: {err:#}"
@@ -7173,6 +7509,8 @@ async fn execute_remote_pipeline(
                                     retry_without_tree_bundles: false,
                                     missing_native_libs: Vec::new(),
                                     stats,
+                                    user_notice,
+                                    disable_shardable_fallback,
                                 };
                             }
                         }
@@ -7208,6 +7546,8 @@ async fn execute_remote_pipeline(
                         retry_without_tree_bundles: false,
                         missing_native_libs: Vec::new(),
                         stats,
+                        user_notice: None,
+                        disable_shardable_fallback: false,
                     };
                 }
                 Some(execute_event::Event::UnavailableReason(reason)) => {
@@ -7221,6 +7561,8 @@ async fn execute_remote_pipeline(
                         retry_without_tree_bundles,
                         missing_native_libs: Vec::new(),
                         stats,
+                        user_notice: None,
+                        disable_shardable_fallback: false,
                     };
                 }
                 Some(execute_event::Event::LinkFallback(fb)) => {
@@ -7230,6 +7572,8 @@ async fn execute_remote_pipeline(
                         retry_without_tree_bundles: false,
                         missing_native_libs: fb.missing_native_libs,
                         stats,
+                        user_notice: None,
+                        disable_shardable_fallback: false,
                     };
                 }
                 None => {}
@@ -7268,6 +7612,19 @@ async fn execute_remote_pipeline(
                             retry_without_tree_bundles: false,
                             missing_native_libs: Vec::new(),
                             stats,
+                            user_notice: None,
+                            disable_shardable_fallback: false,
+                        };
+                    }
+                    UploadError::TrialLimit { reason, notice } => {
+                        let user_notice = state.maybe_emit_trial_notice_msg(notice);
+                        return RemotePipelineOutcome::Fallback {
+                            reason,
+                            retry_without_tree_bundles: false,
+                            missing_native_libs: Vec::new(),
+                            stats,
+                            user_notice,
+                            disable_shardable_fallback: true,
                         };
                     }
                     UploadError::Other(reason) => {
@@ -7276,6 +7633,8 @@ async fn execute_remote_pipeline(
                             retry_without_tree_bundles: false,
                             missing_native_libs: Vec::new(),
                             stats,
+                            user_notice: None,
+                            disable_shardable_fallback: false,
                         };
                     }
                 },
@@ -7297,6 +7656,8 @@ async fn execute_remote_pipeline(
             retry_without_tree_bundles: false,
             missing_native_libs: Vec::new(),
             stats,
+            user_notice: None,
+            disable_shardable_fallback: false,
         };
     }
 
@@ -7305,6 +7666,8 @@ async fn execute_remote_pipeline(
         retry_without_tree_bundles: false,
         missing_native_libs: Vec::new(),
         stats,
+        user_notice: None,
+        disable_shardable_fallback: false,
     }
 }
 
@@ -7312,12 +7675,14 @@ async fn send_shards_unavailable(
     write_half: &mut OwnedWriteHalf,
     reason: String,
     retry_without_tree_bundles: bool,
+    user_notice: Option<String>,
 ) -> anyhow::Result<()> {
     write_json_frame(
         write_half,
         &DaemonResponse::ExecuteShardsUnavailable {
             reason,
             retry_without_tree_bundles,
+            user_notice,
         },
     )
     .await
@@ -7349,7 +7714,7 @@ async fn run_execute_shards_uds(
     ) {
         Ok(v) => v,
         Err(reason) => {
-            send_shards_unavailable(write_half, reason, false).await?;
+            send_shards_unavailable(write_half, reason, false, None).await?;
             return Ok(());
         }
     };
@@ -7367,7 +7732,7 @@ async fn run_execute_shards_uds(
         {
                 Ok(Ok(res)) => res,
                 Ok(Err(reason)) => {
-                    send_shards_unavailable(write_half, reason, false).await?;
+                    send_shards_unavailable(write_half, reason, false, None).await?;
                     return Ok(());
                 }
                 Err(err) => {
@@ -7375,6 +7740,7 @@ async fn run_execute_shards_uds(
                         write_half,
                         format!("classify_inline_inputs task failed: {err}"),
                         false,
+                        None,
                     )
                     .await?;
                     return Ok(());
@@ -7391,7 +7757,7 @@ async fn run_execute_shards_uds(
             {
                 Ok(Ok(inline_inputs)) => exec_req.inline_inputs = inline_inputs,
                 Ok(Err(reason)) => {
-                    send_shards_unavailable(write_half, reason, false).await?;
+                    send_shards_unavailable(write_half, reason, false, None).await?;
                     return Ok(());
                 }
                 Err(err) => {
@@ -7399,6 +7765,7 @@ async fn run_execute_shards_uds(
                         write_half,
                         format!("read_inline_inputs task failed: {err}"),
                         false,
+                        None,
                     )
                     .await?;
                     return Ok(());
@@ -7414,6 +7781,7 @@ async fn run_execute_shards_uds(
                 write_half,
                 format!("coordinator connect failed: {err:#}"),
                 false,
+                None,
             )
             .await?;
             return Ok(());
@@ -7439,6 +7807,7 @@ async fn run_execute_shards_uds(
                 write_half,
                 format!("coordinator CAS pool connect failed: {err:#}"),
                 false,
+                None,
             )
             .await?;
             return Ok(());
@@ -7483,12 +7852,14 @@ async fn run_execute_shards_uds(
                 if is_transport_status(&status) {
                     state.evict_channel(coordinator_url, channel_gen).await;
                 }
+                let (_, user_notice) = state.maybe_emit_trial_notice(&status);
                 let retry_without_tree_bundles =
                     has_tree_bundles && status.code() == Code::InvalidArgument;
                 send_shards_unavailable(
                     write_half,
                     format!("ExecuteShards RPC failed: {status}"),
                     retry_without_tree_bundles,
+                    user_notice,
                 )
                 .await?;
                 return Ok(());
@@ -7504,12 +7875,14 @@ async fn run_execute_shards_uds(
                     if is_transport_status(&status) {
                         state.evict_channel(coordinator_url, channel_gen).await;
                     }
+                    let (_, user_notice) = state.maybe_emit_trial_notice(&status);
                     let retry_without_tree_bundles =
                         has_tree_bundles && status.code() == Code::InvalidArgument;
                     send_shards_unavailable(
                         write_half,
                         format!("ExecuteShards stream error: {status}"),
                         retry_without_tree_bundles,
+                        user_notice,
                     )
                     .await?;
                     return Ok(());
@@ -7571,6 +7944,7 @@ async fn run_execute_shards_uds(
                                 write_half,
                                 format!("shard inline output verification failed: {err:#}"),
                                 false,
+                                None,
                             )
                             .await?;
                             return Ok(());
@@ -7585,6 +7959,7 @@ async fn run_execute_shards_uds(
                                 write_half,
                                 format!("shard artifact {} missing object file", art.cgu_name),
                                 false,
+                                None,
                             )
                             .await?;
                             return Ok(());
@@ -7632,6 +8007,7 @@ async fn run_execute_shards_uds(
                                 write_half,
                                 format!("shard output {digest} missing from CAS"),
                                 false,
+                                None,
                             )
                             .await?;
                             return Ok(());
@@ -7644,15 +8020,22 @@ async fn run_execute_shards_uds(
                                 write_half,
                                 format!("shard output download failed: {status}"),
                                 false,
+                                None,
                             )
                             .await?;
                             return Ok(());
                         }
                         Err(OutputDownloadError::Other(err)) => {
+                            let (_, user_notice) = err
+                                .chain()
+                                .find_map(|c| c.downcast_ref::<tonic::Status>())
+                                .map(|s| state.maybe_emit_trial_notice(s))
+                                .unwrap_or((false, None));
                             send_shards_unavailable(
                                 write_half,
                                 format!("shard output verification failed: {err:#}"),
                                 false,
+                                user_notice,
                             )
                             .await?;
                             return Ok(());
@@ -7692,7 +8075,8 @@ async fn run_execute_shards_uds(
                 Some(execute_shards_event::Event::UnavailableReason(reason)) => {
                     let retry_without_tree_bundles = has_tree_bundles
                         && reason.to_ascii_lowercase().contains("no eligible");
-                    send_shards_unavailable(write_half, reason, retry_without_tree_bundles).await?;
+                    send_shards_unavailable(write_half, reason, retry_without_tree_bundles, None)
+                        .await?;
                     return Ok(());
                 }
                 None => {}
@@ -7722,16 +8106,22 @@ async fn run_execute_shards_uds(
                     stats.bytes_uploaded = stats.bytes_uploaded.saturating_add(uploaded);
                 }
                 Err(err) => {
-                    let reason = match err {
+                    let (reason, user_notice) = match err {
                         UploadError::Transport(status) => {
                             state
                                 .evict_cas_pool(coordinator_url, cas_pool.channel_gen)
                                 .await;
-                            format!("ExecuteShards retry UploadBlob failed: {status}")
+                            (
+                                format!("ExecuteShards retry UploadBlob failed: {status}"),
+                                None,
+                            )
                         }
-                        UploadError::Other(msg) => msg,
+                        UploadError::TrialLimit { reason, notice } => {
+                            (reason, state.maybe_emit_trial_notice_msg(notice))
+                        }
+                        UploadError::Other(msg) => (msg, None),
                     };
-                    send_shards_unavailable(write_half, reason, false).await?;
+                    send_shards_unavailable(write_half, reason, false, user_notice).await?;
                     return Ok(());
                 }
             }
@@ -7752,6 +8142,7 @@ async fn run_execute_shards_uds(
                 write_half,
                 "ExecuteShards missing blobs after upload retry".to_string(),
                 false,
+                None,
             )
             .await?;
             return Ok(());
@@ -7768,6 +8159,7 @@ async fn run_execute_shards_uds(
         write_half,
         "ExecuteShards failed after retry".to_string(),
         false,
+        None,
     )
     .await?;
     Ok(())
@@ -7820,6 +8212,10 @@ async fn wait_upload_rx(
             return match outcome {
                 Ok(()) => Ok(()),
                 Err(UploadOutcome::Transport(msg)) => Err(UploadError::Transport(msg.clone())),
+                Err(UploadOutcome::TrialLimit { reason, notice }) => Err(UploadError::TrialLimit {
+                    reason: reason.clone(),
+                    notice: notice.clone(),
+                }),
                 Err(UploadOutcome::Other(msg)) => Err(UploadError::Other(msg.clone())),
             };
         }
@@ -8084,7 +8480,12 @@ async fn upload_missing_blobs_from_paths(
                             map.insert(coord_url.clone(), pool_gen);
                         }
                         Err(status) => {
-                            let outcome = if is_transport_status(&status) {
+                            let outcome = if let Some(notice) = parse_trial_limit_notice(&status) {
+                                UploadOutcome::TrialLimit {
+                                    reason: format!("BatchUploadBlobs failed: {status}"),
+                                    notice,
+                                }
+                            } else if is_transport_status(&status) {
                                 UploadOutcome::Transport(status.to_string())
                             } else {
                                 UploadOutcome::Other(format!("BatchUploadBlobs failed: {status}"))
@@ -8104,7 +8505,12 @@ async fn upload_missing_blobs_from_paths(
                             Ok(())
                         }
                         Err(status) => {
-                            if is_transport_status(&status) {
+                            if let Some(notice) = parse_trial_limit_notice(&status) {
+                                Err(UploadOutcome::TrialLimit {
+                                    reason: format!("UploadBlob failed for {digest}: {status}"),
+                                    notice,
+                                })
+                            } else if is_transport_status(&status) {
                                 Err(UploadOutcome::Transport(status.to_string()))
                             } else {
                                 Err(UploadOutcome::Other(format!(
@@ -8171,7 +8577,12 @@ async fn upload_missing_blobs_from_paths(
                     return;
                 }
                 if let Err(status) = rpc_res {
-                    let outcome = if is_transport_status(&status) {
+                    let outcome = if let Some(notice) = parse_trial_limit_notice(&status) {
+                        UploadOutcome::TrialLimit {
+                            reason: format!("UploadBlob failed for {digest}: {status}"),
+                            notice,
+                        }
+                    } else if is_transport_status(&status) {
                         UploadOutcome::Transport(status.to_string())
                     } else {
                         UploadOutcome::Other(format!("UploadBlob failed for {digest}: {status}"))
@@ -9577,9 +9988,11 @@ impl ClientShardsStream {
             DaemonResponse::ExecuteShardsUnavailable {
                 reason,
                 retry_without_tree_bundles,
+                user_notice,
             } => Ok(ClientShardsEvent::Unavailable {
                 reason,
                 retry_without_tree_bundles,
+                user_notice,
             }),
             DaemonResponse::ExecuteShardsMissingStubs { missing_stubs } => {
                 Ok(ClientShardsEvent::MissingStubs { missing_stubs })
@@ -10089,12 +10502,16 @@ impl DaemonClient {
                         retry_without_tree_bundles,
                         missing_native_libs,
                         stats,
+                        user_notice,
+                        disable_shardable_fallback,
                     } => {
                         return Ok(RemoteDaemonOutcome::Fallback {
                             reason,
                             retry_without_tree_bundles,
                             missing_native_libs,
                             stats,
+                            user_notice,
+                            disable_shardable_fallback,
                         });
                     }
                     RemoteDaemonOutcomeWire::MissingStubs {
@@ -10903,6 +11320,21 @@ impl DaemonClient {
         cache_key: &str,
         staging_dir: &Path,
     ) -> anyhow::Result<Option<CObjectHitOutcome>> {
+        match self
+            .get_c_object_outcome(coordinator_url, cache_key, staging_dir)
+            .await?
+        {
+            CObjectGetOutcome::Hit(hit) => Ok(Some(hit)),
+            CObjectGetOutcome::Miss { .. } => Ok(None),
+        }
+    }
+
+    pub async fn get_c_object_outcome(
+        &self,
+        coordinator_url: &str,
+        cache_key: &str,
+        staging_dir: &Path,
+    ) -> anyhow::Result<CObjectGetOutcome> {
         let mut stream = UnixStream::connect(&self.socket_path)
             .await
             .with_context(|| {
@@ -10928,7 +11360,7 @@ impl DaemonClient {
                 staged_path,
                 digest,
                 size_bytes,
-            } => Ok(Some(CObjectHitOutcome {
+            } => Ok(CObjectGetOutcome::Hit(CObjectHitOutcome {
                 exit_code,
                 stdout,
                 stderr,
@@ -10937,7 +11369,10 @@ impl DaemonClient {
                 size_bytes,
                 uds_claim_guard: UdsClaimGuard { _stream: stream },
             })),
-            DaemonResponse::CObjectMiss => Ok(None),
+            DaemonResponse::CObjectMiss => Ok(CObjectGetOutcome::Miss { user_notice: None }),
+            DaemonResponse::CObjectMissWithNotice { user_notice } => Ok(CObjectGetOutcome::Miss {
+                user_notice: Some(user_notice),
+            }),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
         }
@@ -10979,6 +11414,33 @@ impl DaemonClient {
         rel_path: &str,
         async_mode: bool,
     ) -> anyhow::Result<bool> {
+        Ok(self
+            .put_c_object_with_mode_outcome(
+                coordinator_url,
+                cache_key,
+                exit_code,
+                stdout,
+                stderr,
+                object_path,
+                rel_path,
+                async_mode,
+            )
+            .await?
+            .stored)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn put_c_object_with_mode_outcome(
+        &self,
+        coordinator_url: &str,
+        cache_key: &str,
+        exit_code: i32,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+        object_path: &Path,
+        rel_path: &str,
+        async_mode: bool,
+    ) -> anyhow::Result<CObjectPutOutcome> {
         let mut stream = UnixStream::connect(&self.socket_path)
             .await
             .with_context(|| {
@@ -11002,7 +11464,13 @@ impl DaemonClient {
         )
         .await?;
         match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
-            DaemonResponse::CObjectStored { stored } => Ok(stored),
+            DaemonResponse::CObjectStored {
+                stored,
+                user_notice,
+            } => Ok(CObjectPutOutcome {
+                stored,
+                user_notice,
+            }),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
         }
@@ -11108,8 +11576,15 @@ impl DaemonClient {
                 digest,
                 size_bytes,
                 fallback_reason,
+                user_notice,
             } => {
                 if let Some(reason) = fallback_reason.filter(|r| !r.is_empty()) {
+                    if let Some(user_notice) = user_notice {
+                        return Ok(ExecuteCRemoteOutcome::FallbackWithNotice {
+                            reason,
+                            user_notice,
+                        });
+                    }
                     return Ok(ExecuteCRemoteOutcome::Fallback(reason));
                 }
                 if exit_code == 0
@@ -11607,6 +12082,7 @@ esac
         .await
         .map_err(|e| match e {
             UploadError::Transport(s) => anyhow::anyhow!("transport: {s}"),
+            UploadError::TrialLimit { reason, .. } => anyhow::anyhow!("trial_limit: {reason}"),
             UploadError::Other(s) => anyhow::anyhow!("other: {s}"),
         })
         .unwrap();
@@ -11793,6 +12269,7 @@ esac
             wan_rtt_threshold_ms: 10,
             wan_zstd_level: 5,
             shadow_negative_cache: std::sync::Mutex::new(HashMap::new()),
+            last_trial_notice_at: std::sync::Mutex::new(None),
         };
 
         let (c1, slots1) = state.try_claim_local_slot().expect("first claim");
@@ -11905,6 +12382,7 @@ esac
             wan_rtt_threshold_ms: 10,
             wan_zstd_level: 5,
             shadow_negative_cache: std::sync::Mutex::new(HashMap::new()),
+            last_trial_notice_at: std::sync::Mutex::new(None),
         });
 
         // 1. Speculative permit blocks while a normal permit is held and wakes immediately on release.
@@ -12091,6 +12569,7 @@ esac
             wan_rtt_threshold_ms: 10,
             wan_zstd_level: 5,
             shadow_negative_cache: std::sync::Mutex::new(HashMap::new()),
+            last_trial_notice_at: std::sync::Mutex::new(None),
         };
 
         // 1. Unit behavior: mark, check, forget, clear, and bounding.
@@ -13081,6 +13560,7 @@ esac
             wan_rtt_threshold_ms: 10,
             wan_zstd_level: 5,
             shadow_negative_cache: std::sync::Mutex::new(HashMap::new()),
+            last_trial_notice_at: std::sync::Mutex::new(None),
         })
     }
 
@@ -13922,6 +14402,7 @@ esac
         while let Some(res) = tasks.join_next().await {
             res.unwrap().unwrap_or_else(|e| match e {
                 UploadError::Transport(s) => panic!("unexpected transport error: {s}"),
+                UploadError::TrialLimit { reason, .. } => panic!("unexpected trial limit: {reason}"),
                 UploadError::Other(s) => panic!("unexpected upload error: {s}"),
             });
         }
@@ -14397,6 +14878,7 @@ esac
         .await
         .map_err(|e| match e {
             UploadError::Transport(s) => anyhow::anyhow!("transport: {s}"),
+            UploadError::TrialLimit { reason, .. } => anyhow::anyhow!("trial_limit: {reason}"),
             UploadError::Other(s) => anyhow::anyhow!("other: {s}"),
         })
         .unwrap();
@@ -18520,6 +19002,7 @@ esac
         .await
         .unwrap_or_else(|e| match e {
             UploadError::Transport(s) => panic!("unexpected transport error: {s}"),
+            UploadError::TrialLimit { reason, .. } => panic!("unexpected trial limit: {reason}"),
             UploadError::Other(s) => panic!("unexpected upload error: {s}"),
         });
         assert_eq!(
@@ -18953,6 +19436,7 @@ esac
         .await
         .unwrap_or_else(|e| match e {
             UploadError::Transport(s) => panic!("unexpected transport error: {s}"),
+            UploadError::TrialLimit { reason, .. } => panic!("unexpected trial limit: {reason}"),
             UploadError::Other(s) => panic!("unexpected upload error: {s}"),
         });
         let uploaded_guard = uploaded.lock().unwrap();
@@ -18983,6 +19467,8 @@ esac
                 retry_without_tree_bundles: false,
                 missing_native_libs: vec!["ssl".to_string(), ":libcrypto.so.3".to_string()],
                 stats: RemoteTraceStats::default(),
+                user_notice: None,
+                disable_shardable_fallback: false,
             },
         };
         let json = serde_json::to_vec(&wire).unwrap();
@@ -21183,6 +21669,7 @@ esac
         .await
         .map_err(|e| match e {
             UploadError::Transport(s) => anyhow::anyhow!("transport: {s}"),
+            UploadError::TrialLimit { reason, .. } => anyhow::anyhow!("trial_limit: {reason}"),
             UploadError::Other(s) => anyhow::anyhow!("other: {s}"),
         })
         .unwrap();
@@ -25072,6 +25559,7 @@ esac
         .await
         .map_err(|e| match e {
             UploadError::Transport(s) => anyhow::anyhow!("transport: {s}"),
+            UploadError::TrialLimit { reason, .. } => anyhow::anyhow!("trial_limit: {reason}"),
             UploadError::Other(s) => anyhow::anyhow!("other: {s}"),
         })
         .unwrap();
@@ -26327,5 +26815,113 @@ esac
 
         accept_task.abort();
         server_task.abort();
+    }
+
+    #[test]
+    fn parse_trial_limit_notice_extracts_compile_cap_and_expired_messages() {
+        let cap_status = tonic::Status::resource_exhausted(
+            "trial_limit_reached:compile_cap: Free trial compile limit (60 min) reached. Upgrade at https://shardc.dev/dashboard",
+        );
+        assert_eq!(
+            parse_trial_limit_notice(&cap_status).as_deref(),
+            Some(
+                "Free trial compile limit (60 min) reached. Upgrade at https://shardc.dev/dashboard — falling back to local compilation"
+            )
+        );
+
+        let exp_status = tonic::Status::resource_exhausted(
+            "trial_limit_reached:expired: 7-day free trial expired. Upgrade at https://shardc.dev/dashboard",
+        );
+        assert_eq!(
+            parse_trial_limit_notice(&exp_status).as_deref(),
+            Some(
+                "7-day free trial expired. Upgrade at https://shardc.dev/dashboard — falling back to local compilation"
+            )
+        );
+
+        let fallback_status = tonic::Status::resource_exhausted("trial_limit_reached:unknown");
+        assert_eq!(
+            parse_trial_limit_notice(&fallback_status).as_deref(),
+            Some(
+                "Free trial limit reached. Upgrade at https://shardc.dev/dashboard — falling back to local compilation"
+            )
+        );
+
+        let other_status = tonic::Status::resource_exhausted("other quota exceeded");
+        assert_eq!(parse_trial_limit_notice(&other_status), None);
+
+        let wrong_code = tonic::Status::permission_denied(
+            "trial_limit_reached:compile_cap: Free trial compile limit (60 min) reached.",
+        );
+        assert_eq!(parse_trial_limit_notice(&wrong_code), None);
+    }
+
+    #[tokio::test]
+    async fn trial_notice_cooldown_suppresses_burst_duplicates_while_disabling_sharding() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+        let status = tonic::Status::resource_exhausted(
+            "trial_limit_reached:compile_cap: Free trial compile limit (60 min) reached. Upgrade at https://shardc.dev/dashboard",
+        );
+
+        let (disable_1, notice_1) = state.maybe_emit_trial_notice(&status);
+        assert!(disable_1);
+        assert!(notice_1.is_some());
+
+        let (disable_2, notice_2) = state.maybe_emit_trial_notice(&status);
+        assert!(disable_2);
+        assert!(notice_2.is_none());
+
+        let non_trial = tonic::Status::unavailable("coordinator restarting");
+        let (disable_3, notice_3) = state.maybe_emit_trial_notice(&non_trial);
+        assert!(!disable_3);
+        assert!(notice_3.is_none());
+    }
+
+    #[test]
+    fn uds_json_backward_compatibility_for_trial_notice_fields() {
+        let miss: DaemonResponse = serde_json::from_str(r#""CObjectMiss""#).unwrap();
+        assert!(matches!(miss, DaemonResponse::CObjectMiss));
+
+        let serialized_miss = serde_json::to_string(&DaemonResponse::CObjectMiss).unwrap();
+        assert_eq!(serialized_miss, r#""CObjectMiss""#);
+
+        let stored: DaemonResponse =
+            serde_json::from_str(r#"{"CObjectStored":{"stored":true}}"#).unwrap();
+        assert!(matches!(
+            stored,
+            DaemonResponse::CObjectStored {
+                stored: true,
+                user_notice: None
+            }
+        ));
+
+        let fallback: DaemonResponse = serde_json::from_str(
+            r#"{"ExecuteRemoteResult":{"outcome":{"Fallback":{"reason":"old","retry_without_tree_bundles":false}}}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            fallback,
+            DaemonResponse::ExecuteRemoteResult {
+                outcome: RemoteDaemonOutcomeWire::Fallback {
+                    user_notice: None,
+                    disable_shardable_fallback: false,
+                    ..
+                }
+            }
+        ));
+
+        let shards_unavail: DaemonResponse = serde_json::from_str(
+            r#"{"ExecuteShardsUnavailable":{"reason":"no workers","retry_without_tree_bundles":true}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            shards_unavail,
+            DaemonResponse::ExecuteShardsUnavailable {
+                retry_without_tree_bundles: true,
+                user_notice: None,
+                ..
+            }
+        ));
     }
 }
