@@ -18,6 +18,7 @@ RUN cargo build --release --locked --bin shardc
 FROM ${RUNTIME_BASE_IMAGE} AS runtime
 
 ARG RUST_TOOLCHAIN=stable
+ARG RUST_EXTRA_TARGETS="aarch64-apple-darwin"
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -48,8 +49,10 @@ USER 1000:1000
 
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
     | sh -s -- -y --default-toolchain "${RUST_TOOLCHAIN}" --profile minimal --no-modify-path \
+    && for target in ${RUST_EXTRA_TARGETS}; do rustup target add --toolchain "${RUST_TOOLCHAIN}" "${target}"; done \
     && bwrap --version \
     && rustc -vV \
+    && rustup target list --installed \
     && /usr/bin/cc --version
 
 WORKDIR /var/lib/shardc

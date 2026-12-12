@@ -537,6 +537,18 @@ for pkg in ("bubblewrap", "gcc", "libc6-dev", "binutils", "lld"):
 assert any(re.match(r"^ARG\s+RUST_TOOLCHAIN\b", l) for l in runtime_lines), (
     "Dockerfile.worker must declare ARG RUST_TOOLCHAIN AFTER FROM ${RUNTIME_BASE_IMAGE}"
 )
+assert any(
+    re.match(r"^ARG\s+RUST_EXTRA_TARGETS\b", l) and "aarch64-apple-darwin" in l
+    for l in runtime_lines
+), (
+    "Dockerfile.worker must declare ARG RUST_EXTRA_TARGETS including aarch64-apple-darwin AFTER FROM ${RUNTIME_BASE_IMAGE}"
+)
+assert any(
+    l.startswith("RUN ") and "rustup target add" in l
+    for l in runtime_lines
+), (
+    "Dockerfile.worker runtime stage must invoke 'rustup target add'"
+)
 
 worker_env_lines = [l for l in runtime_lines if l.startswith("ENV ")]
 assert any("SHARDC_WORKER_SANDBOX_MODE=linux-ns" in l for l in worker_env_lines), (

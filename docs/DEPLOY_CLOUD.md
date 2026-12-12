@@ -41,6 +41,7 @@ Optional build args supported by both Dockerfiles:
 - `RUST_BUILDER_IMAGE` (default: `rust:1-bookworm`)
 - `RUNTIME_BASE_IMAGE` (default: `debian:bookworm-slim`)
 - `RUST_TOOLCHAIN` (`Dockerfile.worker` only, default: `stable`)
+- `RUST_EXTRA_TARGETS` (`Dockerfile.worker` only, default: `aarch64-apple-darwin`, pre-installing the Apple Silicon cross-target stdlib for macOS clients)
 
 Both runtime images run as `USER 1000:1000`, keep `/usr/local/bin/shardc` owned by `0:0` (`0755`), persist state under `/var/lib/shardc` (`0700`), and set `ENV SHARDC_DATA_DIR=/var/lib/shardc`.
 
