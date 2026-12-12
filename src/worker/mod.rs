@@ -4,6 +4,7 @@ pub mod cgroup;
 pub mod clang;
 pub mod codegen_plugin;
 pub mod executor;
+pub mod imds;
 pub mod lld_driver;
 pub mod runner;
 pub mod safe_fs;
@@ -12,5 +13,6 @@ pub mod toolchain;
 pub mod tree_cache;
 
 pub use runner::{
-    run_worker, run_worker_with_shutdown, run_worker_with_shutdown_with_driver_exe,
+    run_worker, run_worker_with_drain, run_worker_with_shutdown,
+    run_worker_with_shutdown_with_driver_exe,
 };
