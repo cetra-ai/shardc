@@ -549,26 +549,36 @@ fn extract_missing_file_candidates(text: &str) -> Vec<String> {
         offset = start;
     }
 
-    // 3. Generic lines containing `No such file or directory`
+    // 3. Generic lines containing `No such file or directory` or `does not exist`
     for line in text.lines() {
         let trimmed = line.trim_start();
-        if !line.contains("No such file or directory") || is_source_snippet_or_span_line(trimmed) {
+        if is_source_snippet_or_span_line(trimmed) {
             continue;
         }
+        let scan_slice = if line.contains("No such file or directory") {
+            line
+        } else if let Some((before, _)) = line.split_once("does not exist") {
+            // Only scan the prefix before `does not exist` so trailing context
+            // like `cwd: '<manifest_dir>'` (e.g. from `rust-embed`) cannot
+            // falsely trigger fallback when the missing path itself is a typo.
+            before
+        } else {
+            continue;
+        };
         let mut offset = 0;
-        while let Some(rel_idx) = line[offset..].find(['`', '"', '\'']) {
+        while let Some(rel_idx) = scan_slice[offset..].find(['`', '"', '\'']) {
             let q_idx = offset + rel_idx;
-            let q = line[q_idx..].chars().next().unwrap();
+            let q = scan_slice[q_idx..].chars().next().unwrap();
             let after_q = q_idx + q.len_utf8();
             if q == '\''
                 && q_idx > 0
-                && line.as_bytes()[q_idx - 1].is_ascii_alphanumeric()
+                && scan_slice.as_bytes()[q_idx - 1].is_ascii_alphanumeric()
             {
                 offset = after_q;
                 continue;
             }
-            if let Some(close) = line[after_q..].find(q) {
-                let inner = clean_extracted_path(&line[after_q..after_q + close]);
+            if let Some(close) = scan_slice[after_q..].find(q) {
+                let inner = clean_extracted_path(&scan_slice[after_q..after_q + close]);
                 if !inner.is_empty() && (inner.contains('/') || inner.contains('.')) {
                     candidates.push(inner.to_string());
                 }
@@ -577,7 +587,7 @@ fn extract_missing_file_candidates(text: &str) -> Vec<String> {
                 offset = after_q;
             }
         }
-        for tok in line.split_whitespace() {
+        for tok in scan_slice.split_whitespace() {
             let cleaned = clean_extracted_path(tok);
             if cleaned.contains('/') {
                 candidates.push(cleaned.to_string());
@@ -718,6 +728,7 @@ pub fn should_fallback_on_compile_error(
             || text.contains("file not found for module")
             || text.contains("E0583")
             || text.contains("No such file or directory")
+            || text.contains("does not exist")
         {
             has_missing_file_indicator = true;
         }
@@ -1407,6 +1418,54 @@ mod tests {
             None,
             Path::new("/ws"),
             &empty_env,
+        ));
+    }
+
+    #[test]
+    fn should_fallback_on_proc_macro_folder_does_not_exist_only_for_target_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_root = dir.path();
+        let crate_dir = ws_root.join("git-cliff-core");
+        let config_dir = ws_root.join("config");
+        std::fs::create_dir_all(&crate_dir).unwrap();
+        std::fs::create_dir_all(&config_dir).unwrap();
+
+        let env = HashMap::new();
+
+        // Out-of-tree relative folder like `#[derive(RustEmbed)] #[folder = "../config/"]`
+        let stderr_escape = format!(
+            "error: #[derive(RustEmbed)] folder '{}/../config/' does not exist. cwd: '{}'\n",
+            crate_dir.display(),
+            crate_dir.display(),
+        );
+        assert!(should_fallback_on_compile_error(
+            stderr_escape.as_bytes(),
+            Some(&crate_dir),
+            ws_root,
+            &env,
+        ));
+
+        // Genuine user typo inside manifest_dir must NOT trigger fallback even though
+        // trailing `cwd: '<manifest_dir>'` exists on disk.
+        let stderr_typo = format!(
+            "error: #[derive(RustEmbed)] folder '{}/nonexistent/' does not exist. cwd: '{}'\n",
+            crate_dir.display(),
+            crate_dir.display(),
+        );
+        assert!(!should_fallback_on_compile_error(
+            stderr_typo.as_bytes(),
+            Some(&crate_dir),
+            ws_root,
+            &env,
+        ));
+
+        // Unrelated `does not exist` compiler error must NOT trigger fallback.
+        let stderr_unrelated = "error: field 'foo' does not exist on type `Bar`\n";
+        assert!(!should_fallback_on_compile_error(
+            stderr_unrelated.as_bytes(),
+            Some(&crate_dir),
+            ws_root,
+            &env,
         ));
     }
 }
