@@ -434,7 +434,7 @@ fn scan_codegen_flags_until_dashdash(args: &[String], mut on_item: impl FnMut(Sc
 pub fn args_enable_debuginfo(args: &[String]) -> bool {
     let mut enabled = false;
     scan_codegen_flags_until_dashdash(args, |item| match item {
-        ScannedArg::Codegen(key, opt_val) if matches!(key, "debuginfo" | "debug-info") => {
+        ScannedArg::Codegen("debuginfo" | "debug-info", opt_val) => {
             enabled = match opt_val {
                 None => true,
                 Some(v) => !matches!(v.to_ascii_lowercase().as_str(), "0" | "none"),
