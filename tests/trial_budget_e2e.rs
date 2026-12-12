@@ -12,7 +12,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use shardc::cas::encode_blob_chunks;
 use shardc::client::daemon::{DaemonClient, RemoteDaemonOutcome, run_daemon_with_shutdown};
 use shardc::config::Config;
-use shardc::coordinator::auth::{AuthRole, CreateTokenParams, TenantQuotas};
+use shardc::coordinator::auth::{AuthRole, CreateTokenParams, TenantQuotas, TokenStore};
+use shardc::coordinator::usage::UsageStore;
 use shardc::coordinator::{
     CoordinatorState, serve_coordinator_on_listener, serve_coordinator_on_listener_with_shutdown,
 };
@@ -803,6 +804,7 @@ async fn e2e_active_compile_ms_unions_overlapping_jobs_and_excludes_cache_hits()
     assert_eq!(usage_queued.totals.unwrap().active_compile_ms, 0);
 
     // Release filler slots so `acme` job 1 begins executing.
+    let union_started = Instant::now();
     w_tx.send(completed_job_msg(f1.job_id, 10)).await.unwrap();
     w_tx.send(completed_job_msg(f2.job_id, 10)).await.unwrap();
     assert!(matches!(
@@ -815,7 +817,6 @@ async fn e2e_active_compile_ms_unions_overlapping_jobs_and_excludes_cache_hits()
     ));
 
     let a1 = recv_assign_job(&mut w_in, Duration::from_secs(5)).await;
-    let union_started = Instant::now();
 
     // 2. Start an overlapping second job for `acme` while job 1 is still active.
     tokio::time::sleep(Duration::from_millis(40)).await;
@@ -1683,6 +1684,8 @@ async fn e2e_graceful_shutdown_flushes_trial_active_compile_ms_across_restart() 
 
     tokio::time::sleep(Duration::from_millis(80)).await;
 
+    let usage_db_path = coord_data_dir.path().join("coordinator/usage.db");
+
     // Trigger graceful shutdown (NOT task.abort()) and assert clean server exit with worker connected.
     let coord1_task = coord1.coord_task.take().expect("coord1 task present");
     shutdown_tx.send(()).unwrap();
@@ -1691,6 +1694,28 @@ async fn e2e_graceful_shutdown_flushes_trial_active_compile_ms_across_restart() 
         .expect("coordinator graceful shutdown hung with connected worker")
         .expect("coordinator server task panicked");
     serve_res.expect("coordinator graceful shutdown returned error");
+
+    // Before dropping `coord1` (whose Drop also flushes stores), verify
+    // `serve_coordinator_on_listener_with_shutdown` itself durably flushed both SQLite DBs.
+    {
+        let auth_reopened = TokenStore::open(&auth_db_path).unwrap();
+        let persisted_trial_ms = auth_reopened
+            .get_tenant_policy("acme")
+            .unwrap()
+            .trial_active_compile_ms;
+        assert!(
+            persisted_trial_ms >= 60,
+            "expected graceful shutdown to flush trial_active_compile_ms >= 60 before Drop, got {persisted_trial_ms}"
+        );
+
+        let usage_reopened = UsageStore::open(&usage_db_path).unwrap();
+        let (totals_reopened, _) = usage_reopened.query_usage("acme", None, None, 24).unwrap();
+        assert!(
+            totals_reopened.active_compile_ms >= 60,
+            "expected graceful shutdown to flush usage active_compile_ms >= 60 before Drop, got {}",
+            totals_reopened.active_compile_ms
+        );
+    }
 
     match recv_execute_terminal_event(&mut inflight_stream, Duration::from_secs(3)).await {
         execute_event::Event::UnavailableReason(reason) => {
@@ -1774,7 +1799,7 @@ async fn e2e_wait_queue_recheck_cancels_waiters_when_trial_cap_crossed() {
         &["default"],
         Some(TenantQuotas {
             max_concurrent_jobs: 1,
-            max_active_compile_ms: Some(70),
+            max_active_compile_ms: Some(400),
             trial_expires_at_unix_secs: Some(now_unix_secs() + 86_400),
             ..TenantQuotas::starter()
         }),
@@ -1821,9 +1846,17 @@ async fn e2e_wait_queue_recheck_cancels_waiters_when_trial_cap_crossed() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    // 3. Let job 1 exceed the 70ms trial cap, then complete it.
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    w_tx.send(completed_job_msg(aj1.job_id, 100)).await.unwrap();
+    // 3. Wait deterministically until job 1 exceeds the 400ms trial cap, then complete it.
+    let cap_deadline = Instant::now() + Duration::from_secs(5);
+    while coord.state.live_in_flight_active_compile_ms("acme") < 420 {
+        assert!(
+            Instant::now() < cap_deadline,
+            "timed out waiting for in-flight job 1 to cross 420ms (currently {}ms)",
+            coord.state.live_in_flight_active_compile_ms("acme")
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    w_tx.send(completed_job_msg(aj1.job_id, 420)).await.unwrap();
     assert!(matches!(
         recv_execute_terminal_event(&mut s1, Duration::from_secs(5)).await,
         execute_event::Event::Completed(_)
