@@ -115,8 +115,9 @@ pub fn is_llvm_bitcode_bytes(bytes: &[u8]) -> bool {
     if bytes.len() >= 24 && bytes.starts_with(&LLVM_BITCODE_WRAPPER_MAGIC) {
         let offset = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
         return offset >= 20
-            && bytes
-                .get(offset..offset + 4)
+            && offset
+                .checked_add(4)
+                .and_then(|end| bytes.get(offset..end))
                 .is_some_and(|magic| magic == LLVM_BITCODE_MAGIC);
     }
     false
@@ -827,6 +828,7 @@ mod linux_impl {
     type LLVMBool = libc::c_int;
     const LLVM_APPENDING_LINKAGE: u32 = 7;
     const LLVM_PRIVATE_LINKAGE: u32 = 9;
+    const LLVM_ARRAY_TYPE_KIND: u32 = 11;
 
     fn is_darwin_module_triple(triple: &str) -> bool {
         triple.contains("-darwin") || triple.contains("-apple-")
@@ -911,6 +913,8 @@ mod linux_impl {
         LLVMSetAlignment: unsafe extern "C" fn(*mut c_void, u32),
         LLVMDeleteGlobal: unsafe extern "C" fn(*mut c_void),
         LLVMTypeOf: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+        LLVMGetTypeKind: unsafe extern "C" fn(*mut c_void) -> u32,
+        LLVMGetFirstUse: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
         LLVMGetArrayLength: unsafe extern "C" fn(*mut c_void) -> u32,
         LLVMGetAggregateElement: unsafe extern "C" fn(*mut c_void, u32) -> *mut c_void,
     }
@@ -1035,6 +1039,8 @@ mod linux_impl {
                 LLVMSetAlignment: dlsym_req(handle, c"LLVMSetAlignment")?,
                 LLVMDeleteGlobal: dlsym_req(handle, c"LLVMDeleteGlobal")?,
                 LLVMTypeOf: dlsym_req(handle, c"LLVMTypeOf")?,
+                LLVMGetTypeKind: dlsym_req(handle, c"LLVMGetTypeKind")?,
+                LLVMGetFirstUse: dlsym_req(handle, c"LLVMGetFirstUse")?,
                 LLVMGetArrayLength: dlsym_req(handle, c"LLVMGetArrayLength")?,
                 LLVMGetAggregateElement: dlsym_req(handle, c"LLVMGetAggregateElement")?,
             }
@@ -1336,6 +1342,10 @@ mod linux_impl {
                 let i8_ty = (rt.LLVMInt8TypeInContext)(ctx.ptr);
                 let bc_arr_ty = (rt.LLVMArrayType)(i8_ty, bc_len_u32);
                 let bc_const = (rt.LLVMConstStringInContext)(ctx.ptr, bc_ptr, bc_len_u32, 1);
+                anyhow::ensure!(
+                    !bc_const.is_null(),
+                    "LLVMConstStringInContext(llvm.embedded.module) returned null"
+                );
                 let bc_global =
                     (rt.LLVMAddGlobal)(module.ptr, bc_arr_ty, c"llvm.embedded.module".as_ptr());
                 anyhow::ensure!(
@@ -1350,6 +1360,10 @@ mod linux_impl {
 
                 let cmdline_arr_ty = (rt.LLVMArrayType)(i8_ty, 1);
                 let cmdline_const = (rt.LLVMConstStringInContext)(ctx.ptr, c"".as_ptr(), 1, 1);
+                anyhow::ensure!(
+                    !cmdline_const.is_null(),
+                    "LLVMConstStringInContext(llvm.cmdline) returned null"
+                );
                 let cmdline_global =
                     (rt.LLVMAddGlobal)(module.ptr, cmdline_arr_ty, c"llvm.cmdline".as_ptr());
                 anyhow::ensure!(
@@ -1362,17 +1376,33 @@ mod linux_impl {
                 (rt.LLVMSetSection)(cmdline_global, c"__LLVM,__cmdline".as_ptr());
                 (rt.LLVMSetAlignment)(cmdline_global, 1);
 
+                let ptr_ty = (rt.LLVMPointerTypeInContext)(ctx.ptr, 0);
+                anyhow::ensure!(!ptr_ty.is_null(), "LLVMPointerTypeInContext returned null");
+
                 let mut elems: Vec<*mut c_void> = Vec::new();
                 let existing_used =
                     (rt.LLVMGetNamedGlobal)(module.ptr, c"llvm.compiler.used".as_ptr());
                 if !existing_used.is_null() {
+                    anyhow::ensure!(
+                        (rt.LLVMGetFirstUse)(existing_used).is_null(),
+                        "existing @llvm.compiler.used has active uses; refusing to replace"
+                    );
                     let init_ptr = (rt.LLVMGetInitializer)(existing_used);
                     if !init_ptr.is_null() {
                         let init_ty = (rt.LLVMTypeOf)(init_ptr);
+                        anyhow::ensure!(
+                            !init_ty.is_null()
+                                && (rt.LLVMGetTypeKind)(init_ty) == LLVM_ARRAY_TYPE_KIND,
+                            "existing @llvm.compiler.used initializer is not an LLVM array"
+                        );
                         let len = (rt.LLVMGetArrayLength)(init_ty);
                         for idx in 0..len {
                             let el = (rt.LLVMGetAggregateElement)(init_ptr, idx);
                             if !el.is_null() {
+                                anyhow::ensure!(
+                                    (rt.LLVMTypeOf)(el) == ptr_ty,
+                                    "existing @llvm.compiler.used element type mismatch"
+                                );
                                 elems.push(el);
                             }
                         }
@@ -1382,9 +1412,18 @@ mod linux_impl {
                 elems.push(bc_global);
                 elems.push(cmdline_global);
 
-                let ptr_ty = (rt.LLVMPointerTypeInContext)(ctx.ptr, 0);
-                let arr_ty = (rt.LLVMArrayType)(ptr_ty, elems.len() as u32);
-                let arr_init = (rt.LLVMConstArray)(ptr_ty, elems.as_mut_ptr(), elems.len() as u32);
+                let elem_count =
+                    u32::try_from(elems.len()).context("llvm.compiler.used length overflow")?;
+                let arr_ty = (rt.LLVMArrayType)(ptr_ty, elem_count);
+                anyhow::ensure!(
+                    !arr_ty.is_null(),
+                    "LLVMArrayType(llvm.compiler.used) returned null"
+                );
+                let arr_init = (rt.LLVMConstArray)(ptr_ty, elems.as_mut_ptr(), elem_count);
+                anyhow::ensure!(
+                    !arr_init.is_null(),
+                    "LLVMConstArray(llvm.compiler.used) returned null"
+                );
                 let used_global =
                     (rt.LLVMAddGlobal)(module.ptr, arr_ty, c"llvm.compiler.used".as_ptr());
                 anyhow::ensure!(
@@ -1676,8 +1715,15 @@ pub async fn compile_bc_to_obj_in_sandbox(
 ) -> anyhow::Result<Vec<u8>> {
     match sandbox_mode {
         crate::worker::bwrap::WorkerSandboxMode::None => {
+            let target_triple_owned = target_triple.map(str::to_owned);
             let task = tokio::task::spawn_blocking(move || {
-                compile_bc_to_obj(&llvm_lib_path, &bc_bytes, &spec)
+                let obj_bytes = compile_bc_to_obj(&llvm_lib_path, &bc_bytes, &spec)?;
+                anyhow::ensure!(
+                    is_valid_bitcode_object_bytes(&obj_bytes, target_triple_owned.as_deref()),
+                    "compile_bc_to_obj output is empty or not a valid ELF/Mach-O object ({} bytes)",
+                    obj_bytes.len()
+                );
+                Ok(obj_bytes)
             });
             match tokio::time::timeout(timeout, task).await {
                 Ok(Ok(res)) => res,

@@ -3702,7 +3702,7 @@ async fn run_bitcode_cgu_task(
             bc_bytes,
             spec,
             job_timeout,
-            None,
+            (!task.target_triple.is_empty()).then_some(task.target_triple.as_str()),
         ) => res,
     };
     let obj_bytes = match compile_res {

@@ -3994,7 +3994,7 @@ impl Executor for LocalProcessExecutor {
                 && !rel_path.contains(".dSYM/");
             let should_scan_leak = !is_depfile
                 && !rel_path.ends_with(".rmeta")
-                && !rel_path.contains(".dSYM/")
+                && !(is_darwin_sysroot && rel_path.contains(".dSYM/"))
                 && !path_leaks.both();
             let needles_c = Arc::clone(&leak_needles);
 
