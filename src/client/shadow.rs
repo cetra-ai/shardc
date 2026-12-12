@@ -1,12 +1,23 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
+use crate::client::classify::lexical_normalize;
+use crate::client::collect::TreeBundleSpec;
+use crate::client::daemon::{DaemonClient, RemoteDaemonOutcome};
 use crate::client::dag::{
-    BUILD_RECIPE_VERSION, BuildRecipe, ResolvedDeps, ShadowArtifactEntry,
+    ArtifactKind, BUILD_RECIPE_VERSION, BuildRecipe, DagStore, RecipeExtern, ResolvedDeps,
+    SHADOW_MAPPING_VERSION, ShadowArtifactEntry, ShadowMapping,
 };
-use crate::proto::{CANONICAL_PREFIX, WorkerSummary};
+use crate::client::env::synthesize_linux_shadow_env;
+use crate::config::Config;
+use crate::proto::{
+    CANONICAL_PREFIX, ExecuteRequest, GlibcVersion, InputFile, InputKind, LinkMode,
+    PROTOCOL_VERSION, WorkerSummary,
+};
+use crate::tree_bundle::TreePackExclusions;
 
 pub const SUPPORTED_SHADOW_WORKER_TRIPLES: &[&str] = &[
     "x86_64-unknown-linux-gnu",
@@ -287,6 +298,775 @@ impl ShadowFileLock {
         }
         Ok(Self { _file: file })
     }
+}
+
+pub struct ShadowResolveContext<'a> {
+    pub config: &'a Config,
+    pub daemon: &'a DaemonClient,
+    pub dag_store: &'a DagStore,
+    pub coordinator_url: &'a str,
+    pub selection: &'a ShadowHostSelection,
+    pub rustc_release: &'a str,
+    pub rustc_commit_hash: &'a str,
+}
+
+#[derive(Debug)]
+enum ShadowNodeErr {
+    MissingStubs(Vec<(String, PathBuf)>),
+    Fatal(String),
+}
+
+fn all_normal_components(path: &Path) -> Option<String> {
+    let mut parts = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(s) => {
+                let s_str = s.to_str()?;
+                if s_str.contains('\0') {
+                    return None;
+                }
+                parts.push(s_str);
+            }
+            _ => return None,
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+fn is_shadow_mapping_usable(
+    mapping: &ShadowMapping,
+    ctx: &ShadowResolveContext<'_>,
+    require_so: bool,
+) -> bool {
+    mapping.rustc_release == ctx.rustc_release
+        && mapping.rustc_commit_hash == ctx.rustc_commit_hash
+        && mapping.worker_host_triple == ctx.selection.worker_host_triple
+        && if require_so {
+            mapping.so.is_some() && mapping.linked_glibc.is_some()
+        } else {
+            mapping.rlib.is_some() || mapping.rmeta.is_some()
+        }
+}
+
+fn push_reverse_index_entry(
+    map: &mut HashMap<String, Vec<String>>,
+    shadow_digest: &str,
+    macos_digest: &str,
+) {
+    if shadow_digest.is_empty() || macos_digest.is_empty() {
+        return;
+    }
+    let list = map.entry(shadow_digest.to_string()).or_default();
+    if !list.iter().any(|d| d == macos_digest) {
+        list.push(macos_digest.to_string());
+    }
+}
+
+fn record_shadow_reverse_index(
+    map: &mut HashMap<String, Vec<String>>,
+    macos_digest: &str,
+    mapping: &ShadowMapping,
+) {
+    for own in [&mapping.rlib, &mapping.rmeta, &mapping.so]
+        .into_iter()
+        .flatten()
+    {
+        push_reverse_index_entry(map, &own.digest, macos_digest);
+        push_reverse_index_entry(map, &own.digest, &own.source_macos_digest);
+    }
+    for entry in &mapping.transitive_rlibs {
+        push_reverse_index_entry(map, &entry.digest, macos_digest);
+        push_reverse_index_entry(map, &entry.digest, &entry.source_macos_digest);
+    }
+}
+
+fn remove_shadow_mapping_and_pairs(
+    dag_store: &DagStore,
+    macos_digest: &str,
+    worker_host_triple: &str,
+) {
+    let _ = dag_store.remove_shadow_mapping(macos_digest, worker_host_triple);
+    if let Ok(Some(rlib_pair)) = dag_store.load_rlib_pair(macos_digest) {
+        let _ = dag_store.remove_shadow_mapping(&rlib_pair.digest, worker_host_triple);
+    }
+    if let Ok(Some(rmeta_pair)) = dag_store.load_rmeta_pair(macos_digest) {
+        let _ = dag_store.remove_shadow_mapping(&rmeta_pair.digest, worker_host_triple);
+    }
+}
+
+async fn resolve_shadow_node_inner(
+    ctx: &ShadowResolveContext<'_>,
+    digest: &str,
+    require_so: bool,
+    depth: usize,
+    visiting: &mut HashSet<String>,
+    resolved: &mut HashMap<String, ShadowMapping>,
+    shadow_digest_to_macos: &mut HashMap<String, Vec<String>>,
+) -> Result<ShadowMapping, ShadowNodeErr> {
+    let worker_host_triple = &ctx.selection.worker_host_triple;
+
+    let Some(recipe) = ctx
+        .dag_store
+        .load_build_recipe(digest)
+        .map_err(|e| ShadowNodeErr::Fatal(format!("load_build_recipe_failed: {e}")))?
+    else {
+        return Err(ShadowNodeErr::Fatal("missing_build_recipe".to_string()));
+    };
+
+    check_recipe_shadow_eligibility(&recipe)
+        .map_err(|reason| ShadowNodeErr::Fatal(reason.to_string()))?;
+
+    if require_so && !recipe.is_proc_macro {
+        return Err(ShadowNodeErr::Fatal(
+            "shadow_recipe_not_proc_macro".to_string(),
+        ));
+    }
+
+    let mut direct_shadow_entries: Vec<(&RecipeExtern, ShadowArtifactEntry)> =
+        Vec::with_capacity(recipe.direct_externs.len());
+    let mut own_transitive_rlibs: Vec<ShadowArtifactEntry> = Vec::new();
+    let mut seen_transitive: HashSet<(String, String)> = HashSet::new();
+    let mut nested_min_glibc: Option<GlibcVersion> = None;
+
+    for ext in &recipe.direct_externs {
+        let dep_is_dylib = ext.artifact_kind == ArtifactKind::Dylib;
+        let dep_target_digest = if !dep_is_dylib && ext.artifact_kind == ArtifactKind::Rmeta {
+            match ctx.dag_store.load_rlib_pair(&ext.digest) {
+                Ok(Some(pair))
+                    if ctx
+                        .dag_store
+                        .load_build_recipe(&pair.digest)
+                        .ok()
+                        .flatten()
+                        .is_some() =>
+                {
+                    pair.digest
+                }
+                _ => ext.digest.clone(),
+            }
+        } else {
+            ext.digest.clone()
+        };
+
+        let dep_mapping = resolve_shadow_node(
+            ctx,
+            &dep_target_digest,
+            dep_is_dylib,
+            depth + 1,
+            visiting,
+            resolved,
+            shadow_digest_to_macos,
+        )
+        .await?;
+
+        if dep_is_dylib {
+            let so_entry = dep_mapping
+                .so
+                .clone()
+                .ok_or_else(|| ShadowNodeErr::Fatal("missing_shadow_so".to_string()))?;
+            let (major, minor) = dep_mapping
+                .linked_glibc
+                .ok_or_else(|| ShadowNodeErr::Fatal("missing_shadow_linked_glibc".to_string()))?;
+            nested_min_glibc = Some(match nested_min_glibc {
+                Some(cur) if (cur.major, cur.minor) >= (major, minor) => cur,
+                _ => GlibcVersion { major, minor },
+            });
+            direct_shadow_entries.push((ext, so_entry));
+        } else {
+            let direct_entry = if recipe.is_proc_macro {
+                dep_mapping
+                    .rlib
+                    .clone()
+                    .ok_or_else(|| ShadowNodeErr::Fatal("missing_shadow_rlib".to_string()))?
+            } else {
+                dep_mapping
+                    .rmeta
+                    .clone()
+                    .or_else(|| dep_mapping.rlib.clone())
+                    .ok_or_else(|| {
+                        ShadowNodeErr::Fatal("missing_shadow_rlib_or_rmeta".to_string())
+                    })?
+            };
+            direct_shadow_entries.push((ext, direct_entry));
+
+            if let Some(ref dep_rlib) = dep_mapping.rlib {
+                let key = (dep_rlib.filename.clone(), dep_rlib.digest.clone());
+                if seen_transitive.insert(key) {
+                    own_transitive_rlibs.push(dep_rlib.clone());
+                }
+            }
+            for trans in &dep_mapping.transitive_rlibs {
+                if trans.artifact_kind == ArtifactKind::Dylib
+                    || trans.artifact_kind == ArtifactKind::So
+                {
+                    continue;
+                }
+                let key = (trans.filename.clone(), trans.digest.clone());
+                if seen_transitive.insert(key) {
+                    own_transitive_rlibs.push(trans.clone());
+                }
+            }
+        }
+    }
+
+    // Arg rewriting: in-place edits FIRST, splices AFTER so indices remain exact.
+    let mut args = recipe.normalized_args.clone();
+    normalize_shadow_split_debuginfo_in_place(&mut args);
+    if recipe.input_rs_arg_idx >= args.len() {
+        return Err(ShadowNodeErr::Fatal("invalid_input_rs_arg_idx".to_string()));
+    }
+
+    let mut assigned_by_entry: HashMap<(String, String), String> = HashMap::new();
+    let mut used_name_in_dir: HashSet<(usize, String)> = HashSet::new();
+    let mut used_dir_indices: BTreeSet<usize> = BTreeSet::new();
+    let mut dep_input_entries: Vec<(String, ShadowArtifactEntry)> = Vec::new();
+
+    let mut assign_dep = |entry: &ShadowArtifactEntry| -> String {
+        let key = (entry.filename.clone(), entry.digest.clone());
+        if let Some(existing) = assigned_by_entry.get(&key) {
+            return existing.clone();
+        }
+        let mut dir_idx = 0usize;
+        while used_name_in_dir.contains(&(dir_idx, entry.filename.clone())) {
+            dir_idx += 1;
+        }
+        used_name_in_dir.insert((dir_idx, entry.filename.clone()));
+        used_dir_indices.insert(dir_idx);
+        let canonical_path = format!("deps/{dir_idx}/{}", entry.filename);
+        assigned_by_entry.insert(key, canonical_path.clone());
+        dep_input_entries.push((canonical_path.clone(), entry.clone()));
+        canonical_path
+    };
+
+    for (ext, entry) in &direct_shadow_entries {
+        if ext.arg_idx >= args.len() {
+            return Err(ShadowNodeErr::Fatal("invalid_extern_arg_idx".to_string()));
+        }
+        let canonical_rel = assign_dep(entry);
+        args[ext.arg_idx] = if ext.attached_eq {
+            format!(
+                "--extern={}{CANONICAL_PREFIX}/{canonical_rel}",
+                ext.prefix_with_eq
+            )
+        } else {
+            format!("{}{CANONICAL_PREFIX}/{canonical_rel}", ext.prefix_with_eq)
+        };
+    }
+    for entry in &own_transitive_rlibs {
+        let _ = assign_dep(entry);
+    }
+
+    let rel_rs_if_manifest = if let Some(ref mdir) = recipe.manifest_dir {
+        let mdir_norm = lexical_normalize(mdir);
+        let input_norm = lexical_normalize(&recipe.input_rs_abs);
+        let rel_rs = input_norm
+            .strip_prefix(&mdir_norm)
+            .map_err(|_| ShadowNodeErr::Fatal("input_rs_outside_manifest_dir".to_string()))?;
+        let rel_rs_canonical = all_normal_components(rel_rs)
+            .ok_or_else(|| ShadowNodeErr::Fatal("invalid_input_rs_rel_path".to_string()))?;
+        args[recipe.input_rs_arg_idx] = format!("{CANONICAL_PREFIX}/src/{rel_rs_canonical}");
+        Some((mdir_norm, rel_rs_canonical))
+    } else {
+        let filename = recipe
+            .input_rs_abs
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty() && !s.contains('\0'))
+            .ok_or_else(|| ShadowNodeErr::Fatal("invalid_input_rs_filename".to_string()))?;
+        args[recipe.input_rs_arg_idx] = format!("{CANONICAL_PREFIX}/src/{filename}");
+        None
+    };
+
+    // Splice -L dependency=... for used dir indices not already present, then prepend --remap-path-prefix.
+    let mut extra_dep_args = Vec::new();
+    for idx in &used_dir_indices {
+        let dep_val = format!("dependency={CANONICAL_PREFIX}/deps/{idx}");
+        let attached_dep_val = format!("-L{dep_val}");
+        let already_present = args
+            .windows(2)
+            .any(|w| w[0] == "-L" && w[1] == dep_val)
+            || args.iter().any(|a| a == &attached_dep_val);
+        if !already_present {
+            extra_dep_args.push("-L".to_string());
+            extra_dep_args.push(dep_val);
+        }
+    }
+    if !extra_dep_args.is_empty() {
+        let insert_at = args.iter().position(|a| a == "--").unwrap_or(0);
+        args.splice(insert_at..insert_at, extra_dep_args);
+    }
+
+    let sanitized_crate_name = Some(recipe.crate_name.as_str())
+        .filter(|s| {
+            !s.is_empty()
+                && !s.contains(['=', '/', '\\'])
+                && !s.chars().any(|c| c.is_ascii_control())
+                && !s.contains("__shardc__")
+        })
+        .unwrap_or("crate");
+    let mut remap_args = vec![
+        "--remap-path-prefix".to_string(),
+        format!("{CANONICAL_PREFIX}/src={sanitized_crate_name}"),
+    ];
+    if recipe.out_dir_env.is_some() {
+        remap_args.push("--remap-path-prefix".to_string());
+        remap_args.push(format!("{CANONICAL_PREFIX}/out=out"));
+    }
+    args.splice(0..0, remap_args);
+
+    let normalized_env = synthesize_linux_shadow_env(&recipe.normalized_env, worker_host_triple)
+        .ok_or_else(|| ShadowNodeErr::Fatal("unsupported_shadow_worker_triple".to_string()))?;
+
+    let mut input_manifest = Vec::new();
+    let mut input_blob_paths: HashMap<String, PathBuf> = HashMap::new();
+    let mut tree_bundle_specs: HashMap<String, TreeBundleSpec> = HashMap::new();
+    let mut stub_input_paths: HashMap<String, PathBuf> = HashMap::new();
+    let mut source_bytes: u64 = 0;
+
+    let out_dir_norm = recipe.out_dir_env.as_ref().map(|p| lexical_normalize(p));
+
+    if let Some((mdir_norm, rel_rs_canonical)) = rel_rs_if_manifest {
+        let mut excluded_abs_dirs = Vec::new();
+        if let Some(ref odir_norm) = out_dir_norm
+            && odir_norm != &mdir_norm
+            && odir_norm.starts_with(&mdir_norm)
+        {
+            excluded_abs_dirs.push(odir_norm.clone());
+        }
+        excluded_abs_dirs.sort();
+        excluded_abs_dirs.dedup();
+        let exclusions = TreePackExclusions {
+            skip_standard_dirs: true,
+            skip_cargo_markers: true,
+            excluded_abs_dirs,
+            ..Default::default()
+        };
+        let packed = ctx
+            .daemon
+            .pack_tree_bundle(
+                &mdir_norm,
+                &exclusions,
+                Some(&rel_rs_canonical),
+                ctx.config.client.max_source_bytes,
+            )
+            .await
+            .map_err(|e| ShadowNodeErr::Fatal(format!("pack_src_tree_bundle_rpc_failed: {e}")))?
+            .ok_or_else(|| ShadowNodeErr::Fatal("pack_src_tree_bundle_failed".to_string()))?;
+        if !packed.saw_tracked_path {
+            return Err(ShadowNodeErr::Fatal("missing_tracked_input_rs".to_string()));
+        }
+        source_bytes = source_bytes.saturating_add(packed.total_file_bytes);
+        tree_bundle_specs
+            .entry(packed.digest.clone())
+            .or_insert(TreeBundleSpec {
+                root: mdir_norm,
+                exclusions,
+                max_bytes: ctx.config.client.max_source_bytes,
+                byte_len: packed.byte_len,
+            });
+        input_manifest.push(InputFile {
+            canonical_path: "src".to_string(),
+            kind: InputKind::TreeBundle as i32,
+            is_executable: false,
+            digest: packed.digest,
+            symlink_target: String::new(),
+        });
+    } else {
+        let meta = std::fs::metadata(&recipe.input_rs_abs)
+            .map_err(|e| ShadowNodeErr::Fatal(format!("input_rs_metadata_failed: {e}")))?;
+        let is_executable = (meta.permissions().mode() & 0o111) != 0;
+        source_bytes = source_bytes.saturating_add(meta.len());
+        let file_digest = DagStore::hash_file(&recipe.input_rs_abs)
+            .map_err(|e| ShadowNodeErr::Fatal(format!("input_rs_hash_failed: {e}")))?;
+        let filename = recipe
+            .input_rs_abs
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| ShadowNodeErr::Fatal("invalid_input_rs_filename".to_string()))?;
+        input_blob_paths
+            .entry(file_digest.clone())
+            .or_insert_with(|| recipe.input_rs_abs.clone());
+        input_manifest.push(InputFile {
+            canonical_path: format!("src/{filename}"),
+            kind: InputKind::Regular as i32,
+            is_executable,
+            digest: file_digest,
+            symlink_target: String::new(),
+        });
+    }
+
+    if let Some(ref odir_norm) = out_dir_norm {
+        let out_exclusions = TreePackExclusions::default();
+        let packed = ctx
+            .daemon
+            .pack_tree_bundle(
+                odir_norm,
+                &out_exclusions,
+                None,
+                ctx.config.client.max_source_bytes,
+            )
+            .await
+            .map_err(|e| ShadowNodeErr::Fatal(format!("pack_out_tree_bundle_rpc_failed: {e}")))?
+            .ok_or_else(|| ShadowNodeErr::Fatal("pack_out_tree_bundle_failed".to_string()))?;
+        if packed.entry_count > 0 {
+            source_bytes = source_bytes.saturating_add(packed.total_file_bytes);
+            tree_bundle_specs
+                .entry(packed.digest.clone())
+                .or_insert(TreeBundleSpec {
+                    root: odir_norm.clone(),
+                    exclusions: out_exclusions,
+                    max_bytes: ctx.config.client.max_source_bytes,
+                    byte_len: packed.byte_len,
+                });
+            input_manifest.push(InputFile {
+                canonical_path: "out".to_string(),
+                kind: InputKind::TreeBundle as i32,
+                is_executable: false,
+                digest: packed.digest,
+                symlink_target: String::new(),
+            });
+        }
+    }
+
+    for (canonical_path, entry) in dep_input_entries {
+        let is_executable = entry.is_executable || entry.artifact_kind == ArtifactKind::So;
+        stub_input_paths
+            .entry(entry.digest.clone())
+            .or_default();
+        input_manifest.push(InputFile {
+            canonical_path,
+            kind: InputKind::Regular as i32,
+            is_executable,
+            digest: entry.digest,
+            symlink_target: String::new(),
+        });
+    }
+    stub_input_paths.retain(|d, _| {
+        !input_blob_paths.contains_key(d) && !tree_bundle_specs.contains_key(d)
+    });
+    input_manifest.sort_by(|a, b| a.canonical_path.cmp(&b.canonical_path));
+
+    let (max_major, max_minor) = ctx.selection.min_native_linking_glibc;
+    let req = ExecuteRequest {
+        protocol_version: PROTOCOL_VERSION,
+        rustc_release: recipe.rustc_release.clone(),
+        rustc_commit_hash: recipe.rustc_commit_hash.clone(),
+        rustc_commit_date: recipe.rustc_commit_date.clone(),
+        host_triple: worker_host_triple.clone(),
+        target_triple: worker_host_triple.clone(),
+        llvm_version: recipe.llvm_version.clone(),
+        normalized_args: args,
+        normalized_env,
+        input_manifest,
+        no_cache: false,
+        client_glibc: None,
+        local_idle_slots: 0,
+        rustup_toolchain_hint: None,
+        local_speed_score: 0.0,
+        inline_inputs: Vec::new(),
+        estimated_duration_ms: 0,
+        allow_cgu_sharding: false,
+        crates_io_hints: Vec::new(),
+        omit_output_blobs: true,
+        session_id: String::new(),
+        prefer_remote_queue: true,
+        link_mode: if recipe.is_proc_macro {
+            LinkMode::WorkerNativeLibc as i32
+        } else {
+            LinkMode::None as i32
+        },
+        min_worker_glibc: nested_min_glibc,
+        max_worker_glibc: if recipe.is_proc_macro {
+            Some(GlibcVersion {
+                major: max_major,
+                minor: max_minor,
+            })
+        } else {
+            None
+        },
+        source_bytes,
+        is_workspace_crate: false,
+        parallel_frontend_threads: ctx.config.client.parallel_frontend_threads,
+    };
+
+    let outcome = ctx
+        .daemon
+        .execute_remote_streaming(
+            ctx.coordinator_url,
+            &req,
+            &input_blob_paths,
+            &tree_bundle_specs,
+            &stub_input_paths,
+            ctx.config.client.colocated_worker,
+            None,
+            None,
+            None,
+        )
+        .await
+        .map_err(|e| ShadowNodeErr::Fatal(format!("shadow_execute_remote_error: {e}")))?;
+
+    match outcome {
+        RemoteDaemonOutcome::Completed { result, .. } => {
+            if result.exit_code != 0 {
+                return Err(ShadowNodeErr::Fatal(format!(
+                    "shadow_compile_failed_exit_{}",
+                    result.exit_code
+                )));
+            }
+            let mut rlib: Option<ShadowArtifactEntry> = None;
+            let mut rmeta: Option<ShadowArtifactEntry> = None;
+            let mut so: Option<ShadowArtifactEntry> = None;
+            for out in &result.outputs {
+                let p = Path::new(&out.rel_path);
+                let kind = ArtifactKind::from_path(p);
+                let Some(filename) = p.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let entry = ShadowArtifactEntry {
+                    filename: filename.to_string(),
+                    digest: out.digest.clone(),
+                    size_bytes: out.size_bytes,
+                    is_executable: out.is_executable,
+                    artifact_kind: kind,
+                    source_macos_digest: digest.to_string(),
+                };
+                match kind {
+                    ArtifactKind::Rlib if rlib.is_none() => rlib = Some(entry),
+                    ArtifactKind::Rmeta if rmeta.is_none() => rmeta = Some(entry),
+                    ArtifactKind::So if so.is_none() => so = Some(entry),
+                    _ => {}
+                }
+            }
+            if recipe.is_proc_macro {
+                if so.is_none() || result.linked_glibc.is_none() {
+                    return Err(ShadowNodeErr::Fatal("missing_shadow_so_output".to_string()));
+                }
+            } else if rlib.is_none() && rmeta.is_none() {
+                return Err(ShadowNodeErr::Fatal(
+                    "missing_shadow_rlib_or_rmeta_output".to_string(),
+                ));
+            }
+            let linked_glibc = result.linked_glibc.map(|g| (g.major, g.minor));
+            let mapping = ShadowMapping {
+                version: SHADOW_MAPPING_VERSION,
+                worker_host_triple: worker_host_triple.clone(),
+                rustc_release: recipe.rustc_release.clone(),
+                rustc_commit_hash: recipe.rustc_commit_hash.clone(),
+                rlib,
+                rmeta,
+                so,
+                linked_glibc,
+                transitive_rlibs: own_transitive_rlibs,
+            };
+            let _ = ctx
+                .dag_store
+                .record_shadow_mapping(digest, worker_host_triple, &mapping);
+            if mapping.rlib.is_some()
+                && let Ok(Some(rlib_pair)) = ctx.dag_store.load_rlib_pair(digest)
+            {
+                let _ = ctx.dag_store.record_shadow_mapping(
+                    &rlib_pair.digest,
+                    worker_host_triple,
+                    &mapping,
+                );
+            }
+            if (mapping.rmeta.is_some() || mapping.rlib.is_some())
+                && let Ok(Some(rmeta_pair)) = ctx.dag_store.load_rmeta_pair(digest)
+            {
+                let _ = ctx.dag_store.record_shadow_mapping(
+                    &rmeta_pair.digest,
+                    worker_host_triple,
+                    &mapping,
+                );
+            }
+            record_shadow_reverse_index(shadow_digest_to_macos, digest, &mapping);
+            resolved.insert(digest.to_string(), mapping.clone());
+            Ok(mapping)
+        }
+        RemoteDaemonOutcome::MissingStubs { missing_stubs, .. } => {
+            Err(ShadowNodeErr::MissingStubs(missing_stubs))
+        }
+        RemoteDaemonOutcome::Fallback { reason, .. } => Err(ShadowNodeErr::Fatal(reason)),
+    }
+}
+
+fn resolve_shadow_node<'a>(
+    ctx: &'a ShadowResolveContext<'a>,
+    digest: &'a str,
+    require_so: bool,
+    depth: usize,
+    visiting: &'a mut HashSet<String>,
+    resolved: &'a mut HashMap<String, ShadowMapping>,
+    shadow_digest_to_macos: &'a mut HashMap<String, Vec<String>>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ShadowMapping, ShadowNodeErr>> + Send + 'a>>
+{
+    Box::pin(async move {
+        let worker_host_triple = &ctx.selection.worker_host_triple;
+        if let Some(m) = resolved.get(digest)
+            && is_shadow_mapping_usable(m, ctx, require_so)
+        {
+            record_shadow_reverse_index(shadow_digest_to_macos, digest, m);
+            return Ok(m.clone());
+        }
+        if let Ok(Some(m)) = ctx.dag_store.load_shadow_mapping(digest, worker_host_triple)
+            && is_shadow_mapping_usable(&m, ctx, require_so)
+        {
+            record_shadow_reverse_index(shadow_digest_to_macos, digest, &m);
+            resolved.insert(digest.to_string(), m.clone());
+            return Ok(m);
+        }
+
+        if depth > 64 {
+            return Err(ShadowNodeErr::Fatal(
+                "shadow_recursion_depth_exceeded".to_string(),
+            ));
+        }
+        if !visiting.insert(digest.to_string()) {
+            return Err(ShadowNodeErr::Fatal("shadow_dependency_cycle".to_string()));
+        }
+
+        let res = resolve_shadow_node_inner(
+            ctx,
+            digest,
+            require_so,
+            depth,
+            visiting,
+            resolved,
+            shadow_digest_to_macos,
+        )
+        .await;
+        visiting.remove(digest);
+        res
+    })
+}
+
+/// Lazily shadow-compiles all macOS `.dylib` proc-macro dependencies (and their
+/// transitive Linux host dependencies) bottom-up on a Linux worker, returning
+/// `macos_digest -> (shadow_so_entry, linked_glibc)`.
+pub async fn resolve_shadow_proc_macros(
+    ctx: &ShadowResolveContext<'_>,
+    resolved_deps: &ResolvedDeps,
+) -> Result<HashMap<String, (ShadowArtifactEntry, (u32, u32))>, String> {
+    let mut unique_dylib_digests = Vec::new();
+    let mut seen_dylibs = HashSet::new();
+    for f in &resolved_deps.files {
+        if f.canonical_path.ends_with(".dylib") && seen_dylibs.insert(f.digest.clone()) {
+            unique_dylib_digests.push(f.digest.clone());
+        }
+    }
+    if unique_dylib_digests.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let worker_host_triple = &ctx.selection.worker_host_triple;
+    let mut resolved: HashMap<String, ShadowMapping> = HashMap::new();
+    let mut shadow_digest_to_macos: HashMap<String, Vec<String>> = HashMap::new();
+    let mut substitutions: HashMap<String, (ShadowArtifactEntry, (u32, u32))> = HashMap::new();
+
+    for dylib_digest in unique_dylib_digests {
+        if let Ok(Some(reason)) = ctx
+            .daemon
+            .check_shadow_negative(ctx.coordinator_url, &dylib_digest, worker_host_triple)
+            .await
+        {
+            return Err(reason);
+        }
+
+        let lock_path = ctx
+            .dag_store
+            .shadow_lock_path(&dylib_digest, worker_host_triple)
+            .map_err(|e| format!("shadow_lock_path_failed: {e}"))?;
+        let _lock = tokio::task::spawn_blocking(move || ShadowFileLock::acquire(&lock_path))
+            .await
+            .map_err(|e| format!("shadow_lock_join_failed: {e}"))?
+            .map_err(|e| format!("shadow_lock_acquire_failed: {e}"))?;
+
+        let mut resolved_mapping: Option<ShadowMapping> = None;
+        for attempt in 0..=1 {
+            let mut visiting = HashSet::new();
+            match resolve_shadow_node(
+                ctx,
+                &dylib_digest,
+                true,
+                0,
+                &mut visiting,
+                &mut resolved,
+                &mut shadow_digest_to_macos,
+            )
+            .await
+            {
+                Ok(mapping) => {
+                    resolved_mapping = Some(mapping);
+                    break;
+                }
+                Err(ShadowNodeErr::MissingStubs(missing)) if attempt == 0 => {
+                    for (evicted_digest, _) in &missing {
+                        if let Some(macos_digests) = shadow_digest_to_macos.get(evicted_digest) {
+                            for macos_digest in macos_digests {
+                                remove_shadow_mapping_and_pairs(
+                                    ctx.dag_store,
+                                    macos_digest,
+                                    worker_host_triple,
+                                );
+                            }
+                        }
+                    }
+                    resolved.clear();
+                    shadow_digest_to_macos.clear();
+                }
+                Err(ShadowNodeErr::MissingStubs(_)) => {
+                    let reason = "shadow_missing_stubs_exhausted".to_string();
+                    let _ = ctx
+                        .daemon
+                        .record_shadow_negative(
+                            ctx.coordinator_url,
+                            &dylib_digest,
+                            worker_host_triple,
+                            &reason,
+                        )
+                        .await;
+                    return Err(reason);
+                }
+                Err(ShadowNodeErr::Fatal(reason)) => {
+                    let _ = ctx
+                        .daemon
+                        .record_shadow_negative(
+                            ctx.coordinator_url,
+                            &dylib_digest,
+                            worker_host_triple,
+                            &reason,
+                        )
+                        .await;
+                    return Err(reason);
+                }
+            }
+        }
+
+        let mapping =
+            resolved_mapping.ok_or_else(|| "shadow_resolution_no_mapping".to_string())?;
+        let so = mapping
+            .so
+            .clone()
+            .ok_or_else(|| "missing_shadow_so".to_string())?;
+        let linked_glibc = mapping
+            .linked_glibc
+            .ok_or_else(|| "missing_shadow_linked_glibc".to_string())?;
+        substitutions.insert(dylib_digest, (so, linked_glibc));
+    }
+
+    for (k, v) in &mut substitutions {
+        if let Some(m) = resolved.get(k)
+            && let (Some(so), Some(glibc)) = (m.so.clone(), m.linked_glibc)
+        {
+            *v = (so, glibc);
+        }
+    }
+
+    Ok(substitutions)
 }
 
 #[cfg(test)]
@@ -804,5 +1584,738 @@ mod tests {
 
         assert_eq!(completed.load(Ordering::SeqCst), 12);
         assert_eq!(max_active.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn shadow_node_rewrites_nested_proc_macro_args_split_debuginfo_and_glibc_bounds() {
+        use std::sync::Mutex;
+        use tokio::net::TcpListener;
+        use tokio::sync::{mpsc, oneshot};
+        use tonic::transport::Server;
+
+        use crate::client::daemon::run_daemon_with_shutdown;
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
+        use crate::proto::{
+            ActionResult, BatchDownloadBlobEvent, BatchDownloadBlobsRequest,
+            BatchUploadBlobsResponse, BlobChunk, ClusterStatus, DownloadBlobRequest, ExecuteEvent,
+            ExecuteShardsEvent, ExecuteShardsRequest, FindMissingBlobsRequest,
+            FindMissingBlobsResponse, GetActionResultRequest, GetActionResultResponse,
+            GetClusterStatusRequest, OutputFile, PrepareActionRequest, PrepareActionResponse,
+            PutCObjectResultRequest, PutCObjectResultResponse, ReleaseSessionLeaseRequest,
+            ReleaseSessionLeaseResponse, RenewSessionLeaseRequest, RenewSessionLeaseResponse,
+            UploadBlobLiveAck, UploadBlobResponse, execute_event,
+        };
+
+        #[derive(Clone)]
+        struct MockCas;
+
+        #[tonic::async_trait]
+        impl CasService for MockCas {
+            type UploadBlobLiveStream =
+                tokio_stream::wrappers::ReceiverStream<Result<UploadBlobLiveAck, tonic::Status>>;
+            type DownloadBlobStream =
+                tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
+            type BatchDownloadBlobsStream =
+                tokio_stream::wrappers::ReceiverStream<Result<BatchDownloadBlobEvent, tonic::Status>>;
+
+            async fn find_missing_blobs(
+                &self,
+                _req: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                Ok(tonic::Response::new(FindMissingBlobsResponse {
+                    missing_digests: Vec::new(),
+                }))
+            }
+
+            async fn upload_blob(
+                &self,
+                _req: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                Ok(tonic::Response::new(UploadBlobResponse {
+                    digest: String::new(),
+                    committed_bytes: 0,
+                }))
+            }
+
+            async fn upload_blob_live(
+                &self,
+                _req: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn download_blob(
+                &self,
+                _req: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn batch_upload_blobs(
+                &self,
+                _req: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<BatchUploadBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn batch_download_blobs(
+                &self,
+                _req: tonic::Request<BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn renew_session_lease(
+                &self,
+                _req: tonic::Request<RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<RenewSessionLeaseResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn release_session_lease(
+                &self,
+                _req: tonic::Request<ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<ReleaseSessionLeaseResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        #[derive(Clone)]
+        struct MockExec {
+            recorded: Arc<Mutex<Vec<ExecuteRequest>>>,
+            inner_so_digest: String,
+            outer_so_digest: String,
+            dep_rlib_digest: String,
+            mid_rlib_digest: String,
+        }
+
+        #[tonic::async_trait]
+        impl ExecutionService for MockExec {
+            type ExecuteStream =
+                tokio_stream::wrappers::ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
+            type ExecuteShardsStream =
+                tokio_stream::wrappers::ReceiverStream<Result<ExecuteShardsEvent, tonic::Status>>;
+
+            async fn execute(
+                &self,
+                req: tonic::Request<ExecuteRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteStream>, tonic::Status> {
+                let req = req.into_inner();
+                let crate_name = req
+                    .normalized_args
+                    .windows(2)
+                    .find(|w| w[0] == "--crate-name")
+                    .map(|w| w[1].clone())
+                    .unwrap_or_default();
+                self.recorded.lock().unwrap().push(req);
+
+                let (outputs, linked_glibc) = match crate_name.as_str() {
+                    "dep_lib" => (
+                        vec![OutputFile {
+                            rel_path: "libdep_lib-111.rlib".to_string(),
+                            digest: self.dep_rlib_digest.clone(),
+                            size_bytes: 128,
+                            is_executable: false,
+                        }],
+                        None,
+                    ),
+                    "mid_lib" => (
+                        vec![OutputFile {
+                            rel_path: "libmid_lib-222.rlib".to_string(),
+                            digest: self.mid_rlib_digest.clone(),
+                            size_bytes: 256,
+                            is_executable: false,
+                        }],
+                        None,
+                    ),
+                    "inner_macro" => (
+                        vec![OutputFile {
+                            rel_path: "libinner_macro-333.so".to_string(),
+                            digest: self.inner_so_digest.clone(),
+                            size_bytes: 512,
+                            is_executable: true,
+                        }],
+                        Some(GlibcVersion {
+                            major: 2,
+                            minor: 36,
+                        }),
+                    ),
+                    "outer_macro" => (
+                        vec![OutputFile {
+                            rel_path: "libouter_macro-444.so".to_string(),
+                            digest: self.outer_so_digest.clone(),
+                            size_bytes: 1024,
+                            is_executable: true,
+                        }],
+                        Some(GlibcVersion {
+                            major: 2,
+                            minor: 35,
+                        }),
+                    ),
+                    other => panic!("unexpected crate_name: {other}"),
+                };
+
+                let (tx, rx) = mpsc::channel(4);
+                tokio::spawn(async move {
+                    let _ = tx
+                        .send(Ok(ExecuteEvent {
+                            event: Some(execute_event::Event::Completed(ActionResult {
+                                exit_code: 0,
+                                stdout: Vec::new(),
+                                stderr: Vec::new(),
+                                outputs,
+                                linked_glibc,
+                                orig_compile_ms: 5,
+                                orig_worker_speed_score: 1.0,
+                                embeds_canonical_src_path: false,
+                                embeds_canonical_out_path: false,
+                            })),
+                            inline_blobs: Vec::new(),
+                            slow_spillover: false,
+                            remote_duration_ms: 1,
+                            is_sharded: false,
+                            was_sharded: false,
+                            executed_speed_score: 1.0,
+                            direct_blob_hints: Vec::new(),
+                        }))
+                        .await;
+                });
+                Ok(tonic::Response::new(
+                    tokio_stream::wrappers::ReceiverStream::new(rx),
+                ))
+            }
+
+            async fn execute_shards(
+                &self,
+                _req: tonic::Request<ExecuteShardsRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteShardsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn get_cluster_status(
+                &self,
+                _req: tonic::Request<GetClusterStatusRequest>,
+            ) -> Result<tonic::Response<ClusterStatus>, tonic::Status> {
+                Ok(tonic::Response::new(ClusterStatus::default()))
+            }
+
+            async fn get_action_result(
+                &self,
+                _req: tonic::Request<GetActionResultRequest>,
+            ) -> Result<tonic::Response<GetActionResultResponse>, tonic::Status> {
+                Ok(tonic::Response::new(GetActionResultResponse {
+                    hit: false,
+                    result: None,
+                    inline_blobs: Vec::new(),
+                }))
+            }
+
+            async fn prepare_action(
+                &self,
+                _request: tonic::Request<PrepareActionRequest>,
+            ) -> Result<tonic::Response<PrepareActionResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("PrepareAction not implemented"))
+            }
+
+            async fn get_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::GetCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::GetCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn put_c_object_result(
+                &self,
+                _request: tonic::Request<PutCObjectResultRequest>,
+            ) -> Result<tonic::Response<PutCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let data_dir = tmp.path().join("data");
+        let ws_dir = tmp.path().join("ws");
+        let out_dir = tmp.path().join("out_outer");
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::write(out_dir.join("gen.rs"), "pub const GEN: u32 = 1;").unwrap();
+
+        let make_crate_src = |name: &str| {
+            let mdir = ws_dir.join(name);
+            fs::create_dir_all(mdir.join("src")).unwrap();
+            let lib_rs = mdir.join("src/lib.rs");
+            fs::write(&lib_rs, format!("// {name}\n")).unwrap();
+            (mdir, lib_rs)
+        };
+        let (dep_mdir, dep_rs) = make_crate_src("dep_lib");
+        let (mid_mdir, mid_rs) = make_crate_src("mid_lib");
+        let (inner_mdir, inner_rs) = make_crate_src("inner_macro");
+        let (outer_mdir, outer_rs) = make_crate_src("outer_macro");
+
+        let dep_macos = blake3::hash(b"macos-dep").to_hex().to_string();
+        let mid_macos = blake3::hash(b"macos-mid").to_hex().to_string();
+        let inner_macos = blake3::hash(b"macos-inner").to_hex().to_string();
+        let outer_macos = blake3::hash(b"macos-outer").to_hex().to_string();
+
+        let config = Config {
+            data_dir: Some(data_dir),
+            ..Default::default()
+        };
+        let dag_store = DagStore::new(config.client_dag_dir());
+
+        let dep_recipe = BuildRecipe {
+            version: BUILD_RECIPE_VERSION,
+            crate_name: "dep_lib".to_string(),
+            is_proc_macro: false,
+            host_triple: "aarch64-apple-darwin".to_string(),
+            target_triple: "aarch64-apple-darwin".to_string(),
+            rustc_release: "1.99.0".to_string(),
+            rustc_commit_hash: "abc123".to_string(),
+            rustc_commit_date: "2026-10-01".to_string(),
+            llvm_version: "22.1".to_string(),
+            normalized_args: vec![
+                "--crate-name".to_string(),
+                "dep_lib".to_string(),
+                "--crate-type".to_string(),
+                "lib".to_string(),
+                dep_rs.to_string_lossy().into_owned(),
+            ],
+            input_rs_abs: dep_rs,
+            input_rs_arg_idx: 4,
+            input_rs_is_relative: true,
+            manifest_dir: Some(dep_mdir),
+            cwd: ws_dir.clone(),
+            out_dir_env: None,
+            normalized_env: vec![
+                ("CARGO_CFG_TARGET_OS".to_string(), "macos".to_string()),
+                ("CARGO_CFG_MACOS".to_string(), String::new()),
+            ],
+            direct_externs: Vec::new(),
+            cli_native_libs: Vec::new(),
+            has_untracked_externs: false,
+            has_native_search_dirs: false,
+        };
+        dag_store.record_build_recipe(&dep_macos, &dep_recipe).unwrap();
+
+        let mid_recipe = BuildRecipe {
+            crate_name: "mid_lib".to_string(),
+            normalized_args: vec![
+                "--crate-name".to_string(),
+                "mid_lib".to_string(),
+                "--crate-type".to_string(),
+                "lib".to_string(),
+                "--extern".to_string(),
+                "dep_lib=/__shardc__/deps/0/libdep_lib-111.rlib".to_string(),
+                mid_rs.to_string_lossy().into_owned(),
+            ],
+            input_rs_abs: mid_rs,
+            input_rs_arg_idx: 6,
+            manifest_dir: Some(mid_mdir),
+            direct_externs: vec![RecipeExtern {
+                arg_idx: 5,
+                attached_eq: false,
+                prefix_with_eq: "dep_lib=".to_string(),
+                filename: "libdep_lib-111.rlib".to_string(),
+                digest: dep_macos.clone(),
+                artifact_kind: ArtifactKind::Rlib,
+            }],
+            ..dep_recipe.clone()
+        };
+        dag_store.record_build_recipe(&mid_macos, &mid_recipe).unwrap();
+
+        let inner_recipe = BuildRecipe {
+            crate_name: "inner_macro".to_string(),
+            is_proc_macro: true,
+            normalized_args: vec![
+                "--crate-name".to_string(),
+                "inner_macro".to_string(),
+                "--crate-type".to_string(),
+                "proc-macro".to_string(),
+                "--extern=dep_lib=/__shardc__/deps/0/libdep_lib-111.rlib".to_string(),
+                inner_rs.to_string_lossy().into_owned(),
+            ],
+            input_rs_abs: inner_rs,
+            input_rs_arg_idx: 5,
+            manifest_dir: Some(inner_mdir),
+            direct_externs: vec![RecipeExtern {
+                arg_idx: 4,
+                attached_eq: true,
+                prefix_with_eq: "dep_lib=".to_string(),
+                filename: "libdep_lib-111.rlib".to_string(),
+                digest: dep_macos.clone(),
+                artifact_kind: ArtifactKind::Rlib,
+            }],
+            ..dep_recipe.clone()
+        };
+        dag_store.record_build_recipe(&inner_macos, &inner_recipe).unwrap();
+
+        let outer_recipe = BuildRecipe {
+            crate_name: "outer_macro".to_string(),
+            is_proc_macro: true,
+            normalized_args: vec![
+                "--crate-name".to_string(),
+                "outer_macro".to_string(),
+                "--crate-type".to_string(),
+                "proc-macro".to_string(),
+                "-C".to_string(),
+                "split-debuginfo=unpacked".to_string(),
+                "--extern".to_string(),
+                "mid_lib=/__shardc__/deps/0/libmid_lib-222.rlib".to_string(),
+                "--extern".to_string(),
+                "inner_macro=/__shardc__/deps/0/libinner_macro-333.dylib".to_string(),
+                "--extern".to_string(),
+                "dep_lib=/__shardc__/deps/0/libdep_lib-111.rlib".to_string(),
+                outer_rs.to_string_lossy().into_owned(),
+            ],
+            input_rs_abs: outer_rs,
+            input_rs_arg_idx: 12,
+            manifest_dir: Some(outer_mdir),
+            out_dir_env: Some(out_dir),
+            direct_externs: vec![
+                RecipeExtern {
+                    arg_idx: 7,
+                    attached_eq: false,
+                    prefix_with_eq: "mid_lib=".to_string(),
+                    filename: "libmid_lib-222.rlib".to_string(),
+                    digest: mid_macos.clone(),
+                    artifact_kind: ArtifactKind::Rlib,
+                },
+                RecipeExtern {
+                    arg_idx: 9,
+                    attached_eq: false,
+                    prefix_with_eq: "inner_macro=".to_string(),
+                    filename: "libinner_macro-333.dylib".to_string(),
+                    digest: inner_macos.clone(),
+                    artifact_kind: ArtifactKind::Dylib,
+                },
+                RecipeExtern {
+                    arg_idx: 11,
+                    attached_eq: false,
+                    prefix_with_eq: "dep_lib=".to_string(),
+                    filename: "libdep_lib-111.rlib".to_string(),
+                    digest: dep_macos.clone(),
+                    artifact_kind: ArtifactKind::Rlib,
+                },
+            ],
+            ..dep_recipe
+        };
+        dag_store.record_build_recipe(&outer_macos, &outer_recipe).unwrap();
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let dep_rlib_digest = blake3::hash(b"linux-dep-rlib").to_hex().to_string();
+        let mid_rlib_digest = blake3::hash(b"linux-mid-rlib").to_hex().to_string();
+        let inner_so_digest = blake3::hash(b"linux-inner-so").to_hex().to_string();
+        let outer_so_digest = blake3::hash(b"linux-outer-so").to_hex().to_string();
+
+        let mock_exec = MockExec {
+            recorded: Arc::clone(&recorded),
+            inner_so_digest: inner_so_digest.clone(),
+            outer_so_digest: outer_so_digest.clone(),
+            dep_rlib_digest: dep_rlib_digest.clone(),
+            mid_rlib_digest: mid_rlib_digest.clone(),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let server_task = tokio::spawn(async move {
+            Server::builder()
+                .add_service(CasServiceServer::new(MockCas))
+                .add_service(ExecutionServiceServer::new(mock_exec))
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        });
+
+        let sock_path = tmp.path().join("daemon.sock");
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let daemon_cfg = config.clone();
+        let daemon_sock = sock_path.clone();
+        let daemon_task = tokio::spawn(async move {
+            run_daemon_with_shutdown(
+                &daemon_cfg,
+                daemon_sock,
+                Duration::from_secs(30),
+                shutdown_rx,
+            )
+            .await
+            .unwrap();
+        });
+        for _ in 0..100 {
+            if sock_path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let daemon = DaemonClient::for_socket(&sock_path);
+
+        let selection = ShadowHostSelection {
+            worker_host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            min_native_linking_glibc: (2, 38),
+        };
+        let ctx = ShadowResolveContext {
+            config: &config,
+            daemon: &daemon,
+            dag_store: &dag_store,
+            coordinator_url: &coord_url,
+            selection: &selection,
+            rustc_release: "1.99.0",
+            rustc_commit_hash: "abc123",
+        };
+        let resolved_deps = ResolvedDeps {
+            files: vec![ResolvedDepFile {
+                local_path: ws_dir.join("target/debug/deps/libouter_macro-444.dylib"),
+                canonical_path: "deps/0/libouter_macro-444.dylib".to_string(),
+                digest: outer_macos.clone(),
+                size_bytes: 2048,
+                is_executable: true,
+                is_so: false,
+                is_stub: false,
+                linked_glibc: None,
+            }],
+            direct_dep_entries: Vec::new(),
+            direct_extern_canonical: HashMap::new(),
+            extra_dep_dirs: Vec::new(),
+            has_so_inputs: false,
+            has_dylib_inputs: true,
+            stub_bytes_to_hydrate: 0,
+            native_libs: Vec::new(),
+        };
+
+        let subs = resolve_shadow_proc_macros(&ctx, &resolved_deps)
+            .await
+            .expect("shadow proc-macro resolution should succeed");
+        let (outer_entry, outer_glibc) = subs.get(&outer_macos).unwrap();
+        assert_eq!(outer_entry.digest, outer_so_digest);
+        assert_eq!(outer_entry.filename, "libouter_macro-444.so");
+        assert_eq!(*outer_glibc, (2, 35));
+
+        {
+            let execs = recorded.lock().unwrap();
+            // dep_lib compiled once (diamond memoized across mid_lib, inner_macro, outer_macro)
+            assert_eq!(execs.len(), 4);
+            let outer_req = execs.last().unwrap();
+            assert_eq!(outer_req.host_triple, "x86_64-unknown-linux-gnu");
+            assert_eq!(outer_req.target_triple, "x86_64-unknown-linux-gnu");
+            assert_eq!(outer_req.link_mode, LinkMode::WorkerNativeLibc as i32);
+            assert!(outer_req.omit_output_blobs);
+            assert!(outer_req.prefer_remote_queue);
+            assert!(!outer_req.allow_cgu_sharding);
+            assert!(!outer_req.no_cache);
+            assert_eq!(
+                outer_req.max_worker_glibc,
+                Some(GlibcVersion {
+                    major: 2,
+                    minor: 38,
+                })
+            );
+            assert_eq!(
+                outer_req.min_worker_glibc,
+                Some(GlibcVersion {
+                    major: 2,
+                    minor: 36,
+                })
+            );
+            // -C split-debuginfo=unpacked rewritten to off, --extern rewritten to .so, remap args prepended.
+            assert!(outer_req.normalized_args.contains(&"split-debuginfo=off".to_string()));
+            assert!(!outer_req.normalized_args.contains(&"split-debuginfo=unpacked".to_string()));
+            assert!(outer_req.normalized_args.contains(
+                &"inner_macro=/__shardc__/deps/0/libinner_macro-333.so".to_string()
+            ));
+            assert!(outer_req.normalized_args.contains(&"/__shardc__/src/src/lib.rs".to_string()));
+            assert_eq!(&outer_req.normalized_args[0..4], &[
+                "--remap-path-prefix".to_string(),
+                "/__shardc__/src=outer_macro".to_string(),
+                "--remap-path-prefix".to_string(),
+                "/__shardc__/out=out".to_string(),
+            ]);
+            // Diamond dep_lib deduplicated in input_manifest (appears exactly once).
+            let dep_count = outer_req
+                .input_manifest
+                .iter()
+                .filter(|f| f.digest == dep_rlib_digest)
+                .count();
+            assert_eq!(dep_count, 1);
+            assert!(outer_req.input_manifest.iter().any(|f| f.canonical_path == "out"));
+            // CARGO_CFG_TARGET_OS rewritten to linux.
+            assert!(
+                outer_req
+                    .normalized_env
+                    .iter()
+                    .any(|e| e.key == "CARGO_CFG_TARGET_OS" && e.value == "linux")
+            );
+        }
+
+        let _ = shutdown_tx.send(());
+        let _ = daemon_task.await;
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn shadow_resolve_negative_caches_failure_without_resetting_ttl_on_recheck() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{UnixListener, UnixStream};
+        use tokio::sync::oneshot;
+
+        use crate::client::daemon::{DaemonRequest, DaemonResponse, run_daemon_with_shutdown};
+
+        let tmp = TempDir::new().unwrap();
+        let data_dir = tmp.path().join("data");
+        let src_dir = tmp.path().join("crate");
+        fs::create_dir_all(src_dir.join("src")).unwrap();
+        let lib_rs = src_dir.join("src/lib.rs");
+        fs::write(&lib_rs, "pub fn bad() {}").unwrap();
+
+        let config = Config {
+            data_dir: Some(data_dir),
+            ..Default::default()
+        };
+        let dag_store = DagStore::new(config.client_dag_dir());
+
+        let macos_digest = blake3::hash(b"bad-darwin-macro").to_hex().to_string();
+        let mut bad_recipe = base_recipe(&lib_rs, Some(&src_dir), None);
+        bad_recipe.normalized_args.extend([
+            "--cfg".to_string(),
+            r#"target_os="macos""#.to_string(),
+        ]);
+        dag_store
+            .record_build_recipe(&macos_digest, &bad_recipe)
+            .unwrap();
+
+        let real_sock = tmp.path().join("daemon.sock");
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let daemon_cfg = config.clone();
+        let daemon_sock = real_sock.clone();
+        let daemon_task = tokio::spawn(async move {
+            run_daemon_with_shutdown(
+                &daemon_cfg,
+                daemon_sock,
+                Duration::from_secs(30),
+                shutdown_rx,
+            )
+            .await
+            .unwrap();
+        });
+        for _ in 0..100 {
+            if real_sock.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // UDS proxy that counts CheckShadowNegative and RecordShadowNegative requests.
+        let proxy_sock = tmp.path().join("proxy.sock");
+        let proxy_listener = UnixListener::bind(&proxy_sock).unwrap();
+        let check_calls = Arc::new(AtomicUsize::new(0));
+        let record_calls = Arc::new(AtomicUsize::new(0));
+        let cc = Arc::clone(&check_calls);
+        let rc = Arc::clone(&record_calls);
+        let rs_clone = real_sock.clone();
+        let proxy_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut client_stream, _)) = proxy_listener.accept().await else {
+                    break;
+                };
+                let cc = Arc::clone(&cc);
+                let rc = Arc::clone(&rc);
+                let rs = rs_clone.clone();
+                tokio::spawn(async move {
+                    let mut len_buf = [0u8; 4];
+                    if client_stream.read_exact(&mut len_buf).await.is_err() {
+                        return;
+                    }
+                    let len = u32::from_be_bytes(len_buf) as usize;
+                    let mut payload = vec![0u8; len];
+                    if client_stream.read_exact(&mut payload).await.is_err() {
+                        return;
+                    }
+                    if let Ok(req) = serde_json::from_slice::<DaemonRequest>(&payload) {
+                        match req {
+                            DaemonRequest::CheckShadowNegative { .. } => {
+                                cc.fetch_add(1, Ordering::SeqCst);
+                            }
+                            DaemonRequest::RecordShadowNegative { .. } => {
+                                rc.fetch_add(1, Ordering::SeqCst);
+                            }
+                            _ => {}
+                        }
+                    }
+                    let mut backend = UnixStream::connect(&rs).await.unwrap();
+                    backend.write_all(&len_buf).await.unwrap();
+                    backend.write_all(&payload).await.unwrap();
+                    backend.flush().await.unwrap();
+
+                    let mut resp_len_buf = [0u8; 4];
+                    backend.read_exact(&mut resp_len_buf).await.unwrap();
+                    let resp_len = u32::from_be_bytes(resp_len_buf) as usize;
+                    let mut resp_payload = vec![0u8; resp_len];
+                    backend.read_exact(&mut resp_payload).await.unwrap();
+                    let _: DaemonResponse = serde_json::from_slice(&resp_payload).unwrap();
+
+                    client_stream.write_all(&resp_len_buf).await.unwrap();
+                    client_stream.write_all(&resp_payload).await.unwrap();
+                    client_stream.flush().await.unwrap();
+                });
+            }
+        });
+
+        let daemon = DaemonClient::for_socket(&proxy_sock);
+        let selection = ShadowHostSelection {
+            worker_host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            min_native_linking_glibc: (2, 38),
+        };
+        let ctx = ShadowResolveContext {
+            config: &config,
+            daemon: &daemon,
+            dag_store: &dag_store,
+            coordinator_url: "http://127.0.0.1:1",
+            selection: &selection,
+            rustc_release: "1.99.0",
+            rustc_commit_hash: "abc123",
+        };
+        let resolved_deps = ResolvedDeps {
+            files: vec![ResolvedDepFile {
+                local_path: tmp.path().join("libbad.dylib"),
+                canonical_path: "deps/0/libbad.dylib".to_string(),
+                digest: macos_digest.clone(),
+                size_bytes: 100,
+                is_executable: true,
+                is_so: false,
+                is_stub: false,
+                linked_glibc: None,
+            }],
+            direct_dep_entries: Vec::new(),
+            direct_extern_canonical: HashMap::new(),
+            extra_dep_dirs: Vec::new(),
+            has_so_inputs: false,
+            has_dylib_inputs: true,
+            stub_bytes_to_hydrate: 0,
+            native_libs: Vec::new(),
+        };
+
+        // Call 1: fails pre-dispatch eligibility and records negative cache entry once.
+        let err1 = resolve_shadow_proc_macros(&ctx, &resolved_deps)
+            .await
+            .unwrap_err();
+        assert_eq!(err1, "darwin_specific_cfg_or_link_arg");
+        assert_eq!(check_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(record_calls.load(Ordering::SeqCst), 1);
+
+        // Call 2: hits negative cache immediately without calling RecordShadowNegative (no TTL reset).
+        let err2 = resolve_shadow_proc_macros(&ctx, &resolved_deps)
+            .await
+            .unwrap_err();
+        assert_eq!(err2, "darwin_specific_cfg_or_link_arg");
+        assert_eq!(check_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            record_calls.load(Ordering::SeqCst),
+            1,
+            "recheck must NOT re-record negative entry or reset TTL"
+        );
+
+        proxy_task.abort();
+        let _ = shutdown_tx.send(());
+        let _ = daemon_task.await;
     }
 }

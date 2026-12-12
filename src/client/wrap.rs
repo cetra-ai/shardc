@@ -30,8 +30,11 @@ use crate::client::daemon::{
     LocalPermitHandle, PipelinedMetadataDelivery, RemoteDaemonOutcome, WireRemapOverride,
 };
 use crate::client::dag::{
-    ArtifactKind, DagStore, DepEntry, NativeLibKind, NativeLibSpec,
-    filter_native_libs_for_dag_record, is_standard_os_runtime_lib,
+    ArtifactKind, BUILD_RECIPE_VERSION, BuildRecipe, DagStore, DepEntry, NativeLibKind,
+    NativeLibSpec, RecipeExtern, filter_native_libs_for_dag_record, is_standard_os_runtime_lib,
+};
+use crate::client::shadow::{
+    ShadowResolveContext, apply_shadow_substitutions_to_resolved_deps, resolve_shadow_proc_macros,
 };
 use crate::client::env::{
     EnvDiscoveryOptions, can_use_real_manifest_dir_mount,
@@ -393,6 +396,7 @@ async fn run_local_early_traced(
         None,
         None,
         Some(reason),
+        None,
     )
     .await
     {
@@ -941,6 +945,7 @@ async fn run_local_fallback_traced(
     suppress_emitted_metadata_path: Option<&str>,
     crate_time_key: Option<&str>,
     local_reason: Option<&str>,
+    host_build_recipe: Option<&BuildRecipe>,
     trace: Option<&mut TraceSession>,
 ) -> anyhow::Result<WrapOutput> {
     let exec_started = trace.is_some().then(Instant::now);
@@ -960,6 +965,7 @@ async fn run_local_fallback_traced(
         crate_time_key,
         trace.as_ref().map(|_| &mut captured_telemetry_stderr),
         local_reason,
+        host_build_recipe,
     )
     .await;
     if let Some(t) = trace {
@@ -998,6 +1004,7 @@ async fn run_shardable_or_local_fallback(
     suppress_emitted_metadata_path: Option<&str>,
     fallback_crate_time_key: Option<&str>,
     local_reason: Option<&str>,
+    host_build_recipe: Option<&BuildRecipe>,
     mut trace: Option<&mut TraceSession>,
 ) -> anyhow::Result<WrapOutput> {
     let dag_ctx_opt = if fallback_dag_ctx.has_untracked_externs
@@ -1039,6 +1046,7 @@ async fn run_shardable_or_local_fallback(
                     suppress_emitted_metadata_path,
                     fallback_crate_time_key,
                     local_reason,
+                    host_build_recipe,
                     trace,
                 )
                 .await;
@@ -1062,6 +1070,7 @@ async fn run_shardable_or_local_fallback(
                     suppress_emitted_metadata_path,
                     fallback_crate_time_key,
                     local_reason,
+                    host_build_recipe,
                     trace,
                 )
                 .await;
@@ -1152,6 +1161,7 @@ async fn run_shardable_or_local_fallback(
                 .as_deref()
                 .or(fallback_crate_time_key),
             effective_reason,
+            host_build_recipe,
             trace,
         )
         .await;
@@ -1171,6 +1181,7 @@ async fn run_shardable_or_local_fallback(
         suppress_emitted_metadata_path,
         fallback_crate_time_key,
         local_reason,
+        host_build_recipe,
         trace,
     )
     .await
@@ -1289,6 +1300,7 @@ async fn run_wrap_traced(
             None,
             None,
             Some(local_reason),
+            None,
         )
         .await;
         if let (Some(t), Some(started)) = (trace.as_mut(), exec_started) {
@@ -1377,6 +1389,7 @@ async fn run_wrap_traced(
                     None,
                     None,
                     Some(&reason),
+                    None,
                     trace.as_mut(),
                 )
                 .await;
@@ -1416,6 +1429,7 @@ async fn run_wrap_traced(
                     None,
                     None,
                     Some(&reason),
+                    None,
                     trace.as_mut(),
                 )
                 .await;
@@ -1440,6 +1454,7 @@ async fn run_wrap_traced(
                 None,
                 None,
                 Some("shardable_local_link"),
+                None,
                 trace.as_mut(),
             )
             .await;
@@ -1466,6 +1481,7 @@ async fn run_wrap_traced(
                 None,
                 None,
                 Some(reason),
+                None,
                 trace.as_mut(),
             )
             .await;
@@ -1509,6 +1525,7 @@ async fn run_wrap_traced(
                 None,
                 None,
                 Some(&reason),
+                None,
                 trace.as_mut(),
             )
             .await;
@@ -1549,6 +1566,7 @@ async fn run_wrap_traced(
                     None,
                     None,
                     Some("probe_driver_unsupported"),
+                    None,
                     trace.as_mut(),
                 )
                 .await;
@@ -1578,6 +1596,7 @@ async fn run_wrap_traced(
                         None,
                         None,
                         Some("probe_driver_failed"),
+                        None,
                         trace.as_mut(),
                     )
                     .await;
@@ -1608,6 +1627,7 @@ async fn run_wrap_traced(
                 None,
                 None,
                 Some("probe_driver_failed"),
+                None,
                 trace.as_mut(),
             )
             .await;
@@ -1623,6 +1643,88 @@ async fn run_wrap_traced(
         .target_triple
         .clone()
         .unwrap_or_else(|| toolchain.host_triple.clone());
+
+    let host_build_recipe: Option<BuildRecipe> = if target_triple == toolchain.host_triple
+        && !is_test_crate
+        && (!toolchain.host_triple.contains("linux")
+            || std::env::var_os("SHARDC_ENABLE_SHADOW_RECIPES").is_some())
+    {
+        let direct_extern_crates: Vec<&str> = classified
+            .direct_externs
+            .iter()
+            .map(|e| e.crate_name.as_str())
+            .collect();
+        let env_res = collect_normalized_env_with_options(
+            client_env,
+            manifest_dir,
+            out_dir_env,
+            &config.client.forward_env,
+            &EnvDiscoveryOptions {
+                input_rs: Some(&classified.input_rs_abs),
+                direct_extern_crates: &direct_extern_crates,
+                learned_keys: &[],
+                auto_discovery: config.client.auto_env_discovery,
+                preserve_manifest_env_paths: false,
+                canonical_manifest_dir: None,
+            },
+        );
+        let normalized_env: Vec<(String, String)> = env_res
+            .env_vars
+            .into_iter()
+            .map(|ev| (ev.key, ev.value))
+            .collect();
+        let mut direct_externs = Vec::with_capacity(classified.direct_externs.len());
+        let mut all_externs_ok = true;
+        for ext in &classified.direct_externs {
+            let Some(filename) = ext.path.file_name().and_then(|n| n.to_str()) else {
+                all_externs_ok = false;
+                break;
+            };
+            let Ok(info) = crate::client::cache::inspect_dep_file_uncached(&ext.path) else {
+                all_externs_ok = false;
+                break;
+            };
+            direct_externs.push(RecipeExtern {
+                arg_idx: ext.arg_idx,
+                attached_eq: ext.attached_eq,
+                prefix_with_eq: ext.prefix_with_eq.clone(),
+                filename: filename.to_string(),
+                digest: info.digest,
+                artifact_kind: ArtifactKind::from_path(&ext.path),
+            });
+        }
+        if all_externs_ok {
+            Some(BuildRecipe {
+                version: BUILD_RECIPE_VERSION,
+                crate_name: classified.crate_name.clone().unwrap_or_default(),
+                is_proc_macro: classified.is_proc_macro_crate,
+                host_triple: toolchain.host_triple.clone(),
+                target_triple: target_triple.clone(),
+                rustc_release: toolchain.release.clone(),
+                rustc_commit_hash: toolchain.commit_hash.clone(),
+                rustc_commit_date: toolchain.commit_date.clone(),
+                llvm_version: toolchain.llvm_version.clone(),
+                normalized_args: classified.normalized_args.clone(),
+                input_rs_abs: classified.input_rs_abs.clone(),
+                input_rs_arg_idx: classified.input_rs_arg_idx,
+                input_rs_is_relative: classified.input_rs_is_relative,
+                manifest_dir: manifest_dir.map(Path::to_path_buf),
+                cwd: cwd.to_path_buf(),
+                out_dir_env: out_dir_env.map(Path::to_path_buf),
+                normalized_env,
+                direct_externs,
+                cli_native_libs: classified.cli_native_libs.clone(),
+                has_untracked_externs: fallback_dag_ctx.has_untracked_externs,
+                has_native_search_dirs: !classified.native_search_dirs.is_empty()
+                    || !classified.external_native_search_dirs.is_empty(),
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     if !is_split_debuginfo_remote_supported(
         classified.split_debuginfo.as_deref(),
         &target_triple,
@@ -1654,6 +1756,7 @@ async fn run_wrap_traced(
             None,
             None,
             Some("unsupported_split_debuginfo"),
+            host_build_recipe.as_ref(),
             trace.as_mut(),
         )
         .await;
@@ -1692,6 +1795,7 @@ async fn run_wrap_traced(
             None,
             None,
             Some("ineligible_remote_link_target"),
+            host_build_recipe.as_ref(),
             trace.as_mut(),
         )
         .await;
@@ -1714,7 +1818,7 @@ async fn run_wrap_traced(
             prefer_rmeta,
         )
     };
-    let Some(resolved_deps) = resolved_deps_opt else {
+    let Some(mut resolved_deps) = resolved_deps_opt else {
         tracing::debug!("transitive DAG closure incomplete; falling back to local rustc");
         if let Some(t) = trace.as_mut() {
             t.set_fallback("dag_closure_incomplete");
@@ -1736,6 +1840,7 @@ async fn run_wrap_traced(
             None,
             None,
             Some("dag_closure_incomplete"),
+            host_build_recipe.as_ref(),
             trace.as_mut(),
         )
         .await;
@@ -1762,6 +1867,7 @@ async fn run_wrap_traced(
             None,
             None,
             Some("non_portable_local_so_dep"),
+            host_build_recipe.as_ref(),
             trace.as_mut(),
         )
         .await;
@@ -1801,9 +1907,72 @@ async fn run_wrap_traced(
             None,
             None,
             Some("proc_macro_external_dylib"),
+            host_build_recipe.as_ref(),
             trace.as_mut(),
         )
         .await;
+    }
+
+    let mut effective_host_triple = toolchain.host_triple.clone();
+    let mut shadow_so_to_macos: HashMap<String, String> = HashMap::new();
+    let mut shadow_worker_host: Option<String> = None;
+
+    if resolved_deps.has_dylib_inputs
+        && !is_remote_link
+        && let Some(dc) = daemon
+        && matches!(
+            dc.has_matching_host_worker(&config.client.coordinator_url, &toolchain.host_triple)
+                .await,
+            Ok(Some(false))
+        )
+        && let Ok(Some(selection)) = dc
+            .resolve_shadow_host(
+                &config.client.coordinator_url,
+                &toolchain.release,
+                &toolchain.commit_hash,
+                &toolchain.llvm_version,
+                &target_triple,
+            )
+            .await
+    {
+        let shadow_ctx = ShadowResolveContext {
+            config,
+            daemon: dc,
+            dag_store: &dag_store,
+            coordinator_url: &config.client.coordinator_url,
+            selection: &selection,
+            rustc_release: &toolchain.release,
+            rustc_commit_hash: &toolchain.commit_hash,
+        };
+        match resolve_shadow_proc_macros(&shadow_ctx, &resolved_deps).await {
+            Ok(substitutions) => {
+                match apply_shadow_substitutions_to_resolved_deps(
+                    &mut resolved_deps,
+                    &substitutions,
+                ) {
+                    Ok(entries) => {
+                        for entry in entries {
+                            shadow_so_to_macos
+                                .insert(entry.shadow_so_digest, entry.macos_digest);
+                        }
+                        effective_host_triple = selection.worker_host_triple.clone();
+                        shadow_worker_host = Some(selection.worker_host_triple);
+                    }
+                    Err(reason) => {
+                        tracing::debug!(
+                            reason,
+                            "shadow dependency substitution failed; falling back locally"
+                        );
+                    }
+                }
+            }
+            Err(reason) => {
+                tracing::debug!(
+                    reason,
+                    "shadow proc-macro resolution failed; falling back locally"
+                );
+            }
+        }
     }
 
     let min_worker_glibc = if resolved_deps.has_so_inputs {
@@ -1829,6 +1998,7 @@ async fn run_wrap_traced(
                 None,
                 None,
                 Some("missing_client_glibc"),
+                host_build_recipe.as_ref(),
                 trace.as_mut(),
             )
             .await;
@@ -1841,13 +2011,13 @@ async fn run_wrap_traced(
     if resolved_deps.has_host_dylib_inputs()
         && let Some(dc) = daemon
         && matches!(
-            dc.has_matching_host_worker(&config.client.coordinator_url, &toolchain.host_triple)
+            dc.has_matching_host_worker(&config.client.coordinator_url, &effective_host_triple)
                 .await,
             Ok(Some(false))
         )
     {
         tracing::debug!(
-            host_triple = %toolchain.host_triple,
+            host_triple = %effective_host_triple,
             "proc-macro host-dylib input has no matching-host online worker; short-circuiting locally"
         );
         if let Some(t) = trace.as_mut() {
@@ -1870,6 +2040,7 @@ async fn run_wrap_traced(
             None,
             None,
             Some("no_matching_host_worker"),
+            host_build_recipe.as_ref(),
             trace.as_mut(),
         )
         .await;
@@ -1921,6 +2092,7 @@ async fn run_wrap_traced(
             None,
             None,
             Some(&reason),
+            host_build_recipe.as_ref(),
             trace.as_mut(),
         )
         .await;
@@ -2005,6 +2177,7 @@ async fn run_wrap_traced(
                 None,
                 None,
                 Some("no_compatible_link_worker"),
+                host_build_recipe.as_ref(),
                 trace.as_mut(),
             )
             .await;
@@ -2037,6 +2210,7 @@ async fn run_wrap_traced(
                 None,
                 None,
                 Some("missing_direct_extern_canonical"),
+                host_build_recipe.as_ref(),
                 trace.as_mut(),
             )
             .await;
@@ -2356,7 +2530,7 @@ async fn run_wrap_traced(
                 rustc_release: toolchain.release.clone(),
                 rustc_commit_hash: toolchain.commit_hash.clone(),
                 rustc_commit_date: toolchain.commit_date.clone(),
-                host_triple: toolchain.host_triple.clone(),
+                host_triple: effective_host_triple.clone(),
                 target_triple: target_triple.clone(),
                 llvm_version: toolchain.llvm_version.clone(),
                 normalized_args,
@@ -2534,6 +2708,9 @@ async fn run_wrap_traced(
                                     is_test_crate,
                                     reject_manifest_path_env_dep,
                                     !preserve_manifest_env_paths,
+                                    host_build_recipe.as_ref(),
+                                    &shadow_so_to_macos,
+                                    shadow_worker_host.as_deref(),
                                     trace.as_mut(),
                                 ) {
                                     FinalizeRemoteOutcome::Completed(out) => {
@@ -2846,6 +3023,9 @@ async fn run_wrap_traced(
                                     is_test_crate,
                                     reject_manifest_path_env_dep,
                                     !preserve_manifest_env_paths,
+                                    host_build_recipe.as_ref(),
+                                    &shadow_so_to_macos,
+                                    shadow_worker_host.as_deref(),
                                     trace.as_mut(),
                                 ) {
                                     FinalizeRemoteOutcome::Completed(out) => {
@@ -3231,6 +3411,7 @@ async fn run_wrap_traced(
             suppress_emitted_metadata_path,
             crate_time_key.as_deref(),
             fallback_reason.as_deref(),
+            host_build_recipe.as_ref(),
             trace.as_mut(),
         )
         .await;
@@ -3273,6 +3454,7 @@ async fn run_wrap_traced(
             None,
             None,
             Some("input_collection_failed"),
+            host_build_recipe.as_ref(),
             trace.as_mut(),
         )
         .await;
@@ -3304,7 +3486,7 @@ async fn run_wrap_traced(
         rustc_release: toolchain.release,
         rustc_commit_hash: toolchain.commit_hash,
         rustc_commit_date: toolchain.commit_date,
-        host_triple: toolchain.host_triple,
+        host_triple: effective_host_triple,
         target_triple,
         llvm_version: toolchain.llvm_version,
         normalized_args,
@@ -3377,6 +3559,7 @@ async fn run_wrap_traced(
         client_env,
         &dag_store,
         &resolved_deps.direct_dep_entries,
+        host_build_recipe.as_ref(),
     )
     .await
     {
@@ -3421,6 +3604,7 @@ async fn run_wrap_traced(
                 None,
                 crate_time_key.as_deref(),
                 Some(&reason_str),
+                host_build_recipe.as_ref(),
                 trace.as_mut(),
             )
             .await
@@ -3448,6 +3632,7 @@ async fn run_wrap_traced(
                 None,
                 crate_time_key.as_deref(),
                 Some(&reason_str),
+                host_build_recipe.as_ref(),
                 trace.as_mut(),
             )
             .await
@@ -4509,6 +4694,9 @@ fn try_finalize_remote(
     is_test_crate: bool,
     reject_manifest_path_env_dep: bool,
     reject_canonical_src_path_leak: bool,
+    host_build_recipe: Option<&BuildRecipe>,
+    shadow_so_to_macos: &HashMap<String, String>,
+    shadow_worker_host: Option<&str>,
     mut trace: Option<&mut TraceSession>,
 ) -> FinalizeRemoteOutcome {
     let mut fallback_missing_env_keys = Vec::new();
@@ -4544,6 +4732,7 @@ fn try_finalize_remote(
                     reject_manifest_path_env_dep,
                     reject_canonical_src_path_leak,
                     dag_native_libs,
+                    host_build_recipe,
                 );
                 drop(uds_claim_guard);
                 match mat_res {
@@ -4733,6 +4922,29 @@ fn try_finalize_remote(
             missing_stubs,
             stats,
         }) => {
+            let mut evicted_shadow = false;
+            for (digest, _) in &missing_stubs {
+                if let Some(macos_digest) = shadow_so_to_macos.get(digest) {
+                    evicted_shadow = true;
+                    if let Some(worker_host) = shadow_worker_host {
+                        let _ = dag_store.remove_shadow_mapping(macos_digest, worker_host);
+                    }
+                }
+            }
+            if evicted_shadow {
+                if let Some(t) = trace {
+                    t.merge_remote_stats(&stats);
+                    t.set_fallback("shadow_proc_macro_cas_evicted");
+                }
+                return FinalizeRemoteOutcome::Fallback {
+                    missing_native_libs: Vec::new(),
+                    missing_env_keys: Vec::new(),
+                    manifest_env_key: None,
+                    disable_shardable_fallback: false,
+                    canonical_src_path_leak: false,
+                    reason: Some("shadow_proc_macro_cas_evicted".to_string()),
+                };
+            }
             if let Some(t) = trace {
                 t.merge_remote_stats(&stats);
                 t.set_outcome("error", Some("missing_stubs".to_string()));
@@ -4974,6 +5186,7 @@ async fn run_local_with_dag(
     crate_time_key: Option<&str>,
     telemetry_stderr_out: Option<&mut Vec<u8>>,
     local_reason: Option<&str>,
+    host_build_recipe: Option<&BuildRecipe>,
 ) -> anyhow::Result<WrapOutput> {
     const MAX_LOCAL_TELEMETRY_STDERR_BYTES: usize = 16 * 1024;
     if !config.client.disable && !is_fast_probe(args) {
@@ -5333,6 +5546,21 @@ async fn run_local_with_dag(
     let exit_code = exit_code_from_status(status);
     if exit_code == 0 {
         record_emitted_rmeta_pairs(dag_store, &emitted);
+        if let Some(recipe) = host_build_recipe {
+            for (_, kind, digest) in &emitted {
+                if matches!(
+                    kind,
+                    ArtifactKind::Rlib | ArtifactKind::Rmeta | ArtifactKind::Dylib
+                ) && let Err(err) = dag_store.record_build_recipe(digest, recipe)
+                {
+                    tracing::warn!(
+                        error = %err,
+                        %digest,
+                        "failed to record local host BuildRecipe"
+                    );
+                }
+            }
+        }
         if let (Some(dc), Some(key)) = (daemon, crate_time_key) {
             let _ = dc.record_crate_time(key, compile_ms).await;
         }
@@ -7014,6 +7242,7 @@ async fn try_remote_execute(
     client_env: &HashMap<String, String>,
     dag_store: &DagStore,
     direct_dep_entries: &[DepEntry],
+    host_build_recipe: Option<&BuildRecipe>,
 ) -> anyhow::Result<RemoteExecuteOutcome> {
     let transport = CoordinatorClientTransport::from_client_config(&config.client)?;
     let connect_timeout = if crate::transport::is_https_url(&config.client.coordinator_url) {
@@ -7287,6 +7516,7 @@ async fn try_remote_execute(
                     reject_manifest_path_env_dep,
                     !preserve_manifest_env_paths,
                     dag_native_libs,
+                    host_build_recipe,
                 )
                 .await
                 {
@@ -7457,6 +7687,7 @@ async fn try_remote_execute(
                                 reject_manifest_path_env_dep,
                                 !preserve_manifest_env_paths,
                                 dag_native_libs,
+                                host_build_recipe,
                             )
                             .await
                             {
@@ -7939,6 +8170,7 @@ fn materialize_remote_outputs(
     reject_manifest_path_env_dep: bool,
     reject_canonical_src_path_leak: bool,
     dag_native_libs: &[NativeLibSpec],
+    host_build_recipe: Option<&BuildRecipe>,
 ) -> Result<WrapOutput, MaterializeError> {
     enum StagedContent<'a> {
         Stub(StubMetadata),
@@ -8199,6 +8431,22 @@ fn materialize_remote_outputs(
         }
     }
     record_emitted_rmeta_pairs(dag_store, &emitted);
+    if let Some(recipe) = host_build_recipe {
+        for entry in &staged {
+            if matches!(
+                entry.kind,
+                ArtifactKind::Rlib | ArtifactKind::Rmeta | ArtifactKind::Dylib
+            ) && let Err(err) = dag_store.record_build_recipe(entry.digest, recipe)
+            {
+                tracing::warn!(
+                    error = %err,
+                    output = %entry.rel_path.display(),
+                    digest = %entry.digest,
+                    "failed to record remote host BuildRecipe"
+                );
+            }
+        }
+    }
 
     let mut stderr = rewrite_stderr(&result.stderr, mapping);
     if stream_stdio
@@ -8227,6 +8475,7 @@ async fn finalize_remote_success(
     reject_manifest_path_env_dep: bool,
     reject_canonical_src_path_leak: bool,
     dag_native_libs: &[NativeLibSpec],
+    host_build_recipe: Option<&BuildRecipe>,
 ) -> Result<WrapOutput, MaterializeError> {
     let mut preloaded: HashMap<String, Vec<u8>> = HashMap::with_capacity(inline_blobs.len());
     for blob in inline_blobs {
@@ -8283,6 +8532,7 @@ async fn finalize_remote_success(
         reject_manifest_path_env_dep,
         reject_canonical_src_path_leak,
         dag_native_libs,
+        host_build_recipe,
     )
 }
 
@@ -8678,6 +8928,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await
         .expect("run_local_with_dag should succeed");
@@ -8948,6 +9199,7 @@ mod tests {
             false,
             false,
             &[],
+            None,
         )
         .await;
         assert!(matches!(fin_res, Err(MaterializeError::EnvDepMismatch(_))));
@@ -10336,6 +10588,7 @@ mod tests {
             false,
             false,
             &[],
+            None,
         );
         assert!(matches!(err_res, Err(MaterializeError::EnvDepMismatch(_))));
         assert!(!emit_root.join("libbwob_dep.rlib").exists());
@@ -10360,6 +10613,7 @@ mod tests {
             false,
             false,
             &[],
+            None,
         )
         .unwrap_or_else(|_| panic!("materialize_remote_outputs should succeed"));
         assert_eq!(ok_out.exit_code, 0);
@@ -10659,6 +10913,7 @@ mod tests {
             false,
             false,
             &[],
+            None,
         )
         .unwrap_or_else(|_| panic!("stub proc-macro materialization should succeed"));
         assert_eq!(out_stub.exit_code, 0);
@@ -10701,6 +10956,7 @@ mod tests {
             false,
             false,
             &[],
+            None,
         )
         .unwrap_or_else(|_| panic!("real proc-macro materialization should succeed"));
         assert_eq!(out_real.exit_code, 0);
@@ -10780,6 +11036,7 @@ mod tests {
             false,
             false,
             &[],
+            None,
         )
         .unwrap_or_else(|_| panic!("bin materialization should succeed"));
         assert_eq!(out.exit_code, 0);
@@ -11606,6 +11863,7 @@ mod tests {
             false,
             false,
             &[],
+            None,
         )
         .unwrap_or_else(|_| panic!("staged materialization should succeed"));
         assert_eq!(out.exit_code, 0);
@@ -11829,6 +12087,9 @@ mod tests {
             false,
             false,
             None,
+            &HashMap::new(),
+            None,
+            None,
         );
         match env_mismatch_outcome {
             FinalizeRemoteOutcome::Fallback {
@@ -11884,6 +12145,9 @@ mod tests {
             false,
             false,
             false,
+            None,
+            &HashMap::new(),
+            None,
             None,
         );
         match compile_err_outcome {
@@ -11962,6 +12226,7 @@ mod tests {
             true,
             false,
             &[],
+            None,
         );
         assert!(matches!(
             mat_reject,
@@ -11994,6 +12259,9 @@ mod tests {
             true,
             true,
             false,
+            None,
+            &HashMap::new(),
+            None,
             None,
         );
         match test_finalize_outcome {
@@ -12042,6 +12310,9 @@ mod tests {
             false,
             true,
             false,
+            None,
+            &HashMap::new(),
+            None,
             None,
         );
         match lib_finalize_outcome {
@@ -12138,6 +12409,7 @@ mod tests {
             true,
             false,
             &[],
+            None,
         );
         assert!(matches!(
             err,
@@ -12192,6 +12464,7 @@ mod tests {
             false,
             false,
             &[],
+            None,
         )
         .unwrap_or_else(|_| {
             panic!("real CARGO_MANIFEST_DIR env-dep should materialize when not rejected")
@@ -12287,6 +12560,7 @@ mod tests {
             true,
             true,
             &[],
+            None,
         );
         assert!(matches!(
             res_manifest,
@@ -12312,6 +12586,7 @@ mod tests {
             false,
             true,
             &[],
+            None,
         );
         assert!(matches!(res_out, Err(MaterializeError::CanonicalOutPathLeak)));
         assert!(!emit_root.join("libleak.rlib").exists());
@@ -12333,6 +12608,7 @@ mod tests {
             false,
             true,
             &[],
+            None,
         );
         assert!(matches!(res_src, Err(MaterializeError::CanonicalSrcPathLeak)));
         assert!(!emit_root.join("libleak.rlib").exists());
@@ -12362,6 +12638,9 @@ mod tests {
             false,
             false,
             true,
+            None,
+            &HashMap::new(),
+            None,
             None,
         );
         match out_finalize {
@@ -12405,6 +12684,9 @@ mod tests {
             false,
             true,
             None,
+            &HashMap::new(),
+            None,
+            None,
         );
         match src_finalize {
             FinalizeRemoteOutcome::Fallback {
@@ -12439,6 +12721,7 @@ mod tests {
             false,
             false,
             &[],
+            None,
         );
         assert!(matches!(
             out_still_rejected,
@@ -12460,6 +12743,7 @@ mod tests {
             false,
             false,
             &[],
+            None,
         )
         .unwrap_or_else(|_| {
             panic!("embeds_canonical_src_path should materialize when reject_canonical_src_path_leak=false")
@@ -12532,6 +12816,7 @@ mod tests {
             None,
             Some(&mut captured_err),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -12572,6 +12857,7 @@ mod tests {
             None,
             None,
             Some(&mut captured_ok),
+            None,
             None,
         )
         .await
@@ -12616,6 +12902,7 @@ mod tests {
             None,
             Some(&mut captured_json),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -12648,6 +12935,7 @@ mod tests {
             None,
             None,
             Some(&mut captured_big),
+            None,
             None,
         )
         .await
@@ -13157,5 +13445,105 @@ mod tests {
             None,
             &hydrate
         ));
+    }
+
+    #[test]
+    fn try_finalize_remote_missing_shadow_stub_evicts_mapping_and_falls_back() {
+        use crate::client::dag::{SHADOW_MAPPING_VERSION, ShadowArtifactEntry, ShadowMapping};
+
+        let tmp = TempDir::new().unwrap();
+        let dag_store = DagStore::new(tmp.path().join("dag"));
+        let macos_digest = blake3::hash(b"macos-dylib").to_hex().to_string();
+        let shadow_so_digest = blake3::hash(b"linux-shadow-so").to_hex().to_string();
+        let worker_host = "x86_64-unknown-linux-gnu";
+
+        let mapping_rec = ShadowMapping {
+            version: SHADOW_MAPPING_VERSION,
+            worker_host_triple: worker_host.to_string(),
+            rustc_release: "1.99.0".to_string(),
+            rustc_commit_hash: "abc123".to_string(),
+            rlib: None,
+            rmeta: None,
+            so: Some(ShadowArtifactEntry {
+                filename: "libpm.so".to_string(),
+                digest: shadow_so_digest.clone(),
+                size_bytes: 512,
+                is_executable: true,
+                artifact_kind: ArtifactKind::So,
+                source_macos_digest: macos_digest.clone(),
+            }),
+            linked_glibc: Some((2, 35)),
+            transitive_rlibs: Vec::new(),
+        };
+        dag_store
+            .record_shadow_mapping(&macos_digest, worker_host, &mapping_rec)
+            .unwrap();
+        assert!(
+            dag_store
+                .load_shadow_mapping(&macos_digest, worker_host)
+                .unwrap()
+                .is_some()
+        );
+
+        let mut shadow_so_to_macos = HashMap::new();
+        shadow_so_to_macos.insert(shadow_so_digest.clone(), macos_digest.clone());
+
+        let path_mapping = PathMapping {
+            src_root: tmp.path().join("src"),
+            out_dir_root: None,
+            emit_root: tmp.path().join("emit"),
+            dep_dirs: Vec::new(),
+            native_dirs: Vec::new(),
+            canonical_manifest_dir: None,
+            canonical_ws_root: None,
+        };
+        let cfg = Config {
+            data_dir: Some(tmp.path().join("data")),
+            client: crate::config::ClientConfig {
+                trace_file: Some(tmp.path().join("trace.jsonl")),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut trace = start_trace_session(&cfg, &["lib.rs".to_string()], None);
+        let outcome = try_finalize_remote(
+            Ok(RemoteDaemonOutcome::MissingStubs {
+                missing_stubs: vec![(shadow_so_digest, tmp.path().join("libpm.dylib"))],
+                stats: Default::default(),
+            }),
+            &path_mapping,
+            None,
+            tmp.path(),
+            &HashMap::new(),
+            &dag_store,
+            &[],
+            &[],
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            &shadow_so_to_macos,
+            Some(worker_host),
+            trace.as_mut(),
+        );
+        match outcome {
+            FinalizeRemoteOutcome::Fallback { reason, .. } => {
+                assert_eq!(reason.as_deref(), Some("shadow_proc_macro_cas_evicted"));
+            }
+            _ => panic!("expected Fallback on evicted shadow proc-macro stub"),
+        }
+        assert!(
+            dag_store
+                .load_shadow_mapping(&macos_digest, worker_host)
+                .unwrap()
+                .is_none()
+        );
+        let t = trace.unwrap();
+        assert_eq!(t.outcome(), "local_fallback");
+        assert_eq!(t.fallback_reason(), Some("shadow_proc_macro_cas_evicted"));
     }
 }

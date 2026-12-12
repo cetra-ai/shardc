@@ -78,6 +78,8 @@ const TREE_BUNDLE_META_CACHE_MAX_ENTRIES: usize = 4_096;
 const STAGING_FILE_PREFIX: &str = ".mr-stage-";
 const MAX_TRACKED_SWEPT_STAGING_DIRS: usize = 1024;
 const TREE_BUNDLE_BYTE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const SHADOW_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(600);
+const SHADOW_NEGATIVE_CACHE_MAX_ENTRIES: usize = 4096;
 const TREE_BUNDLE_BYTE_CACHE_MAX_ENTRY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_BATCH_UPLOAD_BLOBS: usize = 64;
 const MAX_BATCH_UPLOAD_BYTES: u64 = 32 * 1024 * 1024;
@@ -417,6 +419,24 @@ pub enum DaemonRequest {
         coordinator_url: String,
         host_triple: String,
     },
+    ResolveShadowHost {
+        coordinator_url: String,
+        rustc_release: String,
+        commit_hash: String,
+        llvm_version: String,
+        target_triple: String,
+    },
+    CheckShadowNegative {
+        coordinator_url: String,
+        macos_digest: String,
+        worker_host_triple: String,
+    },
+    RecordShadowNegative {
+        coordinator_url: String,
+        macos_digest: String,
+        worker_host_triple: String,
+        reason: String,
+    },
     HasTreeBundleWorker {
         coordinator_url: String,
     },
@@ -642,6 +662,16 @@ pub enum DaemonResponse {
         has_worker: bool,
         #[serde(default)]
         probe_unavailable: bool,
+    },
+    ShadowHost {
+        worker_host_triple: Option<String>,
+        min_native_linking_glibc: Option<(u32, u32)>,
+        #[serde(default)]
+        probe_unavailable: bool,
+    },
+    ShadowNegative {
+        is_negative: bool,
+        reason: Option<String>,
     },
     TreeBundleWorker {
         supported: bool,
@@ -2335,7 +2365,10 @@ struct DaemonState {
     sysroot_prewarm_started: std::sync::Mutex<HashSet<(String, String)>>,
     wan_rtt_threshold_ms: u64,
     wan_zstd_level: u32,
+    shadow_negative_cache: ShadowNegativeCache,
 }
+
+type ShadowNegativeCache = std::sync::Mutex<HashMap<(String, String, String), (String, Instant)>>;
 
 impl DaemonState {
     fn channel_cache_key(&self, coordinator_url: &str) -> (String, String) {
@@ -3079,6 +3112,62 @@ impl DaemonState {
         }
     }
 
+    fn check_shadow_negative(
+        &self,
+        coordinator_url: &str,
+        macos_digest: &str,
+        worker_host_triple: &str,
+    ) -> Option<String> {
+        let key = (
+            coordinator_url.to_string(),
+            macos_digest.to_string(),
+            worker_host_triple.to_string(),
+        );
+        let mut guard = self
+            .shadow_negative_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some((reason, inserted_at)) = guard.get(&key) {
+            if inserted_at.elapsed() < SHADOW_NEGATIVE_CACHE_TTL {
+                return Some(reason.clone());
+            }
+            guard.remove(&key);
+        }
+        None
+    }
+
+    fn record_shadow_negative(
+        &self,
+        coordinator_url: &str,
+        macos_digest: &str,
+        worker_host_triple: &str,
+        reason: &str,
+    ) {
+        let key = (
+            coordinator_url.to_string(),
+            macos_digest.to_string(),
+            worker_host_triple.to_string(),
+        );
+        let mut guard = self
+            .shadow_negative_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if !guard.contains_key(&key) && guard.len() >= SHADOW_NEGATIVE_CACHE_MAX_ENTRIES {
+            guard.retain(|_, (_, ts)| ts.elapsed() < SHADOW_NEGATIVE_CACHE_TTL);
+            while guard.len() >= SHADOW_NEGATIVE_CACHE_MAX_ENTRIES {
+                let oldest_key = guard
+                    .iter()
+                    .min_by_key(|(_, (_, ts))| *ts)
+                    .map(|(k, _)| k.clone());
+                let Some(oldest_key) = oldest_key else {
+                    break;
+                };
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(key, (reason.to_string(), Instant::now()));
+    }
+
     fn cached_min_worker_rtt_ms(&self, coordinator_url: &str) -> u64 {
         self.cluster_host_snapshots
             .lock()
@@ -3612,6 +3701,7 @@ pub async fn run_daemon_with_shutdown(
         sysroot_prewarm_started: std::sync::Mutex::new(HashSet::new()),
         wan_rtt_threshold_ms: config.client.wan_rtt_threshold_ms,
         wan_zstd_level: config.client.wan_zstd_level,
+        shadow_negative_cache: std::sync::Mutex::new(HashMap::new()),
     });
 
     let tick_interval = idle_timeout
@@ -4463,6 +4553,79 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                 },
             )
             .await?;
+        }
+
+        DaemonRequest::ResolveShadowHost {
+            coordinator_url,
+            rustc_release,
+            commit_hash,
+            llvm_version,
+            target_triple,
+        } => {
+            let (worker_host_triple, min_native_linking_glibc, probe_unavailable) = match state
+                .resolve_cluster_host_snapshot(&coordinator_url)
+                .await
+            {
+                Some(snap) => match crate::client::shadow::select_shadow_worker_host(
+                    &snap.workers,
+                    &rustc_release,
+                    &commit_hash,
+                    &llvm_version,
+                    &target_triple,
+                ) {
+                    Some(sel) => (
+                        Some(sel.worker_host_triple),
+                        Some(sel.min_native_linking_glibc),
+                        false,
+                    ),
+                    None => (None, None, false),
+                },
+                None => (None, None, true),
+            };
+            write_json_frame(
+                &mut write_half,
+                &DaemonResponse::ShadowHost {
+                    worker_host_triple,
+                    min_native_linking_glibc,
+                    probe_unavailable,
+                },
+            )
+            .await?;
+        }
+
+        DaemonRequest::CheckShadowNegative {
+            coordinator_url,
+            macos_digest,
+            worker_host_triple,
+        } => {
+            let reason = state.check_shadow_negative(
+                &coordinator_url,
+                &macos_digest,
+                &worker_host_triple,
+            );
+            write_json_frame(
+                &mut write_half,
+                &DaemonResponse::ShadowNegative {
+                    is_negative: reason.is_some(),
+                    reason,
+                },
+            )
+            .await?;
+        }
+
+        DaemonRequest::RecordShadowNegative {
+            coordinator_url,
+            macos_digest,
+            worker_host_triple,
+            reason,
+        } => {
+            state.record_shadow_negative(
+                &coordinator_url,
+                &macos_digest,
+                &worker_host_triple,
+                &reason,
+            );
+            write_json_frame(&mut write_half, &DaemonResponse::Ack).await?;
         }
 
         DaemonRequest::HasTreeBundleWorker { coordinator_url } => {
@@ -9683,6 +9846,130 @@ impl DaemonClient {
         }
     }
 
+    pub async fn resolve_shadow_host(
+        &self,
+        coordinator_url: &str,
+        rustc_release: &str,
+        commit_hash: &str,
+        llvm_version: &str,
+        target_triple: &str,
+    ) -> anyhow::Result<Option<crate::client::shadow::ShadowHostSelection>> {
+        let mut stream = UnixStream::connect(&self.socket_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to connect to daemon socket {}",
+                    self.socket_path.display()
+                )
+            })?;
+        write_json_frame(
+            &mut stream,
+            &DaemonRequest::ResolveShadowHost {
+                coordinator_url: coordinator_url.to_string(),
+                rustc_release: rustc_release.to_string(),
+                commit_hash: commit_hash.to_string(),
+                llvm_version: llvm_version.to_string(),
+                target_triple: target_triple.to_string(),
+            },
+        )
+        .await?;
+        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            DaemonResponse::ShadowHost {
+                worker_host_triple,
+                min_native_linking_glibc,
+                probe_unavailable,
+            } => {
+                if probe_unavailable {
+                    return Ok(None);
+                }
+                match (worker_host_triple, min_native_linking_glibc) {
+                    (Some(worker_host_triple), Some(min_native_linking_glibc)) => {
+                        Ok(Some(crate::client::shadow::ShadowHostSelection {
+                            worker_host_triple,
+                            min_native_linking_glibc,
+                        }))
+                    }
+                    _ => Ok(None),
+                }
+            }
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn check_shadow_negative(
+        &self,
+        coordinator_url: &str,
+        macos_digest: &str,
+        worker_host_triple: &str,
+    ) -> anyhow::Result<Option<String>> {
+        let mut stream = UnixStream::connect(&self.socket_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to connect to daemon socket {}",
+                    self.socket_path.display()
+                )
+            })?;
+        write_json_frame(
+            &mut stream,
+            &DaemonRequest::CheckShadowNegative {
+                coordinator_url: coordinator_url.to_string(),
+                macos_digest: macos_digest.to_string(),
+                worker_host_triple: worker_host_triple.to_string(),
+            },
+        )
+        .await?;
+        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            DaemonResponse::ShadowNegative {
+                is_negative,
+                reason,
+            } => {
+                if is_negative {
+                    Ok(Some(
+                        reason.unwrap_or_else(|| "shadow_negative_cached".to_string()),
+                    ))
+                } else {
+                    Ok(None)
+                }
+            }
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn record_shadow_negative(
+        &self,
+        coordinator_url: &str,
+        macos_digest: &str,
+        worker_host_triple: &str,
+        reason: &str,
+    ) -> anyhow::Result<()> {
+        let mut stream = UnixStream::connect(&self.socket_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to connect to daemon socket {}",
+                    self.socket_path.display()
+                )
+            })?;
+        write_json_frame(
+            &mut stream,
+            &DaemonRequest::RecordShadowNegative {
+                coordinator_url: coordinator_url.to_string(),
+                macos_digest: macos_digest.to_string(),
+                worker_host_triple: worker_host_triple.to_string(),
+                reason: reason.to_string(),
+            },
+        )
+        .await?;
+        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            DaemonResponse::Ack => Ok(()),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
     pub async fn cluster_capabilities(
         &self,
         coordinator_url: &str,
@@ -10782,6 +11069,7 @@ esac
             sysroot_prewarm_started: std::sync::Mutex::new(HashSet::new()),
             wan_rtt_threshold_ms: 10,
             wan_zstd_level: 5,
+            shadow_negative_cache: std::sync::Mutex::new(HashMap::new()),
         };
 
         let (c1, slots1) = state.try_claim_local_slot().expect("first claim");
@@ -10892,6 +11180,7 @@ esac
             sysroot_prewarm_started: std::sync::Mutex::new(HashSet::new()),
             wan_rtt_threshold_ms: 10,
             wan_zstd_level: 5,
+            shadow_negative_cache: std::sync::Mutex::new(HashMap::new()),
         });
 
         // 1. Speculative permit blocks while a normal permit is held and wakes immediately on release.
@@ -11076,6 +11365,7 @@ esac
             sysroot_prewarm_started: std::sync::Mutex::new(HashSet::new()),
             wan_rtt_threshold_ms: 10,
             wan_zstd_level: 5,
+            shadow_negative_cache: std::sync::Mutex::new(HashMap::new()),
         };
 
         // 1. Unit behavior: mark, check, forget, clear, and bounding.
@@ -12047,6 +12337,7 @@ esac
             sysroot_prewarm_started: std::sync::Mutex::new(HashSet::new()),
             wan_rtt_threshold_ms: 10,
             wan_zstd_level: 5,
+            shadow_negative_cache: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -18786,6 +19077,268 @@ esac
         );
 
         legacy_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn daemon_resolve_shadow_host_and_negative_cache_roundtrip_and_ttl() {
+        use tonic::transport::Server;
+
+        use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
+        use crate::proto::{
+            ClusterStatus, ExecuteEvent, ExecuteRequest, ExecuteShardsEvent, ExecuteShardsRequest,
+            GetActionResultRequest, GetActionResultResponse, GetClusterStatusRequest, GlibcVersion,
+            ToolchainInfo, WorkerSummary,
+        };
+
+        #[derive(Clone)]
+        struct ShadowMockExec;
+
+        #[tonic::async_trait]
+        impl ExecutionService for ShadowMockExec {
+            type ExecuteStream =
+                tokio_stream::wrappers::ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
+            type ExecuteShardsStream =
+                tokio_stream::wrappers::ReceiverStream<Result<ExecuteShardsEvent, tonic::Status>>;
+
+            async fn execute(
+                &self,
+                _req: tonic::Request<ExecuteRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn execute_shards(
+                &self,
+                _req: tonic::Request<ExecuteShardsRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteShardsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn get_cluster_status(
+                &self,
+                _req: tonic::Request<GetClusterStatusRequest>,
+            ) -> Result<tonic::Response<ClusterStatus>, tonic::Status> {
+                let make_tc = |host: &str| ToolchainInfo {
+                    rustc_release: "1.99.1".to_string(),
+                    commit_hash: "abc123".to_string(),
+                    commit_date: "2026-10-01".to_string(),
+                    host_triple: host.to_string(),
+                    llvm_version: "22.1".to_string(),
+                    target_triples: vec![host.to_string(), "aarch64-apple-darwin".to_string()],
+                    cgu_sharding_supported: false,
+                    supports_sysroot_lld_linking: true,
+                    bitcode_sharding_supported: false,
+                    llvm_targets: Vec::new(),
+                    parallel_frontend_supported: false,
+                    cranelift_supported: false,
+                };
+                let make_w = |id: &str, host: &str, minor: u32| WorkerSummary {
+                    worker_id: id.to_string(),
+                    cpu_cores: 8,
+                    max_concurrent_jobs: 8,
+                    active_jobs: 0,
+                    toolchains: vec![make_tc(host)],
+                    glibc_version: Some(GlibcVersion { major: 2, minor }),
+                    speed_score: 5.0,
+                    auto_install_toolchains: false,
+                    last_heartbeat_ms_ago: 0,
+                    rtt_ms: 1.0,
+                    supports_tree_bundles: true,
+                    supports_native_linking: true,
+                    supports_manifest_dir_mount: false,
+                    supports_workspace_layout: false,
+                };
+                Ok(tonic::Response::new(ClusterStatus {
+                    workers: vec![
+                        make_w("w-arm", "aarch64-unknown-linux-gnu", 31),
+                        make_w("w-x86-new", "x86_64-unknown-linux-gnu", 39),
+                        make_w("w-x86-old", "x86_64-unknown-linux-gnu", 35),
+                    ],
+                    cluster_cores: 24,
+                    total_active_jobs: 0,
+                    cas_blob_count: 0,
+                    cas_total_bytes: 0,
+                    action_cache_entries: 0,
+                    action_cache_hits: 0,
+                    action_cache_misses: 0,
+                    supports_crates_io_fetch: true,
+                }))
+            }
+
+            async fn get_action_result(
+                &self,
+                _req: tonic::Request<GetActionResultRequest>,
+            ) -> Result<tonic::Response<GetActionResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn prepare_action(
+                &self,
+                _request: tonic::Request<crate::proto::PrepareActionRequest>,
+            ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn get_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::GetCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::GetCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn put_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::PutCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::PutCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let server_task = tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(ExecutionServiceServer::new(ShadowMockExec))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("daemon.sock");
+        let uds_listener = UnixListener::bind(&sock_path).unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+        let accept_state = Arc::clone(&state);
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = uds_listener.accept().await else {
+                    break;
+                };
+                let conn_state = Arc::clone(&accept_state);
+                tokio::spawn(async move {
+                    let _ = handle_connection(conn_state, stream).await;
+                });
+            }
+        });
+        let client = DaemonClient::for_socket(&sock_path);
+
+        // 1. ResolveShadowHost UDS roundtrip prefers x86_64 and computes min glibc (2, 35).
+        let sel = client
+            .resolve_shadow_host(&coord_url, "1.99.1", "abc123", "22.1", "aarch64-apple-darwin")
+            .await
+            .unwrap()
+            .expect("shadow host should be selected");
+        assert_eq!(sel.worker_host_triple, "x86_64-unknown-linux-gnu");
+        assert_eq!(sel.min_native_linking_glibc, (2, 35));
+
+        // Unsupported target triple returns Ok(None).
+        assert_eq!(
+            client
+                .resolve_shadow_host(&coord_url, "1.99.1", "abc123", "22.1", "riscv64-unknown-linux-gnu")
+                .await
+                .unwrap(),
+            None
+        );
+
+        // 2. Negative cache UDS roundtrip (miss -> record -> hit -> TTL expiry).
+        let macos_digest = blake3::hash(b"proc-macro-dylib").to_hex().to_string();
+        assert_eq!(
+            client
+                .check_shadow_negative(&coord_url, &macos_digest, "x86_64-unknown-linux-gnu")
+                .await
+                .unwrap(),
+            None
+        );
+        client
+            .record_shadow_negative(
+                &coord_url,
+                &macos_digest,
+                "x86_64-unknown-linux-gnu",
+                "darwin_specific_cfg_or_link_arg",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            client
+                .check_shadow_negative(&coord_url, &macos_digest, "x86_64-unknown-linux-gnu")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("darwin_specific_cfg_or_link_arg")
+        );
+
+        // Backdate timestamp beyond 600s TTL -> expired entry returns None and is purged.
+        {
+            let mut guard = state.shadow_negative_cache.lock().unwrap();
+            let key = (
+                coord_url.clone(),
+                macos_digest.clone(),
+                "x86_64-unknown-linux-gnu".to_string(),
+            );
+            let (_, ts) = guard.get_mut(&key).unwrap();
+            *ts = Instant::now() - SHADOW_NEGATIVE_CACHE_TTL - Duration::from_secs(1);
+        }
+        assert_eq!(
+            client
+                .check_shadow_negative(&coord_url, &macos_digest, "x86_64-unknown-linux-gnu")
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(state.shadow_negative_cache.lock().unwrap().is_empty());
+
+        // 3. Max-entry (4096) oldest-eviction on insert.
+        let now = Instant::now();
+        {
+            let mut guard = state.shadow_negative_cache.lock().unwrap();
+            for i in 0..SHADOW_NEGATIVE_CACHE_MAX_ENTRIES {
+                guard.insert(
+                    (
+                        coord_url.clone(),
+                        format!("digest-{i:04}"),
+                        "x86_64-unknown-linux-gnu".to_string(),
+                    ),
+                    (
+                        format!("reason-{i}"),
+                        now - Duration::from_millis((SHADOW_NEGATIVE_CACHE_MAX_ENTRIES - i) as u64),
+                    ),
+                );
+            }
+        }
+        client
+            .record_shadow_negative(
+                &coord_url,
+                "digest-overflow",
+                "x86_64-unknown-linux-gnu",
+                "overflow",
+            )
+            .await
+            .unwrap();
+        {
+            let guard = state.shadow_negative_cache.lock().unwrap();
+            assert_eq!(guard.len(), SHADOW_NEGATIVE_CACHE_MAX_ENTRIES);
+            assert!(
+                !guard.contains_key(&(
+                    coord_url.clone(),
+                    "digest-0000".to_string(),
+                    "x86_64-unknown-linux-gnu".to_string(),
+                )),
+                "oldest entry must be evicted"
+            );
+            assert!(guard.contains_key(&(
+                coord_url.clone(),
+                "digest-0001".to_string(),
+                "x86_64-unknown-linux-gnu".to_string(),
+            )));
+            assert!(guard.contains_key(&(
+                coord_url.clone(),
+                "digest-overflow".to_string(),
+                "x86_64-unknown-linux-gnu".to_string(),
+            )));
+        }
+
+        accept_task.abort();
+        server_task.abort();
     }
 
     #[test]
