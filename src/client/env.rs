@@ -1211,6 +1211,67 @@ pub fn collect_normalized_env_with_options(
     }
 }
 
+/// Rewrites host/target-derived `CARGO_CFG_*` entries in `env_vars` to match
+/// `worker_host_triple` (`x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu`),
+/// stripping macOS/Darwin-specific cfg vars and returning a deduplicated, key-sorted
+/// `Vec<crate::proto::EnvVar>` (built via `BTreeMap`).
+/// Returns `None` if `worker_host_triple` is unsupported.
+pub fn synthesize_linux_shadow_env(
+    env_vars: &[(String, String)],
+    worker_host_triple: &str,
+) -> Option<Vec<crate::proto::EnvVar>> {
+    let arch = match worker_host_triple {
+        "x86_64-unknown-linux-gnu" => "x86_64",
+        "aarch64-unknown-linux-gnu" => "aarch64",
+        _ => return None,
+    };
+
+    let mut out: BTreeMap<String, String> = BTreeMap::new();
+    let mut saw_any_cfg = false;
+
+    for (k, v) in env_vars {
+        if k.starts_with("CARGO_CFG_") {
+            saw_any_cfg = true;
+        }
+        if k.starts_with("CARGO_CFG_TARGET_")
+            || matches!(
+                k.as_str(),
+                "CARGO_CFG_UNIX"
+                    | "CARGO_CFG_MACOS"
+                    | "CARGO_CFG_DARWIN"
+                    | "CARGO_CFG_WINDOWS"
+                    | "CARGO_CFG_APPLE"
+            )
+        {
+            continue;
+        }
+        out.insert(k.clone(), v.clone());
+    }
+
+    if saw_any_cfg {
+        out.insert("CARGO_CFG_TARGET_ARCH".to_string(), arch.to_string());
+        out.insert("CARGO_CFG_TARGET_ENDIAN".to_string(), "little".to_string());
+        out.insert("CARGO_CFG_TARGET_ENV".to_string(), "gnu".to_string());
+        out.insert("CARGO_CFG_TARGET_FAMILY".to_string(), "unix".to_string());
+        out.insert("CARGO_CFG_TARGET_OS".to_string(), "linux".to_string());
+        out.insert(
+            "CARGO_CFG_TARGET_POINTER_WIDTH".to_string(),
+            "64".to_string(),
+        );
+        out.insert(
+            "CARGO_CFG_TARGET_VENDOR".to_string(),
+            "unknown".to_string(),
+        );
+        out.insert("CARGO_CFG_UNIX".to_string(), String::new());
+    }
+
+    Some(
+        out.into_iter()
+            .map(|(key, value)| EnvVar { key, value })
+            .collect(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2398,5 +2459,116 @@ fn main() {
             },
         );
         assert!(with_rust_embed_impl.uses_canonical_path_env_macro);
+    }
+
+    #[test]
+    fn synthesize_linux_shadow_env_rewrites_macos_cfgs_dedups_and_preserves_non_target_vars() {
+        let input = vec![
+            ("CARGO_PKG_NAME".to_string(), "demo".to_string()),
+            ("CARGO_PKG_NAME".to_string(), "demo_v2".to_string()),
+            ("CARGO_CFG_PANIC".to_string(), "unwind".to_string()),
+            ("CARGO_CFG_TARGET_ARCH".to_string(), "aarch64".to_string()),
+            ("CARGO_CFG_TARGET_OS".to_string(), "macos".to_string()),
+            ("CARGO_CFG_TARGET_VENDOR".to_string(), "apple".to_string()),
+            ("CARGO_CFG_TARGET_ENV".to_string(), String::new()),
+            ("CARGO_CFG_TARGET_FEATURE".to_string(), "neon".to_string()),
+            ("CARGO_CFG_MACOS".to_string(), String::new()),
+            ("CARGO_CFG_DARWIN".to_string(), String::new()),
+            ("CARGO_CFG_APPLE".to_string(), String::new()),
+            ("CARGO_CFG_WINDOWS".to_string(), String::new()),
+            ("CARGO_CFG_UNIX".to_string(), "1".to_string()),
+            ("SQLX_OFFLINE".to_string(), "true".to_string()),
+        ];
+
+        let x86_env = synthesize_linux_shadow_env(&input, "x86_64-unknown-linux-gnu")
+            .expect("x86_64 linux triple should be supported");
+
+        // Sorted by key and deduplicated.
+        let keys: Vec<&str> = x86_env.iter().map(|e| e.key.as_str()).collect();
+        let mut sorted_keys = keys.clone();
+        sorted_keys.sort_unstable();
+        sorted_keys.dedup();
+        assert_eq!(keys, sorted_keys);
+
+        let map: HashMap<String, String> =
+            x86_env.into_iter().map(|e| (e.key, e.value)).collect();
+        assert_eq!(map.get("CARGO_PKG_NAME").map(String::as_str), Some("demo_v2"));
+        assert_eq!(map.get("CARGO_CFG_PANIC").map(String::as_str), Some("unwind"));
+        assert_eq!(map.get("SQLX_OFFLINE").map(String::as_str), Some("true"));
+
+        // macOS/Darwin/Windows/Target-feature keys stripped.
+        assert!(!map.contains_key("CARGO_CFG_MACOS"));
+        assert!(!map.contains_key("CARGO_CFG_DARWIN"));
+        assert!(!map.contains_key("CARGO_CFG_APPLE"));
+        assert!(!map.contains_key("CARGO_CFG_WINDOWS"));
+        assert!(!map.contains_key("CARGO_CFG_TARGET_FEATURE"));
+
+        // 8 canonical Linux keys inserted.
+        assert_eq!(
+            map.get("CARGO_CFG_TARGET_ARCH").map(String::as_str),
+            Some("x86_64")
+        );
+        assert_eq!(
+            map.get("CARGO_CFG_TARGET_ENDIAN").map(String::as_str),
+            Some("little")
+        );
+        assert_eq!(
+            map.get("CARGO_CFG_TARGET_ENV").map(String::as_str),
+            Some("gnu")
+        );
+        assert_eq!(
+            map.get("CARGO_CFG_TARGET_FAMILY").map(String::as_str),
+            Some("unix")
+        );
+        assert_eq!(
+            map.get("CARGO_CFG_TARGET_OS").map(String::as_str),
+            Some("linux")
+        );
+        assert_eq!(
+            map.get("CARGO_CFG_TARGET_POINTER_WIDTH").map(String::as_str),
+            Some("64")
+        );
+        assert_eq!(
+            map.get("CARGO_CFG_TARGET_VENDOR").map(String::as_str),
+            Some("unknown")
+        );
+        assert_eq!(map.get("CARGO_CFG_UNIX").map(String::as_str), Some(""));
+
+        // Verify aarch64 arch mapping as well.
+        let arm_env = synthesize_linux_shadow_env(&input, "aarch64-unknown-linux-gnu").unwrap();
+        let arm_map: HashMap<String, String> =
+            arm_env.into_iter().map(|e| (e.key, e.value)).collect();
+        assert_eq!(
+            arm_map.get("CARGO_CFG_TARGET_ARCH").map(String::as_str),
+            Some("aarch64")
+        );
+    }
+
+    #[test]
+    fn synthesize_linux_shadow_env_rejects_unknown_triple_and_noop_without_cfgs() {
+        let input = vec![
+            ("CARGO_PKG_NAME".to_string(), "demo".to_string()),
+            ("OUT_DIR".to_string(), "/__shardc__/out".to_string()),
+        ];
+
+        assert!(synthesize_linux_shadow_env(&input, "aarch64-apple-darwin").is_none());
+        assert!(synthesize_linux_shadow_env(&input, "x86_64-unknown-linux-musl").is_none());
+        assert!(synthesize_linux_shadow_env(&input, "").is_none());
+
+        let out = synthesize_linux_shadow_env(&input, "x86_64-unknown-linux-gnu")
+            .expect("supported triple should succeed");
+        assert_eq!(
+            out,
+            vec![
+                EnvVar {
+                    key: "CARGO_PKG_NAME".to_string(),
+                    value: "demo".to_string(),
+                },
+                EnvVar {
+                    key: "OUT_DIR".to_string(),
+                    value: "/__shardc__/out".to_string(),
+                },
+            ]
+        );
     }
 }

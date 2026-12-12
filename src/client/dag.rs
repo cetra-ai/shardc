@@ -220,6 +220,67 @@ struct LinkedGlibcRecord {
     minor: u32,
 }
 
+pub const BUILD_RECIPE_VERSION: u32 = 1;
+pub const SHADOW_MAPPING_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RecipeExtern {
+    pub arg_idx: usize,
+    pub attached_eq: bool,
+    pub prefix_with_eq: String,
+    pub filename: String,
+    pub digest: String,
+    pub artifact_kind: ArtifactKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BuildRecipe {
+    pub version: u32,
+    pub crate_name: String,
+    pub is_proc_macro: bool,
+    pub host_triple: String,
+    pub target_triple: String,
+    pub rustc_release: String,
+    pub rustc_commit_hash: String,
+    pub rustc_commit_date: String,
+    pub llvm_version: String,
+    pub normalized_args: Vec<String>,
+    pub input_rs_abs: PathBuf,
+    pub input_rs_arg_idx: usize,
+    pub input_rs_is_relative: bool,
+    pub manifest_dir: Option<PathBuf>,
+    pub cwd: PathBuf,
+    pub out_dir_env: Option<PathBuf>,
+    pub normalized_env: Vec<(String, String)>,
+    pub direct_externs: Vec<RecipeExtern>,
+    pub cli_native_libs: Vec<NativeLibSpec>,
+    pub has_untracked_externs: bool,
+    pub has_native_search_dirs: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ShadowArtifactEntry {
+    pub filename: String,
+    pub digest: String,
+    pub size_bytes: u64,
+    pub is_executable: bool,
+    pub artifact_kind: ArtifactKind,
+    pub source_macos_digest: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ShadowMapping {
+    pub version: u32,
+    pub worker_host_triple: String,
+    pub rustc_release: String,
+    pub rustc_commit_hash: String,
+    pub rlib: Option<ShadowArtifactEntry>,
+    pub rmeta: Option<ShadowArtifactEntry>,
+    pub so: Option<ShadowArtifactEntry>,
+    pub linked_glibc: Option<(u32, u32)>,
+    pub transitive_rlibs: Vec<ShadowArtifactEntry>,
+}
+
 fn record_hydrate_stub_size(hydrate_stub_sizes: &mut HashMap<String, u64>, info: &DepFileInfo) {
     if info.is_stub {
         hydrate_stub_sizes
@@ -558,6 +619,136 @@ impl DagStore {
         };
         let libs: Vec<NativeLibSpec> = serde_json::from_slice(&bytes)?;
         Ok(Some(libs))
+    }
+
+    fn build_recipe_path(&self, artifact_digest: &str) -> anyhow::Result<PathBuf> {
+        CasStore::validate_digest(artifact_digest)?;
+        let ab = &artifact_digest[0..2];
+        let cd = &artifact_digest[2..4];
+        Ok(self
+            .root
+            .join(ab)
+            .join(cd)
+            .join(format!("{artifact_digest}.recipe.json")))
+    }
+
+    fn validate_worker_host_triple(triple: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (1..=128).contains(&triple.len())
+                && triple
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
+            "invalid worker host triple: {triple:?}"
+        );
+        Ok(())
+    }
+
+    fn shadow_mapping_path(
+        &self,
+        macos_digest: &str,
+        worker_host_triple: &str,
+    ) -> anyhow::Result<PathBuf> {
+        CasStore::validate_digest(macos_digest)?;
+        Self::validate_worker_host_triple(worker_host_triple)?;
+        let ab = &macos_digest[0..2];
+        let cd = &macos_digest[2..4];
+        Ok(self
+            .root
+            .join(ab)
+            .join(cd)
+            .join(format!("{macos_digest}.shadow.{worker_host_triple}.json")))
+    }
+
+    /// Atomically persists `<artifact_digest>.recipe.json`.
+    pub fn record_build_recipe(
+        &self,
+        artifact_digest: &str,
+        recipe: &BuildRecipe,
+    ) -> anyhow::Result<()> {
+        let final_path = self.build_recipe_path(artifact_digest)?;
+        Self::write_json_atomic(&final_path, recipe)
+    }
+
+    /// Loads persisted `BuildRecipe` for `artifact_digest`, returning `Ok(None)` on
+    /// missing file, corrupted JSON, or mismatched `version`.
+    pub fn load_build_recipe(&self, artifact_digest: &str) -> anyhow::Result<Option<BuildRecipe>> {
+        let path = self.build_recipe_path(artifact_digest)?;
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let Ok(recipe) = serde_json::from_slice::<BuildRecipe>(&bytes) else {
+            return Ok(None);
+        };
+        if recipe.version != BUILD_RECIPE_VERSION {
+            return Ok(None);
+        }
+        Ok(Some(recipe))
+    }
+
+    /// Atomically persists `<macos_digest>.shadow.<worker_host_triple>.json`.
+    pub fn record_shadow_mapping(
+        &self,
+        macos_digest: &str,
+        worker_host_triple: &str,
+        mapping: &ShadowMapping,
+    ) -> anyhow::Result<()> {
+        let final_path = self.shadow_mapping_path(macos_digest, worker_host_triple)?;
+        Self::write_json_atomic(&final_path, mapping)
+    }
+
+    /// Loads persisted `ShadowMapping` for `(macos_digest, worker_host_triple)`, returning
+    /// `Ok(None)` on missing file, corrupted JSON, or mismatched `version`.
+    pub fn load_shadow_mapping(
+        &self,
+        macos_digest: &str,
+        worker_host_triple: &str,
+    ) -> anyhow::Result<Option<ShadowMapping>> {
+        let path = self.shadow_mapping_path(macos_digest, worker_host_triple)?;
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let Ok(mapping) = serde_json::from_slice::<ShadowMapping>(&bytes) else {
+            return Ok(None);
+        };
+        if mapping.version != SHADOW_MAPPING_VERSION {
+            return Ok(None);
+        }
+        Ok(Some(mapping))
+    }
+
+    /// Removes `<macos_digest>.shadow.<worker_host_triple>.json`, ignoring `NotFound`.
+    pub fn remove_shadow_mapping(
+        &self,
+        macos_digest: &str,
+        worker_host_triple: &str,
+    ) -> anyhow::Result<()> {
+        let path = self.shadow_mapping_path(macos_digest, worker_host_triple)?;
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Returns the advisory `flock` path `<root>/<ab>/<cd>/<macos_digest>.shadow.<worker_host_triple>.lock`.
+    pub fn shadow_lock_path(
+        &self,
+        macos_digest: &str,
+        worker_host_triple: &str,
+    ) -> anyhow::Result<PathBuf> {
+        CasStore::validate_digest(macos_digest)?;
+        Self::validate_worker_host_triple(worker_host_triple)?;
+        let ab = &macos_digest[0..2];
+        let cd = &macos_digest[2..4];
+        Ok(self
+            .root
+            .join(ab)
+            .join(cd)
+            .join(format!("{macos_digest}.shadow.{worker_host_triple}.lock")))
     }
 
     pub fn record_bidirectional_pair(
@@ -2846,6 +3037,162 @@ mod tests {
             assert_eq!(
                 resolved.native_libs, expected_libs,
                 "native_libs mismatch in {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn dag_store_build_recipe_roundtrip_and_version_mismatch_returns_none() {
+        let tmp = TempDir::new().unwrap();
+        let dag = DagStore::new(tmp.path().join("dag"));
+        let digest = blake3::hash(b"proc-macro-dylib").to_hex().to_string();
+
+        assert_eq!(dag.load_build_recipe(&digest).unwrap(), None);
+
+        let recipe = BuildRecipe {
+            version: BUILD_RECIPE_VERSION,
+            crate_name: "my_macro".to_string(),
+            is_proc_macro: true,
+            host_triple: "aarch64-apple-darwin".to_string(),
+            target_triple: "aarch64-apple-darwin".to_string(),
+            rustc_release: "1.99.0".to_string(),
+            rustc_commit_hash: "deadbeef".to_string(),
+            rustc_commit_date: "2026-10-01".to_string(),
+            llvm_version: "22.1".to_string(),
+            normalized_args: vec![
+                "--crate-name".to_string(),
+                "my_macro".to_string(),
+                "--crate-type".to_string(),
+                "proc-macro".to_string(),
+                "/__shardc__/src/lib.rs".to_string(),
+            ],
+            input_rs_abs: PathBuf::from("/ws/my_macro/src/lib.rs"),
+            input_rs_arg_idx: 4,
+            input_rs_is_relative: false,
+            manifest_dir: Some(PathBuf::from("/ws/my_macro")),
+            cwd: PathBuf::from("/ws"),
+            out_dir_env: Some(PathBuf::from("/ws/target/debug/build/my_macro/out")),
+            normalized_env: vec![
+                ("CARGO_PKG_NAME".to_string(), "my_macro".to_string()),
+                ("CARGO_CFG_TARGET_OS".to_string(), "macos".to_string()),
+            ],
+            direct_externs: vec![RecipeExtern {
+                arg_idx: 2,
+                attached_eq: false,
+                prefix_with_eq: "proc_macro2=".to_string(),
+                filename: "libproc_macro2-123.rlib".to_string(),
+                digest: blake3::hash(b"proc-macro2").to_hex().to_string(),
+                artifact_kind: ArtifactKind::Rlib,
+            }],
+            cli_native_libs: Vec::new(),
+            has_untracked_externs: false,
+            has_native_search_dirs: false,
+        };
+
+        dag.record_build_recipe(&digest, &recipe).unwrap();
+        assert_eq!(dag.load_build_recipe(&digest).unwrap(), Some(recipe.clone()));
+
+        // Version mismatch returns Ok(None).
+        let mut bad_version_recipe = recipe;
+        bad_version_recipe.version = BUILD_RECIPE_VERSION + 1;
+        dag.record_build_recipe(&digest, &bad_version_recipe).unwrap();
+        assert_eq!(dag.load_build_recipe(&digest).unwrap(), None);
+
+        // Corrupted JSON returns Ok(None).
+        let recipe_path = dag.build_recipe_path(&digest).unwrap();
+        fs::write(&recipe_path, b"{not valid json").unwrap();
+        assert_eq!(dag.load_build_recipe(&digest).unwrap(), None);
+
+        // Invalid digest is rejected.
+        assert!(dag.record_build_recipe("../bad", &bad_version_recipe).is_err());
+        assert!(dag.load_build_recipe("../bad").is_err());
+    }
+
+    #[test]
+    fn dag_store_shadow_mapping_roundtrip_remove_and_rejects_traversal_triple() {
+        let tmp = TempDir::new().unwrap();
+        let dag = DagStore::new(tmp.path().join("dag"));
+        let macos_digest = blake3::hash(b"macos-dylib").to_hex().to_string();
+        let dep_macos_digest = blake3::hash(b"macos-dep-rlib").to_hex().to_string();
+        let so_digest = blake3::hash(b"linux-so").to_hex().to_string();
+        let dep_rlib_digest = blake3::hash(b"linux-dep-rlib").to_hex().to_string();
+        let triple = "x86_64-unknown-linux-gnu";
+
+        // Missing file returns Ok(None); remove_shadow_mapping ignores NotFound.
+        assert_eq!(dag.load_shadow_mapping(&macos_digest, triple).unwrap(), None);
+        dag.remove_shadow_mapping(&macos_digest, triple).unwrap();
+
+        let mapping = ShadowMapping {
+            version: SHADOW_MAPPING_VERSION,
+            worker_host_triple: triple.to_string(),
+            rustc_release: "1.99.0".to_string(),
+            rustc_commit_hash: "deadbeef".to_string(),
+            rlib: None,
+            rmeta: None,
+            so: Some(ShadowArtifactEntry {
+                filename: "libmy_macro-123.so".to_string(),
+                digest: so_digest,
+                size_bytes: 8192,
+                is_executable: true,
+                artifact_kind: ArtifactKind::So,
+                source_macos_digest: macos_digest.clone(),
+            }),
+            linked_glibc: Some((2, 35)),
+            transitive_rlibs: vec![ShadowArtifactEntry {
+                filename: "libproc_macro2-456.rlib".to_string(),
+                digest: dep_rlib_digest,
+                size_bytes: 4096,
+                is_executable: false,
+                artifact_kind: ArtifactKind::Rlib,
+                source_macos_digest: dep_macos_digest,
+            }],
+        };
+
+        dag.record_shadow_mapping(&macos_digest, triple, &mapping).unwrap();
+        assert_eq!(
+            dag.load_shadow_mapping(&macos_digest, triple).unwrap(),
+            Some(mapping.clone())
+        );
+
+        let lock_path = dag.shadow_lock_path(&macos_digest, triple).unwrap();
+        assert!(lock_path.ends_with(format!("{macos_digest}.shadow.{triple}.lock")));
+
+        // Version mismatch returns Ok(None).
+        let mut stale = mapping.clone();
+        stale.version = SHADOW_MAPPING_VERSION + 1;
+        dag.record_shadow_mapping(&macos_digest, triple, &stale).unwrap();
+        assert_eq!(dag.load_shadow_mapping(&macos_digest, triple).unwrap(), None);
+
+        // Corrupted JSON returns Ok(None).
+        let mapping_path = dag.shadow_mapping_path(&macos_digest, triple).unwrap();
+        fs::write(&mapping_path, b"corrupt").unwrap();
+        assert_eq!(dag.load_shadow_mapping(&macos_digest, triple).unwrap(), None);
+
+        // Remove deletes file and subsequent remove is a no-op.
+        dag.record_shadow_mapping(&macos_digest, triple, &mapping).unwrap();
+        dag.remove_shadow_mapping(&macos_digest, triple).unwrap();
+        assert_eq!(dag.load_shadow_mapping(&macos_digest, triple).unwrap(), None);
+        dag.remove_shadow_mapping(&macos_digest, triple).unwrap();
+
+        // Reject traversal, empty, slash, dot, and >128-char triples.
+        let too_long = "a".repeat(129);
+        for bad_triple in ["", "../etc", "foo/bar", "a.b", "..", &too_long] {
+            assert!(
+                dag.record_shadow_mapping(&macos_digest, bad_triple, &mapping)
+                    .is_err(),
+                "expected record error for triple {bad_triple:?}"
+            );
+            assert!(
+                dag.load_shadow_mapping(&macos_digest, bad_triple).is_err(),
+                "expected load error for triple {bad_triple:?}"
+            );
+            assert!(
+                dag.remove_shadow_mapping(&macos_digest, bad_triple).is_err(),
+                "expected remove error for triple {bad_triple:?}"
+            );
+            assert!(
+                dag.shadow_lock_path(&macos_digest, bad_triple).is_err(),
+                "expected lock path error for triple {bad_triple:?}"
             );
         }
     }
