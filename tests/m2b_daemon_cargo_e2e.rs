@@ -52,6 +52,8 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_DATA_DIR",
     "SHARDC_DAEMON_SOCKET",
     "SHARDC_BWOB",
+    "SHARDC_BWOB_LOCAL_OVERFLOW",
+    "SHARDC_HYDRATE_CRATES",
     "RUSTDOC",
     "SHARDC_REAL_RUSTDOC",
     "RUSTC_WRAPPER",
@@ -627,7 +629,7 @@ async fn e2e_shardc_cargo_amplifies_build_jobs_from_cluster() {
     write_file(
         &cfg_path,
         &format!(
-            "[client]\ncoordinator_url = \"{}\"\nmax_cargo_jobs = {max_cargo_jobs}\ncolocated_worker = false\n",
+            "[client]\ncoordinator_url = \"{}\"\nmax_cargo_jobs = {max_cargo_jobs}\ncolocated_worker = false\nbwob_local_overflow = true\n",
             coord.coord_url
         ),
     );
@@ -664,6 +666,108 @@ async fn e2e_shardc_cargo_amplifies_build_jobs_from_cluster() {
         .await
         .unwrap();
     assert_output_ok(&out, "shardc cargo build --release on binary-only crate");
+
+    assert!(
+        !unexpected_assign.load(Ordering::SeqCst),
+        "binary-only crate should not have dispatched any remote jobs"
+    );
+
+    let recorded = fs::read_to_string(ws.path().join("num_jobs.txt"))
+        .unwrap()
+        .trim()
+        .parse::<u32>()
+        .unwrap();
+    assert_eq!(recorded, expected_jobs);
+
+    env.shutdown_daemon().await;
+    mock_worker.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_shardc_cargo_defaults_to_thin_client_jobs() {
+    let mut coord = TestCoordinator::start().await;
+    let unexpected_assign = Arc::new(AtomicBool::new(false));
+    let unexpected_assign_flag = Arc::clone(&unexpected_assign);
+
+    let mock_worker = MockWorkerHandle::connect(
+        coord.channel.clone(),
+        "mock-thin-jobs-worker",
+        12,
+        move |assign, out_tx| {
+            unexpected_assign_flag.store(true, Ordering::SeqCst);
+            let job_id = assign.job_id;
+            tokio::spawn(async move {
+                let _ = out_tx
+                    .send(WorkerToCoordinator {
+                        msg: Some(worker_to_coordinator::Msg::JobError(JobExecutionError {
+                            job_id,
+                            reason: "unexpected remote job in binary-only test".to_string(),
+                        })),
+                    })
+                    .await;
+            });
+        },
+        |_cancel| {},
+    )
+    .await;
+    coord.wait_for_worker_count(1).await;
+
+    let env = ClientTestEnv::new().await;
+    let ws = TempDir::new().unwrap();
+
+    let local_cores = u32::try_from(
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1),
+    )
+    .unwrap_or(u32::MAX);
+    let max_cargo_jobs = local_cores.saturating_add(12).max(64);
+    let expected_jobs =
+        compute_cargo_build_jobs(12, local_cores, max_cargo_jobs, false, true).unwrap();
+    assert_eq!(expected_jobs, 12);
+
+    let cfg_path = ws.path().join("jobs-config.toml");
+    write_file(
+        &cfg_path,
+        &format!(
+            "[client]\ncoordinator_url = \"{}\"\nmax_cargo_jobs = {max_cargo_jobs}\ncolocated_worker = false\n",
+            coord.coord_url
+        ),
+    );
+
+    // Binary-only crate (src/main.rs + build.rs, no src/lib.rs) so nothing dispatches remotely.
+    write_file(
+        &ws.path().join("Cargo.toml"),
+        "[package]\nname = \"bin_only_thin_jobs\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        &ws.path().join("build.rs"),
+        r#"fn main() {
+    let num_jobs = std::env::var("NUM_JOBS").expect("NUM_JOBS must be set by cargo");
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR must be set");
+    let out_file = std::path::Path::new(&manifest_dir).join("num_jobs.txt");
+    std::fs::write(out_file, num_jobs).expect("failed to write num_jobs.txt");
+}
+"#,
+    );
+    write_file(
+        &ws.path().join("src/main.rs"),
+        "fn main() {\n    println!(\"ok\");\n}\n",
+    );
+
+    let cfg_arg = cfg_path.to_string_lossy().to_string();
+    let out = env
+        .shardc_command(ws.path(), &["--config", &cfg_arg, "cargo", "build", "--release"])
+        .env_remove("SHARDC_BWOB")
+        .env_remove("CARGO_BUILD_JOBS")
+        .env_remove("SHARDC_COLOCATED_WORKER")
+        .env_remove("SHARDC_MAX_CARGO_JOBS")
+        .env_remove("SHARDC_MAX_LOCAL_JOBS")
+        .env_remove("RUSTC")
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(&out, "shardc cargo build --release thin-client default");
 
     assert!(
         !unexpected_assign.load(Ordering::SeqCst),

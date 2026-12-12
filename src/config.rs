@@ -61,6 +61,7 @@ pub struct ClientConfig {
     pub cgu_sharding: bool,
     pub bwob: Option<bool>,
     pub bwob_local_overflow: bool,
+    pub bwob_hydrate_crates: Vec<String>,
     pub bwob_max_local_hydrate_bytes: u64,
     pub bwob_max_external_static_bytes: u64,
     pub out_dir_hygiene: bool,
@@ -102,7 +103,8 @@ impl Default for ClientConfig {
             forward_env: Vec::new(),
             cgu_sharding: true,
             bwob: None,
-            bwob_local_overflow: true,
+            bwob_local_overflow: false,
+            bwob_hydrate_crates: Vec::new(),
             bwob_max_local_hydrate_bytes: 4 * 1024 * 1024,
             bwob_max_external_static_bytes: DEFAULT_BWOB_MAX_EXTERNAL_STATIC_BYTES,
             out_dir_hygiene: true,
@@ -127,6 +129,20 @@ impl Default for ClientConfig {
             cargo_shim: None,
         }
     }
+}
+
+/// Normalizes a list of crate names by trimming whitespace, converting `-` to `_`,
+/// and dropping empty entries.
+pub fn normalize_crate_name_list<I, S>(items: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    items
+        .into_iter()
+        .map(|s| s.as_ref().trim().replace('-', "_"))
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 pub const DEFAULT_CRATES_IO_BASE_URL: &str = "https://static.crates.io/crates";
@@ -492,6 +508,11 @@ impl Config {
         if let Some(val) = env("SHARDC_BWOB_LOCAL_OVERFLOW") {
             config.client.bwob_local_overflow =
                 parse_env_bool("SHARDC_BWOB_LOCAL_OVERFLOW", &val)?;
+        }
+        config.client.bwob_hydrate_crates =
+            normalize_crate_name_list(config.client.bwob_hydrate_crates);
+        if let Some(val) = env("SHARDC_HYDRATE_CRATES") {
+            config.client.bwob_hydrate_crates = normalize_crate_name_list(val.split(','));
         }
         if let Some(val) = env("SHARDC_BWOB_MAX_LOCAL_HYDRATE_BYTES") {
             config.client.bwob_max_local_hydrate_bytes =
@@ -1929,7 +1950,8 @@ max_source_bytes = 1048576
     #[test]
     fn config_m6b2_defaults_env_overrides_and_validation() {
         let cfg = Config::default();
-        assert!(cfg.client.bwob_local_overflow);
+        assert!(!cfg.client.bwob_local_overflow);
+        assert!(cfg.client.bwob_hydrate_crates.is_empty());
         assert_eq!(cfg.client.bwob_max_local_hydrate_bytes, 4 * 1024 * 1024);
         assert_eq!(cfg.coordinator.bwob_queue_wait_ms, 300_000);
         assert_eq!(cfg.coordinator.session_lease_ttl_secs, 300);
@@ -1940,7 +1962,8 @@ max_source_bytes = 1048576
             tmp,
             r#"
 [client]
-bwob_local_overflow = false
+bwob_local_overflow = true
+bwob_hydrate_crates = ["my-crate", " goblin ", ""]
 bwob_max_local_hydrate_bytes = 1048576
 
 [coordinator]
@@ -1951,14 +1974,19 @@ session_lease_max_fraction = 0.25
         )
         .unwrap();
         let toml_cfg = Config::load_with_env(Some(tmp.path()), &|_| None).unwrap();
-        assert!(!toml_cfg.client.bwob_local_overflow);
+        assert!(toml_cfg.client.bwob_local_overflow);
+        assert_eq!(
+            toml_cfg.client.bwob_hydrate_crates,
+            vec!["my_crate", "goblin"]
+        );
         assert_eq!(toml_cfg.client.bwob_max_local_hydrate_bytes, 1_048_576);
         assert_eq!(toml_cfg.coordinator.bwob_queue_wait_ms, 60_000);
         assert_eq!(toml_cfg.coordinator.session_lease_ttl_secs, 120);
         assert_eq!(toml_cfg.coordinator.session_lease_max_fraction, 0.25);
 
         let mut vars = HashMap::new();
-        vars.insert("SHARDC_BWOB_LOCAL_OVERFLOW", "1");
+        vars.insert("SHARDC_BWOB_LOCAL_OVERFLOW", "0");
+        vars.insert("SHARDC_HYDRATE_CRATES", "foo-bar, baz , ");
         vars.insert("SHARDC_BWOB_MAX_LOCAL_HYDRATE_BYTES", "8388608");
         vars.insert("SHARDC_COORDINATOR_BWOB_QUEUE_WAIT_MS", "450000");
         vars.insert("SHARDC_COORDINATOR_SESSION_LEASE_TTL_SECS", "900");
@@ -1968,11 +1996,20 @@ session_lease_max_fraction = 0.25
             vars.get(k).map(|v| (*v).to_string())
         })
         .unwrap();
-        assert!(env_cfg.client.bwob_local_overflow);
+        assert!(!env_cfg.client.bwob_local_overflow);
+        assert_eq!(env_cfg.client.bwob_hydrate_crates, vec!["foo_bar", "baz"]);
         assert_eq!(env_cfg.client.bwob_max_local_hydrate_bytes, 8_388_608);
         assert_eq!(env_cfg.coordinator.bwob_queue_wait_ms, 450_000);
         assert_eq!(env_cfg.coordinator.session_lease_ttl_secs, 900);
         assert_eq!(env_cfg.coordinator.session_lease_max_fraction, 0.75);
+
+        // Empty SHARDC_HYDRATE_CRATES clears TOML-configured list.
+        let cleared_cfg = Config::load_with_env(Some(tmp.path()), &|k| match k {
+            "SHARDC_HYDRATE_CRATES" => Some(String::new()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(cleared_cfg.client.bwob_hydrate_crates.is_empty());
 
         // Validation: session_lease_ttl_secs = 0 rejected (env and TOML).
         assert!(

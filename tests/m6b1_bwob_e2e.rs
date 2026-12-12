@@ -65,6 +65,8 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_DATA_DIR",
     "SHARDC_DAEMON_SOCKET",
     "SHARDC_BWOB",
+    "SHARDC_BWOB_LOCAL_OVERFLOW",
+    "SHARDC_HYDRATE_CRATES",
     "RUSTDOC",
     "SHARDC_REAL_RUSTDOC",
     "RUSTC_WRAPPER",
@@ -1639,7 +1641,7 @@ async fn e2e_bwob_speculative_hedge_suppressed_on_stub_inputs() {
     write_file(
         &cfg_step2,
         &format!(
-            "[client]\ncoordinator_url = \"{}\"\ncolocated_worker = false\nspeculative_hedge_delay_ms = 20\n",
+            "[client]\ncoordinator_url = \"{}\"\ncolocated_worker = false\nbwob_local_overflow = true\nspeculative_hedge_delay_ms = 20\n",
             proxy.proxy_url
         ),
     );
@@ -1870,4 +1872,82 @@ async fn e2e_bwob_missing_cas_stub_exits_nonzero_with_diagnostic() {
 
     env.shutdown_daemon().await;
     worker2.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_bwob_hydrate_crates_materializes_rlib_for_matching_crate() {
+    let mut coord = TestCoordinator::start().await;
+    let worker = RealWorkerHandle::spawn(&coord.coord_url, Some("w-m6b1-hydrate"), 2);
+    coord.wait_for_worker_count(1).await;
+
+    let env = ClientTestEnv::new().await;
+    let ws = TempDir::new().unwrap();
+
+    write_file(
+        &ws.path().join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"lib_a\", \"lib_b\"]\n",
+    );
+    write_file(
+        &ws.path().join("lib_a/Cargo.toml"),
+        "[package]\nname = \"lib_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        &ws.path().join("lib_a/src/lib.rs"),
+        "pub fn val() -> i32 { 42 }\n",
+    );
+    write_file(
+        &ws.path().join("lib_b/Cargo.toml"),
+        "[package]\nname = \"lib_b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nlib_a = { path = \"../lib_a\" }\n",
+    );
+    write_file(
+        &ws.path().join("lib_b/src/lib.rs"),
+        "pub fn doubled() -> i32 { lib_a::val() * 2 }\n",
+    );
+
+    let cfg_path = ws.path().join("shardc.toml");
+    write_file(
+        &cfg_path,
+        &format!(
+            "[client]\ncoordinator_url = \"{}\"\ncolocated_worker = false\n",
+            coord.coord_url
+        ),
+    );
+    let cfg_arg = cfg_path.to_str().unwrap();
+
+    let out = env
+        .shardc_command(
+            ws.path(),
+            &["--config", cfg_arg, "cargo", "build", "--release", "-p", "lib_b"],
+        )
+        .env("SHARDC_COLOCATED_WORKER", "0")
+        .env("SHARDC_HYDRATE_CRATES", "lib-a")
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(&out, "build lib_b with SHARDC_HYDRATE_CRATES=lib-a");
+
+    let st = coord.status().await;
+    assert!(
+        st.action_cache_entries >= 2,
+        "expected remote compilation for both lib_a and lib_b, got {} AC entries",
+        st.action_cache_entries
+    );
+
+    let bwob_profile = ws.path().join("target/bwob/release");
+    let lib_a_rlibs = find_crate_artifacts(&bwob_profile, "lib_a", "rlib");
+    let lib_a_rmetas = find_crate_artifacts(&bwob_profile, "lib_a", "rmeta");
+    assert!(!lib_a_rlibs.is_empty() && !lib_a_rmetas.is_empty());
+    for p in lib_a_rlibs.iter().chain(lib_a_rmetas.iter()) {
+        assert_is_real_artifact(p);
+    }
+
+    let lib_b_rlibs = find_crate_artifacts(&bwob_profile, "lib_b", "rlib");
+    let lib_b_rmetas = find_crate_artifacts(&bwob_profile, "lib_b", "rmeta");
+    assert!(!lib_b_rlibs.is_empty() && !lib_b_rmetas.is_empty());
+    for p in lib_b_rlibs.iter().chain(lib_b_rmetas.iter()) {
+        assert_is_stub(p);
+    }
+
+    env.shutdown_daemon().await;
+    worker.shutdown().await;
 }

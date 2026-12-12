@@ -568,6 +568,31 @@ fn should_allow_speculative_hedge(
         && !any_direct_extern_stub
 }
 
+/// Returns whether remote execution should omit stub-eligible output blobs (`.rlib`/`.rmeta`),
+/// returning `false` when BwoB is disabled, for non-proc-macro remote links, or when `crate_name`
+/// matches an entry in `bwob_hydrate_crates`.
+fn should_omit_output_blobs(
+    bwob_enabled: bool,
+    is_remote_link: bool,
+    is_proc_macro_crate: bool,
+    crate_name: Option<&str>,
+    bwob_hydrate_crates: &[String],
+) -> bool {
+    if !bwob_enabled || (is_remote_link && !is_proc_macro_crate) {
+        return false;
+    }
+    if let Some(name) = crate_name {
+        let norm = name.trim().replace('-', "_");
+        if bwob_hydrate_crates
+            .iter()
+            .any(|entry| entry.trim().replace('-', "_") == norm)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 pub async fn run_wrap_with_env(
     config: &Config,
     rustc_path: &Path,
@@ -2110,11 +2135,13 @@ async fn run_wrap_traced(
         .collect();
 
     let is_proc_macro_crate = classified.is_proc_macro_crate;
-    let omit_output_blobs = if is_remote_link && !is_proc_macro_crate {
-        false
-    } else {
-        bwob_enabled
-    };
+    let omit_output_blobs = should_omit_output_blobs(
+        bwob_enabled,
+        is_remote_link,
+        is_proc_macro_crate,
+        classified.crate_name.as_deref(),
+        &config.client.bwob_hydrate_crates,
+    );
     let no_cache = should_set_no_cache_for_remote_link(
         is_remote_link,
         is_proc_macro_crate,
@@ -12079,5 +12106,83 @@ mod tests {
             ),
             ("foo".to_string(), "clippy".to_string())
         );
+    }
+
+    #[test]
+    fn should_omit_output_blobs_respects_bwob_hydrate_crates_normalization() {
+        let hydrate = vec!["goblin".to_string(), " my-crate ".to_string()];
+
+        // BwoB disabled -> always false.
+        assert!(!should_omit_output_blobs(
+            false,
+            false,
+            false,
+            Some("other"),
+            &hydrate
+        ));
+
+        // Non-proc-macro remote link -> always false.
+        assert!(!should_omit_output_blobs(
+            true,
+            true,
+            false,
+            Some("other"),
+            &hydrate
+        ));
+
+        // Proc-macro remote link still respects BwoB + hydrate opt-in.
+        assert!(should_omit_output_blobs(
+            true,
+            true,
+            true,
+            Some("other_macro"),
+            &hydrate
+        ));
+        assert!(!should_omit_output_blobs(
+            true,
+            true,
+            true,
+            Some("my_crate"),
+            &hydrate
+        ));
+
+        // Exact and hyphen/whitespace-normalized matches hydrate (omit = false).
+        assert!(!should_omit_output_blobs(
+            true,
+            false,
+            false,
+            Some("goblin"),
+            &hydrate
+        ));
+        assert!(!should_omit_output_blobs(
+            true,
+            false,
+            false,
+            Some("my_crate"),
+            &hydrate
+        ));
+        assert!(!should_omit_output_blobs(
+            true,
+            false,
+            false,
+            Some("my-crate"),
+            &hydrate
+        ));
+
+        // Non-matching or missing crate name omits output blobs when BwoB is enabled.
+        assert!(should_omit_output_blobs(
+            true,
+            false,
+            false,
+            Some("other_crate"),
+            &hydrate
+        ));
+        assert!(should_omit_output_blobs(
+            true,
+            false,
+            false,
+            None,
+            &hydrate
+        ));
     }
 }
