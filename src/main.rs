@@ -478,6 +478,7 @@ fn run() -> anyhow::Result<i32> {
                         manifest,
                         profiles,
                         toolchain,
+                        target,
                         batch_size,
                         coordinator,
                         tls_ca_cert,
@@ -499,6 +500,7 @@ fn run() -> anyhow::Result<i32> {
                             &manifest,
                             &profiles,
                             toolchain.as_deref(),
+                            target.as_deref(),
                             batch_size,
                             dry_run,
                         ))?;
