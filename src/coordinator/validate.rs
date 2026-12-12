@@ -187,7 +187,7 @@ pub fn validate_execute_request_args_and_env(req: &ExecuteRequest) -> Result<(),
         return Err(format!("invalid target_triple: {:?}", req.target_triple));
     }
 
-    validate_normalized_args(&req.normalized_args, link_mode)?;
+    validate_normalized_args(&req.normalized_args, link_mode, &req.target_triple)?;
     validate_normalized_env(&req.normalized_env)?;
     Ok(())
 }
@@ -442,7 +442,195 @@ fn validate_link_arg_token(tok: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_codegen_value(val: &str, link_mode: LinkMode) -> Result<(), String> {
+/// Pending state for two-token Darwin linker flags (e.g. `-framework <name>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PendingDarwinLinkArg {
+    #[default]
+    None,
+    FrameworkName,
+    RpathValue,
+    UndefinedMode,
+}
+
+/// Stateful validator for Darwin `-C link-arg` / `-C link-args` tokens.
+#[derive(Debug, Clone, Default)]
+pub struct DarwinLinkArgValidator {
+    pending: PendingDarwinLinkArg,
+}
+
+fn is_valid_darwin_ident(ident: &str) -> bool {
+    let bytes = ident.as_bytes();
+    if bytes.is_empty() || bytes.len() > 128 {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_alphanumeric() || matches!(first, b'_' | b'+')) {
+        return false;
+    }
+    if ident.contains("..") {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'+' | b'-'))
+}
+
+fn is_valid_darwin_rpath_value(val: &str) -> bool {
+    if val.is_empty()
+        || val.len() > 512
+        || val.chars().any(|c| c.is_whitespace() || c.is_control())
+        || val.contains('\\')
+    {
+        return false;
+    }
+    if matches!(val, "@rpath" | "@loader_path" | "@executable_path") {
+        return true;
+    }
+    let Some(rest) = val
+        .strip_prefix("@rpath/")
+        .or_else(|| val.strip_prefix("@loader_path/"))
+        .or_else(|| val.strip_prefix("@executable_path/"))
+    else {
+        return false;
+    };
+    if rest.is_empty() {
+        return false;
+    }
+    rest.split('/').all(|seg| {
+        !seg.is_empty()
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'+' | b'-'))
+    })
+}
+
+impl DarwinLinkArgValidator {
+    /// Returns `true` when no paired flag value is currently expected.
+    pub fn is_idle(&self) -> bool {
+        self.pending == PendingDarwinLinkArg::None
+    }
+
+    /// Validates and advances state for one Darwin `-C link-arg` / `-C link-args` token.
+    pub fn push_token(&mut self, tok: &str) -> Result<(), String> {
+        if tok.is_empty()
+            || tok.chars().any(|c| c.is_whitespace() || c.is_control())
+            || tok.contains('\\')
+        {
+            return Err(format!("disallowed Darwin link-arg token: {tok:?}"));
+        }
+
+        if self.pending == PendingDarwinLinkArg::None
+            && let Some(rest) = tok.strip_prefix("-Wl,")
+        {
+            if rest.is_empty() {
+                return Err("empty -Wl, Darwin link-arg token".to_string());
+            }
+            for sub in rest.split(',') {
+                if sub.is_empty() {
+                    return Err(format!("empty -Wl, subtoken in {tok:?}"));
+                }
+                self.push_single_darwin_subtoken(sub)?;
+            }
+            if self.pending != PendingDarwinLinkArg::None {
+                return Err(format!(
+                    "dangling Darwin link-arg flag inside -Wl, token: {tok:?}"
+                ));
+            }
+            return Ok(());
+        }
+
+        self.push_single_darwin_subtoken(tok)
+    }
+
+    fn push_single_darwin_subtoken(&mut self, sub: &str) -> Result<(), String> {
+        match std::mem::take(&mut self.pending) {
+            PendingDarwinLinkArg::FrameworkName => {
+                if !is_valid_darwin_ident(sub) {
+                    return Err(format!("invalid Darwin framework name: {sub:?}"));
+                }
+                Ok(())
+            }
+            PendingDarwinLinkArg::RpathValue => {
+                if !is_valid_darwin_rpath_value(sub) {
+                    return Err(format!("invalid Darwin -rpath value: {sub:?}"));
+                }
+                Ok(())
+            }
+            PendingDarwinLinkArg::UndefinedMode => {
+                if sub != "dynamic_lookup" {
+                    return Err(format!("disallowed Darwin -undefined mode: {sub:?}"));
+                }
+                Ok(())
+            }
+            PendingDarwinLinkArg::None => {
+                if sub.starts_with('@')
+                    || sub.contains('@')
+                    || sub.contains('/')
+                    || sub.contains('\\')
+                    || sub.contains("..")
+                {
+                    return Err(format!("disallowed Darwin link-arg token: {sub:?}"));
+                }
+                if matches!(
+                    sub,
+                    "-syslibroot"
+                        | "-F"
+                        | "-exported_symbols_list"
+                        | "-reexported_symbols_list"
+                        | "-order_file"
+                        | "-sectcreate"
+                        | "-filelist"
+                        | "-dylib"
+                        | "-install_name"
+                ) || sub.starts_with("-F")
+                {
+                    return Err(format!("forbidden Darwin link-arg flag: {sub:?}"));
+                }
+                match sub {
+                    "-framework" | "-weak_framework" => {
+                        self.pending = PendingDarwinLinkArg::FrameworkName;
+                        Ok(())
+                    }
+                    "-rpath" => {
+                        self.pending = PendingDarwinLinkArg::RpathValue;
+                        Ok(())
+                    }
+                    "-undefined" => {
+                        self.pending = PendingDarwinLinkArg::UndefinedMode;
+                        Ok(())
+                    }
+                    "-dead_strip" | "-ObjC" | "-all_load" | "-no_deduplicate" | "-pie" | "-s"
+                    | "-S" => Ok(()),
+                    _ if sub.starts_with("-l") && sub.len() > 2 => {
+                        if !is_valid_darwin_ident(&sub[2..]) {
+                            return Err(format!("invalid Darwin -l library identifier: {sub:?}"));
+                        }
+                        Ok(())
+                    }
+                    _ => Err(format!("disallowed Darwin link-arg token: {sub:?}")),
+                }
+            }
+        }
+    }
+
+    /// Verifies that no paired Darwin linker flag was left without its value.
+    pub fn finish(&self) -> Result<(), String> {
+        if self.pending != PendingDarwinLinkArg::None {
+            return Err(format!(
+                "dangling Darwin link-arg flag: {:?}",
+                self.pending
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn validate_codegen_value(
+    val: &str,
+    link_mode: LinkMode,
+    is_darwin: bool,
+    darwin_link_arg_state: &mut DarwinLinkArgValidator,
+) -> Result<(), String> {
     if val.is_empty() || val.starts_with('=') {
         return Err(format!("invalid -C/--codegen value: {val:?}"));
     }
@@ -498,13 +686,22 @@ fn validate_codegen_value(val: &str, link_mode: LinkMode) -> Result<(), String> 
                     "-C {key} is not allowed when link_mode is LINK_MODE_NONE"
                 ));
             }
+            let use_darwin_validator = is_darwin && link_mode == LinkMode::ClientVirtualSysroot;
             if key == "link-arg" {
-                validate_link_arg_token(rhs)?;
+                if use_darwin_validator {
+                    darwin_link_arg_state.push_token(rhs)?;
+                } else {
+                    validate_link_arg_token(rhs)?;
+                }
             } else {
                 let mut count = 0usize;
                 for tok in rhs.split_ascii_whitespace() {
                     count += 1;
-                    validate_link_arg_token(tok)?;
+                    if use_darwin_validator {
+                        darwin_link_arg_state.push_token(tok)?;
+                    } else {
+                        validate_link_arg_token(tok)?;
+                    }
                 }
                 if count == 0 {
                     return Err("empty -C link-args value".to_string());
@@ -533,12 +730,14 @@ fn validate_z_flag(val: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_l_search_path(val: &str) -> Result<(), String> {
+fn validate_l_search_path(val: &str, link_mode: LinkMode, is_darwin: bool) -> Result<(), String> {
     if val.is_empty() {
         return Err("empty -L value".to_string());
     }
     let path = if let Some((kind, p)) = val.split_once('=') {
-        if !matches!(kind, "dependency" | "crate" | "native" | "all") {
+        let kind_allowed = matches!(kind, "dependency" | "crate" | "native" | "all")
+            || (kind == "framework" && is_darwin && link_mode == LinkMode::ClientVirtualSysroot);
+        if !kind_allowed {
             return Err(format!("forbidden -L kind prefix: {kind:?}"));
         }
         p
@@ -570,7 +769,7 @@ fn validate_link_lib_name_part(name_rename: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_link_lib(val: &str, link_mode: LinkMode) -> Result<(), String> {
+fn validate_link_lib(val: &str, link_mode: LinkMode, is_darwin: bool) -> Result<(), String> {
     if val.is_empty() {
         return Err("empty -l value".to_string());
     }
@@ -589,7 +788,9 @@ fn validate_link_lib(val: &str, link_mode: LinkMode) -> Result<(), String> {
             None => (kind_mods, None),
         };
         let kind_allowed = matches!(kind, "static" | "dylib")
-            || (kind == "framework" && link_mode == LinkMode::None);
+            || (kind == "framework"
+                && (link_mode == LinkMode::None
+                    || (is_darwin && link_mode == LinkMode::ClientVirtualSysroot)));
         if !kind_allowed {
             return Err(format!("unsupported -l library kind: {kind:?}"));
         }
@@ -672,7 +873,11 @@ fn validate_positional_arg(arg: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_normalized_args(args: &[String], link_mode: LinkMode) -> Result<(), String> {
+fn validate_normalized_args(
+    args: &[String],
+    link_mode: LinkMode,
+    target_triple: &str,
+) -> Result<(), String> {
     for arg in args {
         if has_forbidden_control_chars(arg) {
             return Err("argument contains forbidden NUL/CR/LF".to_string());
@@ -682,6 +887,8 @@ fn validate_normalized_args(args: &[String], link_mode: LinkMode) -> Result<(), 
         }
     }
 
+    let is_darwin = crate::worker::toolchain::is_darwin_target(target_triple);
+    let mut darwin_link_arg_state = DarwinLinkArgValidator::default();
     let mut after_double_dash = false;
     let mut i = 0usize;
     while i < args.len() {
@@ -713,7 +920,7 @@ fn validate_normalized_args(args: &[String], link_mode: LinkMode) -> Result<(), 
             .or_else(|| take_long_flag_val(args, i, "--codegen"))
         {
             let (val, step) = res?;
-            validate_codegen_value(val, link_mode)?;
+            validate_codegen_value(val, link_mode, is_darwin, &mut darwin_link_arg_state)?;
             i += step;
             continue;
         }
@@ -729,7 +936,7 @@ fn validate_normalized_args(args: &[String], link_mode: LinkMode) -> Result<(), 
         // -L
         if let Some(res) = take_short_flag_val(args, i, "-L") {
             let (val, step) = res?;
-            validate_l_search_path(val)?;
+            validate_l_search_path(val, link_mode, is_darwin)?;
             i += step;
             continue;
         }
@@ -737,7 +944,7 @@ fn validate_normalized_args(args: &[String], link_mode: LinkMode) -> Result<(), 
         // -l
         if let Some(res) = take_short_flag_val(args, i, "-l") {
             let (val, step) = res?;
-            validate_link_lib(val, link_mode)?;
+            validate_link_lib(val, link_mode, is_darwin)?;
             i += step;
             continue;
         }
@@ -877,6 +1084,10 @@ fn validate_normalized_args(args: &[String], link_mode: LinkMode) -> Result<(), 
         }
 
         return Err(format!("disallowed compiler argument: {arg:?}"));
+    }
+
+    if is_darwin && link_mode == LinkMode::ClientVirtualSysroot {
+        darwin_link_arg_state.finish()?;
     }
 
     Ok(())
@@ -1398,5 +1609,223 @@ mod tests {
                 "expected env validation rejection for {bad_env_val:?}"
             );
         }
+    }
+
+    fn darwin_req_with_args(args: &[&str], link_mode: LinkMode) -> ExecuteRequest {
+        let mut req = req_with_args(args, link_mode);
+        req.target_triple = "aarch64-apple-darwin".to_string();
+        req
+    }
+
+    #[test]
+    fn validate_darwin_client_virtual_sysroot_allows_frameworks_rpath_and_stateful_link_args() {
+        let valid_cases: &[&[&str]] = &[
+            &[
+                "--crate-name",
+                "mac_app",
+                "--crate-type",
+                "bin",
+                "--out-dir",
+                "/__shardc__/emit",
+                "-L",
+                "framework=/__shardc__/sysroot/ext/frameworks/0",
+                "-Lframework=/__shardc__/native/0",
+                "-l",
+                "framework=Security",
+                "-l",
+                "framework=CoreFoundation",
+                "-C",
+                "link-arg=-framework",
+                "-C",
+                "link-arg=Security",
+                "-C",
+                "link-arg=-weak_framework",
+                "-C",
+                "link-arg=Metal",
+                "-C",
+                "link-arg=-rpath",
+                "-C",
+                "link-arg=@rpath",
+                "-C",
+                "link-arg=-rpath",
+                "-C",
+                "link-arg=@loader_path/../lib",
+                "-C",
+                "link-arg=-rpath",
+                "-C",
+                "link-arg=@executable_path/../Frameworks",
+                "-C",
+                "link-arg=-undefined",
+                "-C",
+                "link-arg=dynamic_lookup",
+                "-C",
+                "link-arg=-dead_strip",
+                "-C",
+                "link-arg=-ObjC",
+                "-C",
+                "link-arg=-all_load",
+                "-C",
+                "link-arg=-no_deduplicate",
+                "-C",
+                "link-arg=-pie",
+                "-C",
+                "link-arg=-s",
+                "-C",
+                "link-arg=-S",
+                "-C",
+                "link-arg=-lc++",
+                "-C",
+                "link-arg=-lSystem.B",
+                "/__shardc__/src/main.rs",
+            ],
+            &[
+                "--crate-name",
+                "mac_app2",
+                "--crate-type",
+                "bin",
+                "--out-dir",
+                "/__shardc__/emit",
+                "-C",
+                "link-args=-framework AppKit -weak_framework CoreAudio -rpath @loader_path/../Frameworks -undefined dynamic_lookup -dead_strip -ObjC -lobjc",
+                "-C",
+                "link-arg=-Wl,-dead_strip",
+                "-C",
+                "link-arg=-Wl,-framework,Foundation,-lc++,-s",
+                "-C",
+                "link-arg=-Wl,-weak_framework,QuartzCore",
+                "-C",
+                "link-arg=-Wl,-rpath,@loader_path/../lib",
+                "-C",
+                "link-arg=-Wl,-undefined,dynamic_lookup",
+                "--codegen=link-arg=-pie",
+                "-Clink-args=-S -all_load",
+                "/__shardc__/src/main.rs",
+            ],
+        ];
+
+        for args in valid_cases {
+            let req = darwin_req_with_args(args, LinkMode::ClientVirtualSysroot);
+            assert_eq!(
+                validate_execute_request_args_and_env(&req),
+                Ok(()),
+                "expected Darwin ClientVirtualSysroot acceptance for {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_darwin_client_virtual_sysroot_rejects_forbidden_flags_raw_at_and_dangling_pairs() {
+        let too_long_rpath = format!("@rpath/{}", "a".repeat(512));
+        let too_long_ident = "A".repeat(129);
+        let bad_cases: &[(&[&str], LinkMode)] = &[
+            // Forbidden Darwin flags from §3.2 #4
+            (&["-C", "link-arg=-syslibroot", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-C", "link-arg=-F", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-C", "link-arg=-F/System/Library/Frameworks", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-C", "link-arg=-exported_symbols_list", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-C", "link-arg=-reexported_symbols_list", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-C", "link-arg=-order_file", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-C", "link-arg=-sectcreate", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-C", "link-arg=-filelist", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-C", "link-arg=-dylib", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-C", "link-arg=-install_name", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            // Raw @ tokens (response file injection) and host paths / .. / \
+            (&["-C", "link-arg=@rpath/libfoo.dylib", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-C", "link-arg=@loader_path/../lib", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-C", "link-arg=@executable_path/foo", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-C", "link-arg=@evil.rsp", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-C", "link-arg=/usr/lib/libSystem.tbd", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-C", "link-arg=../evil", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-C", "link-arg=foo\\bar", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-C", "link-arg=-Wl,-rpath,/usr/lib", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            // Invalid -rpath values
+            (&["-C", "link-arg=-rpath", "-C", "link-arg=@rpath/", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-C", "link-arg=-rpath", "-C", "link-arg=@rpath//lib", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-C", "link-arg=-rpath", "-C", "link-arg=@loader_path/@rpath/x", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-C", "link-arg=-rpath", "-C", "link-arg=@other/lib", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-C", "link-arg=-rpath", "-C", "link-arg=/opt/homebrew/lib", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-C", "link-arg=-rpath", "-C", "link-arg=relative/lib", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-C", "link-arg=-rpath", "-C", &format!("link-arg={too_long_rpath}"), "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            // Invalid -undefined values
+            (&["-C", "link-arg=-undefined", "-C", "link-arg=suppress", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-C", "link-arg=-undefined", "-C", "link-arg=error", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            // Invalid -framework / -weak_framework / -l<ident>
+            (&["-C", "link-arg=-framework", "-C", "link-arg=../Evil", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-C", "link-arg=-framework", "-C", "link-arg=-Evil", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-C", "link-arg=-framework", "-C", "link-arg=Foo/Bar", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-C", "link-arg=-framework", "-C", "link-arg=Foo:Bar", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-C", "link-arg=-framework", "-C", "link-arg=Foo=Bar", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-C", "link-arg=-weak_framework", "-C", "link-arg=.hidden", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-C", "link-arg=-framework", "-C", &format!("link-arg={too_long_ident}"), "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-C", "link-arg=-l", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-C", "link-arg=-l:libfoo.dylib", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-C", "link-arg=-lfoo=bar", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-C", "link-arg=-l../evil", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-C", "link-arg=-l-bad", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-C", "link-arg=-lfoo..bar", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            // Invalid -Wl, forms and GNU-only flags on Darwin
+            (&["-C", "link-arg=-Wl,", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-C", "link-arg=-Wl,-dead_strip,", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-C", "link-arg=-Wl,-framework", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-C", "link-arg=-Wl,-rpath", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-C", "link-arg=-Wl,-undefined", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-C", "link-arg=-Wl,-z,relro", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            // Dangling pairs across tokens
+            (&["-C", "link-arg=-framework", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-C", "link-arg=-weak_framework", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-C", "link-arg=-rpath", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-C", "link-arg=-undefined", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-C", "link-args=-dead_strip -rpath", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            // Empty link-arg / link-args
+            (&["-C", "link-arg=", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-C", "link-args=   ", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            // -L framework outside canonical root
+            (&["-L", "framework=/System/Library/Frameworks", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-L", "framework=/__shardc__/../evil", "src/main.rs"], LinkMode::ClientVirtualSysroot),
+            // Non-ClientVirtualSysroot modes on Darwin still reject Darwin-only extensions
+            (&["-L", "framework=/__shardc__/sysroot/ext", "src/main.rs"], LinkMode::WorkerNativeLibc),
+            (&["-l", "framework=Security", "src/main.rs"], LinkMode::WorkerNativeLibc),
+            (&["-C", "link-arg=-framework", "-C", "link-arg=Security", "src/main.rs"], LinkMode::WorkerNativeLibc),
+        ];
+
+        for (args, mode) in bad_cases {
+            let req = darwin_req_with_args(args, *mode);
+            assert!(
+                validate_execute_request_args_and_env(&req).is_err(),
+                "expected Darwin rejection for args={args:?} mode={mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_linux_client_virtual_sysroot_still_rejects_darwin_flags_and_frameworks() {
+        let bad_linux_cases: &[&[&str]] = &[
+            &["-L", "framework=/__shardc__/sysroot/ext", "src/main.rs"],
+            &["-l", "framework=Security", "src/main.rs"],
+            &["-C", "link-arg=-framework", "-C", "link-arg=Security", "src/main.rs"],
+            &["-C", "link-arg=-dead_strip", "src/main.rs"],
+            &["-C", "link-arg=-ObjC", "src/main.rs"],
+            &["-C", "link-arg=-Wl,-rpath,@loader_path/../lib", "src/main.rs"],
+        ];
+
+        for args in bad_linux_cases {
+            let req = req_with_args(args, LinkMode::ClientVirtualSysroot);
+            assert!(
+                validate_execute_request_args_and_env(&req).is_err(),
+                "expected Linux ClientVirtualSysroot rejection for {args:?}"
+            );
+        }
+
+        let ok_linux = req_with_args(
+            &[
+                "-C",
+                "link-arg=-Wl,-z,relro",
+                "-C",
+                "link-arg=-rdynamic",
+                "src/main.rs",
+            ],
+            LinkMode::ClientVirtualSysroot,
+        );
+        assert_eq!(validate_execute_request_args_and_env(&ok_linux), Ok(()));
     }
 }

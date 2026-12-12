@@ -2,6 +2,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use crate::client::dag::{NativeLibKind, NativeLibSpec, is_standard_os_runtime_lib};
+use crate::coordinator::validate::{DarwinLinkArgValidator, is_allowed_link_arg_token};
 use crate::proto::CANONICAL_PREFIX;
 
 const MAX_RESPONSE_FILE_DEPTH: usize = 16;
@@ -328,6 +329,33 @@ fn parse_link_lib_value(val: &str) -> ParsedLinkLib {
     }
 }
 
+fn extract_target_triple_pass1(args: &[String]) -> Option<String> {
+    let mut target_triple = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            break;
+        }
+        if let Some(res) = take_eq_or_next(args, i, "--target") {
+            match res {
+                Ok((val, two)) => {
+                    target_triple = Some(val.to_string());
+                    i += if two { 2 } else { 1 };
+                }
+                Err(_) => break,
+            }
+            continue;
+        }
+        if is_two_arg_value_flag(arg) {
+            i += if i + 1 < args.len() { 2 } else { 1 };
+        } else {
+            i += 1;
+        }
+    }
+    target_triple
+}
+
 fn extract_dag_context(args: &[String], cwd: &Path) -> (DagLocalContext, Option<PathBuf>) {
     let mut is_proc_macro_crate = false;
     let mut json_artifacts_requested = false;
@@ -534,7 +562,7 @@ fn is_linker_only_codegen_val(val: &str) -> bool {
 }
 
 fn is_unsafe_link_arg_token(tok: &str) -> bool {
-    tok == "-static-libgcc" || !crate::coordinator::validate::is_allowed_link_arg_token(tok)
+    tok == "-static-libgcc" || !is_allowed_link_arg_token(tok)
 }
 
 fn check_link_arg_token(tok: &str) -> bool {
@@ -558,7 +586,10 @@ enum RemoteLinkCodegenAction {
     Disqualify,
 }
 
-fn classify_remote_link_codegen_val(val: &str) -> RemoteLinkCodegenAction {
+fn classify_remote_link_codegen_val(
+    val: &str,
+    mut darwin_link_arg_validator: Option<&mut DarwinLinkArgValidator>,
+) -> RemoteLinkCodegenAction {
     let (raw_key, opt_val) = match val.split_once('=') {
         Some((k, v)) => (k, Some(v)),
         None => (val, None),
@@ -579,12 +610,28 @@ fn classify_remote_link_codegen_val(val: &str) -> RemoteLinkCodegenAction {
                 RemoteLinkCodegenAction::Keep
             }
         }
-        "link-arg" => match opt_val {
-            None => RemoteLinkCodegenAction::Disqualify,
-            Some(v) if is_strippable_fuse_ld_token(v) => RemoteLinkCodegenAction::StripWhole,
-            Some(v) if check_link_arg_token(v) => RemoteLinkCodegenAction::Keep,
-            Some(_) => RemoteLinkCodegenAction::Disqualify,
-        },
+        "link-arg" => {
+            let Some(v) = opt_val else {
+                return RemoteLinkCodegenAction::Disqualify;
+            };
+            if let Some(validator) = darwin_link_arg_validator.as_deref_mut() {
+                if v.is_empty() {
+                    RemoteLinkCodegenAction::Disqualify
+                } else if validator.is_idle() && is_strippable_fuse_ld_token(v) {
+                    RemoteLinkCodegenAction::StripWhole
+                } else if validator.push_token(v).is_ok() {
+                    RemoteLinkCodegenAction::Keep
+                } else {
+                    RemoteLinkCodegenAction::Disqualify
+                }
+            } else if is_strippable_fuse_ld_token(v) {
+                RemoteLinkCodegenAction::StripWhole
+            } else if check_link_arg_token(v) {
+                RemoteLinkCodegenAction::Keep
+            } else {
+                RemoteLinkCodegenAction::Disqualify
+            }
+        }
         "link-args" => {
             let Some(v) = opt_val else {
                 return RemoteLinkCodegenAction::Disqualify;
@@ -593,13 +640,25 @@ fn classify_remote_link_codegen_val(val: &str) -> RemoteLinkCodegenAction {
             let mut kept = Vec::new();
             for tok in v.split_ascii_whitespace() {
                 total += 1;
-                if is_strippable_fuse_ld_token(tok) {
-                    continue;
-                }
-                if !check_link_arg_token(tok) {
-                    return RemoteLinkCodegenAction::Disqualify;
+                if let Some(validator) = darwin_link_arg_validator.as_deref_mut() {
+                    if validator.is_idle() && is_strippable_fuse_ld_token(tok) {
+                        continue;
+                    }
+                    if validator.push_token(tok).is_err() {
+                        return RemoteLinkCodegenAction::Disqualify;
+                    }
+                } else {
+                    if is_strippable_fuse_ld_token(tok) {
+                        continue;
+                    }
+                    if !check_link_arg_token(tok) {
+                        return RemoteLinkCodegenAction::Disqualify;
+                    }
                 }
                 kept.push(tok);
+            }
+            if darwin_link_arg_validator.is_some() && total == 0 {
+                return RemoteLinkCodegenAction::Disqualify;
             }
             if kept.len() == total {
                 RemoteLinkCodegenAction::Keep
@@ -613,6 +672,7 @@ fn classify_remote_link_codegen_val(val: &str) -> RemoteLinkCodegenAction {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_remote_link_codegen_action(
     val: &str,
     base_idx: usize,
@@ -621,8 +681,9 @@ fn apply_remote_link_codegen_action(
     remote_link_disqualified: &mut bool,
     remote_link_strip_indices: &mut Vec<usize>,
     remote_link_value_replacements: &mut Vec<(usize, String)>,
+    darwin_link_arg_validator: Option<&mut DarwinLinkArgValidator>,
 ) {
-    match classify_remote_link_codegen_val(val) {
+    match classify_remote_link_codegen_val(val, darwin_link_arg_validator) {
         RemoteLinkCodegenAction::Keep => {}
         RemoteLinkCodegenAction::StripWhole => {
             remote_link_strip_indices.push(base_idx);
@@ -800,6 +861,26 @@ pub fn classify_rustc_args(
     cargo_target_dir_env: Option<&Path>,
     exclude_crates: &[String],
 ) -> Classification {
+    classify_rustc_args_for_host(
+        args,
+        cwd,
+        manifest_dir,
+        out_dir_env,
+        cargo_target_dir_env,
+        exclude_crates,
+        None,
+    )
+}
+
+pub fn classify_rustc_args_for_host(
+    args: &[String],
+    cwd: &Path,
+    manifest_dir: Option<&Path>,
+    out_dir_env: Option<&Path>,
+    cargo_target_dir_env: Option<&Path>,
+    exclude_crates: &[String],
+    default_target_triple: Option<&str>,
+) -> Classification {
     let manifest_dir_norm = manifest_dir.map(|p| lexical_normalize(&cwd.join(p)));
     let out_dir_env_norm = out_dir_env.map(|p| lexical_normalize(&cwd.join(p)));
     let cargo_target_dir_norm = cargo_target_dir_env.map(|p| lexical_normalize(&cwd.join(p)));
@@ -815,6 +896,12 @@ pub fn classify_rustc_args(
     };
 
     let (dag_ctx, explicit_out_dir) = extract_dag_context(&expanded, cwd);
+    let pre_target_triple = extract_target_triple_pass1(&expanded);
+    let effective_target = pre_target_triple
+        .as_deref()
+        .or(default_target_triple)
+        .unwrap_or("");
+    let is_darwin = crate::worker::toolchain::is_darwin_target(effective_target);
     let derived_target_root = explicit_out_dir
         .as_deref()
         .and_then(Path::parent)
@@ -862,6 +949,7 @@ pub fn classify_rustc_args(
     let mut pending_static_libs: Vec<(String, bool)> = Vec::new();
     let mut remote_link_static_libs: Vec<(String, bool)> = Vec::new();
     let mut remote_link_disqualified = false;
+    let mut darwin_link_arg_validator = DarwinLinkArgValidator::default();
     let mut remote_link_strip_indices: Vec<usize> = Vec::new();
     let mut remote_link_value_replacements: Vec<(usize, String)> = Vec::new();
     let mut linker_only_indices: Vec<usize> = Vec::new();
@@ -1098,6 +1186,7 @@ pub fn classify_rustc_args(
                 &mut remote_link_disqualified,
                 &mut remote_link_strip_indices,
                 &mut remote_link_value_replacements,
+                is_darwin.then_some(&mut darwin_link_arg_validator),
             );
             if is_linker_only_codegen_val(val) {
                 linker_only_indices.push(normalized_args.len());
@@ -1130,6 +1219,7 @@ pub fn classify_rustc_args(
                 &mut remote_link_disqualified,
                 &mut remote_link_strip_indices,
                 &mut remote_link_value_replacements,
+                is_darwin.then_some(&mut darwin_link_arg_validator),
             );
             if is_linker_only_codegen_val(val) {
                 linker_only_indices.push(normalized_args.len());
@@ -1159,6 +1249,7 @@ pub fn classify_rustc_args(
                 &mut remote_link_disqualified,
                 &mut remote_link_strip_indices,
                 &mut remote_link_value_replacements,
+                is_darwin.then_some(&mut darwin_link_arg_validator),
             );
             if is_linker_only_codegen_val(val) {
                 linker_only_indices.push(normalized_args.len());
@@ -1546,6 +1637,10 @@ pub fn classify_rustc_args(
         input_rs_arg_idx = Some(normalized_args.len());
         normalized_args.push(arg.clone());
         i += 1;
+    }
+
+    if is_darwin && darwin_link_arg_validator.finish().is_err() {
+        remote_link_disqualified = true;
     }
 
     // Pass 3: Post-loop validation & emit/crate-type rules.
@@ -4015,6 +4110,250 @@ mod tests {
                 }
             }
             other => panic!("expected RemoteLinkable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn classify_darwin_stateful_link_args_matches_coordinator_validator() {
+        use crate::coordinator::validate::validate_execute_request_args_and_env;
+        use crate::proto::{ExecuteRequest, LinkMode};
+
+        let dir = TempDir::new().unwrap();
+        let cwd = dir.path();
+        fs::create_dir_all(cwd.join("src")).unwrap();
+        fs::write(cwd.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+        let validate_remote = |remote: &ClassifiedRemote, fallback_target: &str| {
+            let req = ExecuteRequest {
+                protocol_version: 1,
+                rustc_release: "1.88.0".to_string(),
+                rustc_commit_hash: "0123456789abcdef".to_string(),
+                host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                target_triple: remote
+                    .target_triple
+                    .clone()
+                    .unwrap_or_else(|| fallback_target.to_string()),
+                llvm_version: "20.1.0".to_string(),
+                normalized_args: remote.normalized_args.clone(),
+                link_mode: LinkMode::ClientVirtualSysroot as i32,
+                ..Default::default()
+            };
+            assert_eq!(
+                validate_execute_request_args_and_env(&req),
+                Ok(()),
+                "coordinator validator rejected classified args: {:?}",
+                remote.normalized_args
+            );
+        };
+
+        // 1. --target placed AFTER -C link-arg flags (order-independent Pass 1),
+        //    paired two-token flags, -Wl,... form, -C link-args with strippable -fuse-ld=lld,
+        //    and --cfg --target spoofing attempt.
+        let darwin_ordered_after = s(&[
+            "--crate-name",
+            "mac_app",
+            "--crate-type",
+            "bin",
+            "--cfg",
+            "--target",
+            "-C",
+            "link-arg=-framework",
+            "-C",
+            "link-arg=Security",
+            "-C",
+            "link-args=-fuse-ld=lld -rpath @loader_path/../lib -dead_strip",
+            "-C",
+            "link-arg=-Wl,-undefined,dynamic_lookup,-weak_framework,Metal",
+            "--target",
+            "aarch64-apple-darwin",
+            "src/main.rs",
+        ]);
+        match classify_rustc_args(&darwin_ordered_after, cwd, Some(cwd), None, None, &[]) {
+            Classification::RemoteLinkable { remote, .. } => {
+                assert_eq!(remote.target_triple.as_deref(), Some("aarch64-apple-darwin"));
+                assert!(
+                    !remote
+                        .normalized_args
+                        .iter()
+                        .any(|a| a.contains("-fuse-ld=lld")),
+                    "expected idle -fuse-ld=lld stripped: {:?}",
+                    remote.normalized_args
+                );
+                validate_remote(&remote, "aarch64-apple-darwin");
+            }
+            other => panic!("expected RemoteLinkable for Darwin bin, got {other:?}"),
+        }
+
+        // 2. Native macOS host build omitting --target via classify_rustc_args_for_host.
+        let no_target_args = s(&[
+            "--crate-name",
+            "native_mac",
+            "--crate-type",
+            "bin",
+            "-C",
+            "link-arg=-framework",
+            "-C",
+            "link-arg=CoreFoundation",
+            "-C",
+            "link-arg=-rpath",
+            "-C",
+            "link-arg=@executable_path/../Frameworks",
+            "-C",
+            "link-arg=-ObjC",
+            "src/main.rs",
+        ]);
+        match classify_rustc_args_for_host(
+            &no_target_args,
+            cwd,
+            Some(cwd),
+            None,
+            None,
+            &[],
+            Some("aarch64-apple-darwin"),
+        ) {
+            Classification::RemoteLinkable { remote, .. } => {
+                assert_eq!(remote.target_triple, None);
+                validate_remote(&remote, "aarch64-apple-darwin");
+            }
+            other => panic!("expected RemoteLinkable for host Darwin default, got {other:?}"),
+        }
+
+        // Same args without default_target_triple (Linux default) must disqualify remote link.
+        let linux_default_res =
+            classify_rustc_args(&no_target_args, cwd, Some(cwd), None, None, &[]);
+        assert!(
+            matches!(linux_default_res, Classification::ShardableLocalLink(_)),
+            "expected Linux default to disqualify Darwin link args, got {linux_default_res:?}"
+        );
+
+        // Positional `-- --target aarch64-apple-darwin` and `--cfg --target` must NOT fool Pass 1.
+        assert_eq!(
+            extract_target_triple_pass1(&s(&[
+                "--cfg",
+                "--target",
+                "--",
+                "--target",
+                "aarch64-apple-darwin",
+            ])),
+            None
+        );
+        assert_eq!(
+            extract_target_triple_pass1(&s(&[
+                "--target",
+                "x86_64-unknown-linux-gnu",
+                "--target=aarch64-apple-darwin",
+                "--",
+                "--target",
+                "x86_64-unknown-linux-gnu",
+            ]))
+            .as_deref(),
+            Some("aarch64-apple-darwin")
+        );
+        let spoof_target_args = s(&[
+            "--crate-name",
+            "linux_app",
+            "--crate-type",
+            "bin",
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "-C",
+            "link-arg=-dead_strip",
+            "src/main.rs",
+        ]);
+        let linux_explicit_res =
+            classify_rustc_args(&spoof_target_args, cwd, Some(cwd), None, None, &[]);
+        assert!(
+            matches!(linux_explicit_res, Classification::ShardableLocalLink(_)),
+            "expected Linux target to disqualify -dead_strip, got {linux_explicit_res:?}"
+        );
+
+        // 3. Disqualified Darwin cases: dangling pair, -fuse-ld=lld in value slot,
+        //    raw @ token, forbidden flags, Linux -Wl,-z,relro, empty -C link-args.
+        let bad_darwin_cases: &[&[&str]] = &[
+            &[
+                "--crate-name",
+                "dangling",
+                "--crate-type",
+                "bin",
+                "--target",
+                "aarch64-apple-darwin",
+                "-C",
+                "link-arg=-framework",
+                "src/main.rs",
+            ],
+            &[
+                "--crate-name",
+                "fuse_ld_value",
+                "--crate-type",
+                "bin",
+                "--target",
+                "aarch64-apple-darwin",
+                "-C",
+                "link-args=-framework -fuse-ld=lld",
+                "src/main.rs",
+            ],
+            &[
+                "--crate-name",
+                "raw_at",
+                "--crate-type",
+                "bin",
+                "--target",
+                "aarch64-apple-darwin",
+                "-C",
+                "link-arg=@loader_path/../lib",
+                "src/main.rs",
+            ],
+            &[
+                "--crate-name",
+                "forbidden_sym",
+                "--crate-type",
+                "bin",
+                "--target",
+                "aarch64-apple-darwin",
+                "-C",
+                "link-arg=-exported_symbols_list",
+                "src/main.rs",
+            ],
+            &[
+                "--crate-name",
+                "forbidden_fw_dir",
+                "--crate-type",
+                "bin",
+                "--target",
+                "aarch64-apple-darwin",
+                "-C",
+                "link-arg=-F/opt/homebrew/Frameworks",
+                "src/main.rs",
+            ],
+            &[
+                "--crate-name",
+                "linux_wl_z",
+                "--crate-type",
+                "bin",
+                "--target",
+                "aarch64-apple-darwin",
+                "-C",
+                "link-arg=-Wl,-z,relro",
+                "src/main.rs",
+            ],
+            &[
+                "--crate-name",
+                "empty_link_args",
+                "--crate-type",
+                "bin",
+                "--target",
+                "aarch64-apple-darwin",
+                "-C",
+                "link-args=   ",
+                "src/main.rs",
+            ],
+        ];
+        for bad in bad_darwin_cases {
+            let res = classify_rustc_args(&s(bad), cwd, Some(cwd), None, None, &[]);
+            assert!(
+                matches!(res, Classification::ShardableLocalLink(_)),
+                "expected ShardableLocalLink disqualification for {bad:?}, got {res:?}"
+            );
         }
     }
 }
