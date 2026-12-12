@@ -467,6 +467,158 @@ pub fn extract_cargo_plus_toolchain(args: &[String]) -> Option<String> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedCargoCommand<'a> {
+    /// Index in `args` immediately before the subcommand token (after optional leading
+    /// `+<toolchain>` and all leading Cargo global options). If no subcommand is present,
+    /// equals the stopping index `i` (e.g. an unrecognized flag or `--`), or `args.len()`
+    /// if the end of `args` was reached.
+    pub inject_idx: usize,
+    /// First non-option subcommand token before `--`, if any.
+    pub subcommand: Option<&'a str>,
+    /// True iff `subcommand` is a built-in Cargo subcommand that accepts outer `--config`.
+    pub is_builtin_subcommand: bool,
+}
+
+fn is_builtin_cargo_subcommand(subcmd: &str) -> bool {
+    matches!(
+        subcmd,
+        "build"
+            | "b"
+            | "test"
+            | "t"
+            | "check"
+            | "c"
+            | "run"
+            | "r"
+            | "bench"
+            | "doc"
+            | "rustc"
+            | "rustdoc"
+            | "metadata"
+            | "clean"
+            | "fix"
+            | "fetch"
+            | "tree"
+            | "update"
+            | "verify-project"
+            | "package"
+            | "publish"
+            | "install"
+    )
+}
+
+/// Parses optional leading `+<toolchain>` and leading Cargo global options to find the
+/// subcommand token and the index where outer `--config` flags may be injected.
+pub fn parse_cargo_command(args: &[String]) -> ParsedCargoCommand<'_> {
+    let mut i = usize::from(extract_cargo_plus_toolchain(args).is_some());
+    while i < args.len() {
+        let a = args[i].as_str();
+        if matches!(
+            a,
+            "-v" | "-vv"
+                | "-vvv"
+                | "-q"
+                | "--verbose"
+                | "--quiet"
+                | "--frozen"
+                | "--locked"
+                | "--offline"
+        ) || (a.len() >= 2 && a.starts_with('-') && a[1..].bytes().all(|b| b == b'v'))
+        {
+            i += 1;
+            continue;
+        }
+        if a.starts_with("--color=")
+            || a.starts_with("--config=")
+            || (a.starts_with("-Z") && a.len() > 2)
+            || (a.starts_with("-C") && a.len() > 2)
+        {
+            i += 1;
+            continue;
+        }
+        if matches!(a, "--color" | "--config" | "-Z" | "-C") {
+            if args.get(i + 1).is_some_and(|v| v != "--") {
+                i += 2;
+                continue;
+            }
+            return ParsedCargoCommand {
+                inject_idx: i,
+                subcommand: None,
+                is_builtin_subcommand: false,
+            };
+        }
+        if a.starts_with('-') {
+            return ParsedCargoCommand {
+                inject_idx: i,
+                subcommand: None,
+                is_builtin_subcommand: false,
+            };
+        }
+        return ParsedCargoCommand {
+            inject_idx: i,
+            subcommand: Some(a),
+            is_builtin_subcommand: is_builtin_cargo_subcommand(a),
+        };
+    }
+    ParsedCargoCommand {
+        inject_idx: args.len(),
+        subcommand: None,
+        is_builtin_subcommand: false,
+    }
+}
+
+/// Extracts the last `<section>.<key>` string value from `--config ...` / `--config=...` flags
+/// in `args` before `--` (or before `limit_idx` when restricting to leading global flags).
+pub fn extract_cargo_config_string(
+    args: &[String],
+    limit_idx: usize,
+    section: &str,
+    key: &str,
+) -> Option<String> {
+    let slice = &args[..limit_idx.min(args.len())];
+    let mut found = None;
+    let mut i = 0;
+    while i < slice.len() {
+        let arg = slice[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        let val = if arg == "--config" {
+            match slice.get(i + 1).map(String::as_str) {
+                Some("--") | None => break,
+                Some(v) => {
+                    i += 2;
+                    v
+                }
+            }
+        } else if let Some(v) = arg.strip_prefix("--config=") {
+            i += 1;
+            v
+        } else {
+            i += 1;
+            continue;
+        };
+
+        if let Ok(table) = toml::from_str::<toml::Table>(val)
+            && let Some(s) = table
+                .get(section)
+                .and_then(|v| v.as_table())
+                .and_then(|t| t.get(key))
+                .and_then(|v| v.as_str())
+            && !s.is_empty()
+        {
+            found = Some(s.to_string());
+        }
+    }
+    found
+}
+
+/// Formats a TOML `--config` assignment `<section>.<key>="<escaped>"` using `toml::Value::String`.
+pub fn format_cargo_config_string_override(section: &str, key: &str, value: &str) -> String {
+    format!("{section}.{key}={}", toml::Value::String(value.to_string()))
+}
+
 /// Returns `true` for invocations that do not target a Cargo project where
 /// `CARGO_TARGET_DIR` should be left untouched:
 /// - empty `args`, OR
@@ -849,9 +1001,11 @@ pub async fn run_cargo(
         return Ok(exit_code_from_status(status));
     }
 
+    let parsed = parse_cargo_command(cargo_args);
+    let mut injected_configs: Vec<String> = Vec::new();
+
     let mut cmd = tokio::process::Command::new(&cargo_bin);
-    cmd.args(cargo_args)
-        .current_dir(cwd)
+    cmd.current_dir(cwd)
         .env(CARGO_SHIM_ACTIVE_ENV, "1")
         .env_remove("SHARDC_AUTH_TOKEN")
         .env_remove("SHARDC_BUILD_ID")
@@ -881,50 +1035,98 @@ pub async fn run_cargo(
     let mut effective_bwob_target_dir: Option<PathBuf> = None;
     let mut hydration_run_id: Option<String> = None;
 
-    if bwob_enabled {
-        if !is_non_project_cargo_invocation(cargo_args) {
-            let run_id = uuid::Uuid::new_v4().to_string();
-            cmd.env(HYDRATION_RUN_ID_ENV, &run_id);
-            hydration_run_id = Some(run_id);
+    if bwob_enabled && !is_non_project_cargo_invocation(cargo_args) {
+        let run_id = uuid::Uuid::new_v4().to_string();
+        cmd.env(HYDRATION_RUN_ID_ENV, &run_id);
+        hydration_run_id = Some(run_id);
 
-            if let Some(cli_target_dir) = extract_cargo_target_dir(cargo_args) {
-                effective_bwob_target_dir = Some(lexical_normalize(&cwd.join(cli_target_dir)));
-            } else if let Some(env_target_dir) =
-                std::env::var_os("CARGO_TARGET_DIR").filter(|s| !s.is_empty())
+        if let Some(cli_target_dir) = extract_cargo_target_dir(cargo_args) {
+            effective_bwob_target_dir = Some(lexical_normalize(&cwd.join(cli_target_dir)));
+        } else if let Some(cfg_td) =
+            extract_cargo_config_string(cargo_args, cargo_args.len(), "build", "target-dir")
+        {
+            effective_bwob_target_dir = Some(lexical_normalize(&cwd.join(Path::new(&cfg_td))));
+        } else if let Some(env_target_dir) =
+            std::env::var_os("CARGO_TARGET_DIR").filter(|s| !s.is_empty())
+        {
+            effective_bwob_target_dir =
+                Some(lexical_normalize(&cwd.join(Path::new(&env_target_dir))));
+        } else if let Some(env_build_target_dir) =
+            std::env::var_os("CARGO_BUILD_TARGET_DIR").filter(|s| !s.is_empty())
+        {
+            effective_bwob_target_dir = Some(lexical_normalize(
+                &cwd.join(Path::new(&env_build_target_dir)),
+            ));
+        } else if !cargo_args_specify_target_dir(cargo_args)
+            && let Some(bwob_target_dir) = resolve_cargo_bwob_target_dir(
+                cwd,
+                extract_cargo_manifest_path(cargo_args).as_deref(),
+                extract_cargo_plus_toolchain(cargo_args).as_deref(),
+            )
+            .await
+        {
+            if parsed.is_builtin_subcommand
+                && let Some(td_str) = bwob_target_dir.to_str()
             {
-                effective_bwob_target_dir =
-                    Some(lexical_normalize(&cwd.join(Path::new(&env_target_dir))));
-            } else if !cargo_args_specify_target_dir(cargo_args)
-                && let Some(bwob_target_dir) = resolve_cargo_bwob_target_dir(
-                    cwd,
-                    extract_cargo_manifest_path(cargo_args).as_deref(),
-                    extract_cargo_plus_toolchain(cargo_args).as_deref(),
-                )
-                .await
-            {
+                injected_configs.push("--config".to_string());
+                injected_configs.push(format_cargo_config_string_override(
+                    "build",
+                    "target-dir",
+                    td_str,
+                ));
+            } else {
                 cmd.env("CARGO_TARGET_DIR", &bwob_target_dir);
-                effective_bwob_target_dir = Some(bwob_target_dir);
             }
+            effective_bwob_target_dir = Some(bwob_target_dir);
         }
 
         match ensure_rustdoc_wrapper_symlink(&config.client_bin_dir(), &exe) {
             Ok(wrapper_symlink) => {
-                if let Some(existing_rustdoc) =
-                    std::env::var_os("RUSTDOC").filter(|s| !s.is_empty())
-                    && !is_rustdoc_wrapper_path(
-                        Path::new(&existing_rustdoc),
-                        &wrapper_symlink,
-                        &exe,
-                    )
-                {
-                    cmd.env("SHARDC_REAL_RUSTDOC", existing_rustdoc);
-                } else if let Some(existing_real) =
+                let env_rustdoc = std::env::var_os("RUSTDOC").filter(|s| !s.is_empty());
+                if let Some(existing_real) =
                     std::env::var_os("SHARDC_REAL_RUSTDOC").filter(|s| !s.is_empty())
                     && is_rustdoc_wrapper_path(Path::new(&existing_real), &wrapper_symlink, &exe)
                 {
                     cmd.env_remove("SHARDC_REAL_RUSTDOC");
                 }
-                cmd.env("RUSTDOC", &wrapper_symlink);
+
+                if let Some(existing_rustdoc) = env_rustdoc {
+                    if !is_rustdoc_wrapper_path(
+                        Path::new(&existing_rustdoc),
+                        &wrapper_symlink,
+                        &exe,
+                    ) {
+                        cmd.env("SHARDC_REAL_RUSTDOC", existing_rustdoc);
+                    }
+                    cmd.env("RUSTDOC", &wrapper_symlink);
+                } else if parsed.is_builtin_subcommand
+                    && let Some(ws_str) = wrapper_symlink.to_str()
+                {
+                    let user_rustdoc = extract_cargo_config_string(
+                        cargo_args,
+                        parsed.inject_idx,
+                        "build",
+                        "rustdoc",
+                    )
+                    .or_else(|| {
+                        std::env::var("CARGO_BUILD_RUSTDOC")
+                            .ok()
+                            .filter(|s| !s.is_empty())
+                    });
+                    if let Some(ur) = user_rustdoc
+                        && !is_rustdoc_wrapper_path(Path::new(&ur), &wrapper_symlink, &exe)
+                    {
+                        cmd.env("SHARDC_REAL_RUSTDOC", ur);
+                    }
+                    injected_configs.push("--config".to_string());
+                    injected_configs.push(format_cargo_config_string_override(
+                        "build",
+                        "rustdoc",
+                        ws_str,
+                    ));
+                } else {
+                    cmd.env("RUSTDOC", &wrapper_symlink);
+                }
             }
             Err(err) => {
                 tracing::warn!(
@@ -934,6 +1136,17 @@ pub async fn run_cargo(
             }
         }
     }
+
+    let final_cargo_args: Vec<String> = if injected_configs.is_empty() {
+        cargo_args.to_vec()
+    } else {
+        let mut out = Vec::with_capacity(cargo_args.len() + injected_configs.len());
+        out.extend_from_slice(&cargo_args[..parsed.inject_idx]);
+        out.extend(injected_configs);
+        out.extend_from_slice(&cargo_args[parsed.inject_idx..]);
+        out
+    };
+    cmd.args(&final_cargo_args);
 
     if let Some(p) = cli_config_path {
         let resolved = lexical_normalize(&cwd.join(p));
@@ -2069,5 +2282,158 @@ mod tests {
         )
         .unwrap();
         assert_eq!(resolved_ch, ch_cargo);
+    }
+
+    #[test]
+    fn parse_cargo_command_handles_toolchain_global_flags_builtins_externals_and_no_subcmd() {
+        assert_eq!(
+            parse_cargo_command(&vec_args(&["build"])),
+            ParsedCargoCommand {
+                inject_idx: 0,
+                subcommand: Some("build"),
+                is_builtin_subcommand: true,
+            }
+        );
+
+        assert_eq!(
+            parse_cargo_command(&vec_args(&[
+                "+nightly",
+                "-vv",
+                "--config",
+                "foo=1",
+                "-C",
+                "/tmp",
+                "test",
+                "--",
+                "--nocapture",
+            ])),
+            ParsedCargoCommand {
+                inject_idx: 6,
+                subcommand: Some("test"),
+                is_builtin_subcommand: true,
+            }
+        );
+
+        assert_eq!(
+            parse_cargo_command(&vec_args(&["clippy"])),
+            ParsedCargoCommand {
+                inject_idx: 0,
+                subcommand: Some("clippy"),
+                is_builtin_subcommand: false,
+            }
+        );
+
+        assert_eq!(
+            parse_cargo_command(&vec_args(&["nextest"])),
+            ParsedCargoCommand {
+                inject_idx: 0,
+                subcommand: Some("nextest"),
+                is_builtin_subcommand: false,
+            }
+        );
+
+        assert_eq!(
+            parse_cargo_command(&vec_args(&["--explain", "E0382"])),
+            ParsedCargoCommand {
+                inject_idx: 0,
+                subcommand: None,
+                is_builtin_subcommand: false,
+            }
+        );
+
+        assert_eq!(
+            parse_cargo_command(&vec_args(&[
+                "--color=always",
+                "--config=build.rustdoc=\"x\"",
+                "doc",
+            ])),
+            ParsedCargoCommand {
+                inject_idx: 2,
+                subcommand: Some("doc"),
+                is_builtin_subcommand: true,
+            }
+        );
+
+        // Edge cases: empty args, only global flags, flag with missing/-- value
+        assert_eq!(
+            parse_cargo_command(&[]),
+            ParsedCargoCommand {
+                inject_idx: 0,
+                subcommand: None,
+                is_builtin_subcommand: false,
+            }
+        );
+        assert_eq!(
+            parse_cargo_command(&vec_args(&["+stable", "-vvvv", "-Zunstable-options"])),
+            ParsedCargoCommand {
+                inject_idx: 3,
+                subcommand: None,
+                is_builtin_subcommand: false,
+            }
+        );
+        assert_eq!(
+            parse_cargo_command(&vec_args(&["--config", "--", "build"])),
+            ParsedCargoCommand {
+                inject_idx: 0,
+                subcommand: None,
+                is_builtin_subcommand: false,
+            }
+        );
+    }
+
+    #[test]
+    fn extract_cargo_config_string_parses_double_and_single_quotes_and_stops_at_double_dash() {
+        let args = vec_args(&[
+            "--config",
+            "build.target-dir=\"/tmp/t\"",
+            "--config=build.target-dir='/tmp/t2'",
+            "--config",
+            "/tmp/c.toml",
+            "test",
+            "--",
+            "--config",
+            "build.target-dir=\"/ignored\"",
+        ]);
+        assert_eq!(
+            extract_cargo_config_string(&args, args.len(), "build", "target-dir").as_deref(),
+            Some("/tmp/t2")
+        );
+        // Restricting limit_idx to before `test` still finds `/tmp/t2`, while limit_idx=2 finds `/tmp/t`.
+        assert_eq!(
+            extract_cargo_config_string(&args, 2, "build", "target-dir").as_deref(),
+            Some("/tmp/t")
+        );
+        // Missing key or file-only --config returns None.
+        let file_only = vec_args(&["--config", "/tmp/c.toml", "build"]);
+        assert_eq!(
+            extract_cargo_config_string(&file_only, file_only.len(), "build", "target-dir"),
+            None
+        );
+    }
+
+    #[test]
+    fn format_cargo_config_string_override_escapes_spaces_quotes_and_backslashes() {
+        assert_eq!(
+            format_cargo_config_string_override("build", "target-dir", "/tmp/my dir/target"),
+            r#"build.target-dir="/tmp/my dir/target""#,
+        );
+
+        for input in [
+            r#"/tmp/my "dir"\sub"#,
+            r#"/tmp/my "dir" 'q'\sub"#,
+            r#"/tmp/my "dir" '''q'''\sub"#,
+        ] {
+            let formatted = format_cargo_config_string_override("build", "target-dir", input);
+            assert!(
+                formatted.starts_with("build.target-dir="),
+                "unexpected prefix in {formatted:?}"
+            );
+            let args = vec!["--config".to_string(), formatted, "build".to_string()];
+            assert_eq!(
+                extract_cargo_config_string(&args, args.len(), "build", "target-dir").as_deref(),
+                Some(input),
+                "round-trip failed for {input:?}"
+            );
+        }
     }
 }

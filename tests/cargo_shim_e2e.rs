@@ -20,6 +20,8 @@ printf 'RUSTC_WRAPPER=%s\\n' \"${RUSTC_WRAPPER:-}\"
 printf 'SHARDC_BWOB=%s\\n' \"${SHARDC_BWOB:-}\"
 printf 'CARGO_INCREMENTAL=%s\\n' \"${CARGO_INCREMENTAL:-}\"
 printf 'SHARDC_AUTH_TOKEN=%s\\n' \"${SHARDC_AUTH_TOKEN:-}\"
+printf 'CARGO_TARGET_DIR=%s\\n' \"${CARGO_TARGET_DIR:-}\"
+printf 'RUSTDOC=%s\\n' \"${RUSTDOC:-}\"
 ";
 
 struct ShimTestEnv {
@@ -188,13 +190,34 @@ fn assert_passthrough(out: &Output, expected_args: &str, context: &str) {
     );
 }
 
-fn assert_intercepted(out: &Output, expected_args: &str, context: &str) {
+fn assert_intercepted(
+    out: &Output,
+    xdg_cache_home: &Path,
+    expected_args: &str,
+    context: &str,
+) {
     assert_exit_zero(out, context);
     let kv = parse_kv_stdout(out, context);
+    let expected_real_args = format!(
+        "--config build.rustdoc=\"{}\" {expected_args}",
+        xdg_cache_home
+            .join("shardc/client/bin/shardc-rustdoc")
+            .display()
+    );
     assert_eq!(
         kv.get("REAL_CARGO_ARGS").map(String::as_str),
-        Some(expected_args),
+        Some(expected_real_args.as_str()),
         "{context}: unexpected REAL_CARGO_ARGS in {kv:?}"
+    );
+    assert_eq!(
+        kv.get("CARGO_TARGET_DIR").map(String::as_str),
+        Some(""),
+        "{context}: expected empty CARGO_TARGET_DIR in {kv:?}"
+    );
+    assert_eq!(
+        kv.get("RUSTDOC").map(String::as_str),
+        Some(""),
+        "{context}: expected empty RUSTDOC in {kv:?}"
     );
     assert_eq!(
         kv.get("SHIM_ACTIVE").map(String::as_str),
@@ -284,7 +307,12 @@ async fn cargo_shim_intercepts_build_when_configured_and_skips_non_build() {
     cmd.args(["build", "--release"])
         .env("SHARDC_AUTH_TOKEN", "secret-tok");
     let out = run_cmd(cmd).await;
-    assert_intercepted(&out, "build --release", "configured cargo build --release");
+    assert_intercepted(
+        &out,
+        &env.xdg_cache_home,
+        "build --release",
+        "configured cargo build --release",
+    );
 
     shutdown_test_daemons(&env.xdg_runtime_dir).await;
 }
@@ -339,7 +367,12 @@ async fn cargo_shim_enable_disable_cli_and_env_override() {
     let mut enabled_build = env.clean_command(&fresh_cargo);
     enabled_build.arg("build").env("PATH", &fresh_path);
     let enabled_out = run_cmd(enabled_build).await;
-    assert_intercepted(&enabled_out, "build", "fresh_shim/cargo build after enable");
+    assert_intercepted(
+        &enabled_out,
+        &env.xdg_cache_home,
+        "build",
+        "fresh_shim/cargo build after enable",
+    );
 
     for (var, val) in [
         ("SHARDC_DISABLE", "1"),
