@@ -151,11 +151,14 @@ pub struct SysrootLldConfig {
     pub lld_bin: PathBuf,
     pub driver_bin: PathBuf,
     pub target_triple: String,
+    pub dsymutil_bin: Option<PathBuf>,
 }
 
 pub struct BitcodeShardExecutionConfig {
     pub parent_job_id: String,
+    pub target_triple: String,
     pub llvm_lib_path: PathBuf,
+    pub llvm_ar_bin: Option<PathBuf>,
     pub codegen_spec: crate::worker::bitcode::BitcodeCodeGenSpec,
     pub explicit_codegen_units: u32,
     pub emit_tx: tokio::sync::mpsc::UnboundedSender<crate::proto::BitcodeCguEmit>,
@@ -999,6 +1002,7 @@ async fn build_bitcode_lld_swap_replacements(
     is_linux_ns: bool,
     sandbox_mode: &WorkerSandboxMode,
     timeout: Duration,
+    target_triple: Option<&str>,
 ) -> anyhow::Result<HashMap<String, String>> {
     let mut replacements = HashMap::with_capacity(bitcode_objects.len());
     let mut shim_idx = 0usize;
@@ -1058,6 +1062,7 @@ async fn build_bitcode_lld_swap_replacements(
                 bc_bytes,
                 codegen_spec.clone(),
                 timeout,
+                target_triple,
             )
             .await?;
             let shim_file_name = format!("shim-{shim_idx}.o");
@@ -1270,6 +1275,7 @@ fn spawn_local_compile(
     bc_obj_dir: PathBuf,
     sandbox_mode: WorkerSandboxMode,
     timeout: Duration,
+    target_triple: String,
 ) {
     bg_tasks.spawn(async move {
         let read_res = tokio::task::spawn_blocking(move || {
@@ -1299,6 +1305,7 @@ fn spawn_local_compile(
             bc_bytes,
             codegen_spec,
             timeout,
+            Some(target_triple.as_str()),
         )
         .await
         {
@@ -1426,6 +1433,7 @@ fn spawn_remote_obj_save(
     res: crate::proto::BitcodeCguResult,
     bc_obj_dir: PathBuf,
     cas_uploader: Arc<dyn OutputUploader>,
+    target_triple: String,
 ) {
     bg_tasks.spawn(async move {
         let cgu_id = res.cgu_id.clone();
@@ -1489,8 +1497,11 @@ fn spawn_remote_obj_save(
                 "remote .o digest {actual_digest} != expected {expected_digest}"
             );
             anyhow::ensure!(
-                crate::elf::is_elf_bytes(&obj_bytes),
-                "remote .o for {cgu_id_c} is not valid ELF"
+                crate::worker::bitcode::is_valid_bitcode_object_bytes(
+                    &obj_bytes,
+                    Some(&target_triple),
+                ),
+                "remote .o for {cgu_id_c} is not valid ELF/Mach-O object for {target_triple}"
             );
             let obj_path = bc_obj_dir.join(format!("{cgu_id_c}.o"));
             atomic_write_file(&bc_obj_dir, &obj_path, &obj_bytes)?;
@@ -1539,6 +1550,7 @@ fn handle_bc_path(
             drv.bc_obj_dir.clone(),
             drv.sandbox_mode.clone(),
             drv.timeout,
+            drv.bc_cfg.target_triple.clone(),
         );
     } else {
         drv.pending_remote.insert(cgu_id.clone());
@@ -1568,6 +1580,7 @@ fn drain_pending_remote_locally(drv: &mut BitcodeDriverState) {
                 drv.bc_obj_dir.clone(),
                 drv.sandbox_mode.clone(),
                 drv.timeout,
+                drv.bc_cfg.target_triple.clone(),
             );
         }
     }
@@ -1593,6 +1606,7 @@ fn handle_bitcode_cgu_result(
                 drv.bc_obj_dir.clone(),
                 drv.sandbox_mode.clone(),
                 drv.timeout,
+                drv.bc_cfg.target_triple.clone(),
             );
         }
     } else {
@@ -1601,6 +1615,7 @@ fn handle_bitcode_cgu_result(
             res,
             drv.bc_obj_dir.clone(),
             Arc::clone(cas_uploader),
+            drv.bc_cfg.target_triple.clone(),
         );
     }
 }
@@ -1632,6 +1647,7 @@ fn handle_cgu_bg_outcome(
                     drv.bc_obj_dir.clone(),
                     drv.sandbox_mode.clone(),
                     drv.timeout,
+                    drv.bc_cfg.target_triple.clone(),
                 );
             }
             Ok(())
@@ -1653,6 +1669,7 @@ fn handle_cgu_bg_outcome(
                     drv.bc_obj_dir.clone(),
                     drv.sandbox_mode.clone(),
                     drv.timeout,
+                    drv.bc_cfg.target_triple.clone(),
                 );
             }
             Ok(())
@@ -1668,6 +1685,7 @@ fn handle_cgu_bg_outcome(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn reconcile_and_repack_bitcode_rlibs(
     emit_dir: &Path,
     bc_obj_dir: &Path,
@@ -1676,8 +1694,22 @@ async fn reconcile_and_repack_bitcode_rlibs(
     compiled_objs: &HashMap<String, PathBuf>,
     sandbox_mode: &WorkerSandboxMode,
     timeout: Duration,
+    target_triple: &str,
+    llvm_ar_bin: Option<&Path>,
 ) -> anyhow::Result<()> {
+    let use_darwin_format = crate::worker::toolchain::is_darwin_target(target_triple);
+    anyhow::ensure!(
+        !use_darwin_format || llvm_ar_bin.is_some(),
+        "Darwin .rlib repacking requires llvm-ar binary (fail-closed)"
+    );
+    let ar_bin: Option<PathBuf> = if use_darwin_format {
+        llvm_ar_bin.map(Path::to_path_buf)
+    } else {
+        None
+    };
+
     let emit_dir_c = emit_dir.to_path_buf();
+    let ar_bin_scan = ar_bin.clone();
     let rlib_entries: Vec<(PathBuf, Vec<String>)> =
         tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<(PathBuf, Vec<String>)>> {
             let mut rlib_rels: Vec<PathBuf> = Vec::new();
@@ -1727,7 +1759,10 @@ async fn reconcile_and_repack_bitcode_rlibs(
                     .with_context(|| format!("invalid archive magic for {}", rel.display()))?;
                 drop(file);
                 let rlib_path = emit_dir_c.join(&rel);
-                let members = crate::worker::bitcode::list_rlib_members(&rlib_path)?;
+                let members = crate::worker::bitcode::list_rlib_members_with_ar(
+                    &rlib_path,
+                    ar_bin_scan.as_deref(),
+                )?;
                 out.push((rlib_path, members));
             }
             Ok(out)
@@ -1747,8 +1782,13 @@ async fn reconcile_and_repack_bitcode_rlibs(
             } else {
                 let rlib_c = rlib_path.clone();
                 let member_c = member.clone();
+                let ar_bin_ext = ar_bin.clone();
                 let member_bytes = tokio::task::spawn_blocking(move || {
-                    crate::worker::bitcode::extract_rlib_member(&rlib_c, &member_c)
+                    crate::worker::bitcode::extract_rlib_member_with_ar(
+                        &rlib_c,
+                        &member_c,
+                        ar_bin_ext.as_deref(),
+                    )
                 })
                 .await
                 .context("rlib member extract task failed")??;
@@ -1759,6 +1799,7 @@ async fn reconcile_and_repack_bitcode_rlibs(
                         member_bytes,
                         codegen_spec.clone(),
                         timeout,
+                        Some(target_triple),
                     )
                     .await?;
                     let obj_path = bc_obj_dir.join(format!("reconciled-{reconciled_idx}.o"));
@@ -1775,8 +1816,14 @@ async fn reconcile_and_repack_bitcode_rlibs(
             }
         }
         let rlib_c = rlib_path;
+        let ar_bin_repack = ar_bin.clone();
         tokio::task::spawn_blocking(move || {
-            crate::worker::bitcode::repack_rlib_with_objects(&rlib_c, &replacements)
+            crate::worker::bitcode::repack_rlib_with_objects_for_target(
+                &rlib_c,
+                &replacements,
+                ar_bin_repack.as_deref(),
+                use_darwin_format,
+            )
         })
         .await
         .context("rlib repack task failed")??;
@@ -1954,6 +2001,7 @@ impl Executor for LocalProcessExecutor {
             rustc_sysroot: PathBuf,
             env_fallback_file: String,
             host_driver_exe: Option<PathBuf>,
+            dsymutil_bin: Option<PathBuf>,
             is_darwin: bool,
         }
 
@@ -2018,6 +2066,7 @@ impl Executor for LocalProcessExecutor {
                         rustc_sysroot: rustc_sysroot.to_path_buf(),
                         env_fallback_file: format!("{CANONICAL_PREFIX}/ctl/lld_fallback.txt"),
                         host_driver_exe: Some(canon_driver),
+                        dsymutil_bin: lld_cfg.dsymutil_bin.clone(),
                         is_darwin,
                     }
                 } else {
@@ -2033,6 +2082,7 @@ impl Executor for LocalProcessExecutor {
                             .to_string_lossy()
                             .into_owned(),
                         host_driver_exe: None,
+                        dsymutil_bin: lld_cfg.dsymutil_bin.clone(),
                         is_darwin,
                     }
                 };
@@ -2329,6 +2379,9 @@ impl Executor for LocalProcessExecutor {
                     .as_ref()
                     .and_then(|e| e.host_driver_exe.as_deref()),
                 lld_bin_host: sysroot_lld_env.as_ref().map(|e| e.lld_bin.as_path()),
+                dsymutil_bin_host: sysroot_lld_env
+                    .as_ref()
+                    .and_then(|e| e.dsymutil_bin.as_deref()),
                 bc_objs_host_dir: bc_obj_dir_opt.as_deref(),
                 bc_lld_sock_host_path: bc_lld_sock_path.as_deref(),
                 lld_boost_sock_host_path: lld_boost_sock_path.as_deref(),
@@ -2379,8 +2432,33 @@ impl Executor for LocalProcessExecutor {
                 }
                 cmd.env(&env.key, env.value.replace(CANONICAL_PREFIX, sandbox_root_str));
             }
+            let non_ns_path = if let Some(dsym_bin) = sysroot_lld_env
+                .as_ref()
+                .and_then(|e| e.dsymutil_bin.as_deref())
+            {
+                let bin_dir = ctx.sandbox.tmp_dir.join("bin");
+                if let Err(e) = std::fs::create_dir_all(&bin_dir) {
+                    return ExecutionOutcome::ExecutionError(format!(
+                        "failed creating non-ns dsymutil bin dir {}: {e}",
+                        bin_dir.display()
+                    ));
+                }
+                let link_path = bin_dir.join("dsymutil");
+                let _ = std::fs::remove_file(&link_path);
+                #[cfg(unix)]
+                if let Err(e) = std::os::unix::fs::symlink(dsym_bin, &link_path) {
+                    return ExecutionOutcome::ExecutionError(format!(
+                        "failed symlinking non-ns dsymutil {} -> {}: {e}",
+                        link_path.display(),
+                        dsym_bin.display()
+                    ));
+                }
+                format!("{}:/usr/bin:/bin", bin_dir.display())
+            } else {
+                "/usr/bin:/bin".to_string()
+            };
             cmd.env("TMPDIR", &ctx.sandbox.tmp_dir)
-                .env("PATH", "/usr/bin:/bin")
+                .env("PATH", non_ns_path)
                 .env_remove("MAKEFLAGS")
                 .env_remove("MFLAGS")
                 .env_remove("CARGO_MAKEFLAGS")
@@ -3001,6 +3079,7 @@ impl Executor for LocalProcessExecutor {
                                 let bc_obj_dir = drv.bc_obj_dir.clone();
                                 let llvm_lib_path = drv.bc_cfg.llvm_lib_path.clone();
                                 let codegen_spec = drv.bc_cfg.codegen_spec.clone();
+                                let target_triple = drv.bc_cfg.target_triple.clone();
                                 let swap_res = tokio::select! {
                                     biased;
                                     _ = &mut cancel_fut => {
@@ -3041,6 +3120,7 @@ impl Executor for LocalProcessExecutor {
                                         is_linux_ns,
                                         &self.sandbox_mode,
                                         ctx.timeout,
+                                        Some(target_triple.as_str()),
                                     ) => res,
                                 };
 
@@ -3600,6 +3680,8 @@ impl Executor for LocalProcessExecutor {
                 let bc_obj_dir = drv.bc_obj_dir.clone();
                 let llvm_lib_path = drv.bc_cfg.llvm_lib_path.clone();
                 let codegen_spec = drv.bc_cfg.codegen_spec.clone();
+                let target_triple = drv.bc_cfg.target_triple.clone();
+                let llvm_ar_bin = drv.bc_cfg.llvm_ar_bin.clone();
                 let compiled_objs = std::mem::take(&mut drv.compiled_objs);
                 let repack_res = tokio::select! {
                     biased;
@@ -3620,6 +3702,8 @@ impl Executor for LocalProcessExecutor {
                         &compiled_objs,
                         &self.sandbox_mode,
                         ctx.timeout,
+                        &target_triple,
+                        llvm_ar_bin.as_deref(),
                     ) => res,
                 };
                 if let Err(e) = repack_res {
@@ -3886,7 +3970,11 @@ impl Executor for LocalProcessExecutor {
         });
         let mut path_leaks = crate::path_leak::CanonicalPathLeaks::default();
         let is_darwin_sysroot = sysroot_lld_env.as_ref().is_some_and(|e| e.is_darwin);
+        let expects_darwin_dsym = is_darwin_sysroot
+            && crate::action_key::args_request_packed_split_debuginfo(&ctx.normalized_args)
+            && crate::action_key::args_enable_debuginfo(&ctx.normalized_args);
         let mut saw_valid_macho_exe = false;
+        let mut saw_dsym_dwarf = false;
         let mut to_upload: Vec<OutputUploadEntry> = Vec::with_capacity(emitted.len());
         let mut outputs = Vec::with_capacity(emitted.len());
         for (rel_path, rel_buf, full_path) in emitted {
@@ -3896,13 +3984,18 @@ impl Executor for LocalProcessExecutor {
             let full_c = full_path.clone();
             let link_mode = ctx.link_mode;
             let is_depfile = rel_path.ends_with(".d");
+            if expects_darwin_dsym && rel_path.contains(".dSYM/Contents/Resources/DWARF/") {
+                saw_dsym_dwarf = true;
+            }
             let is_macho_exe_candidate = is_darwin_sysroot
                 && !is_depfile
                 && !rel_path.ends_with(".rmeta")
                 && !rel_path.ends_with(".rlib")
                 && !rel_path.contains(".dSYM/");
-            let should_scan_leak =
-                !is_depfile && !rel_path.ends_with(".rmeta") && !path_leaks.both();
+            let should_scan_leak = !is_depfile
+                && !rel_path.ends_with(".rmeta")
+                && !rel_path.contains(".dSYM/")
+                && !path_leaks.both();
             let needles_c = Arc::clone(&leak_needles);
 
             #[allow(clippy::result_large_err)]
@@ -4160,6 +4253,13 @@ impl Executor for LocalProcessExecutor {
         if is_darwin_sysroot && !saw_valid_macho_exe {
             return ExecutionOutcome::LinkFallback {
                 reason: "Darwin ClientVirtualSysroot link produced no valid ARM64 Mach-O executable"
+                    .to_string(),
+                missing_native_libs: Vec::new(),
+            };
+        }
+        if expects_darwin_dsym && !saw_dsym_dwarf {
+            return ExecutionOutcome::LinkFallback {
+                reason: "Darwin packed split-debuginfo link produced no .dSYM DWARF bundle"
                     .to_string(),
                 missing_native_libs: Vec::new(),
             };
@@ -6096,6 +6196,7 @@ exec "$SHARDC_LLD_BIN" "$@"
                         lld_bin: lld_bin.clone(),
                         driver_bin: driver_sh.clone(),
                         target_triple: tc.info.host_triple.clone(),
+                        dsymutil_bin: None,
                     }),
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
@@ -6211,6 +6312,7 @@ exec "$SHARDC_LLD_BIN" "$@"
                         lld_bin: lld_bin.clone(),
                         driver_bin: sentinel_driver,
                         target_triple: tc.info.host_triple.clone(),
+                        dsymutil_bin: None,
                     }),
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
@@ -6291,6 +6393,7 @@ exec "$SHARDC_LLD_BIN" "$@"
                         lld_bin,
                         driver_bin: driver_sh,
                         target_triple: tc.info.host_triple.clone(),
+                        dsymutil_bin: None,
                     }),
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
@@ -6327,6 +6430,7 @@ exec "$SHARDC_LLD_BIN" "$@"
                         lld_bin: PathBuf::from("/usr/bin/ld.lld"),
                         driver_bin: PathBuf::from("/usr/bin/false"),
                         target_triple: tc.info.host_triple,
+                        dsymutil_bin: None,
                     }),
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
@@ -6517,6 +6621,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                         lld_bin: PathBuf::from("/usr/bin/ld.lld"),
                         driver_bin: PathBuf::from("/usr/bin/false"),
                         target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                        dsymutil_bin: None,
                     }),
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
@@ -6582,6 +6687,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                         lld_bin: PathBuf::from("/usr/bin/ld.lld"),
                         driver_bin: PathBuf::from("/usr/bin/false"),
                         target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                        dsymutil_bin: None,
                     }),
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
@@ -6698,6 +6804,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                                 lld_bin: PathBuf::from("/usr/bin/ld.lld"),
                                 driver_bin: PathBuf::from("/usr/bin/true"),
                                 target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                                dsymutil_bin: None,
                             }),
                             bitcode_shard: None,
                             parallel_frontend_threads: 0,
@@ -6978,6 +7085,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                         lld_bin: PathBuf::from("/usr/bin/ld.lld"),
                         driver_bin: PathBuf::from("/usr/bin/true"),
                         target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                        dsymutil_bin: None,
                     }),
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
@@ -7440,10 +7548,13 @@ rust-lld: error: unable to find library -l\"quoted\n\
                         lld_bin: dir.path().join("rust-lld"),
                         driver_bin: dir.path().join("shardc-lld-driver"),
                         target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                        dsymutil_bin: None,
                     }),
                     bitcode_shard: Some(BitcodeShardExecutionConfig {
                         parent_job_id: "job_bc_lld_err_sentinel".to_string(),
+                        target_triple: "x86_64-unknown-linux-gnu".to_string(),
                         llvm_lib_path: dir.path().join("libLLVM.so"),
+                        llvm_ar_bin: None,
                         codegen_spec: crate::worker::bitcode::BitcodeCodeGenSpec {
                             embed_bitcode: false,
                             ..Default::default()
@@ -7483,7 +7594,9 @@ rust-lld: error: unable to find library -l\"quoted\n\
         let mut drv = BitcodeDriverState {
             bc_cfg: BitcodeShardExecutionConfig {
                 parent_job_id: "job_vanished".to_string(),
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
                 llvm_lib_path: dir.path().join("libLLVM.so"),
+                llvm_ar_bin: None,
                 codegen_spec: crate::worker::bitcode::BitcodeCodeGenSpec {
                     embed_bitcode: false,
                     ..Default::default()
@@ -7552,6 +7665,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
             drv.bc_obj_dir.clone(),
             drv.sandbox_mode.clone(),
             drv.timeout,
+            drv.bc_cfg.target_triple.clone(),
         );
         let outcome = drv
             .bg_tasks
@@ -7683,7 +7797,9 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     sysroot_lld: None,
                     bitcode_shard: Some(BitcodeShardExecutionConfig {
                         parent_job_id: "job_z_threads_bitcode".to_string(),
+                        target_triple: "x86_64-unknown-linux-gnu".to_string(),
                         llvm_lib_path: dir.path().join("libLLVM.so"),
+                        llvm_ar_bin: None,
                         codegen_spec: crate::worker::bitcode::BitcodeCodeGenSpec {
                             embed_bitcode: false,
                             ..Default::default()
@@ -7837,6 +7953,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                 true,
                 &WorkerSandboxMode::None,
                 Duration::from_secs(10),
+                Some("x86_64-unknown-linux-gnu"),
             )
             .await
             .unwrap_err();
@@ -7862,6 +7979,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                 true,
                 &WorkerSandboxMode::None,
                 Duration::from_secs(10),
+                Some("x86_64-unknown-linux-gnu"),
             )
             .await
             .unwrap_err();
@@ -7889,6 +8007,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
             true,
             &WorkerSandboxMode::None,
             Duration::from_secs(10),
+            Some("x86_64-unknown-linux-gnu"),
         )
         .await
         .expect("matched CGU should succeed without reading .o from disk");
@@ -7962,6 +8081,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                 true,
                 &WorkerSandboxMode::None,
                 Duration::from_secs(30),
+                Some("x86_64-unknown-linux-gnu"),
             )
             .await
             .expect("swap replacements with matched CGU + unmatched shim must succeed");
@@ -8506,6 +8626,7 @@ fn main() {
                             lld_bin: fake_lld,
                             driver_bin: fake_driver,
                             target_triple: tc.info.host_triple.clone(),
+                            dsymutil_bin: None,
                         }),
                         bitcode_shard: None,
                         parallel_frontend_threads: 0,
@@ -9449,6 +9570,7 @@ rust-lld: error: framework not found for -framework ../Evil\n\
                                 lld_bin: PathBuf::from("/usr/bin/rust-lld"),
                                 driver_bin: PathBuf::from("/usr/bin/false"),
                                 target_triple: "aarch64-apple-darwin".to_string(),
+                                dsymutil_bin: None,
                             }),
                             bitcode_shard: None,
                             parallel_frontend_threads: 0,
@@ -9505,6 +9627,186 @@ rust-lld: error: framework not found for -framework ../Evil\n\
                 }
                 other => panic!("expected LinkFallback for {job_id}, got {other:?}"),
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn darwin_dsymutil_non_ns_symlinks_dsymutil_skips_dsym_leak_scan_and_validates_dwarf() {
+        let dir = TempDir::new().unwrap();
+        let mgr = SandboxManager::new(
+            dir.path().join("cas"),
+            dir.path().join("work"),
+            16 * 1024 * 1024,
+            true,
+        )
+        .unwrap();
+
+        let meta_bytes = serde_json::to_vec(&crate::client::sysroot::SysrootMetadata {
+            version: crate::client::sysroot::SYSROOT_METADATA_VERSION,
+            flavor: crate::client::sysroot::SysrootFlavor::Darwin,
+            target_triple: "aarch64-apple-darwin".to_string(),
+            client_glibc: None,
+            pt_interp: None,
+            has_pie_crt: false,
+            has_non_pie_crt: false,
+            sdk_version: Some("15.2".to_string()),
+            min_macos_version: Some("11.0".to_string()),
+            arch: Some("arm64".to_string()),
+            ext_dirs: Vec::new(),
+            framework_dirs: Vec::new(),
+        })
+        .unwrap();
+        let meta_digest = mgr
+            .cas
+            .put_bytes(None, false, &meta_bytes, Duration::from_secs(60))
+            .unwrap();
+        let mut sdk_entries = vec![crate::tree_bundle::TreeEntry {
+            rel_path: "usr/lib/libSystem.tbd".to_string(),
+            kind: crate::tree_bundle::TreeEntryKind::Regular {
+                is_executable: false,
+                data: b"--- !tapi-tbd\n".to_vec(),
+            },
+        }];
+        let sdk_bundle_bytes = crate::tree_bundle::encode_tree_bundle(&mut sdk_entries).unwrap();
+        let sdk_digest = blake3::hash(&sdk_bundle_bytes).to_hex().to_string();
+        let _sdk_pin = mgr
+            .tree_cache
+            .put_bundle(&sdk_digest, &sdk_bundle_bytes, Duration::from_secs(60), &mgr.cas)
+            .unwrap();
+
+        let fake_dsymutil = dir.path().join("fake-dsymutil.sh");
+        std::fs::write(&fake_dsymutil, "#!/bin/sh\necho fake-dsymutil\n").unwrap();
+        std::fs::set_permissions(&fake_dsymutil, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let valid_header =
+            make_test_macho_arm64_header(MACHO_CPU_TYPE_ARM64, MACHO_FILETYPE_EXECUTE, 0);
+        let mut exe_bytes = vec![0u8; 128];
+        exe_bytes[..valid_header.len()].copy_from_slice(&valid_header);
+        let exe_src = dir.path().join("exe.bin");
+        std::fs::write(&exe_src, &exe_bytes).unwrap();
+
+        let tc_bin = dir.path().join("tc/bin");
+        std::fs::create_dir_all(&tc_bin).unwrap();
+        let mock_rustc_with_dsym = tc_bin.join("mock-rustc-dsym.sh");
+        std::fs::write(
+            &mock_rustc_with_dsym,
+            format!(
+                "#!/bin/sh\nset -e\nout_dir=''\nprev=''\nfor a in \"$@\"; do\n  if [ \"$prev\" = '--out-dir' ]; then out_dir=\"$a\"; fi\n  prev=\"$a\"\ndone\nresolved_dsym=$(command -v dsymutil)\ntest -x \"$resolved_dsym\"\ncp '{}' \"$out_dir/demo_dbg\"\nchmod +x \"$out_dir/demo_dbg\"\nmkdir -p \"$out_dir/demo_dbg.dSYM/Contents/Resources/DWARF\"\nprintf 'plist' > \"$out_dir/demo_dbg.dSYM/Contents/Info.plist\"\nprintf 'DWARF_LEAK_%s' \"$TMPDIR\" > \"$out_dir/demo_dbg.dSYM/Contents/Resources/DWARF/demo_dbg\"\n",
+                exe_src.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            &mock_rustc_with_dsym,
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+
+        let mock_rustc_no_dsym = tc_bin.join("mock-rustc-no-dsym.sh");
+        std::fs::write(
+            &mock_rustc_no_dsym,
+            format!(
+                "#!/bin/sh\nset -e\nout_dir=''\nprev=''\nfor a in \"$@\"; do\n  if [ \"$prev\" = '--out-dir' ]; then out_dir=\"$a\"; fi\n  prev=\"$a\"\ndone\ncp '{}' \"$out_dir/demo_dbg\"\nchmod +x \"$out_dir/demo_dbg\"\n",
+                exe_src.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_rustc_no_dsym, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+
+        let run_dsym = |job_id: &str, rustc_bin: PathBuf| {
+            let mgr = &mgr;
+            let sdk_digest = sdk_digest.clone();
+            let meta_digest = meta_digest.clone();
+            let fake_dsymutil = fake_dsymutil.clone();
+            let job_id = job_id.to_string();
+            async move {
+                let sb = mgr
+                    .materialize(
+                        &job_id,
+                        &[
+                            InputFile {
+                                canonical_path: "sysroot/sdk".to_string(),
+                                kind: InputKind::TreeBundle as i32,
+                                is_executable: false,
+                                digest: sdk_digest,
+                                symlink_target: String::new(),
+                            },
+                            InputFile {
+                                canonical_path: "sysroot/metadata.json".to_string(),
+                                kind: InputKind::Regular as i32,
+                                is_executable: false,
+                                digest: meta_digest,
+                                symlink_target: String::new(),
+                            },
+                        ],
+                    )
+                    .unwrap();
+                let (_tx, rx) = tokio::sync::oneshot::channel();
+                LocalProcessExecutor::new()
+                    .execute(
+                        ExecutionContext {
+                            job_id,
+                            rustc_bin,
+                            sandbox: sb,
+                            normalized_args: vec![
+                                "--crate-type".to_string(),
+                                "bin".to_string(),
+                                "-C".to_string(),
+                                "debuginfo=2".to_string(),
+                                "-C".to_string(),
+                                "split-debuginfo=packed".to_string(),
+                                "--out-dir".to_string(),
+                                format!("{CANONICAL_PREFIX}/emit"),
+                            ],
+                            normalized_env: Vec::new(),
+                            timeout: Duration::from_secs(10),
+                            jobserver_fifo: None,
+                            pipelined_tx: None,
+                            shard_execution: None,
+                            link_mode: LinkMode::ClientVirtualSysroot,
+                            worker_glibc: None,
+                            sysroot_lld: Some(SysrootLldConfig {
+                                lld_bin: PathBuf::from("/usr/bin/rust-lld"),
+                                driver_bin: PathBuf::from("/usr/bin/false"),
+                                target_triple: "aarch64-apple-darwin".to_string(),
+                                dsymutil_bin: Some(fake_dsymutil),
+                            }),
+                            bitcode_shard: None,
+                            parallel_frontend_threads: 0,
+                            cpu_slots: 1,
+                            slot_control_tx: None,
+                        },
+                        rx,
+                        Arc::new(MockUploader::default()),
+                    )
+                    .await
+            }
+        };
+
+        // 1. Valid exe + .dSYM DWARF bundle succeeds, and leak inside .dSYM/ is ignored.
+        match run_dsym("job_dsym_ok", mock_rustc_with_dsym).await {
+            ExecutionOutcome::Completed { result, .. } => {
+                assert_eq!(result.exit_code, 0);
+                assert!(!result.embeds_canonical_src_path);
+                assert!(!result.embeds_canonical_out_path);
+                assert!(result
+                    .outputs
+                    .iter()
+                    .any(|o| o.rel_path == "demo_dbg.dSYM/Contents/Resources/DWARF/demo_dbg"));
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+
+        // 2. Missing .dSYM DWARF bundle returns LinkFallback.
+        match run_dsym("job_dsym_missing", mock_rustc_no_dsym).await {
+            ExecutionOutcome::LinkFallback { reason, .. } => {
+                assert!(
+                    reason.contains("no .dSYM DWARF bundle"),
+                    "unexpected LinkFallback reason: {reason}"
+                );
+            }
+            other => panic!("expected LinkFallback, got {other:?}"),
         }
     }
 }
