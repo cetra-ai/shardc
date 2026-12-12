@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::service::interceptor::InterceptedService;
@@ -35,8 +35,8 @@ use crate::proto::{
     MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_INPUT_FILE_BYTES, MAX_INLINE_OUTPUT_FILE_BYTES,
     MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile, ShardCompileError, ShardCompleted, ShardRole,
     ShardSpec, ToolchainInfo, UpdateToolchains, UploadBlobLiveAck, UploadBlobLiveStage,
-    WorkerHeartbeat, WorkerRegister, WorkerToCoordinator, batch_download_blob_event,
-    coordinator_to_worker, worker_to_coordinator,
+    WorkerDraining, WorkerHeartbeat, WorkerRegister, WorkerToCoordinator,
+    batch_download_blob_event, coordinator_to_worker, worker_to_coordinator,
 };
 use crate::transport::{CoordinatorChannel, CoordinatorClientTransport};
 use crate::tree_bundle::MAX_TREE_BUNDLE_EXTRACT_BYTES;
@@ -53,6 +53,7 @@ use crate::worker::executor::{
     LocalProcessExecutor, OutputUploadEntry, OutputUploadPayload, OutputUploader,
     PipelinedMetadataEmit, ShardExecutionConfig, ShardExecutionRole, SlotControlMsg,
 };
+use crate::worker::imds::{DEFAULT_IMDS_BASE_URL, DEFAULT_IMDS_POLL_INTERVAL};
 use crate::worker::sandbox::SandboxManager;
 use crate::worker::toolchain::{
     DiscoveredToolchain, detect_glibc_version, discover_toolchains, install_toolchain_blocking,
@@ -275,6 +276,63 @@ impl BackgroundUploadSupervisor {
         let mut guard = self.tasks.lock().unwrap_or_else(|p| p.into_inner());
         guard.retain(|h| !h.is_finished());
         guard.push(tokio::spawn(fut));
+    }
+
+    /// Awaits all currently spawned background upload tasks until `deadline`.
+    /// Returns `true` if all tasks finished before `deadline`, `false` on timeout
+    /// (leaving any unfinished tasks for `shutdown()` to abort).
+    async fn wait_drained_until(&self, deadline: tokio::time::Instant) -> bool {
+        struct RestoreTasksOnDrop<'a> {
+            tasks: &'a Mutex<Vec<tokio::task::JoinHandle<()>>>,
+            taken: Vec<tokio::task::JoinHandle<()>>,
+        }
+
+        impl Drop for RestoreTasksOnDrop<'_> {
+            fn drop(&mut self) {
+                if self.taken.is_empty() {
+                    return;
+                }
+                let mut guard = self.tasks.lock().unwrap_or_else(|p| p.into_inner());
+                for h in self.taken.drain(..) {
+                    if !h.is_finished() {
+                        guard.push(h);
+                    }
+                }
+            }
+        }
+
+        loop {
+            let taken = {
+                let mut guard = self.tasks.lock().unwrap_or_else(|p| p.into_inner());
+                std::mem::take(&mut *guard)
+                    .into_iter()
+                    .filter(|h| !h.is_finished())
+                    .collect::<Vec<_>>()
+            };
+            if taken.is_empty() {
+                return true;
+            }
+            let mut restore_guard = RestoreTasksOnDrop {
+                tasks: &self.tasks,
+                taken,
+            };
+            let res = tokio::time::timeout_at(deadline, async {
+                for h in &mut restore_guard.taken {
+                    let _ = h.await;
+                }
+            })
+            .await;
+            match res {
+                Ok(()) => {
+                    restore_guard.taken.clear();
+                    drop(restore_guard);
+                }
+                Err(_elapsed) => {
+                    drop(restore_guard);
+                    return false;
+                }
+            }
+        }
     }
 
     async fn shutdown(&self) {
@@ -1748,9 +1806,171 @@ fn cleanup_stale_jobserver_fifos(dir: &std::path::Path) {
     }
 }
 
+struct ImdsMonitorGuard {
+    stop_tx: watch::Sender<bool>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ImdsMonitorGuard {
+    fn drop(&mut self) {
+        let _ = self.stop_tx.send(true);
+        self.handle.abort();
+    }
+}
+
+fn try_recv_drain(
+    ext: &mut Option<mpsc::UnboundedReceiver<&'static str>>,
+    imds: &mut Option<mpsc::UnboundedReceiver<&'static str>>,
+) -> Option<&'static str> {
+    for slot in [ext, imds] {
+        if let Some(rx) = slot.as_mut() {
+            match rx.try_recv() {
+                Ok(reason) => return Some(reason),
+                Err(mpsc::error::TryRecvError::Disconnected) => *slot = None,
+                Err(mpsc::error::TryRecvError::Empty) => {}
+            }
+        }
+    }
+    None
+}
+
+async fn recv_drain(
+    ext: &mut Option<mpsc::UnboundedReceiver<&'static str>>,
+    imds: &mut Option<mpsc::UnboundedReceiver<&'static str>>,
+) -> &'static str {
+    loop {
+        match (ext.as_mut(), imds.as_mut()) {
+            (Some(e), Some(i)) => {
+                tokio::select! {
+                    res = e.recv() => match res {
+                        Some(reason) => return reason,
+                        None => *ext = None,
+                    },
+                    res = i.recv() => match res {
+                        Some(reason) => return reason,
+                        None => *imds = None,
+                    },
+                }
+            }
+            (Some(e), None) => match e.recv().await {
+                Some(reason) => return reason,
+                None => *ext = None,
+            },
+            (None, Some(i)) => match i.recv().await {
+                Some(reason) => return reason,
+                None => *imds = None,
+            },
+            (None, None) => return std::future::pending::<&'static str>().await,
+        }
+    }
+}
+
+async fn enter_worker_drain(
+    reason: &str,
+    draining: &mut bool,
+    should_shutdown: &mut bool,
+    drain_deadline: &mut Option<tokio::time::Instant>,
+    drain_timeout: Duration,
+    active_tasks: usize,
+    out_tx: &mpsc::Sender<WorkerToCoordinator>,
+) {
+    if *draining {
+        return;
+    }
+    *draining = true;
+    *should_shutdown = true;
+    *drain_deadline = Some(tokio::time::Instant::now() + drain_timeout);
+    tracing::info!(
+        reason,
+        active_tasks,
+        drain_timeout_secs = drain_timeout.as_secs(),
+        "worker entering graceful drain"
+    );
+    let _ = out_tx
+        .send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::Draining(WorkerDraining {})),
+        })
+        .await;
+}
+
+#[cfg(unix)]
+async fn next_termination_signal(
+    sigterm: &mut Option<tokio::signal::unix::Signal>,
+    sigint_disabled: &mut bool,
+) {
+    loop {
+        if *sigint_disabled && sigterm.is_none() {
+            std::future::pending::<()>().await;
+        }
+        tokio::select! {
+            res = tokio::signal::ctrl_c(), if !*sigint_disabled => {
+                match res {
+                    Ok(()) => return,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed listening for SIGINT");
+                        *sigint_disabled = true;
+                    }
+                }
+            }
+            res = async {
+                match sigterm.as_mut() {
+                    Some(s) => s.recv().await,
+                    None => std::future::pending::<Option<()>>().await,
+                }
+            }, if sigterm.is_some() => {
+                if res.is_some() {
+                    return;
+                }
+                *sigterm = None;
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+async fn next_termination_signal() {
+    if let Err(err) = tokio::signal::ctrl_c().await {
+        tracing::warn!(error = %err, "failed listening for Ctrl-C; parking signal handler");
+        std::future::pending::<()>().await;
+    }
+}
+
 pub async fn run_worker(config: &Config) -> anyhow::Result<()> {
-    let (_tx, rx) = oneshot::channel();
-    run_worker_with_shutdown_with_driver_exe(config, rx, std::env::current_exe().ok()).await
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let (drain_tx, drain_rx) = mpsc::unbounded_channel::<&'static str>();
+
+    let _signal_guard = AbortOnDrop(tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            let mut sigterm = match tokio::signal::unix::signal(
+                tokio::signal::unix::SignalKind::terminate(),
+            ) {
+                Ok(s) => Some(s),
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to register SIGTERM handler");
+                    None
+                }
+            };
+            let mut sigint_disabled = false;
+            next_termination_signal(&mut sigterm, &mut sigint_disabled).await;
+            tracing::info!("received termination signal; starting graceful worker drain");
+            let _ = drain_tx.send("signal");
+            next_termination_signal(&mut sigterm, &mut sigint_disabled).await;
+            tracing::warn!("received second termination signal; forcing immediate worker shutdown");
+            let _ = shutdown_tx.send(());
+        }
+        #[cfg(not(unix))]
+        {
+            next_termination_signal().await;
+            tracing::info!("received termination signal; starting graceful worker drain");
+            let _ = drain_tx.send("signal");
+            next_termination_signal().await;
+            tracing::warn!("received second termination signal; forcing immediate worker shutdown");
+            let _ = shutdown_tx.send(());
+        }
+    }));
+
+    run_worker_inner(config, shutdown_rx, Some(drain_rx), std::env::current_exe().ok()).await
 }
 
 fn persist_worker_id_file(path: &Path, worker_id: &str) -> std::io::Result<()> {
@@ -1786,7 +2006,24 @@ pub async fn run_worker_with_shutdown(
 
 pub async fn run_worker_with_shutdown_with_driver_exe(
     config: &Config,
+    shutdown: oneshot::Receiver<()>,
+    driver_target_exe: Option<PathBuf>,
+) -> anyhow::Result<()> {
+    run_worker_inner(config, shutdown, None, driver_target_exe).await
+}
+
+pub async fn run_worker_with_drain(
+    config: &Config,
+    shutdown: oneshot::Receiver<()>,
+    drain_rx: mpsc::UnboundedReceiver<&'static str>,
+) -> anyhow::Result<()> {
+    run_worker_inner(config, shutdown, Some(drain_rx), None).await
+}
+
+async fn run_worker_inner(
+    config: &Config,
     mut shutdown: oneshot::Receiver<()>,
+    mut ext_drain_rx: Option<mpsc::UnboundedReceiver<&'static str>>,
     driver_target_exe: Option<PathBuf>,
 ) -> anyhow::Result<()> {
     let direct_cas_config = validate_worker_direct_cas_config(
@@ -2028,6 +2265,28 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
             (None, String::new(), None)
         };
 
+    let drain_timeout = Duration::from_secs(config.worker.drain_timeout_secs.max(1));
+    let (mut imds_drain_rx, _imds_guard) = if config.worker.imds_spot_monitor {
+        let (imds_stop_tx, imds_stop_rx) = watch::channel(false);
+        let (imds_drain_tx, imds_rx) = mpsc::unbounded_channel::<&'static str>();
+        let handle = tokio::spawn(crate::worker::imds::run_imds_spot_monitor(
+            DEFAULT_IMDS_BASE_URL.to_string(),
+            DEFAULT_IMDS_POLL_INTERVAL,
+            imds_drain_tx,
+            imds_stop_rx,
+        ));
+        (
+            Some(imds_rx),
+            Some(ImdsMonitorGuard {
+                stop_tx: imds_stop_tx,
+                handle,
+            }),
+        )
+    } else {
+        (None, None)
+    };
+
+    let mut draining = false;
     let mut backoff = Duration::from_millis(500);
     let max_backoff = Duration::from_secs(5);
 
@@ -2036,9 +2295,21 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
             Ok(()) | Err(oneshot::error::TryRecvError::Closed) => return Ok(()),
             Err(oneshot::error::TryRecvError::Empty) => {}
         }
+        if draining {
+            tracing::info!("worker drain active; exiting cleanly without reconnecting");
+            return Ok(());
+        }
+        if let Some(reason) = try_recv_drain(&mut ext_drain_rx, &mut imds_drain_rx) {
+            tracing::info!(reason, "drain requested before connecting; exiting cleanly");
+            return Ok(());
+        }
 
         let control_channel = tokio::select! {
             res = endpoint.connect() => res,
+            reason = recv_drain(&mut ext_drain_rx, &mut imds_drain_rx) => {
+                tracing::info!(reason, "drain requested while disconnected; exiting cleanly");
+                return Ok(());
+            }
             _ = &mut shutdown => return Ok(()),
         };
 
@@ -2052,6 +2323,10 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                 );
                 tokio::select! {
                     _ = tokio::time::sleep(backoff) => {}
+                    reason = recv_drain(&mut ext_drain_rx, &mut imds_drain_rx) => {
+                        tracing::info!(reason, "drain requested while disconnected; exiting cleanly");
+                        return Ok(());
+                    }
                     _ = &mut shutdown => return Ok(()),
                 }
                 backoff = (backoff * 2).min(max_backoff);
@@ -2061,6 +2336,10 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
 
         let cas_channel = tokio::select! {
             res = endpoint.connect() => res,
+            reason = recv_drain(&mut ext_drain_rx, &mut imds_drain_rx) => {
+                tracing::info!(reason, "drain requested while disconnected; exiting cleanly");
+                return Ok(());
+            }
             _ = &mut shutdown => return Ok(()),
         };
 
@@ -2074,6 +2353,10 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                 );
                 tokio::select! {
                     _ = tokio::time::sleep(backoff) => {}
+                    reason = recv_drain(&mut ext_drain_rx, &mut imds_drain_rx) => {
+                        tracing::info!(reason, "drain requested while disconnected; exiting cleanly");
+                        return Ok(());
+                    }
                     _ = &mut shutdown => return Ok(()),
                 }
                 backoff = (backoff * 2).min(max_backoff);
@@ -2110,6 +2393,10 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
             };
             let extra_results = tokio::select! {
                 res = extra_dials => res,
+                reason = recv_drain(&mut ext_drain_rx, &mut imds_drain_rx) => {
+                    tracing::info!(reason, "drain requested while disconnected; exiting cleanly");
+                    return Ok(());
+                }
                 _ = &mut shutdown => return Ok(()),
             };
             for joined in extra_results {
@@ -2166,6 +2453,10 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
         if out_tx.send(reg_msg).await.is_err() {
             tokio::select! {
                 _ = tokio::time::sleep(backoff) => {}
+                reason = recv_drain(&mut ext_drain_rx, &mut imds_drain_rx) => {
+                    tracing::info!(reason, "drain requested while disconnected; exiting cleanly");
+                    return Ok(());
+                }
                 _ = &mut shutdown => return Ok(()),
             }
             backoff = (backoff * 2).min(max_backoff);
@@ -2175,6 +2466,10 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
         let reg_started = Instant::now();
         let session_res = tokio::select! {
             res = worker_client.worker_session(ReceiverStream::new(out_rx)) => res,
+            reason = recv_drain(&mut ext_drain_rx, &mut imds_drain_rx) => {
+                tracing::info!(reason, "drain requested while disconnected; exiting cleanly");
+                return Ok(());
+            }
             _ = &mut shutdown => return Ok(()),
         };
         let mut inbound = match session_res {
@@ -2183,6 +2478,10 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                 tracing::warn!(error = %err, "WorkerSession RPC failed; retrying");
                 tokio::select! {
                     _ = tokio::time::sleep(backoff) => {}
+                    reason = recv_drain(&mut ext_drain_rx, &mut imds_drain_rx) => {
+                        tracing::info!(reason, "drain requested while disconnected; exiting cleanly");
+                        return Ok(());
+                    }
                     _ = &mut shutdown => return Ok(()),
                 }
                 backoff = (backoff * 2).min(max_backoff);
@@ -2192,6 +2491,10 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
 
         let first_msg = tokio::select! {
             res = inbound.message() => res,
+            reason = recv_drain(&mut ext_drain_rx, &mut imds_drain_rx) => {
+                tracing::info!(reason, "drain requested while disconnected; exiting cleanly");
+                return Ok(());
+            }
             _ = &mut shutdown => return Ok(()),
         };
         let registered = match first_msg {
@@ -2201,6 +2504,10 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                     tracing::warn!("expected WorkerRegistered, got {other:?}; retrying");
                     tokio::select! {
                         _ = tokio::time::sleep(backoff) => {}
+                        reason = recv_drain(&mut ext_drain_rx, &mut imds_drain_rx) => {
+                            tracing::info!(reason, "drain requested while disconnected; exiting cleanly");
+                            return Ok(());
+                        }
                         _ = &mut shutdown => return Ok(()),
                     }
                     backoff = (backoff * 2).min(max_backoff);
@@ -2211,6 +2518,10 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                 tracing::warn!("coordinator closed WorkerSession before WorkerRegistered");
                 tokio::select! {
                     _ = tokio::time::sleep(backoff) => {}
+                    reason = recv_drain(&mut ext_drain_rx, &mut imds_drain_rx) => {
+                        tracing::info!(reason, "drain requested while disconnected; exiting cleanly");
+                        return Ok(());
+                    }
                     _ = &mut shutdown => return Ok(()),
                 }
                 backoff = (backoff * 2).min(max_backoff);
@@ -2220,6 +2531,10 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                 tracing::warn!(error = %err, "error reading WorkerRegistered; retrying");
                 tokio::select! {
                     _ = tokio::time::sleep(backoff) => {}
+                    reason = recv_drain(&mut ext_drain_rx, &mut imds_drain_rx) => {
+                        tracing::info!(reason, "drain requested while disconnected; exiting cleanly");
+                        return Ok(());
+                    }
                     _ = &mut shutdown => return Ok(()),
                 }
                 backoff = (backoff * 2).min(max_backoff);
@@ -2273,6 +2588,10 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
             drop(_session_secret_guard);
             tokio::select! {
                 _ = tokio::time::sleep(backoff) => {}
+                reason = recv_drain(&mut ext_drain_rx, &mut imds_drain_rx) => {
+                    tracing::info!(reason, "drain requested while disconnected; exiting cleanly");
+                    return Ok(());
+                }
                 _ = &mut shutdown => return Ok(()),
             }
             backoff = (backoff * 2).min(max_backoff);
@@ -2293,6 +2612,10 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                 drop(_session_secret_guard);
                 tokio::select! {
                     _ = tokio::time::sleep(backoff) => {}
+                    reason = recv_drain(&mut ext_drain_rx, &mut imds_drain_rx) => {
+                        tracing::info!(reason, "drain requested while disconnected; exiting cleanly");
+                        return Ok(());
+                    }
                     _ = &mut shutdown => return Ok(()),
                 }
                 backoff = (backoff * 2).min(max_backoff);
@@ -2327,15 +2650,50 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
         ));
         let mut job_tasks: JoinSet<()> = JoinSet::new();
         let mut should_shutdown = false;
+        let mut drain_deadline: Option<tokio::time::Instant> = None;
+        let mut drain_completed_cleanly = false;
+        let mut force_shutdown = false;
+        let mut stream_closed = false;
         let mut next_ping_seq: u64 = 1;
         let mut pending_pings: HashMap<u64, Instant> = HashMap::new();
 
         loop {
             while job_tasks.try_join_next().is_some() {}
+            if draining && job_tasks.is_empty() {
+                drain_completed_cleanly = true;
+                break;
+            }
 
             tokio::select! {
                 _ = &mut shutdown => {
                     should_shutdown = true;
+                    force_shutdown = true;
+                    break;
+                }
+                reason = recv_drain(&mut ext_drain_rx, &mut imds_drain_rx), if !draining => {
+                    enter_worker_drain(
+                        reason,
+                        &mut draining,
+                        &mut should_shutdown,
+                        &mut drain_deadline,
+                        drain_timeout,
+                        job_tasks.len(),
+                        &out_tx,
+                    )
+                    .await;
+                }
+                Some(_) = job_tasks.join_next(), if !job_tasks.is_empty() => {}
+                _ = async {
+                    if let Some(deadline) = drain_deadline {
+                        tokio::time::sleep_until(deadline).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                }, if drain_deadline.is_some() => {
+                    tracing::warn!(
+                        remaining_tasks = job_tasks.len(),
+                        "worker drain timeout expired; cancelling remaining jobs"
+                    );
                     break;
                 }
                 _ = hb_interval.tick() => {
@@ -2365,13 +2723,39 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                         })),
                     };
                     if out_tx.send(hb).await.is_err() {
+                        stream_closed = true;
                         break;
                     }
                 }
                 inbound_res = inbound.message() => {
                     match inbound_res {
                         Ok(Some(msg)) => match msg.msg {
+                            Some(coordinator_to_worker::Msg::Drain(_)) => {
+                                enter_worker_drain(
+                                    "coordinator_drain",
+                                    &mut draining,
+                                    &mut should_shutdown,
+                                    &mut drain_deadline,
+                                    drain_timeout,
+                                    job_tasks.len(),
+                                    &out_tx,
+                                )
+                                .await;
+                            }
                             Some(coordinator_to_worker::Msg::AssignJob(assign)) => {
+                                if draining {
+                                    let _ = out_tx
+                                        .send(WorkerToCoordinator {
+                                            msg: Some(worker_to_coordinator::Msg::JobError(
+                                                JobExecutionError {
+                                                    job_id: assign.job_id,
+                                                    reason: "worker draining".to_string(),
+                                                },
+                                            )),
+                                        })
+                                        .await;
+                                    continue;
+                                }
                                 let job_id = assign.job_id;
                                 let disable_pipelining = assign.disable_pipelining;
                                 let shard_spec = assign.shard_spec;
@@ -2500,6 +2884,14 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                                 }
                             }
                             Some(coordinator_to_worker::Msg::InstallToolchain(req)) => {
+                                if draining {
+                                    tracing::debug!(
+                                        commit_hash = %req.commit_hash,
+                                        target = %req.target_triple,
+                                        "ignoring InstallToolchain while worker is draining"
+                                    );
+                                    continue;
+                                }
                                 if !config.worker.auto_install_toolchains {
                                     tracing::debug!(
                                         commit_hash = %req.commit_hash,
@@ -2539,6 +2931,7 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                                         .await
                                         .is_err()
                                     {
+                                        stream_closed = true;
                                         break;
                                     }
                                     continue;
@@ -2702,6 +3095,16 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                                 }
                             }
                             Some(coordinator_to_worker::Msg::BitcodeCguTask(task)) => {
+                                if draining {
+                                    send_bitcode_cgu_done_err(
+                                        &out_tx,
+                                        &task,
+                                        "worker draining".to_string(),
+                                        Instant::now(),
+                                    )
+                                    .await;
+                                    continue;
+                                }
                                 if !enable_bitcode_sharding {
                                     let out_tx_c = out_tx.clone();
                                     job_tasks.spawn(async move {
@@ -2785,6 +3188,19 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                                 }
                             }
                             Some(coordinator_to_worker::Msg::AssignCJob(assign)) => {
+                                if draining {
+                                    let _ = out_tx
+                                        .send(WorkerToCoordinator {
+                                            msg: Some(worker_to_coordinator::Msg::JobError(
+                                                JobExecutionError {
+                                                    job_id: assign.job_id,
+                                                    reason: "worker draining".to_string(),
+                                                },
+                                            )),
+                                        })
+                                        .await;
+                                    continue;
+                                }
                                 let job_id = assign.job_id;
                                 let Some(req) = assign.request else {
                                     let _ = out_tx
@@ -2837,16 +3253,16 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                                     .await;
                                 });
                             }
-                            Some(coordinator_to_worker::Msg::Registered(_))
-                            | Some(coordinator_to_worker::Msg::Drain(_))
-                            | None => {}
+                            Some(coordinator_to_worker::Msg::Registered(_)) | None => {}
                         },
                         Ok(None) => {
                             tracing::info!("coordinator closed WorkerSession stream");
+                            stream_closed = true;
                             break;
                         }
                         Err(err) => {
                             tracing::warn!(error = %err, "WorkerSession stream error");
+                            stream_closed = true;
                             break;
                         }
                     }
@@ -2856,6 +3272,113 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
 
         *active_out_tx.lock().expect("active_out_tx mutex poisoned") = None;
         drop(_session_secret_guard);
+
+        if drain_completed_cleanly
+            && !force_shutdown
+            && let Some(deadline) = drain_deadline
+        {
+            {
+                let bg_drain = bg_uploads.wait_drained_until(deadline);
+                tokio::pin!(bg_drain);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = &mut shutdown => {
+                            force_shutdown = true;
+                            break;
+                        }
+                        all_uploaded = &mut bg_drain => {
+                            tracing::info!(all_uploaded, "worker background upload drain finished");
+                            break;
+                        }
+                        _ = hb_interval.tick(), if !stream_closed => {
+                            let hb = WorkerToCoordinator {
+                                msg: Some(worker_to_coordinator::Msg::Heartbeat(WorkerHeartbeat {
+                                    active_jobs: active_jobs.load(Ordering::Relaxed),
+                                    speed_score: load_speed_score(&speed_score),
+                                    rtt_ms: measured_rtt_ms,
+                                    ping_seq: 0,
+                                })),
+                            };
+                            if out_tx.send(hb).await.is_err() {
+                                stream_closed = true;
+                                break;
+                            }
+                        }
+                        inbound_res = inbound.message(), if !stream_closed => {
+                            match inbound_res {
+                                Ok(Some(msg)) => match msg.msg {
+                                    Some(coordinator_to_worker::Msg::AssignJob(assign)) => {
+                                        let _ = out_tx
+                                            .send(WorkerToCoordinator {
+                                                msg: Some(worker_to_coordinator::Msg::JobError(
+                                                    JobExecutionError {
+                                                        job_id: assign.job_id,
+                                                        reason: "worker draining".to_string(),
+                                                    },
+                                                )),
+                                            })
+                                            .await;
+                                    }
+                                    Some(coordinator_to_worker::Msg::AssignCJob(assign)) => {
+                                        let _ = out_tx
+                                            .send(WorkerToCoordinator {
+                                                msg: Some(worker_to_coordinator::Msg::JobError(
+                                                    JobExecutionError {
+                                                        job_id: assign.job_id,
+                                                        reason: "worker draining".to_string(),
+                                                    },
+                                                )),
+                                            })
+                                            .await;
+                                    }
+                                    Some(coordinator_to_worker::Msg::BitcodeCguTask(task)) => {
+                                        send_bitcode_cgu_done_err(
+                                            &out_tx,
+                                            &task,
+                                            "worker draining".to_string(),
+                                            Instant::now(),
+                                        )
+                                        .await;
+                                    }
+                                    _ => {}
+                                },
+                                Ok(None) | Err(_) => {
+                                    stream_closed = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !force_shutdown && !stream_closed {
+                *active_out_tx.lock().expect("active_out_tx mutex poisoned") = None;
+                drop(out_tx);
+                let flush_deadline =
+                    deadline.min(tokio::time::Instant::now() + Duration::from_secs(5));
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = &mut shutdown => {
+                            force_shutdown = true;
+                            break;
+                        }
+                        _ = tokio::time::sleep_until(flush_deadline) => {
+                            tracing::debug!("worker outbound drain flush wait timed out");
+                            break;
+                        }
+                        res = inbound.message() => match res {
+                            Ok(Some(_)) => {}
+                            Ok(None) | Err(_) => break,
+                        }
+                    }
+                }
+            }
+        }
+
+        let _ = force_shutdown;
 
         // Drain and fire all active cancellations immediately so no orphaned rustc processes survive.
         let pending_cancels: Vec<_> = {
@@ -2888,6 +3411,10 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
 
         tokio::select! {
             _ = tokio::time::sleep(backoff) => {}
+            reason = recv_drain(&mut ext_drain_rx, &mut imds_drain_rx) => {
+                tracing::info!(reason, "drain requested while disconnected; exiting cleanly");
+                return Ok(());
+            }
             _ = &mut shutdown => return Ok(()),
         }
         backoff = (backoff * 2).min(max_backoff);
@@ -10645,5 +11172,806 @@ mod tests {
             msg.contains("http://"),
             "expected error mentioning plaintext http://, got: {msg}"
         );
+    }
+
+    #[tokio::test]
+    async fn background_upload_supervisor_wait_drained_until_waits_and_times_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging_dir = dir.path().join(UPLOAD_STAGING_DIR_NAME);
+        let supervisor = BackgroundUploadSupervisor::new(staging_dir);
+
+        let src_1 = dir.path().join("blob-1.bin");
+        std::fs::write(&src_1, b"hello background upload").unwrap();
+        let staged_1 = supervisor
+            .stage_file(&src_1, "1111111111111111111111111111111111111111111111111111111111111111")
+            .unwrap();
+        let staged_1_path = staged_1.path.clone();
+        assert!(staged_1_path.exists());
+
+        supervisor.spawn_task(async move {
+            let _keep = staged_1;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+
+        let drained = supervisor
+            .wait_drained_until(tokio::time::Instant::now() + Duration::from_secs(2))
+            .await;
+        assert!(drained, "expected wait_drained_until to return true");
+        assert!(
+            !staged_1_path.exists(),
+            "expected staged file 1 to be cleaned after task completion"
+        );
+
+        let src_2 = dir.path().join("blob-2.bin");
+        std::fs::write(&src_2, b"stalled background upload").unwrap();
+        let staged_2 = supervisor
+            .stage_file(&src_2, "2222222222222222222222222222222222222222222222222222222222222222")
+            .unwrap();
+        let staged_2_path = staged_2.path.clone();
+        assert!(staged_2_path.exists());
+
+        supervisor.spawn_task(async move {
+            let _keep = staged_2;
+            std::future::pending::<()>().await;
+        });
+
+        let drained_timeout = supervisor
+            .wait_drained_until(tokio::time::Instant::now() + Duration::from_millis(50))
+            .await;
+        assert!(
+            !drained_timeout,
+            "expected wait_drained_until to return false on timeout"
+        );
+        assert!(
+            staged_2_path.exists(),
+            "expected staged file 2 to remain until shutdown()"
+        );
+
+        supervisor.shutdown().await;
+        assert!(
+            !staged_2_path.exists(),
+            "expected shutdown() to abort stalled upload and clean staged file 2"
+        );
+    }
+
+    #[derive(Clone)]
+    struct MockDrainCas {
+        src_digest: String,
+        src_bytes: Vec<u8>,
+        gate_rx: watch::Receiver<bool>,
+        download_started_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    }
+
+    #[tonic::async_trait]
+    impl crate::proto::cas_service_server::CasService for MockDrainCas {
+        async fn find_missing_blobs(
+            &self,
+            _request: tonic::Request<crate::proto::FindMissingBlobsRequest>,
+        ) -> Result<tonic::Response<crate::proto::FindMissingBlobsResponse>, tonic::Status>
+        {
+            Ok(tonic::Response::new(
+                crate::proto::FindMissingBlobsResponse {
+                    missing_digests: Vec::new(),
+                },
+            ))
+        }
+
+        async fn upload_blob(
+            &self,
+            request: tonic::Request<tonic::Streaming<BlobChunk>>,
+        ) -> Result<tonic::Response<crate::proto::UploadBlobResponse>, tonic::Status> {
+            let mut stream = request.into_inner();
+            let mut digest = String::new();
+            let mut raw_bytes = 0u64;
+            let mut first = true;
+            while let Some(chunk) = stream.message().await? {
+                if first {
+                    digest = chunk.digest.clone();
+                    first = false;
+                }
+                let decoded = decompress_chunk(&chunk.zstd_data, chunk.raw_len as usize)
+                    .map_err(|e| tonic::Status::invalid_argument(e.to_string()))?;
+                raw_bytes += decoded.len() as u64;
+            }
+            Ok(tonic::Response::new(crate::proto::UploadBlobResponse {
+                digest,
+                committed_bytes: raw_bytes,
+            }))
+        }
+
+        type UploadBlobLiveStream =
+            tokio_stream::wrappers::ReceiverStream<Result<UploadBlobLiveAck, tonic::Status>>;
+
+        async fn upload_blob_live(
+            &self,
+            _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+        ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("not used"))
+        }
+
+        type DownloadBlobStream =
+            tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+        async fn download_blob(
+            &self,
+            request: tonic::Request<DownloadBlobRequest>,
+        ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+            let digest = request.into_inner().digest;
+            if digest != self.src_digest {
+                return Err(tonic::Status::not_found(format!("unknown digest {digest}")));
+            }
+            if let Some(tx) = self.download_started_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let mut gate_rx = self.gate_rx.clone();
+            let bytes = self.src_bytes.clone();
+            let (tx, rx) = mpsc::channel(4);
+            tokio::spawn(async move {
+                if gate_rx.wait_for(|v| *v).await.is_err() {
+                    return;
+                }
+                if let Ok(chunks) = encode_blob_chunks(&digest, &bytes) {
+                    for chunk in chunks {
+                        if tx.send(Ok(chunk)).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+            Ok(tonic::Response::new(ReceiverStream::new(rx)))
+        }
+
+        async fn batch_upload_blobs(
+            &self,
+            _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+        ) -> Result<tonic::Response<crate::proto::BatchUploadBlobsResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("not used"))
+        }
+
+        type BatchDownloadBlobsStream = tokio_stream::wrappers::ReceiverStream<
+            Result<crate::proto::BatchDownloadBlobEvent, tonic::Status>,
+        >;
+
+        async fn batch_download_blobs(
+            &self,
+            _request: tonic::Request<BatchDownloadBlobsRequest>,
+        ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("use download_blob"))
+        }
+
+        async fn renew_session_lease(
+            &self,
+            _request: tonic::Request<crate::proto::RenewSessionLeaseRequest>,
+        ) -> Result<tonic::Response<crate::proto::RenewSessionLeaseResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("not used"))
+        }
+
+        async fn release_session_lease(
+            &self,
+            _request: tonic::Request<crate::proto::ReleaseSessionLeaseRequest>,
+        ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("not used"))
+        }
+    }
+
+    type MockDrainSession = (
+        WorkerRegister,
+        mpsc::Sender<Result<crate::proto::CoordinatorToWorker, tonic::Status>>,
+        mpsc::UnboundedReceiver<WorkerToCoordinator>,
+    );
+
+    struct MockDrainWorkerService {
+        connect_count: Arc<AtomicUsize>,
+        session_tx: mpsc::UnboundedSender<MockDrainSession>,
+    }
+
+    #[tonic::async_trait]
+    impl crate::proto::worker_service_server::WorkerService for MockDrainWorkerService {
+        type WorkerSessionStream = tokio_stream::wrappers::ReceiverStream<
+            Result<crate::proto::CoordinatorToWorker, tonic::Status>,
+        >;
+
+        async fn worker_session(
+            &self,
+            request: tonic::Request<tonic::Streaming<WorkerToCoordinator>>,
+        ) -> Result<tonic::Response<Self::WorkerSessionStream>, tonic::Status> {
+            self.connect_count.fetch_add(1, Ordering::SeqCst);
+            let mut in_stream = request.into_inner();
+            let first = in_stream
+                .message()
+                .await?
+                .ok_or_else(|| tonic::Status::invalid_argument("missing WorkerRegister"))?;
+            let reg = match first.msg {
+                Some(worker_to_coordinator::Msg::Register(r)) => r,
+                other => {
+                    return Err(tonic::Status::invalid_argument(format!(
+                        "expected WorkerRegister, got {other:?}"
+                    )));
+                }
+            };
+            let (out_tx, out_rx) = mpsc::channel(32);
+            let (obs_tx, obs_rx) = mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                while let Ok(Some(msg)) = in_stream.message().await {
+                    if obs_tx.send(msg).is_err() {
+                        break;
+                    }
+                }
+            });
+            let _ = self.session_tx.send((reg, out_tx, obs_rx));
+            Ok(tonic::Response::new(ReceiverStream::new(out_rx)))
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_graceful_drain_finishes_in_flight_job_keeps_heartbeats_rejects_new_jobs_and_does_not_reconnect()
+    {
+        use crate::proto::cas_service_server::CasServiceServer;
+        use crate::proto::worker_service_server::WorkerServiceServer;
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        let src_bytes = b"pub fn drain_test_fn() -> i32 { 42 }\n".to_vec();
+        let src_digest = blake3::hash(&src_bytes).to_hex().to_string();
+        let (cas_gate_tx, cas_gate_rx) = watch::channel(false);
+        let (download_started_tx, download_started_rx) = oneshot::channel();
+        let mock_cas = MockDrainCas {
+            src_digest: src_digest.clone(),
+            src_bytes,
+            gate_rx: cas_gate_rx,
+            download_started_tx: Arc::new(Mutex::new(Some(download_started_tx))),
+        };
+
+        let connect_count = Arc::new(AtomicUsize::new(0));
+        let (session_tx, mut session_rx) = mpsc::unbounded_channel();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let svc = MockDrainWorkerService {
+            connect_count: Arc::clone(&connect_count),
+            session_tx,
+        };
+        let server_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(WorkerServiceServer::new(svc))
+                .add_service(CasServiceServer::new(mock_cas))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        config.worker.coordinator_url = format!("http://{addr}");
+        config.worker.sandbox_mode = "none".to_string();
+        config.worker.drain_timeout_secs = 15;
+        config.worker.max_concurrent_jobs = 2;
+
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+        let (_drain_tx, drain_rx) = mpsc::unbounded_channel();
+        let worker_handle = tokio::spawn(async move {
+            run_worker_with_drain(&config, shutdown_rx, drain_rx).await
+        });
+
+        let (reg, out_tx, mut obs_rx) = tokio::time::timeout(
+            Duration::from_secs(5),
+            session_rx.recv(),
+        )
+        .await
+        .expect("timed out waiting for worker session")
+        .expect("session channel closed");
+
+        out_tx
+            .send(Ok(crate::proto::CoordinatorToWorker {
+                msg: Some(coordinator_to_worker::Msg::Registered(
+                    crate::proto::WorkerRegistered {
+                        worker_id: reg.worker_id.clone(),
+                        heartbeat_interval_ms: 100,
+                        direct_fetch_hmac_secret: Vec::new(),
+                    },
+                )),
+            }))
+            .await
+            .unwrap();
+
+        let tc = reg
+            .toolchains
+            .first()
+            .expect("expected at least one discovered toolchain on test host")
+            .clone();
+        let target_triple = tc
+            .target_triples
+            .first()
+            .cloned()
+            .unwrap_or_else(|| tc.host_triple.clone());
+
+        let inflight_req = ExecuteRequest {
+            rustc_release: tc.rustc_release.clone(),
+            rustc_commit_hash: tc.commit_hash.clone(),
+            host_triple: tc.host_triple.clone(),
+            target_triple: target_triple.clone(),
+            llvm_version: tc.llvm_version.clone(),
+            normalized_args: vec![
+                "--crate-name".to_string(),
+                "drain_ok".to_string(),
+                "--crate-type".to_string(),
+                "rlib".to_string(),
+                "--edition".to_string(),
+                "2021".to_string(),
+                format!("{CANONICAL_PREFIX}/src/lib.rs"),
+            ],
+            input_manifest: vec![InputFile {
+                canonical_path: "src/lib.rs".to_string(),
+                kind: InputKind::Regular as i32,
+                is_executable: false,
+                digest: src_digest,
+                symlink_target: String::new(),
+            }],
+            link_mode: LinkMode::None as i32,
+            ..Default::default()
+        };
+
+        out_tx
+            .send(Ok(crate::proto::CoordinatorToWorker {
+                msg: Some(coordinator_to_worker::Msg::AssignJob(
+                    crate::proto::AssignJob {
+                        job_id: "job-inflight".to_string(),
+                        request: Some(inflight_req.clone()),
+                        ..Default::default()
+                    },
+                )),
+            }))
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), download_started_rx)
+            .await
+            .expect("in-flight job did not start downloading input")
+            .unwrap();
+
+        // Send Drain signal from coordinator.
+        out_tx
+            .send(Ok(crate::proto::CoordinatorToWorker {
+                msg: Some(coordinator_to_worker::Msg::Drain(
+                    crate::proto::DrainWorkerSignal {},
+                )),
+            }))
+            .await
+            .unwrap();
+
+        // Wait for WorkerDraining and at least 2 subsequent Heartbeats while draining.
+        let mut saw_draining = false;
+        let mut heartbeats_during_drain = 0usize;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !saw_draining || heartbeats_during_drain < 2 {
+                let msg = obs_rx.recv().await.expect("obs_rx closed unexpectedly");
+                match msg.msg {
+                    Some(worker_to_coordinator::Msg::Draining(_)) => {
+                        saw_draining = true;
+                    }
+                    Some(worker_to_coordinator::Msg::Heartbeat(_)) if saw_draining => {
+                        heartbeats_during_drain += 1;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("did not observe WorkerDraining + heartbeats during drain");
+
+        // Send racing AssignJob, AssignCJob, and BitcodeCguTask while draining.
+        out_tx
+            .send(Ok(crate::proto::CoordinatorToWorker {
+                msg: Some(coordinator_to_worker::Msg::AssignJob(
+                    crate::proto::AssignJob {
+                        job_id: "job-race-rust".to_string(),
+                        request: Some(inflight_req),
+                        ..Default::default()
+                    },
+                )),
+            }))
+            .await
+            .unwrap();
+        out_tx
+            .send(Ok(crate::proto::CoordinatorToWorker {
+                msg: Some(coordinator_to_worker::Msg::AssignCJob(
+                    crate::proto::AssignCJob {
+                        job_id: "job-race-c".to_string(),
+                        request: Some(ExecuteCRequest::default()),
+                    },
+                )),
+            }))
+            .await
+            .unwrap();
+        out_tx
+            .send(Ok(crate::proto::CoordinatorToWorker {
+                msg: Some(coordinator_to_worker::Msg::BitcodeCguTask(
+                    BitcodeCguTask {
+                        task_id: "task-race-bitcode".to_string(),
+                        parent_job_id: "parent-race".to_string(),
+                        cgu_id: "cgu0".to_string(),
+                        ..Default::default()
+                    },
+                )),
+            }))
+            .await
+            .unwrap();
+
+        let mut rejected_rust = false;
+        let mut rejected_c = false;
+        let mut rejected_bitcode = false;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !(rejected_rust && rejected_c && rejected_bitcode) {
+                let msg = obs_rx.recv().await.expect("obs_rx closed before rejections");
+                match msg.msg {
+                    Some(worker_to_coordinator::Msg::JobError(err))
+                        if err.job_id == "job-race-rust" =>
+                    {
+                        assert_eq!(err.reason, "worker draining");
+                        rejected_rust = true;
+                    }
+                    Some(worker_to_coordinator::Msg::JobError(err))
+                        if err.job_id == "job-race-c" =>
+                    {
+                        assert_eq!(err.reason, "worker draining");
+                        rejected_c = true;
+                    }
+                    Some(worker_to_coordinator::Msg::BitcodeCguDone(done))
+                        if done.task_id == "task-race-bitcode" =>
+                    {
+                        assert!(!done.ok);
+                        assert_eq!(done.error, "worker draining");
+                        rejected_bitcode = true;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for draining rejections");
+
+        // Let the in-flight job proceed and complete.
+        cas_gate_tx.send(true).unwrap();
+
+        let mut inflight_finished = false;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(msg) = obs_rx.recv().await {
+                match msg.msg {
+                    Some(worker_to_coordinator::Msg::JobCompleted(done))
+                        if done.job_id == "job-inflight" =>
+                    {
+                        inflight_finished = true;
+                    }
+                    Some(worker_to_coordinator::Msg::JobError(err))
+                        if err.job_id == "job-inflight" =>
+                    {
+                        panic!("in-flight job failed unexpectedly during drain: {}", err.reason);
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for worker to close outbound stream after in-flight job");
+        assert!(inflight_finished, "expected job-inflight JobCompleted");
+
+        // Close coordinator response stream cleanly as soon as worker half-closes out_tx.
+        drop(out_tx);
+
+        let worker_res = tokio::time::timeout(Duration::from_secs(5), worker_handle)
+            .await
+            .expect("worker did not exit cleanly after drain")
+            .unwrap();
+        assert!(worker_res.is_ok(), "worker returned error: {worker_res:?}");
+        assert_eq!(
+            connect_count.load(Ordering::SeqCst),
+            1,
+            "draining worker must not reconnect"
+        );
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn worker_drain_timeout_cancels_stuck_job_and_exits() {
+        use crate::proto::cas_service_server::CasServiceServer;
+        use crate::proto::worker_service_server::WorkerServiceServer;
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        let src_bytes = b"pub fn stuck() -> i32 { 1 }\n".to_vec();
+        let src_digest = blake3::hash(&src_bytes).to_hex().to_string();
+        let (_cas_gate_tx, cas_gate_rx) = watch::channel(false);
+        let (download_started_tx, download_started_rx) = oneshot::channel();
+        let mock_cas = MockDrainCas {
+            src_digest: src_digest.clone(),
+            src_bytes,
+            gate_rx: cas_gate_rx,
+            download_started_tx: Arc::new(Mutex::new(Some(download_started_tx))),
+        };
+
+        let connect_count = Arc::new(AtomicUsize::new(0));
+        let (session_tx, mut session_rx) = mpsc::unbounded_channel();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let svc = MockDrainWorkerService {
+            connect_count: Arc::clone(&connect_count),
+            session_tx,
+        };
+        let server_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(WorkerServiceServer::new(svc))
+                .add_service(CasServiceServer::new(mock_cas))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        config.worker.coordinator_url = format!("http://{addr}");
+        config.worker.sandbox_mode = "none".to_string();
+        config.worker.drain_timeout_secs = 1;
+
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+        let (drain_tx, drain_rx) = mpsc::unbounded_channel();
+        let worker_handle = tokio::spawn(async move {
+            run_worker_with_drain(&config, shutdown_rx, drain_rx).await
+        });
+
+        let (reg, out_tx, mut obs_rx) = tokio::time::timeout(
+            Duration::from_secs(5),
+            session_rx.recv(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        out_tx
+            .send(Ok(crate::proto::CoordinatorToWorker {
+                msg: Some(coordinator_to_worker::Msg::Registered(
+                    crate::proto::WorkerRegistered {
+                        worker_id: reg.worker_id.clone(),
+                        heartbeat_interval_ms: 500,
+                        direct_fetch_hmac_secret: Vec::new(),
+                    },
+                )),
+            }))
+            .await
+            .unwrap();
+
+        let tc = reg.toolchains.first().expect("expected toolchain").clone();
+        let target_triple = tc
+            .target_triples
+            .first()
+            .cloned()
+            .unwrap_or_else(|| tc.host_triple.clone());
+
+        out_tx
+            .send(Ok(crate::proto::CoordinatorToWorker {
+                msg: Some(coordinator_to_worker::Msg::AssignJob(
+                    crate::proto::AssignJob {
+                        job_id: "job-stuck".to_string(),
+                        request: Some(ExecuteRequest {
+                            rustc_release: tc.rustc_release,
+                            rustc_commit_hash: tc.commit_hash,
+                            host_triple: tc.host_triple,
+                            target_triple,
+                            llvm_version: tc.llvm_version,
+                            normalized_args: vec![
+                                "--crate-type".to_string(),
+                                "rlib".to_string(),
+                                format!("{CANONICAL_PREFIX}/src/lib.rs"),
+                            ],
+                            input_manifest: vec![InputFile {
+                                canonical_path: "src/lib.rs".to_string(),
+                                kind: InputKind::Regular as i32,
+                                is_executable: false,
+                                digest: src_digest,
+                                symlink_target: String::new(),
+                            }],
+                            link_mode: LinkMode::None as i32,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                )),
+            }))
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), download_started_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let drain_started = Instant::now();
+        drain_tx.send("signal").unwrap();
+
+        let mut saw_draining = false;
+        let mut saw_cancelled_err = false;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(msg) = obs_rx.recv().await {
+                match msg.msg {
+                    Some(worker_to_coordinator::Msg::Draining(_)) => saw_draining = true,
+                    Some(worker_to_coordinator::Msg::JobError(err))
+                        if err.job_id == "job-stuck" =>
+                    {
+                        saw_cancelled_err = true;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for stuck job cancellation on drain timeout");
+
+        assert!(saw_draining);
+        assert!(saw_cancelled_err);
+        assert!(
+            drain_started.elapsed() >= Duration::from_millis(800),
+            "expected drain to wait ~1s before timing out"
+        );
+
+        let worker_res = tokio::time::timeout(Duration::from_secs(5), worker_handle)
+            .await
+            .expect("worker did not exit after drain timeout")
+            .unwrap();
+        assert!(worker_res.is_ok());
+        assert_eq!(connect_count.load(Ordering::SeqCst), 1);
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn worker_drain_stream_drop_exits_without_reconnecting() {
+        use crate::proto::worker_service_server::WorkerServiceServer;
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        let connect_count = Arc::new(AtomicUsize::new(0));
+        let (session_tx, mut session_rx) = mpsc::unbounded_channel();
+
+        let src_bytes = b"pub fn drop_stream() -> i32 { 7 }\n".to_vec();
+        let src_digest = blake3::hash(&src_bytes).to_hex().to_string();
+        let (_cas_gate_tx, cas_gate_rx) = watch::channel(false);
+        let (download_started_tx, download_started_rx) = oneshot::channel();
+        let mock_cas = MockDrainCas {
+            src_digest: src_digest.clone(),
+            src_bytes,
+            gate_rx: cas_gate_rx,
+            download_started_tx: Arc::new(Mutex::new(Some(download_started_tx))),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let svc = MockDrainWorkerService {
+            connect_count: Arc::clone(&connect_count),
+            session_tx,
+        };
+        let server_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(WorkerServiceServer::new(svc))
+                .add_service(crate::proto::cas_service_server::CasServiceServer::new(mock_cas))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        config.worker.coordinator_url = format!("http://{addr}");
+        config.worker.sandbox_mode = "none".to_string();
+        config.worker.drain_timeout_secs = 30;
+
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+        let (drain_tx, drain_rx) = mpsc::unbounded_channel();
+        let worker_handle = tokio::spawn(async move {
+            run_worker_with_drain(&config, shutdown_rx, drain_rx).await
+        });
+
+        let (reg, out_tx, mut obs_rx) = tokio::time::timeout(
+            Duration::from_secs(5),
+            session_rx.recv(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        out_tx
+            .send(Ok(crate::proto::CoordinatorToWorker {
+                msg: Some(coordinator_to_worker::Msg::Registered(
+                    crate::proto::WorkerRegistered {
+                        worker_id: reg.worker_id,
+                        heartbeat_interval_ms: 500,
+                        direct_fetch_hmac_secret: Vec::new(),
+                    },
+                )),
+            }))
+            .await
+            .unwrap();
+
+        let tc = reg.toolchains.first().expect("expected toolchain").clone();
+        let target_triple = tc
+            .target_triples
+            .first()
+            .cloned()
+            .unwrap_or_else(|| tc.host_triple.clone());
+
+        out_tx
+            .send(Ok(crate::proto::CoordinatorToWorker {
+                msg: Some(coordinator_to_worker::Msg::AssignJob(
+                    crate::proto::AssignJob {
+                        job_id: "job-drop-mid-drain".to_string(),
+                        request: Some(ExecuteRequest {
+                            rustc_release: tc.rustc_release,
+                            rustc_commit_hash: tc.commit_hash,
+                            host_triple: tc.host_triple,
+                            target_triple,
+                            llvm_version: tc.llvm_version,
+                            normalized_args: vec![
+                                "--crate-type".to_string(),
+                                "rlib".to_string(),
+                                format!("{CANONICAL_PREFIX}/src/lib.rs"),
+                            ],
+                            input_manifest: vec![InputFile {
+                                canonical_path: "src/lib.rs".to_string(),
+                                kind: InputKind::Regular as i32,
+                                is_executable: false,
+                                digest: src_digest,
+                                symlink_target: String::new(),
+                            }],
+                            link_mode: LinkMode::None as i32,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                )),
+            }))
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), download_started_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Enter drain, confirm WorkerDraining is emitted, then drop coordinator stream mid-drain.
+        drain_tx.send("imds_spot_notice").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let msg = obs_rx.recv().await.unwrap();
+                if matches!(msg.msg, Some(worker_to_coordinator::Msg::Draining(_))) {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        drop(out_tx);
+
+        let worker_res = tokio::time::timeout(Duration::from_secs(5), worker_handle)
+            .await
+            .expect("worker did not exit after stream drop during drain")
+            .unwrap();
+        assert!(worker_res.is_ok());
+        assert_eq!(
+            connect_count.load(Ordering::SeqCst),
+            1,
+            "expected 0 reconnect attempts after stream drop during drain"
+        );
+        server_task.abort();
     }
 }
