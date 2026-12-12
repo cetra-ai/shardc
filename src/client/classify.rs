@@ -64,6 +64,8 @@ pub struct ClassifiedRemote {
     pub cli_native_libs: Vec<NativeLibSpec>,
     pub external_native_search_dirs: Vec<PathBuf>,
     pub requires_external_native_linking: bool,
+    /// True iff user supplied a `--remap-path-prefix` whose source matched `manifest_dir`.
+    pub has_user_src_remap: bool,
     pub normalized_args: Vec<String>,
 }
 
@@ -845,6 +847,7 @@ pub fn classify_rustc_args(
     let mut opt_level = "0".to_string();
     let mut split_debuginfo: Option<String> = None;
     let mut saw_out_dir = false;
+    let mut has_user_src_remap = false;
     let mut is_test_crate = false;
     let mut input_rs_abs: Option<PathBuf> = None;
     let mut input_rs_raw: Option<String> = None;
@@ -1197,6 +1200,7 @@ pub fn classify_rustc_args(
             }
             let from_abs = lexical_normalize(&cwd.join(from_raw));
             if let Some(mdir) = manifest_dir_norm.as_deref() {
+                let before_len = normalized_args.len();
                 push_remap_for_root(
                     &mut normalized_args,
                     &from_abs,
@@ -1204,6 +1208,9 @@ pub fn classify_rustc_args(
                     mdir,
                     &format!("{CANONICAL_PREFIX}/src"),
                 );
+                if normalized_args.len() > before_len {
+                    has_user_src_remap = true;
+                }
             }
             if let Some(odir) = out_dir_env_norm.as_deref() {
                 push_remap_for_root(
@@ -1614,6 +1621,7 @@ pub fn classify_rustc_args(
             cli_native_libs,
             external_native_search_dirs,
             requires_external_native_linking: false,
+            has_user_src_remap,
             normalized_args,
         });
     }
@@ -1668,6 +1676,7 @@ pub fn classify_rustc_args(
             cli_native_libs,
             external_native_search_dirs,
             requires_external_native_linking: false,
+            has_user_src_remap,
             normalized_args,
         });
     }
@@ -1816,6 +1825,7 @@ pub fn classify_rustc_args(
                 cli_native_libs: Vec::new(),
                 external_native_search_dirs: Vec::new(),
                 requires_external_native_linking: false,
+                has_user_src_remap,
                 normalized_args: filtered_args,
             },
             dag_ctx: shard_dag_ctx,
@@ -1893,6 +1903,7 @@ pub fn classify_rustc_args(
             cli_native_libs,
             external_native_search_dirs,
             requires_external_native_linking,
+            has_user_src_remap,
             normalized_args,
         };
 
@@ -2208,6 +2219,7 @@ mod tests {
         ]);
         match classify_rustc_args(&args, cwd, Some(cwd), Some(&out_dir), None, &[]) {
             Classification::RemoteEligible(c) => {
+                assert!(c.has_user_src_remap);
                 assert!(c
                     .normalized_args
                     .contains(&"/__shardc__/src=/workspace".to_string()));
@@ -2226,6 +2238,18 @@ mod tests {
             Classification::LocalOnly { reason, .. } => {
                 panic!("expected RemoteEligible, got LocalOnly: {reason}")
             }
+        }
+
+        // Unrelated --remap-path-prefix (source outside manifest_dir) leaves has_user_src_remap == false.
+        let unrelated_remap = s(&[
+            "--crate-type",
+            "rlib",
+            "--remap-path-prefix=/unrelated/host/path=/other",
+            "src/lib.rs",
+        ]);
+        match classify_rustc_args(&unrelated_remap, cwd, Some(cwd), Some(&out_dir), None, &[]) {
+            Classification::RemoteEligible(c) => assert!(!c.has_user_src_remap),
+            other => panic!("expected RemoteEligible, got {other:?}"),
         }
 
         // --remap-path-scope=debuginfo -> LocalOnly

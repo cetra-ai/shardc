@@ -667,14 +667,115 @@ async fn remote_direct_no_daemon_path_also_remaps_workspace_and_not_external() {
     let run_harness = Command::new(&harness_bin).output().await.unwrap();
     assert_output_ok(&run_harness, "execute harness binary");
     let ext_file_str = String::from_utf8_lossy(&run_harness.stdout).trim().to_string();
+    assert_eq!(
+        ext_file_str, "src/lib.rs",
+        "expected universal portable remap 'src/lib.rs' for local absolute path dep, got {ext_file_str:?}"
+    );
     assert!(
-        ext_file_str.starts_with("/__shardc__/src/"),
-        "expected canonical /__shardc__/src/ prefix for external crate file!(), got {ext_file_str:?}"
+        !ext_file_str.contains("/__shardc__/"),
+        "external crate file!() must not leak /__shardc__/ prefix, got {ext_file_str:?}"
     );
     assert!(
         !ext_file_str.contains(&*ext_dir.path().to_string_lossy()),
         "external crate file!() must not leak host path {}, got {ext_file_str:?}",
         ext_dir.path().display()
+    );
+
+    // 3. Simulated registry crate (<tmp>/registry/src/index.crates.io-test/reg_lib-0.1.0 with
+    //    .cargo-ok so detect_is_workspace_crate == false) -> remaps to "reg_lib-0.1.0/src/lib.rs".
+    let reg_dir = scratch
+        .path()
+        .join("registry/src/index.crates.io-test/reg_lib-0.1.0");
+    write_file(&reg_dir.join(".cargo-ok"), "{}");
+    write_file(
+        &reg_dir.join("Cargo.toml"),
+        "[package]\nname = \"reg_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    let reg_lib_rs = reg_dir.join("src/lib.rs");
+    write_file(
+        &reg_lib_rs,
+        "pub fn where_am_i() -> &'static str { file!() }\n",
+    );
+
+    let reg_out_dir = scratch.path().join("reg_out");
+    fs::create_dir_all(&reg_out_dir).unwrap();
+    let trace_reg = scratch.path().join("traces/direct_reg.jsonl");
+
+    let mut cfg_reg = Config {
+        data_dir: Some(scratch.path().join("client_data")),
+        ..Config::default()
+    };
+    cfg_reg.client.coordinator_url = coord.coord_url.clone();
+    cfg_reg.client.colocated_worker = true;
+    cfg_reg.client.speculative_hedge_delay_ms = 0;
+    cfg_reg.client.bwob = Some(false);
+    cfg_reg.client.trace_file = Some(trace_reg.clone());
+
+    let args_reg = vec![
+        "--crate-name".to_string(),
+        "reg_lib".to_string(),
+        "--crate-type".to_string(),
+        "rlib".to_string(),
+        "--edition".to_string(),
+        "2021".to_string(),
+        "--out-dir".to_string(),
+        reg_out_dir.to_string_lossy().into_owned(),
+        reg_lib_rs.to_string_lossy().into_owned(),
+    ];
+    let env_reg = direct_client_env(&reg_dir);
+    let out_reg = run_wrap_with_env(&cfg_reg, Path::new("rustc"), &args_reg, ws.path(), &env_reg)
+        .await
+        .unwrap();
+    assert_eq!(
+        out_reg.exit_code,
+        0,
+        "direct remote reg rlib failed: {}",
+        String::from_utf8_lossy(&out_reg.stderr)
+    );
+    let reg_recs = parse_trace_jsonl(&trace_reg);
+    assert_eq!(reg_recs.len(), 1, "expected 1 trace record, got {reg_recs:?}");
+    assert_eq!(reg_recs[0].outcome, "remote_miss", "got {:?}", reg_recs[0]);
+
+    let reg_rlib_path = reg_out_dir.join("libreg_lib.rlib");
+    assert!(
+        reg_rlib_path.is_file(),
+        "expected materialized .rlib at {}",
+        reg_rlib_path.display()
+    );
+    let reg_harness_dir = scratch.path().join("reg_harness");
+    let reg_harness_rs = reg_harness_dir.join("main.rs");
+    let reg_harness_bin = reg_harness_dir.join("harness");
+    write_file(
+        &reg_harness_rs,
+        "fn main() { println!(\"{}\", reg_lib::where_am_i()); }\n",
+    );
+    let reg_link_out = Command::new("rustc")
+        .args([
+            "--edition",
+            "2021",
+            "--extern",
+            &format!("reg_lib={}", reg_rlib_path.display()),
+            "-o",
+            &reg_harness_bin.to_string_lossy(),
+            &reg_harness_rs.to_string_lossy(),
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(&reg_link_out, "link local harness against materialized reg_lib.rlib");
+
+    let run_reg_harness = Command::new(&reg_harness_bin).output().await.unwrap();
+    assert_output_ok(&run_reg_harness, "execute reg harness binary");
+    let reg_file_str = String::from_utf8_lossy(&run_reg_harness.stdout)
+        .trim()
+        .to_string();
+    assert_eq!(
+        reg_file_str, "reg_lib-0.1.0/src/lib.rs",
+        "expected sanitized crate dir prefix for simulated registry crate, got {reg_file_str:?}"
+    );
+    assert!(
+        !reg_file_str.contains("/__shardc__/"),
+        "registry crate file!() must not leak /__shardc__/ prefix, got {reg_file_str:?}"
     );
 
     worker.shutdown().await;
