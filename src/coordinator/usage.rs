@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS tenant_usage_hourly (
     cas_upload_bytes INTEGER NOT NULL DEFAULT 0,
     cas_download_bytes INTEGER NOT NULL DEFAULT 0,
     peak_private_cas_bytes INTEGER NOT NULL DEFAULT 0,
+    active_compile_ms INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (tenant_id, bucket_start_unix_secs)
 );
 CREATE INDEX IF NOT EXISTS idx_tenant_usage_bucket
@@ -52,8 +53,9 @@ INSERT INTO tenant_usage_hourly (
     c_ac_misses,
     cas_upload_bytes,
     cas_download_bytes,
-    peak_private_cas_bytes
-) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+    peak_private_cas_bytes,
+    active_compile_ms
+) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
 ON CONFLICT(tenant_id, bucket_start_unix_secs) DO UPDATE SET
     jobs_executed = CASE WHEN tenant_usage_hourly.jobs_executed > 9223372036854775807 - excluded.jobs_executed THEN 9223372036854775807 ELSE tenant_usage_hourly.jobs_executed + excluded.jobs_executed END,
     jobs_failed = CASE WHEN tenant_usage_hourly.jobs_failed > 9223372036854775807 - excluded.jobs_failed THEN 9223372036854775807 ELSE tenant_usage_hourly.jobs_failed + excluded.jobs_failed END,
@@ -66,7 +68,8 @@ ON CONFLICT(tenant_id, bucket_start_unix_secs) DO UPDATE SET
     c_ac_misses = CASE WHEN tenant_usage_hourly.c_ac_misses > 9223372036854775807 - excluded.c_ac_misses THEN 9223372036854775807 ELSE tenant_usage_hourly.c_ac_misses + excluded.c_ac_misses END,
     cas_upload_bytes = CASE WHEN tenant_usage_hourly.cas_upload_bytes > 9223372036854775807 - excluded.cas_upload_bytes THEN 9223372036854775807 ELSE tenant_usage_hourly.cas_upload_bytes + excluded.cas_upload_bytes END,
     cas_download_bytes = CASE WHEN tenant_usage_hourly.cas_download_bytes > 9223372036854775807 - excluded.cas_download_bytes THEN 9223372036854775807 ELSE tenant_usage_hourly.cas_download_bytes + excluded.cas_download_bytes END,
-    peak_private_cas_bytes = MAX(tenant_usage_hourly.peak_private_cas_bytes, excluded.peak_private_cas_bytes)
+    peak_private_cas_bytes = MAX(tenant_usage_hourly.peak_private_cas_bytes, excluded.peak_private_cas_bytes),
+    active_compile_ms = CASE WHEN tenant_usage_hourly.active_compile_ms > 9223372036854775807 - excluded.active_compile_ms THEN 9223372036854775807 ELSE tenant_usage_hourly.active_compile_ms + excluded.active_compile_ms END
 ";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -83,6 +86,7 @@ pub struct UsageCounters {
     pub cas_upload_bytes: u64,
     pub cas_download_bytes: u64,
     pub peak_private_cas_bytes: u64,
+    pub active_compile_ms: u64,
 }
 
 impl UsageCounters {
@@ -103,6 +107,9 @@ impl UsageCounters {
         self.peak_private_cas_bytes = self
             .peak_private_cas_bytes
             .max(other.peak_private_cas_bytes);
+        self.active_compile_ms = self
+            .active_compile_ms
+            .saturating_add(other.active_compile_ms);
     }
 }
 
@@ -164,6 +171,12 @@ fn migrate_usage_schema(conn: &Connection) -> anyhow::Result<()> {
             [],
         )?;
     }
+    if !cols.iter().any(|c| c == "active_compile_ms") {
+        conn.execute(
+            "ALTER TABLE tenant_usage_hourly ADD COLUMN active_compile_ms INTEGER NOT NULL DEFAULT 0;",
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -190,6 +203,7 @@ fn flush_drained_to_db(
                 clamp_u64_to_i64(c.cas_upload_bytes),
                 clamp_u64_to_i64(c.cas_download_bytes),
                 clamp_u64_to_i64(c.peak_private_cas_bytes),
+                clamp_u64_to_i64(c.active_compile_ms),
             ])?;
         }
     }
@@ -419,7 +433,8 @@ impl UsageStore {
                 c_ac_misses,
                 cas_upload_bytes,
                 cas_download_bytes,
-                peak_private_cas_bytes
+                peak_private_cas_bytes,
+                active_compile_ms
              FROM tenant_usage_hourly
              WHERE tenant_id = ?1
                AND (?2 IS NULL OR bucket_start_unix_secs >= ?2)
@@ -443,6 +458,7 @@ impl UsageStore {
                 row.get::<_, i64>(10)?,
                 row.get::<_, i64>(11)?,
                 row.get::<_, i64>(12)?,
+                row.get::<_, i64>(13)?,
             ))
         })?;
 
@@ -462,6 +478,7 @@ impl UsageStore {
                 cas_upload_bytes,
                 cas_download_bytes,
                 peak_private_cas_bytes,
+                active_compile_ms,
             ) = row?;
             let counters = UsageCounters {
                 jobs_executed: nonneg_i64_to_u64(jobs_executed, "jobs_executed")?,
@@ -479,6 +496,7 @@ impl UsageStore {
                     peak_private_cas_bytes,
                     "peak_private_cas_bytes",
                 )?,
+                active_compile_ms: nonneg_i64_to_u64(active_compile_ms, "active_compile_ms")?,
             };
             buckets.push((
                 nonneg_i64_to_u64(bucket_start, "bucket_start_unix_secs")?,
@@ -799,5 +817,65 @@ mod tests {
         let (reloaded_totals, _) = reopened.query_usage("acme", None, None, 0).unwrap();
         assert_eq!(reloaded_totals.c_ac_hits, 7);
         assert_eq!(reloaded_totals.c_ac_misses, 3);
+    }
+
+    #[test]
+    fn usage_schema_migration_adds_active_compile_ms_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("pre_trial_usage.db");
+
+        // Create a pre-trial `tenant_usage_hourly` table without `active_compile_ms`.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE tenant_usage_hourly (
+                    tenant_id TEXT NOT NULL,
+                    bucket_start_unix_secs INTEGER NOT NULL,
+                    jobs_executed INTEGER NOT NULL DEFAULT 0,
+                    jobs_failed INTEGER NOT NULL DEFAULT 0,
+                    remote_cpu_ms INTEGER NOT NULL DEFAULT 0,
+                    remote_wall_ms INTEGER NOT NULL DEFAULT 0,
+                    private_ac_hits INTEGER NOT NULL DEFAULT 0,
+                    public_ac_hits INTEGER NOT NULL DEFAULT 0,
+                    ac_misses INTEGER NOT NULL DEFAULT 0,
+                    c_ac_hits INTEGER NOT NULL DEFAULT 0,
+                    c_ac_misses INTEGER NOT NULL DEFAULT 0,
+                    cas_upload_bytes INTEGER NOT NULL DEFAULT 0,
+                    cas_download_bytes INTEGER NOT NULL DEFAULT 0,
+                    peak_private_cas_bytes INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (tenant_id, bucket_start_unix_secs)
+                );
+                INSERT INTO tenant_usage_hourly (
+                    tenant_id, bucket_start_unix_secs, remote_cpu_ms, remote_wall_ms
+                ) VALUES ('acme', 1700002800, 900, 450);
+                ",
+            )
+            .unwrap();
+        }
+
+        let store = UsageStore::open(&db_path).unwrap();
+        store.apply_update("acme", 1_700_002_800, |c| {
+            c.active_compile_ms += 321;
+        });
+        store.apply_update("acme", 1_700_006_400, |c| {
+            c.active_compile_ms += 679;
+        });
+        assert_eq!(store.flush().unwrap(), 2);
+
+        let (totals, buckets) = store.query_usage("acme", None, None, 0).unwrap();
+        assert_eq!(buckets.len(), 2);
+        assert_eq!(buckets[0].1.remote_cpu_ms, 900);
+        assert_eq!(buckets[0].1.active_compile_ms, 321);
+        assert_eq!(buckets[1].1.active_compile_ms, 679);
+        assert_eq!(totals.active_compile_ms, 1000);
+
+        drop(store);
+
+        // Reopen again to verify idempotency and persistence.
+        let reopened = UsageStore::open(&db_path).unwrap();
+        let (reloaded_totals, _) = reopened.query_usage("acme", None, None, 0).unwrap();
+        assert_eq!(reloaded_totals.active_compile_ms, 1000);
+        assert_eq!(reloaded_totals.remote_cpu_ms, 900);
     }
 }

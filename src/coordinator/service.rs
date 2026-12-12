@@ -7076,6 +7076,10 @@ impl IdentityService for IdentityServiceImpl {
             action_key_version: 2,
             supports_crates_io_fetch: self.state.crates_io_fetcher.is_some(),
             suspended: principal.is_suspended(),
+            trial_active_compile_ms: 0,
+            trial_max_active_compile_ms: 0,
+            trial_expires_at_unix_secs: 0,
+            trial_limit_reached: false,
         }))
     }
 }
@@ -7248,6 +7252,7 @@ fn usage_counters_to_proto(bucket_start_unix_secs: u64, c: &UsageCounters) -> Us
         cas_upload_bytes: c.cas_upload_bytes,
         cas_download_bytes: c.cas_download_bytes,
         peak_private_cas_bytes: c.peak_private_cas_bytes,
+        active_compile_ms: c.active_compile_ms,
     }
 }
 
@@ -7372,6 +7377,10 @@ impl UsageService for UsageServiceImpl {
             current_session_pinned_bytes,
             current_active_jobs,
             quotas,
+            trial_active_compile_ms: 0,
+            trial_max_active_compile_ms: 0,
+            trial_expires_at_unix_secs: 0,
+            trial_limit_reached: false,
         }))
     }
 }
@@ -18765,6 +18774,8 @@ mod tests {
             max_concurrent_jobs: 16,
             max_private_cas_bytes: 1024 * 1024,
             max_session_pin_bytes: 512 * 1024,
+            max_active_compile_ms: None,
+            trial_expires_at_unix_secs: None,
         };
         // Expired token with different quotas must be ignored by Admin quota lookup!
         let _acme_expired = store
@@ -18778,6 +18789,8 @@ mod tests {
                     max_concurrent_jobs: 99,
                     max_private_cas_bytes: 99,
                     max_session_pin_bytes: 99,
+                    max_active_compile_ms: None,
+                    trial_expires_at_unix_secs: None,
                 }),
                 expires_at_unix_secs: Some(1),
                 label: "acme-expired".to_string(),

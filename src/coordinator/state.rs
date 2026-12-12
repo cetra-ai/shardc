@@ -7409,6 +7409,8 @@ mod tests {
                 max_concurrent_jobs: 16,
                 max_private_cas_bytes: 1024,
                 max_session_pin_bytes: 512,
+                max_active_compile_ms: None,
+                trial_expires_at_unix_secs: None,
             },
             suspended: false,
         };
@@ -7791,6 +7793,8 @@ mod tests {
                 max_concurrent_jobs: 4,
                 max_private_cas_bytes: 1024,
                 max_session_pin_bytes: 512,
+                max_active_compile_ms: None,
+                trial_expires_at_unix_secs: None,
             },
             suspended: false,
         };
@@ -8723,6 +8727,8 @@ mod tests {
                         max_concurrent_jobs: 16,
                         max_private_cas_bytes: 123_456,
                         max_session_pin_bytes: 32_768,
+                        max_active_compile_ms: None,
+                        trial_expires_at_unix_secs: None,
                     },
                 )
                 .unwrap();
@@ -9072,6 +9078,8 @@ mod tests {
                 max_concurrent_jobs: 16,
                 max_private_cas_bytes: 1024,
                 max_session_pin_bytes: 512,
+                max_active_compile_ms: None,
+                trial_expires_at_unix_secs: None,
             },
             suspended: false,
         };
@@ -9179,6 +9187,8 @@ mod tests {
                 max_concurrent_jobs: 16,
                 max_private_cas_bytes: 1024,
                 max_session_pin_bytes: 512,
+                max_active_compile_ms: None,
+                trial_expires_at_unix_secs: None,
             },
             suspended: false,
         };
@@ -9798,6 +9808,8 @@ mod tests {
                 max_concurrent_jobs: 16,
                 max_private_cas_bytes: 1024,
                 max_session_pin_bytes: 512,
+                max_active_compile_ms: None,
+                trial_expires_at_unix_secs: None,
             },
             suspended: false,
         };
@@ -10230,6 +10242,8 @@ mod tests {
                 max_concurrent_jobs: 2,
                 max_private_cas_bytes: 1024 * 1024,
                 max_session_pin_bytes: 1024 * 1024,
+                max_active_compile_ms: None,
+                trial_expires_at_unix_secs: None,
             },
             suspended: false,
         };

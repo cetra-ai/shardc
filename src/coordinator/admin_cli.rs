@@ -1251,11 +1251,17 @@ mod tests {
                 max_concurrent_jobs: 128,
                 max_private_cas_bytes: PRO_MAX_PRIVATE_CAS_BYTES,
                 max_session_pin_bytes: PRO_MAX_SESSION_PIN_BYTES,
+                max_active_compile_ms: None,
+                trial_expires_at_unix_secs: None,
             }),
             multi_tenant: true,
             action_key_version: 2,
             supports_crates_io_fetch: true,
             suspended: false,
+            trial_active_compile_ms: 0,
+            trial_max_active_compile_ms: 0,
+            trial_expires_at_unix_secs: 0,
+            trial_limit_reached: false,
         };
         let rendered = format_whoami_response(&tenant_resp);
         assert_eq!(
@@ -1282,6 +1288,10 @@ ActionKey version: 2
             action_key_version: 2,
             supports_crates_io_fetch: false,
             suspended: false,
+            trial_active_compile_ms: 0,
+            trial_max_active_compile_ms: 0,
+            trial_expires_at_unix_secs: 0,
+            trial_limit_reached: false,
         };
         let rendered_legacy = format_whoami_response(&legacy_resp);
         assert_eq!(
@@ -1331,6 +1341,7 @@ ActionKey version: 2
                 cas_upload_bytes: 1024,
                 cas_download_bytes: 2048,
                 peak_private_cas_bytes: 4096,
+                active_compile_ms: 0,
             }),
             buckets: vec![UsageBucketProto {
                 bucket_start_unix_secs: 1_700_000_400,
@@ -1346,6 +1357,7 @@ ActionKey version: 2
                 cas_upload_bytes: 1024,
                 cas_download_bytes: 2048,
                 peak_private_cas_bytes: 4096,
+                active_compile_ms: 0,
             }],
             current_private_cas_bytes: 2048,
             current_private_cas_blobs: 3,
@@ -1356,7 +1368,13 @@ ActionKey version: 2
                 max_concurrent_jobs: 128,
                 max_private_cas_bytes: PRO_MAX_PRIVATE_CAS_BYTES,
                 max_session_pin_bytes: PRO_MAX_SESSION_PIN_BYTES,
+                max_active_compile_ms: None,
+                trial_expires_at_unix_secs: None,
             }),
+            trial_active_compile_ms: 0,
+            trial_max_active_compile_ms: 0,
+            trial_expires_at_unix_secs: 0,
+            trial_limit_reached: false,
         };
         let text = format_usage_response(&resp);
         assert!(text.contains("Tenant ID: acme"));
@@ -1385,6 +1403,10 @@ ActionKey version: 2
             action_key_version: 2,
             supports_crates_io_fetch: false,
             suspended: false,
+            trial_active_compile_ms: 0,
+            trial_max_active_compile_ms: 0,
+            trial_expires_at_unix_secs: 0,
+            trial_limit_reached: false,
         };
         assert!(!format_whoami_response(&active_resp).contains("Suspended:"));
 
@@ -1410,6 +1432,7 @@ ActionKey version: 2
                 cas_upload_bytes: 0,
                 cas_download_bytes: 0,
                 peak_private_cas_bytes: 0,
+                active_compile_ms: 0,
             }),
             buckets: vec![UsageBucketProto {
                 bucket_start_unix_secs: 1_700_000_400,
@@ -1425,12 +1448,17 @@ ActionKey version: 2
                 cas_upload_bytes: 0,
                 cas_download_bytes: 0,
                 peak_private_cas_bytes: 0,
+                active_compile_ms: 0,
             }],
             current_private_cas_bytes: 0,
             current_private_cas_blobs: 0,
             current_session_pinned_bytes: 0,
             current_active_jobs: 0,
             quotas: None,
+            trial_active_compile_ms: 0,
+            trial_max_active_compile_ms: 0,
+            trial_expires_at_unix_secs: 0,
+            trial_limit_reached: false,
         };
         let rendered = format_usage_response(&usage_resp);
         assert!(rendered.contains("C-AC: 4 hits / 3 misses"));
