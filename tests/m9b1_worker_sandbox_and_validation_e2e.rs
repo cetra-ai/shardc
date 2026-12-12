@@ -802,6 +802,7 @@ async fn connect_mock_worker(
             sandbox_mode: sandbox_mode.to_string(),
             supports_manifest_dir_mount: false,
             supports_workspace_layout: false,
+            clang: None,
         })),
     })
     .await

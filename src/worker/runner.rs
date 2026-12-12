@@ -2141,6 +2141,7 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                 sandbox_mode: sandbox_mode.clone(),
                 supports_manifest_dir_mount: is_linux_ns,
                 supports_workspace_layout: true,
+                clang: None,
             })),
         };
         if out_tx.send(reg_msg).await.is_err() {
@@ -2763,6 +2764,9 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                                         });
                                     }
                                 }
+                            }
+                            Some(coordinator_to_worker::Msg::AssignCJob(_)) => {
+                                tracing::debug!("ignoring AssignCJob before Phase 13c.2 wiring");
                             }
                             Some(coordinator_to_worker::Msg::Registered(_)) | None => {}
                         },

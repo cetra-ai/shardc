@@ -1085,6 +1085,13 @@ async fn m7c1_e2e_uds_disconnect_unlinks_unclaimed_staged_files_immediately() {
             ))
         }
 
+        async fn execute_c(
+            &self,
+            _request: tonic::Request<shardc::proto::ExecuteCRequest>,
+        ) -> Result<tonic::Response<shardc::proto::ExecuteCResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("ExecuteC not implemented"))
+        }
+
         type ExecuteStream = ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
 
         async fn execute(

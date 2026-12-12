@@ -11920,6 +11920,7 @@ esac
                 supports_native_linking: false,
                 supports_manifest_dir_mount: false,
                 supports_workspace_layout: false,
+                clang: None,
             }],
             cluster_cores: 16,
             total_active_jobs: 0,
@@ -11953,6 +11954,7 @@ esac
             supports_native_linking: false,
             supports_manifest_dir_mount: false,
             supports_workspace_layout: false,
+            clang: None,
         });
         let snap2 = ClusterHostSnapshot::from_status(&with_unprobed);
         assert!(snap2.matches("aarch64-apple-darwin"));
@@ -12039,6 +12041,7 @@ esac
                     supports_native_linking: false,
                     supports_manifest_dir_mount: false,
                     supports_workspace_layout: false,
+                    clang: None,
                 },
                 WorkerSummary {
                     worker_id: "x86".to_string(),
@@ -12058,6 +12061,7 @@ esac
                     supports_native_linking: false,
                     supports_manifest_dir_mount: false,
                     supports_workspace_layout: false,
+                    clang: None,
                 },
             ],
             cluster_cores: 16,
@@ -12171,6 +12175,7 @@ esac
             supports_native_linking: false,
             supports_manifest_dir_mount: false,
             supports_workspace_layout: false,
+            clang: None,
         };
 
         let status_both = ClusterStatus {
@@ -12285,6 +12290,13 @@ esac
             Err(tonic::Status::unimplemented(
                 "PutCObjectResult not implemented",
             ))
+        }
+
+        async fn execute_c(
+            &self,
+            _request: tonic::Request<crate::proto::ExecuteCRequest>,
+        ) -> Result<tonic::Response<crate::proto::ExecuteCResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("ExecuteC not implemented"))
         }
 
         type ExecuteStream = tokio_stream::wrappers::ReceiverStream<
@@ -12834,6 +12846,13 @@ esac
                 Err(tonic::Status::unimplemented(
                     "PutCObjectResult not implemented",
                 ))
+            }
+
+            async fn execute_c(
+                &self,
+                _request: tonic::Request<crate::proto::ExecuteCRequest>,
+            ) -> Result<tonic::Response<crate::proto::ExecuteCResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("ExecuteC not implemented"))
             }
 
             type ExecuteStream = tokio_stream::wrappers::ReceiverStream<
@@ -14158,6 +14177,13 @@ esac
                 ))
             }
 
+            async fn execute_c(
+                &self,
+                _request: tonic::Request<crate::proto::ExecuteCRequest>,
+            ) -> Result<tonic::Response<crate::proto::ExecuteCResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("ExecuteC not implemented"))
+            }
+
             type ExecuteStream =
                 tokio_stream::wrappers::ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
 
@@ -14331,6 +14357,7 @@ esac
                         supports_native_linking: false,
                         supports_manifest_dir_mount: false,
                         supports_workspace_layout: false,
+                        clang: None,
                     }],
                     cluster_cores: 8,
                     total_active_jobs: 0,
@@ -14373,6 +14400,13 @@ esac
                 Err(tonic::Status::unimplemented(
                     "PutCObjectResult not implemented",
                 ))
+            }
+
+            async fn execute_c(
+                &self,
+                _request: tonic::Request<crate::proto::ExecuteCRequest>,
+            ) -> Result<tonic::Response<crate::proto::ExecuteCResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("ExecuteC not implemented"))
             }
 
             type ExecuteStream =
@@ -14640,6 +14674,13 @@ esac
                 Err(tonic::Status::unimplemented(
                     "PutCObjectResult not implemented",
                 ))
+            }
+
+            async fn execute_c(
+                &self,
+                _request: tonic::Request<crate::proto::ExecuteCRequest>,
+            ) -> Result<tonic::Response<crate::proto::ExecuteCResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("ExecuteC not implemented"))
             }
 
             type ExecuteStream =
@@ -15022,6 +15063,13 @@ esac
                 Err(tonic::Status::unimplemented(
                     "PutCObjectResult not implemented",
                 ))
+            }
+
+            async fn execute_c(
+                &self,
+                _request: tonic::Request<crate::proto::ExecuteCRequest>,
+            ) -> Result<tonic::Response<crate::proto::ExecuteCResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("ExecuteC not implemented"))
             }
 
             type ExecuteStream =
@@ -15893,6 +15941,13 @@ esac
                 ))
             }
 
+            async fn execute_c(
+                &self,
+                _request: tonic::Request<crate::proto::ExecuteCRequest>,
+            ) -> Result<tonic::Response<crate::proto::ExecuteCResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("ExecuteC not implemented"))
+            }
+
             type ExecuteStream =
                 tokio_stream::wrappers::ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
 
@@ -16263,6 +16318,13 @@ esac
                 ))
             }
 
+            async fn execute_c(
+                &self,
+                _request: tonic::Request<crate::proto::ExecuteCRequest>,
+            ) -> Result<tonic::Response<crate::proto::ExecuteCResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("ExecuteC not implemented"))
+            }
+
             type ExecuteStream =
                 tokio_stream::wrappers::ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
 
@@ -16495,6 +16557,13 @@ esac
                 ))
             }
 
+            async fn execute_c(
+                &self,
+                _request: tonic::Request<crate::proto::ExecuteCRequest>,
+            ) -> Result<tonic::Response<crate::proto::ExecuteCResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("ExecuteC not implemented"))
+            }
+
             type ExecuteStream =
                 tokio_stream::wrappers::ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
 
@@ -16694,6 +16763,7 @@ esac
                             .load(Ordering::Acquire),
                         supports_manifest_dir_mount: false,
                         supports_workspace_layout: false,
+                        clang: None,
                     }],
                     cluster_cores: 8,
                     total_active_jobs: 0,
@@ -16760,6 +16830,13 @@ esac
                 Err(tonic::Status::unimplemented(
                     "PutCObjectResult not implemented",
                 ))
+            }
+
+            async fn execute_c(
+                &self,
+                _request: tonic::Request<crate::proto::ExecuteCRequest>,
+            ) -> Result<tonic::Response<crate::proto::ExecuteCResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("ExecuteC not implemented"))
             }
 
             type ExecuteStream =
@@ -17159,6 +17236,7 @@ esac
                 supports_native_linking: false,
                 supports_manifest_dir_mount: false,
                 supports_workspace_layout: false,
+                clang: None,
             }],
             cluster_cores: 8,
             total_active_jobs: 0,
@@ -17203,6 +17281,7 @@ esac
                     supports_native_linking: false,
                     supports_manifest_dir_mount: false,
                     supports_workspace_layout: false,
+                    clang: None,
                 },
                 WorkerSummary {
                     worker_id: "w-native-new".to_string(),
@@ -17222,6 +17301,7 @@ esac
                     supports_native_linking: true,
                     supports_manifest_dir_mount: false,
                     supports_workspace_layout: false,
+                    clang: None,
                 },
                 WorkerSummary {
                     worker_id: "w-native-mid-lld".to_string(),
@@ -17241,6 +17321,7 @@ esac
                     supports_native_linking: true,
                     supports_manifest_dir_mount: false,
                     supports_workspace_layout: false,
+                    clang: None,
                 },
             ],
             cluster_cores: 20,
@@ -17311,6 +17392,13 @@ esac
                 Err(tonic::Status::unimplemented(
                     "PutCObjectResult not implemented",
                 ))
+            }
+
+            async fn execute_c(
+                &self,
+                _request: tonic::Request<crate::proto::ExecuteCRequest>,
+            ) -> Result<tonic::Response<crate::proto::ExecuteCResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("ExecuteC not implemented"))
             }
 
             type ExecuteStream =
@@ -17736,6 +17824,13 @@ esac
                 Err(tonic::Status::unimplemented(
                     "PutCObjectResult not implemented",
                 ))
+            }
+
+            async fn execute_c(
+                &self,
+                _request: tonic::Request<crate::proto::ExecuteCRequest>,
+            ) -> Result<tonic::Response<crate::proto::ExecuteCResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("ExecuteC not implemented"))
             }
 
             type ExecuteStream =
@@ -18186,6 +18281,13 @@ esac
                 ))
             }
 
+            async fn execute_c(
+                &self,
+                _request: tonic::Request<crate::proto::ExecuteCRequest>,
+            ) -> Result<tonic::Response<crate::proto::ExecuteCResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("ExecuteC not implemented"))
+            }
+
             type ExecuteStream = ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
             async fn execute(
                 &self,
@@ -18488,6 +18590,13 @@ esac
                 Err(tonic::Status::unimplemented(
                     "PutCObjectResult not implemented",
                 ))
+            }
+
+            async fn execute_c(
+                &self,
+                _request: tonic::Request<crate::proto::ExecuteCRequest>,
+            ) -> Result<tonic::Response<crate::proto::ExecuteCResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("ExecuteC not implemented"))
             }
             type ExecuteStream = ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
             async fn execute(
@@ -18877,6 +18986,7 @@ esac
                         supports_native_linking: true,
                         supports_manifest_dir_mount: false,
                         supports_workspace_layout: false,
+                        clang: None,
                     }],
                     cluster_cores: 16,
                     total_active_jobs: 0,
@@ -18919,6 +19029,13 @@ esac
                 Err(tonic::Status::unimplemented(
                     "PutCObjectResult not implemented",
                 ))
+            }
+
+            async fn execute_c(
+                &self,
+                _request: tonic::Request<crate::proto::ExecuteCRequest>,
+            ) -> Result<tonic::Response<crate::proto::ExecuteCResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("ExecuteC not implemented"))
             }
         }
 
@@ -19134,6 +19251,7 @@ esac
                         supports_native_linking: true,
                         supports_manifest_dir_mount: false,
                         supports_workspace_layout: false,
+                        clang: None,
                     }],
                     cluster_cores: 16,
                     total_active_jobs: 0,
@@ -19176,6 +19294,13 @@ esac
                 Err(tonic::Status::unimplemented(
                     "PutCObjectResult not implemented",
                 ))
+            }
+
+            async fn execute_c(
+                &self,
+                _request: tonic::Request<crate::proto::ExecuteCRequest>,
+            ) -> Result<tonic::Response<crate::proto::ExecuteCResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("ExecuteC not implemented"))
             }
         }
 
@@ -19408,6 +19533,7 @@ esac
                     supports_native_linking: true,
                     supports_manifest_dir_mount: false,
                     supports_workspace_layout: false,
+                    clang: None,
                 };
                 Ok(tonic::Response::new(ClusterStatus {
                     workers: vec![
@@ -19452,6 +19578,13 @@ esac
                 _request: tonic::Request<crate::proto::PutCObjectResultRequest>,
             ) -> Result<tonic::Response<crate::proto::PutCObjectResultResponse>, tonic::Status> {
                 Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn execute_c(
+                &self,
+                _request: tonic::Request<crate::proto::ExecuteCRequest>,
+            ) -> Result<tonic::Response<crate::proto::ExecuteCResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("ExecuteC not implemented"))
             }
         }
 
@@ -19919,6 +20052,13 @@ esac
                 Err(tonic::Status::unimplemented(
                     "PutCObjectResult not implemented",
                 ))
+            }
+
+            async fn execute_c(
+                &self,
+                _request: tonic::Request<crate::proto::ExecuteCRequest>,
+            ) -> Result<tonic::Response<crate::proto::ExecuteCResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("ExecuteC not implemented"))
             }
 
             type ExecuteStream = ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
@@ -20940,6 +21080,13 @@ esac
                 ))
             }
 
+            async fn execute_c(
+                &self,
+                _request: tonic::Request<crate::proto::ExecuteCRequest>,
+            ) -> Result<tonic::Response<crate::proto::ExecuteCResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("ExecuteC not implemented"))
+            }
+
             type ExecuteStream =
                 tokio_stream::wrappers::ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
 
@@ -21654,6 +21801,13 @@ esac
                 ))
             }
 
+            async fn execute_c(
+                &self,
+                _request: tonic::Request<crate::proto::ExecuteCRequest>,
+            ) -> Result<tonic::Response<crate::proto::ExecuteCResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("ExecuteC not implemented"))
+            }
+
             type ExecuteStream = ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
 
             async fn execute(
@@ -22122,6 +22276,13 @@ esac
                 Err(tonic::Status::unimplemented(
                     "PutCObjectResult not implemented",
                 ))
+            }
+
+            async fn execute_c(
+                &self,
+                _request: tonic::Request<crate::proto::ExecuteCRequest>,
+            ) -> Result<tonic::Response<crate::proto::ExecuteCResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("ExecuteC not implemented"))
             }
 
             type ExecuteStream = tokio_stream::wrappers::ReceiverStream<
@@ -22609,6 +22770,13 @@ esac
                 Err(tonic::Status::unimplemented(
                     "PutCObjectResult not implemented",
                 ))
+            }
+
+            async fn execute_c(
+                &self,
+                _request: tonic::Request<crate::proto::ExecuteCRequest>,
+            ) -> Result<tonic::Response<crate::proto::ExecuteCResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("ExecuteC not implemented"))
             }
 
             type ExecuteStream = ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
@@ -23293,6 +23461,13 @@ esac
                 Ok(tonic::Response::new(PutCObjectResultResponse {
                     stored: true,
                 }))
+            }
+
+            async fn execute_c(
+                &self,
+                _request: tonic::Request<crate::proto::ExecuteCRequest>,
+            ) -> Result<tonic::Response<crate::proto::ExecuteCResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("ExecuteC not implemented"))
             }
         }
 
@@ -24326,6 +24501,7 @@ esac
             supports_native_linking: false,
             supports_manifest_dir_mount,
             supports_workspace_layout: false,
+            clang: None,
         };
 
         let no_mount_status = ClusterStatus {
@@ -24406,6 +24582,7 @@ esac
             supports_native_linking: false,
             supports_manifest_dir_mount: false,
             supports_workspace_layout,
+            clang: None,
         };
 
         let no_ws_status = ClusterStatus {
@@ -24499,6 +24676,7 @@ esac
                     supports_native_linking: false,
                     supports_manifest_dir_mount: false,
                     supports_workspace_layout: false,
+                    clang: None,
                 }
             };
 
@@ -24597,6 +24775,13 @@ esac
                 _request: tonic::Request<crate::proto::PutCObjectResultRequest>,
             ) -> Result<tonic::Response<crate::proto::PutCObjectResultResponse>, tonic::Status> {
                 Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn execute_c(
+                &self,
+                _request: tonic::Request<crate::proto::ExecuteCRequest>,
+            ) -> Result<tonic::Response<crate::proto::ExecuteCResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("ExecuteC not implemented"))
             }
 
             type ExecuteStream =
@@ -24934,6 +25119,7 @@ esac
                     supports_native_linking: true,
                     supports_manifest_dir_mount: false,
                     supports_workspace_layout: false,
+                    clang: None,
                 };
                 Ok(tonic::Response::new(ClusterStatus {
                     workers: vec![
@@ -24977,6 +25163,13 @@ esac
                 _request: tonic::Request<crate::proto::PutCObjectResultRequest>,
             ) -> Result<tonic::Response<crate::proto::PutCObjectResultResponse>, tonic::Status> {
                 Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn execute_c(
+                &self,
+                _request: tonic::Request<crate::proto::ExecuteCRequest>,
+            ) -> Result<tonic::Response<crate::proto::ExecuteCResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("ExecuteC not implemented"))
             }
         }
 

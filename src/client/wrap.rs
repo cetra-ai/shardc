@@ -9678,6 +9678,7 @@ mod tests {
                     supports_native_linking: false,
                     supports_manifest_dir_mount: false,
                     supports_workspace_layout: false,
+                    clang: None,
                 },
                 WorkerSummary {
                     worker_id: "w-slow".to_string(),
@@ -9694,6 +9695,7 @@ mod tests {
                     supports_native_linking: false,
                     supports_manifest_dir_mount: false,
                     supports_workspace_layout: false,
+                    clang: None,
                 },
             ],
             cluster_cores: 12,
@@ -9733,6 +9735,7 @@ mod tests {
                 supports_native_linking: false,
                 supports_manifest_dir_mount: false,
                 supports_workspace_layout: false,
+                clang: None,
             }],
             cluster_cores: 16,
             total_active_jobs: 0,
@@ -10069,6 +10072,7 @@ mod tests {
                     supports_native_linking: false,
                     supports_manifest_dir_mount: false,
                     supports_workspace_layout: false,
+                    clang: None,
                 },
                 WorkerSummary {
                     worker_id: "w-host-only".to_string(),
@@ -10099,6 +10103,7 @@ mod tests {
                     supports_native_linking: false,
                     supports_manifest_dir_mount: false,
                     supports_workspace_layout: false,
+                    clang: None,
                 },
             ],
             cluster_cores: 24,
@@ -10151,6 +10156,7 @@ mod tests {
                     supports_native_linking: false,
                     supports_manifest_dir_mount: false,
                     supports_workspace_layout: false,
+                    clang: None,
                 },
                 WorkerSummary {
                     worker_id: "w-nightly-cross".to_string(),
@@ -10184,6 +10190,7 @@ mod tests {
                     supports_native_linking: false,
                     supports_manifest_dir_mount: false,
                     supports_workspace_layout: false,
+                    clang: None,
                 },
                 WorkerSummary {
                     worker_id: "w-stable".to_string(),
@@ -10214,6 +10221,7 @@ mod tests {
                     supports_native_linking: false,
                     supports_manifest_dir_mount: false,
                     supports_workspace_layout: false,
+                    clang: None,
                 },
                 WorkerSummary {
                     worker_id: "w-stable-bc".to_string(),
@@ -10244,6 +10252,7 @@ mod tests {
                     supports_native_linking: false,
                     supports_manifest_dir_mount: false,
                     supports_workspace_layout: false,
+                    clang: None,
                 },
             ],
             cluster_cores: 32,
@@ -10302,6 +10311,7 @@ mod tests {
                     supports_native_linking: false,
                     supports_manifest_dir_mount: false,
                     supports_workspace_layout: false,
+                    clang: None,
                 },
                 WorkerSummary {
                     worker_id: "w-clif".to_string(),
@@ -10335,6 +10345,7 @@ mod tests {
                     supports_native_linking: false,
                     supports_manifest_dir_mount: false,
                     supports_workspace_layout: false,
+                    clang: None,
                 },
             ],
             ..Default::default()
@@ -10501,6 +10512,7 @@ mod tests {
                         supports_native_linking: false,
                         supports_manifest_dir_mount: false,
                         supports_workspace_layout: false,
+                        clang: None,
                     }],
                     cluster_cores: 4,
                     total_active_jobs: 0,
@@ -10549,6 +10561,13 @@ mod tests {
                 Err(tonic::Status::unimplemented(
                     "PutCObjectResult not implemented",
                 ))
+            }
+
+            async fn execute_c(
+                &self,
+                _request: tonic::Request<crate::proto::ExecuteCRequest>,
+            ) -> Result<tonic::Response<crate::proto::ExecuteCResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("ExecuteC not implemented"))
             }
 
             type ExecuteStream = tokio_stream::wrappers::ReceiverStream<

@@ -1136,6 +1136,363 @@ fn validate_normalized_env(env: &[EnvVar]) -> Result<(), String> {
     Ok(())
 }
 
+pub const SUPPORTED_REMOTE_C_LANGUAGES: &[&str] = &[
+    "c",
+    "c++",
+    "objective-c",
+    "objective-c++",
+];
+
+pub const SUPPORTED_REMOTE_C_TARGETS: &[&str] = &[
+    "aarch64-apple-darwin",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+];
+
+pub const MAX_REMOTE_C_PREPROCESSED_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
+pub const MAX_REMOTE_C_OBJECT_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB execution bound (distinct from cache cap)
+pub const MAX_REMOTE_C_COMPILE_FLAGS: usize = 256;
+
+/// Maps canonical language name to Clang's exact `-x <mode>` preprocessed input mode
+/// (verified on LLVM 21: C is `"cpp-output"`, NOT `"c-cpp-output"`!).
+pub fn clang_cpp_output_language(language: &str) -> Option<(&'static str, &'static str)> {
+    match language {
+        "c" => Some(("cpp-output", "input.i")),
+        "c++" => Some(("c++-cpp-output", "input.ii")),
+        "objective-c" => Some(("objective-c-cpp-output", "input.mi")),
+        "objective-c++" => Some(("objective-c++-cpp-output", "input.mii")),
+        _ => None,
+    }
+}
+
+fn is_safe_m_ident(v: &str) -> bool {
+    !v.is_empty()
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'+' | b'-'))
+}
+
+fn is_allowed_remote_c_flag(flag: &str) -> bool {
+    // Optimization
+    if matches!(
+        flag,
+        "-O" | "-O0" | "-O1" | "-O2" | "-O3" | "-Os" | "-Oz" | "-Og" | "-Ofast"
+    ) {
+        return true;
+    }
+
+    // Debug
+    if matches!(
+        flag,
+        "-g" | "-g0"
+            | "-g1"
+            | "-g2"
+            | "-g3"
+            | "-ggdb"
+            | "-gdwarf"
+            | "-gdwarf-2"
+            | "-gdwarf-3"
+            | "-gdwarf-4"
+            | "-gdwarf-5"
+            | "-gline-tables-only"
+            | "-gno-column-info"
+    ) {
+        return true;
+    }
+
+    // Language standards
+    if matches!(flag, "-ansi" | "-pedantic" | "-pedantic-errors") {
+        return true;
+    }
+    if let Some(std_val) = flag.strip_prefix("-std=") {
+        return !std_val.is_empty()
+            && std_val
+                .bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'+' | b':'));
+    }
+
+    // Warnings (explicitly excluding -Wp,*, -Wl,*, -Wa,* and any comma)
+    if flag == "-w" {
+        return true;
+    }
+    if let Some(warn_rest) = flag.strip_prefix("-W") {
+        if flag.starts_with("-Wl,") || flag.starts_with("-Wa,") || flag.starts_with("-Wp,") {
+            return false;
+        }
+        if let Some(no_rest) = warn_rest.strip_prefix("no-")
+            && no_rest.is_empty()
+        {
+            return false;
+        }
+        return !warn_rest.is_empty()
+            && warn_rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'=' | b'.' | b'-'));
+    }
+
+    // Codegen / ABI / PIC / Obj-C safe -f flags
+    if matches!(
+        flag,
+        "-fPIC"
+            | "-fpic"
+            | "-fPIE"
+            | "-fpie"
+            | "-fno-PIC"
+            | "-fno-pic"
+            | "-fno-PIE"
+            | "-fno-pie"
+            | "-ffunction-sections"
+            | "-fdata-sections"
+            | "-fno-omit-frame-pointer"
+            | "-fomit-frame-pointer"
+            | "-fvisibility=default"
+            | "-fvisibility=hidden"
+            | "-fvisibility=internal"
+            | "-fvisibility=protected"
+            | "-fvisibility-inlines-hidden"
+            | "-fno-exceptions"
+            | "-fexceptions"
+            | "-fno-rtti"
+            | "-frtti"
+            | "-fstrict-aliasing"
+            | "-fno-strict-aliasing"
+            | "-fstrict-overflow"
+            | "-fno-strict-overflow"
+            | "-fdelete-null-pointer-checks"
+            | "-fwrapv"
+            | "-fno-common"
+            | "-fcommon"
+            | "-funsigned-char"
+            | "-fsigned-char"
+            | "-fstack-protector"
+            | "-fstack-protector-strong"
+            | "-fstack-protector-all"
+            | "-fno-stack-protector"
+            | "-fblocks"
+            | "-fobjc-arc"
+            | "-fno-objc-arc"
+            | "-fobjc-arc-exceptions"
+            | "-fobjc-exceptions"
+            | "-fobjc-weak"
+            | "-fno-math-errno"
+            | "-ffast-math"
+            | "-funroll-loops"
+            | "-fno-unroll-loops"
+            | "-fno-asynchronous-unwind-tables"
+            | "-fasynchronous-unwind-tables"
+            | "-fno-unwind-tables"
+            | "-funwind-tables"
+            | "-fcolor-diagnostics"
+            | "-fno-color-diagnostics"
+            | "-fdiagnostics-color"
+            | "-fdiagnostics-color=always"
+            | "-fdiagnostics-color=never"
+            | "-fdiagnostics-color=auto"
+            | "-fdiagnostics-show-option"
+            | "-fshort-enums"
+            | "-fmerge-all-constants"
+            | "-fno-builtin"
+            | "-ftrivial-auto-var-init=zero"
+            | "-ftrivial-auto-var-init=pattern"
+            | "-ftrivial-auto-var-init=uninitialized"
+            | "-fno-semantic-interposition"
+            | "-fno-plt"
+            | "-faligned-new"
+    ) {
+        return true;
+    }
+    if let Some(ver) = flag.strip_prefix("-fobjc-abi-version=") {
+        return !ver.is_empty() && ver.bytes().all(|b| b.is_ascii_digit());
+    }
+    if let Some(builtin) = flag.strip_prefix("-fno-builtin-") {
+        return !builtin.is_empty()
+            && builtin
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    }
+    if let Some(align) = flag.strip_prefix("-falign-functions=") {
+        return !align.is_empty() && align.bytes().all(|b| b.is_ascii_digit());
+    }
+
+    // Target-specific safe -m flags
+    if matches!(
+        flag,
+        "-m64"
+            | "-mthumb"
+            | "-mno-red-zone"
+            | "-mstackrealign"
+            | "-mfma"
+            | "-mpclmul"
+            | "-maes"
+            | "-msha"
+            | "-mcrc32"
+            | "-mcrypto"
+            | "-moutline-atomics"
+            | "-mno-outline-atomics"
+            | "-mfloat-abi=soft"
+            | "-mfloat-abi=softfp"
+            | "-mfloat-abi=hard"
+    ) {
+        return true;
+    }
+    if let Some(rest) = flag.strip_prefix("-msse").or_else(|| flag.strip_prefix("-mavx")) {
+        return rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'));
+    }
+    if let Some(val) = flag
+        .strip_prefix("-march=")
+        .or_else(|| flag.strip_prefix("-mcpu="))
+        .or_else(|| flag.strip_prefix("-mtune="))
+    {
+        return is_safe_m_ident(val) && !val.eq_ignore_ascii_case("native");
+    }
+    if let Some(val) = flag
+        .strip_prefix("-mfpu=")
+        .or_else(|| flag.strip_prefix("-mabi="))
+    {
+        return is_safe_m_ident(val);
+    }
+
+    // Miscellaneous safe flags
+    matches!(
+        flag,
+        "-pthread"
+            | "-pipe"
+            | "-stdlib=libc++"
+            | "-stdlib=libstdc++"
+            | "-Qunused-arguments"
+            | "-fno-ident"
+    )
+}
+
+/// Validates every post-preprocess compile flag against a strict allowlist (shared by
+/// Client pre-check, Coordinator, and Worker defense-in-depth).
+pub fn validate_c_compile_flags(flags: &[String]) -> Result<(), String> {
+    if flags.len() > MAX_REMOTE_C_COMPILE_FLAGS {
+        return Err(format!(
+            "too many compile flags ({} > max {MAX_REMOTE_C_COMPILE_FLAGS})",
+            flags.len()
+        ));
+    }
+    for flag in flags {
+        if flag.is_empty() || flag.len() > 256 {
+            return Err(format!(
+                "invalid compile flag length ({} bytes): {flag:?}",
+                flag.len()
+            ));
+        }
+        if flag.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(format!(
+                "compile flag contains forbidden control or whitespace characters: {flag:?}"
+            ));
+        }
+        if flag.starts_with('@')
+            || !flag.starts_with('-')
+            || flag.contains("..")
+            || flag.contains('\\')
+            || flag.contains('/')
+        {
+            return Err(format!(
+                "disallowed compile flag syntax or path character: {flag:?}"
+            ));
+        }
+        if !is_allowed_remote_c_flag(flag) {
+            return Err(format!("compile flag not in remote allowlist: {flag:?}"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_c_deployment_target(
+    target_triple: &str,
+    deployment_target: &str,
+) -> Result<(), String> {
+    if crate::worker::toolchain::is_darwin_target(target_triple) {
+        if deployment_target.is_empty() {
+            return Ok(());
+        }
+        if deployment_target.len() > 16 {
+            return Err(format!(
+                "deployment_target exceeds max length (16): {deployment_target:?}"
+            ));
+        }
+        let parts: Vec<&str> = deployment_target.split('.').collect();
+        if !(1..=3).contains(&parts.len()) {
+            return Err(format!(
+                "invalid macOS deployment_target: {deployment_target:?}"
+            ));
+        }
+        for part in &parts {
+            if part.is_empty()
+                || !part.bytes().all(|b| b.is_ascii_digit())
+                || (part.len() > 1 && part.starts_with('0'))
+            {
+                return Err(format!(
+                    "invalid macOS deployment_target segment in {deployment_target:?}"
+                ));
+            }
+        }
+        let major: u32 = parts[0].parse().map_err(|_| {
+            format!("invalid macOS deployment_target major version: {deployment_target:?}")
+        })?;
+        if major < 11 {
+            return Err(format!(
+                "macOS deployment_target major version must be >= 11, got {deployment_target:?}"
+            ));
+        }
+        Ok(())
+    } else if deployment_target.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "deployment_target must be empty for non-Darwin target {target_triple:?}, got {deployment_target:?}"
+        ))
+    }
+}
+
+/// Validates an untrusted `ExecuteCRequest` before Coordinator queueing/dispatch
+/// or Worker `clang` execution.
+pub fn validate_execute_c_request(req: &crate::proto::ExecuteCRequest) -> Result<(), String> {
+    if req.protocol_version != crate::proto::PROTOCOL_VERSION {
+        return Err(format!(
+            "unsupported ExecuteC protocol_version: {} (expected {})",
+            req.protocol_version,
+            crate::proto::PROTOCOL_VERSION
+        ));
+    }
+    if !SUPPORTED_REMOTE_C_TARGETS.contains(&req.target_triple.as_str()) {
+        return Err(format!(
+            "unsupported remote C target_triple: {:?}",
+            req.target_triple
+        ));
+    }
+    if clang_cpp_output_language(&req.language).is_none() {
+        return Err(format!(
+            "unsupported remote C language: {:?}",
+            req.language
+        ));
+    }
+    validate_c_deployment_target(&req.target_triple, &req.deployment_target)?;
+    crate::cas::CasStore::validate_digest(&req.preprocessed_digest)
+        .map_err(|e| format!("invalid preprocessed_digest: {e}"))?;
+    if req.preprocessed_size_bytes == 0
+        || req.preprocessed_size_bytes > MAX_REMOTE_C_PREPROCESSED_BYTES
+    {
+        return Err(format!(
+            "preprocessed_size_bytes ({}) must be in 1..={MAX_REMOTE_C_PREPROCESSED_BYTES}",
+            req.preprocessed_size_bytes
+        ));
+    }
+    if !crate::worker::codegen_plugin::is_safe_filename(&req.output_rel_path) {
+        return Err(format!(
+            "unsafe output_rel_path: {:?}",
+            req.output_rel_path
+        ));
+    }
+    validate_c_compile_flags(&req.compile_flags)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1828,5 +2185,226 @@ mod tests {
             LinkMode::ClientVirtualSysroot,
         );
         assert_eq!(validate_execute_request_args_and_env(&ok_linux), Ok(()));
+    }
+
+    fn base_valid_execute_c_request() -> crate::proto::ExecuteCRequest {
+        crate::proto::ExecuteCRequest {
+            protocol_version: crate::proto::PROTOCOL_VERSION,
+            target_triple: "aarch64-apple-darwin".to_string(),
+            deployment_target: "14.0".to_string(),
+            language: "c".to_string(),
+            compile_flags: vec![
+                "-O2".to_string(),
+                "-g".to_string(),
+                "-std=gnu11".to_string(),
+                "-Wall".to_string(),
+                "-Wc++17-extensions".to_string(),
+                "-Wno-unused-parameter".to_string(),
+                "-fPIC".to_string(),
+                "-fvisibility=hidden".to_string(),
+                "-fblocks".to_string(),
+                "-fobjc-arc".to_string(),
+                "-fobjc-abi-version=2".to_string(),
+                "-fno-builtin-memcpy".to_string(),
+                "-falign-functions=16".to_string(),
+                "-mcpu=apple-m1".to_string(),
+                "-pthread".to_string(),
+                "-stdlib=libc++".to_string(),
+            ],
+            preprocessed_digest: "a".repeat(64),
+            preprocessed_size_bytes: 1024,
+            inline_preprocessed: None,
+            output_rel_path: "sqlite3.o".to_string(),
+            no_cache: false,
+            session_id: String::new(),
+            local_idle_slots: 0,
+            prefer_remote_queue: false,
+        }
+    }
+
+    #[test]
+    fn validate_execute_c_request_accepts_darwin_and_linux_allowlisted_flags() {
+        assert_eq!(
+            clang_cpp_output_language("c"),
+            Some(("cpp-output", "input.i"))
+        );
+        assert_eq!(
+            clang_cpp_output_language("c++"),
+            Some(("c++-cpp-output", "input.ii"))
+        );
+        assert_eq!(
+            clang_cpp_output_language("objective-c"),
+            Some(("objective-c-cpp-output", "input.mi"))
+        );
+        assert_eq!(
+            clang_cpp_output_language("objective-c++"),
+            Some(("objective-c++-cpp-output", "input.mii"))
+        );
+        assert_eq!(clang_cpp_output_language("assembly"), None);
+
+        let darwin_c = base_valid_execute_c_request();
+        assert_eq!(validate_execute_c_request(&darwin_c), Ok(()));
+
+        let mut darwin_objc = base_valid_execute_c_request();
+        darwin_objc.language = "objective-c++".to_string();
+        darwin_objc.deployment_target = "15.2.1".to_string();
+        darwin_objc.compile_flags = vec![
+            "-O3".to_string(),
+            "-std=c++20".to_string(),
+            "-fobjc-arc".to_string(),
+            "-fobjc-arc-exceptions".to_string(),
+            "-fobjc-weak".to_string(),
+            "-ftrivial-auto-var-init=zero".to_string(),
+        ];
+        assert_eq!(validate_execute_c_request(&darwin_objc), Ok(()));
+
+        let mut darwin_empty_deploy = base_valid_execute_c_request();
+        darwin_empty_deploy.deployment_target = String::new();
+        assert_eq!(validate_execute_c_request(&darwin_empty_deploy), Ok(()));
+
+        let linux_c = crate::proto::ExecuteCRequest {
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            deployment_target: String::new(),
+            language: "c++".to_string(),
+            compile_flags: vec![
+                "-O2".to_string(),
+                "-std=gnu++17".to_string(),
+                "-mavx2".to_string(),
+                "-msse4.2".to_string(),
+                "-march=x86-64-v3".to_string(),
+                "-fdiagnostics-color=auto".to_string(),
+            ],
+            ..base_valid_execute_c_request()
+        };
+        assert_eq!(validate_execute_c_request(&linux_c), Ok(()));
+
+        let linux_arm64 = crate::proto::ExecuteCRequest {
+            target_triple: "aarch64-unknown-linux-gnu".to_string(),
+            deployment_target: String::new(),
+            ..base_valid_execute_c_request()
+        };
+        assert_eq!(validate_execute_c_request(&linux_arm64), Ok(()));
+    }
+
+    #[test]
+    fn validate_execute_c_request_rejects_plugins_config_paths_rsp_and_bad_targets() {
+        let forbidden_flags = [
+            "-fplugin=/tmp/evil.so",
+            "-fplugin-arg-foo-bar",
+            "--config=/etc/clang.cfg",
+            "--config",
+            "-Xclang",
+            "-Xpreprocessor",
+            "-mllvm",
+            "-load",
+            "-B/usr/bin",
+            "--sysroot=/sysroot",
+            "-isysroot",
+            "-I/usr/include",
+            "-isystem",
+            "-iquote",
+            "-idirafter",
+            "-F/System/Library/Frameworks",
+            "-iframework",
+            "-include",
+            "-imacros",
+            "-o",
+            "-c",
+            "-E",
+            "-S",
+            "-MD",
+            "-xc",
+            "-target",
+            "--target=aarch64-apple-darwin",
+            "-arch",
+            "-mmacosx-version-min=14.0",
+            "-mmacos-version-min=14.0",
+            "-mtargetos=macos14",
+            "-fmodules",
+            "-fmodule-map-file=module.map",
+            "-save-temps",
+            "-ftime-trace",
+            "-fprofile-generate",
+            "-fcoverage-mapping",
+            "--coverage",
+            "-emit-llvm",
+            "-specs=/tmp/s",
+            "-march=native",
+            "-mcpu=native",
+            "-mtune=native",
+            "-Wl,-rpath,/tmp",
+            "-Wa,--noexecstack",
+            "-Wp,-MD,foo.d",
+            "@args.rsp",
+            "positional.c",
+            "-Wfoo/bar",
+            "-Wfoo..bar",
+            "-Wfoo\\bar",
+            "-Wfoo@bar",
+            "-Wno-",
+            "-O2 -Wall",
+            "-O2\n-Wall",
+        ];
+
+        for bad in forbidden_flags {
+            let mut req = base_valid_execute_c_request();
+            req.compile_flags = vec![bad.to_string()];
+            assert!(
+                validate_execute_c_request(&req).is_err(),
+                "expected rejection for flag {bad:?}"
+            );
+        }
+
+        // Too many flags / oversized flag
+        let mut too_many = base_valid_execute_c_request();
+        too_many.compile_flags = vec!["-O2".to_string(); MAX_REMOTE_C_COMPILE_FLAGS + 1];
+        assert!(validate_execute_c_request(&too_many).is_err());
+
+        let mut too_long = base_valid_execute_c_request();
+        too_long.compile_flags = vec![format!("-W{}", "a".repeat(255))];
+        assert!(validate_execute_c_request(&too_long).is_err());
+
+        // Bad protocol_version, target, language, deployment_target, digest, size, output_rel_path
+        let mut bad_proto = base_valid_execute_c_request();
+        bad_proto.protocol_version += 1;
+        assert!(validate_execute_c_request(&bad_proto).is_err());
+
+        let mut bad_target = base_valid_execute_c_request();
+        bad_target.target_triple = "wasm32-unknown-unknown".to_string();
+        assert!(validate_execute_c_request(&bad_target).is_err());
+
+        let mut bad_lang = base_valid_execute_c_request();
+        bad_lang.language = "rust".to_string();
+        assert!(validate_execute_c_request(&bad_lang).is_err());
+
+        for bad_deploy in ["10.15", "014.0", "14.01", "14.", ".14", "14.0.0.1", "14-beta"] {
+            let mut bad_mac = base_valid_execute_c_request();
+            bad_mac.deployment_target = bad_deploy.to_string();
+            assert!(
+                validate_execute_c_request(&bad_mac).is_err(),
+                "expected rejection for macOS deployment_target {bad_deploy:?}"
+            );
+        }
+
+        let mut linux_with_deploy = base_valid_execute_c_request();
+        linux_with_deploy.target_triple = "x86_64-unknown-linux-gnu".to_string();
+        linux_with_deploy.deployment_target = "14.0".to_string();
+        assert!(validate_execute_c_request(&linux_with_deploy).is_err());
+
+        let mut bad_digest = base_valid_execute_c_request();
+        bad_digest.preprocessed_digest = "not-a-digest".to_string();
+        assert!(validate_execute_c_request(&bad_digest).is_err());
+
+        let mut zero_size = base_valid_execute_c_request();
+        zero_size.preprocessed_size_bytes = 0;
+        assert!(validate_execute_c_request(&zero_size).is_err());
+
+        let mut huge_size = base_valid_execute_c_request();
+        huge_size.preprocessed_size_bytes = MAX_REMOTE_C_PREPROCESSED_BYTES + 1;
+        assert!(validate_execute_c_request(&huge_size).is_err());
+
+        let mut bad_out = base_valid_execute_c_request();
+        bad_out.output_rel_path = "../evil.o".to_string();
+        assert!(validate_execute_c_request(&bad_out).is_err());
     }
 }

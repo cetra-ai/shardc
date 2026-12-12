@@ -549,6 +549,21 @@ assert any(
 ), (
     "Dockerfile.worker runtime stage must invoke 'rustup target add'"
 )
+assert any(re.match(r"^ARG\s+LLVM_VERSION\b", l) for l in runtime_lines), (
+    "Dockerfile.worker must declare ARG LLVM_VERSION AFTER FROM ${RUNTIME_BASE_IMAGE}"
+)
+assert any("apt.llvm.org/bookworm" in l for l in runtime_lines), (
+    "Dockerfile.worker runtime stage must configure apt.llvm.org/bookworm"
+)
+assert any("clang-${LLVM_VERSION}" in l for l in runtime_lines), (
+    "Dockerfile.worker runtime stage must install clang-${LLVM_VERSION}"
+)
+assert any(
+    l.startswith("RUN ") and "clang --version" in l
+    for l in runtime_lines
+), (
+    "Dockerfile.worker runtime stage must invoke 'clang --version'"
+)
 
 worker_env_lines = [l for l in runtime_lines if l.startswith("ENV ")]
 assert any("SHARDC_WORKER_SANDBOX_MODE=linux-ns" in l for l in worker_env_lines), (

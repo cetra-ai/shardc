@@ -3185,6 +3185,7 @@ impl CoordinatorState {
                     supports_native_linking: w.supports_native_linking,
                     supports_manifest_dir_mount: w.supports_manifest_dir_mount,
                     supports_workspace_layout: w.supports_workspace_layout,
+                    clang: None,
                 });
             }
             workers.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
@@ -3378,6 +3379,7 @@ impl CoordinatorState {
                         supports_native_linking,
                         supports_manifest_dir_mount,
                         supports_workspace_layout,
+                        clang: None,
                     });
                 }
 
@@ -6978,6 +6980,7 @@ mod tests {
                 sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
                 supports_manifest_dir_mount: false,
                 supports_workspace_layout: false,
+                clang: None,
             }
         };
 
@@ -8677,6 +8680,7 @@ mod tests {
                 sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
                 supports_manifest_dir_mount: false,
                 supports_workspace_layout: false,
+                clang: None,
             }
         };
 

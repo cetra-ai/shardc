@@ -1233,6 +1233,7 @@ mod tests {
             supports_native_linking,
             supports_manifest_dir_mount: false,
             supports_workspace_layout: false,
+            clang: None,
         }
     }
 
@@ -2002,6 +2003,13 @@ mod tests {
                 &self,
                 _request: tonic::Request<PutCObjectResultRequest>,
             ) -> Result<tonic::Response<PutCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn execute_c(
+                &self,
+                _request: tonic::Request<crate::proto::ExecuteCRequest>,
+            ) -> Result<tonic::Response<crate::proto::ExecuteCResponse>, tonic::Status> {
                 Err(tonic::Status::unimplemented("unused"))
             }
         }

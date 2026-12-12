@@ -248,6 +248,32 @@ pub fn compute_action_key(req: &ExecuteRequest) -> String {
     h.finalize().to_hex().to_string()
 }
 
+pub const REMOTE_C_CACHE_KEY_DOMAIN: &str = "shardc-cc-remote-v1";
+
+/// Computes the Coordinator-side tenant-private remote C action cache key.
+/// Strictly separate from client-side local `shardc-cc-key-v1`: hashes executing
+/// worker `clang` identity (version + banner) instead of local compiler identity
+/// or raw `SDKROOT` path.
+pub fn compute_remote_c_action_key(
+    req: &crate::proto::ExecuteCRequest,
+    worker_clang: &crate::proto::ClangToolchainInfo,
+) -> String {
+    let mut h = blake3::Hasher::new();
+    write_str(&mut h, REMOTE_C_CACHE_KEY_DOMAIN);
+    write_u32(&mut h, req.protocol_version);
+    write_str(&mut h, &worker_clang.clang_version);
+    write_str(&mut h, &worker_clang.version_banner);
+    write_str(&mut h, &req.target_triple);
+    write_str(&mut h, &req.deployment_target);
+    write_str(&mut h, &req.language);
+    write_u64(&mut h, req.compile_flags.len() as u64);
+    for flag in &req.compile_flags {
+        write_str(&mut h, flag);
+    }
+    write_str(&mut h, &req.preprocessed_digest);
+    h.finalize().to_hex().to_string()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodegenBackend {
     Default,
@@ -2315,5 +2341,104 @@ mod tests {
         req.normalized_env = ws_member;
         assert_eq!(canonical_ws_rel_dir(&req), Some("crates/foo"));
         assert_eq!(requested_manifest_dir_mount(&req), None);
+    }
+
+    #[test]
+    fn remote_c_action_key_uses_worker_clang_identity_and_diverges_from_local_key() {
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+
+        let pp_bytes = b"int main(void) { return 0; }\n";
+        let pp_digest = blake3::hash(pp_bytes).to_hex().to_string();
+
+        let req = crate::proto::ExecuteCRequest {
+            protocol_version: PROTOCOL_VERSION,
+            target_triple: "aarch64-apple-darwin".to_string(),
+            deployment_target: "14.0".to_string(),
+            language: "c".to_string(),
+            compile_flags: vec!["-O2".to_string(), "-fPIC".to_string()],
+            preprocessed_digest: pp_digest.clone(),
+            preprocessed_size_bytes: pp_bytes.len() as u64,
+            inline_preprocessed: Some(InlineBlob {
+                digest: pp_digest.clone(),
+                data: pp_bytes.to_vec(),
+                is_zstd: false,
+                raw_len: pp_bytes.len() as u64,
+            }),
+            output_rel_path: "main.o".to_string(),
+            no_cache: false,
+            session_id: "sess-a".to_string(),
+            local_idle_slots: 4,
+            prefer_remote_queue: false,
+        };
+        let clang_19 = crate::proto::ClangToolchainInfo {
+            clang_version: "19.1.7".to_string(),
+            version_banner: "Debian clang version 19.1.7".to_string(),
+            supported_targets: vec!["aarch64-apple-darwin".to_string()],
+            supported_languages: vec!["c".to_string()],
+        };
+        let key_19 = compute_remote_c_action_key(&req, &clang_19);
+
+        // Changing non-keyed fields leaves the remote cache key invariant.
+        let mut req_non_keyed = req.clone();
+        req_non_keyed.preprocessed_size_bytes = 999_999;
+        req_non_keyed.inline_preprocessed = None;
+        req_non_keyed.output_rel_path = "other.o".to_string();
+        req_non_keyed.no_cache = true;
+        req_non_keyed.session_id = "sess-b".to_string();
+        req_non_keyed.local_idle_slots = 0;
+        req_non_keyed.prefer_remote_queue = true;
+        assert_eq!(key_19, compute_remote_c_action_key(&req_non_keyed, &clang_19));
+
+        // Worker clang identity changes (version or banner) produce distinct keys.
+        let mut clang_20 = clang_19.clone();
+        clang_20.clang_version = "20.1.0".to_string();
+        assert_ne!(key_19, compute_remote_c_action_key(&req, &clang_20));
+
+        let mut clang_banner = clang_19.clone();
+        clang_banner.version_banner = "Ubuntu clang version 19.1.7".to_string();
+        assert_ne!(key_19, compute_remote_c_action_key(&req, &clang_banner));
+
+        // Keyed request fields affect the key.
+        let mut req_flag = req.clone();
+        req_flag.compile_flags.push("-Wall".to_string());
+        assert_ne!(key_19, compute_remote_c_action_key(&req_flag, &clang_19));
+
+        let mut req_deploy = req.clone();
+        req_deploy.deployment_target = "15.0".to_string();
+        assert_ne!(key_19, compute_remote_c_action_key(&req_deploy, &clang_19));
+
+        // Strictly diverges from local shardc-cc-key-v1 even with identical banner/target/lang/flags.
+        let inv = crate::client::cc_wrap::CcInvocation {
+            input_path: PathBuf::from("main.c"),
+            output_path: PathBuf::from("main.o"),
+            language_mode: "c".to_string(),
+            depfile_path: None,
+            has_mt_or_mq: false,
+            debuginfo_enabled: false,
+        };
+        let local_id = crate::client::cc_wrap::CompilerIdentity {
+            version_banner: clang_19.version_banner.clone(),
+            target_triple: req.target_triple.clone(),
+            default_defines_digest: "b".repeat(64),
+            supports_debug_prefix_map: true,
+        };
+        let local_args = vec![
+            "-O2".to_string(),
+            "-fPIC".to_string(),
+            "-c".to_string(),
+            "main.c".to_string(),
+            "-o".to_string(),
+            "main.o".to_string(),
+        ];
+        let local_key = crate::client::cc_wrap::compute_cc_cache_key(
+            &local_args,
+            &inv,
+            &local_id,
+            &[],
+            &HashMap::new(),
+            pp_bytes,
+        );
+        assert_ne!(key_19, local_key);
     }
 }

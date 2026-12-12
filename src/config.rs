@@ -75,6 +75,7 @@ pub struct ClientConfig {
     pub wan_rtt_threshold_ms: u64,
     pub wan_zstd_level: u32,
     pub cache_c_compiles: bool,
+    pub remote_c_compiles: bool,
     pub async_c_cache_puts: bool,
     pub tls_ca_cert: Option<PathBuf>,
     pub auth_token_file: Option<PathBuf>,
@@ -119,6 +120,7 @@ impl Default for ClientConfig {
             wan_rtt_threshold_ms: 10,
             wan_zstd_level: 5,
             cache_c_compiles: true,
+            remote_c_compiles: true,
             async_c_cache_puts: true,
             tls_ca_cert: None,
             auth_token_file: None,
@@ -289,6 +291,7 @@ pub struct WorkerConfig {
     pub tenant_pool: String,
     pub sandbox_mode: String,
     pub bwrap_path: Option<PathBuf>,
+    pub clang_path: Option<PathBuf>,
     pub max_job_fsize_bytes: u64,
     pub job_memory_base_bytes: u64,
     pub job_memory_per_slot_bytes: u64,
@@ -324,6 +327,7 @@ impl Default for WorkerConfig {
             tenant_pool: String::new(),
             sandbox_mode: SANDBOX_MODE_NONE.to_string(),
             bwrap_path: None,
+            clang_path: None,
             max_job_fsize_bytes: DEFAULT_MAX_JOB_FSIZE_BYTES,
             job_memory_base_bytes: DEFAULT_JOB_MEMORY_BASE_BYTES,
             job_memory_per_slot_bytes: DEFAULT_JOB_MEMORY_PER_SLOT_BYTES,
@@ -589,6 +593,10 @@ impl Config {
             config.client.cache_c_compiles =
                 parse_env_bool("SHARDC_CLIENT_CACHE_C_COMPILES", &val)?;
         }
+        if let Some(val) = env("SHARDC_CLIENT_REMOTE_C_COMPILES") {
+            config.client.remote_c_compiles =
+                parse_env_bool("SHARDC_CLIENT_REMOTE_C_COMPILES", &val)?;
+        }
         if let Some(val) = env("SHARDC_CLIENT_ASYNC_C_CACHE_PUTS") {
             config.client.async_c_cache_puts =
                 parse_env_bool("SHARDC_CLIENT_ASYNC_C_CACHE_PUTS", &val)?;
@@ -716,6 +724,12 @@ impl Config {
         {
             config.worker.bwrap_path = Some(val);
         }
+        if let Some(val) = env("SHARDC_WORKER_CLANG_PATH")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+        {
+            config.worker.clang_path = Some(val);
+        }
         if let Some(val) = env("SHARDC_WORKER_MAX_JOB_FSIZE_BYTES") {
             config.worker.max_job_fsize_bytes =
                 parse_env_int("SHARDC_WORKER_MAX_JOB_FSIZE_BYTES", &val)?;
@@ -828,6 +842,14 @@ impl Config {
             .is_some_and(|p| p.as_os_str().is_empty())
         {
             config.worker.bwrap_path = None;
+        }
+        if config
+            .worker
+            .clang_path
+            .as_ref()
+            .is_some_and(|p| p.as_os_str().is_empty())
+        {
+            config.worker.clang_path = None;
         }
         config.worker.cgroup_cpu_mode =
             normalize_and_validate_cgroup_cpu_mode(&config.worker.cgroup_cpu_mode)?;
@@ -3782,5 +3804,53 @@ async_c_cache_puts = false
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn config_loads_remote_c_compiles_and_worker_clang_path_from_env() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert!(default_cfg.client.remote_c_compiles);
+        assert!(default_cfg.worker.clang_path.is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("remote_clang.toml");
+        std::fs::write(
+            &cfg_path,
+            "[client]\n\
+             remote_c_compiles = false\n\
+             [worker]\n\
+             clang_path = \"/usr/bin/clang-19\"\n",
+        )
+        .unwrap();
+
+        let toml_cfg = Config::load_with_env(Some(&cfg_path), &|_| None).unwrap();
+        assert!(!toml_cfg.client.remote_c_compiles);
+        assert_eq!(
+            toml_cfg.worker.clang_path.as_deref(),
+            Some(Path::new("/usr/bin/clang-19"))
+        );
+
+        let mut vars = HashMap::new();
+        vars.insert("SHARDC_CLIENT_REMOTE_C_COMPILES", "true");
+        vars.insert("SHARDC_WORKER_CLANG_PATH", "/opt/llvm-21/bin/clang");
+        let env_cfg = Config::load_with_env(Some(&cfg_path), &|k| {
+            vars.get(k).map(|v| (*v).to_string())
+        })
+        .unwrap();
+        assert!(env_cfg.client.remote_c_compiles);
+        assert_eq!(
+            env_cfg.worker.clang_path.as_deref(),
+            Some(Path::new("/opt/llvm-21/bin/clang"))
+        );
+
+        let mut disable_vars = HashMap::new();
+        disable_vars.insert("SHARDC_CLIENT_REMOTE_C_COMPILES", "0");
+        disable_vars.insert("SHARDC_WORKER_CLANG_PATH", "");
+        let env_cfg2 = Config::load_with_env(None, &|k| {
+            disable_vars.get(k).map(|v| (*v).to_string())
+        })
+        .unwrap();
+        assert!(!env_cfg2.client.remote_c_compiles);
+        assert!(env_cfg2.worker.clang_path.is_none());
     }
 }

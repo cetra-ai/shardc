@@ -31,7 +31,7 @@ Run `docker build` from the repository root (`.dockerignore` excludes `.git`, `.
 docker build -f deploy/Dockerfile.coordinator \
   -t shardc-coordinator:latest .
 
-# Sandboxed Worker image (installs bubblewrap, gcc, libc6-dev, binutils, lld, pkg-config, and rustup)
+# Sandboxed Worker image (installs bubblewrap, gcc, libc6-dev, binutils, lld, pkg-config, upstream LLVM clang, and rustup)
 docker build -f deploy/Dockerfile.worker \
   --build-arg RUST_TOOLCHAIN=stable \
   -t shardc-worker:latest .
@@ -42,6 +42,7 @@ Optional build args supported by both Dockerfiles:
 - `RUNTIME_BASE_IMAGE` (default: `debian:bookworm-slim`)
 - `RUST_TOOLCHAIN` (`Dockerfile.worker` only, default: `stable`)
 - `RUST_EXTRA_TARGETS` (`Dockerfile.worker` only, default: `aarch64-apple-darwin`, pre-installing the Apple Silicon cross-target stdlib for macOS clients)
+- `LLVM_VERSION` (`Dockerfile.worker` only, default: `19`, installs upstream `clang-${LLVM_VERSION}` from `apt.llvm.org/bookworm` and symlinks `/usr/bin/clang` / `/usr/bin/clang++` for remote C/C++/Objective-C cross-compilation, including `aarch64-apple-darwin` and Linux targets)
 
 Both runtime images run as `USER 1000:1000`, keep `/usr/local/bin/shardc` owned by `0:0` (`0755`), persist state under `/var/lib/shardc` (`0700`), and set `ENV SHARDC_DATA_DIR=/var/lib/shardc`.
 

@@ -178,6 +178,13 @@ message GetClusterStatusRequest {
   optional string host_triple = 1;
 }
 
+message ClangToolchainInfo {
+  string clang_version = 1;            // e.g. "19.1.7"
+  string version_banner = 2;           // normalized first line of `clang --version`
+  repeated string supported_targets = 3; // e.g. ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
+  repeated string supported_languages = 4; // ["c", "c++", "objective-c", "objective-c++"]
+}
+
 message WorkerSummary {
   string worker_id = 1;
   uint32 cpu_cores = 2;
@@ -193,6 +200,7 @@ message WorkerSummary {
   bool supports_native_linking = 12;
   bool supports_manifest_dir_mount = 13;
   bool supports_workspace_layout = 14;
+  optional ClangToolchainInfo clang = 15;
 }
 
 message ClusterStatus {
@@ -387,6 +395,31 @@ message PutCObjectResultResponse {
   bool stored = 1;
 }
 
+message ExecuteCRequest {
+  uint32 protocol_version = 1;
+  string target_triple = 2;
+  string deployment_target = 3;        // e.g. "14.0" for macOS; empty for Linux
+  string language = 4;                 // "c" | "c++" | "objective-c" | "objective-c++"
+  repeated string compile_flags = 5;   // allowlisted post-preprocess codegen/dialect flags
+  string preprocessed_digest = 6;      // BLAKE3 hex of normalized preprocessed source
+  uint64 preprocessed_size_bytes = 7;
+  optional InlineBlob inline_preprocessed = 8; // present when <= MAX_INLINE_INPUT_FILE_BYTES
+  string output_rel_path = 9;          // safe basename, e.g. "sqlite3.o"
+  bool no_cache = 10;
+  string session_id = 11;
+  uint32 local_idle_slots = 12;
+  bool prefer_remote_queue = 13;
+}
+
+message ExecuteCResponse {
+  bool cache_hit = 1;
+  optional CObjectResult result = 2;
+  optional InlineBlob inline_object = 3;
+  string fallback_reason = 4;          // non-empty if coordinator/worker declined -> local fallback
+  string worker_clang_version = 5;
+  uint64 duration_ms = 6;
+}
+
 service ExecutionService {
   rpc GetClusterStatus(GetClusterStatusRequest) returns (ClusterStatus);
   rpc GetActionResult(GetActionResultRequest) returns (GetActionResultResponse);
@@ -395,6 +428,7 @@ service ExecutionService {
   rpc ExecuteShards(ExecuteShardsRequest) returns (stream ExecuteShardsEvent);
   rpc GetCObjectResult(GetCObjectResultRequest) returns (GetCObjectResultResponse);
   rpc PutCObjectResult(PutCObjectResultRequest) returns (PutCObjectResultResponse);
+  rpc ExecuteC(ExecuteCRequest) returns (ExecuteCResponse);
 }
 
 // --- Worker Service (Worker -> Coordinator outbound bidi stream) ---
@@ -418,6 +452,7 @@ message WorkerRegister {
   string sandbox_mode = 14;
   bool supports_manifest_dir_mount = 15;
   bool supports_workspace_layout = 16;
+  optional ClangToolchainInfo clang = 17;
 }
 
 message WorkerHeartbeat {
@@ -575,6 +610,19 @@ message BitcodeCguResult {
   bytes obj_zstd_inline = 6;
 }
 
+message AssignCJob {
+  string job_id = 1;
+  ExecuteCRequest request = 2;
+}
+
+message CJobCompleted {
+  string job_id = 1;
+  CObjectResult result = 2;
+  uint64 duration_ms = 3;
+  optional InlineBlob inline_object = 4;
+  bool embeds_canonical_path = 5;
+}
+
 message WorkerToCoordinator {
   oneof msg {
     WorkerRegister register = 1;
@@ -590,6 +638,7 @@ message WorkerToCoordinator {
     BitcodeCguDone bitcode_cgu_done = 11;
     JobSlotsReleased job_slots_released = 12;
     JobSlotsRequest job_slots_request = 13;
+    CJobCompleted c_job_completed = 14;
   }
 }
 
@@ -651,6 +700,7 @@ message CoordinatorToWorker {
     BitcodeCguTask bitcode_cgu_task = 7;
     BitcodeCguResult bitcode_cgu_result = 8;
     JobSlotsGrant job_slots_grant = 9;
+    AssignCJob assign_c_job = 10;
   }
 }
 

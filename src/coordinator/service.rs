@@ -54,7 +54,8 @@ use crate::proto::{
     BuildSourceProto, BuildStatusProto, CHUNK_SIZE_BYTES, CObjectResult, ClusterStatus,
     CoordinatorToWorker,
     CratesIoHint, CreateTokenRequest, CreateTokenResponse, DeliverShardObjects, DirectBlobHint,
-    DownloadBlobRequest, ExecuteEvent, ExecuteRequest, ExecuteShardsEvent, ExecuteShardsRequest,
+    DownloadBlobRequest, ExecuteCRequest, ExecuteCResponse, ExecuteEvent, ExecuteRequest,
+    ExecuteShardsEvent, ExecuteShardsRequest,
     FindMissingBlobsRequest, FindMissingBlobsResponse, GetActionResultRequest,
     GetActionResultResponse, GetBuildRequest, GetBuildResponse, GetCObjectResultRequest,
     GetCObjectResultResponse, GetClusterStatusRequest, GetPrewarmStatsRequest,
@@ -2957,6 +2958,13 @@ impl ExecutionService for ExecutionServiceImpl {
         drop(pin_guard);
         drop(_inline_pin);
         Ok(Response::new(PutCObjectResultResponse { stored: true }))
+    }
+
+    async fn execute_c(
+        &self,
+        _request: Request<ExecuteCRequest>,
+    ) -> Result<Response<ExecuteCResponse>, Status> {
+        Err(Status::unimplemented("ExecuteC not yet wired (Phase 13c.3)"))
     }
 
     type ExecuteStream = ReceiverStream<Result<ExecuteEvent, Status>>;
@@ -6437,6 +6445,13 @@ impl WorkerService for WorkerServiceImpl {
                                             }
                                         }
                                     }
+                                }
+                                Some(worker_to_coordinator::Msg::CJobCompleted(_)) => {
+                                    tracing::debug!(
+                                        %worker_id,
+                                        session_id,
+                                        "ignoring CJobCompleted before Phase 13c.3 wiring"
+                                    );
                                 }
                                 None => {}
                             },
@@ -16688,6 +16703,7 @@ mod tests {
                 sandbox_mode: crate::config::SANDBOX_MODE_LINUX_NS.to_string(),
                 supports_manifest_dir_mount: false,
                 supports_workspace_layout: false,
+                clang: None,
             })),
         })
         .await
@@ -17423,6 +17439,7 @@ mod tests {
                     sandbox_mode: crate::config::SANDBOX_MODE_LINUX_NS.to_string(),
                     supports_manifest_dir_mount: false,
                     supports_workspace_layout: false,
+                    clang: None,
                 })),
             })
             .await
@@ -17700,6 +17717,7 @@ mod tests {
                     sandbox_mode: crate::config::SANDBOX_MODE_LINUX_NS.to_string(),
                     supports_manifest_dir_mount: false,
                     supports_workspace_layout: false,
+                    clang: None,
                 })),
             })
             .await
@@ -19534,6 +19552,7 @@ mod tests {
                     sandbox_mode: crate::config::SANDBOX_MODE_LINUX_NS.to_string(),
                     supports_manifest_dir_mount: false,
                     supports_workspace_layout: false,
+                    clang: None,
                 })),
             })
             .await

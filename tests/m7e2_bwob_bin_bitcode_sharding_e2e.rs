@@ -620,6 +620,7 @@ impl MockWorkerHandle {
                                 | Some(coordinator_to_worker::Msg::DeliverShardObjects(_))
                                 | Some(coordinator_to_worker::Msg::BitcodeCguResult(_))
                                 | Some(coordinator_to_worker::Msg::JobSlotsGrant(_))
+                                | Some(coordinator_to_worker::Msg::AssignCJob(_))
                                 | None => {}
                             },
                             Ok(None) | Err(_) => break,
@@ -1174,6 +1175,13 @@ impl ExecutionService for ProxyExecutionService {
         self.client()
             .put_c_object_result(request.into_inner())
             .await
+    }
+
+    async fn execute_c(
+        &self,
+        _request: tonic::Request<shardc::proto::ExecuteCRequest>,
+    ) -> Result<tonic::Response<shardc::proto::ExecuteCResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("ExecuteC not implemented"))
     }
 
     type ExecuteStream = ReceiverStream<Result<ExecuteEvent, Status>>;
