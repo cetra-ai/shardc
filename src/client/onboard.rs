@@ -20,8 +20,8 @@ use crate::proto::cas_service_client::CasServiceClient;
 use crate::proto::execution_service_client::ExecutionServiceClient;
 use crate::proto::identity_service_client::IdentityServiceClient;
 use crate::proto::{
-    EMPTY_BLAKE3_HEX, FindMissingBlobsRequest, GetClusterStatusRequest, MAX_GRPC_MESSAGE_BYTES,
-    TokenRole, WhoAmIRequest,
+    ClusterStatus, EMPTY_BLAKE3_HEX, FindMissingBlobsRequest, GetClusterStatusRequest,
+    MAX_GRPC_MESSAGE_BYTES, TokenRole, ToolchainInfo, WhoAmIRequest,
 };
 use crate::transport::{AuthTokenSecret, is_https_url, load_auth_token_file};
 use crate::worker::toolchain::{
@@ -1508,7 +1508,274 @@ async fn check_local_daemon(cfg: &Config) -> DoctorCheck {
     }
 }
 
-/// Runs all 7 diagnostic checks and returns exit code `0` (zero `Fail`) or `1` (any `Fail`).
+fn parse_macos_sdk_major(version: &str) -> Option<u32> {
+    let trimmed = version.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = trimmed.split('.');
+    let major = parts.next()?;
+    if major.is_empty() || !major.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if parts.any(|seg| seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    major.parse::<u32>().ok()
+}
+
+fn tc_matches_darwin(tc: &ToolchainInfo, local_commit_hash: Option<&str>) -> bool {
+    tc.target_triples
+        .iter()
+        .any(|t| t == "aarch64-apple-darwin")
+        && local_commit_hash
+            .filter(|h| !h.is_empty() && *h != "unknown")
+            .is_none_or(|h| tc.commit_hash == h)
+}
+
+/// Evaluates local macOS SDK path and version outputs for `shardc doctor`.
+pub fn evaluate_macos_sdk_status(
+    sdk_path_result: Result<String, String>,
+    sdk_version_result: Result<String, String>,
+) -> DoctorCheck {
+    let sdk_path = match sdk_path_result {
+        Err(err) => {
+            return DoctorCheck {
+                name: "macos_sdk".to_string(),
+                status: CheckStatus::Fail,
+                detail: format!(
+                    "failed to locate macOS SDK: {err} (install Xcode Command Line Tools via `xcode-select --install`)"
+                ),
+            };
+        }
+        Ok(path) => {
+            let trimmed = path.trim().to_string();
+            if trimmed.is_empty() {
+                return DoctorCheck {
+                    name: "macos_sdk".to_string(),
+                    status: CheckStatus::Fail,
+                    detail: "xcrun returned empty macOS SDK path (install Xcode Command Line Tools via `xcode-select --install`)"
+                        .to_string(),
+                };
+            }
+            trimmed
+        }
+    };
+
+    match sdk_version_result {
+        Err(err) => DoctorCheck {
+            name: "macos_sdk".to_string(),
+            status: CheckStatus::Warn,
+            detail: format!(
+                "macOS SDK at {sdk_path}, but failed to query version (unable to verify macOS 13+ SDK floor): {err}"
+            ),
+        },
+        Ok(ver) => {
+            let ver = ver.trim();
+            match parse_macos_sdk_major(ver) {
+                None => DoctorCheck {
+                    name: "macos_sdk".to_string(),
+                    status: CheckStatus::Warn,
+                    detail: format!(
+                        "macOS SDK at {sdk_path}, but version {ver:?} is unparseable (unable to verify macOS 13+ SDK floor)"
+                    ),
+                },
+                Some(major) if major < 13 => DoctorCheck {
+                    name: "macos_sdk".to_string(),
+                    status: CheckStatus::Warn,
+                    detail: format!(
+                        "macOS SDK {ver} at {sdk_path} is below the recommended macOS 13+ SDK floor"
+                    ),
+                },
+                Some(_) => DoctorCheck {
+                    name: "macos_sdk".to_string(),
+                    status: CheckStatus::Pass,
+                    detail: format!("macOS SDK {ver} at {sdk_path}"),
+                },
+            }
+        }
+    }
+}
+
+/// Evaluates local macOS Xcode/CLT tool availability (`tapi`, `codesign`, `clang`) for `shardc doctor`.
+pub fn evaluate_macos_tools_status(
+    tapi_ok: bool,
+    codesign_ok: bool,
+    clang_path: Option<&str>,
+) -> DoctorCheck {
+    let clang_trimmed = clang_path.map(str::trim).filter(|p| !p.is_empty());
+    if tapi_ok
+        && codesign_ok
+        && let Some(clang) = clang_trimmed
+    {
+        return DoctorCheck {
+            name: "macos_tools".to_string(),
+            status: CheckStatus::Pass,
+            detail: format!("tapi, codesign, and clang ({clang}) available"),
+        };
+    }
+
+    let mut missing = Vec::new();
+    if !tapi_ok {
+        missing.push("tapi");
+    }
+    if !codesign_ok {
+        missing.push("codesign");
+    }
+    if clang_trimmed.is_none() {
+        missing.push("clang");
+    }
+    DoctorCheck {
+        name: "macos_tools".to_string(),
+        status: CheckStatus::Warn,
+        detail: format!(
+            "missing macOS tools: {} (install Xcode Command Line Tools via `xcode-select --install`)",
+            missing.join(", ")
+        ),
+    }
+}
+
+/// Evaluates online worker readiness for `aarch64-apple-darwin` remote builds, linking, `.dSYM`, and C/C++ compiles.
+pub fn evaluate_macos_cluster_readiness(
+    status: &ClusterStatus,
+    local_commit_hash: Option<&str>,
+) -> DoctorCheck {
+    let mut darwin_stdlib = 0usize;
+    let mut darwin_lld = 0usize;
+    let mut darwin_dsymutil = 0usize;
+    let mut darwin_clang = 0usize;
+
+    for w in &status.workers {
+        if w.toolchains
+            .iter()
+            .any(|tc| tc_matches_darwin(tc, local_commit_hash))
+        {
+            darwin_stdlib += 1;
+        }
+        if w.supports_tree_bundles
+            && w.toolchains
+                .iter()
+                .any(|tc| tc_matches_darwin(tc, local_commit_hash) && tc.supports_darwin_lld_linking)
+        {
+            darwin_lld += 1;
+        }
+        if w.supports_tree_bundles
+            && w.supports_darwin_dsymutil
+            && w.toolchains
+                .iter()
+                .any(|tc| tc_matches_darwin(tc, local_commit_hash) && tc.supports_darwin_lld_linking)
+        {
+            darwin_dsymutil += 1;
+        }
+        if w.clang
+            .as_ref()
+            .is_some_and(|c| c.supported_targets.iter().any(|t| t == "aarch64-apple-darwin"))
+        {
+            darwin_clang += 1;
+        }
+    }
+
+    let breakdown = format!(
+        "stdlib={darwin_stdlib}, lld={darwin_lld}, dsymutil={darwin_dsymutil}, clang={darwin_clang}"
+    );
+    if darwin_stdlib > 0 && darwin_lld > 0 && darwin_dsymutil > 0 && darwin_clang > 0 {
+        DoctorCheck {
+            name: "macos_cluster_readiness".to_string(),
+            status: CheckStatus::Pass,
+            detail: format!("Darwin cluster readiness satisfied ({breakdown})"),
+        }
+    } else {
+        DoctorCheck {
+            name: "macos_cluster_readiness".to_string(),
+            status: CheckStatus::Warn,
+            detail: format!("incomplete Darwin cluster readiness: {breakdown}"),
+        }
+    }
+}
+
+async fn run_cmd_stdout_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<String, String> {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn `{program}`: {e}"))?;
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Err(_) => Err(format!("`{program}` timed out after {}s", timeout.as_secs())),
+        Ok(Err(e)) => Err(format!("`{program}` failed: {e}")),
+        Ok(Ok(out)) => {
+            if out.status.success() {
+                Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+            } else {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                if stderr.is_empty() {
+                    Err(format!("`{program}` exited with {}", out.status))
+                } else {
+                    Err(format!("`{program}` exited with {}: {stderr}", out.status))
+                }
+            }
+        }
+    }
+}
+
+async fn probe_macos_sdk_check() -> DoctorCheck {
+    let timeout = Duration::from_secs(5);
+    let sdk_path_result = match run_cmd_stdout_with_timeout(
+        "xcrun",
+        &["--sdk", "macosx", "--show-sdk-path"],
+        timeout,
+    )
+    .await
+    {
+        Ok(path) if path.trim().is_empty() => {
+            Err("xcrun --sdk macosx --show-sdk-path returned empty path".to_string())
+        }
+        Ok(path) if !Path::new(path.trim()).is_dir() => Err(format!(
+            "macOS SDK path {} does not exist or is not a directory",
+            path.trim()
+        )),
+        Ok(path) => Ok(path),
+        Err(e) => Err(e),
+    };
+
+    let sdk_version_result = if sdk_path_result.is_ok() {
+        run_cmd_stdout_with_timeout("xcrun", &["--sdk", "macosx", "--show-sdk-version"], timeout)
+            .await
+    } else {
+        Err("skipped because SDK path lookup failed".to_string())
+    };
+
+    evaluate_macos_sdk_status(sdk_path_result, sdk_version_result)
+}
+
+async fn probe_macos_tools_check() -> DoctorCheck {
+    let timeout = Duration::from_secs(5);
+    let tapi_ok = run_cmd_stdout_with_timeout("xcrun", &["tapi", "--version"], timeout)
+        .await
+        .is_ok()
+        || run_cmd_stdout_with_timeout("tapi", &["--version"], timeout)
+            .await
+            .is_ok();
+    let codesign_ok = Path::new("/usr/bin/codesign").is_file()
+        || std::env::var_os("PATH").is_some_and(|p| {
+            std::env::split_paths(&p).any(|dir| dir.join("codesign").is_file())
+        });
+    let clang_path = run_cmd_stdout_with_timeout("xcrun", &["--find", "clang"], timeout)
+        .await
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|p| !p.is_empty() && Path::new(p).is_file());
+    evaluate_macos_tools_status(tapi_ok, codesign_ok, clang_path.as_deref())
+}
+
+/// Runs diagnostic checks and returns exit code `0` (zero `Fail`) or `1` (any `Fail`).
 pub async fn run_doctor(
     cli_config_path: Option<&Path>,
     opts: DoctorOptions,
@@ -1825,6 +2092,7 @@ pub async fn run_doctor(
     };
 
     // 5. cluster_workers
+    let mut fetched_cluster_status: Option<ClusterStatus> = None;
     if let Some((ref ch, role, _)) = channel_and_whoami {
         if role == AuthRole::Worker {
             checks.push(DoctorCheck {
@@ -1912,6 +2180,7 @@ pub async fn run_doctor(
                             detail: "0 workers connected".to_string(),
                         });
                     }
+                    fetched_cluster_status = Some(status);
                 }
             }
         }
@@ -1979,6 +2248,29 @@ pub async fn run_doctor(
             status: CheckStatus::Skip,
             detail: "skipped because config failed to load".to_string(),
         });
+    }
+
+    // 8-10. macOS readiness checks (gated at runtime so probes compile without dead_code warnings)
+    if cfg!(target_os = "macos") {
+        checks.push(probe_macos_sdk_check().await);
+        checks.push(probe_macos_tools_check().await);
+    }
+    if cfg!(target_os = "macos")
+        || local_tc
+            .as_ref()
+            .is_some_and(|t| t.info.host_triple == "aarch64-apple-darwin")
+    {
+        match fetched_cluster_status {
+            Some(ref status) => {
+                let local_commit = local_tc.as_ref().map(|t| t.info.commit_hash.as_str());
+                checks.push(evaluate_macos_cluster_readiness(status, local_commit));
+            }
+            None => checks.push(DoctorCheck {
+                name: "macos_cluster_readiness".to_string(),
+                status: CheckStatus::Skip,
+                detail: "skipped because cluster_workers status was not available".to_string(),
+            }),
+        }
     }
 
     let ok = checks.iter().all(|c| c.status != CheckStatus::Fail);
@@ -2316,10 +2608,186 @@ k = 1";
         let disabled_cfg: Config =
             toml::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
         assert_eq!(disabled_cfg.client.cargo_shim, Some(false));
-        assert_eq!(
-            disabled_cfg.client.coordinator_url,
-            "https://coord.example:9443"
-        );
+        assert_eq!(disabled_cfg.client.coordinator_url, "https://coord.example:9443");
         assert_eq!(disabled_cfg.client.auth_token_file, Some(token_path));
+    }
+
+    #[test]
+    fn doctor_macos_sdk_tools_and_cluster_readiness_checks() {
+        use crate::proto::{ClangToolchainInfo, WorkerSummary};
+
+        // 1. macos_sdk evaluator
+        let sdk_pass = evaluate_macos_sdk_status(
+            Ok("/Library/Developer/CommandLineTools/SDKs/MacOSX14.5.sdk".to_string()),
+            Ok("14.5".to_string()),
+        );
+        assert_eq!(sdk_pass.name, "macos_sdk");
+        assert_eq!(sdk_pass.status, CheckStatus::Pass);
+
+        let sdk_floor_pass = evaluate_macos_sdk_status(
+            Ok("/Library/Developer/SDKs/MacOSX13.0.sdk".to_string()),
+            Ok("13.0".to_string()),
+        );
+        assert_eq!(sdk_floor_pass.status, CheckStatus::Pass);
+
+        let sdk_old = evaluate_macos_sdk_status(
+            Ok("/Library/Developer/SDKs/MacOSX12.3.sdk".to_string()),
+            Ok("12.3".to_string()),
+        );
+        assert_eq!(sdk_old.status, CheckStatus::Warn);
+
+        let sdk_unparseable = evaluate_macos_sdk_status(
+            Ok("/Library/Developer/SDKs/MacOSX.sdk".to_string()),
+            Ok("beta-unknown".to_string()),
+        );
+        assert_eq!(sdk_unparseable.status, CheckStatus::Warn);
+        assert!(sdk_unparseable.detail.contains("macOS 13+"));
+
+        let sdk_ver_err = evaluate_macos_sdk_status(
+            Ok("/Library/Developer/SDKs/MacOSX.sdk".to_string()),
+            Err("xcrun failed".to_string()),
+        );
+        assert_eq!(sdk_ver_err.status, CheckStatus::Warn);
+
+        let sdk_missing = evaluate_macos_sdk_status(
+            Err("xcode-select: error: no developer tools".to_string()),
+            Err("skipped".to_string()),
+        );
+        assert_eq!(sdk_missing.status, CheckStatus::Fail);
+
+        let sdk_empty = evaluate_macos_sdk_status(Ok("   ".to_string()), Ok("14.5".to_string()));
+        assert_eq!(sdk_empty.status, CheckStatus::Fail);
+
+        // 2. macos_tools evaluator
+        let tools_pass = evaluate_macos_tools_status(true, true, Some("/usr/bin/clang"));
+        assert_eq!(tools_pass.name, "macos_tools");
+        assert_eq!(tools_pass.status, CheckStatus::Pass);
+
+        let tools_missing = evaluate_macos_tools_status(false, false, Some("   "));
+        assert_eq!(tools_missing.status, CheckStatus::Warn);
+        assert!(tools_missing.detail.contains("tapi"));
+        assert!(tools_missing.detail.contains("codesign"));
+        assert!(tools_missing.detail.contains("clang"));
+
+        // 3. macos_cluster_readiness evaluator
+        let mk_tc = |commit: &str, darwin_lld: bool, has_darwin_target: bool| ToolchainInfo {
+            rustc_release: "1.99.1".to_string(),
+            commit_hash: commit.to_string(),
+            commit_date: "2026-10-01".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "21.1.8".to_string(),
+            target_triples: if has_darwin_target {
+                vec![
+                    "x86_64-unknown-linux-gnu".to_string(),
+                    "aarch64-apple-darwin".to_string(),
+                ]
+            } else {
+                vec!["x86_64-unknown-linux-gnu".to_string()]
+            },
+            cgu_sharding_supported: true,
+            supports_sysroot_lld_linking: true,
+            bitcode_sharding_supported: true,
+            llvm_targets: vec!["x86_64".to_string(), "aarch64".to_string()],
+            parallel_frontend_supported: false,
+            cranelift_supported: false,
+            supports_darwin_lld_linking: darwin_lld,
+        };
+
+        let mk_worker = |id: &str,
+                         toolchains: Vec<ToolchainInfo>,
+                         tree_bundles: bool,
+                         dsymutil: bool,
+                         clang_targets: Vec<&str>| WorkerSummary {
+            worker_id: id.to_string(),
+            cpu_cores: 8,
+            max_concurrent_jobs: 8,
+            active_jobs: 0,
+            toolchains,
+            glibc_version: None,
+            speed_score: 1.0,
+            auto_install_toolchains: false,
+            last_heartbeat_ms_ago: 10,
+            rtt_ms: 1.0,
+            supports_tree_bundles: tree_bundles,
+            supports_native_linking: true,
+            supports_manifest_dir_mount: true,
+            supports_workspace_layout: true,
+            clang: if clang_targets.is_empty() {
+                None
+            } else {
+                Some(ClangToolchainInfo {
+                    clang_version: "21.1.8".to_string(),
+                    version_banner: "clang 21.1.8".to_string(),
+                    supported_targets: clang_targets.into_iter().map(String::from).collect(),
+                    supported_languages: vec!["c".to_string(), "c++".to_string()],
+                })
+            },
+            supports_darwin_dsymutil: dsymutil,
+            supports_darwin_llvm_ar: true,
+        };
+
+        // Multi-toolchain worker must be counted at most once per capability.
+        let full_status = ClusterStatus {
+            workers: vec![mk_worker(
+                "w1",
+                vec![mk_tc("commit-ok", true, true), mk_tc("commit-ok", true, true)],
+                true,
+                true,
+                vec!["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"],
+            )],
+            ..Default::default()
+        };
+        let ready = evaluate_macos_cluster_readiness(&full_status, Some("commit-ok"));
+        assert_eq!(ready.name, "macos_cluster_readiness");
+        assert_eq!(ready.status, CheckStatus::Pass);
+        assert!(
+            ready
+                .detail
+                .contains("stdlib=1, lld=1, dsymutil=1, clang=1"),
+            "detail: {}",
+            ready.detail
+        );
+
+        // Mismatched commit excluded from stdlib/lld/dsymutil (clang is target-based).
+        let mismatch = evaluate_macos_cluster_readiness(&full_status, Some("other-commit"));
+        assert_eq!(mismatch.status, CheckStatus::Warn);
+        assert!(
+            mismatch
+                .detail
+                .contains("stdlib=0, lld=0, dsymutil=0, clang=1"),
+            "detail: {}",
+            mismatch.detail
+        );
+
+        // None / "unknown" commit skips commit check.
+        assert_eq!(
+            evaluate_macos_cluster_readiness(&full_status, Some("unknown")).status,
+            CheckStatus::Pass
+        );
+        assert_eq!(
+            evaluate_macos_cluster_readiness(&full_status, None).status,
+            CheckStatus::Pass
+        );
+
+        // Partial readiness: dsymutil=0 warns with breakdown.
+        let no_dsymutil = ClusterStatus {
+            workers: vec![mk_worker(
+                "w1",
+                vec![mk_tc("commit-ok", true, true)],
+                true,
+                false,
+                vec!["aarch64-apple-darwin"],
+            )],
+            ..Default::default()
+        };
+        let partial = evaluate_macos_cluster_readiness(&no_dsymutil, Some("commit-ok"));
+        assert_eq!(partial.status, CheckStatus::Warn);
+        assert!(
+            partial
+                .detail
+                .contains("stdlib=1, lld=1, dsymutil=0, clang=1"),
+            "detail: {}",
+            partial.detail
+        );
     }
 }

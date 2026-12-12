@@ -247,6 +247,8 @@ pub enum PrewarmCommand {
         profiles: String,
         #[arg(long)]
         toolchain: Option<String>,
+        #[arg(long)]
+        target: Option<String>,
         #[arg(long, default_value_t = 25)]
         batch_size: usize,
         #[arg(long)]
@@ -1905,6 +1907,7 @@ mod tests {
                             manifest,
                             profiles,
                             toolchain,
+                            target,
                             batch_size,
                             coordinator,
                             tls_ca_cert,
@@ -1915,6 +1918,7 @@ mod tests {
                     assert_eq!(manifest, PathBuf::from("/tmp/seed.json"));
                     assert_eq!(profiles, "dev,release-abort");
                     assert_eq!(toolchain.as_deref(), Some("1.99.1"));
+                    assert!(target.is_none());
                     assert_eq!(batch_size, 10);
                     assert_eq!(coordinator.as_deref(), Some("https://coord.example:9443"));
                     assert_eq!(tls_ca_cert, Some(PathBuf::from("/etc/mr/ca.pem")));
@@ -2156,6 +2160,47 @@ mod tests {
                 other => panic!("expected Command::Disable, got {other:?}"),
             },
             other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_prewarm_seed_parses_target_flag() {
+        let with_target = parse_invocation(
+            &args(&[
+                "shardc",
+                "prewarm",
+                "seed",
+                "--manifest",
+                "/tmp/seed.json",
+                "--target",
+                "aarch64-apple-darwin",
+            ]),
+            false,
+        )
+        .unwrap();
+        match with_target {
+            Invocation::Command(cli) => match cli.command {
+                Command::Prewarm {
+                    action: PrewarmCommand::Seed { target, .. },
+                } => assert_eq!(target.as_deref(), Some("aarch64-apple-darwin")),
+                other => panic!("expected Prewarm Seed, got {other:?}"),
+            },
+            other => panic!("expected Command, got {other:?}"),
+        }
+
+        let without_target = parse_invocation(
+            &args(&["shardc", "prewarm", "seed", "--manifest", "/tmp/seed.json"]),
+            false,
+        )
+        .unwrap();
+        match without_target {
+            Invocation::Command(cli) => match cli.command {
+                Command::Prewarm {
+                    action: PrewarmCommand::Seed { target, .. },
+                } => assert!(target.is_none()),
+                other => panic!("expected Prewarm Seed, got {other:?}"),
+            },
+            other => panic!("expected Command, got {other:?}"),
         }
     }
 }

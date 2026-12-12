@@ -203,11 +203,19 @@ pub(crate) fn validate_target_triple(s: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
         matches!(
             s,
-            "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu"
+            "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu" | "aarch64-apple-darwin"
         ),
-        "unsupported target triple {s:?}; expected x86_64-unknown-linux-gnu or aarch64-unknown-linux-gnu"
+        "unsupported target triple {s:?}; expected x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu, or aarch64-apple-darwin"
     );
     Ok(())
+}
+
+pub(crate) fn should_use_lib_only_for_prewarm(
+    profile: PrewarmProfile,
+    target_triple: Option<&str>,
+) -> bool {
+    profile == PrewarmProfile::ReleaseAbort
+        && target_triple.is_some_and(crate::worker::toolchain::is_darwin_target)
 }
 
 /// Validates a stable `X.Y.Z` rustc release string (`<= 32` bytes).
@@ -1114,6 +1122,9 @@ pub(crate) async fn run_shardc_cargo_build(
     if let Some(triple) = target_triple {
         cmd.arg("--target").arg(triple);
     }
+    if should_use_lib_only_for_prewarm(profile, target_triple) {
+        cmd.arg("--lib");
+    }
 
     for (k, _) in std::env::vars_os() {
         if let Some(key) = k.to_str()
@@ -1202,6 +1213,7 @@ pub async fn run_seed(
     manifest_path: &Path,
     profiles_csv: &str,
     toolchain: Option<&str>,
+    target: Option<&str>,
     batch_size: usize,
     dry_run: bool,
 ) -> anyhow::Result<()> {
@@ -1214,6 +1226,10 @@ pub async fn run_seed(
         }
         None => None,
     };
+    let target = target.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(triple) = target {
+        validate_target_triple(triple)?;
+    }
 
     let raw = std::fs::read_to_string(manifest_path)
         .with_context(|| format!("failed to read seed manifest {}", manifest_path.display()))?;
@@ -1274,7 +1290,7 @@ pub async fn run_seed(
                 batch,
                 profile,
                 toolchain,
-                None,
+                target,
                 SEED_BATCH_TIMEOUT,
             )
             .await?;
@@ -1297,7 +1313,7 @@ pub async fn run_seed(
                         std::slice::from_ref(dep),
                         profile,
                         toolchain,
-                        None,
+                        target,
                         SEED_SINGLE_TIMEOUT,
                     )
                     .await?;
@@ -2065,5 +2081,113 @@ mod tests {
                 "expected {bad:?} to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn validate_target_triple_accepts_aarch64_apple_darwin_and_rejects_unknown() {
+        assert!(validate_target_triple("x86_64-unknown-linux-gnu").is_ok());
+        assert!(validate_target_triple("aarch64-unknown-linux-gnu").is_ok());
+        assert!(validate_target_triple("aarch64-apple-darwin").is_ok());
+
+        for bad in [
+            "",
+            "x86_64-apple-darwin",
+            "wasm32-unknown-unknown",
+            "aarch64-apple-ios",
+            "--target=evil",
+        ] {
+            assert!(
+                validate_target_triple(bad).is_err(),
+                "expected target triple {bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn should_pass_lib_flag_for_darwin_release_abort_cross_prewarm() {
+        assert!(should_use_lib_only_for_prewarm(
+            PrewarmProfile::ReleaseAbort,
+            Some("aarch64-apple-darwin"),
+        ));
+        assert!(should_use_lib_only_for_prewarm(
+            PrewarmProfile::ReleaseAbort,
+            Some("x86_64-apple-darwin"),
+        ));
+        assert!(!should_use_lib_only_for_prewarm(
+            PrewarmProfile::ReleaseUnwind,
+            Some("aarch64-apple-darwin"),
+        ));
+        assert!(!should_use_lib_only_for_prewarm(
+            PrewarmProfile::Dev,
+            Some("aarch64-apple-darwin"),
+        ));
+        assert!(!should_use_lib_only_for_prewarm(
+            PrewarmProfile::ReleaseAbort,
+            Some("x86_64-unknown-linux-gnu"),
+        ));
+        assert!(!should_use_lib_only_for_prewarm(
+            PrewarmProfile::ReleaseAbort,
+            None,
+        ));
+
+        // Verify run_seed validates target before dry_run early return and trims empty target.
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest_path = tmp.path().join("seed.json");
+        let manifest = SeedManifest {
+            version: SEED_MANIFEST_VERSION,
+            generated_at_unix_secs: 0,
+            crates: vec![SeedCrateEntry {
+                name: "serde".to_string(),
+                version: "1.0.219".to_string(),
+                downloads: 100,
+                reverse_deps: 10,
+                direct_deps: 0,
+                is_proc_macro: false,
+                has_build_script: false,
+                features: vec![],
+            }],
+        };
+        std::fs::write(&manifest_path, serde_json::to_string(&manifest).unwrap()).unwrap();
+
+        let cfg = ClientConfig::default();
+        assert!(
+            run_seed(
+                &cfg,
+                &manifest_path,
+                "release-abort",
+                None,
+                Some("aarch64-apple-darwin"),
+                5,
+                true,
+            )
+            .await
+            .is_ok()
+        );
+        assert!(
+            run_seed(
+                &cfg,
+                &manifest_path,
+                "release-abort",
+                None,
+                Some("   "),
+                5,
+                true,
+            )
+            .await
+            .is_ok()
+        );
+        assert!(
+            run_seed(
+                &cfg,
+                &manifest_path,
+                "release-abort",
+                None,
+                Some("x86_64-apple-darwin"),
+                5,
+                true,
+            )
+            .await
+            .is_err()
+        );
     }
 }
