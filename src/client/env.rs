@@ -946,6 +946,7 @@ fn normalize_env_path_value(
     val: &str,
     out_dir_norm: Option<&str>,
     manifest_dir_norm: Option<&str>,
+    canonical_manifest_dir: Option<&str>,
 ) -> String {
     if let Some(root) = out_dir_norm {
         if val == root {
@@ -959,14 +960,15 @@ fn normalize_env_path_value(
         }
     }
     if let Some(root) = manifest_dir_norm {
+        let canon_src = canonical_manifest_dir.unwrap_or(crate::action_key::CANONICAL_SRC_DIR);
         if val == root {
-            return format!("{CANONICAL_PREFIX}/src");
+            return canon_src.to_string();
         }
         if let Some(suffix) = val
             .strip_prefix(root)
             .and_then(|rest| rest.strip_prefix('/'))
         {
-            return format!("{CANONICAL_PREFIX}/src/{suffix}");
+            return format!("{canon_src}/{suffix}");
         }
     }
     val.to_string()
@@ -979,6 +981,9 @@ pub struct EnvDiscoveryOptions<'a> {
     pub learned_keys: &'a [String],
     pub auto_discovery: bool,
     pub preserve_manifest_env_paths: bool,
+    /// Canonical prefix for `CARGO_MANIFEST_DIR`/`CARGO_MANIFEST_PATH` when
+    /// `!preserve_manifest_env_paths` (defaults to `"/__shardc__/src"` when `None`).
+    pub canonical_manifest_dir: Option<&'a str>,
 }
 
 /// Returns `true` when a workspace crate can safely bind-mount its real
@@ -1163,6 +1168,7 @@ pub fn collect_normalized_env_with_options(
                 val,
                 out_dir_str.as_deref(),
                 manifest_dir_str.as_deref(),
+                options.canonical_manifest_dir,
             )
         } else {
             val.clone()
@@ -1728,6 +1734,7 @@ fn main() {
                 learned_keys: &learned,
                 auto_discovery: false,
                 preserve_manifest_env_paths: false,
+                canonical_manifest_dir: None,
             },
         );
         let disabled_map: HashMap<String, String> = disabled
@@ -1764,6 +1771,7 @@ fn main() {
                 learned_keys: &learned,
                 auto_discovery: true,
                 preserve_manifest_env_paths: false,
+                canonical_manifest_dir: None,
             },
         );
         assert_eq!(
@@ -2076,6 +2084,35 @@ fn main() {
         assert_eq!(
             preserved_map.get("CARGO_MANIFEST_PATH").map(String::as_str),
             Some(mpath_str.as_str())
+        );
+
+        let ws_canon = collect_normalized_env_with_options(
+            &client_env,
+            Some(&manifest_dir),
+            Some(&out_dir),
+            &[],
+            &EnvDiscoveryOptions {
+                preserve_manifest_env_paths: false,
+                canonical_manifest_dir: Some("/__shardc__/ws/testing"),
+                ..Default::default()
+            },
+        );
+        let ws_map: HashMap<String, String> = ws_canon
+            .env_vars
+            .into_iter()
+            .map(|e| (e.key, e.value))
+            .collect();
+        assert_eq!(
+            ws_map.get("CARGO_MANIFEST_DIR").map(String::as_str),
+            Some("/__shardc__/ws/testing")
+        );
+        assert_eq!(
+            ws_map.get("CARGO_MANIFEST_PATH").map(String::as_str),
+            Some("/__shardc__/ws/testing/Cargo.toml")
+        );
+        assert_eq!(
+            ws_map.get("OUT_DIR").map(String::as_str),
+            Some("/__shardc__/out")
         );
         assert_eq!(
             preserved_map.get("OUT_DIR").map(String::as_str),

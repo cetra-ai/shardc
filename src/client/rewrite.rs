@@ -11,14 +11,23 @@ pub struct PathMapping {
     pub emit_root: PathBuf,
     pub dep_dirs: Vec<(usize, PathBuf)>,
     pub native_dirs: Vec<(usize, PathBuf)>,
+    /// Optional canonical workspace manifest dir (e.g. `"/__shardc__/ws"` or
+    /// `"/__shardc__/ws/testing"`), mapped back to `src_root`.
+    pub canonical_manifest_dir: Option<String>,
+    /// Optional client workspace root (`cwd`) for `"/__shardc__/ws"` when
+    /// `canonical_manifest_dir` is a member path `"/__shardc__/ws/<rel>"`.
+    pub canonical_ws_root: Option<PathBuf>,
 }
 
 impl PathMapping {
     /// Builds canonical prefix replacement pairs sorted longest-prefix-first
-    /// so `deps/10` is always matched before `deps/1`.
+    /// so `deps/10` is always matched before `deps/1` and `/__shardc__/ws/testing`
+    /// is always matched before `/__shardc__/ws`.
     pub fn replacement_pairs(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
         let mut pairs = Vec::with_capacity(
             2 + usize::from(self.out_dir_root.is_some())
+                + usize::from(self.canonical_manifest_dir.is_some())
+                + usize::from(self.canonical_ws_root.is_some())
                 + self.dep_dirs.len()
                 + self.native_dirs.len(),
         );
@@ -26,6 +35,22 @@ impl PathMapping {
             format!("{CANONICAL_PREFIX}/src").into_bytes(),
             self.src_root.as_os_str().as_encoded_bytes().to_vec(),
         ));
+        if let Some(canon_mdir) = &self.canonical_manifest_dir
+            && canon_mdir != crate::action_key::CANONICAL_SRC_DIR
+        {
+            pairs.push((
+                canon_mdir.as_bytes().to_vec(),
+                self.src_root.as_os_str().as_encoded_bytes().to_vec(),
+            ));
+        }
+        if let Some(ws_root) = &self.canonical_ws_root
+            && self.canonical_manifest_dir.as_deref() != Some(crate::action_key::CANONICAL_WS_DIR)
+        {
+            pairs.push((
+                crate::action_key::CANONICAL_WS_DIR.as_bytes().to_vec(),
+                ws_root.as_os_str().as_encoded_bytes().to_vec(),
+            ));
+        }
         if let Some(out_root) = &self.out_dir_root {
             pairs.push((
                 format!("{CANONICAL_PREFIX}/out").into_bytes(),
@@ -371,7 +396,7 @@ pub fn rewrite_dep_info_and_verify_env(
     let unescaped_pairs = mapping.replacement_pairs();
     let escaped_pairs: Vec<(Vec<u8>, Vec<u8>)> = unescaped_pairs
         .iter()
-        .map(|(k, v)| (k.clone(), escape_makefile_spaces(v)))
+        .map(|(k, v)| (escape_makefile_spaces(k), escape_makefile_spaces(v)))
         .collect();
 
     let unescaped_rules: Vec<(&[u8], &[u8])> = unescaped_pairs
@@ -766,6 +791,8 @@ mod tests {
                 (10, PathBuf::from("/client/deps/ten")),
             ],
             native_dirs: vec![(0, PathBuf::from("/client/native/zero"))],
+            canonical_manifest_dir: None,
+            canonical_ws_root: None,
         }
     }
 
@@ -1467,5 +1494,32 @@ mod tests {
             ws_root,
             &env,
         ));
+    }
+
+    #[test]
+    fn path_mapping_rewrites_canonical_ws_manifest_dir_and_ws_root_longest_first() {
+        let mapping = PathMapping {
+            src_root: PathBuf::from("/home/u/ws/testing"),
+            out_dir_root: None,
+            emit_root: PathBuf::from("/home/u/ws/target/debug/deps"),
+            dep_dirs: Vec::new(),
+            native_dirs: Vec::new(),
+            canonical_manifest_dir: Some("/__shardc__/ws/testing".to_string()),
+            canonical_ws_root: Some(PathBuf::from("/home/u/ws")),
+        };
+
+        let stderr_in = b"error: in /__shardc__/ws/testing/Cargo.toml and /__shardc__/ws/foo\n";
+        let stderr_out = rewrite_stderr(stderr_in, &mapping);
+        assert_eq!(
+            String::from_utf8(stderr_out).unwrap(),
+            "error: in /home/u/ws/testing/Cargo.toml and /home/u/ws/foo\n"
+        );
+
+        let dep_in = b"/__shardc__/emit/libt.rlib: /__shardc__/ws/testing/src/lib.rs /__shardc__/ws/other.rs\n";
+        let dep_out = rewrite_dep_info_and_verify_env(dep_in, &mapping, &HashMap::new()).unwrap();
+        assert_eq!(
+            String::from_utf8(dep_out).unwrap(),
+            "/home/u/ws/target/debug/deps/libt.rlib: /home/u/ws/testing/src/lib.rs /home/u/ws/other.rs\n"
+        );
     }
 }

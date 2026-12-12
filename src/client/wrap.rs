@@ -2076,6 +2076,36 @@ async fn run_wrap_traced(
     let mut preserve_manifest_env_paths = daemon.is_some()
         && daemon_can_mount_real_manifest
         && (proactive_manifest_env_key.is_some() || learned_manifest_env);
+    let daemon_has_ws_layout_worker =
+        daemon_caps.is_some_and(|c| c.has_workspace_layout_worker);
+    let active_ws_rel_for = |client_src_root: &Path,
+                             preserve_manifest: bool,
+                             has_ws_worker: bool|
+     -> Option<String> {
+        if preserve_manifest
+            || !has_ws_worker
+            || classified.has_user_src_remap
+            || !is_workspace_crate
+        {
+            return None;
+        }
+        workspace_relative_subdir(
+            manifest_dir,
+            classified.input_rs_is_relative,
+            client_src_root,
+            cwd,
+        )
+    };
+    let initial_ws_rel = if daemon.is_some() {
+        active_ws_rel_for(
+            manifest_dir.unwrap_or(cwd),
+            preserve_manifest_env_paths,
+            daemon_has_ws_layout_worker,
+        )
+    } else {
+        None
+    };
+    let initial_canon_mdir = canonical_manifest_dir_for_ws_rel(initial_ws_rel.as_deref());
     let env_result = collect_normalized_env_with_options(
         client_env,
         manifest_dir,
@@ -2087,6 +2117,7 @@ async fn run_wrap_traced(
             learned_keys: &learned_keys,
             auto_discovery: config.client.auto_env_discovery,
             preserve_manifest_env_paths,
+            canonical_manifest_dir: initial_canon_mdir.as_deref(),
         },
     );
     for k in &env_result.blocked_secret_keys {
@@ -2193,6 +2224,7 @@ async fn run_wrap_traced(
         let mut final_pipelined_emitted: Option<EmittedPipelinedMetadata> = None;
         let mut disable_shardable_fallback = false;
         let mut fallback_reason: Option<String> = None;
+        let mut current_env_ws_rel = initial_ws_rel;
 
         for bundle_attempt in 0..2 {
             let use_bundles_this_attempt =
@@ -2266,16 +2298,46 @@ async fn run_wrap_traced(
                     && daemon_caps.is_some_and(|c| c.supports_crates_io_fetch),
             );
 
+            let mut ws_rel = active_ws_rel_for(
+                &collected.client_src_root,
+                preserve_manifest_env_paths,
+                daemon_has_ws_layout_worker,
+            );
+            if ws_rel != current_env_ws_rel {
+                let canon_mdir = canonical_manifest_dir_for_ws_rel(ws_rel.as_deref());
+                let updated = collect_normalized_env_with_options(
+                    client_env,
+                    manifest_dir,
+                    out_dir_env,
+                    &config.client.forward_env,
+                    &EnvDiscoveryOptions {
+                        input_rs: Some(&classified.input_rs_abs),
+                        direct_extern_crates: &direct_extern_crates,
+                        learned_keys: &learned_keys,
+                        auto_discovery: config.client.auto_env_discovery,
+                        preserve_manifest_env_paths,
+                        canonical_manifest_dir: canon_mdir.as_deref(),
+                    },
+                );
+                normalized_env = updated.env_vars;
+                current_env_ws_rel = ws_rel.clone();
+            }
+
+            let remap_args = portable_canonical_remap_args(
+                manifest_dir,
+                classified.input_rs_is_relative,
+                is_workspace_crate,
+                &collected.client_src_root,
+                cwd,
+                ws_rel.is_some(),
+                out_dir_env.is_some(),
+            );
             let normalized_args = finalize_remote_normalized_args(
                 base_normalized_args.clone(),
                 classified.input_rs_arg_idx,
                 &collected.rel_rs_canonical,
-                workspace_relative_src_remap_args(
-                    manifest_dir,
-                    classified.input_rs_is_relative,
-                    &collected.client_src_root,
-                    cwd,
-                ),
+                ws_rel.as_deref(),
+                &remap_args,
                 &extra_dep_args,
             );
 
@@ -2306,16 +2368,18 @@ async fn run_wrap_traced(
                 min_worker_glibc,
                 max_worker_glibc,
                 source_bytes: collected.source_bytes,
-                is_workspace_crate: detect_is_workspace_crate(manifest_dir, client_env),
+                is_workspace_crate,
                 parallel_frontend_threads: config.client.parallel_frontend_threads,
             };
 
-            let mapping = PathMapping {
+            let mut mapping = PathMapping {
                 src_root: collected.client_src_root,
                 out_dir_root: out_dir_env_norm.clone(),
                 emit_root: classified.client_out_dir.clone(),
                 dep_dirs: dep_dirs.clone(),
                 native_dirs: native_dirs.clone(),
+                canonical_manifest_dir: canonical_manifest_dir_for_ws_rel(ws_rel.as_deref()),
+                canonical_ws_root: ws_rel.as_ref().map(|_| lexical_normalize(cwd)),
             };
 
             const MAX_REACTIVE_ENV_RETRIES: u8 = 2;
@@ -2824,6 +2888,8 @@ async fn run_wrap_traced(
                         {
                             preserve_manifest_env_paths = true;
                             manifest_retry_done = true;
+                            ws_rel = None;
+                            current_env_ws_rel = None;
                             let updated = collect_normalized_env_with_options(
                                 client_env,
                                 manifest_dir,
@@ -2835,10 +2901,30 @@ async fn run_wrap_traced(
                                     learned_keys: &learned_keys,
                                     auto_discovery: config.client.auto_env_discovery,
                                     preserve_manifest_env_paths: true,
+                                    canonical_manifest_dir: None,
                                 },
                             );
                             normalized_env = updated.env_vars;
                             req.normalized_env = normalized_env.clone();
+                            let remap_args = portable_canonical_remap_args(
+                                manifest_dir,
+                                classified.input_rs_is_relative,
+                                is_workspace_crate,
+                                &mapping.src_root,
+                                cwd,
+                                false,
+                                out_dir_env.is_some(),
+                            );
+                            req.normalized_args = finalize_remote_normalized_args(
+                                base_normalized_args.clone(),
+                                classified.input_rs_arg_idx,
+                                &collected.rel_rs_canonical,
+                                None,
+                                &remap_args,
+                                &extra_dep_args,
+                            );
+                            mapping.canonical_manifest_dir = None;
+                            mapping.canonical_ws_root = None;
                             continue 'reactive;
                         }
                         break 'reactive AttemptOutcome::Fallback {
@@ -2885,6 +2971,8 @@ async fn run_wrap_traced(
                                 && pipelined_emitted.is_none()
                             {
                                 learned_keys.extend(learnable);
+                                let canon_mdir =
+                                    canonical_manifest_dir_for_ws_rel(ws_rel.as_deref());
                                 let updated = collect_normalized_env_with_options(
                                     client_env,
                                     manifest_dir,
@@ -2896,6 +2984,7 @@ async fn run_wrap_traced(
                                         learned_keys: &learned_keys,
                                         auto_discovery: config.client.auto_env_discovery,
                                         preserve_manifest_env_paths,
+                                        canonical_manifest_dir: canon_mdir.as_deref(),
                                     },
                                 );
                                 if updated.env_vars != req.normalized_env {
@@ -2981,7 +3070,7 @@ async fn run_wrap_traced(
                     ..
                 } => {
                     disable_shardable_fallback = no_shard || preserve_manifest_env_paths;
-                    if preserve_manifest_env_paths
+                    if (preserve_manifest_env_paths || ws_rel.is_some())
                         && reason
                             .as_deref()
                             .is_some_and(|r| r.to_ascii_lowercase().contains("no eligible"))
@@ -3080,16 +3169,21 @@ async fn run_wrap_traced(
         t.set_input_files(collected.input_manifest.len() as u32);
     }
 
+    let initial_direct_remap_args = portable_canonical_remap_args(
+        manifest_dir,
+        classified.input_rs_is_relative,
+        is_workspace_crate,
+        &collected.client_src_root,
+        cwd,
+        false,
+        out_dir_env.is_some(),
+    );
     let normalized_args = finalize_remote_normalized_args(
-        base_normalized_args,
+        base_normalized_args.clone(),
         classified.input_rs_arg_idx,
         &collected.rel_rs_canonical,
-        workspace_relative_src_remap_args(
-            manifest_dir,
-            classified.input_rs_is_relative,
-            &collected.client_src_root,
-            cwd,
-        ),
+        None,
+        &initial_direct_remap_args,
         &extra_dep_args,
     );
 
@@ -3120,16 +3214,18 @@ async fn run_wrap_traced(
         min_worker_glibc,
         max_worker_glibc,
         source_bytes: collected.source_bytes,
-        is_workspace_crate: detect_is_workspace_crate(manifest_dir, client_env),
+        is_workspace_crate,
         parallel_frontend_threads: config.client.parallel_frontend_threads,
     };
 
-    let mapping = PathMapping {
+    let mut mapping = PathMapping {
         src_root: collected.client_src_root,
         out_dir_root: out_dir_env_norm.clone(),
         emit_root: classified.client_out_dir,
         dep_dirs,
         native_dirs,
+        canonical_manifest_dir: None,
+        canonical_ws_root: None,
     };
 
     let direct_manifest_env_ctx = DirectManifestEnvCtx {
@@ -3138,6 +3234,13 @@ async fn run_wrap_traced(
         out_dir_env,
         input_rs_abs: &classified.input_rs_abs,
         direct_extern_crates: &direct_extern_crates,
+        base_normalized_args: &base_normalized_args,
+        input_rs_arg_idx: classified.input_rs_arg_idx,
+        rel_rs_canonical: &collected.rel_rs_canonical,
+        extra_dep_args: &extra_dep_args,
+        input_rs_is_relative: classified.input_rs_is_relative,
+        is_workspace_crate,
+        has_user_src_remap: classified.has_user_src_remap,
     };
 
     match try_remote_execute(
@@ -3155,7 +3258,7 @@ async fn run_wrap_traced(
         &proactive_libs,
         needs_external_sysroot,
         &dag_native_libs,
-        &mapping,
+        &mut mapping,
         manifest_dir,
         cwd,
         client_env,
@@ -5161,24 +5264,17 @@ async fn abort_local_shard0(
     drop(shard_dir);
 }
 
-/// Computes a workspace-relative `--remap-path-prefix` pair for Cargo workspace crates
-/// (`["--remap-path-prefix", "/__shardc__/src=<rel>"]`) so `file!()`, `expect-test`,
-/// and panic backtraces match local `cargo` while keeping cache keys portable across
-/// machines, worktrees, and CI. (Note: `insta` relies on compile-time
-/// `env!("CARGO_MANIFEST_DIR")` rather than `file!()`.)
-///
-/// Returns `None` when:
-/// - `manifest_dir` is `None` (raw non-Cargo `rustc` invocations),
-/// - `!input_rs_is_relative` (e.g. absolute crates.io registry paths),
-/// - `client_src_root` is outside `cwd`, or
-/// - the relative path contains non-UTF-8, `..`, `=` (which collides with `rustc`'s
-///   `FROM=TO` split), control chars (`\0`, `\n`, `\r`), or a literal `__shardc__` segment.
-fn workspace_relative_src_remap_args(
+/// Returns validated workspace-relative directory (`""` for workspace root, `"testing"` for
+/// `<cwd>/testing`) when `manifest_dir` is present, `input_rs_is_relative == true`, and
+/// `client_src_root` is under `cwd` with safe UTF-8 segments (rejecting `=`, `\`, any
+/// ASCII control char `c.is_ascii_control()`, `..`, or `"__shardc__"`), AND the resulting
+/// `/__shardc__/ws[/<rel>]` path passes `crate::coordinator::validate::validate_canonical_ws_manifest_dir`.
+fn workspace_relative_subdir(
     manifest_dir: Option<&Path>,
     input_rs_is_relative: bool,
     client_src_root: &Path,
     cwd: &Path,
-) -> Option<[String; 2]> {
+) -> Option<String> {
     if manifest_dir.is_none() || !input_rs_is_relative {
         return None;
     }
@@ -5190,7 +5286,10 @@ fn workspace_relative_src_remap_args(
         match comp {
             std::path::Component::Normal(seg) => {
                 let s = seg.to_str()?;
-                if s.contains(['=', '\0', '\n', '\r']) || s.contains("__shardc__") {
+                if s.contains(['=', '\\'])
+                    || s.chars().any(|c| c.is_ascii_control())
+                    || s.contains("__shardc__")
+                {
                     return None;
                 }
                 components.push(s);
@@ -5199,28 +5298,116 @@ fn workspace_relative_src_remap_args(
             _ => return None,
         }
     }
-    let to = components.join("/");
-    Some([
-        "--remap-path-prefix".to_string(),
-        format!("{CANONICAL_PREFIX}/src={to}"),
-    ])
+    let rel_str = components.join("/");
+    let ws_dest = if rel_str.is_empty() {
+        crate::action_key::CANONICAL_WS_DIR.to_string()
+    } else {
+        format!("{}/{rel_str}", crate::action_key::CANONICAL_WS_DIR)
+    };
+    if crate::coordinator::validate::validate_canonical_ws_manifest_dir(&ws_dest).is_err() {
+        return None;
+    }
+    Some(rel_str)
 }
 
-/// Finalizes remote `normalized_args` in the required index order:
-/// 1. Rewrite `input_rs_arg_idx` before any splicing shifts indices.
-/// 2. Prepend optional workspace-relative `--remap-path-prefix` at index `0` so it
-///    sits after worker sandbox remaps and before user-supplied `--remap-path-prefix` flags.
+fn canonical_manifest_dir_for_ws_rel(ws_rel: Option<&str>) -> Option<String> {
+    match ws_rel {
+        Some("") => Some(crate::action_key::CANONICAL_WS_DIR.to_string()),
+        Some(rel) => Some(format!("{}/{rel}", crate::action_key::CANONICAL_WS_DIR)),
+        None => None,
+    }
+}
+
+/// Computes the deterministic, cross-user-cacheable `--remap-path-prefix` args to prepend
+/// BEFORE user `--remap-path-prefix` flags on every remote compile:
+/// - `use_ws_layout == true`: `["--remap-path-prefix", "/__shardc__/ws="]`
+/// - else if `manifest_dir.is_some() && input_rs_is_relative`:
+///   `["--remap-path-prefix", "/__shardc__/src=<rel>"]` (where `<rel>` is from
+///   `workspace_relative_subdir`, falling back to `""` if outside `cwd` or unsafe)
+/// - else if `manifest_dir.is_some() && is_workspace_crate` (absolute local path dep, e.g. trybuild):
+///   `["--remap-path-prefix", "/__shardc__/src="]`
+/// - else if `manifest_dir.is_some() && !is_workspace_crate` (crates.io / git registry dep):
+///   `["--remap-path-prefix", "/__shardc__/src=<sanitized_dir_name>"]`
+///   (using `lexical_normalize(mdir).file_name()`, falling back to `"crate"` if empty or containing
+///   `=`, `/`, `\`, control chars, or `"__shardc__"`)
+/// - else (`manifest_dir.is_none()`, raw non-Cargo `rustc`):
+///   `["--remap-path-prefix", "/__shardc__/src="]`
+///
+/// Plus, whenever `has_canonical_out_dir == true`:
+/// - `["--remap-path-prefix", "/__shardc__/out=out"]`.
+fn portable_canonical_remap_args(
+    manifest_dir: Option<&Path>,
+    input_rs_is_relative: bool,
+    is_workspace_crate: bool,
+    client_src_root: &Path,
+    cwd: &Path,
+    use_ws_layout: bool,
+    has_canonical_out_dir: bool,
+) -> Vec<String> {
+    let mut args = Vec::with_capacity(if has_canonical_out_dir { 4 } else { 2 });
+    if use_ws_layout {
+        args.push("--remap-path-prefix".to_string());
+        args.push(format!("{CANONICAL_PREFIX}/ws="));
+    } else if manifest_dir.is_some() && input_rs_is_relative {
+        let rel = workspace_relative_subdir(
+            manifest_dir,
+            input_rs_is_relative,
+            client_src_root,
+            cwd,
+        )
+        .unwrap_or_default();
+        args.push("--remap-path-prefix".to_string());
+        args.push(format!("{CANONICAL_PREFIX}/src={rel}"));
+    } else if manifest_dir.is_some() && is_workspace_crate {
+        args.push("--remap-path-prefix".to_string());
+        args.push(format!("{CANONICAL_PREFIX}/src="));
+    } else if let Some(mdir) = manifest_dir {
+        let mdir_norm = lexical_normalize(mdir);
+        let sanitized = mdir_norm
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| {
+                !s.is_empty()
+                    && !s.contains(['=', '/', '\\'])
+                    && !s.chars().any(|c| c.is_ascii_control())
+                    && !s.contains("__shardc__")
+            })
+            .unwrap_or("crate");
+        args.push("--remap-path-prefix".to_string());
+        args.push(format!("{CANONICAL_PREFIX}/src={sanitized}"));
+    } else {
+        args.push("--remap-path-prefix".to_string());
+        args.push(format!("{CANONICAL_PREFIX}/src="));
+    }
+    if has_canonical_out_dir {
+        args.push("--remap-path-prefix".to_string());
+        args.push(format!("{CANONICAL_PREFIX}/out=out"));
+    }
+    args
+}
+
+/// Builds remote `normalized_args` in the required index order:
+/// 1. Rewrite `input_rs_arg_idx` to:
+///    - If `ws_layout_rel == Some("")`: `rel_rs_canonical.to_string()`
+///    - If `ws_layout_rel == Some(rel)` (non-empty): `format!("{rel}/{rel_rs_canonical}")`
+///    - If `ws_layout_rel == None`: `format!("{CANONICAL_PREFIX}/src/{rel_rs_canonical}")`
+/// 2. Prepend `remap_args` at index `0` (before user `--remap-path-prefix` flags).
 /// 3. Splice `extra_dep_args` before `--` (or at `0`).
 fn finalize_remote_normalized_args(
     mut normalized_args: Vec<String>,
     input_rs_arg_idx: usize,
     rel_rs_canonical: &str,
-    remap_args: Option<[String; 2]>,
+    ws_layout_rel: Option<&str>,
+    remap_args: &[String],
     extra_dep_args: &[String],
 ) -> Vec<String> {
-    normalized_args[input_rs_arg_idx] = format!("{CANONICAL_PREFIX}/src/{rel_rs_canonical}");
-    if let Some(remap) = remap_args {
-        normalized_args.splice(0..0, remap);
+    normalized_args[input_rs_arg_idx] = match ws_layout_rel {
+        Some("") => rel_rs_canonical.to_string(),
+        Some(rel) => format!("{rel}/{rel_rs_canonical}"),
+        None => format!("{CANONICAL_PREFIX}/src/{rel_rs_canonical}"),
+    };
+    if !remap_args.is_empty() {
+        normalized_args.splice(0..0, remap_args.iter().cloned());
     }
     if !extra_dep_args.is_empty() {
         let insert_at = normalized_args
@@ -5565,6 +5752,7 @@ async fn try_client_assembler_sharding(
                 learned_keys: &learned_keys,
                 auto_discovery: config.client.auto_env_discovery,
                 preserve_manifest_env_paths: false,
+                canonical_manifest_dir: None,
             },
         );
         if bundle_attempt == 0 {
@@ -5625,6 +5813,8 @@ async fn try_client_assembler_sharding(
             emit_root: local_link.remote_shard.client_out_dir.clone(),
             dep_dirs: dep_dirs.clone(),
             native_dirs: Vec::new(),
+            canonical_manifest_dir: None,
+            canonical_ws_root: None,
         };
 
         let mut shards_stream = match dc
@@ -6576,6 +6766,76 @@ struct DirectManifestEnvCtx<'a> {
     out_dir_env: Option<&'a Path>,
     input_rs_abs: &'a Path,
     direct_extern_crates: &'a [&'a str],
+    base_normalized_args: &'a [String],
+    input_rs_arg_idx: usize,
+    rel_rs_canonical: &'a str,
+    extra_dep_args: &'a [String],
+    input_rs_is_relative: bool,
+    is_workspace_crate: bool,
+    has_user_src_remap: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_direct_layout_and_env(
+    req: &mut ExecuteRequest,
+    mapping: &mut PathMapping,
+    config: &Config,
+    manifest_env_ctx: &DirectManifestEnvCtx<'_>,
+    manifest_dir: Option<&Path>,
+    cwd: &Path,
+    client_env: &HashMap<String, String>,
+    preserve_manifest_env_paths: bool,
+    has_workspace_layout_worker: bool,
+) {
+    let ws_rel = if preserve_manifest_env_paths
+        || !has_workspace_layout_worker
+        || manifest_env_ctx.has_user_src_remap
+        || !manifest_env_ctx.is_workspace_crate
+    {
+        None
+    } else {
+        workspace_relative_subdir(
+            manifest_dir,
+            manifest_env_ctx.input_rs_is_relative,
+            &mapping.src_root,
+            cwd,
+        )
+    };
+    let canon_mdir = canonical_manifest_dir_for_ws_rel(ws_rel.as_deref());
+    req.normalized_env = collect_normalized_env_with_options(
+        client_env,
+        manifest_dir,
+        manifest_env_ctx.out_dir_env,
+        &config.client.forward_env,
+        &EnvDiscoveryOptions {
+            input_rs: Some(manifest_env_ctx.input_rs_abs),
+            direct_extern_crates: manifest_env_ctx.direct_extern_crates,
+            learned_keys: &[],
+            auto_discovery: config.client.auto_env_discovery,
+            preserve_manifest_env_paths,
+            canonical_manifest_dir: canon_mdir.as_deref(),
+        },
+    )
+    .env_vars;
+    let remap_args = portable_canonical_remap_args(
+        manifest_dir,
+        manifest_env_ctx.input_rs_is_relative,
+        manifest_env_ctx.is_workspace_crate,
+        &mapping.src_root,
+        cwd,
+        ws_rel.is_some(),
+        manifest_env_ctx.out_dir_env.is_some(),
+    );
+    req.normalized_args = finalize_remote_normalized_args(
+        manifest_env_ctx.base_normalized_args.to_vec(),
+        manifest_env_ctx.input_rs_arg_idx,
+        manifest_env_ctx.rel_rs_canonical,
+        ws_rel.as_deref(),
+        &remap_args,
+        manifest_env_ctx.extra_dep_args,
+    );
+    mapping.canonical_manifest_dir = canon_mdir;
+    mapping.canonical_ws_root = ws_rel.map(|_| lexical_normalize(cwd));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6594,7 +6854,7 @@ async fn try_remote_execute(
     proactive_libs: &[ExternalLibRequest],
     needs_external_sysroot: bool,
     dag_native_libs: &[NativeLibSpec],
-    mapping: &PathMapping,
+    mapping: &mut PathMapping,
     manifest_dir: Option<&Path>,
     cwd: &Path,
     client_env: &HashMap<String, String>,
@@ -6635,6 +6895,9 @@ async fn try_remote_execute(
     let caps = if is_remote_link
         || manifest_env_ctx.real_manifest_mount_eligible
         || manifest_env_ctx.proactive_manifest_env_key.is_some()
+        || (!manifest_env_ctx.has_user_src_remap
+            && manifest_env_ctx.is_workspace_crate
+            && manifest_env_ctx.input_rs_is_relative)
     {
         match tokio::time::timeout(
             Duration::from_secs(2),
@@ -6687,20 +6950,6 @@ async fn try_remote_execute(
     if let Some(key) = manifest_env_ctx.proactive_manifest_env_key {
         if can_mount_real_manifest {
             preserve_manifest_env_paths = true;
-            req.normalized_env = collect_normalized_env_with_options(
-                client_env,
-                manifest_dir,
-                manifest_env_ctx.out_dir_env,
-                &config.client.forward_env,
-                &EnvDiscoveryOptions {
-                    input_rs: Some(manifest_env_ctx.input_rs_abs),
-                    direct_extern_crates: manifest_env_ctx.direct_extern_crates,
-                    learned_keys: &[],
-                    auto_discovery: config.client.auto_env_discovery,
-                    preserve_manifest_env_paths: true,
-                },
-            )
-            .env_vars;
         } else if is_test_crate {
             return Ok(RemoteExecuteOutcome::Fallback {
                 disable_shardable_fallback: true,
@@ -6708,6 +6957,17 @@ async fn try_remote_execute(
             });
         }
     }
+    apply_direct_layout_and_env(
+        &mut req,
+        mapping,
+        config,
+        manifest_env_ctx,
+        manifest_dir,
+        cwd,
+        client_env,
+        preserve_manifest_env_paths,
+        caps.has_workspace_layout_worker,
+    );
 
     if is_remote_link {
         let client_glibc = req
@@ -6895,20 +7155,17 @@ async fn try_remote_execute(
                         {
                             preserve_manifest_env_paths = true;
                             manifest_retry_done = true;
-                            req.normalized_env = collect_normalized_env_with_options(
-                                client_env,
+                            apply_direct_layout_and_env(
+                                &mut req,
+                                mapping,
+                                config,
+                                manifest_env_ctx,
                                 manifest_dir,
-                                manifest_env_ctx.out_dir_env,
-                                &config.client.forward_env,
-                                &EnvDiscoveryOptions {
-                                    input_rs: Some(manifest_env_ctx.input_rs_abs),
-                                    direct_extern_crates: manifest_env_ctx.direct_extern_crates,
-                                    learned_keys: &[],
-                                    auto_discovery: config.client.auto_env_discovery,
-                                    preserve_manifest_env_paths: true,
-                                },
-                            )
-                            .env_vars;
+                                cwd,
+                                client_env,
+                                true,
+                                caps.has_workspace_layout_worker,
+                            );
                             continue 'reactive;
                         }
                         let reason = if is_test_crate {
@@ -7034,20 +7291,17 @@ async fn try_remote_execute(
                                     {
                                         preserve_manifest_env_paths = true;
                                         manifest_retry_done = true;
-                                        req.normalized_env = collect_normalized_env_with_options(
-                                            client_env,
+                                        apply_direct_layout_and_env(
+                                            &mut req,
+                                            mapping,
+                                            config,
+                                            manifest_env_ctx,
                                             manifest_dir,
-                                            manifest_env_ctx.out_dir_env,
-                                            &config.client.forward_env,
-                                            &EnvDiscoveryOptions {
-                                                input_rs: Some(manifest_env_ctx.input_rs_abs),
-                                                direct_extern_crates: manifest_env_ctx.direct_extern_crates,
-                                                learned_keys: &[],
-                                                auto_discovery: config.client.auto_env_discovery,
-                                                preserve_manifest_env_paths: true,
-                                            },
-                                        )
-                                        .env_vars;
+                                            cwd,
+                                            client_env,
+                                            true,
+                                            caps.has_workspace_layout_worker,
+                                        );
                                         continue 'reactive;
                                     }
                                     let reason = if is_test_crate {
@@ -7965,6 +8219,8 @@ mod tests {
             emit_root: PathBuf::from("/tmp/my out"),
             dep_dirs: Vec::new(),
             native_dirs: Vec::new(),
+            canonical_manifest_dir: None,
+            canonical_ws_root: None,
         };
 
         let stderr_in = b"error: mismatch\n --> /__shardc__/src/lib.rs:2:5\n  note: /__shardc__/src2/other.rs /__shardc__/emit/libfoo.rlib\n";
@@ -8431,6 +8687,8 @@ mod tests {
             emit_root: out_atomic.clone(),
             dep_dirs: Vec::new(),
             native_dirs: Vec::new(),
+            canonical_manifest_dir: None,
+            canonical_ws_root: None,
         };
         let dag_store = DagStore::new(cfg.client_dag_dir());
         let fin_res = finalize_remote_success(
@@ -9805,6 +10063,8 @@ mod tests {
             emit_root: emit_root.clone(),
             dep_dirs: Vec::new(),
             native_dirs: Vec::new(),
+            canonical_manifest_dir: None,
+            canonical_ws_root: None,
         };
         let direct_deps = vec![DepEntry {
             filename: "libupstream.rlib".to_string(),
@@ -10124,6 +10384,8 @@ mod tests {
             emit_root: emit_root.clone(),
             dep_dirs: Vec::new(),
             native_dirs: Vec::new(),
+            canonical_manifest_dir: None,
+            canonical_ws_root: None,
         };
         let direct_deps = vec![DepEntry {
             filename: "libsyn.rlib".to_string(),
@@ -10249,6 +10511,8 @@ mod tests {
             emit_root: emit_root.clone(),
             dep_dirs: Vec::new(),
             native_dirs: Vec::new(),
+            canonical_manifest_dir: None,
+            canonical_ws_root: None,
         };
 
         let empty_staged = HashMap::new();
@@ -10736,6 +11000,7 @@ mod tests {
             cli_native_libs: Vec::new(),
             external_native_search_dirs: Vec::new(),
             requires_external_native_linking: false,
+            has_user_src_remap: false,
             normalized_args: Vec::new(),
         };
 
@@ -11070,6 +11335,8 @@ mod tests {
             emit_root: emit_root.clone(),
             dep_dirs: Vec::new(),
             native_dirs: Vec::new(),
+            canonical_manifest_dir: None,
+            canonical_ws_root: None,
         };
         let mut client_env = HashMap::new();
         client_env.insert("FOO".to_string(), "bar".to_string());
@@ -11254,6 +11521,8 @@ mod tests {
             emit_root: emit_root.clone(),
             dep_dirs: Vec::new(),
             native_dirs: Vec::new(),
+            canonical_manifest_dir: None,
+            canonical_ws_root: None,
         };
 
         let mut client_env = HashMap::new();
@@ -11551,6 +11820,8 @@ mod tests {
             emit_root: emit_root.clone(),
             dep_dirs: Vec::new(),
             native_dirs: Vec::new(),
+            canonical_manifest_dir: None,
+            canonical_ws_root: None,
         };
 
         let real_path = src_root.to_string_lossy().into_owned();
@@ -11858,46 +12129,32 @@ mod tests {
     }
 
     #[test]
-    fn workspace_relative_src_remap_args_cases() {
-        // Workspace member -> Some(["--remap-path-prefix", "/__shardc__/src=lib/expect-test"])
-        let member_remap = workspace_relative_src_remap_args(
-            Some(Path::new("/ws/lib/expect-test")),
-            true,
-            Path::new("/ws/lib/expect-test"),
-            Path::new("/ws"),
+    fn portable_canonical_remap_args_matrix() {
+        // 1. workspace_relative_subdir accepts safe relative paths and rejects unsafe/outside ones.
+        assert_eq!(
+            workspace_relative_subdir(
+                Some(Path::new("/ws/lib/expect-test")),
+                true,
+                Path::new("/ws/lib/expect-test"),
+                Path::new("/ws"),
+            ),
+            Some("lib/expect-test".to_string())
         );
         assert_eq!(
-            member_remap,
-            Some([
-                "--remap-path-prefix".to_string(),
-                "/__shardc__/src=lib/expect-test".to_string(),
-            ])
-        );
-
-        // Root crate -> Some(["--remap-path-prefix", "/__shardc__/src="])
-        let root_remap = workspace_relative_src_remap_args(
-            Some(Path::new("/ws")),
-            true,
-            Path::new("/ws"),
-            Path::new("/ws"),
+            workspace_relative_subdir(
+                Some(Path::new("/ws")),
+                true,
+                Path::new("/ws"),
+                Path::new("/ws"),
+            ),
+            Some(String::new())
         );
         assert_eq!(
-            root_remap,
-            Some([
-                "--remap-path-prefix".to_string(),
-                "/__shardc__/src=".to_string(),
-            ])
-        );
-
-        // Raw rustc (manifest_dir = None) -> None
-        assert_eq!(
-            workspace_relative_src_remap_args(None, true, Path::new("/ws"), Path::new("/ws")),
+            workspace_relative_subdir(None, true, Path::new("/ws"), Path::new("/ws")),
             None
         );
-
-        // Crates.io dep (input_rs_is_relative = false) -> None
         assert_eq!(
-            workspace_relative_src_remap_args(
+            workspace_relative_subdir(
                 Some(Path::new("/home/u/.cargo/registry/src/idx/foo-1.0.0")),
                 false,
                 Path::new("/home/u/.cargo/registry/src/idx/foo-1.0.0"),
@@ -11905,10 +12162,8 @@ mod tests {
             ),
             None
         );
-
-        // External path dep outside cwd -> None
         assert_eq!(
-            workspace_relative_src_remap_args(
+            workspace_relative_subdir(
                 Some(Path::new("/other/dep")),
                 true,
                 Path::new("/other/dep"),
@@ -11916,10 +12171,8 @@ mod tests {
             ),
             None
         );
-
-        // Path containing '=' -> None
         assert_eq!(
-            workspace_relative_src_remap_args(
+            workspace_relative_subdir(
                 Some(Path::new("/ws/a=b")),
                 true,
                 Path::new("/ws/a=b"),
@@ -11927,20 +12180,25 @@ mod tests {
             ),
             None
         );
-
-        // Control chars (\n, \r, \0) and literal __shardc__ segment -> None
+        assert_eq!(
+            workspace_relative_subdir(
+                Some(Path::new("/ws/a\\b")),
+                true,
+                Path::new("/ws/a\\b"),
+                Path::new("/ws"),
+            ),
+            None
+        );
         for bad_seg in ["a\nb", "a\rb", "a\0b", "__shardc__", "sub/__shardc__foo"] {
             let p = PathBuf::from(format!("/ws/{bad_seg}"));
             assert_eq!(
-                workspace_relative_src_remap_args(Some(&p), true, &p, Path::new("/ws")),
+                workspace_relative_subdir(Some(&p), true, &p, Path::new("/ws")),
                 None,
                 "expected None for bad segment {bad_seg:?}"
             );
         }
-
-        // Sibling-prefix non-match (/ws-other/foo vs /ws) -> None
         assert_eq!(
-            workspace_relative_src_remap_args(
+            workspace_relative_subdir(
                 Some(Path::new("/ws-other/foo")),
                 true,
                 Path::new("/ws-other/foo"),
@@ -11948,41 +12206,138 @@ mod tests {
             ),
             None
         );
-
-        // Unnormalized paths (/ws/./a/../b vs /ws/) -> Some(["--remap-path-prefix", "/__shardc__/src=b"])
         assert_eq!(
-            workspace_relative_src_remap_args(
+            workspace_relative_subdir(
                 Some(Path::new("/ws/./a/../b")),
                 true,
                 Path::new("/ws/./a/../b"),
                 Path::new("/ws/"),
             ),
-            Some([
-                "--remap-path-prefix".to_string(),
-                "/__shardc__/src=b".to_string(),
-            ])
+            Some("b".to_string())
         );
-
-        // Non-UTF-8 path segment on Unix -> None
         #[cfg(unix)]
         {
             use std::ffi::OsStr;
             use std::os::unix::ffi::OsStrExt;
             let non_utf8 = Path::new("/ws").join(OsStr::from_bytes(b"bad_\xff_seg"));
             assert_eq!(
-                workspace_relative_src_remap_args(
-                    Some(&non_utf8),
-                    true,
-                    &non_utf8,
-                    Path::new("/ws"),
-                ),
+                workspace_relative_subdir(Some(&non_utf8), true, &non_utf8, Path::new("/ws")),
                 None
             );
         }
 
-        // finalize_remote_normalized_args with non-empty extra_dep_args, `--` separator,
-        // pre-existing user `--remap-path-prefix`, and remap_args = None / Some.
+        // 2. portable_canonical_remap_args covers all 5 cases + optional OUT_DIR remap.
+        // Workspace ws-layout
+        assert_eq!(
+            portable_canonical_remap_args(
+                Some(Path::new("/ws/testing")),
+                true,
+                true,
+                Path::new("/ws/testing"),
+                Path::new("/ws"),
+                true,
+                false,
+            ),
+            vec!["--remap-path-prefix", "/__shardc__/ws="]
+        );
+        // Legacy workspace member + OUT_DIR
+        assert_eq!(
+            portable_canonical_remap_args(
+                Some(Path::new("/ws/lib/expect-test")),
+                true,
+                true,
+                Path::new("/ws/lib/expect-test"),
+                Path::new("/ws"),
+                false,
+                true,
+            ),
+            vec![
+                "--remap-path-prefix",
+                "/__shardc__/src=lib/expect-test",
+                "--remap-path-prefix",
+                "/__shardc__/out=out",
+            ]
+        );
+        // Relative input outside cwd -> falls back to /__shardc__/src=
+        assert_eq!(
+            portable_canonical_remap_args(
+                Some(Path::new("/other/dep")),
+                true,
+                true,
+                Path::new("/other/dep"),
+                Path::new("/ws"),
+                false,
+                false,
+            ),
+            vec!["--remap-path-prefix", "/__shardc__/src="]
+        );
+        // Absolute local path dep (e.g. trybuild, is_workspace_crate = true, input_rs_is_relative = false)
+        assert_eq!(
+            portable_canonical_remap_args(
+                Some(Path::new("/tmp/trybuild/test_crate")),
+                false,
+                true,
+                Path::new("/tmp/trybuild/test_crate"),
+                Path::new("/ws"),
+                false,
+                false,
+            ),
+            vec!["--remap-path-prefix", "/__shardc__/src="]
+        );
+        // Registry crate (is_workspace_crate = false) -> sanitized directory name
+        assert_eq!(
+            portable_canonical_remap_args(
+                Some(Path::new("/home/u/.cargo/registry/src/idx/serde-1.0.0")),
+                false,
+                false,
+                Path::new("/home/u/.cargo/registry/src/idx/serde-1.0.0"),
+                Path::new("/ws"),
+                false,
+                true,
+            ),
+            vec![
+                "--remap-path-prefix",
+                "/__shardc__/src=serde-1.0.0",
+                "--remap-path-prefix",
+                "/__shardc__/out=out",
+            ]
+        );
+        // Registry crate with unsafe dir name -> fallback "crate"
+        for bad_dir in ["bad=crate", "__shardc__pkg", "bad\ncrate"] {
+            let p = PathBuf::from(format!("/reg/{bad_dir}"));
+            assert_eq!(
+                portable_canonical_remap_args(Some(&p), false, false, &p, Path::new("/ws"), false, false),
+                vec!["--remap-path-prefix", "/__shardc__/src=crate"],
+                "expected fallback to crate for {bad_dir:?}"
+            );
+        }
+        // Raw non-Cargo rustc (manifest_dir = None)
+        assert_eq!(
+            portable_canonical_remap_args(
+                None,
+                false,
+                false,
+                Path::new("/raw"),
+                Path::new("/ws"),
+                false,
+                false,
+            ),
+            vec!["--remap-path-prefix", "/__shardc__/src="]
+        );
+    }
+
+    #[test]
+    fn finalize_remote_normalized_args_ws_layout_and_legacy() {
         let extra = vec!["-L".to_string(), "dependency=/__shardc__/deps/0".to_string()];
+        let legacy_remap = portable_canonical_remap_args(
+            Some(Path::new("/ws/lib/expect-test")),
+            true,
+            true,
+            Path::new("/ws/lib/expect-test"),
+            Path::new("/ws"),
+            false,
+            false,
+        );
         let with_remap_and_dd = finalize_remote_normalized_args(
             vec![
                 "--crate-name".to_string(),
@@ -11994,7 +12349,8 @@ mod tests {
             ],
             5,
             "src/lib.rs",
-            member_remap.clone(),
+            None,
+            &legacy_remap,
             &extra,
         );
         assert_eq!(
@@ -12013,55 +12369,104 @@ mod tests {
             ]
         );
 
-        let without_remap_and_dd = finalize_remote_normalized_args(
+        // ws-layout member ("testing") rewrites input_rs to "testing/src/lib.rs"
+        let ws_remap = portable_canonical_remap_args(
+            Some(Path::new("/ws/testing")),
+            true,
+            true,
+            Path::new("/ws/testing"),
+            Path::new("/ws"),
+            true,
+            true,
+        );
+        let ws_member_args = finalize_remote_normalized_args(
             vec![
                 "--crate-name".to_string(),
                 "my_crate".to_string(),
-                "--remap-path-prefix".to_string(),
-                "/ext=/custom-ext".to_string(),
+                "--crate-type".to_string(),
+                "lib".to_string(),
+                "--out-dir".to_string(),
+                "/__shardc__/emit".to_string(),
                 "--".to_string(),
-                "/ext/src/lib.rs".to_string(),
+                "testing/src/lib.rs".to_string(),
             ],
-            5,
+            7,
             "src/lib.rs",
-            None,
+            Some("testing"),
+            &ws_remap,
             &extra,
         );
         assert_eq!(
-            without_remap_and_dd,
+            ws_member_args,
             vec![
+                "--remap-path-prefix",
+                "/__shardc__/ws=",
+                "--remap-path-prefix",
+                "/__shardc__/out=out",
                 "--crate-name",
                 "my_crate",
-                "--remap-path-prefix",
-                "/ext=/custom-ext",
+                "--crate-type",
+                "lib",
+                "--out-dir",
+                "/__shardc__/emit",
                 "-L",
                 "dependency=/__shardc__/deps/0",
                 "--",
-                "/__shardc__/src/src/lib.rs",
+                "testing/src/lib.rs",
             ]
         );
 
-        // Verify both "/__shardc__/src=lib/expect-test" and "/__shardc__/src=" pass coordinator validation
-        // when paired with "/__shardc__/src/src/lib.rs".
-        for remap in [member_remap.unwrap(), root_remap.unwrap()] {
-            let final_args = finalize_remote_normalized_args(
-                vec![
-                    "--crate-name".to_string(),
-                    "my_crate".to_string(),
-                    "--crate-type".to_string(),
-                    "lib".to_string(),
-                    "--out-dir".to_string(),
-                    "/__shardc__/emit".to_string(),
-                    "src/lib.rs".to_string(),
-                ],
-                6,
-                "src/lib.rs",
-                Some(remap.clone()),
-                &[],
-            );
-            assert_eq!(&final_args[0..2], &remap);
-            assert_eq!(final_args.last().unwrap(), "/__shardc__/src/src/lib.rs");
+        // ws-layout root ("") rewrites input_rs to "src/lib.rs"
+        let ws_root_args = finalize_remote_normalized_args(
+            vec![
+                "--crate-name".to_string(),
+                "root_crate".to_string(),
+                "--crate-type".to_string(),
+                "lib".to_string(),
+                "--out-dir".to_string(),
+                "/__shardc__/emit".to_string(),
+                "src/lib.rs".to_string(),
+            ],
+            6,
+            "src/lib.rs",
+            Some(""),
+            &ws_remap,
+            &[],
+        );
+        assert_eq!(ws_root_args.last().unwrap(), "src/lib.rs");
 
+        // Verify coordinator validation accepts ws-layout, legacy member, and registry remaps.
+        let reg_remap = portable_canonical_remap_args(
+            Some(Path::new("/home/u/.cargo/registry/src/idx/serde-1.0.0")),
+            false,
+            false,
+            Path::new("/home/u/.cargo/registry/src/idx/serde-1.0.0"),
+            Path::new("/ws"),
+            false,
+            true,
+        );
+        let reg_args = finalize_remote_normalized_args(
+            vec![
+                "--crate-name".to_string(),
+                "serde".to_string(),
+                "--crate-type".to_string(),
+                "lib".to_string(),
+                "--out-dir".to_string(),
+                "/__shardc__/emit".to_string(),
+                "/home/u/.cargo/registry/src/idx/serde-1.0.0/src/lib.rs".to_string(),
+            ],
+            6,
+            "src/lib.rs",
+            None,
+            &reg_remap,
+            &[],
+        );
+
+        for (final_args, mdir) in [
+            (ws_member_args, "/__shardc__/ws/testing"),
+            (ws_root_args, "/__shardc__/ws"),
+            (reg_args, "/__shardc__/src"),
+        ] {
             let req = ExecuteRequest {
                 protocol_version: PROTOCOL_VERSION,
                 rustc_release: "1.88.0".to_string(),
@@ -12070,11 +12475,15 @@ mod tests {
                 target_triple: "x86_64-unknown-linux-gnu".to_string(),
                 llvm_version: "20.1.0".to_string(),
                 normalized_args: final_args,
+                normalized_env: vec![crate::proto::EnvVar {
+                    key: "CARGO_MANIFEST_DIR".to_string(),
+                    value: mdir.to_string(),
+                }],
                 link_mode: LinkMode::None as i32,
                 ..Default::default()
             };
             crate::coordinator::validate::validate_execute_request_args_and_env(&req)
-                .expect("workspace-relative remap should pass coordinator validation");
+                .unwrap_or_else(|e| panic!("validation failed for {mdir}: {e}"));
         }
     }
 
