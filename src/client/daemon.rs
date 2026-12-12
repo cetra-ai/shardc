@@ -4732,10 +4732,12 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                     match tokio::task::spawn_blocking(move || {
                         let req = crate::client::sysroot::AugmentedSysrootRequest {
                             external_search_dirs: &external_search_dirs,
+                            external_framework_search_dirs: &[],
                             in_target_native_dirs: &in_target_native_dirs,
                             libs: &libs,
                             allow_external_dylibs,
                             max_external_static_bytes,
+                            min_macos_version: None,
                         };
                         let mut guard = stub_cache.lock().unwrap_or_else(|p| p.into_inner());
                         crate::client::sysroot::build_augmented_sysroot(
