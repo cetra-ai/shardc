@@ -803,6 +803,8 @@ async fn connect_mock_worker(
             supports_manifest_dir_mount: false,
             supports_workspace_layout: false,
             clang: None,
+            supports_darwin_dsymutil: false,
+            supports_darwin_llvm_ar: false,
         })),
     })
     .await

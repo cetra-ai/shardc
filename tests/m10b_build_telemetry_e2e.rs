@@ -755,6 +755,10 @@ fn sample_report(repo: &str, status: BuildStatusProto) -> ReportBuildRequest {
                 fallback_reason: String::new(),
                 stderr_snippet: String::new(),
                 fix_hint: String::new(),
+                target_triple: String::new(),
+                link_mode: String::new(),
+                shadow_proc_macro_count: 0,
+                offload_category: String::new(),
             },
             CrateSpanProto {
                 crate_name: "app".to_string(),
@@ -766,8 +770,14 @@ fn sample_report(repo: &str, status: BuildStatusProto) -> ReportBuildRequest {
                 fallback_reason: String::new(),
                 stderr_snippet: String::new(),
                 fix_hint: String::new(),
+                target_triple: String::new(),
+                link_mode: String::new(),
+                shadow_proc_macro_count: 0,
+                offload_category: String::new(),
             },
         ],
+        offload_category_counts: std::collections::HashMap::new(),
+        fallback_reason_counts: std::collections::HashMap::new(),
     }
 }
 

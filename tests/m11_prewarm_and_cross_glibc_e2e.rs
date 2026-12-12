@@ -400,6 +400,8 @@ async fn register_mock_worker(
             supports_manifest_dir_mount: false,
             supports_workspace_layout: false,
             clang: None,
+            supports_darwin_dsymutil: false,
+            supports_darwin_llvm_ar: false,
         })),
     })
     .await
@@ -1196,6 +1198,10 @@ async fn m11_e2e_builds_512_span_priority_retention() {
             fallback_reason: String::new(),
             stderr_snippet: String::new(),
             fix_hint: String::new(),
+            target_triple: String::new(),
+            link_mode: String::new(),
+            shadow_proc_macro_count: 0,
+            offload_category: String::new(),
         });
     }
     // Span #618: CompileError
@@ -1209,6 +1215,10 @@ async fn m11_e2e_builds_512_span_priority_retention() {
         fallback_reason: String::new(),
         stderr_snippet: "error[E0308]: mismatched types".to_string(),
         fix_hint: String::new(),
+        target_triple: String::new(),
+        link_mode: String::new(),
+        shadow_proc_macro_count: 0,
+        offload_category: String::new(),
     });
     // Span #619: slow CrateKindBin (350_000ms)
     spans.push(CrateSpanProto {
@@ -1221,6 +1231,10 @@ async fn m11_e2e_builds_512_span_priority_retention() {
         fallback_reason: String::new(),
         stderr_snippet: String::new(),
         fix_hint: String::new(),
+        target_triple: String::new(),
+        link_mode: String::new(),
+        shadow_proc_macro_count: 0,
+        offload_category: String::new(),
     });
 
     let build_id = bt
@@ -1239,6 +1253,8 @@ async fn m11_e2e_builds_512_span_priority_retention() {
             bwob_bytes_skipped: 1024 * 1024,
             peak_cores: 32,
             spans,
+            offload_category_counts: std::collections::HashMap::new(),
+            fallback_reason_counts: std::collections::HashMap::new(),
         })
         .await
         .unwrap()

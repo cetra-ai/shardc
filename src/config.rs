@@ -292,6 +292,8 @@ pub struct WorkerConfig {
     pub sandbox_mode: String,
     pub bwrap_path: Option<PathBuf>,
     pub clang_path: Option<PathBuf>,
+    pub dsymutil_path: Option<PathBuf>,
+    pub llvm_ar_path: Option<PathBuf>,
     pub max_job_fsize_bytes: u64,
     pub job_memory_base_bytes: u64,
     pub job_memory_per_slot_bytes: u64,
@@ -328,6 +330,8 @@ impl Default for WorkerConfig {
             sandbox_mode: SANDBOX_MODE_NONE.to_string(),
             bwrap_path: None,
             clang_path: None,
+            dsymutil_path: None,
+            llvm_ar_path: None,
             max_job_fsize_bytes: DEFAULT_MAX_JOB_FSIZE_BYTES,
             job_memory_base_bytes: DEFAULT_JOB_MEMORY_BASE_BYTES,
             job_memory_per_slot_bytes: DEFAULT_JOB_MEMORY_PER_SLOT_BYTES,
@@ -730,6 +734,18 @@ impl Config {
         {
             config.worker.clang_path = Some(val);
         }
+        if let Some(val) = env("SHARDC_WORKER_DSYMUTIL_PATH")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+        {
+            config.worker.dsymutil_path = Some(val);
+        }
+        if let Some(val) = env("SHARDC_WORKER_LLVM_AR_PATH")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+        {
+            config.worker.llvm_ar_path = Some(val);
+        }
         if let Some(val) = env("SHARDC_WORKER_MAX_JOB_FSIZE_BYTES") {
             config.worker.max_job_fsize_bytes =
                 parse_env_int("SHARDC_WORKER_MAX_JOB_FSIZE_BYTES", &val)?;
@@ -850,6 +866,22 @@ impl Config {
             .is_some_and(|p| p.as_os_str().is_empty())
         {
             config.worker.clang_path = None;
+        }
+        if config
+            .worker
+            .dsymutil_path
+            .as_ref()
+            .is_some_and(|p| p.as_os_str().is_empty())
+        {
+            config.worker.dsymutil_path = None;
+        }
+        if config
+            .worker
+            .llvm_ar_path
+            .as_ref()
+            .is_some_and(|p| p.as_os_str().is_empty())
+        {
+            config.worker.llvm_ar_path = None;
         }
         config.worker.cgroup_cpu_mode =
             normalize_and_validate_cgroup_cpu_mode(&config.worker.cgroup_cpu_mode)?;
@@ -3852,5 +3884,66 @@ async_c_cache_puts = false
         .unwrap();
         assert!(!env_cfg2.client.remote_c_compiles);
         assert!(env_cfg2.worker.clang_path.is_none());
+    }
+
+    #[test]
+    fn config_loads_worker_dsymutil_and_llvm_ar_paths_from_toml_and_env() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert!(default_cfg.worker.dsymutil_path.is_none());
+        assert!(default_cfg.worker.llvm_ar_path.is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("darwin_tools.toml");
+        std::fs::write(
+            &cfg_path,
+            "[worker]\n\
+             dsymutil_path = \"/usr/bin/dsymutil-19\"\n\
+             llvm_ar_path = \"/usr/bin/llvm-ar-19\"\n",
+        )
+        .unwrap();
+
+        let toml_cfg = Config::load_with_env(Some(&cfg_path), &|_| None).unwrap();
+        assert_eq!(
+            toml_cfg.worker.dsymutil_path.as_deref(),
+            Some(Path::new("/usr/bin/dsymutil-19"))
+        );
+        assert_eq!(
+            toml_cfg.worker.llvm_ar_path.as_deref(),
+            Some(Path::new("/usr/bin/llvm-ar-19"))
+        );
+
+        let mut vars = HashMap::new();
+        vars.insert("SHARDC_WORKER_DSYMUTIL_PATH", "/opt/llvm-21/bin/dsymutil");
+        vars.insert("SHARDC_WORKER_LLVM_AR_PATH", "/opt/llvm-21/bin/llvm-ar");
+        let env_cfg = Config::load_with_env(Some(&cfg_path), &|k| {
+            vars.get(k).map(|v| (*v).to_string())
+        })
+        .unwrap();
+        assert_eq!(
+            env_cfg.worker.dsymutil_path.as_deref(),
+            Some(Path::new("/opt/llvm-21/bin/dsymutil"))
+        );
+        assert_eq!(
+            env_cfg.worker.llvm_ar_path.as_deref(),
+            Some(Path::new("/opt/llvm-21/bin/llvm-ar"))
+        );
+
+        let empty_cfg_path = dir.path().join("darwin_tools_empty.toml");
+        std::fs::write(
+            &empty_cfg_path,
+            "[worker]\n\
+             dsymutil_path = \"\"\n\
+             llvm_ar_path = \"\"\n",
+        )
+        .unwrap();
+        let mut empty_vars = HashMap::new();
+        empty_vars.insert("SHARDC_WORKER_DSYMUTIL_PATH", "");
+        empty_vars.insert("SHARDC_WORKER_LLVM_AR_PATH", "");
+        let env_cfg2 = Config::load_with_env(Some(&empty_cfg_path), &|k| {
+            empty_vars.get(k).map(|v| (*v).to_string())
+        })
+        .unwrap();
+        assert!(env_cfg2.worker.dsymutil_path.is_none());
+        assert!(env_cfg2.worker.llvm_ar_path.is_none());
     }
 }

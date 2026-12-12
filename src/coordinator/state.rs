@@ -3302,6 +3302,8 @@ impl CoordinatorState {
                     supports_manifest_dir_mount: w.supports_manifest_dir_mount,
                     supports_workspace_layout: w.supports_workspace_layout,
                     clang: w.clang.clone(),
+                    supports_darwin_dsymutil: false,
+                    supports_darwin_llvm_ar: false,
                 });
             }
             workers.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
@@ -3532,6 +3534,8 @@ impl CoordinatorState {
                         supports_manifest_dir_mount,
                         supports_workspace_layout,
                         clang: clang_key.as_ref().map(CanonicalClangKey::to_proto),
+                        supports_darwin_dsymutil: false,
+                        supports_darwin_llvm_ar: false,
                     });
                 }
 
@@ -7336,6 +7340,8 @@ mod tests {
                 supports_manifest_dir_mount: false,
                 supports_workspace_layout: false,
                 clang: None,
+                supports_darwin_dsymutil: false,
+                supports_darwin_llvm_ar: false,
             }
         };
 
@@ -9036,6 +9042,8 @@ mod tests {
                 supports_manifest_dir_mount: false,
                 supports_workspace_layout: false,
                 clang: None,
+                supports_darwin_dsymutil: false,
+                supports_darwin_llvm_ar: false,
             }
         };
 
@@ -10198,6 +10206,8 @@ mod tests {
                         supports_manifest_dir_mount: false,
                         supports_workspace_layout: false,
                         clang,
+                        supports_darwin_dsymutil: false,
+                        supports_darwin_llvm_ar: false,
                     },
                     tx,
                     sd_tx,

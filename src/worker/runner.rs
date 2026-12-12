@@ -2161,6 +2161,8 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                 supports_manifest_dir_mount: is_linux_ns,
                 supports_workspace_layout: true,
                 clang: discovered_clang.as_ref().as_ref().map(|c| c.info.clone()),
+                supports_darwin_dsymutil: false,
+                supports_darwin_llvm_ar: false,
             })),
         };
         if out_tx.send(reg_msg).await.is_err() {

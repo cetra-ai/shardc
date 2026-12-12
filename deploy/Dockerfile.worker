@@ -38,10 +38,12 @@ RUN install -d -m 0755 /etc/apt/keyrings \
     && chmod 0644 /etc/apt/keyrings/llvm-snapshot.asc \
     && echo "deb [signed-by=/etc/apt/keyrings/llvm-snapshot.asc] https://apt.llvm.org/bookworm/ llvm-toolchain-bookworm-${LLVM_VERSION} main" > /etc/apt/sources.list.d/llvm.list \
     && apt-get update \
-    && apt-get install -y --no-install-recommends clang-${LLVM_VERSION} \
+    && apt-get install -y --no-install-recommends clang-${LLVM_VERSION} llvm-${LLVM_VERSION} \
     && rm -rf /var/lib/apt/lists/* \
     && ln -sf /usr/bin/clang-${LLVM_VERSION} /usr/bin/clang \
-    && ln -sf /usr/bin/clang++-${LLVM_VERSION} /usr/bin/clang++
+    && ln -sf /usr/bin/clang++-${LLVM_VERSION} /usr/bin/clang++ \
+    && ln -sf /usr/bin/dsymutil-${LLVM_VERSION} /usr/bin/dsymutil \
+    && ln -sf /usr/bin/llvm-ar-${LLVM_VERSION} /usr/bin/llvm-ar
 
 RUN groupadd --gid 1000 worker \
     && useradd --uid 1000 --gid 1000 --create-home --home-dir /home/worker --shell /usr/sbin/nologin worker \
@@ -65,7 +67,9 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
     && rustc -vV \
     && rustup target list --installed \
     && /usr/bin/cc --version \
-    && clang --version
+    && clang --version \
+    && dsymutil --version \
+    && llvm-ar --version
 
 WORKDIR /var/lib/shardc
 VOLUME ["/var/lib/shardc"]

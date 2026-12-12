@@ -196,6 +196,8 @@ fn summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BuildSummaryPro
         total_crates: u32::try_from(total_crates.max(0)).unwrap_or(u32::MAX),
         bwob_bytes_skipped: u64::try_from(bwob_bytes_skipped.max(0)).unwrap_or(0),
         peak_cores: u32::try_from(peak_cores.max(0)).unwrap_or(u32::MAX),
+        offload_category_counts: std::collections::HashMap::new(),
+        fallback_reason_counts: std::collections::HashMap::new(),
     })
 }
 
@@ -630,6 +632,10 @@ impl BuildStore {
                 fallback_reason: s.fallback_reason,
                 stderr_snippet: s.stderr_snippet,
                 fix_hint: s.fix_hint,
+                target_triple: String::new(),
+                link_mode: String::new(),
+                shadow_proc_macro_count: 0,
+                offload_category: String::new(),
             })
             .collect();
 
@@ -680,7 +686,13 @@ mod tests {
                 fallback_reason: String::new(),
                 stderr_snippet: String::new(),
                 fix_hint: String::new(),
+                target_triple: String::new(),
+                link_mode: String::new(),
+                shadow_proc_macro_count: 0,
+                offload_category: String::new(),
             }],
+            offload_category_counts: std::collections::HashMap::new(),
+            fallback_reason_counts: std::collections::HashMap::new(),
         }
     }
 
@@ -746,6 +758,10 @@ mod tests {
                 fallback_reason: String::new(),
                 stderr_snippet: "error: ghp_abc123".to_string(),
                 fix_hint: String::new(),
+                target_triple: String::new(),
+                link_mode: String::new(),
+                shadow_proc_macro_count: 0,
+                offload_category: String::new(),
             },
             CrateSpanProto {
                 crate_name: "Special_Crate%Name".to_string(),
@@ -757,6 +773,10 @@ mod tests {
                 fallback_reason: "local".to_string(),
                 stderr_snippet: String::new(),
                 fix_hint: String::new(),
+                target_triple: String::new(),
+                link_mode: String::new(),
+                shadow_proc_macro_count: 0,
+                offload_category: String::new(),
             },
         ];
         let id2 = store.record_build("acme", req2).unwrap();
@@ -894,6 +914,10 @@ mod tests {
                 fallback_reason: String::new(),
                 stderr_snippet: String::new(),
                 fix_hint: String::new(),
+                target_triple: String::new(),
+                link_mode: String::new(),
+                shadow_proc_macro_count: 0,
+                offload_category: String::new(),
             });
         }
         // 5 slow library crates beyond index 512.
@@ -908,6 +932,10 @@ mod tests {
                 fallback_reason: String::new(),
                 stderr_snippet: String::new(),
                 fix_hint: String::new(),
+                target_triple: String::new(),
+                link_mode: String::new(),
+                shadow_proc_macro_count: 0,
+                offload_category: String::new(),
             });
         }
         // 2 late compile errors, plus final bin and test targets with tiny durations.
@@ -921,6 +949,10 @@ mod tests {
             fallback_reason: String::new(),
             stderr_snippet: "error[E0308]".to_string(),
             fix_hint: String::new(),
+            target_triple: String::new(),
+            link_mode: String::new(),
+            shadow_proc_macro_count: 0,
+            offload_category: String::new(),
         });
         req.spans.push(CrateSpanProto {
             crate_name: "late_err_bin".to_string(),
@@ -932,6 +964,10 @@ mod tests {
             fallback_reason: String::new(),
             stderr_snippet: "error[E0425]".to_string(),
             fix_hint: String::new(),
+            target_triple: String::new(),
+            link_mode: String::new(),
+            shadow_proc_macro_count: 0,
+            offload_category: String::new(),
         });
         req.spans.push(CrateSpanProto {
             crate_name: "final_app_bin".to_string(),
@@ -943,6 +979,10 @@ mod tests {
             fallback_reason: String::new(),
             stderr_snippet: String::new(),
             fix_hint: String::new(),
+            target_triple: String::new(),
+            link_mode: String::new(),
+            shadow_proc_macro_count: 0,
+            offload_category: String::new(),
         });
         req.spans.push(CrateSpanProto {
             crate_name: "final_int_test".to_string(),
@@ -954,6 +994,10 @@ mod tests {
             fallback_reason: String::new(),
             stderr_snippet: String::new(),
             fix_hint: String::new(),
+            target_triple: String::new(),
+            link_mode: String::new(),
+            shadow_proc_macro_count: 0,
+            offload_category: String::new(),
         });
 
         let build_id = store.record_build("acme", req).unwrap();

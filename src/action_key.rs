@@ -375,6 +375,102 @@ pub fn request_requires_cranelift(req: &ExecuteRequest) -> bool {
     parse_effective_codegen_backend(&req.normalized_args).effective == CodegenBackend::Cranelift
 }
 
+enum ScannedArg<'a> {
+    Codegen(&'a str, Option<&'a str>),
+    Flag(&'a str),
+}
+
+fn scan_codegen_flags_until_dashdash(args: &[String], mut on_item: impl FnMut(ScannedArg<'_>)) {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            break;
+        }
+        if arg == "-C" || arg == "--codegen" {
+            if let Some(val) = args.get(i + 1)
+                && val != "--"
+            {
+                let (raw_key, opt_val) = match val.split_once('=') {
+                    Some((k, v)) => (k, Some(v)),
+                    None => (val.as_str(), None),
+                };
+                on_item(ScannedArg::Codegen(&raw_key.replace('_', "-"), opt_val));
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--codegen=") {
+            let (raw_key, opt_val) = match val.split_once('=') {
+                Some((k, v)) => (k, Some(v)),
+                None => (val, None),
+            };
+            on_item(ScannedArg::Codegen(&raw_key.replace('_', "-"), opt_val));
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("-C")
+            && !val.is_empty()
+        {
+            let (raw_key, opt_val) = match val.split_once('=') {
+                Some((k, v)) => (k, Some(v)),
+                None => (val, None),
+            };
+            on_item(ScannedArg::Codegen(&raw_key.replace('_', "-"), opt_val));
+            i += 1;
+            continue;
+        }
+        on_item(ScannedArg::Flag(arg));
+        i += 1;
+    }
+}
+
+/// Returns `true` when `args` (stopping at `"--"`) enable debuginfo (last flag wins):
+/// `-g` enables debuginfo; `-C`/`--codegen` `debuginfo` or `debug-info` (with `_` normalized
+/// to `-`, matching `src/client/classify.rs:546`) sets `false` for `"0"` / `"none"`
+/// (case-insensitive) and `true` for any other value or bare flag.
+pub fn args_enable_debuginfo(args: &[String]) -> bool {
+    let mut enabled = false;
+    scan_codegen_flags_until_dashdash(args, |item| match item {
+        ScannedArg::Codegen(key, opt_val) if matches!(key, "debuginfo" | "debug-info") => {
+            enabled = match opt_val {
+                None => true,
+                Some(v) => !matches!(v.to_ascii_lowercase().as_str(), "0" | "none"),
+            };
+        }
+        ScannedArg::Flag("-g") => {
+            enabled = true;
+        }
+        _ => {}
+    });
+    enabled
+}
+
+/// Returns `true` when `args` (stopping at `"--"`) set `-C`/`--codegen` `split-debuginfo=packed`
+/// (or `split_debuginfo=packed`, last flag wins, case-insensitive).
+pub fn args_request_packed_split_debuginfo(args: &[String]) -> bool {
+    let mut packed = false;
+    scan_codegen_flags_until_dashdash(args, |item| {
+        if let ScannedArg::Codegen("split-debuginfo", opt_val) = item {
+            packed = opt_val.is_some_and(|v| v.eq_ignore_ascii_case("packed"));
+        }
+    });
+    packed
+}
+
+/// Returns `true` when `req` is a Darwin `ClientVirtualSysroot` link invocation requesting
+/// packed split-debuginfo WITH debuginfo enabled (`args_request_packed_split_debuginfo` &&
+/// `args_enable_debuginfo`), requiring a Linux worker with `dsymutil` installed
+/// (`supports_darwin_dsymutil == true`).
+pub fn request_requires_darwin_dsymutil(req: &ExecuteRequest) -> bool {
+    req.link_mode == crate::proto::LinkMode::ClientVirtualSysroot as i32
+        && crate::worker::toolchain::is_darwin_target(&req.target_triple)
+        && args_request_packed_split_debuginfo(&req.normalized_args)
+        && args_enable_debuginfo(&req.normalized_args)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CguShardingAnalysis {
     pub eligible: bool,
@@ -593,7 +689,7 @@ pub fn analyze_bitcode_sharding(req: &ExecuteRequest) -> BitcodeShardingAnalysis
         || req.link_mode == crate::proto::LinkMode::ClientVirtualSysroot as i32;
     if !req.allow_cgu_sharding
         || !link_mode_ok
-        || !req.target_triple.contains("-linux-")
+        || !(req.target_triple.contains("-linux-") || req.target_triple == "aarch64-apple-darwin")
         || req.rustc_commit_hash.is_empty()
         || req.rustc_commit_hash == "unknown"
         || req.llvm_version.is_empty()
@@ -806,7 +902,15 @@ pub fn analyze_bitcode_sharding(req: &ExecuteRequest) -> BitcodeShardingAnalysis
             }));
     let codegen_units_ok = !matches!(explicit_codegen_units, Some(0 | 1));
     let lto_ok = explicit_lto.as_deref().is_none_or(is_off_value);
-    let split_debuginfo_ok = split_debuginfo.as_deref() != Some("unpacked");
+    let is_darwin = crate::worker::toolchain::is_darwin_target(&req.target_triple);
+    let split_debuginfo_ok = if is_darwin {
+        !matches!(split_debuginfo.as_deref(), Some("unpacked" | "packed"))
+            && !(is_client_virtual_sysroot
+                && args_enable_debuginfo(&req.normalized_args)
+                && split_debuginfo.as_deref() != Some("off"))
+    } else {
+        split_debuginfo.as_deref() != Some("unpacked")
+    };
 
     let (Ok(target_cpu), Ok(reloc_model), Ok(code_model)) = (target_cpu, reloc_model, code_model)
     else {
@@ -1613,7 +1717,7 @@ mod tests {
         opt0.normalized_args[3] = "opt-level=0".to_string();
         assert!(!analyze_bitcode_sharding(&opt0).eligible);
 
-        for non_linux in ["aarch64-apple-darwin", "x86_64-pc-windows-msvc"] {
+        for non_linux in ["x86_64-apple-darwin", "x86_64-pc-windows-msvc"] {
             let mut req = base.clone();
             req.target_triple = non_linux.to_string();
             assert!(!analyze_bitcode_sharding(&req).eligible);
@@ -2443,5 +2547,112 @@ mod tests {
             pp_bytes,
         );
         assert_ne!(key_19, local_key);
+    }
+
+    #[test]
+    fn request_requires_darwin_dsymutil_checks_link_mode_target_debuginfo_and_last_flag() {
+        let mut req = sample_request();
+        req.target_triple = "aarch64-apple-darwin".to_string();
+        req.link_mode = crate::proto::LinkMode::ClientVirtualSysroot as i32;
+        req.normalized_args = vec![
+            "-C".to_string(),
+            "debuginfo=2".to_string(),
+            "-C".to_string(),
+            "split-debuginfo=packed".to_string(),
+            "/__shardc__/src/main.rs".to_string(),
+        ];
+        assert!(request_requires_darwin_dsymutil(&req));
+
+        let mut short_g = req.clone();
+        short_g.normalized_args = vec![
+            "-g".to_string(),
+            "-Csplit_debuginfo=packed".to_string(),
+            "/__shardc__/src/main.rs".to_string(),
+        ];
+        assert!(request_requires_darwin_dsymutil(&short_g));
+
+        let mut dbg0 = req.clone();
+        dbg0.normalized_args = vec![
+            "-C".to_string(),
+            "debuginfo=0".to_string(),
+            "-C".to_string(),
+            "split-debuginfo=packed".to_string(),
+            "/__shardc__/src/main.rs".to_string(),
+        ];
+        assert!(!request_requires_darwin_dsymutil(&dbg0));
+
+        let mut last_wins_off = req.clone();
+        last_wins_off.normalized_args = vec![
+            "-C".to_string(),
+            "debuginfo=2".to_string(),
+            "-C".to_string(),
+            "split-debuginfo=packed".to_string(),
+            "-C".to_string(),
+            "split-debuginfo=off".to_string(),
+            "/__shardc__/src/main.rs".to_string(),
+        ];
+        assert!(!request_requires_darwin_dsymutil(&last_wins_off));
+
+        let mut linux_req = req.clone();
+        linux_req.target_triple = "x86_64-unknown-linux-gnu".to_string();
+        assert!(!request_requires_darwin_dsymutil(&linux_req));
+
+        let mut none_link = req.clone();
+        none_link.link_mode = crate::proto::LinkMode::None as i32;
+        assert!(!request_requires_darwin_dsymutil(&none_link));
+
+        let mut after_sep = req.clone();
+        after_sep.normalized_args = vec![
+            "-C".to_string(),
+            "debuginfo=2".to_string(),
+            "/__shardc__/src/main.rs".to_string(),
+            "--".to_string(),
+            "-C".to_string(),
+            "split-debuginfo=packed".to_string(),
+        ];
+        assert!(!request_requires_darwin_dsymutil(&after_sep));
+    }
+
+    #[test]
+    fn analyze_bitcode_sharding_allows_darwin_arm64_and_rejects_darwin_debug_split_debuginfo() {
+        let mut rlib_req = sample_request();
+        rlib_req.allow_cgu_sharding = true;
+        rlib_req.rustc_release = "1.99.1".to_string();
+        rlib_req.target_triple = "aarch64-apple-darwin".to_string();
+        rlib_req.link_mode = crate::proto::LinkMode::None as i32;
+        rlib_req.normalized_args = vec![
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "-O".to_string(),
+            "/__shardc__/src/lib.rs".to_string(),
+        ];
+        assert!(analyze_bitcode_sharding(&rlib_req).eligible);
+
+        let mut bin_req = sample_request();
+        bin_req.allow_cgu_sharding = true;
+        bin_req.rustc_release = "1.99.1".to_string();
+        bin_req.target_triple = "aarch64-apple-darwin".to_string();
+        bin_req.link_mode = crate::proto::LinkMode::ClientVirtualSysroot as i32;
+        bin_req.normalized_args = vec![
+            "--crate-type".to_string(),
+            "bin".to_string(),
+            "-O".to_string(),
+            "/__shardc__/src/main.rs".to_string(),
+        ];
+        assert!(analyze_bitcode_sharding(&bin_req).eligible);
+
+        let mut bin_debug_implicit = bin_req.clone();
+        bin_debug_implicit.normalized_args.extend(["-C".to_string(), "debuginfo=2".to_string()]);
+        assert!(!analyze_bitcode_sharding(&bin_debug_implicit).eligible);
+
+        let mut bin_debug_packed = bin_debug_implicit.clone();
+        bin_debug_packed
+            .normalized_args
+            .extend(["-C".to_string(), "split-debuginfo=packed".to_string()]);
+        assert!(!analyze_bitcode_sharding(&bin_debug_packed).eligible);
+
+        let mut darwin_x86 = rlib_req.clone();
+        darwin_x86.target_triple = "x86_64-apple-darwin".to_string();
+        assert!(!analyze_bitcode_sharding(&darwin_x86).eligible);
     }
 }

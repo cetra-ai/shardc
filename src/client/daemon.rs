@@ -2009,6 +2009,10 @@ fn build_report_request_from_spans(
             ),
             stderr_snippet,
             fix_hint: String::new(),
+            target_triple: String::new(),
+            link_mode: String::new(),
+            shadow_proc_macro_count: 0,
+            offload_category: String::new(),
         });
     }
 
@@ -2043,6 +2047,8 @@ fn build_report_request_from_spans(
         bwob_bytes_skipped,
         peak_cores,
         spans: proto_spans,
+        offload_category_counts: std::collections::HashMap::new(),
+        fallback_reason_counts: std::collections::HashMap::new(),
     }
 }
 
@@ -12465,6 +12471,8 @@ esac
                 supports_manifest_dir_mount: false,
                 supports_workspace_layout: false,
                 clang: None,
+                supports_darwin_dsymutil: false,
+                supports_darwin_llvm_ar: false,
             }],
             cluster_cores: 16,
             total_active_jobs: 0,
@@ -12499,6 +12507,8 @@ esac
             supports_manifest_dir_mount: false,
             supports_workspace_layout: false,
             clang: None,
+            supports_darwin_dsymutil: false,
+            supports_darwin_llvm_ar: false,
         });
         let snap2 = ClusterHostSnapshot::from_status(&with_unprobed);
         assert!(snap2.matches("aarch64-apple-darwin"));
@@ -12586,6 +12596,8 @@ esac
                     supports_manifest_dir_mount: false,
                     supports_workspace_layout: false,
                     clang: None,
+                    supports_darwin_dsymutil: false,
+                    supports_darwin_llvm_ar: false,
                 },
                 WorkerSummary {
                     worker_id: "x86".to_string(),
@@ -12606,6 +12618,8 @@ esac
                     supports_manifest_dir_mount: false,
                     supports_workspace_layout: false,
                     clang: None,
+                    supports_darwin_dsymutil: false,
+                    supports_darwin_llvm_ar: false,
                 },
             ],
             cluster_cores: 16,
@@ -12720,6 +12734,8 @@ esac
             supports_manifest_dir_mount: false,
             supports_workspace_layout: false,
             clang: None,
+            supports_darwin_dsymutil: false,
+            supports_darwin_llvm_ar: false,
         };
 
         let status_both = ClusterStatus {
@@ -14903,6 +14919,8 @@ esac
                         supports_manifest_dir_mount: false,
                         supports_workspace_layout: false,
                         clang: None,
+                        supports_darwin_dsymutil: false,
+                        supports_darwin_llvm_ar: false,
                     }],
                     cluster_cores: 8,
                     total_active_jobs: 0,
@@ -17309,6 +17327,8 @@ esac
                         supports_manifest_dir_mount: false,
                         supports_workspace_layout: false,
                         clang: None,
+                        supports_darwin_dsymutil: false,
+                        supports_darwin_llvm_ar: false,
                     }],
                     cluster_cores: 8,
                     total_active_jobs: 0,
@@ -17782,6 +17802,8 @@ esac
                 supports_manifest_dir_mount: false,
                 supports_workspace_layout: false,
                 clang: None,
+                supports_darwin_dsymutil: false,
+                supports_darwin_llvm_ar: false,
             }],
             cluster_cores: 8,
             total_active_jobs: 0,
@@ -17827,6 +17849,8 @@ esac
                     supports_manifest_dir_mount: false,
                     supports_workspace_layout: false,
                     clang: None,
+                    supports_darwin_dsymutil: false,
+                    supports_darwin_llvm_ar: false,
                 },
                 WorkerSummary {
                     worker_id: "w-native-new".to_string(),
@@ -17847,6 +17871,8 @@ esac
                     supports_manifest_dir_mount: false,
                     supports_workspace_layout: false,
                     clang: None,
+                    supports_darwin_dsymutil: false,
+                    supports_darwin_llvm_ar: false,
                 },
                 WorkerSummary {
                     worker_id: "w-native-mid-lld".to_string(),
@@ -17867,6 +17893,8 @@ esac
                     supports_manifest_dir_mount: false,
                     supports_workspace_layout: false,
                     clang: None,
+                    supports_darwin_dsymutil: false,
+                    supports_darwin_llvm_ar: false,
                 },
             ],
             cluster_cores: 20,
@@ -19532,6 +19560,8 @@ esac
                         supports_manifest_dir_mount: false,
                         supports_workspace_layout: false,
                         clang: None,
+                        supports_darwin_dsymutil: false,
+                        supports_darwin_llvm_ar: false,
                     }],
                     cluster_cores: 16,
                     total_active_jobs: 0,
@@ -19797,6 +19827,8 @@ esac
                         supports_manifest_dir_mount: false,
                         supports_workspace_layout: false,
                         clang: None,
+                        supports_darwin_dsymutil: false,
+                        supports_darwin_llvm_ar: false,
                     }],
                     cluster_cores: 16,
                     total_active_jobs: 0,
@@ -20079,6 +20111,8 @@ esac
                     supports_manifest_dir_mount: false,
                     supports_workspace_layout: false,
                     clang: None,
+                    supports_darwin_dsymutil: false,
+                    supports_darwin_llvm_ar: false,
                 };
                 Ok(tonic::Response::new(ClusterStatus {
                     workers: vec![
@@ -25590,6 +25624,8 @@ esac
             supports_manifest_dir_mount,
             supports_workspace_layout: false,
             clang: None,
+            supports_darwin_dsymutil: false,
+            supports_darwin_llvm_ar: false,
         };
 
         let no_mount_status = ClusterStatus {
@@ -25671,6 +25707,8 @@ esac
             supports_manifest_dir_mount: false,
             supports_workspace_layout,
             clang: None,
+            supports_darwin_dsymutil: false,
+            supports_darwin_llvm_ar: false,
         };
 
         let no_ws_status = ClusterStatus {
@@ -25765,6 +25803,8 @@ esac
                     supports_manifest_dir_mount: false,
                     supports_workspace_layout: false,
                     clang: None,
+                    supports_darwin_dsymutil: false,
+                    supports_darwin_llvm_ar: false,
                 }
             };
 
@@ -26208,6 +26248,8 @@ esac
                     supports_manifest_dir_mount: false,
                     supports_workspace_layout: false,
                     clang: None,
+                    supports_darwin_dsymutil: false,
+                    supports_darwin_llvm_ar: false,
                 };
                 Ok(tonic::Response::new(ClusterStatus {
                     workers: vec![
