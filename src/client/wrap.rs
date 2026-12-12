@@ -7224,10 +7224,12 @@ async fn build_augmented_sysroot_direct(
             &bd,
             &AugmentedSysrootRequest {
                 external_search_dirs: &ext_dirs,
+                external_framework_search_dirs: &[],
                 in_target_native_dirs: &in_target,
                 libs: &libs_owned,
                 allow_external_dylibs,
                 max_external_static_bytes,
+                min_macos_version: None,
             },
             &mut moved_cache,
         );

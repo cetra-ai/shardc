@@ -1,7 +1,8 @@
 //! Client Base Sysroot `TreeBundle` builder and worker-side `metadata.json` validator.
 
-use std::collections::HashMap;
-use std::fs;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::Context;
@@ -12,6 +13,11 @@ pub const MAX_SYSROOT_METADATA_BYTES: usize = 64 * 1024;
 pub const MAX_SYSROOT_EXT_DIRS: usize = 128;
 pub const MAX_SYSROOT_FRAMEWORK_DIRS: usize = 128;
 pub const MAX_ELF_STUB_CACHE_ENTRIES: usize = 512;
+pub const MAX_TBD_STUB_CACHE_ENTRIES: usize = 512;
+pub const MIN_DARWIN_SDK_MAJOR: u32 = 13;
+pub const MIN_DARWIN_DEPLOYMENT_MAJOR: u32 = 11;
+pub const MAX_DARWIN_SDK_REEXPORT_DEPTH: usize = 8;
+const MAX_TBD_FILE_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -97,11 +103,24 @@ pub fn validate_sysroot_flavor_matches_target(
 
 #[derive(Debug, Clone)]
 pub struct BaseSysrootBundle {
+    /// Primary TreeBundle digest: `"sysroot"` on Linux, `"sysroot/sdk"` on Darwin.
     pub digest: String,
+    /// Primary TreeBundle bytes.
     pub bytes: Vec<u8>,
-    /// Exact encoded `TreeBundle` length (`bytes.len() as u64`).
+    /// Exact encoded primary TreeBundle length (`bytes.len() as u64`).
     pub byte_len: u64,
     pub metadata: SysrootMetadata,
+    /// Darwin-only: BLAKE3 digest of `"sysroot/metadata.json"` regular file. `None` on Linux.
+    pub metadata_digest: Option<String>,
+    /// Darwin-only: serialized `"sysroot/metadata.json"` bytes. `None` on Linux.
+    pub metadata_bytes: Option<Vec<u8>>,
+    /// Darwin-only: optional BLAKE3 digest of `"sysroot/ext"` TreeBundle (present iff
+    /// `ext_dirs` or `framework_dirs` is non-empty). `None` on Linux or base Darwin SDK.
+    pub ext_digest: Option<String>,
+    /// Darwin-only: encoded `"sysroot/ext"` TreeBundle bytes.
+    pub ext_bytes: Option<Vec<u8>>,
+    /// Darwin-only: encoded `"sysroot/ext"` TreeBundle byte length.
+    pub ext_byte_len: Option<u64>,
 }
 
 /// Cached unpacked client base sysroot data held in memory (e.g. by the client daemon)
@@ -126,11 +145,12 @@ pub struct StubCacheKey {
     pub ino: u64,
 }
 
-/// Bounded in-memory cache of synthesized ELF64 stubs (clear-on-overflow at
-/// `MAX_ELF_STUB_CACHE_ENTRIES` = 512 so long-lived daemons stay bounded).
+/// Bounded in-memory cache of synthesized ELF64 and Darwin `.tbd` stubs (clear-on-overflow
+/// so long-lived daemons stay bounded).
 #[derive(Debug, Default)]
 pub struct ElfStubCache {
     entries: HashMap<StubCacheKey, crate::elf_stub::SynthesizedElfStub>,
+    tbd_stubs: HashMap<StubCacheKey, Vec<u8>>,
 }
 
 impl ElfStubCache {
@@ -155,6 +175,18 @@ impl ElfStubCache {
             self.entries.clear();
         }
         self.entries.insert(key, stub);
+    }
+
+    pub fn get_tbd(&self, key: &StubCacheKey) -> Option<&[u8]> {
+        self.tbd_stubs.get(key).map(Vec::as_slice)
+    }
+
+    pub fn insert_tbd(&mut self, key: StubCacheKey, tbd_bytes: Vec<u8>) {
+        if self.tbd_stubs.len() >= MAX_TBD_STUB_CACHE_ENTRIES && !self.tbd_stubs.contains_key(&key)
+        {
+            self.tbd_stubs.clear();
+        }
+        self.tbd_stubs.insert(key, tbd_bytes);
     }
 }
 
@@ -200,16 +232,20 @@ pub enum ExternalSysrootError {
 pub struct AugmentedSysrootRequest<'a> {
     /// Ordered external `-L native=<dir>` directories from the linking invocation's CLI.
     pub external_search_dirs: &'a [PathBuf],
+    /// Ordered external `-L framework=<dir>` directories from the linking invocation's CLI (Darwin).
+    pub external_framework_search_dirs: &'a [PathBuf],
     /// In-target `-L native=<dir>` directories from the linking invocation's CLI
     /// (used ONLY to skip external lookup when a library is already provided in-target!).
     pub in_target_native_dirs: &'a [PathBuf],
     /// External and/or reactive library requests to resolve.
     pub libs: &'a [ExternalLibRequest],
-    /// True for `bin`/`--test` (allows `.so` stubs & GNU linker scripts);
+    /// True for `bin`/`--test` (allows `.so`/`.dylib` stubs & GNU linker scripts);
     /// False for `proc-macro` (static `.a` archives ONLY — rejects any external `.so`!).
     pub allow_external_dylibs: bool,
     /// Cap on total unique external static `.a` archive bytes (e.g. `bwob_max_external_static_bytes`).
     pub max_external_static_bytes: u64,
+    /// Optional Darwin deployment-target override (e.g. from `MACOSX_DEPLOYMENT_TARGET`).
+    pub min_macos_version: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -423,11 +459,15 @@ fn validate_sysroot_metadata(meta: &SysrootMetadata) -> anyhow::Result<()> {
             let Some(ref sdk_version) = meta.sdk_version else {
                 anyhow::bail!("Darwin sysroot metadata requires sdk_version");
             };
-            validate_darwin_dotted_version("sdk_version", sdk_version, 13)?;
+            validate_darwin_dotted_version("sdk_version", sdk_version, MIN_DARWIN_SDK_MAJOR)?;
             let Some(ref min_macos_version) = meta.min_macos_version else {
                 anyhow::bail!("Darwin sysroot metadata requires min_macos_version");
             };
-            validate_darwin_dotted_version("min_macos_version", min_macos_version, 11)?;
+            validate_darwin_dotted_version(
+                "min_macos_version",
+                min_macos_version,
+                MIN_DARWIN_DEPLOYMENT_MAJOR,
+            )?;
             anyhow::ensure!(
                 meta.arch.as_deref() == Some("arm64"),
                 "Darwin sysroot metadata arch must be Some(\"arm64\"), got {:?}",
@@ -478,9 +518,199 @@ pub fn load_sysroot_metadata(sysroot_dir: &Path) -> anyhow::Result<SysrootMetada
     Ok(meta)
 }
 
-/// Probes the local Linux glibc host and synthesizes both the packed `BaseSysrootBundle`
+fn validate_single_filename(name: &str, label: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !name.is_empty()
+            && name != "."
+            && name != ".."
+            && !name.contains('/')
+            && !name.contains('\0')
+            && !name.contains('"')
+            && !name.chars().any(char::is_control),
+        "invalid {label} filename: {name:?}"
+    );
+    Ok(())
+}
+
+fn validate_static_archive(bytes: &[u8], path: &Path) -> anyhow::Result<()> {
+    if bytes.starts_with(b"!<thin>\n") {
+        anyhow::bail!(
+            "thin static archive {} is unsupported in virtual sysroot (would leak host paths)",
+            path.display()
+        );
+    }
+    anyhow::ensure!(
+        bytes.starts_with(b"!<arch>\n"),
+        "expected standard static archive magic in {}",
+        path.display()
+    );
+    Ok(())
+}
+
+fn read_magic_prefix(path: &Path) -> std::io::Result<([u8; 8], usize)> {
+    let mut file = File::open(path)?;
+    let mut buf = [0u8; 8];
+    let mut read = 0;
+    while read < buf.len() {
+        let n = file.read(&mut buf[read..])?;
+        if n == 0 {
+            break;
+        }
+        read += n;
+    }
+    Ok((buf, read))
+}
+
+fn file_starts_with_ar_magic(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    matches!(read_magic_prefix(path), Ok((buf, len)) if buf[..len].starts_with(b"!<arch>\n"))
+}
+
+fn file_starts_with_thin_ar_magic(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    matches!(read_magic_prefix(path), Ok((buf, len)) if buf[..len].starts_with(b"!<thin>\n"))
+}
+
+fn deduplicate_entries(
+    entries: Vec<crate::tree_bundle::TreeEntry>,
+) -> anyhow::Result<Vec<crate::tree_bundle::TreeEntry>> {
+    let mut deduped: Vec<crate::tree_bundle::TreeEntry> = Vec::with_capacity(entries.len());
+    let mut index_by_path: HashMap<String, usize> = HashMap::with_capacity(entries.len());
+
+    for entry in entries {
+        if let Some(&idx) = index_by_path.get(&entry.rel_path) {
+            anyhow::ensure!(
+                deduped[idx].kind == entry.kind,
+                "conflicting sysroot entry contents for {:?}",
+                entry.rel_path
+            );
+        } else {
+            let idx = deduped.len();
+            index_by_path.insert(entry.rel_path.clone(), idx);
+            deduped.push(entry);
+        }
+    }
+    Ok(deduped)
+}
+
+struct StaticBudget {
+    used_bytes: u64,
+    max_bytes: u64,
+    counted_paths: HashSet<PathBuf>,
+}
+
+impl StaticBudget {
+    fn new(max_bytes: u64) -> Self {
+        Self {
+            used_bytes: 0,
+            max_bytes,
+            counted_paths: HashSet::new(),
+        }
+    }
+
+    fn reserve(&mut self, canonical: &Path, file_len: u64) -> Result<(), ExternalSysrootError> {
+        if !self.counted_paths.contains(canonical) {
+            let new_used = self.used_bytes.saturating_add(file_len);
+            if new_used > self.max_bytes {
+                return Err(ExternalSysrootError::StaticCapExceeded {
+                    used_bytes: new_used,
+                    max_bytes: self.max_bytes,
+                });
+            }
+            self.counted_paths.insert(canonical.to_path_buf());
+            self.used_bytes = new_used;
+        }
+        Ok(())
+    }
+}
+
+fn can_capture_sibling_static_within_budget(
+    a_path: &Path,
+    static_budget: &StaticBudget,
+) -> bool {
+    let Ok(canon) = fs::canonicalize(a_path) else {
+        return false;
+    };
+    let Ok(meta) = fs::metadata(&canon) else {
+        return false;
+    };
+    let Ok((head, head_len)) = read_magic_prefix(&canon) else {
+        return false;
+    };
+    if !head[..head_len].starts_with(b"!<arch>\n") {
+        return false;
+    }
+    let extra = if static_budget.counted_paths.contains(&canon) {
+        0
+    } else {
+        meta.len()
+    };
+    static_budget
+        .used_bytes
+        .checked_add(extra)
+        .is_some_and(|total| total <= static_budget.max_bytes)
+}
+
+fn make_stub_cache_key(
+    canonical: &Path,
+    fallback_soname: String,
+    meta: &fs::Metadata,
+) -> StubCacheKey {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        StubCacheKey {
+            canonical_path: canonical.to_path_buf(),
+            fallback_soname,
+            len: meta.len(),
+            mtime_secs: meta.mtime(),
+            mtime_nanos: meta.mtime_nsec(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        StubCacheKey {
+            canonical_path: canonical.to_path_buf(),
+            fallback_soname,
+            len: meta.len(),
+            mtime_secs: 0,
+            mtime_nanos: 0,
+            dev: 0,
+            ino: 0,
+        }
+    }
+}
+
+fn rel_path_to_unix_string(rel_path: &Path) -> Option<String> {
+    let mut parts = Vec::new();
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(s) => {
+                let s_str = s.to_str()?;
+                if s_str.contains('\0') {
+                    return None;
+                }
+                parts.push(s_str);
+            }
+            _ => return None,
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+/// Probes the local host and synthesizes both the packed `BaseSysrootBundle`
 /// and its reusable `BaseSysrootCacheData`.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn build_client_base_sysroot_with_data(
     target_triple: &str,
 ) -> anyhow::Result<BaseSysrootCacheData> {
@@ -489,7 +719,7 @@ pub fn build_client_base_sysroot_with_data(
         "invalid target_triple: {target_triple:?}"
     );
     Err(anyhow::anyhow!(
-        "client virtual sysroot is only supported on Linux glibc hosts"
+        "client virtual sysroot is only supported on Linux glibc and Apple Silicon macOS hosts"
     ))
 }
 
@@ -499,49 +729,78 @@ pub fn build_client_base_sysroot_with_data(
 pub fn build_client_base_sysroot_with_data(
     target_triple: &str,
 ) -> anyhow::Result<BaseSysrootCacheData> {
+    anyhow::ensure!(
+        crate::worker::toolchain::validate_toolchain_spec(target_triple),
+        "invalid target_triple: {target_triple:?}"
+    );
+    if crate::worker::toolchain::is_darwin_target(target_triple) {
+        anyhow::bail!(
+            "Darwin client virtual sysroot cannot be built on a Linux host for {target_triple:?}"
+        );
+    }
     linux::build_client_base_sysroot_with_data_impl(target_triple)
 }
 
-/// Probes the local Linux glibc host and synthesizes a deterministic, job-path-independent
+/// Probes the local macOS Xcode/CLT SDK and synthesizes both the packed `BaseSysrootBundle`
+/// and its reusable `BaseSysrootCacheData`.
+#[cfg(target_os = "macos")]
+pub fn build_client_base_sysroot_with_data(
+    target_triple: &str,
+) -> anyhow::Result<BaseSysrootCacheData> {
+    anyhow::ensure!(
+        crate::worker::toolchain::validate_toolchain_spec(target_triple),
+        "invalid target_triple: {target_triple:?}"
+    );
+    darwin::build_macos_host_base_sysroot_with_data(target_triple)
+}
+
+/// Probes the local host and synthesizes a deterministic, job-path-independent
 /// Client Base Sysroot `TreeBundle`.
 pub fn build_client_base_sysroot(target_triple: &str) -> anyhow::Result<BaseSysrootBundle> {
     build_client_base_sysroot_with_data(target_triple).map(|data| data.bundle)
 }
 
-/// Builds an augmented sysroot `TreeBundle` (`base + ext/<idx>/...`) preserving exact `-L`
+/// Builds an augmented sysroot (`base + ext/<idx>/...`) preserving exact `-L`/`-F`
 /// directory precedence.
-#[cfg(not(target_os = "linux"))]
-pub fn build_augmented_sysroot(
-    _base: &BaseSysrootCacheData,
-    _req: &AugmentedSysrootRequest<'_>,
-    _stub_cache: &mut ElfStubCache,
-) -> Result<BaseSysrootBundle, ExternalSysrootError> {
-    Err(ExternalSysrootError::Other(
-        "client virtual sysroot is only supported on Linux glibc hosts".to_string(),
-    ))
-}
-
-/// Builds an augmented sysroot `TreeBundle` (`base + ext/<idx>/...`) preserving exact `-L`
-/// directory precedence.
-#[cfg(target_os = "linux")]
 pub fn build_augmented_sysroot(
     base: &BaseSysrootCacheData,
     req: &AugmentedSysrootRequest<'_>,
     stub_cache: &mut ElfStubCache,
 ) -> Result<BaseSysrootBundle, ExternalSysrootError> {
-    linux::build_augmented_sysroot_impl(base, req, stub_cache)
+    match base.bundle.metadata.flavor {
+        SysrootFlavor::Linux => {
+            #[cfg(target_os = "linux")]
+            {
+                linux::build_augmented_sysroot_impl(base, req, stub_cache)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (req, stub_cache);
+                Err(ExternalSysrootError::Other(
+                    "Linux client virtual sysroot is only supported on Linux glibc hosts"
+                        .to_string(),
+                ))
+            }
+        }
+        SysrootFlavor::Darwin => darwin::build_augmented_sysroot_darwin_with_stubifier(
+            base,
+            req,
+            stub_cache,
+            &darwin::default_tapi_stubify,
+        ),
+    }
 }
 
-/// Scans an in-target `-L native=<dir>` directory for ELF64 shared objects matching
-/// `is_shared_library_filename` and synthesizes minimal ELF64 interface stubs + relative
-/// soname symlinks to mount in `native/<idx>/` alongside `.a` archives.
-#[cfg(not(target_os = "linux"))]
+/// Scans an in-target `-L native=<dir>` directory for shared objects / `.dylib`s and
+/// synthesizes minimal interface stubs + relative symlinks to mount in `native/<idx>/`
+/// alongside `.a` archives.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn collect_in_target_native_so_entries(
     _dir: &Path,
     _stub_cache: &mut ElfStubCache,
 ) -> anyhow::Result<Vec<InTargetNativeEntry>> {
     Err(anyhow::anyhow!(
-        "client virtual sysroot is only supported on Linux glibc hosts"
+        "client virtual sysroot is only supported on Linux glibc and Apple Silicon macOS hosts"
     ))
 }
 
@@ -556,12 +815,24 @@ pub fn collect_in_target_native_so_entries(
     linux::collect_in_target_native_so_entries_impl(dir, stub_cache)
 }
 
+/// Scans an in-target `-L native=<dir>` directory on macOS for `.dylib` (converted via
+/// `xcrun tapi stubify`) and `.tbd` files.
+#[cfg(target_os = "macos")]
+pub fn collect_in_target_native_so_entries(
+    dir: &Path,
+    stub_cache: &mut ElfStubCache,
+) -> anyhow::Result<Vec<InTargetNativeEntry>> {
+    darwin::collect_in_target_native_dylib_entries_with_stubifier(
+        dir,
+        stub_cache,
+        &darwin::default_tapi_stubify,
+    )
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
-    use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-    use std::fs::{self, File};
-    use std::io::Read;
-    use std::os::unix::fs::MetadataExt;
+    use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+    use std::fs;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
 
@@ -571,8 +842,10 @@ mod linux {
         AugmentedSysrootRequest, BaseSysrootBundle, BaseSysrootCacheData, ElfStubCache,
         ExternalLibKind, ExternalLibRequest, ExternalSysrootError, InTargetNativeEntry,
         MAX_SYSROOT_EXT_DIRS, MAX_SYSROOT_METADATA_BYTES, SYSROOT_METADATA_REL_PATH,
-        SYSROOT_METADATA_VERSION, StubCacheKey, SysrootFlavor, SysrootMetadata,
-        is_shared_library_filename, validate_pt_interp,
+        SYSROOT_METADATA_VERSION, StaticBudget, SysrootFlavor, SysrootMetadata,
+        can_capture_sibling_static_within_budget, deduplicate_entries, file_starts_with_ar_magic,
+        is_shared_library_filename, make_stub_cache_key, read_magic_prefix, validate_pt_interp,
+        validate_single_filename, validate_static_archive,
     };
     use crate::client::linker_script::{
         MAX_LINKER_SCRIPT_BYTES, looks_like_gnu_linker_script, parse_gnu_linker_script,
@@ -588,35 +861,6 @@ mod linux {
         &["Scrt1.o", "crti.o", "crtn.o", "crtbeginS.o", "crtendS.o"];
     const OPTIONAL_NON_PIE_CRTS: &[&str] = &["crt1.o", "crtbegin.o", "crtend.o"];
     const COMPILER_RUNTIME_ARCHIVES: &[&str] = &["libgcc.a", "libgcc_eh.a", "libc_nonshared.a"];
-
-    pub(super) fn validate_single_filename(name: &str, label: &str) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            !name.is_empty()
-                && name != "."
-                && name != ".."
-                && !name.contains('/')
-                && !name.contains('\0')
-                && !name.contains('"')
-                && !name.chars().any(char::is_control),
-            "invalid {label} filename: {name:?}"
-        );
-        Ok(())
-    }
-
-    pub(super) fn validate_static_archive(bytes: &[u8], path: &Path) -> anyhow::Result<()> {
-        if bytes.starts_with(b"!<thin>\n") {
-            anyhow::bail!(
-                "thin static archive {} is unsupported in virtual sysroot (would leak host paths)",
-                path.display()
-            );
-        }
-        anyhow::ensure!(
-            bytes.starts_with(b"!<arch>\n"),
-            "expected standard static archive magic in {}",
-            path.display()
-        );
-        Ok(())
-    }
 
     fn query_cc_search_lib_dirs() -> anyhow::Result<Vec<PathBuf>> {
         let out = Command::new("cc")
@@ -817,26 +1061,6 @@ mod linux {
         )
     }
 
-    fn deduplicate_entries(entries: Vec<TreeEntry>) -> anyhow::Result<Vec<TreeEntry>> {
-        let mut deduped: Vec<TreeEntry> = Vec::with_capacity(entries.len());
-        let mut index_by_path: HashMap<String, usize> = HashMap::with_capacity(entries.len());
-
-        for entry in entries {
-            if let Some(&idx) = index_by_path.get(&entry.rel_path) {
-                anyhow::ensure!(
-                    deduped[idx].kind == entry.kind,
-                    "conflicting sysroot entry contents for {:?}",
-                    entry.rel_path
-                );
-            } else {
-                let idx = deduped.len();
-                index_by_path.insert(entry.rel_path.clone(), idx);
-                deduped.push(entry);
-            }
-        }
-        Ok(deduped)
-    }
-
     pub(super) fn build_client_base_sysroot_with_data_impl(
         target_triple: &str,
     ) -> anyhow::Result<BaseSysrootCacheData> {
@@ -994,37 +1218,15 @@ mod linux {
                 bytes,
                 byte_len,
                 metadata,
+                metadata_digest: None,
+                metadata_bytes: None,
+                ext_digest: None,
+                ext_bytes: None,
+                ext_byte_len: None,
             },
             entries: deduped,
             cc_lib_dirs,
         })
-    }
-
-    struct StaticBudget {
-        used_bytes: u64,
-        max_bytes: u64,
-        counted_paths: HashSet<PathBuf>,
-    }
-
-    fn read_magic_prefix(path: &Path) -> std::io::Result<([u8; 8], usize)> {
-        let mut file = File::open(path)?;
-        let mut buf = [0u8; 8];
-        let mut read = 0;
-        while read < buf.len() {
-            let n = file.read(&mut buf[read..])?;
-            if n == 0 {
-                break;
-            }
-            read += n;
-        }
-        Ok((buf, read))
-    }
-
-    fn file_starts_with_ar_magic(path: &Path) -> bool {
-        if !path.is_file() {
-            return false;
-        }
-        matches!(read_magic_prefix(path), Ok((buf, len)) if buf[..len].starts_with(b"!<arch>\n"))
     }
 
     fn resolve_external_lib_file(
@@ -1068,15 +1270,7 @@ mod linux {
         meta: &fs::Metadata,
         stub_cache: &mut ElfStubCache,
     ) -> Result<SynthesizedElfStub, ExternalSysrootError> {
-        let cache_key = StubCacheKey {
-            canonical_path: canonical.to_path_buf(),
-            fallback_soname: entry_basename.to_string(),
-            len: meta.len(),
-            mtime_secs: meta.mtime(),
-            mtime_nanos: meta.mtime_nsec(),
-            dev: meta.dev(),
-            ino: meta.ino(),
-        };
+        let cache_key = make_stub_cache_key(canonical, entry_basename.to_string(), meta);
         if let Some(cached) = stub_cache.get(&cache_key) {
             return Ok(cached.clone());
         }
@@ -1162,18 +1356,7 @@ mod linux {
         }
 
         if head.starts_with(b"!<arch>\n") {
-            let file_len = meta.len();
-            if !static_budget.counted_paths.contains(&canonical) {
-                let new_used = static_budget.used_bytes.saturating_add(file_len);
-                if new_used > static_budget.max_bytes {
-                    return Err(ExternalSysrootError::StaticCapExceeded {
-                        used_bytes: new_used,
-                        max_bytes: static_budget.max_bytes,
-                    });
-                }
-                static_budget.counted_paths.insert(canonical.clone());
-                static_budget.used_bytes = new_used;
-            }
+            static_budget.reserve(&canonical, meta.len())?;
             let bytes = fs::read(&canonical).map_err(|e| ExternalSysrootError::InvalidLibrary {
                 path: path.display().to_string(),
                 reason: format!("failed to read static archive: {e}"),
@@ -1384,33 +1567,6 @@ mod linux {
         false
     }
 
-    fn can_capture_sibling_static_within_budget(
-        a_path: &Path,
-        static_budget: &StaticBudget,
-    ) -> bool {
-        let Ok(canon) = fs::canonicalize(a_path) else {
-            return false;
-        };
-        let Ok(meta) = fs::metadata(&canon) else {
-            return false;
-        };
-        let Ok((head, head_len)) = read_magic_prefix(&canon) else {
-            return false;
-        };
-        if !head[..head_len].starts_with(b"!<arch>\n") {
-            return false;
-        }
-        let extra = if static_budget.counted_paths.contains(&canon) {
-            0
-        } else {
-            meta.len()
-        };
-        static_budget
-            .used_bytes
-            .checked_add(extra)
-            .is_some_and(|total| total <= static_budget.max_bytes)
-    }
-
     pub(super) fn build_augmented_sysroot_impl(
         base: &BaseSysrootCacheData,
         req: &AugmentedSysrootRequest<'_>,
@@ -1431,11 +1587,7 @@ mod linux {
             }
         }
 
-        let mut static_budget = StaticBudget {
-            used_bytes: 0,
-            max_bytes: req.max_external_static_bytes,
-            counted_paths: HashSet::new(),
-        };
+        let mut static_budget = StaticBudget::new(req.max_external_static_bytes);
         let mut visited: HashSet<(String, PathBuf, String)> = HashSet::new();
         let mut ext_entries: Vec<TreeEntry> = Vec::new();
         let mut populated_slots: BTreeSet<usize> = BTreeSet::new();
@@ -1816,6 +1968,11 @@ mod linux {
             bytes,
             byte_len,
             metadata,
+            metadata_digest: None,
+            metadata_bytes: None,
+            ext_digest: None,
+            ext_bytes: None,
+            ext_byte_len: None,
         })
     }
 
@@ -1926,6 +2083,1537 @@ mod linux {
         }
 
         Ok(by_filename.into_values().collect())
+    }
+}
+
+pub mod darwin {
+    use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+
+    use anyhow::Context;
+    use walkdir::WalkDir;
+
+    use super::{
+        AugmentedSysrootRequest, BaseSysrootBundle, BaseSysrootCacheData, ElfStubCache,
+        ExternalLibKind, ExternalLibRequest, ExternalSysrootError, InTargetNativeEntry,
+        MAX_DARWIN_SDK_REEXPORT_DEPTH, MAX_SYSROOT_EXT_DIRS, MAX_SYSROOT_FRAMEWORK_DIRS,
+        MAX_SYSROOT_METADATA_BYTES, MAX_TBD_FILE_BYTES, MIN_DARWIN_DEPLOYMENT_MAJOR,
+        MIN_DARWIN_SDK_MAJOR, SYSROOT_METADATA_VERSION, StaticBudget, SysrootFlavor,
+        SysrootMetadata, can_capture_sibling_static_within_budget, deduplicate_entries,
+        file_starts_with_ar_magic, file_starts_with_thin_ar_magic, make_stub_cache_key,
+        read_magic_prefix, rel_path_to_unix_string, validate_darwin_dotted_version,
+        validate_single_filename, validate_static_archive, validate_sysroot_metadata,
+    };
+    use crate::client::classify::lexical_normalize;
+    use crate::tree_bundle::{
+        MAX_TREE_BUNDLE_ENTRIES, MAX_TREE_BUNDLE_EXTRACT_BYTES, TreeEntry, TreeEntryKind,
+        encode_tree_bundle, normalize_relative_symlink_target,
+    };
+
+    /// Abstraction over `xcrun tapi stubify` so Linux unit tests can inject a deterministic stubifier.
+    pub type TapiStubifyFn = dyn Fn(&Path) -> Result<Vec<u8>, String>;
+
+    const PRIVATE_FRAMEWORKS_PREFIX: &str = "/System/Library/PrivateFrameworks/";
+    const MAX_SYMLINK_RESOLVE_EXPANSIONS: usize = 16;
+
+    /// Returns `true` iff `name` is a macOS dynamic library filename (e.g. `libfoo.dylib`,
+    /// `libfoo.1.dylib`, `libfoo.1.2.3.dylib`; rejects `.dylib`, `libfoo.dylib.dSYM`).
+    pub fn is_darwin_dylib_filename(name: &str) -> bool {
+        matches!(
+            name.strip_suffix(".dylib"),
+            Some(stem) if !stem.is_empty() && !name.contains('/') && !name.contains('\0')
+        )
+    }
+
+    /// Converts a `.dylib` filename (e.g. `libfoo.dylib` or `libfoo.1.dylib`) to its `.tbd`
+    /// stub filename (`libfoo.tbd` or `libfoo.1.tbd`).
+    pub fn dylib_filename_to_tbd(name: &str) -> Option<String> {
+        let stem = name.strip_suffix(".dylib")?;
+        if stem.is_empty() || name.contains('/') || name.contains('\0') {
+            return None;
+        }
+        Some(format!("{stem}.tbd"))
+    }
+
+    /// Parses a macOS SDK's `SDKSettings.json` bytes and returns its `"Version"` string.
+    pub fn parse_sdk_settings_version(json_bytes: &[u8]) -> anyhow::Result<String> {
+        let val: serde_json::Value = serde_json::from_slice(json_bytes)
+            .context("failed to parse SDKSettings.json")?;
+        let version = val
+            .get("Version")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("SDKSettings.json missing non-empty \"Version\" string"))?;
+        Ok(version.to_string())
+    }
+
+    fn walk_json_for_reexports(
+        val: &serde_json::Value,
+        in_reexport_section: bool,
+        seen: &mut HashSet<String>,
+        out: &mut Vec<String>,
+    ) {
+        match val {
+            serde_json::Value::Object(map) => {
+                for (key, child) in map {
+                    let next_in_reexport = in_reexport_section
+                        || matches!(
+                            key.as_str(),
+                            "reexported_libraries" | "re-exports" | "reexported-libraries"
+                        );
+                    walk_json_for_reexports(child, next_in_reexport, seen, out);
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                for child in arr {
+                    walk_json_for_reexports(child, in_reexport_section, seen, out);
+                }
+            }
+            serde_json::Value::String(s)
+                if in_reexport_section
+                    && s.starts_with(PRIVATE_FRAMEWORKS_PREFIX)
+                    && s.len() > PRIVATE_FRAMEWORKS_PREFIX.len()
+                    && seen.insert(s.clone()) =>
+            {
+                out.push(s.clone());
+            }
+            _ => {}
+        }
+    }
+
+    fn extract_private_framework_paths_from_fragment(
+        fragment: &str,
+        seen: &mut HashSet<String>,
+        out: &mut Vec<String>,
+    ) {
+        let mut cursor = fragment;
+        while let Some(idx) = cursor.find(PRIVATE_FRAMEWORKS_PREFIX) {
+            let quote = cursor[..idx]
+                .chars()
+                .next_back()
+                .filter(|&c| c == '\'' || c == '"');
+            let after_start = &cursor[idx..];
+            let end_offset = if let Some(q) = quote {
+                after_start.find(q).unwrap_or(after_start.len())
+            } else {
+                after_start
+                    .find(|c: char| {
+                        c.is_whitespace() || matches!(c, ',' | ']' | '\'' | '"' | '#')
+                    })
+                    .unwrap_or(after_start.len())
+            };
+            let cleaned = after_start[..end_offset].trim_end_matches([',', ']', '\'', '"']);
+            if cleaned.len() > PRIVATE_FRAMEWORKS_PREFIX.len() && seen.insert(cleaned.to_string())
+            {
+                out.push(cleaned.to_string());
+            }
+            cursor = &after_start[end_offset.max(PRIVATE_FRAMEWORKS_PREFIX.len())..];
+        }
+    }
+
+    /// Extracts `/System/Library/PrivateFrameworks/...` install-name paths from `.tbd` v4 YAML
+    /// (including multi-line target-keyed `reexported-libraries:` -> `libraries: [ ... ]` blocks
+    /// and flat lists) and `.tbd` v5 JSON (`main_library.reexported_libraries[].names`).
+    pub fn extract_tbd_private_framework_reexports(tbd_bytes: &[u8]) -> Vec<String> {
+        let Ok(text) = std::str::from_utf8(tbd_bytes) else {
+            return Vec::new();
+        };
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        if text.trim_start().starts_with('{') {
+            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(tbd_bytes) {
+                walk_json_for_reexports(&val, false, &mut seen, &mut out);
+            }
+            return out;
+        }
+
+        let mut in_reexports_section = false;
+        for raw_line in text.lines() {
+            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let is_top_level = !line.starts_with(' ') && !line.starts_with('\t');
+            if is_top_level {
+                if trimmed == "..." || trimmed.starts_with("---") {
+                    in_reexports_section = false;
+                    continue;
+                }
+                if let Some(rest) = trimmed
+                    .strip_prefix("reexported-libraries:")
+                    .or_else(|| trimmed.strip_prefix("re-exports:"))
+                {
+                    in_reexports_section = true;
+                    extract_private_framework_paths_from_fragment(rest, &mut seen, &mut out);
+                } else {
+                    in_reexports_section = false;
+                }
+            } else if in_reexports_section {
+                extract_private_framework_paths_from_fragment(line, &mut seen, &mut out);
+            }
+        }
+        out
+    }
+
+    fn parse_private_framework_name(install_name: &str) -> Option<&str> {
+        let after = install_name.strip_prefix(PRIVATE_FRAMEWORKS_PREFIX)?;
+        let first_seg = after.split('/').next()?;
+        first_seg.strip_suffix(".framework")
+    }
+
+    struct SdkCollectionState {
+        regular_entries: Vec<TreeEntry>,
+        raw_symlinks: Vec<(String, PathBuf)>,
+        total_regular_bytes: u64,
+        pending_reexports: VecDeque<(String, usize)>,
+        visited_private_frameworks: HashSet<String>,
+    }
+
+    fn collect_sdk_tbd_subtree(
+        sdk_dir: &Path,
+        walk_root: &Path,
+        depth: usize,
+        state: &mut SdkCollectionState,
+    ) -> anyhow::Result<()> {
+        for entry_res in WalkDir::new(walk_root).follow_links(false) {
+            let entry = entry_res.with_context(|| {
+                format!("failed walking macOS SDK directory {}", walk_root.display())
+            })?;
+            let ft = entry.file_type();
+            if ft.is_dir() {
+                continue;
+            }
+            let rel_path = entry.path().strip_prefix(sdk_dir).with_context(|| {
+                format!(
+                    "SDK entry {} is not under {}",
+                    entry.path().display(),
+                    sdk_dir.display()
+                )
+            })?;
+
+            if ft.is_symlink() {
+                let Some(rel_str) = rel_path_to_unix_string(rel_path) else {
+                    continue;
+                };
+                let raw_target = fs::read_link(entry.path()).with_context(|| {
+                    format!("failed to read SDK symlink {}", entry.path().display())
+                })?;
+                state.raw_symlinks.push((rel_str, raw_target));
+                continue;
+            }
+
+            if !ft.is_file() {
+                continue;
+            }
+            let is_tbd = entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.ends_with(".tbd"));
+            if !is_tbd {
+                continue;
+            }
+            let rel_str = rel_path_to_unix_string(rel_path).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "SDK .tbd path {} has non-UTF-8 or invalid components",
+                    entry.path().display()
+                )
+            })?;
+            anyhow::ensure!(
+                state.regular_entries.len() < MAX_TREE_BUNDLE_ENTRIES as usize,
+                "macOS SDK .tbd entry count exceeds max {MAX_TREE_BUNDLE_ENTRIES}"
+            );
+            let meta = entry.metadata().with_context(|| {
+                format!("failed to stat SDK .tbd {}", entry.path().display())
+            })?;
+            let projected = state
+                .total_regular_bytes
+                .checked_add(meta.len())
+                .ok_or_else(|| anyhow::anyhow!("macOS SDK byte total overflow"))?;
+            anyhow::ensure!(
+                projected <= MAX_TREE_BUNDLE_EXTRACT_BYTES,
+                "macOS SDK .tbd total bytes exceeds max {MAX_TREE_BUNDLE_EXTRACT_BYTES}"
+            );
+            let data = fs::read(entry.path()).with_context(|| {
+                format!("failed to read SDK .tbd {}", entry.path().display())
+            })?;
+            let actual_total = state
+                .total_regular_bytes
+                .checked_add(data.len() as u64)
+                .ok_or_else(|| anyhow::anyhow!("macOS SDK byte total overflow"))?;
+            anyhow::ensure!(
+                actual_total <= MAX_TREE_BUNDLE_EXTRACT_BYTES,
+                "macOS SDK .tbd total bytes exceeds max {MAX_TREE_BUNDLE_EXTRACT_BYTES}"
+            );
+            state.total_regular_bytes = actual_total;
+
+            if depth < MAX_DARWIN_SDK_REEXPORT_DEPTH {
+                for reexport in extract_tbd_private_framework_reexports(&data) {
+                    if let Some(fw_name) = parse_private_framework_name(&reexport) {
+                        validate_single_filename(fw_name, "PrivateFramework")?;
+                        if state
+                            .visited_private_frameworks
+                            .insert(fw_name.to_string())
+                        {
+                            state
+                                .pending_reexports
+                                .push_back((fw_name.to_string(), depth + 1));
+                        }
+                    }
+                }
+            }
+
+            state.regular_entries.push(TreeEntry {
+                rel_path: rel_str,
+                kind: TreeEntryKind::Regular {
+                    is_executable: false,
+                    data,
+                },
+            });
+        }
+        Ok(())
+    }
+
+    fn resolve_virtual_path(
+        start_path: &str,
+        candidate_symlinks: &HashMap<String, String>,
+    ) -> Option<String> {
+        let mut remaining: VecDeque<String> =
+            start_path.split('/').map(str::to_string).collect();
+        let mut resolved: Vec<String> = Vec::new();
+        let mut expansions: usize = 0;
+
+        while let Some(comp) = remaining.pop_front() {
+            if comp.is_empty() || comp == "." {
+                continue;
+            }
+            if comp == ".." {
+                resolved.pop()?;
+                continue;
+            }
+            resolved.push(comp);
+            let cur = resolved.join("/");
+            if let Some(target) = candidate_symlinks.get(&cur) {
+                expansions += 1;
+                if expansions > MAX_SYMLINK_RESOLVE_EXPANSIONS {
+                    return None;
+                }
+                resolved.pop();
+                for seg in target.split('/').rev() {
+                    remaining.push_front(seg.to_string());
+                }
+            }
+        }
+        (!resolved.is_empty()).then(|| resolved.join("/"))
+    }
+
+    /// Extracts a deterministic, symlink-normalized, pruned `.tbd`-only `BaseSysrootCacheData`
+    /// from a macOS SDK root directory (`sdk_dir`). Enforces `sdk_version >= 13`,
+    /// `min_macos_version >= 11`, `MAX_TREE_BUNDLE_EXTRACT_BYTES`, and `MAX_TREE_BUNDLE_ENTRIES`.
+    pub fn build_darwin_base_sysroot_from_sdk_dir(
+        sdk_dir: &Path,
+        sdk_version: &str,
+        min_macos_version: &str,
+        target_triple: &str,
+    ) -> anyhow::Result<BaseSysrootCacheData> {
+        anyhow::ensure!(
+            target_triple == "aarch64-apple-darwin",
+            "Darwin virtual sysroot only supports aarch64-apple-darwin, got {target_triple:?}"
+        );
+        validate_darwin_dotted_version("sdk_version", sdk_version, MIN_DARWIN_SDK_MAJOR)?;
+        validate_darwin_dotted_version(
+            "min_macos_version",
+            min_macos_version,
+            MIN_DARWIN_DEPLOYMENT_MAJOR,
+        )?;
+
+        let usr_lib_dir = sdk_dir.join("usr/lib");
+        anyhow::ensure!(
+            usr_lib_dir.is_dir(),
+            "macOS SDK at {} is missing usr/lib",
+            sdk_dir.display()
+        );
+
+        let mut state = SdkCollectionState {
+            regular_entries: Vec::new(),
+            raw_symlinks: Vec::new(),
+            total_regular_bytes: 0,
+            pending_reexports: VecDeque::new(),
+            visited_private_frameworks: HashSet::new(),
+        };
+
+        collect_sdk_tbd_subtree(sdk_dir, &usr_lib_dir, 0, &mut state)?;
+
+        let frameworks_dir = sdk_dir.join("System/Library/Frameworks");
+        if frameworks_dir.exists() {
+            collect_sdk_tbd_subtree(sdk_dir, &frameworks_dir, 0, &mut state)?;
+        }
+
+        while let Some((fw_name, depth)) = state.pending_reexports.pop_front() {
+            let fw_rel = format!("System/Library/PrivateFrameworks/{fw_name}.framework");
+            let fw_dir = sdk_dir.join(&fw_rel);
+            let sym_meta = match fs::symlink_metadata(&fw_dir) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!(
+                            "failed to stat PrivateFramework {}",
+                            fw_dir.display()
+                        )
+                    });
+                }
+            };
+            if sym_meta.file_type().is_symlink() {
+                let raw_target = fs::read_link(&fw_dir).with_context(|| {
+                    format!("failed to read symlink {}", fw_dir.display())
+                })?;
+                state.raw_symlinks.push((fw_rel.clone(), raw_target.clone()));
+                if depth < MAX_DARWIN_SDK_REEXPORT_DEPTH
+                    && let Some(norm_target) =
+                        normalize_relative_symlink_target(Path::new(&fw_rel), &raw_target)
+                {
+                    let joined = lexical_normalize(
+                        &Path::new("System/Library/PrivateFrameworks").join(&norm_target),
+                    );
+                    if let Some(joined_str) = rel_path_to_unix_string(&joined)
+                        && let Some(target_fw) =
+                            parse_private_framework_name(&format!("/{joined_str}"))
+                    {
+                        validate_single_filename(target_fw, "PrivateFramework")?;
+                        if state
+                            .visited_private_frameworks
+                            .insert(target_fw.to_string())
+                        {
+                            state
+                                .pending_reexports
+                                .push_back((target_fw.to_string(), depth + 1));
+                        }
+                    }
+                }
+            } else if sym_meta.file_type().is_dir() {
+                collect_sdk_tbd_subtree(sdk_dir, &fw_dir, depth, &mut state)?;
+            }
+        }
+
+        let regular_paths: HashSet<String> = state
+            .regular_entries
+            .iter()
+            .map(|e| e.rel_path.clone())
+            .collect();
+        let mut regular_dirs: HashSet<String> = HashSet::new();
+        for p in &regular_paths {
+            for (idx, b) in p.bytes().enumerate() {
+                if b == b'/' {
+                    regular_dirs.insert(p[..idx].to_string());
+                }
+            }
+        }
+
+        let mut candidate_symlinks: HashMap<String, String> = HashMap::new();
+        for (rel_path, raw_target) in state.raw_symlinks {
+            if regular_paths.contains(&rel_path) || regular_dirs.contains(&rel_path) {
+                continue;
+            }
+            if let Some(norm_target) =
+                normalize_relative_symlink_target(Path::new(&rel_path), &raw_target)
+            {
+                candidate_symlinks.entry(rel_path).or_insert(norm_target);
+            }
+        }
+
+        let mut entries = state.regular_entries;
+        let mut symlink_paths: Vec<String> = candidate_symlinks.keys().cloned().collect();
+        symlink_paths.sort();
+        for rel_path in symlink_paths {
+            if let Some(final_path) = resolve_virtual_path(&rel_path, &candidate_symlinks)
+                && (regular_paths.contains(&final_path) || regular_dirs.contains(&final_path))
+                && let Some(target) = candidate_symlinks.get(&rel_path)
+            {
+                entries.push(TreeEntry {
+                    rel_path,
+                    kind: TreeEntryKind::Symlink {
+                        target: target.clone(),
+                    },
+                });
+            }
+        }
+
+        let mut deduped = deduplicate_entries(entries)?;
+        anyhow::ensure!(
+            deduped.len() <= MAX_TREE_BUNDLE_ENTRIES as usize,
+            "macOS SDK bundle entry count {} exceeds max {MAX_TREE_BUNDLE_ENTRIES}",
+            deduped.len()
+        );
+        anyhow::ensure!(
+            deduped.iter().any(|e| e.rel_path == "usr/lib/libSystem.tbd"),
+            "macOS SDK at {} is missing required usr/lib/libSystem.tbd",
+            sdk_dir.display()
+        );
+
+        let sdk_bytes = encode_tree_bundle(&mut deduped)?;
+        let byte_len = sdk_bytes.len() as u64;
+        let sdk_digest = blake3::hash(&sdk_bytes).to_hex().to_string();
+
+        let metadata = SysrootMetadata {
+            version: SYSROOT_METADATA_VERSION,
+            flavor: SysrootFlavor::Darwin,
+            target_triple: target_triple.to_string(),
+            client_glibc: None,
+            pt_interp: None,
+            has_pie_crt: false,
+            has_non_pie_crt: false,
+            sdk_version: Some(sdk_version.to_string()),
+            min_macos_version: Some(min_macos_version.to_string()),
+            arch: Some("arm64".to_string()),
+            ext_dirs: Vec::new(),
+            framework_dirs: Vec::new(),
+        };
+        validate_sysroot_metadata(&metadata)?;
+        let meta_bytes = serde_json::to_vec_pretty(&metadata)
+            .context("failed to serialize Darwin SysrootMetadata")?;
+        anyhow::ensure!(
+            meta_bytes.len() <= MAX_SYSROOT_METADATA_BYTES,
+            "serialized Darwin SysrootMetadata exceeds {MAX_SYSROOT_METADATA_BYTES} bytes"
+        );
+        let meta_digest = blake3::hash(&meta_bytes).to_hex().to_string();
+
+        Ok(BaseSysrootCacheData {
+            bundle: BaseSysrootBundle {
+                digest: sdk_digest,
+                bytes: sdk_bytes,
+                byte_len,
+                metadata,
+                metadata_digest: Some(meta_digest),
+                metadata_bytes: Some(meta_bytes),
+                ext_digest: None,
+                ext_bytes: None,
+                ext_byte_len: None,
+            },
+            entries: deduped,
+            cc_lib_dirs: Vec::new(),
+        })
+    }
+
+    /// Serializes an updated Darwin `SysrootMetadata` with an optional `min_macos_version`
+    /// override (returning `(metadata, metadata_digest, metadata_bytes)` without re-encoding `sdk`).
+    pub fn build_darwin_metadata_override(
+        base: &BaseSysrootCacheData,
+        min_macos_version: Option<&str>,
+    ) -> anyhow::Result<(SysrootMetadata, String, Vec<u8>)> {
+        anyhow::ensure!(
+            base.bundle.metadata.flavor == SysrootFlavor::Darwin,
+            "build_darwin_metadata_override requires Darwin base sysroot"
+        );
+        let mut metadata = base.bundle.metadata.clone();
+        if let Some(ver) = min_macos_version {
+            validate_darwin_dotted_version(
+                "min_macos_version",
+                ver,
+                MIN_DARWIN_DEPLOYMENT_MAJOR,
+            )?;
+            metadata.min_macos_version = Some(ver.to_string());
+        }
+        validate_sysroot_metadata(&metadata)?;
+        let meta_bytes = serde_json::to_vec_pretty(&metadata)
+            .context("failed to serialize Darwin SysrootMetadata")?;
+        anyhow::ensure!(
+            meta_bytes.len() <= MAX_SYSROOT_METADATA_BYTES,
+            "serialized Darwin SysrootMetadata exceeds {MAX_SYSROOT_METADATA_BYTES} bytes"
+        );
+        let meta_digest = blake3::hash(&meta_bytes).to_hex().to_string();
+        Ok((metadata, meta_digest, meta_bytes))
+    }
+
+    /// Invokes Apple's `xcrun tapi stubify --filetype=tbd-v4` (falling back to `tapi`) on
+    /// `dylib_path` and returns the `.tbd` stub bytes.
+    pub fn default_tapi_stubify(dylib_path: &Path) -> Result<Vec<u8>, String> {
+        let tmp_dir = tempfile::TempDir::new()
+            .map_err(|e| format!("failed to create temp dir for tapi stubify: {e}"))?;
+        let out_tbd = tmp_dir.path().join("stub.tbd");
+
+        let run_cmd = |program: &str, args: &[&str]| {
+            Command::new(program)
+                .args(args)
+                .arg("-o")
+                .arg(&out_tbd)
+                .arg(dylib_path)
+                .env("LC_ALL", "C")
+                .env("LANG", "C")
+                .env_remove("SHARDC_AUTH_TOKEN")
+                .stdin(Stdio::null())
+                .output()
+        };
+
+        let output = match run_cmd("xcrun", &["tapi", "stubify", "--filetype=tbd-v4"]) {
+            Ok(out) => out,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                run_cmd("tapi", &["stubify", "--filetype=tbd-v4"])
+                    .map_err(|e2| format!("failed to execute tapi stubify: {e2}"))?
+            }
+            Err(e) => return Err(format!("failed to execute xcrun tapi stubify: {e}")),
+        };
+
+        if !output.status.success() {
+            return Err(format!(
+                "xcrun tapi stubify failed for {} (status {}): {}",
+                dylib_path.display(),
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+
+        let bytes = fs::read(&out_tbd).map_err(|e| {
+            format!("failed to read tapi stubify output {}: {e}", out_tbd.display())
+        })?;
+        if bytes.len() > MAX_TBD_FILE_BYTES {
+            return Err(format!(
+                "tapi stubify output for {} exceeds {MAX_TBD_FILE_BYTES} bytes",
+                dylib_path.display()
+            ));
+        }
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| "tapi stubify output is not valid UTF-8".to_string())?;
+        let trimmed = text.trim_start();
+        if !trimmed.starts_with("--- !tapi-tbd") && !trimmed.starts_with('{') {
+            return Err(format!(
+                "tapi stubify output for {} has unexpected .tbd header",
+                dylib_path.display()
+            ));
+        }
+        Ok(bytes)
+    }
+
+    fn stubify_or_get_tbd(
+        canonical: &Path,
+        meta: &fs::Metadata,
+        stub_cache: &mut ElfStubCache,
+        stubify: &TapiStubifyFn,
+    ) -> Result<Vec<u8>, ExternalSysrootError> {
+        let cache_key = make_stub_cache_key(canonical, String::new(), meta);
+        if let Some(cached) = stub_cache.get_tbd(&cache_key) {
+            return Ok(cached.to_vec());
+        }
+        let bytes = stubify(canonical).map_err(|reason| ExternalSysrootError::InvalidLibrary {
+            path: canonical.display().to_string(),
+            reason,
+        })?;
+        if bytes.len() > MAX_TBD_FILE_BYTES {
+            return Err(ExternalSysrootError::InvalidLibrary {
+                path: canonical.display().to_string(),
+                reason: format!("stubified .tbd exceeds {MAX_TBD_FILE_BYTES} bytes"),
+            });
+        }
+        stub_cache.insert_tbd(cache_key, bytes.clone());
+        Ok(bytes)
+    }
+
+    fn is_satisfied_in_target_darwin(
+        lib: &ExternalLibRequest,
+        in_target_native_dirs: &[PathBuf],
+        allow_external_dylibs: bool,
+    ) -> bool {
+        if lib.kind == ExternalLibKind::Framework {
+            return false;
+        }
+        for dir in in_target_native_dirs {
+            if !allow_external_dylibs || lib.kind == ExternalLibKind::Static {
+                let fname = if lib.verbatim {
+                    lib.name.clone()
+                } else {
+                    format!("lib{}.a", lib.name)
+                };
+                if file_starts_with_ar_magic(&dir.join(&fname)) {
+                    return true;
+                }
+            } else if lib.verbatim {
+                let candidate = dir.join(&lib.name);
+                if candidate.is_file() && !file_starts_with_thin_ar_magic(&candidate) {
+                    return true;
+                }
+            } else if dir.join(format!("lib{}.tbd", lib.name)).is_file()
+                || dir.join(format!("lib{}.dylib", lib.name)).is_file()
+                || file_starts_with_ar_magic(&dir.join(format!("lib{}.a", lib.name)))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn read_capped_tbd_file(path: &Path) -> Result<Vec<u8>, ExternalSysrootError> {
+        let meta = fs::metadata(path).map_err(|e| ExternalSysrootError::InvalidLibrary {
+            path: path.display().to_string(),
+            reason: format!("failed to stat .tbd file: {e}"),
+        })?;
+        if meta.len() > MAX_TBD_FILE_BYTES as u64 {
+            return Err(ExternalSysrootError::InvalidLibrary {
+                path: path.display().to_string(),
+                reason: format!(".tbd file exceeds {MAX_TBD_FILE_BYTES} bytes"),
+            });
+        }
+        let bytes = fs::read(path).map_err(|e| ExternalSysrootError::InvalidLibrary {
+            path: path.display().to_string(),
+            reason: format!("failed to read .tbd file: {e}"),
+        })?;
+        if bytes.len() > MAX_TBD_FILE_BYTES {
+            return Err(ExternalSysrootError::InvalidLibrary {
+                path: path.display().to_string(),
+                reason: format!(".tbd file exceeds {MAX_TBD_FILE_BYTES} bytes"),
+            });
+        }
+        Ok(bytes)
+    }
+
+    fn capture_darwin_tbd(
+        path: &Path,
+        entry_basename: &str,
+        dest_subdir: &str,
+        visited: &mut HashSet<(String, PathBuf, String)>,
+        entries: &mut Vec<TreeEntry>,
+    ) -> Result<(), ExternalSysrootError> {
+        validate_single_filename(entry_basename, "library entry").map_err(|e| {
+            ExternalSysrootError::InvalidLibrary {
+                path: path.display().to_string(),
+                reason: e.to_string(),
+            }
+        })?;
+        let canonical =
+            fs::canonicalize(path).map_err(|e| ExternalSysrootError::InvalidLibrary {
+                path: path.display().to_string(),
+                reason: format!("failed to canonicalize .tbd path: {e}"),
+            })?;
+        let visit_key = (
+            dest_subdir.to_string(),
+            canonical.clone(),
+            entry_basename.to_string(),
+        );
+        if !visited.insert(visit_key) {
+            return Ok(());
+        }
+        let data = read_capped_tbd_file(&canonical)?;
+        entries.push(TreeEntry {
+            rel_path: format!("{dest_subdir}/{entry_basename}"),
+            kind: TreeEntryKind::Regular {
+                is_executable: false,
+                data,
+            },
+        });
+        Ok(())
+    }
+
+    fn capture_darwin_dylib(
+        path: &Path,
+        tbd_basename: &str,
+        dest_subdir: &str,
+        visited: &mut HashSet<(String, PathBuf, String)>,
+        entries: &mut Vec<TreeEntry>,
+        stub_cache: &mut ElfStubCache,
+        stubify: &TapiStubifyFn,
+    ) -> Result<(), ExternalSysrootError> {
+        validate_single_filename(tbd_basename, "library entry").map_err(|e| {
+            ExternalSysrootError::InvalidLibrary {
+                path: path.display().to_string(),
+                reason: e.to_string(),
+            }
+        })?;
+        let canonical =
+            fs::canonicalize(path).map_err(|e| ExternalSysrootError::InvalidLibrary {
+                path: path.display().to_string(),
+                reason: format!("failed to canonicalize .dylib path: {e}"),
+            })?;
+        let visit_key = (
+            dest_subdir.to_string(),
+            canonical.clone(),
+            tbd_basename.to_string(),
+        );
+        if !visited.insert(visit_key) {
+            return Ok(());
+        }
+        let meta = fs::metadata(&canonical).map_err(|e| ExternalSysrootError::InvalidLibrary {
+            path: path.display().to_string(),
+            reason: format!("failed to stat .dylib file: {e}"),
+        })?;
+        let data = stubify_or_get_tbd(&canonical, &meta, stub_cache, stubify)?;
+        entries.push(TreeEntry {
+            rel_path: format!("{dest_subdir}/{tbd_basename}"),
+            kind: TreeEntryKind::Regular {
+                is_executable: false,
+                data,
+            },
+        });
+        Ok(())
+    }
+
+    fn capture_darwin_static_archive(
+        path: &Path,
+        entry_basename: &str,
+        dest_subdir: &str,
+        static_budget: &mut StaticBudget,
+        visited: &mut HashSet<(String, PathBuf, String)>,
+        entries: &mut Vec<TreeEntry>,
+    ) -> Result<(), ExternalSysrootError> {
+        validate_single_filename(entry_basename, "library entry").map_err(|e| {
+            ExternalSysrootError::InvalidLibrary {
+                path: path.display().to_string(),
+                reason: e.to_string(),
+            }
+        })?;
+        let canonical =
+            fs::canonicalize(path).map_err(|e| ExternalSysrootError::InvalidLibrary {
+                path: path.display().to_string(),
+                reason: format!("failed to canonicalize static archive path: {e}"),
+            })?;
+        let visit_key = (
+            dest_subdir.to_string(),
+            canonical.clone(),
+            entry_basename.to_string(),
+        );
+        if !visited.insert(visit_key) {
+            return Ok(());
+        }
+        let meta = fs::metadata(&canonical).map_err(|e| ExternalSysrootError::InvalidLibrary {
+            path: path.display().to_string(),
+            reason: format!("failed to stat static archive: {e}"),
+        })?;
+        let (head_buf, head_len) =
+            read_magic_prefix(&canonical).map_err(|e| ExternalSysrootError::InvalidLibrary {
+                path: path.display().to_string(),
+                reason: format!("failed to read static archive header: {e}"),
+            })?;
+        let head = &head_buf[..head_len];
+        if head.starts_with(b"!<thin>\n") {
+            return Err(ExternalSysrootError::InvalidLibrary {
+                path: path.display().to_string(),
+                reason: "thin static archive is unsupported in virtual sysroot (would leak host paths)".to_string(),
+            });
+        }
+        if !head.starts_with(b"!<arch>\n") {
+            return Err(ExternalSysrootError::InvalidLibrary {
+                path: path.display().to_string(),
+                reason: "expected static archive (`!<arch>`)".to_string(),
+            });
+        }
+        static_budget.reserve(&canonical, meta.len())?;
+        let bytes = fs::read(&canonical).map_err(|e| ExternalSysrootError::InvalidLibrary {
+            path: path.display().to_string(),
+            reason: format!("failed to read static archive: {e}"),
+        })?;
+        validate_static_archive(&bytes, path).map_err(|e| ExternalSysrootError::InvalidLibrary {
+            path: path.display().to_string(),
+            reason: e.to_string(),
+        })?;
+        entries.push(TreeEntry {
+            rel_path: format!("{dest_subdir}/{entry_basename}"),
+            kind: TreeEntryKind::Regular {
+                is_executable: false,
+                data: bytes,
+            },
+        });
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn capture_darwin_verbatim_file(
+        candidate: &Path,
+        raw_name: &str,
+        dest_subdir: &str,
+        allow_external_dylibs: bool,
+        static_budget: &mut StaticBudget,
+        visited: &mut HashSet<(String, PathBuf, String)>,
+        entries: &mut Vec<TreeEntry>,
+        stub_cache: &mut ElfStubCache,
+        stubify: &TapiStubifyFn,
+    ) -> Result<(), ExternalSysrootError> {
+        if raw_name.ends_with(".tbd") {
+            if !allow_external_dylibs {
+                return Err(ExternalSysrootError::DisallowedDylibForProcMacro {
+                    name: raw_name.to_string(),
+                });
+            }
+            return capture_darwin_tbd(candidate, raw_name, dest_subdir, visited, entries);
+        }
+        if let Some(tbd_name) = dylib_filename_to_tbd(raw_name) {
+            if !allow_external_dylibs {
+                return Err(ExternalSysrootError::DisallowedDylibForProcMacro {
+                    name: raw_name.to_string(),
+                });
+            }
+            return capture_darwin_dylib(
+                candidate,
+                &tbd_name,
+                dest_subdir,
+                visited,
+                entries,
+                stub_cache,
+                stubify,
+            );
+        }
+        let (head_buf, head_len) =
+            read_magic_prefix(candidate).map_err(|e| ExternalSysrootError::InvalidLibrary {
+                path: candidate.display().to_string(),
+                reason: format!("failed to read library header: {e}"),
+            })?;
+        let head = &head_buf[..head_len];
+        if head.starts_with(b"!<arch>\n") || head.starts_with(b"!<thin>\n") {
+            return capture_darwin_static_archive(
+                candidate,
+                raw_name,
+                dest_subdir,
+                static_budget,
+                visited,
+                entries,
+            );
+        }
+        Err(ExternalSysrootError::InvalidLibrary {
+            path: candidate.display().to_string(),
+            reason: "unsupported Darwin verbatim library format (expected .tbd, .dylib, or static archive)".to_string(),
+        })
+    }
+
+    /// Builds a two-mount Darwin augmented sysroot (`sysroot/sdk` unchanged + updated
+    /// `sysroot/metadata.json` + optional `sysroot/ext` containing `<idx>/<lib>.tbd`,
+    /// `<idx>/<lib>.a`, and `frameworks/<idx>/<Name>.framework/...`).
+    pub fn build_augmented_sysroot_darwin_with_stubifier(
+        base: &BaseSysrootCacheData,
+        req: &AugmentedSysrootRequest<'_>,
+        stub_cache: &mut ElfStubCache,
+        stubify: &TapiStubifyFn,
+    ) -> Result<BaseSysrootBundle, ExternalSysrootError> {
+        if base.bundle.metadata.flavor != SysrootFlavor::Darwin {
+            return Err(ExternalSysrootError::Other(
+                "Darwin augmented sysroot builder requires Darwin base sysroot".to_string(),
+            ));
+        }
+
+        let mut deduped_libs: Vec<ExternalLibRequest> = Vec::new();
+        let mut seen_requests: HashSet<ExternalLibRequest> = HashSet::new();
+        for lib in req.libs {
+            validate_single_filename(&lib.name, "external library").map_err(|e| {
+                ExternalSysrootError::InvalidLibrary {
+                    path: lib.name.clone(),
+                    reason: e.to_string(),
+                }
+            })?;
+            if seen_requests.insert(lib.clone()) {
+                deduped_libs.push(lib.clone());
+            }
+        }
+
+        let sdk_entry_paths: HashSet<&str> = base
+            .entries
+            .iter()
+            .map(|e| e.rel_path.as_str())
+            .collect();
+
+        let mut static_budget = StaticBudget::new(req.max_external_static_bytes);
+        let mut visited: HashSet<(String, PathBuf, String)> = HashSet::new();
+        let mut ext_entries: Vec<TreeEntry> = Vec::new();
+        let mut populated_ext_slots: BTreeSet<usize> = BTreeSet::new();
+        let mut populated_fw_slots: BTreeSet<usize> = BTreeSet::new();
+
+        for lib in deduped_libs {
+            if lib.kind == ExternalLibKind::Framework {
+                if !req.allow_external_dylibs {
+                    return Err(ExternalSysrootError::DisallowedDylibForProcMacro {
+                        name: lib.name,
+                    });
+                }
+                let mut resolved_fw = false;
+                for (fw_idx, fw_dir) in req.external_framework_search_dirs.iter().enumerate() {
+                    let fw_sub = format!("frameworks/{fw_idx}/{}.framework", lib.name);
+                    let tbd_name = format!("{}.tbd", lib.name);
+                    let tbd_path = fw_dir.join(format!("{}.framework/{}.tbd", lib.name, lib.name));
+                    if tbd_path.is_file() {
+                        capture_darwin_tbd(
+                            &tbd_path,
+                            &tbd_name,
+                            &fw_sub,
+                            &mut visited,
+                            &mut ext_entries,
+                        )?;
+                        populated_fw_slots.insert(fw_idx);
+                        resolved_fw = true;
+                        break;
+                    }
+                    let dylib_path = fw_dir.join(format!("{}.framework/{}", lib.name, lib.name));
+                    if dylib_path.is_file() {
+                        capture_darwin_dylib(
+                            &dylib_path,
+                            &tbd_name,
+                            &fw_sub,
+                            &mut visited,
+                            &mut ext_entries,
+                            stub_cache,
+                            stubify,
+                        )?;
+                        populated_fw_slots.insert(fw_idx);
+                        resolved_fw = true;
+                        break;
+                    }
+                }
+                if resolved_fw {
+                    continue;
+                }
+                let sdk_flat = format!("System/Library/Frameworks/{}.framework/{}.tbd", lib.name, lib.name);
+                let sdk_ver_a = format!(
+                    "System/Library/Frameworks/{}.framework/Versions/A/{}.tbd",
+                    lib.name, lib.name
+                );
+                if sdk_entry_paths.contains(sdk_flat.as_str())
+                    || sdk_entry_paths.contains(sdk_ver_a.as_str())
+                {
+                    continue;
+                }
+                return Err(ExternalSysrootError::UnresolvedLibrary {
+                    name: format!("framework:{}", lib.name),
+                });
+            }
+
+            if is_satisfied_in_target_darwin(&lib, req.in_target_native_dirs, req.allow_external_dylibs)
+            {
+                continue;
+            }
+
+            let mut resolved_any = false;
+            let mut saw_disallowed_dylib_for_hint = false;
+
+            for (slot_idx, dir) in req.external_search_dirs.iter().enumerate() {
+                let dest_subdir = slot_idx.to_string();
+                match lib.kind {
+                    ExternalLibKind::Framework => unreachable!("handled above"),
+                    ExternalLibKind::Static => {
+                        let fname = if lib.verbatim {
+                            lib.name.clone()
+                        } else {
+                            format!("lib{}.a", lib.name)
+                        };
+                        let candidate = dir.join(&fname);
+                        if candidate.is_file() {
+                            capture_darwin_static_archive(
+                                &candidate,
+                                &fname,
+                                &dest_subdir,
+                                &mut static_budget,
+                                &mut visited,
+                                &mut ext_entries,
+                            )?;
+                            populated_ext_slots.insert(slot_idx);
+                            resolved_any = true;
+                            break;
+                        }
+                    }
+                    ExternalLibKind::Dylib => {
+                        if lib.verbatim {
+                            let candidate = dir.join(&lib.name);
+                            if candidate.is_file() {
+                                capture_darwin_verbatim_file(
+                                    &candidate,
+                                    &lib.name,
+                                    &dest_subdir,
+                                    req.allow_external_dylibs,
+                                    &mut static_budget,
+                                    &mut visited,
+                                    &mut ext_entries,
+                                    stub_cache,
+                                    stubify,
+                                )?;
+                                populated_ext_slots.insert(slot_idx);
+                                resolved_any = true;
+                                break;
+                            }
+                        } else {
+                            let tbd_name = format!("lib{}.tbd", lib.name);
+                            let dylib_name = format!("lib{}.dylib", lib.name);
+                            let a_name = format!("lib{}.a", lib.name);
+                            let tbd_path = dir.join(&tbd_name);
+                            let dylib_path = dir.join(&dylib_name);
+                            let a_path = dir.join(&a_name);
+                            if tbd_path.is_file() {
+                                if !req.allow_external_dylibs {
+                                    return Err(ExternalSysrootError::DisallowedDylibForProcMacro {
+                                        name: lib.name.clone(),
+                                    });
+                                }
+                                capture_darwin_tbd(
+                                    &tbd_path,
+                                    &tbd_name,
+                                    &dest_subdir,
+                                    &mut visited,
+                                    &mut ext_entries,
+                                )?;
+                                populated_ext_slots.insert(slot_idx);
+                                resolved_any = true;
+                                break;
+                            } else if dylib_path.is_file() {
+                                if !req.allow_external_dylibs {
+                                    return Err(ExternalSysrootError::DisallowedDylibForProcMacro {
+                                        name: lib.name.clone(),
+                                    });
+                                }
+                                capture_darwin_dylib(
+                                    &dylib_path,
+                                    &tbd_name,
+                                    &dest_subdir,
+                                    &mut visited,
+                                    &mut ext_entries,
+                                    stub_cache,
+                                    stubify,
+                                )?;
+                                populated_ext_slots.insert(slot_idx);
+                                resolved_any = true;
+                                break;
+                            } else if a_path.is_file() {
+                                capture_darwin_static_archive(
+                                    &a_path,
+                                    &a_name,
+                                    &dest_subdir,
+                                    &mut static_budget,
+                                    &mut visited,
+                                    &mut ext_entries,
+                                )?;
+                                populated_ext_slots.insert(slot_idx);
+                                resolved_any = true;
+                                break;
+                            }
+                        }
+                    }
+                    ExternalLibKind::AnyHint => {
+                        if lib.verbatim {
+                            let candidate = dir.join(&lib.name);
+                            if candidate.is_file() {
+                                capture_darwin_verbatim_file(
+                                    &candidate,
+                                    &lib.name,
+                                    &dest_subdir,
+                                    req.allow_external_dylibs,
+                                    &mut static_budget,
+                                    &mut visited,
+                                    &mut ext_entries,
+                                    stub_cache,
+                                    stubify,
+                                )?;
+                                populated_ext_slots.insert(slot_idx);
+                                resolved_any = true;
+                                break;
+                            }
+                        } else if req.allow_external_dylibs {
+                            let tbd_name = format!("lib{}.tbd", lib.name);
+                            let dylib_name = format!("lib{}.dylib", lib.name);
+                            let a_name = format!("lib{}.a", lib.name);
+                            let tbd_path = dir.join(&tbd_name);
+                            let dylib_path = dir.join(&dylib_name);
+                            let a_path = dir.join(&a_name);
+                            if tbd_path.is_file() {
+                                capture_darwin_tbd(
+                                    &tbd_path,
+                                    &tbd_name,
+                                    &dest_subdir,
+                                    &mut visited,
+                                    &mut ext_entries,
+                                )?;
+                                if a_path.is_file()
+                                    && can_capture_sibling_static_within_budget(
+                                        &a_path,
+                                        &static_budget,
+                                    )
+                                {
+                                    capture_darwin_static_archive(
+                                        &a_path,
+                                        &a_name,
+                                        &dest_subdir,
+                                        &mut static_budget,
+                                        &mut visited,
+                                        &mut ext_entries,
+                                    )?;
+                                }
+                                populated_ext_slots.insert(slot_idx);
+                                resolved_any = true;
+                                break;
+                            } else if dylib_path.is_file() {
+                                capture_darwin_dylib(
+                                    &dylib_path,
+                                    &tbd_name,
+                                    &dest_subdir,
+                                    &mut visited,
+                                    &mut ext_entries,
+                                    stub_cache,
+                                    stubify,
+                                )?;
+                                if a_path.is_file()
+                                    && can_capture_sibling_static_within_budget(
+                                        &a_path,
+                                        &static_budget,
+                                    )
+                                {
+                                    capture_darwin_static_archive(
+                                        &a_path,
+                                        &a_name,
+                                        &dest_subdir,
+                                        &mut static_budget,
+                                        &mut visited,
+                                        &mut ext_entries,
+                                    )?;
+                                }
+                                populated_ext_slots.insert(slot_idx);
+                                resolved_any = true;
+                                break;
+                            } else if a_path.is_file() {
+                                capture_darwin_static_archive(
+                                    &a_path,
+                                    &a_name,
+                                    &dest_subdir,
+                                    &mut static_budget,
+                                    &mut visited,
+                                    &mut ext_entries,
+                                )?;
+                                populated_ext_slots.insert(slot_idx);
+                                resolved_any = true;
+                                break;
+                            }
+                        } else {
+                            let tbd_path = dir.join(format!("lib{}.tbd", lib.name));
+                            let dylib_path = dir.join(format!("lib{}.dylib", lib.name));
+                            if tbd_path.is_file() || dylib_path.is_file() {
+                                saw_disallowed_dylib_for_hint = true;
+                            }
+                            let a_name = format!("lib{}.a", lib.name);
+                            let a_path = dir.join(&a_name);
+                            if a_path.is_file() {
+                                capture_darwin_static_archive(
+                                    &a_path,
+                                    &a_name,
+                                    &dest_subdir,
+                                    &mut static_budget,
+                                    &mut visited,
+                                    &mut ext_entries,
+                                )?;
+                                populated_ext_slots.insert(slot_idx);
+                                resolved_any = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !resolved_any {
+                if saw_disallowed_dylib_for_hint {
+                    return Err(ExternalSysrootError::DisallowedDylibForProcMacro {
+                        name: lib.name,
+                    });
+                }
+                if req.allow_external_dylibs
+                    && !lib.verbatim
+                    && lib.kind != ExternalLibKind::Static
+                {
+                    let sdk_lib_rel = format!("usr/lib/lib{}.tbd", lib.name);
+                    if sdk_entry_paths.contains(sdk_lib_rel.as_str()) {
+                        continue;
+                    }
+                }
+                return Err(ExternalSysrootError::UnresolvedLibrary { name: lib.name });
+            }
+        }
+
+        let ext_dirs: Vec<String> = populated_ext_slots
+            .into_iter()
+            .map(|idx| format!("ext/{idx}"))
+            .collect();
+        if ext_dirs.len() > MAX_SYSROOT_EXT_DIRS {
+            return Err(ExternalSysrootError::Other(format!(
+                "augmented sysroot ext_dirs count {} exceeds max {MAX_SYSROOT_EXT_DIRS}",
+                ext_dirs.len()
+            )));
+        }
+
+        let framework_dirs: Vec<String> = populated_fw_slots
+            .into_iter()
+            .map(|idx| format!("ext/frameworks/{idx}"))
+            .collect();
+        if framework_dirs.len() > MAX_SYSROOT_FRAMEWORK_DIRS {
+            return Err(ExternalSysrootError::Other(format!(
+                "augmented sysroot framework_dirs count {} exceeds max {MAX_SYSROOT_FRAMEWORK_DIRS}",
+                framework_dirs.len()
+            )));
+        }
+
+        let (ext_digest, ext_bytes, ext_byte_len) = if ext_entries.is_empty() {
+            (None, None, None)
+        } else {
+            let mut deduped = deduplicate_entries(ext_entries)
+                .map_err(|e| ExternalSysrootError::Other(e.to_string()))?;
+            let bytes = encode_tree_bundle(&mut deduped)
+                .map_err(|e| ExternalSysrootError::Other(e.to_string()))?;
+            let byte_len = bytes.len() as u64;
+            let digest = blake3::hash(&bytes).to_hex().to_string();
+            (Some(digest), Some(bytes), Some(byte_len))
+        };
+
+        let mut metadata = base.bundle.metadata.clone();
+        if let Some(min_ver) = req.min_macos_version {
+            validate_darwin_dotted_version(
+                "min_macos_version",
+                min_ver,
+                MIN_DARWIN_DEPLOYMENT_MAJOR,
+            )
+            .map_err(|e| ExternalSysrootError::Other(e.to_string()))?;
+            metadata.min_macos_version = Some(min_ver.to_string());
+        }
+        metadata.ext_dirs = ext_dirs;
+        metadata.framework_dirs = framework_dirs;
+        validate_sysroot_metadata(&metadata)
+            .map_err(|e| ExternalSysrootError::Other(e.to_string()))?;
+
+        let meta_bytes = serde_json::to_vec_pretty(&metadata)
+            .map_err(|e| ExternalSysrootError::Other(format!("serialize metadata: {e}")))?;
+        if meta_bytes.len() > MAX_SYSROOT_METADATA_BYTES {
+            return Err(ExternalSysrootError::Other(format!(
+                "serialized SysrootMetadata exceeds {MAX_SYSROOT_METADATA_BYTES} bytes"
+            )));
+        }
+        let meta_digest = blake3::hash(&meta_bytes).to_hex().to_string();
+
+        Ok(BaseSysrootBundle {
+            digest: base.bundle.digest.clone(),
+            bytes: base.bundle.bytes.clone(),
+            byte_len: base.bundle.byte_len,
+            metadata,
+            metadata_digest: Some(meta_digest),
+            metadata_bytes: Some(meta_bytes),
+            ext_digest,
+            ext_bytes,
+            ext_byte_len,
+        })
+    }
+
+    /// Scans an in-target `-L native=<dir>` directory on macOS for `.dylib` (converted via
+    /// `xcrun tapi stubify`) and `.tbd` files, returning `InTargetNativeEntry` items with `.tbd`
+    /// filenames and relative symlinks for `native/<idx>/`.
+    pub fn collect_in_target_native_dylib_entries_with_stubifier(
+        dir: &Path,
+        stub_cache: &mut ElfStubCache,
+        stubify: &TapiStubifyFn,
+    ) -> anyhow::Result<Vec<InTargetNativeEntry>> {
+        let read_dir = match fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("failed to read in-target native dir {}", dir.display())
+                });
+            }
+        };
+
+        let mut raw_entries: Vec<(String, PathBuf)> = Vec::new();
+        for entry_res in read_dir {
+            let dir_entry = entry_res.with_context(|| {
+                format!("failed reading directory entry in {}", dir.display())
+            })?;
+            let file_name_os = dir_entry.file_name();
+            let Some(name) = file_name_os.to_str() else {
+                let lossy = file_name_os.to_string_lossy();
+                if is_darwin_dylib_filename(&lossy) || lossy.ends_with(".tbd") {
+                    anyhow::bail!(
+                        "in-target native library {:?} in {} has non-UTF-8 filename",
+                        lossy,
+                        dir.display()
+                    );
+                }
+                continue;
+            };
+            raw_entries.push((name.to_string(), dir_entry.path()));
+        }
+        raw_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut by_filename: BTreeMap<String, InTargetNativeEntry> = BTreeMap::new();
+
+        // Pass 1: .tbd regular files always take precedence over same-stem .dylib entries.
+        for (name, path) in &raw_entries {
+            if !name.ends_with(".tbd") {
+                continue;
+            }
+            let sym_meta = fs::symlink_metadata(path)
+                .with_context(|| format!("failed to stat in-target entry {}", path.display()))?;
+            if sym_meta.file_type().is_dir() {
+                continue;
+            }
+            let meta = fs::metadata(path)
+                .with_context(|| format!("failed to stat in-target .tbd {}", path.display()))?;
+            if meta.is_dir() {
+                continue;
+            }
+            anyhow::ensure!(
+                meta.file_type().is_file(),
+                "in-target native library {} is not a regular file",
+                path.display()
+            );
+            validate_single_filename(name, "in-target .tbd")?;
+            let bytes = read_capped_tbd_file(path).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let digest = blake3::hash(&bytes).to_hex().to_string();
+            by_filename.insert(
+                name.clone(),
+                InTargetNativeEntry::StubBytes {
+                    filename: name.clone(),
+                    digest,
+                    bytes,
+                },
+            );
+        }
+
+        // Pass 2: .dylib files and symlinks.
+        for (name, path) in &raw_entries {
+            if !is_darwin_dylib_filename(name) {
+                continue;
+            }
+            let Some(tbd_name) = dylib_filename_to_tbd(name) else {
+                continue;
+            };
+            if by_filename.contains_key(&tbd_name) {
+                continue;
+            }
+            let sym_meta = fs::symlink_metadata(path)
+                .with_context(|| format!("failed to stat in-target entry {}", path.display()))?;
+            if sym_meta.file_type().is_dir() {
+                continue;
+            }
+            validate_single_filename(&tbd_name, "in-target .tbd")?;
+
+            if sym_meta.file_type().is_symlink() {
+                let raw_target = fs::read_link(path).with_context(|| {
+                    format!("failed to read symlink {}", path.display())
+                })?;
+                if !raw_target.is_absolute()
+                    && let Some(raw_str) = raw_target.to_str()
+                {
+                    let mut norm_target = raw_str;
+                    while let Some(rest) = norm_target.strip_prefix("./") {
+                        norm_target = rest;
+                    }
+                    if !norm_target.contains('/')
+                        && is_darwin_dylib_filename(norm_target)
+                        && let Some(target_tbd) = dylib_filename_to_tbd(norm_target)
+                    {
+                        let target_meta = fs::metadata(path).with_context(|| {
+                            format!("failed to stat symlink target {}", path.display())
+                        })?;
+                        if target_meta.is_dir() {
+                            continue;
+                        }
+                        anyhow::ensure!(
+                            target_meta.file_type().is_file(),
+                            "in-target native library {} does not point to a regular file",
+                            path.display()
+                        );
+                        validate_single_filename(&target_tbd, "in-target .tbd target")?;
+                        by_filename.insert(
+                            tbd_name.clone(),
+                            InTargetNativeEntry::Symlink {
+                                filename: tbd_name,
+                                target: target_tbd,
+                            },
+                        );
+                        continue;
+                    }
+                }
+            }
+
+            let meta = fs::metadata(path).with_context(|| {
+                format!("failed to stat in-target .dylib {}", path.display())
+            })?;
+            if meta.is_dir() {
+                continue;
+            }
+            anyhow::ensure!(
+                meta.file_type().is_file(),
+                "in-target native library {} is not a regular file",
+                path.display()
+            );
+            let canonical = fs::canonicalize(path).with_context(|| {
+                format!("failed to canonicalize in-target .dylib {}", path.display())
+            })?;
+            let canon_meta = fs::metadata(&canonical).with_context(|| {
+                format!("failed to stat canonical .dylib {}", canonical.display())
+            })?;
+            let bytes = stubify_or_get_tbd(&canonical, &canon_meta, stub_cache, stubify)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let digest = blake3::hash(&bytes).to_hex().to_string();
+            by_filename.insert(
+                tbd_name.clone(),
+                InTargetNativeEntry::StubBytes {
+                    filename: tbd_name,
+                    digest,
+                    bytes,
+                },
+            );
+        }
+
+        Ok(by_filename.into_values().collect())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn run_probe_stdout(program: &str, args: &[&str]) -> anyhow::Result<String> {
+        let out = Command::new(program)
+            .args(args)
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
+            .env_remove("SHARDC_AUTH_TOKEN")
+            .stdin(Stdio::null())
+            .output()
+            .with_context(|| format!("failed to execute `{program} {}`", args.join(" ")))?;
+        anyhow::ensure!(
+            out.status.success(),
+            "`{program} {}` failed with status {}",
+            args.join(" "),
+            out.status
+        );
+        let trimmed = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        anyhow::ensure!(
+            !trimmed.is_empty(),
+            "`{program} {}` produced empty stdout",
+            args.join(" ")
+        );
+        Ok(trimmed)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn build_macos_host_base_sysroot_with_data(
+        target_triple: &str,
+    ) -> anyhow::Result<BaseSysrootCacheData> {
+        anyhow::ensure!(
+            target_triple == "aarch64-apple-darwin",
+            "Darwin client virtual sysroot only supports aarch64-apple-darwin, got {target_triple:?}"
+        );
+        let sdk_path_str = run_probe_stdout("xcrun", &["--sdk", "macosx", "--show-sdk-path"])?;
+        let sdk_dir = PathBuf::from(&sdk_path_str);
+
+        let sdk_version = match fs::read(sdk_dir.join("SDKSettings.json")) {
+            Ok(bytes) => match parse_sdk_settings_version(&bytes) {
+                Ok(ver) => ver,
+                Err(_) => run_probe_stdout("xcrun", &["--sdk", "macosx", "--show-sdk-version"])?,
+            },
+            Err(_) => run_probe_stdout("xcrun", &["--sdk", "macosx", "--show-sdk-version"])?,
+        };
+
+        let min_macos_version = match run_probe_stdout("sw_vers", &["-productVersion"]) {
+            Ok(ver) => ver
+                .split('.')
+                .next()
+                .filter(|m| !m.is_empty() && m.bytes().all(|b| b.is_ascii_digit()))
+                .map(|m| format!("{m}.0"))
+                .unwrap_or_else(|| sdk_version.clone()),
+            Err(_) => sdk_version.clone(),
+        };
+
+        build_darwin_base_sysroot_from_sdk_dir(
+            &sdk_dir,
+            &sdk_version,
+            &min_macos_version,
+            target_triple,
+        )
     }
 }
 
@@ -2190,25 +3878,24 @@ mod tests {
         assert!(build_client_base_sysroot("x86_64/unknown-linux-gnu").is_err());
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn linux_validates_static_archives_and_filenames() {
+    fn validates_static_archives_and_filenames() {
         assert!(
-            linux::validate_static_archive(b"!<thin>\n/bad/path\n", Path::new("libthin.a")).is_err()
+            validate_static_archive(b"!<thin>\n/bad/path\n", Path::new("libthin.a")).is_err()
         );
-        assert!(linux::validate_static_archive(b"not-an-archive", Path::new("libbad.a")).is_err());
-        assert!(linux::validate_static_archive(b"!<arch>\n", Path::new("libgood.a")).is_ok());
+        assert!(validate_static_archive(b"not-an-archive", Path::new("libbad.a")).is_err());
+        assert!(validate_static_archive(b"!<arch>\n", Path::new("libgood.a")).is_ok());
 
         for bad in ["", ".", "..", "a/b", "a\0b", "bad\"name.so", "bad\nname.so", "bad\x1b.so"] {
             assert!(
-                linux::validate_single_filename(bad, "soname").is_err(),
+                validate_single_filename(bad, "soname").is_err(),
                 "expected rejection for {bad:?}"
             );
         }
-        assert!(linux::validate_single_filename("libc.so.6", "soname").is_ok());
+        assert!(validate_single_filename("libc.so.6", "soname").is_ok());
     }
 
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[cfg(unix)]
     fn make_dirs_writable_top_down(root: &Path) {
         use std::os::unix::fs::PermissionsExt;
         if !root.exists() {
@@ -2587,10 +4274,12 @@ int m6d2_add(int a, int b) {
 
         let req = AugmentedSysrootRequest {
             external_search_dirs: &ext_dirs_slice,
+            external_framework_search_dirs: &[],
             in_target_native_dirs: &[],
             libs: &libs,
             allow_external_dylibs: true,
             max_external_static_bytes: 64 * 1024 * 1024,
+            min_macos_version: None,
         };
         let aug_a = build_augmented_sysroot(&base, &req, &mut stub_cache)
             .expect("build_augmented_sysroot A");
@@ -2727,6 +4416,7 @@ int main(void) {
             &base,
             &AugmentedSysrootRequest {
                 external_search_dirs: &ext_dirs_slice,
+                external_framework_search_dirs: &[],
                 in_target_native_dirs: &[],
                 libs: &[ExternalLibRequest {
                     kind: ExternalLibKind::Dylib,
@@ -2735,6 +4425,7 @@ int main(void) {
                 }],
                 allow_external_dylibs: false,
                 max_external_static_bytes: 64 * 1024 * 1024,
+                min_macos_version: None,
             },
             &mut stub_cache,
         )
@@ -2748,6 +4439,7 @@ int main(void) {
             &base,
             &AugmentedSysrootRequest {
                 external_search_dirs: &ext_dirs_slice,
+                external_framework_search_dirs: &[],
                 in_target_native_dirs: &[],
                 libs: &[ExternalLibRequest {
                     kind: ExternalLibKind::AnyHint,
@@ -2756,6 +4448,7 @@ int main(void) {
                 }],
                 allow_external_dylibs: false,
                 max_external_static_bytes: 64 * 1024 * 1024,
+                min_macos_version: None,
             },
             &mut stub_cache,
         )
@@ -2769,6 +4462,7 @@ int main(void) {
             &base,
             &AugmentedSysrootRequest {
                 external_search_dirs: &ext_dirs_slice,
+                external_framework_search_dirs: &[],
                 in_target_native_dirs: &[],
                 libs: &[ExternalLibRequest {
                     kind: ExternalLibKind::Static,
@@ -2777,6 +4471,7 @@ int main(void) {
                 }],
                 allow_external_dylibs: false,
                 max_external_static_bytes: 64 * 1024 * 1024,
+                min_macos_version: None,
             },
             &mut stub_cache,
         )
@@ -2788,6 +4483,7 @@ int main(void) {
             &base,
             &AugmentedSysrootRequest {
                 external_search_dirs: &ext_dirs_slice,
+                external_framework_search_dirs: &[],
                 in_target_native_dirs: &[],
                 libs: &[ExternalLibRequest {
                     kind: ExternalLibKind::Static,
@@ -2796,6 +4492,7 @@ int main(void) {
                 }],
                 allow_external_dylibs: true,
                 max_external_static_bytes: 1,
+                min_macos_version: None,
             },
             &mut stub_cache,
         )
@@ -2810,6 +4507,7 @@ int main(void) {
             &base,
             &AugmentedSysrootRequest {
                 external_search_dirs: std::slice::from_ref(&ext_dir_2),
+                external_framework_search_dirs: &[],
                 in_target_native_dirs: &[],
                 libs: &[ExternalLibRequest {
                     kind: ExternalLibKind::AnyHint,
@@ -2818,6 +4516,7 @@ int main(void) {
                 }],
                 allow_external_dylibs: true,
                 max_external_static_bytes: 1,
+                min_macos_version: None,
             },
             &mut stub_cache,
         )
@@ -2829,6 +4528,7 @@ int main(void) {
             &base,
             &AugmentedSysrootRequest {
                 external_search_dirs: &ext_dirs_slice,
+                external_framework_search_dirs: &[],
                 in_target_native_dirs: &[],
                 libs: &[ExternalLibRequest {
                     kind: ExternalLibKind::Static,
@@ -2837,6 +4537,7 @@ int main(void) {
                 }],
                 allow_external_dylibs: true,
                 max_external_static_bytes: 64 * 1024 * 1024,
+                min_macos_version: None,
             },
             &mut stub_cache,
         )
@@ -2852,6 +4553,7 @@ int main(void) {
             &base,
             &AugmentedSysrootRequest {
                 external_search_dirs: &ext_dirs_slice,
+                external_framework_search_dirs: &[],
                 in_target_native_dirs: std::slice::from_ref(&in_target_dir),
                 libs: &[ExternalLibRequest {
                     kind: ExternalLibKind::Static,
@@ -2860,6 +4562,7 @@ int main(void) {
                 }],
                 allow_external_dylibs: true,
                 max_external_static_bytes: 64 * 1024 * 1024,
+                min_macos_version: None,
             },
             &mut stub_cache,
         )
@@ -2932,10 +4635,12 @@ int main(void) {
                 &base,
                 &AugmentedSysrootRequest {
                     external_search_dirs: &cc_plus_ext,
+                    external_framework_search_dirs: &[],
                     in_target_native_dirs: &[],
                     libs: &runtime_libs,
                     allow_external_dylibs: allow_dylibs,
                     max_external_static_bytes: 64 * 1024 * 1024,
+                    min_macos_version: None,
                 },
                 &mut stub_cache,
             )
@@ -2951,6 +4656,7 @@ int main(void) {
             &base,
             &AugmentedSysrootRequest {
                 external_search_dirs: &ext_dirs_slice,
+                external_framework_search_dirs: &[],
                 in_target_native_dirs: std::slice::from_ref(&in_target_dir),
                 libs: &[ExternalLibRequest {
                     kind: ExternalLibKind::AnyHint,
@@ -2959,6 +4665,7 @@ int main(void) {
                 }],
                 allow_external_dylibs: true,
                 max_external_static_bytes: 64 * 1024 * 1024,
+                min_macos_version: None,
             },
             &mut stub_cache,
         )
@@ -2975,6 +4682,7 @@ int main(void) {
                 &base,
                 &AugmentedSysrootRequest {
                     external_search_dirs: &ext_dirs_slice,
+                    external_framework_search_dirs: &[],
                     in_target_native_dirs: &[],
                     libs: &[ExternalLibRequest {
                         kind: ExternalLibKind::Framework,
@@ -2983,6 +4691,7 @@ int main(void) {
                     }],
                     allow_external_dylibs: true,
                     max_external_static_bytes: 64 * 1024 * 1024,
+                    min_macos_version: None,
                 },
                 &mut stub_cache,
             )
@@ -3165,5 +4874,545 @@ int main(void) {
             "x86_64-apple-darwin"
         )
         .is_err());
+    }
+
+    #[test]
+    fn darwin_sdk_extractor_packs_tbd_only_normalizes_symlinks_prunes_dangling_and_traverses_private_frameworks()
+    {
+        let tempdir = TempDir::new().unwrap();
+        let sdk_dir = tempdir.path().join("MacOSX.sdk");
+
+        fs::create_dir_all(sdk_dir.join("usr/lib")).unwrap();
+        fs::create_dir_all(sdk_dir.join("usr/include")).unwrap();
+        fs::write(
+            sdk_dir.join("usr/lib/libSystem.tbd"),
+            b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\n...\n",
+        )
+        .unwrap();
+        symlink("./libSystem.tbd", sdk_dir.join("usr/lib/libc.tbd")).unwrap();
+        // Excluded header & binary files.
+        fs::write(sdk_dir.join("usr/include/stdio.h"), b"int printf(const char *, ...);\n")
+            .unwrap();
+        fs::write(sdk_dir.join("usr/lib/libSystem.B.dylib"), b"\xcf\xfa\xed\xfe").unwrap();
+
+        let cf_dir = sdk_dir.join("System/Library/Frameworks/CoreFoundation.framework");
+        fs::create_dir_all(cf_dir.join("Versions/A/Headers")).unwrap();
+        fs::write(
+            cf_dir.join("Versions/A/Headers/CFBase.h"),
+            b"// excluded header\n",
+        )
+        .unwrap();
+        fs::write(
+            cf_dir.join("Versions/A/CoreFoundation.tbd"),
+            br#"--- !tapi-tbd
+tbd-version:     4
+targets:         [ x86_64-macos, arm64-macos ]
+install-name:    '/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation'
+reexported-libraries:
+  - targets: [ arm64-macos ]
+    libraries: [ '/usr/lib/libobjc.A.dylib',
+                 '/System/Library/PrivateFrameworks/CoreServicesInternal.framework/Versions/A/CoreServicesInternal' ]
+...
+"#,
+        )
+        .unwrap();
+        symlink("A", cf_dir.join("Versions/Current")).unwrap();
+        symlink(
+            "Versions/Current/CoreFoundation.tbd",
+            cf_dir.join("CoreFoundation.tbd"),
+        )
+        .unwrap();
+        // Dangling in the .tbd-only virtual tree (Headers are excluded).
+        symlink("Versions/Current/Headers", cf_dir.join("Headers")).unwrap();
+
+        let csi_dir = sdk_dir.join("System/Library/PrivateFrameworks/CoreServicesInternal.framework");
+        fs::create_dir_all(csi_dir.join("Versions/A")).unwrap();
+        fs::write(
+            csi_dir.join("Versions/A/CoreServicesInternal.tbd"),
+            b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: '/System/Library/PrivateFrameworks/CoreServicesInternal.framework/Versions/A/CoreServicesInternal'\n...\n",
+        )
+        .unwrap();
+
+        let unused_dir = sdk_dir.join("System/Library/PrivateFrameworks/Unused.framework");
+        fs::create_dir_all(&unused_dir).unwrap();
+        fs::write(
+            unused_dir.join("Unused.tbd"),
+            b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: '/System/Library/PrivateFrameworks/Unused.framework/Unused'\n...\n",
+        )
+        .unwrap();
+
+        let data_a = darwin::build_darwin_base_sysroot_from_sdk_dir(
+            &sdk_dir,
+            "14.5",
+            "13.0",
+            "aarch64-apple-darwin",
+        )
+        .expect("build Darwin base sysroot A");
+        let data_b = darwin::build_darwin_base_sysroot_from_sdk_dir(
+            &sdk_dir,
+            "14.5",
+            "13.0",
+            "aarch64-apple-darwin",
+        )
+        .expect("build Darwin base sysroot B");
+
+        assert_eq!(data_a.bundle.digest, data_b.bundle.digest);
+        assert_eq!(data_a.bundle.bytes, data_b.bundle.bytes);
+        assert_eq!(data_a.bundle.byte_len, data_a.bundle.bytes.len() as u64);
+        assert_eq!(data_a.bundle.metadata_digest, data_b.bundle.metadata_digest);
+        assert_eq!(data_a.bundle.metadata_bytes, data_b.bundle.metadata_bytes);
+        assert!(data_a.bundle.metadata_digest.is_some());
+        assert!(data_a.bundle.ext_digest.is_none());
+        assert_eq!(data_a.bundle.metadata.flavor, SysrootFlavor::Darwin);
+        assert_eq!(data_a.bundle.metadata.sdk_version.as_deref(), Some("14.5"));
+        assert_eq!(
+            data_a.bundle.metadata.min_macos_version.as_deref(),
+            Some("13.0")
+        );
+        assert_eq!(data_a.bundle.metadata.arch.as_deref(), Some("arm64"));
+
+        let decoded = crate::tree_bundle::decode_tree_bundle(
+            &data_a.bundle.bytes,
+            crate::tree_bundle::MAX_TREE_BUNDLE_EXTRACT_BYTES,
+        )
+        .expect("decode Darwin sdk bundle");
+
+        let paths: Vec<&str> = decoded.iter().map(|e| e.rel_path.as_str()).collect();
+        assert!(paths.contains(&"usr/lib/libSystem.tbd"));
+        assert!(paths.contains(&"usr/lib/libc.tbd"));
+        assert!(paths.contains(
+            &"System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation.tbd"
+        ));
+        assert!(
+            paths.contains(&"System/Library/Frameworks/CoreFoundation.framework/Versions/Current")
+        );
+        assert!(
+            paths.contains(&"System/Library/Frameworks/CoreFoundation.framework/CoreFoundation.tbd")
+        );
+        assert!(paths.contains(
+            &"System/Library/PrivateFrameworks/CoreServicesInternal.framework/Versions/A/CoreServicesInternal.tbd"
+        ));
+        assert!(!paths.iter().any(|p| p.ends_with(".h") || p.ends_with(".dylib")));
+        assert!(!paths.iter().any(|p| p.contains("Headers")));
+        assert!(!paths.iter().any(|p| p.contains("Unused.framework")));
+
+        // Verify normalized symlink target for usr/lib/libc.tbd -> libSystem.tbd.
+        let libc_entry = decoded.iter().find(|e| e.rel_path == "usr/lib/libc.tbd").unwrap();
+        assert_eq!(
+            libc_entry.kind,
+            crate::tree_bundle::TreeEntryKind::Symlink {
+                target: "libSystem.tbd".to_string()
+            }
+        );
+
+        let unpacked_sdk = tempdir.path().join("sysroot/sdk");
+        struct RestoreWritableGuard(std::path::PathBuf);
+        impl Drop for RestoreWritableGuard {
+            fn drop(&mut self) {
+                make_dirs_writable_top_down(&self.0);
+            }
+        }
+        let _restore_guard = RestoreWritableGuard(unpacked_sdk.clone());
+        crate::tree_bundle::unpack_to_readonly_dir(
+            &data_a.bundle.bytes,
+            &unpacked_sdk,
+            crate::tree_bundle::MAX_TREE_BUNDLE_EXTRACT_BYTES,
+        )
+        .expect("unpack Darwin sdk bundle");
+
+        assert!(
+            unpacked_sdk
+                .join("System/Library/Frameworks/CoreFoundation.framework/CoreFoundation.tbd")
+                .exists()
+        );
+        assert!(
+            !unpacked_sdk
+                .join("System/Library/Frameworks/CoreFoundation.framework/Headers")
+                .exists()
+        );
+        assert!(
+            !unpacked_sdk
+                .join("System/Library/PrivateFrameworks/Unused.framework")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn darwin_sdk_extractor_enforces_macos_13_sdk_floor_and_tbd_v5_reexports() {
+        let tempdir = TempDir::new().unwrap();
+        let sdk_dir = tempdir.path().join("MacOSX.sdk");
+
+        fs::create_dir_all(sdk_dir.join("usr/lib")).unwrap();
+        fs::write(
+            sdk_dir.join("usr/lib/libSystem.tbd"),
+            b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\n...\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            darwin::parse_sdk_settings_version(br#"{"Version":"14.5","CanonicalName":"macosx14.5"}"#)
+                .unwrap(),
+            "14.5"
+        );
+        assert!(darwin::parse_sdk_settings_version(br#"{"CanonicalName":"macosx"}"#).is_err());
+
+        // macOS 12 SDK below floor -> Err.
+        assert!(
+            darwin::build_darwin_base_sysroot_from_sdk_dir(
+                &sdk_dir,
+                "12.3",
+                "11.0",
+                "aarch64-apple-darwin",
+            )
+            .is_err()
+        );
+
+        // .tbd v5 JSON reexported_libraries + symlinked PrivateFramework.
+        let fw_dir = sdk_dir.join("System/Library/Frameworks/AppKit.framework/Versions/A");
+        fs::create_dir_all(&fw_dir).unwrap();
+        fs::write(
+            fw_dir.join("AppKit.tbd"),
+            br#"{
+  "tapi_tbd_version": 5,
+  "main_library": {
+    "reexported_libraries": [
+      {
+        "targets": ["arm64-macos"],
+        "names": [
+          "/System/Library/PrivateFrameworks/Alias.framework/Versions/A/Alias"
+        ]
+      }
+    ]
+  }
+}"#,
+        )
+        .unwrap();
+        let pf_dir = sdk_dir.join("System/Library/PrivateFrameworks");
+        fs::create_dir_all(pf_dir.join("Real.framework/Versions/A")).unwrap();
+        fs::write(
+            pf_dir.join("Real.framework/Versions/A/Real.tbd"),
+            b"{\"tapi_tbd_version\": 5}\n",
+        )
+        .unwrap();
+        symlink("Real.framework", pf_dir.join("Alias.framework")).unwrap();
+
+        let data = darwin::build_darwin_base_sysroot_from_sdk_dir(
+            &sdk_dir,
+            "14.5",
+            "11.0",
+            "aarch64-apple-darwin",
+        )
+        .expect("SDK 14.5 with min_macos_version 11.0 must succeed");
+
+        let decoded = crate::tree_bundle::decode_tree_bundle(
+            &data.bundle.bytes,
+            crate::tree_bundle::MAX_TREE_BUNDLE_EXTRACT_BYTES,
+        )
+        .unwrap();
+        let paths: Vec<&str> = decoded.iter().map(|e| e.rel_path.as_str()).collect();
+        assert!(paths.contains(&"System/Library/PrivateFrameworks/Alias.framework"));
+        assert!(
+            paths.contains(&"System/Library/PrivateFrameworks/Real.framework/Versions/A/Real.tbd")
+        );
+    }
+
+    #[test]
+    fn darwin_augmented_sysroot_resolves_ext_dylib_tbd_static_cap_frameworks_and_sdk_fallback() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tempdir = TempDir::new().unwrap();
+        let sdk_dir = tempdir.path().join("MacOSX.sdk");
+        fs::create_dir_all(sdk_dir.join("usr/lib")).unwrap();
+        fs::write(
+            sdk_dir.join("usr/lib/libSystem.tbd"),
+            b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\n...\n",
+        )
+        .unwrap();
+        fs::write(
+            sdk_dir.join("usr/lib/libz.tbd"),
+            b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: '/usr/lib/libz.1.dylib'\n...\n",
+        )
+        .unwrap();
+        let cf_dir = sdk_dir.join("System/Library/Frameworks/CoreFoundation.framework");
+        fs::create_dir_all(cf_dir.join("Versions/A")).unwrap();
+        fs::write(
+            cf_dir.join("Versions/A/CoreFoundation.tbd"),
+            b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: '/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation'\n...\n",
+        )
+        .unwrap();
+        symlink("A", cf_dir.join("Versions/Current")).unwrap();
+        symlink(
+            "Versions/Current/CoreFoundation.tbd",
+            cf_dir.join("CoreFoundation.tbd"),
+        )
+        .unwrap();
+
+        let base = darwin::build_darwin_base_sysroot_from_sdk_dir(
+            &sdk_dir,
+            "14.5",
+            "13.0",
+            "aarch64-apple-darwin",
+        )
+        .unwrap();
+
+        let stubify_calls = Arc::new(AtomicUsize::new(0));
+        let stubify_calls_ref = Arc::clone(&stubify_calls);
+        let fake_stubify = move |p: &Path| -> Result<Vec<u8>, String> {
+            stubify_calls_ref.fetch_add(1, Ordering::SeqCst);
+            Ok(format!(
+                "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: '{}'\n...\n",
+                p.file_name().unwrap_or_default().to_string_lossy()
+            )
+            .into_bytes())
+        };
+        let mut stub_cache = ElfStubCache::new();
+
+        // 1. SDK-provided -l z and -l framework=CoreFoundation succeed without creating sysroot/ext.
+        let sdk_only = darwin::build_augmented_sysroot_darwin_with_stubifier(
+            &base,
+            &AugmentedSysrootRequest {
+                external_search_dirs: &[],
+                external_framework_search_dirs: &[],
+                in_target_native_dirs: &[],
+                libs: &[
+                    ExternalLibRequest {
+                        kind: ExternalLibKind::Dylib,
+                        name: "z".to_string(),
+                        verbatim: false,
+                    },
+                    ExternalLibRequest {
+                        kind: ExternalLibKind::Framework,
+                        name: "CoreFoundation".to_string(),
+                        verbatim: false,
+                    },
+                ],
+                allow_external_dylibs: true,
+                max_external_static_bytes: 1024 * 1024,
+                min_macos_version: Some("14.0"),
+            },
+            &mut stub_cache,
+            &fake_stubify,
+        )
+        .expect("SDK-provided lib and framework succeed");
+        assert_eq!(sdk_only.digest, base.bundle.digest);
+        assert!(sdk_only.ext_digest.is_none());
+        assert!(sdk_only.ext_bytes.is_none());
+        assert!(sdk_only.ext_byte_len.is_none());
+        assert_eq!(sdk_only.metadata.min_macos_version.as_deref(), Some("14.0"));
+        assert_ne!(sdk_only.metadata_digest, base.bundle.metadata_digest);
+
+        // 2. External .dylib + .tbd + .a + external framework.
+        let ext_dir_0 = tempdir.path().join("ext0");
+        let ext_dir_1 = tempdir.path().join("ext1");
+        let fw_dir_0 = tempdir.path().join("fw0");
+        fs::create_dir_all(&ext_dir_0).unwrap();
+        fs::create_dir_all(&ext_dir_1).unwrap();
+        fs::create_dir_all(fw_dir_0.join("MyExt.framework")).unwrap();
+
+        fs::write(ext_dir_0.join("libdyn.dylib"), b"\xcf\xfa\xed\xfe").unwrap();
+        fs::write(ext_dir_1.join("libstat.a"), b"!<arch>\n0123456789abcdef").unwrap();
+        fs::write(ext_dir_1.join("libthin.a"), b"!<thin>\n/bad/path\n").unwrap();
+        fs::write(
+            fw_dir_0.join("MyExt.framework/MyExt.tbd"),
+            b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: '@rpath/MyExt.framework/MyExt'\n...\n",
+        )
+        .unwrap();
+
+        let ext_dirs = [ext_dir_0.clone(), ext_dir_1.clone()];
+        let fw_dirs = [fw_dir_0.clone()];
+        let ext_req = AugmentedSysrootRequest {
+            external_search_dirs: &ext_dirs,
+            external_framework_search_dirs: &fw_dirs,
+            in_target_native_dirs: &[],
+            libs: &[
+                ExternalLibRequest {
+                    kind: ExternalLibKind::Dylib,
+                    name: "dyn".to_string(),
+                    verbatim: false,
+                },
+                ExternalLibRequest {
+                    kind: ExternalLibKind::Static,
+                    name: "stat".to_string(),
+                    verbatim: false,
+                },
+                ExternalLibRequest {
+                    kind: ExternalLibKind::Framework,
+                    name: "MyExt".to_string(),
+                    verbatim: false,
+                },
+            ],
+            allow_external_dylibs: true,
+            max_external_static_bytes: 1024 * 1024,
+            min_macos_version: None,
+        };
+        let aug_a = darwin::build_augmented_sysroot_darwin_with_stubifier(
+            &base,
+            &ext_req,
+            &mut stub_cache,
+            &fake_stubify,
+        )
+        .expect("build Darwin augmented sysroot A");
+        let aug_b = darwin::build_augmented_sysroot_darwin_with_stubifier(
+            &base,
+            &ext_req,
+            &mut stub_cache,
+            &fake_stubify,
+        )
+        .expect("build Darwin augmented sysroot B");
+
+        assert_eq!(stubify_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(aug_a.digest, base.bundle.digest);
+        assert_eq!(aug_a.ext_digest, aug_b.ext_digest);
+        assert_eq!(aug_a.metadata.ext_dirs, vec!["ext/0", "ext/1"]);
+        assert_eq!(aug_a.metadata.framework_dirs, vec!["ext/frameworks/0"]);
+
+        let ext_entries = crate::tree_bundle::decode_tree_bundle(
+            aug_a.ext_bytes.as_ref().unwrap(),
+            crate::tree_bundle::MAX_TREE_BUNDLE_EXTRACT_BYTES,
+        )
+        .unwrap();
+        let ext_paths: Vec<&str> = ext_entries.iter().map(|e| e.rel_path.as_str()).collect();
+        assert!(ext_paths.contains(&"0/libdyn.tbd"));
+        assert!(ext_paths.contains(&"1/libstat.a"));
+        assert!(ext_paths.contains(&"frameworks/0/MyExt.framework/MyExt.tbd"));
+
+        // 3. Static cap exceeded, thin archive rejected, stubifier failure -> InvalidLibrary.
+        let cap_err = darwin::build_augmented_sysroot_darwin_with_stubifier(
+            &base,
+            &AugmentedSysrootRequest {
+                external_search_dirs: &ext_dirs,
+                external_framework_search_dirs: &[],
+                in_target_native_dirs: &[],
+                libs: &[ExternalLibRequest {
+                    kind: ExternalLibKind::Static,
+                    name: "stat".to_string(),
+                    verbatim: false,
+                }],
+                allow_external_dylibs: true,
+                max_external_static_bytes: 1,
+                min_macos_version: None,
+            },
+            &mut stub_cache,
+            &fake_stubify,
+        )
+        .unwrap_err();
+        assert!(matches!(cap_err, ExternalSysrootError::StaticCapExceeded { .. }));
+
+        let thin_err = darwin::build_augmented_sysroot_darwin_with_stubifier(
+            &base,
+            &AugmentedSysrootRequest {
+                external_search_dirs: &ext_dirs,
+                external_framework_search_dirs: &[],
+                in_target_native_dirs: &[],
+                libs: &[ExternalLibRequest {
+                    kind: ExternalLibKind::Static,
+                    name: "thin".to_string(),
+                    verbatim: false,
+                }],
+                allow_external_dylibs: true,
+                max_external_static_bytes: 1024 * 1024,
+                min_macos_version: None,
+            },
+            &mut stub_cache,
+            &fake_stubify,
+        )
+        .unwrap_err();
+        assert!(matches!(thin_err, ExternalSysrootError::InvalidLibrary { .. }));
+
+        fs::write(ext_dir_0.join("libbad.dylib"), b"universal-fat").unwrap();
+        let failing_stubify = |_p: &Path| -> Result<Vec<u8>, String> {
+            Err("unsupported universal dylib".to_string())
+        };
+        let stub_err = darwin::build_augmented_sysroot_darwin_with_stubifier(
+            &base,
+            &AugmentedSysrootRequest {
+                external_search_dirs: &ext_dirs,
+                external_framework_search_dirs: &[],
+                in_target_native_dirs: &[],
+                libs: &[ExternalLibRequest {
+                    kind: ExternalLibKind::Dylib,
+                    name: "bad".to_string(),
+                    verbatim: false,
+                }],
+                allow_external_dylibs: true,
+                max_external_static_bytes: 1024 * 1024,
+                min_macos_version: None,
+            },
+            &mut stub_cache,
+            &failing_stubify,
+        )
+        .unwrap_err();
+        assert!(matches!(stub_err, ExternalSysrootError::InvalidLibrary { .. }));
+    }
+
+    #[test]
+    fn darwin_in_target_native_dylib_collector_stubifies_dylibs_and_maps_symlinks() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        assert!(darwin::is_darwin_dylib_filename("libfoo.dylib"));
+        assert!(darwin::is_darwin_dylib_filename("libfoo.1.dylib"));
+        assert!(darwin::is_darwin_dylib_filename("libfoo.1.2.3.dylib"));
+        assert!(!darwin::is_darwin_dylib_filename(".dylib"));
+        assert!(!darwin::is_darwin_dylib_filename("libfoo.dylib.dSYM"));
+        assert_eq!(
+            darwin::dylib_filename_to_tbd("libfoo.1.dylib").as_deref(),
+            Some("libfoo.1.tbd")
+        );
+        assert_eq!(darwin::dylib_filename_to_tbd(".dylib"), None);
+
+        let tempdir = TempDir::new().unwrap();
+        let native_dir = tempdir.path().join("native");
+        fs::create_dir_all(&native_dir).unwrap();
+
+        fs::write(native_dir.join("libfoo.1.dylib"), b"\xcf\xfa\xed\xfe").unwrap();
+        symlink("./libfoo.1.dylib", native_dir.join("libfoo.dylib")).unwrap();
+        fs::write(
+            native_dir.join("libbar.tbd"),
+            b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: '@rpath/libbar.dylib'\n...\n",
+        )
+        .unwrap();
+        fs::write(native_dir.join("libignored.a"), b"!<arch>\n").unwrap();
+        fs::create_dir_all(native_dir.join("libfoo.dylib.dSYM")).unwrap();
+
+        let stubify_calls = Arc::new(AtomicUsize::new(0));
+        let stubify_calls_ref = Arc::clone(&stubify_calls);
+        let fake_stubify = move |_p: &Path| -> Result<Vec<u8>, String> {
+            stubify_calls_ref.fetch_add(1, Ordering::SeqCst);
+            Ok(b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: '@rpath/libfoo.1.dylib'\n...\n".to_vec())
+        };
+        let mut stub_cache = ElfStubCache::new();
+
+        let entries = darwin::collect_in_target_native_dylib_entries_with_stubifier(
+            &native_dir,
+            &mut stub_cache,
+            &fake_stubify,
+        )
+        .expect("collect Darwin in-target entries");
+        assert_eq!(entries.len(), 3);
+        assert!(matches!(
+            &entries[0],
+            InTargetNativeEntry::StubBytes { filename, .. } if filename == "libbar.tbd"
+        ));
+        assert!(matches!(
+            &entries[1],
+            InTargetNativeEntry::StubBytes { filename, .. } if filename == "libfoo.1.tbd"
+        ));
+        assert!(matches!(
+            &entries[2],
+            InTargetNativeEntry::Symlink { filename, target }
+                if filename == "libfoo.tbd" && target == "libfoo.1.tbd"
+        ));
+
+        // Second call hits tbd_stubs cache.
+        let entries_2 = darwin::collect_in_target_native_dylib_entries_with_stubifier(
+            &native_dir,
+            &mut stub_cache,
+            &fake_stubify,
+        )
+        .unwrap();
+        assert_eq!(entries_2, entries);
+        assert_eq!(stubify_calls.load(Ordering::SeqCst), 1);
     }
 }
