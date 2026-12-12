@@ -17,8 +17,9 @@ use tonic::{Request, Response, Status, Streaming};
 use crate::action_cache::{LEGACY_NAMESPACE, PUBLIC_NAMESPACE};
 use crate::action_key::{
     BitcodeShardingAnalysis, analyze_bitcode_sharding, analyze_cgu_sharding,
-    compute_bitcode_sharded_action_key, compute_sharded_action_key, request_is_linked_binary,
-    request_is_proc_macro, should_allow_overlapped_upload, should_skip_action_cache,
+    compute_bitcode_sharded_action_key, compute_remote_c_action_key, compute_sharded_action_key,
+    request_is_linked_binary, request_is_proc_macro, should_allow_overlapped_upload,
+    should_skip_action_cache,
 };
 use crate::cas::{
     CasBlobKey, CasError, CasStore, CasWriter, HotChunkCache, PinGuard, ZSTD_LEVEL_DEFAULT,
@@ -33,9 +34,10 @@ use crate::coordinator::auth::{
 };
 use crate::coordinator::prewarm::extract_prewarm_spec_from_request;
 use crate::coordinator::state::{
-    AssignDecision, AssignedJob, AssignedShard, CAS_PIN_GRACE, ClientShardsAssignment,
-    CoordinatorState, DispatchAccess, JobEvent, LiveReadStep, LiveUploadEntry, LiveUploadRegistry,
-    LiveUploadTerminal, QueueWaiterGuard, SessionLeaseError, ShardedAssignment, WorkerDigestLease,
+    AssignCJobOutcome, AssignDecision, AssignedCJob, AssignedJob, AssignedShard, CAS_PIN_GRACE,
+    ClientShardsAssignment, CoordinatorState, DispatchAccess, JobEvent, LiveReadStep,
+    LiveUploadEntry, LiveUploadRegistry, LiveUploadTerminal, QueueWaiterGuard, SessionLeaseError,
+    ShardedAssignment, WorkerDigestLease,
 };
 use crate::coordinator::usage::UsageCounters;
 use crate::proto::admin_service_server::{AdminService, AdminServiceServer};
@@ -49,29 +51,26 @@ use crate::proto::prewarm_service_server::{PrewarmService, PrewarmServiceServer}
 use crate::proto::usage_service_server::{UsageService, UsageServiceServer};
 use crate::proto::worker_service_server::{WorkerService, WorkerServiceServer};
 use crate::proto::{
-    ActionResult, AssignJob, BatchDownloadBlobEvent, BatchDownloadBlobsRequest,
+    ActionResult, AssignCJob, AssignJob, BatchDownloadBlobEvent, BatchDownloadBlobsRequest,
     BatchUploadBlobsResponse, BitcodeCguResult, BitcodeCguTask, BitcodeShardSpec, BlobChunk,
     BuildSourceProto, BuildStatusProto, CHUNK_SIZE_BYTES, CObjectResult, ClusterStatus,
-    CoordinatorToWorker,
-    CratesIoHint, CreateTokenRequest, CreateTokenResponse, DeliverShardObjects, DirectBlobHint,
-    DownloadBlobRequest, ExecuteCRequest, ExecuteCResponse, ExecuteEvent, ExecuteRequest,
-    ExecuteShardsEvent, ExecuteShardsRequest,
-    FindMissingBlobsRequest, FindMissingBlobsResponse, GetActionResultRequest,
-    GetActionResultResponse, GetBuildRequest, GetBuildResponse, GetCObjectResultRequest,
-    GetCObjectResultResponse, GetClusterStatusRequest, GetPrewarmStatsRequest,
-    GetPrewarmStatsResponse, GetUsageRequest, GetUsageResponse, GlibcVersion,
-    HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, HeartbeatAck, InlineBlob, InputFile,
-    InputKind, InstallToolchain, JobSlotsGrant, LeasePrewarmSpecsRequest,
-    LeasePrewarmSpecsResponse,
-    LinkFallbackEvent, LinkMode, ListBuildsRequest, ListBuildsResponse, ListTokensRequest,
-    ListTokensResponse, MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_FILE_BYTES,
-    MAX_INLINE_OUTPUT_TOTAL_BYTES, MissingBlobsEvent, OutputFile, PROTOCOL_VERSION,
-    PipelinedMetadataEvent, PrepareActionRequest, PrepareActionResponse,
+    CoordinatorToWorker, CratesIoHint, CreateTokenRequest, CreateTokenResponse, DeliverShardObjects,
+    DirectBlobHint, DownloadBlobRequest, ExecuteCRequest, ExecuteCResponse, ExecuteEvent,
+    ExecuteRequest, ExecuteShardsEvent, ExecuteShardsRequest, FindMissingBlobsRequest,
+    FindMissingBlobsResponse, GetActionResultRequest, GetActionResultResponse, GetBuildRequest,
+    GetBuildResponse, GetCObjectResultRequest, GetCObjectResultResponse, GetClusterStatusRequest,
+    GetPrewarmStatsRequest, GetPrewarmStatsResponse, GetUsageRequest, GetUsageResponse,
+    GlibcVersion, HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, HeartbeatAck, InlineBlob,
+    InputFile, InputKind, InstallToolchain, JobSlotsGrant, LeasePrewarmSpecsRequest,
+    LeasePrewarmSpecsResponse, LinkFallbackEvent, LinkMode, ListBuildsRequest, ListBuildsResponse,
+    ListTokensRequest, ListTokensResponse, MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_INPUT_FILE_BYTES,
+    MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, MissingBlobsEvent, OutputFile,
+    PROTOCOL_VERSION, PipelinedMetadataEvent, PrepareActionRequest, PrepareActionResponse,
     PrewarmReportOutcomeProto, PutCObjectResultRequest, PutCObjectResultResponse,
     ReleaseSessionLeaseRequest, ReleaseSessionLeaseResponse, RenewSessionLeaseRequest,
     RenewSessionLeaseResponse, ReportBuildRequest, ReportBuildResponse,
-    ReportPrewarmResultRequest, ReportPrewarmResultResponse, RevokeTokenRequest, RevokeTokenResponse,
-    RotateTokenRequest, RotateTokenResponse, SetTenantSuspendedRequest,
+    ReportPrewarmResultRequest, ReportPrewarmResultResponse, RevokeTokenRequest,
+    RevokeTokenResponse, RotateTokenRequest, RotateTokenResponse, SetTenantSuspendedRequest,
     SetTenantSuspendedResponse, ShardCguArtifact, ShardObjectsEvent, ShardRole, ShardSpec,
     ShardsAccepted, TokenRole, UpdateTenantQuotasRequest, UpdateTenantQuotasResponse,
     UploadBlobLiveAck, UploadBlobLiveStage, UploadBlobResponse, UsageBucketProto, WhoAmIRequest,
@@ -88,6 +87,32 @@ struct TaskAbortGuard(tokio::task::JoinHandle<()>);
 impl Drop for TaskAbortGuard {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+struct CancelCJobOnDrop {
+    state: Arc<CoordinatorState>,
+    job_id: Option<String>,
+}
+
+impl CancelCJobOnDrop {
+    fn new(state: Arc<CoordinatorState>, job_id: String) -> Self {
+        Self {
+            state,
+            job_id: Some(job_id),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.job_id = None;
+    }
+}
+
+impl Drop for CancelCJobOnDrop {
+    fn drop(&mut self) {
+        if let Some(job_id) = self.job_id.take() {
+            self.state.cancel_job_sync(&job_id, "client disconnected");
+        }
     }
 }
 
@@ -2962,9 +2987,521 @@ impl ExecutionService for ExecutionServiceImpl {
 
     async fn execute_c(
         &self,
-        _request: Request<ExecuteCRequest>,
+        request: Request<ExecuteCRequest>,
     ) -> Result<Response<ExecuteCResponse>, Status> {
-        Err(Status::unimplemented("ExecuteC not yet wired (Phase 13c.3)"))
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[AuthRole::Legacy, AuthRole::Tenant],
+            "ExecutionService/ExecuteC",
+        )?;
+        require_not_suspended(&principal)?;
+        register_principal_cas_quota(&self.state, &principal);
+
+        let req = request.into_inner();
+        crate::coordinator::validate::validate_execute_c_request(&req)
+            .map_err(Status::invalid_argument)?;
+
+        let ns = principal_namespace(&principal);
+        let max_pin_bytes = principal_max_pin_bytes(&principal);
+        let access = self.state.dispatch_access_for_principal(&principal);
+
+        let _input_pin = if let Some(inline) = req.inline_preprocessed.clone() {
+            if inline.digest != req.preprocessed_digest {
+                return Err(Status::invalid_argument(
+                    "inline_preprocessed digest does not match preprocessed_digest",
+                ));
+            }
+            if req.preprocessed_size_bytes > MAX_INLINE_INPUT_FILE_BYTES as u64 {
+                return Err(Status::invalid_argument(format!(
+                    "inline_preprocessed size {} exceeds MAX_INLINE_INPUT_FILE_BYTES ({MAX_INLINE_INPUT_FILE_BYTES})",
+                    req.preprocessed_size_bytes
+                )));
+            }
+            let declared_len = if inline.is_zstd {
+                inline.raw_len
+            } else {
+                inline.data.len() as u64
+            };
+            if declared_len != req.preprocessed_size_bytes {
+                return Err(Status::invalid_argument(format!(
+                    "inline_preprocessed declared length {declared_len} does not match preprocessed_size_bytes {}",
+                    req.preprocessed_size_bytes
+                )));
+            }
+
+            let cas = Arc::clone(&self.state.cas);
+            let expected_digest = req.preprocessed_digest.clone();
+            let expected_size = req.preprocessed_size_bytes;
+            let pin = tokio::task::spawn_blocking(move || -> Result<PinGuard, Status> {
+                let (digest, bytes) =
+                    decode_inline_blob(inline, MAX_INLINE_INPUT_FILE_BYTES)
+                        .map_err(cas_err_to_status)?;
+                if digest != expected_digest {
+                    return Err(Status::invalid_argument(
+                        "decoded inline_preprocessed digest mismatch",
+                    ));
+                }
+                if bytes.len() as u64 != expected_size {
+                    return Err(Status::invalid_argument(format!(
+                        "decoded inline_preprocessed length {} does not match preprocessed_size_bytes {expected_size}",
+                        bytes.len()
+                    )));
+                }
+                let (_d, pin) = cas
+                    .put_bytes_and_pin(Some(&expected_digest), false, &bytes, CAS_PIN_GRACE)
+                    .map_err(cas_err_to_status)?;
+                Ok(pin)
+            })
+            .await
+            .map_err(|e| Status::internal(format!("inline preprocessed store task failed: {e}")))??;
+
+            record_visibility_blob_status(
+                &self.state,
+                ns,
+                &req.preprocessed_digest,
+                req.preprocessed_size_bytes,
+            )?;
+            self.state
+                .usage
+                .record_cas_upload(ns, req.preprocessed_size_bytes);
+            post_record_visibility_quota_check(
+                &self.state,
+                ns,
+                vec![req.preprocessed_digest.clone()],
+            )
+            .await;
+            pin
+        } else {
+            if !is_digest_visible_to(&self.state, ns, &req.preprocessed_digest) {
+                return Ok(Response::new(ExecuteCResponse {
+                    fallback_reason: "missing_preprocessed_blob".to_string(),
+                    ..Default::default()
+                }));
+            }
+            match self.state.cas.pin_with_size(
+                &CasBlobKey::new(req.preprocessed_digest.clone(), false),
+                CAS_PIN_GRACE,
+            ) {
+                Ok((guard, actual_size)) if actual_size == req.preprocessed_size_bytes => guard,
+                Ok(_) | Err(CasError::NotFound(_)) => {
+                    return Ok(Response::new(ExecuteCResponse {
+                        fallback_reason: "missing_preprocessed_blob".to_string(),
+                        ..Default::default()
+                    }));
+                }
+                Err(err) => return Err(cas_err_to_status(err)),
+            }
+        };
+
+        if !req.session_id.is_empty() {
+            self.state.pin_digests_for_session_in(
+                ns,
+                &req.session_id,
+                max_pin_bytes,
+                std::iter::once(req.preprocessed_digest.as_str()),
+            );
+        }
+
+        let distinct_clangs =
+            self.state
+                .distinct_online_clang_infos(&access, &req.target_triple, &req.language);
+        if distinct_clangs.is_empty() {
+            return Ok(Response::new(ExecuteCResponse {
+                fallback_reason: "no_matching_clang_worker".to_string(),
+                ..Default::default()
+            }));
+        }
+
+        if !req.no_cache && self.state.config.max_cached_c_object_bytes > 0 {
+            for clang_info in &distinct_clangs {
+                let key = compute_remote_c_action_key(&req, clang_info);
+                if let Some((result, inline_object)) = try_lookup_c_object_in(
+                    &self.state,
+                    ns,
+                    ns,
+                    &req.session_id,
+                    max_pin_bytes,
+                    &key,
+                )
+                .await?
+                {
+                    self.state.usage.record_c_ac_hit(ns);
+                    return Ok(Response::new(ExecuteCResponse {
+                        cache_hit: true,
+                        result: Some(result),
+                        inline_object,
+                        fallback_reason: String::new(),
+                        worker_clang_version: clang_info.clang_version.clone(),
+                        duration_ms: 0,
+                    }));
+                }
+            }
+            self.state.usage.record_c_ac_miss(ns);
+        }
+
+        let mut exclude_worker_id: Option<String> = None;
+        for attempt in 0..=1u8 {
+            let effective_queue_wait_ms = if req.prefer_remote_queue && req.local_idle_slots == 0 {
+                self.state
+                    .config
+                    .bwob_queue_wait_ms
+                    .max(self.state.config.queue_wait_ms)
+            } else {
+                self.state.config.queue_wait_ms
+            };
+            let queue_deadline =
+                tokio::time::Instant::now() + Duration::from_millis(effective_queue_wait_ms);
+
+            let mut waiter: Option<QueueWaiterGuard> = None;
+            let mut assigned: AssignedCJob = loop {
+                if waiter.as_ref().is_some_and(QueueWaiterGuard::is_canceled)
+                    || self.state.is_tenant_suspended(ns)
+                {
+                    drop(waiter);
+                    return Err(Status::permission_denied("tenant account suspended"));
+                }
+                let mut notified = waiter.as_ref().map(|w| Box::pin(w.notified_owned()));
+                if let Some(ref mut n) = notified {
+                    n.as_mut().enable();
+                }
+
+                match self.state.try_assign_c_job(
+                    &access,
+                    &req.target_triple,
+                    &req.language,
+                    exclude_worker_id.as_deref(),
+                    waiter.as_ref(),
+                ) {
+                    AssignCJobOutcome::Assigned(job) => {
+                        drop(waiter);
+                        break job;
+                    }
+                    AssignCJobOutcome::NoMatchingWorker => {
+                        drop(waiter);
+                        return Ok(Response::new(ExecuteCResponse {
+                            fallback_reason: if attempt > 0 {
+                                "worker_execution_failed".to_string()
+                            } else {
+                                "no_matching_clang_worker".to_string()
+                            },
+                            ..Default::default()
+                        }));
+                    }
+                    AssignCJobOutcome::AllWorkersBusy | AssignCJobOutcome::TenantAtCapacity => {
+                        if req.local_idle_slots > 0 && !req.prefer_remote_queue {
+                            drop(waiter);
+                            return Ok(Response::new(ExecuteCResponse {
+                                fallback_reason: "try_local".to_string(),
+                                ..Default::default()
+                            }));
+                        }
+                        if tokio::time::Instant::now() >= queue_deadline {
+                            drop(waiter);
+                            return Ok(Response::new(ExecuteCResponse {
+                                fallback_reason: "worker_queue_timeout".to_string(),
+                                ..Default::default()
+                            }));
+                        }
+                        if waiter.is_none() {
+                            if self.state.is_tenant_suspended(ns) {
+                                return Err(Status::permission_denied("tenant account suspended"));
+                            }
+                            match self.state.enqueue_c_waiter(
+                                access.clone(),
+                                &req.target_triple,
+                                &req.language,
+                                exclude_worker_id.as_deref(),
+                            ) {
+                                Ok(guard) => {
+                                    waiter = Some(guard);
+                                    continue;
+                                }
+                                Err(_) => {
+                                    return Ok(Response::new(ExecuteCResponse {
+                                        fallback_reason: "worker_queue_full".to_string(),
+                                        ..Default::default()
+                                    }));
+                                }
+                            }
+                        }
+                        let notified_fut = notified.expect("waiter is Some");
+                        tokio::select! {
+                            _ = tokio::time::sleep_until(queue_deadline) => {
+                                drop(waiter);
+                                return Ok(Response::new(ExecuteCResponse {
+                                    fallback_reason: "worker_queue_timeout".to_string(),
+                                    ..Default::default()
+                                }));
+                            }
+                            _ = notified_fut => {
+                                if waiter.as_ref().is_some_and(QueueWaiterGuard::is_canceled)
+                                    || self.state.is_tenant_suspended(ns)
+                                {
+                                    drop(waiter);
+                                    return Err(Status::permission_denied("tenant account suspended"));
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+
+            let mut cancel_guard =
+                CancelCJobOnDrop::new(Arc::clone(&self.state), assigned.job_id.clone());
+            let worker_clang_version = assigned.worker_clang.clang_version.clone();
+            let remote_key = compute_remote_c_action_key(&req, &assigned.worker_clang);
+            let _worker_input_lease = self.state.authorize_worker_digests(
+                assigned.owner_token_id.as_deref().unwrap_or(""),
+                std::slice::from_ref(&req.preprocessed_digest),
+            );
+
+            let assign_msg = CoordinatorToWorker {
+                msg: Some(coordinator_to_worker::Msg::AssignCJob(AssignCJob {
+                    job_id: assigned.job_id.clone(),
+                    request: Some(req.clone()),
+                })),
+            };
+            let send_res = assigned.worker_tx.try_send(Ok(assign_msg));
+            drop(assigned.worker_tx);
+            if send_res.is_err() {
+                cancel_guard.disarm();
+                self.state
+                    .cancel_job_sync(&assigned.job_id, "worker channel closed");
+                if attempt == 0 {
+                    exclude_worker_id = Some(assigned.worker_id);
+                    continue;
+                }
+                self.state.usage.record_job(ns, true, 0, 0);
+                return Ok(Response::new(ExecuteCResponse {
+                    fallback_reason: "worker_execution_failed".to_string(),
+                    ..Default::default()
+                }));
+            }
+
+            let ev = assigned.event_rx.recv().await;
+            cancel_guard.disarm();
+
+            match ev {
+                Some(JobEvent::CCompleted {
+                    result,
+                    inline_object,
+                    duration_ms,
+                    embeds_canonical_path,
+                }) => {
+                    self.state.usage.record_job(
+                        ns,
+                        result.exit_code != 0 || embeds_canonical_path,
+                        duration_ms,
+                        duration_ms,
+                    );
+
+                    if embeds_canonical_path {
+                        return Ok(Response::new(ExecuteCResponse {
+                            fallback_reason: "embeds_canonical_path".to_string(),
+                            worker_clang_version,
+                            duration_ms,
+                            ..Default::default()
+                        }));
+                    }
+
+                    if result.exit_code != 0 {
+                        return Ok(Response::new(ExecuteCResponse {
+                            result: Some(result),
+                            worker_clang_version,
+                            duration_ms,
+                            ..Default::default()
+                        }));
+                    }
+
+                    let Some(ref obj) = result.object_file else {
+                        return Ok(Response::new(ExecuteCResponse {
+                            fallback_reason: "unverified_worker_output".to_string(),
+                            worker_clang_version,
+                            duration_ms,
+                            ..Default::default()
+                        }));
+                    };
+
+                    if !is_safe_filename(&obj.rel_path)
+                        || CasStore::validate_digest(&obj.digest).is_err()
+                        || obj.is_executable
+                        || obj.size_bytes > crate::coordinator::validate::MAX_REMOTE_C_OBJECT_BYTES
+                    {
+                        return Ok(Response::new(ExecuteCResponse {
+                            fallback_reason: "unverified_worker_output".to_string(),
+                            worker_clang_version,
+                            duration_ms,
+                            ..Default::default()
+                        }));
+                    }
+
+                    let _output_pin = if let Some(ref inline) = inline_object {
+                        if inline.digest != obj.digest
+                            || obj.size_bytes > MAX_INLINE_OUTPUT_FILE_BYTES as u64
+                        {
+                            return Ok(Response::new(ExecuteCResponse {
+                                fallback_reason: "unverified_worker_output".to_string(),
+                                worker_clang_version,
+                                duration_ms,
+                                ..Default::default()
+                            }));
+                        }
+                        let declared_len = if inline.is_zstd {
+                            inline.raw_len
+                        } else {
+                            inline.data.len() as u64
+                        };
+                        if declared_len != obj.size_bytes {
+                            return Ok(Response::new(ExecuteCResponse {
+                                fallback_reason: "unverified_worker_output".to_string(),
+                                worker_clang_version,
+                                duration_ms,
+                                ..Default::default()
+                            }));
+                        }
+
+                        let cas = Arc::clone(&self.state.cas);
+                        let inline_clone = inline.clone();
+                        let expected_digest = obj.digest.clone();
+                        let expected_size = obj.size_bytes;
+                        let pin = match tokio::task::spawn_blocking(move || -> anyhow::Result<PinGuard> {
+                            let (digest, bytes) =
+                                decode_inline_blob(inline_clone, MAX_INLINE_OUTPUT_FILE_BYTES)?;
+                            anyhow::ensure!(
+                                digest == expected_digest,
+                                "decoded inline_object digest mismatch"
+                            );
+                            anyhow::ensure!(
+                                bytes.len() as u64 == expected_size,
+                                "decoded inline_object size mismatch"
+                            );
+                            let (_d, pin) = cas.put_bytes_and_pin(
+                                Some(&expected_digest),
+                                false,
+                                &bytes,
+                                CAS_PIN_GRACE,
+                            )?;
+                            Ok(pin)
+                        })
+                        .await
+                        {
+                            Ok(Ok(pin)) => pin,
+                            Ok(Err(err)) => {
+                                tracing::warn!(worker_id = %assigned.worker_id, error = %err, "ExecuteC inline output verification failed");
+                                return Ok(Response::new(ExecuteCResponse {
+                                    fallback_reason: "unverified_worker_output".to_string(),
+                                    worker_clang_version,
+                                    duration_ms,
+                                    ..Default::default()
+                                }));
+                            }
+                            Err(err) => {
+                                return Err(Status::internal(format!(
+                                    "inline output store task failed: {err}"
+                                )));
+                            }
+                        };
+
+                        if let Some(ref tid) = assigned.owner_token_id {
+                            self.state.record_worker_uploaded_digest(tid, &obj.digest);
+                        }
+                        record_visibility_blob_status(&self.state, ns, &obj.digest, obj.size_bytes)?;
+                        post_record_visibility_quota_check(
+                            &self.state,
+                            ns,
+                            vec![obj.digest.clone()],
+                        )
+                        .await;
+                        pin
+                    } else {
+                        let worker_tids: Vec<&str> =
+                            assigned.owner_token_id.as_deref().into_iter().collect();
+                        if !self.state.verify_worker_output_provenance(
+                            &worker_tids,
+                            ns,
+                            &obj.digest,
+                        ) {
+                            return Ok(Response::new(ExecuteCResponse {
+                                fallback_reason: "unverified_worker_output".to_string(),
+                                worker_clang_version,
+                                duration_ms,
+                                ..Default::default()
+                            }));
+                        }
+                        let pin = match self.state.cas.pin_with_size(
+                            &CasBlobKey::new(obj.digest.clone(), false),
+                            CAS_PIN_GRACE,
+                        ) {
+                            Ok((pin, actual_size)) if actual_size == obj.size_bytes => pin,
+                            _ => {
+                                return Ok(Response::new(ExecuteCResponse {
+                                    fallback_reason: "unverified_worker_output".to_string(),
+                                    worker_clang_version,
+                                    duration_ms,
+                                    ..Default::default()
+                                }));
+                            }
+                        };
+                        record_visibility_blob_status(&self.state, ns, &obj.digest, obj.size_bytes)?;
+                        post_record_visibility_quota_check(
+                            &self.state,
+                            ns,
+                            vec![obj.digest.clone()],
+                        )
+                        .await;
+                        pin
+                    };
+
+                    if !req.session_id.is_empty() {
+                        self.state.pin_digests_for_session_in(
+                            ns,
+                            &req.session_id,
+                            max_pin_bytes,
+                            std::iter::once(obj.digest.as_str()),
+                        );
+                    }
+
+                    if !req.no_cache
+                        && self.state.config.max_cached_c_object_bytes > 0
+                        && obj.size_bytes <= self.state.config.max_cached_c_object_bytes
+                        && result.stdout.len() <= MAX_C_OBJECT_STDIO_BYTES
+                        && result.stderr.len() <= MAX_C_OBJECT_STDIO_BYTES
+                        && let Err(err) = self
+                            .state
+                            .action_cache
+                            .put_c_object_in(ns, &remote_key, &result)
+                    {
+                        tracing::warn!(%remote_key, error = %err, "failed to store remote C action cache entry");
+                    }
+
+                    return Ok(Response::new(ExecuteCResponse {
+                        cache_hit: false,
+                        result: Some(result),
+                        inline_object,
+                        fallback_reason: String::new(),
+                        worker_clang_version,
+                        duration_ms,
+                    }));
+                }
+                Some(JobEvent::Failed(_)) | Some(_) | None => {
+                    if attempt == 0 {
+                        exclude_worker_id = Some(assigned.worker_id);
+                        continue;
+                    }
+                    self.state.usage.record_job(ns, true, 0, 0);
+                    return Ok(Response::new(ExecuteCResponse {
+                        fallback_reason: "worker_execution_failed".to_string(),
+                        ..Default::default()
+                    }));
+                }
+            }
+        }
+
+        Ok(Response::new(ExecuteCResponse {
+            fallback_reason: "worker_execution_failed".to_string(),
+            ..Default::default()
+        }))
     }
 
     type ExecuteStream = ReceiverStream<Result<ExecuteEvent, Status>>;
@@ -6190,6 +6727,26 @@ async fn run_execute_task(
                             .await;
                     return;
                 }
+                Some(JobEvent::CCompleted { .. }) => {
+                    let reason = "worker sent CCompleted event for Rust job".to_string();
+                    if attempt == 0 && !pipelined_emitted {
+                        tracing::warn!(
+                            %action_key,
+                            %worker_id,
+                            %reason,
+                            "worker protocol failure on Rust job; retrying on another worker"
+                        );
+                        exclude_worker_id = Some(worker_id);
+                        last_failure_reason = Some(reason);
+                        attempt += 1;
+                        continue 'attempt;
+                    }
+                    state.usage.record_job(&caller_namespace, true, 0, 0);
+                    let _ =
+                        send_execute_event(&tx, execute_event::Event::UnavailableReason(reason))
+                            .await;
+                    return;
+                }
                 Some(JobEvent::LinkFallback {
                     reason,
                     missing_native_libs,
@@ -6446,12 +7003,20 @@ impl WorkerService for WorkerServiceImpl {
                                         }
                                     }
                                 }
-                                Some(worker_to_coordinator::Msg::CJobCompleted(_)) => {
-                                    tracing::debug!(
-                                        %worker_id,
-                                        session_id,
-                                        "ignoring CJobCompleted before Phase 13c.3 wiring"
-                                    );
+                                Some(worker_to_coordinator::Msg::CJobCompleted(done)) => {
+                                    state.touch_worker_liveness(&worker_id, session_id);
+                                    let event = match done.result {
+                                        Some(result) => JobEvent::CCompleted {
+                                            result,
+                                            inline_object: done.inline_object,
+                                            duration_ms: done.duration_ms,
+                                            embeds_canonical_path: done.embeds_canonical_path,
+                                        },
+                                        None => JobEvent::Failed(
+                                            "worker sent CJobCompleted without result".to_string(),
+                                        ),
+                                    };
+                                    state.finish_job(session_id, &done.job_id, event);
                                 }
                                 None => {}
                             },
@@ -20314,5 +20879,460 @@ mod tests {
             darwin_target,
         )
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn execute_c_uses_tenant_private_remote_key_and_rejects_unverified_blob_provenance() {
+        use crate::proto::ClangToolchainInfo;
+        use crate::proto::execution_service_client::ExecutionServiceClient;
+        use crate::proto::worker_service_client::WorkerServiceClient;
+        use crate::transport::BearerAuthInterceptor;
+        use tonic::Code;
+        use tonic::service::interceptor::InterceptedService;
+
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = true;
+            cfg.coordinator.require_sandboxed_workers = Some(true);
+        })
+        .await;
+        let store = coord.state.auth_store.as_ref().unwrap();
+        let worker_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Worker,
+                tenant_id: None,
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "w".to_string(),
+            })
+            .unwrap();
+        let acme_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("acme".to_string()),
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "acme".to_string(),
+            })
+            .unwrap();
+        let globex_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("globex".to_string()),
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "globex".to_string(),
+            })
+            .unwrap();
+        let pw_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Prewarmer,
+                tenant_id: None,
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "pw".to_string(),
+            })
+            .unwrap();
+
+        let mk_exec = |tok: &crate::transport::AuthTokenSecret| {
+            ExecutionServiceClient::new(InterceptedService::new(
+                coord.channel.clone(),
+                BearerAuthInterceptor::from_optional_token(Some(tok)).unwrap(),
+            ))
+        };
+        let mut acme_exec = mk_exec(&acme_tok.plaintext_token);
+        let mut globex_exec = mk_exec(&globex_tok.plaintext_token);
+        let mut pw_exec = mk_exec(&pw_tok.plaintext_token);
+
+        let worker_clang = ClangToolchainInfo {
+            clang_version: "19.1.7".to_string(),
+            version_banner: "Ubuntu clang version 19.1.7".to_string(),
+            supported_targets: vec!["aarch64-apple-darwin".to_string()],
+            supported_languages: vec!["c".to_string()],
+        };
+
+        let mut worker_client = WorkerServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            BearerAuthInterceptor::from_optional_token(Some(&worker_tok.plaintext_token)).unwrap(),
+        ));
+        let (w_tx, w_rx) = mpsc::channel(16);
+        w_tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::Register(
+                crate::proto::WorkerRegister {
+                    worker_id: "w-clang-1".to_string(),
+                    cpu_cores: 4,
+                    max_concurrent_jobs: 4,
+                    toolchains: Vec::new(),
+                    glibc_version: None,
+                    auto_install_toolchains: false,
+                    speed_score: 5.0,
+                    rtt_ms: 1.0,
+                    supports_tree_bundles: true,
+                    supports_native_linking: false,
+                    cas_advertise_url: String::new(),
+                    supports_conditional_overlapped_upload: false,
+                    tenant_pool: "default".to_string(),
+                    sandbox_mode: crate::config::SANDBOX_MODE_LINUX_NS.to_string(),
+                    supports_manifest_dir_mount: false,
+                    supports_workspace_layout: false,
+                    clang: Some(worker_clang.clone()),
+                },
+            )),
+        })
+        .await
+        .unwrap();
+        let mut w_stream = worker_client
+            .worker_session(ReceiverStream::new(w_rx))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(matches!(
+            w_stream.message().await.unwrap().unwrap().msg,
+            Some(coordinator_to_worker::Msg::Registered(_))
+        ));
+
+        let pp_bytes = b"# 1 \"foo.c\"\nint foo(void) { return 42; }\n".to_vec();
+        let pp_digest = blake3::hash(&pp_bytes).to_hex().to_string();
+        let base_req = ExecuteCRequest {
+            protocol_version: PROTOCOL_VERSION,
+            target_triple: "aarch64-apple-darwin".to_string(),
+            deployment_target: "14.0".to_string(),
+            language: "c".to_string(),
+            compile_flags: vec!["-O2".to_string()],
+            preprocessed_digest: pp_digest.clone(),
+            preprocessed_size_bytes: pp_bytes.len() as u64,
+            inline_preprocessed: Some(InlineBlob {
+                digest: pp_digest.clone(),
+                data: pp_bytes.clone(),
+                is_zstd: false,
+                raw_len: pp_bytes.len() as u64,
+            }),
+            output_rel_path: "foo.o".to_string(),
+            no_cache: false,
+            session_id: "sess-1".to_string(),
+            local_idle_slots: 0,
+            prefer_remote_queue: true,
+        };
+
+        // 1. Prewarmer is forbidden from calling ExecuteC (D13-7).
+        let pw_err = pw_exec.execute_c(base_req.clone()).await.unwrap_err();
+        assert_eq!(pw_err.code(), Code::PermissionDenied);
+
+        // 2. Unverified worker output provenance (CAS blob exists from another tenant, never uploaded
+        //    by worker) must be rejected without granting visibility or caching.
+        let rogue_bytes = b"globex-secret-object".to_vec();
+        let rogue_digest = coord
+            .state
+            .cas
+            .put_bytes(None, false, &rogue_bytes, Duration::from_secs(60))
+            .unwrap();
+        if let Some(ref vis) = coord.state.cas_visibility {
+            vis.record_blob("globex", &rogue_digest, rogue_bytes.len() as u64)
+                .unwrap();
+        }
+        let w_tx_unverified = w_tx.clone();
+        let rogue_digest_c = rogue_digest.clone();
+        let rogue_len = rogue_bytes.len() as u64;
+        let worker_task_1 = tokio::spawn(async move {
+            let assign = match w_stream.message().await.unwrap().unwrap().msg {
+                Some(coordinator_to_worker::Msg::AssignCJob(a)) => a,
+                other => panic!("expected AssignCJob, got {other:?}"),
+            };
+            w_tx_unverified
+                .send(WorkerToCoordinator {
+                    msg: Some(worker_to_coordinator::Msg::CJobCompleted(
+                        crate::proto::CJobCompleted {
+                            job_id: assign.job_id,
+                            result: Some(CObjectResult {
+                                exit_code: 0,
+                                stdout: Vec::new(),
+                                stderr: Vec::new(),
+                                object_file: Some(OutputFile {
+                                    rel_path: "foo.o".to_string(),
+                                    digest: rogue_digest_c,
+                                    size_bytes: rogue_len,
+                                    is_executable: false,
+                                }),
+                            }),
+                            duration_ms: 5,
+                            inline_object: None,
+                            embeds_canonical_path: false,
+                        },
+                    )),
+                })
+                .await
+                .unwrap();
+            w_stream
+        });
+
+        let resp_unverified = acme_exec
+            .execute_c(base_req.clone())
+            .await
+            .unwrap()
+            .into_inner();
+        let mut w_stream = worker_task_1.await.unwrap();
+        assert_eq!(resp_unverified.fallback_reason, "unverified_worker_output");
+        assert!(!is_digest_visible_to(&coord.state, "acme", &rogue_digest));
+        let remote_key = compute_remote_c_action_key(&base_req, &worker_clang);
+        assert!(
+            coord
+                .state
+                .action_cache
+                .get_c_object_in("acme", &remote_key)
+                .unwrap()
+                .is_none()
+        );
+
+        // 3. Valid inline_object succeeds, populates ONLY acme's private c_action_cache (never
+        //    PUBLIC_NAMESPACE), and hits on second acme call without dispatching to worker.
+        let valid_obj_bytes = b"\xcf\xfa\xed\xfe-fake-macho-object".to_vec();
+        let valid_obj_digest = blake3::hash(&valid_obj_bytes).to_hex().to_string();
+        let valid_obj_len = valid_obj_bytes.len() as u64;
+        let w_tx_valid = w_tx.clone();
+        let valid_digest_c = valid_obj_digest.clone();
+        let valid_bytes_c = valid_obj_bytes.clone();
+        let jobs_executed = Arc::new(AtomicU64::new(0));
+        let jobs_executed_w = Arc::clone(&jobs_executed);
+        let worker_loop = tokio::spawn(async move {
+            while let Ok(Some(msg)) = w_stream.message().await {
+                if let Some(coordinator_to_worker::Msg::AssignCJob(a)) = msg.msg {
+                    jobs_executed_w.fetch_add(1, Ordering::Relaxed);
+                    w_tx_valid
+                        .send(WorkerToCoordinator {
+                            msg: Some(worker_to_coordinator::Msg::CJobCompleted(
+                                crate::proto::CJobCompleted {
+                                    job_id: a.job_id,
+                                    result: Some(CObjectResult {
+                                        exit_code: 0,
+                                        stdout: Vec::new(),
+                                        stderr: Vec::new(),
+                                        object_file: Some(OutputFile {
+                                            rel_path: "foo.o".to_string(),
+                                            digest: valid_digest_c.clone(),
+                                            size_bytes: valid_obj_len,
+                                            is_executable: false,
+                                        }),
+                                    }),
+                                    duration_ms: 17,
+                                    inline_object: Some(InlineBlob {
+                                        digest: valid_digest_c.clone(),
+                                        data: valid_bytes_c.clone(),
+                                        is_zstd: false,
+                                        raw_len: valid_obj_len,
+                                    }),
+                                    embeds_canonical_path: false,
+                                },
+                            )),
+                        })
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+
+        let acme_resp_1 = acme_exec
+            .execute_c(base_req.clone())
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!acme_resp_1.cache_hit);
+        assert_eq!(acme_resp_1.fallback_reason, "");
+        assert_eq!(acme_resp_1.worker_clang_version, "19.1.7");
+        assert_eq!(acme_resp_1.inline_object.unwrap().data, valid_obj_bytes);
+        assert_eq!(jobs_executed.load(Ordering::Relaxed), 1);
+        assert!(
+            coord
+                .state
+                .action_cache
+                .get_c_object_in(PUBLIC_NAMESPACE, &remote_key)
+                .unwrap()
+                .is_none(),
+            "ExecuteC must never write to PUBLIC_NAMESPACE"
+        );
+
+        let acme_resp_2 = acme_exec
+            .execute_c(base_req.clone())
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(acme_resp_2.cache_hit);
+        assert_eq!(acme_resp_2.inline_object.unwrap().data, valid_obj_bytes);
+        assert_eq!(jobs_executed.load(Ordering::Relaxed), 1);
+
+        // 4. Cross-tenant CAS + AC isolation: globex cannot reference acme's preprocessed blob
+        //    without uploading it, and even with inline_preprocessed must NOT hit acme's cache.
+        let globex_no_inline = globex_exec
+            .execute_c(ExecuteCRequest {
+                inline_preprocessed: None,
+                ..base_req.clone()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(globex_no_inline.fallback_reason, "missing_preprocessed_blob");
+
+        let globex_with_inline = globex_exec
+            .execute_c(base_req)
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!globex_with_inline.cache_hit);
+        assert_eq!(globex_with_inline.fallback_reason, "");
+        assert_eq!(jobs_executed.load(Ordering::Relaxed), 2);
+
+        drop(w_tx);
+        let _ = worker_loop.await;
+    }
+
+    #[tokio::test]
+    async fn execute_c_client_drop_cancels_in_flight_worker_job() {
+        use crate::proto::ClangToolchainInfo;
+        use crate::proto::execution_service_client::ExecutionServiceClient;
+        use crate::proto::worker_service_client::WorkerServiceClient;
+        use crate::transport::BearerAuthInterceptor;
+        use tonic::service::interceptor::InterceptedService;
+
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = true;
+            cfg.coordinator.require_sandboxed_workers = Some(true);
+        })
+        .await;
+        let store = coord.state.auth_store.as_ref().unwrap();
+        let worker_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Worker,
+                tenant_id: None,
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "w".to_string(),
+            })
+            .unwrap();
+        let acme_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("acme".to_string()),
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "acme".to_string(),
+            })
+            .unwrap();
+
+        let mut worker_client = WorkerServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            BearerAuthInterceptor::from_optional_token(Some(&worker_tok.plaintext_token)).unwrap(),
+        ));
+        let (w_tx, w_rx) = mpsc::channel(16);
+        w_tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::Register(
+                crate::proto::WorkerRegister {
+                    worker_id: "w-clang-drop".to_string(),
+                    cpu_cores: 4,
+                    max_concurrent_jobs: 4,
+                    toolchains: Vec::new(),
+                    glibc_version: None,
+                    auto_install_toolchains: false,
+                    speed_score: 5.0,
+                    rtt_ms: 1.0,
+                    supports_tree_bundles: true,
+                    supports_native_linking: false,
+                    cas_advertise_url: String::new(),
+                    supports_conditional_overlapped_upload: false,
+                    tenant_pool: "default".to_string(),
+                    sandbox_mode: crate::config::SANDBOX_MODE_LINUX_NS.to_string(),
+                    supports_manifest_dir_mount: false,
+                    supports_workspace_layout: false,
+                    clang: Some(ClangToolchainInfo {
+                        clang_version: "19.1.7".to_string(),
+                        version_banner: "Ubuntu clang version 19.1.7".to_string(),
+                        supported_targets: vec!["aarch64-apple-darwin".to_string()],
+                        supported_languages: vec!["c".to_string()],
+                    }),
+                },
+            )),
+        })
+        .await
+        .unwrap();
+        let mut w_stream = worker_client
+            .worker_session(ReceiverStream::new(w_rx))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(matches!(
+            w_stream.message().await.unwrap().unwrap().msg,
+            Some(coordinator_to_worker::Msg::Registered(_))
+        ));
+
+        let pp_bytes = b"int slow_tu(void) { return 1; }\n".to_vec();
+        let pp_digest = blake3::hash(&pp_bytes).to_hex().to_string();
+        let req = ExecuteCRequest {
+            protocol_version: PROTOCOL_VERSION,
+            target_triple: "aarch64-apple-darwin".to_string(),
+            deployment_target: "14.0".to_string(),
+            language: "c".to_string(),
+            compile_flags: vec!["-O2".to_string()],
+            preprocessed_digest: pp_digest.clone(),
+            preprocessed_size_bytes: pp_bytes.len() as u64,
+            inline_preprocessed: Some(InlineBlob {
+                digest: pp_digest,
+                data: pp_bytes.clone(),
+                is_zstd: false,
+                raw_len: pp_bytes.len() as u64,
+            }),
+            output_rel_path: "slow.o".to_string(),
+            no_cache: true,
+            session_id: String::new(),
+            local_idle_slots: 0,
+            prefer_remote_queue: true,
+        };
+
+        let mut acme_exec = ExecutionServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            BearerAuthInterceptor::from_optional_token(Some(&acme_tok.plaintext_token)).unwrap(),
+        ));
+        let client_task = tokio::spawn(async move { acme_exec.execute_c(req).await });
+
+        let assigned_job_id = match tokio::time::timeout(Duration::from_secs(3), w_stream.message())
+            .await
+            .expect("timed out waiting for AssignCJob")
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignCJob(a)) => a.job_id,
+            other => panic!("expected AssignCJob, got {other:?}"),
+        };
+        assert_eq!(coord.state.tenant_active_job_count("acme"), 1);
+
+        // Abort the unary ExecuteC client RPC mid-flight -> server future drops -> CancelCJobOnDrop
+        // calls cancel_job_sync -> worker receives CancelJob and tenant active slot is released.
+        client_task.abort();
+        let _ = client_task.await;
+
+        match tokio::time::timeout(Duration::from_secs(3), w_stream.message())
+            .await
+            .expect("timed out waiting for CancelJob after client disconnect")
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::CancelJob(cancel)) => {
+                assert_eq!(cancel.job_id, assigned_job_id);
+                assert_eq!(cancel.reason, "client disconnected");
+            }
+            other => panic!("expected CancelJob, got {other:?}"),
+        }
+        assert_eq!(coord.state.tenant_active_job_count("acme"), 0);
+        drop(w_tx);
     }
 }

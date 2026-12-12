@@ -30,8 +30,8 @@ use crate::direct_fetch::{
     mint_direct_fetch_token, validate_direct_cas_url,
 };
 use crate::proto::{
-    ActionResult, BitcodeCguDone, BitcodeCguEmit, BlobChunk, CancelJob, ClusterStatus,
-    CoordinatorToWorker, DirectBlobHint, ExecuteRequest, GlibcVersion, InlineBlob,
+    ActionResult, BitcodeCguDone, BitcodeCguEmit, BlobChunk, CancelJob, ClangToolchainInfo,
+    ClusterStatus, CoordinatorToWorker, DirectBlobHint, ExecuteRequest, GlibcVersion, InlineBlob,
     JobPipelinedMetadata, OutputFile, ShardCompileError, ShardCompleted, ToolchainInfo,
     WorkerHeartbeat, WorkerRegister, WorkerSummary, coordinator_to_worker,
 };
@@ -420,6 +420,12 @@ pub enum JobEvent {
         inline_outputs: Vec<InlineBlob>,
         duration_ms: u64,
     },
+    CCompleted {
+        result: crate::proto::CObjectResult,
+        inline_object: Option<InlineBlob>,
+        duration_ms: u64,
+        embeds_canonical_path: bool,
+    },
     ShardCompleted(ShardCompleted),
     ShardCompileError(ShardCompileError),
     LinkFallback {
@@ -488,6 +494,25 @@ pub enum AssignDecision {
     },
 }
 
+#[derive(Debug)]
+pub struct AssignedCJob {
+    pub job_id: String,
+    pub worker_id: String,
+    pub session_id: u64,
+    pub owner_token_id: Option<String>,
+    pub worker_clang: ClangToolchainInfo,
+    pub worker_tx: mpsc::Sender<Result<CoordinatorToWorker, Status>>,
+    pub event_rx: mpsc::UnboundedReceiver<JobEvent>,
+}
+
+#[derive(Debug)]
+pub enum AssignCJobOutcome {
+    Assigned(AssignedCJob),
+    AllWorkersBusy,
+    NoMatchingWorker,
+    TenantAtCapacity,
+}
+
 #[derive(Debug, Clone)]
 pub struct DispatchAccess {
     pub allowed_pools: Option<Vec<String>>,
@@ -508,6 +533,7 @@ struct WorkerSessionEntry {
     cpu_cores: u32,
     max_concurrent_jobs: u32,
     toolchains: Vec<ToolchainInfo>,
+    clang: Option<ClangToolchainInfo>,
     glibc_version: Option<GlibcVersion>,
     active_jobs: HashSet<String>,
     active_bitcode_tasks: HashSet<String>,
@@ -735,7 +761,7 @@ struct InFlightJob {
 }
 
 #[derive(Debug)]
-struct QueuedWaiter {
+struct RustWaiterSpec {
     rustc_release: String,
     rustc_commit_hash: String,
     host_triple: String,
@@ -750,6 +776,20 @@ struct QueuedWaiter {
     requires_manifest_dir_mount: bool,
     requires_workspace_layout: bool,
     require_cranelift: bool,
+}
+
+#[derive(Debug)]
+enum WaiterKind {
+    Rust(Box<RustWaiterSpec>),
+    C {
+        target_triple: String,
+        language: String,
+    },
+}
+
+#[derive(Debug)]
+struct QueuedWaiter {
+    kind: WaiterKind,
     exclude_worker_id: Option<String>,
     clamped_est_ms: u64,
     seq: u64,
@@ -1255,6 +1295,45 @@ impl CoordinatorState {
         }
     }
 
+    fn insert_waiter_entry_locked(
+        self: &Arc<Self>,
+        inner: &mut RegistryInner,
+        kind: WaiterKind,
+        exclude_worker_id: Option<&str>,
+        clamped_est_ms: u64,
+        access: DispatchAccess,
+    ) -> QueueWaiterGuard {
+        let notify = Arc::new(Notify::new());
+        let canceled = Arc::new(AtomicBool::new(false));
+        let seq = inner.next_waiter_seq;
+        inner.next_waiter_seq = inner.next_waiter_seq.wrapping_add(1);
+        if !access.namespace.is_empty() {
+            *inner
+                .tenant_queued_waiters
+                .entry(access.namespace.clone())
+                .or_insert(0) += 1;
+        }
+        inner.wait_queue.insert(
+            seq,
+            QueuedWaiter {
+                kind,
+                exclude_worker_id: exclude_worker_id.map(str::to_string),
+                clamped_est_ms,
+                seq,
+                access,
+                notify: Arc::clone(&notify),
+                canceled: Arc::clone(&canceled),
+                woken: false,
+            },
+        );
+        QueueWaiterGuard {
+            state: Arc::clone(self),
+            key: seq,
+            notify,
+            canceled,
+        }
+    }
+
     fn insert_queue_waiter_locked(
         self: &Arc<Self>,
         inner: &mut RegistryInner,
@@ -1271,48 +1350,53 @@ impl CoordinatorState {
         let clamped_est_ms = req
             .estimated_duration_ms
             .min(self.config.max_estimated_duration_ms);
-        let notify = Arc::new(Notify::new());
-        let canceled = Arc::new(AtomicBool::new(false));
-        let seq = inner.next_waiter_seq;
-        inner.next_waiter_seq = inner.next_waiter_seq.wrapping_add(1);
-        if !access.namespace.is_empty() {
-            *inner
+        let kind = WaiterKind::Rust(Box::new(RustWaiterSpec {
+            rustc_release: req.rustc_release.clone(),
+            rustc_commit_hash: req.rustc_commit_hash.clone(),
+            host_triple: req.host_triple.clone(),
+            llvm_version: req.llvm_version.clone(),
+            target_triple: req.target_triple.clone(),
+            min_worker_glibc: req.min_worker_glibc.or(req.client_glibc),
+            max_worker_glibc: req.max_worker_glibc,
+            link_mode: req.link_mode,
+            needs_glibc,
+            requires_host_abi,
+            requires_tree_bundles,
+            requires_manifest_dir_mount,
+            requires_workspace_layout,
+            require_cranelift,
+        }));
+        self.insert_waiter_entry_locked(inner, kind, exclude_worker_id, clamped_est_ms, access)
+    }
+
+    pub fn enqueue_c_waiter(
+        self: &Arc<Self>,
+        access: DispatchAccess,
+        target_triple: &str,
+        language: &str,
+        exclude_worker_id: Option<&str>,
+    ) -> Result<QueueWaiterGuard, String> {
+        let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        if self.is_multi_tenant() && access.max_concurrent_jobs.is_some() {
+            let queued = inner
                 .tenant_queued_waiters
-                .entry(access.namespace.clone())
-                .or_insert(0) += 1;
+                .get(&access.namespace)
+                .copied()
+                .unwrap_or(0);
+            if queued >= self.config.max_queued_jobs_per_tenant {
+                return Err("tenant wait queue full".to_string());
+            }
         }
-        inner.wait_queue.insert(
-            seq,
-            QueuedWaiter {
-                rustc_release: req.rustc_release.clone(),
-                rustc_commit_hash: req.rustc_commit_hash.clone(),
-                host_triple: req.host_triple.clone(),
-                llvm_version: req.llvm_version.clone(),
-                target_triple: req.target_triple.clone(),
-                min_worker_glibc: req.min_worker_glibc.or(req.client_glibc),
-                max_worker_glibc: req.max_worker_glibc,
-                link_mode: req.link_mode,
-                needs_glibc,
-                requires_host_abi,
-                requires_tree_bundles,
-                requires_manifest_dir_mount,
-                requires_workspace_layout,
-                require_cranelift,
-                exclude_worker_id: exclude_worker_id.map(str::to_string),
-                clamped_est_ms,
-                seq,
-                access,
-                notify: Arc::clone(&notify),
-                canceled: Arc::clone(&canceled),
-                woken: false,
+        Ok(self.insert_waiter_entry_locked(
+            &mut inner,
+            WaiterKind::C {
+                target_triple: target_triple.to_string(),
+                language: language.to_string(),
             },
-        );
-        QueueWaiterGuard {
-            state: Arc::clone(self),
-            key: seq,
-            notify,
-            canceled,
-        }
+            exclude_worker_id,
+            0,
+            access,
+        ))
     }
 
     pub fn register_queue_waiter(
@@ -1477,6 +1561,7 @@ impl CoordinatorState {
                 cpu_cores: reg.cpu_cores,
                 max_concurrent_jobs: reg.max_concurrent_jobs.max(1),
                 toolchains: reg.toolchains,
+                clang: reg.clang,
                 glibc_version: reg.glibc_version,
                 active_jobs: HashSet::new(),
                 active_bitcode_tasks: HashSet::new(),
@@ -2007,184 +2092,44 @@ impl CoordinatorState {
             .is_some_and(|cap| tenant_active >= cap as usize)
         {
             drop(free_candidates);
-            if let Some(g) = waiter_guard {
-                if let Some(w) = inner.wait_queue.get_mut(&g.key) {
-                    w.woken = false;
-                }
-                wake_eligible_waiters_locked(&mut inner);
-            }
+            reset_waiter_woken_and_wake_locked(&mut inner, waiter_guard);
             return AssignDecision::Busy;
         }
 
         if free_candidates.is_empty() {
             drop(free_candidates);
-            if let Some(g) = waiter_guard {
-                if let Some(w) = inner.wait_queue.get_mut(&g.key) {
-                    w.woken = false;
-                }
-                wake_eligible_waiters_locked(&mut inner);
-            }
+            reset_waiter_woken_and_wake_locked(&mut inner, waiter_guard);
             return AssignDecision::Busy;
         }
 
-        let sim_result = if !inner.wait_queue.is_empty() {
-            let mut free_counts = free_worker_slot_counts(&inner.workers);
-            let mut sim_active = inner.tenant_active_jobs.clone();
-            let mut remaining_keys: Vec<u64> = inner.wait_queue.keys().copied().collect();
-            let virtual_pending = waiter_guard.is_none();
-            let mut picked_self = false;
-
-            loop {
-                if free_counts.values().all(|&c| c == 0) {
-                    break;
-                }
-
-                enum SimWinner {
-                    Waiter(usize),
-                    VirtualSelf,
-                }
-
-                let mut best: Option<(SimWinner, &str, u32, u64, u64)> = None;
-
-                for (idx, &k) in remaining_keys.iter().enumerate() {
-                    let w = &inner.wait_queue[&k];
-                    let ns = w.access.namespace.as_str();
-                    let cap_ok = w.access.max_concurrent_jobs.is_none_or(|cap| {
-                        sim_active.get(ns).copied().unwrap_or(0) < cap as usize
-                    });
-                    if !cap_ok {
-                        continue;
-                    }
-                    let has_free = inner.workers.values().any(|worker| {
-                        free_counts.get(&worker.worker_id).copied().unwrap_or(0) > 0
-                            && waiter_matches_worker(w, worker)
-                    });
-                    if !has_free {
-                        continue;
-                    }
-                    let cand = FairShareCandidateKey {
-                        namespace: ns,
-                        fair_share_weight: w.access.fair_share_weight,
-                        clamped_est_ms: w.clamped_est_ms,
-                        seq: w.seq,
-                    };
-                    let replace = match &best {
-                        None => true,
-                        Some(cur) => cmp_fair_share_candidate(
-                            &sim_active,
-                            cand,
-                            FairShareCandidateKey {
-                                namespace: cur.1,
-                                fair_share_weight: cur.2,
-                                clamped_est_ms: cur.3,
-                                seq: cur.4,
-                            },
-                        )
-                        .is_lt(),
-                    };
-                    if replace {
-                        best = Some((
-                            SimWinner::Waiter(idx),
-                            ns,
-                            w.access.fair_share_weight,
-                            w.clamped_est_ms,
-                            w.seq,
-                        ));
-                    }
-                }
-
-                if virtual_pending {
-                    let ns = access.namespace.as_str();
-                    let cap_ok = access.max_concurrent_jobs.is_none_or(|cap| {
-                        sim_active.get(ns).copied().unwrap_or(0) < cap as usize
-                    });
-                    let has_free = cap_ok
-                        && free_candidates
-                            .iter()
-                            .any(|w| free_counts.get(&w.worker_id).copied().unwrap_or(0) > 0);
-                    if has_free {
-                        let cand = FairShareCandidateKey {
-                            namespace: ns,
-                            fair_share_weight: access.fair_share_weight,
-                            clamped_est_ms,
-                            seq: u64::MAX,
-                        };
-                        let replace = match &best {
-                            None => true,
-                            Some(cur) => cmp_fair_share_candidate(
-                                &sim_active,
-                                cand,
-                                FairShareCandidateKey {
-                                    namespace: cur.1,
-                                    fair_share_weight: cur.2,
-                                    clamped_est_ms: cur.3,
-                                    seq: cur.4,
-                                },
-                            )
-                            .is_lt(),
-                        };
-                        if replace {
-                            best = Some((
-                                SimWinner::VirtualSelf,
-                                ns,
-                                access.fair_share_weight,
-                                clamped_est_ms,
-                                u64::MAX,
-                            ));
-                        }
-                    }
-                }
-
-                let Some((winner, ..)) = best else {
-                    break;
-                };
-
-                match winner {
-                    SimWinner::VirtualSelf => {
-                        picked_self = true;
-                        break;
-                    }
-                    SimWinner::Waiter(idx) => {
-                        let key = remaining_keys.swap_remove(idx);
-                        if waiter_guard.is_some_and(|g| g.key == key) {
-                            picked_self = true;
-                            break;
-                        }
-                        let w = &inner.wait_queue[&key];
-                        let _ =
-                            reserve_waiter_slot(&inner.workers, &mut free_counts, w.clamped_est_ms, w);
-                        if !w.access.namespace.is_empty() {
-                            *sim_active.entry(w.access.namespace.clone()).or_insert(0) += 1;
-                        }
-                    }
-                }
-            }
-
-            if !picked_self {
+        let sim_result = match simulate_fair_share_for_candidate(
+            &inner.workers,
+            &inner.wait_queue,
+            &inner.tenant_active_jobs,
+            &free_candidates,
+            access,
+            clamped_est_ms,
+            waiter_guard,
+        ) {
+            FairShareSimOutcome::NoWaiters => None,
+            FairShareSimOutcome::Yielded { .. } => {
                 drop(free_candidates);
-                if let Some(g) = waiter_guard
-                    && let Some(w) = inner.wait_queue.get_mut(&g.key)
-                {
-                    w.woken = false;
-                }
-                wake_eligible_waiters_locked(&mut inner);
+                reset_waiter_woken_and_wake_locked(&mut inner, waiter_guard);
                 return AssignDecision::Busy;
             }
-
-            free_candidates.retain(|w| free_counts.get(&w.worker_id).copied().unwrap_or(0) > 0);
-            if free_candidates.is_empty() {
-                drop(free_candidates);
-                if let Some(g) = waiter_guard
-                    && let Some(w) = inner.wait_queue.get_mut(&g.key)
-                {
-                    w.woken = false;
+            FairShareSimOutcome::Won {
+                free_counts,
+                remaining_keys,
+                sim_active,
+            } => {
+                free_candidates.retain(|w| free_counts.get(&w.worker_id).copied().unwrap_or(0) > 0);
+                if free_candidates.is_empty() {
+                    drop(free_candidates);
+                    reset_waiter_woken_and_wake_locked(&mut inner, waiter_guard);
+                    return AssignDecision::Busy;
                 }
-                wake_eligible_waiters_locked(&mut inner);
-                return AssignDecision::Busy;
+                Some((free_counts, remaining_keys, sim_active))
             }
-            Some((free_counts, remaining_keys, sim_active))
-        } else {
-            None
         };
         let (remaining_free, sim_remaining_keys, mut sim_active) = match sim_result {
             Some((fc, rk, sa)) => (Some(fc), rk, sa),
@@ -2323,6 +2268,170 @@ impl CoordinatorState {
             event_rx,
             parallel_frontend_threads,
             cpu_slots,
+        })
+    }
+
+    pub fn distinct_online_clang_infos(
+        &self,
+        access: &DispatchAccess,
+        target_triple: &str,
+        language: &str,
+    ) -> Vec<ClangToolchainInfo> {
+        let inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        let mut matching: Vec<&WorkerSessionEntry> = inner
+            .workers
+            .values()
+            .filter(|w| {
+                worker_matches_access(w, access)
+                    && worker_supports_c_job(w, target_triple, language)
+            })
+            .collect();
+        matching.sort_by(|a, b| {
+            effective_worker_speed(b.last_speed_score)
+                .total_cmp(&effective_worker_speed(a.last_speed_score))
+                .then_with(|| a.worker_id.cmp(&b.worker_id))
+        });
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        let mut out = Vec::new();
+        for w in matching {
+            if let Some(ref clang) = w.clang
+                && seen.insert((clang.clang_version.clone(), clang.version_banner.clone()))
+            {
+                out.push(clang.clone());
+            }
+        }
+        out
+    }
+
+    pub fn try_assign_c_job(
+        &self,
+        access: &DispatchAccess,
+        target_triple: &str,
+        language: &str,
+        exclude_worker_id: Option<&str>,
+        waiter_guard: Option<&QueueWaiterGuard>,
+    ) -> AssignCJobOutcome {
+        let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        let mut has_matching_worker = false;
+        let mut free_candidates: Vec<&WorkerSessionEntry> = inner
+            .workers
+            .values()
+            .filter(|w| {
+                worker_matches_access(w, access)
+                    && exclude_worker_id.is_none_or(|ex| w.worker_id != ex)
+                    && worker_supports_c_job(w, target_triple, language)
+            })
+            .filter(|w| {
+                has_matching_worker = true;
+                worker_active_load(w) < w.max_concurrent_jobs as usize
+            })
+            .collect();
+
+        if !has_matching_worker {
+            drop(free_candidates);
+            remove_waiter_and_maybe_wake(&mut inner, waiter_guard);
+            return AssignCJobOutcome::NoMatchingWorker;
+        }
+
+        let tenant_active = tenant_active_for(&inner, &access.namespace);
+        if access
+            .max_concurrent_jobs
+            .is_some_and(|cap| tenant_active >= cap as usize)
+        {
+            drop(free_candidates);
+            reset_waiter_woken_and_wake_locked(&mut inner, waiter_guard);
+            return AssignCJobOutcome::TenantAtCapacity;
+        }
+
+        if free_candidates.is_empty() {
+            drop(free_candidates);
+            reset_waiter_woken_and_wake_locked(&mut inner, waiter_guard);
+            return AssignCJobOutcome::AllWorkersBusy;
+        }
+
+        let remaining_free = match simulate_fair_share_for_candidate(
+            &inner.workers,
+            &inner.wait_queue,
+            &inner.tenant_active_jobs,
+            &free_candidates,
+            access,
+            0,
+            waiter_guard,
+        ) {
+            FairShareSimOutcome::NoWaiters => None,
+            FairShareSimOutcome::Yielded { tenant_at_cap } => {
+                drop(free_candidates);
+                reset_waiter_woken_and_wake_locked(&mut inner, waiter_guard);
+                return if tenant_at_cap {
+                    AssignCJobOutcome::TenantAtCapacity
+                } else {
+                    AssignCJobOutcome::AllWorkersBusy
+                };
+            }
+            FairShareSimOutcome::Won { free_counts, .. } => {
+                free_candidates.retain(|w| free_counts.get(&w.worker_id).copied().unwrap_or(0) > 0);
+                if free_candidates.is_empty() {
+                    drop(free_candidates);
+                    reset_waiter_woken_and_wake_locked(&mut inner, waiter_guard);
+                    return AssignCJobOutcome::AllWorkersBusy;
+                }
+                Some(free_counts)
+            }
+        };
+
+        let unit_work_ms = request_unit_work_ms(0, &free_candidates);
+        let chosen_id = free_candidates
+            .iter()
+            .copied()
+            .min_by(|a, b| {
+                let free_for = |w: &WorkerSessionEntry| {
+                    remaining_free
+                        .as_ref()
+                        .and_then(|fc| fc.get(&w.worker_id).copied())
+                        .unwrap_or_else(|| {
+                            (w.max_concurrent_jobs as usize).saturating_sub(worker_active_load(w))
+                        })
+                };
+                cmp_single_job_worker(a, free_for(a), b, free_for(b), unit_work_ms)
+            })
+            .map(|w| w.worker_id.clone())
+            .expect("free_candidates non-empty");
+
+        let job_id = Uuid::new_v4().to_string();
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let worker = inner.workers.get_mut(&chosen_id).expect("chosen worker exists");
+        let worker_clang = worker
+            .clang
+            .clone()
+            .expect("chosen worker matched worker_supports_c_job");
+        worker.active_jobs.insert(job_id.clone());
+        let worker_id = worker.worker_id.clone();
+        let session_id = worker.session_id;
+        let owner_token_id = worker.owner_token_id.clone();
+        let worker_tx = worker.tx.clone();
+        inner.in_flight_jobs.insert(
+            job_id.clone(),
+            InFlightJob {
+                worker_id: worker_id.clone(),
+                session_id,
+                namespace: access.namespace.clone(),
+                tenant_max_concurrent_jobs: access.max_concurrent_jobs,
+                event_tx,
+                pipelined_sent: 0,
+                reserved_slots: 1,
+                early_release_extra_slots: 0,
+            },
+        );
+        inc_tenant_active(&mut inner, &access.namespace, 1);
+        remove_waiter_and_maybe_wake(&mut inner, waiter_guard);
+        AssignCJobOutcome::Assigned(AssignedCJob {
+            job_id,
+            worker_id,
+            session_id,
+            owner_token_id,
+            worker_clang,
+            worker_tx,
+            event_rx,
         })
     }
 
@@ -3106,7 +3215,10 @@ impl CoordinatorState {
         let _ = event_tx.send(event);
     }
 
-    pub async fn cancel_job(&self, job_id: &str, reason: &str) {
+    /// Synchronous job cancellation (non-async; `cancel_job` delegates to this)
+    /// so RAII `Drop` guards in unary `ExecuteC` cancel in-flight worker jobs
+    /// deterministically on client HTTP/2 disconnect without spawning.
+    pub fn cancel_job_sync(&self, job_id: &str, reason: &str) {
         let worker_tx = {
             let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
             let Some(job) = inner.in_flight_jobs.remove(job_id) else {
@@ -3137,6 +3249,10 @@ impl CoordinatorState {
                 tracing::warn!(%job_id, error = %err, "failed to enqueue CancelJob on worker channel");
             }
         }
+    }
+
+    pub async fn cancel_job(&self, job_id: &str, reason: &str) {
+        self.cancel_job_sync(job_id, reason);
     }
 
     pub fn cluster_status(&self, host_triple: Option<&str>) -> anyhow::Result<ClusterStatus> {
@@ -3185,7 +3301,7 @@ impl CoordinatorState {
                     supports_native_linking: w.supports_native_linking,
                     supports_manifest_dir_mount: w.supports_manifest_dir_mount,
                     supports_workspace_layout: w.supports_workspace_layout,
-                    clang: None,
+                    clang: w.clang.clone(),
                 });
             }
             workers.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
@@ -3288,6 +3404,38 @@ impl CoordinatorState {
                     }
                 }
 
+                #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+                struct CanonicalClangKey {
+                    clang_version: String,
+                    version_banner: String,
+                    supported_targets: Vec<String>,
+                    supported_languages: Vec<String>,
+                }
+
+                impl CanonicalClangKey {
+                    fn from_proto(c: &ClangToolchainInfo) -> Self {
+                        let mut supported_targets = c.supported_targets.clone();
+                        supported_targets.sort();
+                        let mut supported_languages = c.supported_languages.clone();
+                        supported_languages.sort();
+                        Self {
+                            clang_version: c.clang_version.clone(),
+                            version_banner: c.version_banner.clone(),
+                            supported_targets,
+                            supported_languages,
+                        }
+                    }
+
+                    fn to_proto(&self) -> ClangToolchainInfo {
+                        ClangToolchainInfo {
+                            clang_version: self.clang_version.clone(),
+                            version_banner: self.version_banner.clone(),
+                            supported_targets: self.supported_targets.clone(),
+                            supported_languages: self.supported_languages.clone(),
+                        }
+                    }
+                }
+
                 #[derive(Default)]
                 struct GroupAcc {
                     raw_slots: u32,
@@ -3302,6 +3450,7 @@ impl CoordinatorState {
                     bool,
                     bool,
                     bool,
+                    Option<CanonicalClangKey>,
                 );
 
                 let grouped: BTreeMap<GroupKey, GroupAcc> = {
@@ -3318,6 +3467,7 @@ impl CoordinatorState {
                             .collect();
                         canonical_toolchains.sort();
                         let glibc_key = w.glibc_version.map(|g| (g.major, g.minor));
+                        let clang_key = w.clang.as_ref().map(CanonicalClangKey::from_proto);
                         let key: GroupKey = (
                             canonical_toolchains,
                             glibc_key,
@@ -3325,6 +3475,7 @@ impl CoordinatorState {
                             w.supports_native_linking,
                             w.supports_manifest_dir_mount,
                             w.supports_workspace_layout,
+                            clang_key,
                         );
                         let acc = map.entry(key).or_default();
                         acc.raw_slots = acc.raw_slots.saturating_add(w.max_concurrent_jobs);
@@ -3351,6 +3502,7 @@ impl CoordinatorState {
                             supports_native_linking,
                             supports_manifest_dir_mount,
                             supports_workspace_layout,
+                            clang_key,
                         ),
                         acc,
                     ),
@@ -3379,7 +3531,7 @@ impl CoordinatorState {
                         supports_native_linking,
                         supports_manifest_dir_mount,
                         supports_workspace_layout,
-                        clang: None,
+                        clang: clang_key.as_ref().map(CanonicalClangKey::to_proto),
                     });
                 }
 
@@ -4681,6 +4833,14 @@ fn matches_requirements(
     )
 }
 
+fn worker_supports_c_job(w: &WorkerSessionEntry, target_triple: &str, language: &str) -> bool {
+    w.max_concurrent_jobs > 0
+        && w.clang.as_ref().is_some_and(|c| {
+            c.supported_targets.iter().any(|t| t == target_triple)
+                && c.supported_languages.iter().any(|l| l == language)
+        })
+}
+
 fn worker_matches_access(w: &WorkerSessionEntry, access: &DispatchAccess) -> bool {
     (!access.require_sandboxed || w.sandbox_mode == SANDBOX_MODE_LINUX_NS)
         && access
@@ -4690,30 +4850,224 @@ fn worker_matches_access(w: &WorkerSessionEntry, access: &DispatchAccess) -> boo
 }
 
 fn waiter_matches_worker(waiter: &QueuedWaiter, worker: &WorkerSessionEntry) -> bool {
-    worker_matches_access(worker, &waiter.access)
-        && waiter
-            .exclude_worker_id
-            .as_deref()
-            .is_none_or(|ex| worker.worker_id != ex)
-        && worker_matches_spec(
+    if !worker_matches_access(worker, &waiter.access) {
+        return false;
+    }
+    if waiter
+        .exclude_worker_id
+        .as_deref()
+        .is_some_and(|ex| worker.worker_id == ex)
+    {
+        return false;
+    }
+    match &waiter.kind {
+        WaiterKind::Rust(spec) => worker_matches_spec(
             worker,
-            &waiter.rustc_release,
-            &waiter.rustc_commit_hash,
-            &waiter.host_triple,
-            &waiter.llvm_version,
-            &waiter.target_triple,
-            waiter.min_worker_glibc.as_ref(),
-            waiter.max_worker_glibc.as_ref(),
-            waiter.link_mode,
-            waiter.needs_glibc,
-            waiter.requires_host_abi,
-            waiter.requires_tree_bundles,
-            waiter.requires_manifest_dir_mount,
-            waiter.requires_workspace_layout,
+            &spec.rustc_release,
+            &spec.rustc_commit_hash,
+            &spec.host_triple,
+            &spec.llvm_version,
+            &spec.target_triple,
+            spec.min_worker_glibc.as_ref(),
+            spec.max_worker_glibc.as_ref(),
+            spec.link_mode,
+            spec.needs_glibc,
+            spec.requires_host_abi,
+            spec.requires_tree_bundles,
+            spec.requires_manifest_dir_mount,
+            spec.requires_workspace_layout,
             false,
-            waiter.require_cranelift,
+            spec.require_cranelift,
             None,
-        )
+        ),
+        WaiterKind::C {
+            target_triple,
+            language,
+        } => worker_supports_c_job(worker, target_triple, language),
+    }
+}
+
+enum FairShareSimOutcome {
+    NoWaiters,
+    Won {
+        free_counts: HashMap<String, usize>,
+        remaining_keys: Vec<u64>,
+        sim_active: HashMap<String, usize>,
+    },
+    Yielded {
+        tenant_at_cap: bool,
+    },
+}
+
+fn simulate_fair_share_for_candidate(
+    workers: &HashMap<String, WorkerSessionEntry>,
+    wait_queue: &BTreeMap<u64, QueuedWaiter>,
+    tenant_active_jobs: &HashMap<String, usize>,
+    free_candidates: &[&WorkerSessionEntry],
+    access: &DispatchAccess,
+    clamped_est_ms: u64,
+    waiter_guard: Option<&QueueWaiterGuard>,
+) -> FairShareSimOutcome {
+    if wait_queue.is_empty() {
+        return FairShareSimOutcome::NoWaiters;
+    }
+
+    let mut free_counts = free_worker_slot_counts(workers);
+    let mut sim_active = tenant_active_jobs.clone();
+    let mut remaining_keys: Vec<u64> = wait_queue.keys().copied().collect();
+    let virtual_pending = waiter_guard.is_none();
+    let mut picked_self = false;
+
+    loop {
+        if free_counts.values().all(|&c| c == 0) {
+            break;
+        }
+
+        enum SimWinner {
+            Waiter(usize),
+            VirtualSelf,
+        }
+
+        let mut best: Option<(SimWinner, &str, u32, u64, u64)> = None;
+
+        for (idx, &k) in remaining_keys.iter().enumerate() {
+            let w = &wait_queue[&k];
+            let ns = w.access.namespace.as_str();
+            let cap_ok = w
+                .access
+                .max_concurrent_jobs
+                .is_none_or(|cap| sim_active.get(ns).copied().unwrap_or(0) < cap as usize);
+            if !cap_ok {
+                continue;
+            }
+            let has_free = workers.values().any(|worker| {
+                free_counts.get(&worker.worker_id).copied().unwrap_or(0) > 0
+                    && waiter_matches_worker(w, worker)
+            });
+            if !has_free {
+                continue;
+            }
+            let cand = FairShareCandidateKey {
+                namespace: ns,
+                fair_share_weight: w.access.fair_share_weight,
+                clamped_est_ms: w.clamped_est_ms,
+                seq: w.seq,
+            };
+            let replace = match &best {
+                None => true,
+                Some(cur) => cmp_fair_share_candidate(
+                    &sim_active,
+                    cand,
+                    FairShareCandidateKey {
+                        namespace: cur.1,
+                        fair_share_weight: cur.2,
+                        clamped_est_ms: cur.3,
+                        seq: cur.4,
+                    },
+                )
+                .is_lt(),
+            };
+            if replace {
+                best = Some((
+                    SimWinner::Waiter(idx),
+                    ns,
+                    w.access.fair_share_weight,
+                    w.clamped_est_ms,
+                    w.seq,
+                ));
+            }
+        }
+
+        if virtual_pending {
+            let ns = access.namespace.as_str();
+            let cap_ok = access
+                .max_concurrent_jobs
+                .is_none_or(|cap| sim_active.get(ns).copied().unwrap_or(0) < cap as usize);
+            let has_free = cap_ok
+                && free_candidates
+                    .iter()
+                    .any(|w| free_counts.get(&w.worker_id).copied().unwrap_or(0) > 0);
+            if has_free {
+                let cand = FairShareCandidateKey {
+                    namespace: ns,
+                    fair_share_weight: access.fair_share_weight,
+                    clamped_est_ms,
+                    seq: u64::MAX,
+                };
+                let replace = match &best {
+                    None => true,
+                    Some(cur) => cmp_fair_share_candidate(
+                        &sim_active,
+                        cand,
+                        FairShareCandidateKey {
+                            namespace: cur.1,
+                            fair_share_weight: cur.2,
+                            clamped_est_ms: cur.3,
+                            seq: cur.4,
+                        },
+                    )
+                    .is_lt(),
+                };
+                if replace {
+                    best = Some((
+                        SimWinner::VirtualSelf,
+                        ns,
+                        access.fair_share_weight,
+                        clamped_est_ms,
+                        u64::MAX,
+                    ));
+                }
+            }
+        }
+
+        let Some((winner, ..)) = best else {
+            break;
+        };
+
+        match winner {
+            SimWinner::VirtualSelf => {
+                picked_self = true;
+                break;
+            }
+            SimWinner::Waiter(idx) => {
+                let key = remaining_keys.swap_remove(idx);
+                if waiter_guard.is_some_and(|g| g.key == key) {
+                    picked_self = true;
+                    break;
+                }
+                let w = &wait_queue[&key];
+                let _ = reserve_waiter_slot(workers, &mut free_counts, w.clamped_est_ms, w);
+                if !w.access.namespace.is_empty() {
+                    *sim_active.entry(w.access.namespace.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+
+    if !picked_self {
+        let tenant_at_cap = access
+            .max_concurrent_jobs
+            .is_some_and(|cap| sim_active.get(&access.namespace).copied().unwrap_or(0) >= cap as usize);
+        return FairShareSimOutcome::Yielded { tenant_at_cap };
+    }
+
+    FairShareSimOutcome::Won {
+        free_counts,
+        remaining_keys,
+        sim_active,
+    }
+}
+
+fn reset_waiter_woken_and_wake_locked(
+    inner: &mut RegistryInner,
+    waiter_guard: Option<&QueueWaiterGuard>,
+) {
+    if let Some(g) = waiter_guard {
+        if let Some(w) = inner.wait_queue.get_mut(&g.key) {
+            w.woken = false;
+        }
+        wake_eligible_waiters_locked(inner);
+    }
 }
 
 fn tenant_active_for(inner: &RegistryInner, ns: &str) -> usize {
@@ -6678,6 +7032,7 @@ mod tests {
                 active_bitcode_tasks: HashSet::new(),
                 reserved_extra_slots: HashMap::new(),
                 toolchains,
+                clang: None,
                 glibc_version: None,
                 auto_install_toolchains: false,
                 last_speed_score: 1.0,
@@ -9747,5 +10102,259 @@ mod tests {
             .collect();
         assert!(darwin_flags.contains(&true));
         assert!(darwin_flags.contains(&false));
+    }
+
+    #[tokio::test]
+    async fn worker_clang_capability_matches_target_and_language_and_survives_tenant_anonymization()
+    {
+        use crate::coordinator::auth::TenantQuotas;
+
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                require_sandboxed_workers: Some(true),
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+
+        let worker_def_tok = AuthPrincipal::Worker {
+            token_id: "tok_w_def".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            worker_id_prefix: None,
+        };
+        let worker_ent_tok = AuthPrincipal::Worker {
+            token_id: "tok_w_ent".to_string(),
+            allowed_pools: vec!["enterprise".to_string()],
+            worker_id_prefix: None,
+        };
+
+        let clang_19_a = ClangToolchainInfo {
+            clang_version: "19.1.7".to_string(),
+            version_banner: "Ubuntu clang version 19.1.7".to_string(),
+            supported_targets: vec![
+                "aarch64-apple-darwin".to_string(),
+                "x86_64-unknown-linux-gnu".to_string(),
+            ],
+            supported_languages: vec![
+                "c".to_string(),
+                "c++".to_string(),
+                "objective-c".to_string(),
+                "objective-c++".to_string(),
+            ],
+        };
+        let clang_19_b = ClangToolchainInfo {
+            clang_version: "19.1.7".to_string(),
+            version_banner: "Ubuntu clang version 19.1.7".to_string(),
+            supported_targets: vec![
+                "x86_64-unknown-linux-gnu".to_string(),
+                "aarch64-apple-darwin".to_string(),
+            ],
+            supported_languages: vec![
+                "objective-c++".to_string(),
+                "objective-c".to_string(),
+                "c++".to_string(),
+                "c".to_string(),
+            ],
+        };
+        let clang_20_ent = ClangToolchainInfo {
+            clang_version: "20.1.0".to_string(),
+            version_banner: "Debian clang version 20.1.0".to_string(),
+            supported_targets: vec!["aarch64-apple-darwin".to_string()],
+            supported_languages: vec!["c".to_string()],
+        };
+
+        let register = |tok: &AuthPrincipal,
+                        id: &str,
+                        pool: &str,
+                        speed: f64,
+                        slots: u32,
+                        clang: Option<ClangToolchainInfo>| {
+            let sid = state.alloc_session_id();
+            let (tx, rx) = mpsc::channel(8);
+            let (sd_tx, sd_rx) = oneshot::channel();
+            state
+                .register_worker_for_principal(
+                    tok,
+                    sid,
+                    WorkerRegister {
+                        worker_id: id.to_string(),
+                        cpu_cores: slots,
+                        max_concurrent_jobs: slots,
+                        toolchains: vec![sharding_toolchain(true)],
+                        glibc_version: None,
+                        auto_install_toolchains: false,
+                        speed_score: speed,
+                        rtt_ms: 0.0,
+                        supports_tree_bundles: true,
+                        supports_native_linking: false,
+                        cas_advertise_url: String::new(),
+                        supports_conditional_overlapped_upload: false,
+                        tenant_pool: pool.to_string(),
+                        sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
+                        supports_manifest_dir_mount: false,
+                        supports_workspace_layout: false,
+                        clang,
+                    },
+                    tx,
+                    sd_tx,
+                )
+                .unwrap();
+            (sid, rx, sd_rx)
+        };
+
+        let (sid_a, _rx_a, _sd_a) =
+            register(&worker_def_tok, "w-clang-a", "default", 4.0, 1, Some(clang_19_a));
+        let (sid_b, mut rx_b, _sd_b) =
+            register(&worker_def_tok, "w-clang-b", "default", 7.0, 1, Some(clang_19_b));
+        let (_sid_c, _rx_c, _sd_c) =
+            register(&worker_def_tok, "w-no-clang", "default", 9.0, 1, None);
+        let (_sid_e, _rx_e, _sd_e) = register(
+            &worker_ent_tok,
+            "w-ent-clang",
+            "enterprise",
+            10.0,
+            1,
+            Some(clang_20_ent),
+        );
+
+        let tenant = AuthPrincipal::Tenant {
+            token_id: "tok_acme".to_string(),
+            tenant_id: "acme".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            quotas: TenantQuotas {
+                fair_share_weight: 1,
+                max_concurrent_jobs: 2,
+                max_private_cas_bytes: 1024 * 1024,
+                max_session_pin_bytes: 1024 * 1024,
+            },
+            suspended: false,
+        };
+        let status = state.cluster_status_for_principal(&tenant, None).unwrap();
+        assert_eq!(status.workers.len(), 2, "w-clang-a and w-clang-b collapse into one group, w-no-clang in second group");
+        let clang_groups: Vec<&ClangToolchainInfo> = status
+            .workers
+            .iter()
+            .filter_map(|w| w.clang.as_ref())
+            .collect();
+        assert_eq!(clang_groups.len(), 1);
+        assert_eq!(clang_groups[0].clang_version, "19.1.7");
+        assert_eq!(
+            clang_groups[0].supported_targets,
+            vec![
+                "aarch64-apple-darwin".to_string(),
+                "x86_64-unknown-linux-gnu".to_string()
+            ]
+        );
+        assert_eq!(
+            clang_groups[0].supported_languages,
+            vec![
+                "c".to_string(),
+                "c++".to_string(),
+                "objective-c".to_string(),
+                "objective-c++".to_string()
+            ]
+        );
+
+        let access = state.dispatch_access_for_principal(&tenant);
+        let infos =
+            state.distinct_online_clang_infos(&access, "aarch64-apple-darwin", "objective-c");
+        assert_eq!(infos.len(), 1);
+        assert_eq!(infos[0].clang_version, "19.1.7");
+        assert!(
+            state
+                .distinct_online_clang_infos(&access, "aarch64-apple-darwin", "fortran")
+                .is_empty()
+        );
+
+        assert!(matches!(
+            state.try_assign_c_job(&access, "wasm32-unknown-unknown", "c", None, None),
+            AssignCJobOutcome::NoMatchingWorker
+        ));
+
+        // Fastest matching worker (w-clang-b) is assigned first.
+        let job_b = match state.try_assign_c_job(
+            &access,
+            "aarch64-apple-darwin",
+            "objective-c",
+            None,
+            None,
+        ) {
+            AssignCJobOutcome::Assigned(j) => j,
+            other => panic!("expected Assigned, got {other:?}"),
+        };
+        assert_eq!(job_b.worker_id, "w-clang-b");
+        assert_eq!(job_b.session_id, sid_b);
+        assert_eq!(job_b.worker_clang.clang_version, "19.1.7");
+
+        // Second C job goes to w-clang-a.
+        let job_a = match state.try_assign_c_job(
+            &access,
+            "aarch64-apple-darwin",
+            "objective-c",
+            None,
+            None,
+        ) {
+            AssignCJobOutcome::Assigned(j) => j,
+            other => panic!("expected Assigned, got {other:?}"),
+        };
+        assert_eq!(job_a.worker_id, "w-clang-a");
+        assert_eq!(job_a.session_id, sid_a);
+
+        // Tenant is now at max_concurrent_jobs (2) -> TenantAtCapacity.
+        assert!(matches!(
+            state.try_assign_c_job(&access, "aarch64-apple-darwin", "objective-c", None, None),
+            AssignCJobOutcome::TenantAtCapacity
+        ));
+
+        // Enqueue a C waiter, then cancel job_b synchronously and confirm waiter wakes + CancelJob sent.
+        let waiter = state
+            .enqueue_c_waiter(access.clone(), "aarch64-apple-darwin", "objective-c", None)
+            .unwrap();
+        let notified = waiter.notified_owned();
+        state.cancel_job_sync(&job_b.job_id, "client disconnected");
+        tokio::time::timeout(Duration::from_secs(1), notified)
+            .await
+            .expect("C waiter should wake when job_b is cancelled");
+        match rx_b.try_recv() {
+            Ok(Ok(CoordinatorToWorker {
+                msg: Some(coordinator_to_worker::Msg::CancelJob(c)),
+            })) => {
+                assert_eq!(c.job_id, job_b.job_id);
+                assert_eq!(c.reason, "client disconnected");
+            }
+            other => panic!("expected CancelJob on worker channel, got {other:?}"),
+        }
+
+        // Re-assign via waiter guard, then finish cleanly via finish_job.
+        let mut job_b2 = match state.try_assign_c_job(
+            &access,
+            "aarch64-apple-darwin",
+            "objective-c",
+            None,
+            Some(&waiter),
+        ) {
+            AssignCJobOutcome::Assigned(j) => j,
+            other => panic!("expected Assigned for woken waiter, got {other:?}"),
+        };
+        drop(waiter);
+        state.finish_job(
+            sid_b,
+            &job_b2.job_id,
+            JobEvent::CCompleted {
+                result: crate::proto::CObjectResult::default(),
+                inline_object: None,
+                duration_ms: 12,
+                embeds_canonical_path: false,
+            },
+        );
+        assert!(matches!(
+            job_b2.event_rx.recv().await,
+            Some(JobEvent::CCompleted { duration_ms: 12, .. })
+        ));
+        state.cancel_job_sync(&job_a.job_id, "cleanup");
     }
 }
