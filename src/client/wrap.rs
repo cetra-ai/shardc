@@ -718,6 +718,47 @@ fn select_remote_link_mode(
     }
 }
 
+fn should_prepare_base_sysroot_opt(
+    is_proc_macro: bool,
+    client_glibc: GlibcVersion,
+    caps: Option<ClusterCapabilities>,
+    requires_virtual_sysroot: bool,
+) -> bool {
+    match caps {
+        Some(c) => {
+            should_prepare_base_sysroot(is_proc_macro, client_glibc, c, requires_virtual_sysroot)
+        }
+        None => true, // Optimistically prepare sysroot on probe_unavailable
+    }
+}
+
+fn select_remote_link_mode_opt(
+    is_proc_macro: bool,
+    client_glibc: GlibcVersion,
+    caps: Option<ClusterCapabilities>,
+    has_base_sysroot: bool,
+    requires_virtual_sysroot: bool,
+) -> Option<LinkMode> {
+    match caps {
+        Some(c) => select_remote_link_mode(
+            is_proc_macro,
+            client_glibc,
+            c,
+            has_base_sysroot,
+            requires_virtual_sysroot,
+        ),
+        None => {
+            if has_base_sysroot {
+                Some(LinkMode::ClientVirtualSysroot)
+            } else if !requires_virtual_sysroot {
+                Some(LinkMode::WorkerNativeLibc)
+            } else {
+                None
+            }
+        }
+    }
+}
+
 fn build_proactive_external_lib_requests(
     cli_libs: &[NativeLibSpec],
     dag_libs: &[NativeLibSpec],
@@ -1772,7 +1813,7 @@ async fn run_wrap_traced(
         && matches!(
             dc.has_matching_host_worker(&config.client.coordinator_url, &toolchain.host_triple)
                 .await,
-            Ok(false)
+            Ok(Some(false))
         )
     {
         tracing::debug!(
@@ -1811,11 +1852,10 @@ async fn run_wrap_traced(
         .collect();
 
     let daemon_caps: Option<ClusterCapabilities> = if let Some(dc) = daemon {
-        Some(
-            dc.cluster_capabilities(&config.client.coordinator_url)
-                .await
-                .unwrap_or_default(),
-        )
+        dc.cluster_capabilities(&config.client.coordinator_url)
+            .await
+            .ok()
+            .flatten()
     } else {
         None
     };
@@ -1857,12 +1897,11 @@ async fn run_wrap_traced(
     let (base_sysroot_meta, selected_link_mode) = if is_remote_link
         && let Some(dc) = daemon
     {
-        let caps = daemon_caps.expect("daemon is Some");
         let cg = client_glibc.expect("is_native_linux_glibc_link_eligible guarantees client_glibc");
-        let sysroot_meta = if should_prepare_base_sysroot(
+        let sysroot_meta = if should_prepare_base_sysroot_opt(
             classified.is_proc_macro_crate,
             cg,
-            caps,
+            daemon_caps,
             needs_external_sysroot,
         ) {
             if needs_external_sysroot {
@@ -1899,10 +1938,10 @@ async fn run_wrap_traced(
         } else {
             None
         };
-        let selected = select_remote_link_mode(
+        let selected = select_remote_link_mode_opt(
             classified.is_proc_macro_crate,
             cg,
-            caps,
+            daemon_caps,
             sysroot_meta.is_some(),
             needs_external_sysroot,
         );
@@ -1910,7 +1949,7 @@ async fn run_wrap_traced(
             tracing::debug!(
                 is_proc_macro = classified.is_proc_macro_crate,
                 needs_external_sysroot,
-                ?caps,
+                caps = ?daemon_caps,
                 has_base_sysroot = sysroot_meta.is_some(),
                 "cluster has no compatible remote link worker for target; falling back"
             );
@@ -2124,13 +2163,13 @@ async fn run_wrap_traced(
             },
         }
 
-        let caps = daemon_caps.expect("daemon is Some");
         let mut final_pipelined_emitted: Option<EmittedPipelinedMetadata> = None;
         let mut disable_shardable_fallback = false;
         let mut fallback_reason: Option<String> = None;
 
         for bundle_attempt in 0..2 {
-            let use_bundles_this_attempt = caps.has_tree_bundle_worker && bundle_attempt == 0;
+            let use_bundles_this_attempt =
+                daemon_caps.is_none_or(|c| c.has_tree_bundle_worker) && bundle_attempt == 0;
             let collect_started = trace.is_some().then(Instant::now);
             let collected_opt = collect_cargo_inputs_with_daemon_options(
                 &classified,
@@ -2196,7 +2235,8 @@ async fn run_wrap_traced(
                 &collected.input_manifest,
                 client_env,
                 config.client.max_source_bytes,
-                use_bundles_this_attempt && caps.supports_crates_io_fetch,
+                use_bundles_this_attempt
+                    && daemon_caps.is_some_and(|c| c.supports_crates_io_fetch),
             );
 
             let normalized_args = finalize_remote_normalized_args(
@@ -5295,7 +5335,7 @@ async fn try_client_assembler_sharding(
         && matches!(
             dc.has_matching_host_worker(&config.client.coordinator_url, &toolchain.host_triple)
                 .await,
-            Ok(false)
+            Ok(Some(false))
         )
     {
         tracing::debug!(
@@ -5310,7 +5350,8 @@ async fn try_client_assembler_sharding(
     let caps = dc
         .cluster_capabilities(&config.client.coordinator_url)
         .await
-        .unwrap_or_default();
+        .ok()
+        .flatten();
     let cwd_norm = lexical_normalize(cwd);
     let mut base_normalized_args = local_link.remote_shard.normalized_args.clone();
     for ext in &local_link.remote_shard.direct_externs {
@@ -5388,7 +5429,8 @@ async fn try_client_assembler_sharding(
         None;
 
     for bundle_attempt in 0..2 {
-        let use_bundles_this_attempt = caps.has_tree_bundle_worker && bundle_attempt == 0;
+        let use_bundles_this_attempt =
+            caps.is_none_or(|c| c.has_tree_bundle_worker) && bundle_attempt == 0;
         let collect_started = trace.is_some().then(Instant::now);
         let collected_opt = collect_cargo_inputs_with_daemon_options(
             &local_link.remote_shard,
@@ -5513,7 +5555,7 @@ async fn try_client_assembler_sharding(
             &collected.input_manifest,
             client_env,
             config.client.max_source_bytes,
-            use_bundles_this_attempt && caps.supports_crates_io_fetch,
+            use_bundles_this_attempt && caps.is_some_and(|c| c.supports_crates_io_fetch),
         );
 
         let req = ExecuteRequest {
@@ -10468,6 +10510,86 @@ mod tests {
             },
             false,
         ));
+    }
+
+    #[test]
+    fn select_remote_link_mode_opt_optimistic_on_unknown_and_respects_external_sysroot() {
+        let client_glibc = GlibcVersion {
+            major: 2,
+            minor: 35,
+        };
+
+        // Unknown capabilities (None) optimistically prepare base sysroot regardless of
+        // is_proc_macro or requires_virtual_sysroot.
+        assert!(should_prepare_base_sysroot_opt(
+            false,
+            client_glibc,
+            None,
+            false
+        ));
+        assert!(should_prepare_base_sysroot_opt(
+            false,
+            client_glibc,
+            None,
+            true
+        ));
+        assert!(should_prepare_base_sysroot_opt(
+            true,
+            client_glibc,
+            None,
+            false
+        ));
+        assert!(should_prepare_base_sysroot_opt(
+            true,
+            client_glibc,
+            None,
+            true
+        ));
+
+        // Unknown capabilities (None): ClientVirtualSysroot when base sysroot is ready;
+        // WorkerNativeLibc when base sysroot is missing and !requires_virtual_sysroot;
+        // None when base sysroot is missing and requires_virtual_sysroot.
+        assert_eq!(
+            select_remote_link_mode_opt(false, client_glibc, None, true, false),
+            Some(LinkMode::ClientVirtualSysroot)
+        );
+        assert_eq!(
+            select_remote_link_mode_opt(false, client_glibc, None, true, true),
+            Some(LinkMode::ClientVirtualSysroot)
+        );
+        assert_eq!(
+            select_remote_link_mode_opt(true, client_glibc, None, true, false),
+            Some(LinkMode::ClientVirtualSysroot)
+        );
+        assert_eq!(
+            select_remote_link_mode_opt(false, client_glibc, None, false, false),
+            Some(LinkMode::WorkerNativeLibc)
+        );
+        assert_eq!(
+            select_remote_link_mode_opt(true, client_glibc, None, false, false),
+            Some(LinkMode::WorkerNativeLibc)
+        );
+        assert_eq!(
+            select_remote_link_mode_opt(false, client_glibc, None, false, true),
+            None
+        );
+        assert_eq!(
+            select_remote_link_mode_opt(true, client_glibc, None, false, true),
+            None
+        );
+
+        // Known capabilities (Some(default)) still return None / false conservatively.
+        let empty_caps = ClusterCapabilities::default();
+        assert!(!should_prepare_base_sysroot_opt(
+            false,
+            client_glibc,
+            Some(empty_caps),
+            false
+        ));
+        assert_eq!(
+            select_remote_link_mode_opt(false, client_glibc, Some(empty_caps), true, false),
+            None
+        );
     }
 
     #[test]
