@@ -224,11 +224,11 @@ fn expand_args_recursive(
     depth: usize,
     total_bytes: &mut usize,
     active_files: &mut HashSet<PathBuf>,
-    prev_is_xlinker: &mut bool,
+    prev_skips_at: &mut bool,
     out: &mut Vec<String>,
 ) -> Result<(), LldDriverError> {
     for arg in args {
-        if !*prev_is_xlinker
+        if !*prev_skips_at
             && let Some(rsp_path_str) = arg.strip_prefix('@')
             && !rsp_path_str.is_empty()
         {
@@ -289,13 +289,13 @@ fn expand_args_recursive(
                 depth + 1,
                 total_bytes,
                 active_files,
-                prev_is_xlinker,
+                prev_skips_at,
                 out,
             );
             active_files.remove(&canon);
             expand_res?;
         } else {
-            *prev_is_xlinker = !*prev_is_xlinker && arg == "-Xlinker";
+            *prev_skips_at = !*prev_skips_at && matches!(arg.as_str(), "-Xlinker" | "-rpath");
             *total_bytes = total_bytes.saturating_add(arg.len().max(1));
             if *total_bytes > MAX_RSP_EXPANDED_BYTES {
                 return Err(LldDriverError::ResponseFile {
@@ -399,17 +399,515 @@ fn is_two_token_lto_flag(tok: &str) -> bool {
     matches!(tok, "-plugin-opt" | "--plugin-opt")
 }
 
+fn is_valid_darwin_ident(ident: &str) -> bool {
+    let bytes = ident.as_bytes();
+    if bytes.is_empty() || bytes.len() > 128 {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_alphanumeric() || matches!(first, b'_' | b'+')) {
+        return false;
+    }
+    if ident.contains("..") {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'+' | b'-'))
+}
+
+fn is_valid_darwin_rpath_value(val: &str) -> bool {
+    if val.is_empty()
+        || val.len() > 512
+        || val.chars().any(|c| c.is_whitespace() || c.is_control())
+        || val.contains('\\')
+    {
+        return false;
+    }
+    if matches!(val, "@rpath" | "@loader_path" | "@executable_path") {
+        return true;
+    }
+    let Some(rest) = val
+        .strip_prefix("@rpath/")
+        .or_else(|| val.strip_prefix("@loader_path/"))
+        .or_else(|| val.strip_prefix("@executable_path/"))
+    else {
+        return false;
+    };
+    if rest.is_empty() {
+        return false;
+    }
+    rest.split('/').all(|seg| {
+        !seg.is_empty()
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'+' | b'-'))
+    })
+}
+
+fn absolutize_darwin_path(
+    raw: &str,
+    cwd: Option<&Path>,
+    err_tok: &str,
+) -> Result<PathBuf, LldDriverError> {
+    if raw.is_empty() {
+        return Err(LldDriverError::UnsupportedFlag(err_tok.to_string()));
+    }
+    let p = Path::new(raw);
+    let joined = if p.is_relative() {
+        let Some(c) = cwd else {
+            return Err(LldDriverError::UnsupportedFlag(raw.to_string()));
+        };
+        c.join(p)
+    } else {
+        p.to_path_buf()
+    };
+    Ok(lexical_normalize(&joined))
+}
+
+fn is_darwin_paired_flag(tok: &str) -> bool {
+    matches!(
+        tok,
+        "-L" | "-library-path"
+            | "--library-path"
+            | "-F"
+            | "-o"
+            | "-l"
+            | "-framework"
+            | "-weak_framework"
+            | "-rpath"
+            | "-undefined"
+            | "-exported_symbols_list"
+            | "-object_path_lto"
+            | "-cache_path_lto"
+            | "-force_load"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_darwin_raw_token(
+    tok: &str,
+    next: Option<&str>,
+    cwd: Option<&Path>,
+    sandbox_root: &Path,
+    rustlib_root: &Path,
+    translated_args: &mut Vec<String>,
+) -> Result<usize, LldDriverError> {
+    let confine_to_sandbox = |raw: &str, err_tok: &str| -> Result<String, LldDriverError> {
+        let norm = absolutize_darwin_path(raw, cwd, err_tok)?;
+        if norm.starts_with(sandbox_root) {
+            Ok(norm.to_string_lossy().into_owned())
+        } else {
+            Err(LldDriverError::UnsupportedFlag(err_tok.to_string()))
+        }
+    };
+    let confine_to_sandbox_or_rustlib =
+        |raw: &str, err_tok: &str| -> Result<String, LldDriverError> {
+            let norm = absolutize_darwin_path(raw, cwd, err_tok)?;
+            if norm.starts_with(sandbox_root) || norm.starts_with(rustlib_root) {
+                Ok(norm.to_string_lossy().into_owned())
+            } else {
+                Err(LldDriverError::UnsupportedFlag(err_tok.to_string()))
+            }
+        };
+
+    match tok {
+        "-L" | "-library-path" | "--library-path" => {
+            let Some(dir) = next else {
+                return Err(LldDriverError::UnsupportedFlag(tok.to_string()));
+            };
+            let abs = confine_to_sandbox_or_rustlib(dir, dir)?;
+            translated_args.push("-L".to_string());
+            translated_args.push(abs);
+            return Ok(2);
+        }
+        "-F" => {
+            let Some(dir) = next else {
+                return Err(LldDriverError::UnsupportedFlag(tok.to_string()));
+            };
+            let abs = confine_to_sandbox_or_rustlib(dir, dir)?;
+            translated_args.push("-F".to_string());
+            translated_args.push(abs);
+            return Ok(2);
+        }
+        "-o" => {
+            let Some(path) = next else {
+                return Err(LldDriverError::UnsupportedFlag(tok.to_string()));
+            };
+            let abs = confine_to_sandbox(path, path)?;
+            translated_args.push("-o".to_string());
+            translated_args.push(abs);
+            return Ok(2);
+        }
+        "-l" => {
+            let Some(name) = next else {
+                return Err(LldDriverError::UnsupportedFlag(tok.to_string()));
+            };
+            if !is_valid_darwin_ident(name) {
+                return Err(LldDriverError::UnsupportedFlag(format!("-l{name}")));
+            }
+            translated_args.push(format!("-l{name}"));
+            return Ok(2);
+        }
+        "-framework" | "-weak_framework" => {
+            let Some(name) = next else {
+                return Err(LldDriverError::UnsupportedFlag(tok.to_string()));
+            };
+            if !is_valid_darwin_ident(name) {
+                return Err(LldDriverError::UnsupportedFlag(format!("{tok} {name}")));
+            }
+            translated_args.push(tok.to_string());
+            translated_args.push(name.to_string());
+            return Ok(2);
+        }
+        "-rpath" => {
+            let Some(val) = next else {
+                return Err(LldDriverError::UnsupportedFlag(tok.to_string()));
+            };
+            if !is_valid_darwin_rpath_value(val) {
+                return Err(LldDriverError::UnsupportedFlag(format!("-rpath {val}")));
+            }
+            translated_args.push("-rpath".to_string());
+            translated_args.push(val.to_string());
+            return Ok(2);
+        }
+        "-undefined" => {
+            let Some(mode) = next else {
+                return Err(LldDriverError::UnsupportedFlag(tok.to_string()));
+            };
+            if mode != "dynamic_lookup" {
+                return Err(LldDriverError::UnsupportedFlag(format!("-undefined {mode}")));
+            }
+            translated_args.push("-undefined".to_string());
+            translated_args.push("dynamic_lookup".to_string());
+            return Ok(2);
+        }
+        "-exported_symbols_list" | "-object_path_lto" | "-cache_path_lto" => {
+            let Some(path) = next else {
+                return Err(LldDriverError::UnsupportedFlag(tok.to_string()));
+            };
+            let abs = confine_to_sandbox(path, path)?;
+            translated_args.push(tok.to_string());
+            translated_args.push(abs);
+            return Ok(2);
+        }
+        "-force_load" => {
+            let Some(path) = next else {
+                return Err(LldDriverError::UnsupportedFlag(tok.to_string()));
+            };
+            let abs = confine_to_sandbox_or_rustlib(path, path)?;
+            translated_args.push("-force_load".to_string());
+            translated_args.push(abs);
+            return Ok(2);
+        }
+        _ => {}
+    }
+
+    if let Some(dir) = tok
+        .strip_prefix("-library-path=")
+        .or_else(|| tok.strip_prefix("--library-path="))
+    {
+        let abs = confine_to_sandbox_or_rustlib(dir, tok)?;
+        translated_args.push("-L".to_string());
+        translated_args.push(abs);
+        return Ok(1);
+    }
+
+    if matches!(
+        tok,
+        "-lto_library"
+            | "-lazy_library"
+            | "-lazy_framework"
+            | "-load_hidden"
+            | "-ld_classic"
+            | "-ld_new"
+    ) || tok.starts_with("-lazy-l")
+    {
+        return Err(LldDriverError::UnsupportedFlag(tok.to_string()));
+    }
+
+    if let Some(dir) = tok.strip_prefix("-L") {
+        let abs = confine_to_sandbox_or_rustlib(dir, tok)?;
+        translated_args.push("-L".to_string());
+        translated_args.push(abs);
+        return Ok(1);
+    }
+
+    if let Some(dir) = tok.strip_prefix("-F") {
+        let abs = confine_to_sandbox_or_rustlib(dir, tok)?;
+        translated_args.push("-F".to_string());
+        translated_args.push(abs);
+        return Ok(1);
+    }
+
+    if let Some(name) = tok.strip_prefix("-l") {
+        if !is_valid_darwin_ident(name) {
+            return Err(LldDriverError::UnsupportedFlag(tok.to_string()));
+        }
+        translated_args.push(format!("-l{name}"));
+        return Ok(1);
+    }
+
+    if matches!(
+        tok,
+        "-dead_strip"
+            | "-ObjC"
+            | "-all_load"
+            | "-no_deduplicate"
+            | "-pie"
+            | "-s"
+            | "-S"
+            | "-x"
+            | "-no_exported_symbols"
+            | "-fixup_chains"
+            | "-no_fixup_chains"
+            | "-no_adhoc_codesign"
+            | "-adhoc_codesign"
+            | "-no_warn_duplicate_libraries"
+            | "-no_compact_unwind"
+    ) {
+        translated_args.push(tok.to_string());
+        return Ok(1);
+    }
+
+    if !tok.starts_with('-') && !tok.starts_with('@') {
+        let abs = confine_to_sandbox_or_rustlib(tok, tok)?;
+        translated_args.push(abs);
+        return Ok(1);
+    }
+
+    Err(LldDriverError::UnsupportedFlag(tok.to_string()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn translate_darwin_cc_args_to_lld(
+    args: &[String],
+    lld_bin: &Path,
+    sysroot_dir: &Path,
+    rustc_sysroot: &Path,
+    meta: &crate::client::sysroot::SysrootMetadata,
+    cwd: Option<&Path>,
+) -> Result<(Vec<String>, Vec<String>), LldDriverError> {
+    let sdk_version = meta
+        .sdk_version
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| LldDriverError::InvalidMetadata("missing sdk_version".into()))?;
+    let min_macos_version = meta
+        .min_macos_version
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| LldDriverError::InvalidMetadata("missing min_macos_version".into()))?;
+    let arch = meta
+        .arch
+        .as_deref()
+        .filter(|a| *a == "arm64")
+        .ok_or_else(|| LldDriverError::InvalidMetadata("expected arch=\"arm64\"".into()))?;
+
+    if !sysroot_dir.is_absolute() {
+        return Err(LldDriverError::InvalidEnv(format!(
+            "sysroot_dir must be absolute: {}",
+            sysroot_dir.display()
+        )));
+    }
+    if !rustc_sysroot.is_absolute() {
+        return Err(LldDriverError::InvalidEnv(format!(
+            "rustc_sysroot must be absolute: {}",
+            rustc_sysroot.display()
+        )));
+    }
+    let norm_sysroot = lexical_normalize(sysroot_dir);
+    let Some(parent) = norm_sysroot.parent() else {
+        return Err(LldDriverError::InvalidEnv(format!(
+            "sysroot_dir has no parent directory: {}",
+            sysroot_dir.display()
+        )));
+    };
+    let sandbox_root = lexical_normalize(parent);
+    if sandbox_root == Path::new("/") {
+        return Err(LldDriverError::InvalidEnv(
+            "sysroot_dir parent must not be '/'".to_string(),
+        ));
+    }
+    let rustlib_root = lexical_normalize(&rustc_sysroot.join("lib").join("rustlib"));
+    let sdk_root = lexical_normalize(&norm_sysroot.join("sdk"));
+
+    let mut expanded = Vec::with_capacity(args.len());
+    let mut total_bytes = 0usize;
+    let mut active_files = HashSet::new();
+    let mut prev_skips_at = false;
+    expand_args_recursive(
+        args,
+        0,
+        &mut total_bytes,
+        &mut active_files,
+        &mut prev_skips_at,
+        &mut expanded,
+    )?;
+
+    let mut translated_args = Vec::with_capacity(expanded.len());
+    let mut i = 0;
+    while i < expanded.len() {
+        let arg = &expanded[i];
+
+        if matches!(
+            arg.as_str(),
+            "-nodefaultlibs" | "-m64" | "-m32" | "-static-libgcc" | "-shared-libgcc"
+        ) || arg.starts_with("-fuse-ld=")
+            || arg.starts_with("-mmacosx-version-min=")
+            || arg.starts_with("-mmacos-version-min=")
+            || arg.starts_with("-mtargetos=")
+        {
+            i += 1;
+            continue;
+        }
+        if arg == "-B" {
+            if i + 1 < expanded.len() {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if arg.starts_with("-B") && arg != "-Bshareable" {
+            i += 1;
+            continue;
+        }
+        if arg == "-arch" {
+            let Some(val) = expanded.get(i + 1) else {
+                return Err(LldDriverError::UnsupportedFlag(arg.clone()));
+            };
+            if val != "arm64" {
+                return Err(LldDriverError::UnsupportedFlag(format!("-arch {val}")));
+            }
+            i += 2;
+            continue;
+        }
+        if arg == "-isysroot" {
+            let Some(path) = expanded.get(i + 1) else {
+                return Err(LldDriverError::UnsupportedFlag(arg.clone()));
+            };
+            let abs = absolutize_darwin_path(path, cwd, path)?;
+            if abs != sdk_root {
+                return Err(LldDriverError::UnsupportedFlag(format!("-isysroot {path}")));
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(path) = arg.strip_prefix("-isysroot=") {
+            let abs = absolutize_darwin_path(path, cwd, arg)?;
+            if abs != sdk_root {
+                return Err(LldDriverError::UnsupportedFlag(arg.clone()));
+            }
+            i += 1;
+            continue;
+        }
+        if arg == "-Xlinker" {
+            let Some(next) = expanded.get(i + 1) else {
+                return Err(LldDriverError::UnsupportedFlag("-Xlinker".to_string()));
+            };
+            if is_darwin_paired_flag(next) {
+                if expanded.get(i + 2).map(String::as_str) != Some("-Xlinker") {
+                    return Err(LldDriverError::UnsupportedFlag(next.clone()));
+                }
+                let Some(val) = expanded.get(i + 3) else {
+                    return Err(LldDriverError::UnsupportedFlag(next.clone()));
+                };
+                handle_darwin_raw_token(
+                    next,
+                    Some(val.as_str()),
+                    cwd,
+                    &sandbox_root,
+                    &rustlib_root,
+                    &mut translated_args,
+                )?;
+                i += 4;
+                continue;
+            }
+            handle_darwin_raw_token(
+                next,
+                None,
+                cwd,
+                &sandbox_root,
+                &rustlib_root,
+                &mut translated_args,
+            )?;
+            i += 2;
+            continue;
+        }
+        if let Some(wl_rest) = arg.strip_prefix("-Wl,") {
+            let parts: Vec<&str> = wl_rest.split(',').collect();
+            if parts.iter().any(|p| p.is_empty()) {
+                return Err(LldDriverError::UnsupportedFlag(arg.clone()));
+            }
+            let mut j = 0;
+            while j < parts.len() {
+                let consumed = handle_darwin_raw_token(
+                    parts[j],
+                    parts.get(j + 1).copied(),
+                    cwd,
+                    &sandbox_root,
+                    &rustlib_root,
+                    &mut translated_args,
+                )?;
+                j += consumed;
+            }
+            i += 1;
+            continue;
+        }
+
+        let consumed = handle_darwin_raw_token(
+            arg,
+            expanded.get(i + 1).map(String::as_str),
+            cwd,
+            &sandbox_root,
+            &rustlib_root,
+            &mut translated_args,
+        )?;
+        i += consumed;
+    }
+
+    let prefix_args = if lld_bin.file_name().and_then(|n| n.to_str()) == Some("rust-lld") {
+        vec!["-flavor".to_string(), "darwin".to_string()]
+    } else {
+        Vec::new()
+    };
+
+    let mut lld_args = Vec::with_capacity(
+        8 + translated_args.len() + meta.ext_dirs.len() * 2 + meta.framework_dirs.len() * 2,
+    );
+    lld_args.push("-arch".to_string());
+    lld_args.push(arch.to_string());
+    lld_args.push("-platform_version".to_string());
+    lld_args.push("macos".to_string());
+    lld_args.push(min_macos_version.to_string());
+    lld_args.push(sdk_version.to_string());
+    lld_args.push("-syslibroot".to_string());
+    lld_args.push(sdk_root.to_string_lossy().into_owned());
+    lld_args.extend(translated_args);
+    for ext_dir in &meta.ext_dirs {
+        lld_args.push("-L".to_string());
+        lld_args.push(norm_sysroot.join(ext_dir).to_string_lossy().into_owned());
+    }
+    for fw_dir in &meta.framework_dirs {
+        lld_args.push("-F".to_string());
+        lld_args.push(norm_sysroot.join(fw_dir).to_string_lossy().into_owned());
+    }
+
+    Ok((prefix_args, lld_args))
+}
+
 /// Expands `@<response_file>` arguments (GNU/LLVM quoting: whitespace split, `'...'`, `"..."`
 /// with `\"`/`\\`, backslash escapes outside quotes, max nesting depth 8, max expanded total
-/// bytes 16 MiB) and translates `rustc` cc-flavor arguments into raw `ld.lld` arguments
-/// strictly rooted in `sysroot_dir` and `rustc_sysroot` (ZERO host `/usr/lib` paths!).
+/// bytes 16 MiB) and translates `rustc` cc-flavor arguments into raw `ld.lld` / `ld64.lld`
+/// arguments strictly rooted in `sysroot_dir` and `rustc_sysroot` (ZERO host `/usr/lib` paths!).
 ///
 /// Returns `(prefix_args, lld_args)`:
-/// - `prefix_args` is `vec!["-flavor", "gnu"]` when `lld_bin` basename is `"rust-lld"`, else `vec![]`.
+/// - `prefix_args` is `vec!["-flavor", "gnu"]` (Linux) or `vec!["-flavor", "darwin"]` (Darwin)
+///   when `lld_bin` basename is `"rust-lld"`, else `vec![]`.
 ///   `prefix_args` MUST ALWAYS be passed directly on `Command::args` (NEVER inside `@<rsp>`,
 ///   because LLVM `lld::lldMain` parses `-flavor` BEFORE expanding response files!).
-/// - `lld_args` contains all remaining `ld.lld` flags (`--sysroot=...`, CRT prelude, translated
-///   args, `-L <sysroot>/lib`, CRT epilogue), eligible for GNU-quoted `@<rsp>` batching.
+/// - `lld_args` contains all remaining linker flags, eligible for GNU-quoted `@<rsp>` batching.
 pub fn translate_cc_args_to_lld(
     args: &[String],
     lld_bin: &Path,
@@ -430,13 +928,43 @@ pub fn translate_cc_args_to_lld_with_options(
     meta: &crate::client::sysroot::SysrootMetadata,
     strip_lto_flags: bool,
 ) -> Result<(Vec<String>, Vec<String>), LldDriverError> {
+    translate_cc_args_to_lld_with_cwd(
+        args,
+        lld_bin,
+        sysroot_dir,
+        rustc_sysroot,
+        meta,
+        strip_lto_flags,
+        None,
+    )
+}
+
+/// Like `translate_cc_args_to_lld_with_options`, additionally resolving relative paths
+/// against `cwd` (required on Darwin because `lld` is spawned inside an empty worker-owned
+/// `current_dir` to neutralize `@rpath`/`@loader_path`/`@executable_path` response-file expansion).
+pub fn translate_cc_args_to_lld_with_cwd(
+    args: &[String],
+    lld_bin: &Path,
+    sysroot_dir: &Path,
+    rustc_sysroot: &Path,
+    meta: &crate::client::sysroot::SysrootMetadata,
+    strip_lto_flags: bool,
+    cwd: Option<&Path>,
+) -> Result<(Vec<String>, Vec<String>), LldDriverError> {
     let pt_interp = match meta.flavor {
         crate::client::sysroot::SysrootFlavor::Linux => meta
             .pt_interp
             .as_deref()
             .ok_or_else(|| LldDriverError::InvalidMetadata("missing pt_interp".into()))?,
         crate::client::sysroot::SysrootFlavor::Darwin => {
-            return Err(LldDriverError::UnsupportedFlavor("darwin".to_string()));
+            return translate_darwin_cc_args_to_lld(
+                args,
+                lld_bin,
+                sysroot_dir,
+                rustc_sysroot,
+                meta,
+                cwd,
+            );
         }
     };
     if !sysroot_dir.is_absolute() {
@@ -482,13 +1010,13 @@ pub fn translate_cc_args_to_lld_with_options(
     let mut expanded = Vec::with_capacity(args.len());
     let mut total_bytes = 0usize;
     let mut active_files = HashSet::new();
-    let mut prev_is_xlinker = false;
+    let mut prev_skips_at = false;
     expand_args_recursive(
         args,
         0,
         &mut total_bytes,
         &mut active_files,
-        &mut prev_is_xlinker,
+        &mut prev_skips_at,
         &mut expanded,
     )?;
 
@@ -1014,30 +1542,32 @@ fn run_lld_driver_inner(
         }
     };
 
-    let (prefix_args, mut lld_args) = match translate_cc_args_to_lld_with_options(
+    let orig_cwd = match std::env::current_dir() {
+        Ok(d) => d,
+        Err(e) => {
+            return record_fallback_and_report(
+                fallback_ref,
+                &format!("failed reading current_dir: {e}"),
+                2,
+            );
+        }
+    };
+
+    let (prefix_args, mut lld_args) = match translate_cc_args_to_lld_with_cwd(
         args,
         lld_bin,
         sysroot_dir,
         rustc_sysroot,
         &meta,
         bitcode_ipc_sock.is_some(),
+        Some(orig_cwd.as_path()),
     ) {
         Ok(res) => res,
         Err(e) => return record_fallback_and_report(fallback_ref, &e.to_string(), 2),
     };
 
     if let Some(sock_path) = bitcode_ipc_sock {
-        let cwd = match std::env::current_dir() {
-            Ok(d) => d,
-            Err(e) => {
-                return record_bitcode_error_and_report(
-                    bitcode_err_file,
-                    &format!("failed reading current_dir for bitcode swap: {e}"),
-                    3,
-                );
-            }
-        };
-        let targets = collect_bitcode_object_arg_indices(&lld_args, &cwd);
+        let targets = collect_bitcode_object_arg_indices(&lld_args, &orig_cwd);
         if !targets.is_empty() {
             let mut seen = HashSet::new();
             let mut bitcode_objects = Vec::new();
@@ -1078,34 +1608,82 @@ fn run_lld_driver_inner(
 
     let total_bytes: usize = lld_args.iter().map(String::len).sum();
     let mut _rsp_guard: Option<tempfile::NamedTempFile> = None;
+    let mut _rsp_dir_guard: Option<tempfile::TempDir> = None;
+    let mut _empty_cwd_guard: Option<tempfile::TempDir> = None;
+
+    let is_darwin = meta.flavor == crate::client::sysroot::SysrootFlavor::Darwin;
+    let tmp_dir = std::env::var_os("TMPDIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
 
     let mut cmd = Command::new(lld_bin);
     cmd.args(&prefix_args);
-    if total_bytes > DRIVER_RSP_THRESHOLD_BYTES {
-        let tmp_dir = std::env::var_os("TMPDIR")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        let mut rsp = match tempfile::NamedTempFile::new_in(&tmp_dir) {
-            Ok(f) => f,
+    if is_darwin {
+        let empty_cwd = match tempfile::TempDir::new_in(&tmp_dir) {
+            Ok(d) => d,
             Err(e) => {
                 return record_fallback_and_report(
                     fallback_ref,
-                    &format!("failed creating lld response file in {}: {e}", tmp_dir.display()),
+                    &format!(
+                        "failed creating empty Darwin lld cwd in {}: {e}",
+                        tmp_dir.display()
+                    ),
                     2,
                 );
             }
         };
-        let body = format_gnu_response_file(&lld_args);
-        if let Err(e) = rsp.write_all(body.as_bytes()).and_then(|()| rsp.flush()) {
-            return record_fallback_and_report(
-                fallback_ref,
-                &format!("failed writing lld response file: {e}"),
-                2,
-            );
+        cmd.current_dir(empty_cwd.path());
+        _empty_cwd_guard = Some(empty_cwd);
+    }
+    if total_bytes > DRIVER_RSP_THRESHOLD_BYTES {
+        if is_darwin {
+            let rsp_dir = match tempfile::TempDir::new_in(&tmp_dir) {
+                Ok(d) => d,
+                Err(e) => {
+                    return record_fallback_and_report(
+                        fallback_ref,
+                        &format!(
+                            "failed creating isolated Darwin rsp dir in {}: {e}",
+                            tmp_dir.display()
+                        ),
+                        2,
+                    );
+                }
+            };
+            let rsp_path = rsp_dir.path().join("args.rsp");
+            let body = format_gnu_response_file(&lld_args);
+            if let Err(e) = std::fs::write(&rsp_path, body.as_bytes()) {
+                return record_fallback_and_report(
+                    fallback_ref,
+                    &format!("failed writing lld response file {}: {e}", rsp_path.display()),
+                    2,
+                );
+            }
+            cmd.arg(format!("@{}", rsp_path.display()));
+            _rsp_dir_guard = Some(rsp_dir);
+        } else {
+            let mut rsp = match tempfile::NamedTempFile::new_in(&tmp_dir) {
+                Ok(f) => f,
+                Err(e) => {
+                    return record_fallback_and_report(
+                        fallback_ref,
+                        &format!("failed creating lld response file in {}: {e}", tmp_dir.display()),
+                        2,
+                    );
+                }
+            };
+            let body = format_gnu_response_file(&lld_args);
+            if let Err(e) = rsp.write_all(body.as_bytes()).and_then(|()| rsp.flush()) {
+                return record_fallback_and_report(
+                    fallback_ref,
+                    &format!("failed writing lld response file: {e}"),
+                    2,
+                );
+            }
+            cmd.arg(format!("@{}", rsp.path().display()));
+            _rsp_guard = Some(rsp);
         }
-        cmd.arg(format!("@{}", rsp.path().display()));
-        _rsp_guard = Some(rsp);
     } else {
         cmd.args(&lld_args);
     }
@@ -2053,12 +2631,8 @@ mod tests {
         assert!(err.contains("4 KiB"), "unexpected error: {err}");
     }
 
-    #[test]
-    fn translate_cc_args_returns_unsupported_flavor_for_darwin_in_m13b1() {
-        let dir = TempDir::new().unwrap();
-        let sysroot_dir = dir.path().join("sysroot");
-        let rustc_sysroot = dir.path().join("rustc-sysroot");
-        let darwin_meta = SysrootMetadata {
+    fn sample_darwin_meta() -> SysrootMetadata {
+        SysrootMetadata {
             version: SYSROOT_METADATA_VERSION,
             flavor: SysrootFlavor::Darwin,
             target_triple: "aarch64-apple-darwin".to_string(),
@@ -2071,21 +2645,88 @@ mod tests {
             arch: Some("arm64".to_string()),
             ext_dirs: Vec::new(),
             framework_dirs: Vec::new(),
-        };
+        }
+    }
 
-        let err = translate_cc_args_to_lld(
-            &["foo.o".to_string(), "-o".to_string(), "app".to_string()],
-            Path::new("/usr/bin/rust-lld"),
-            &sysroot_dir,
-            &rustc_sysroot,
-            &darwin_meta,
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err, LldDriverError::UnsupportedFlavor(ref f) if f == "darwin"),
-            "expected UnsupportedFlavor(\"darwin\"), got {err:?}"
-        );
+    #[test]
+    fn translate_cc_args_validates_darwin_and_linux_metadata_and_requires_cwd_for_relative_paths() {
+        let dir = TempDir::new().unwrap();
+        let sandbox_dir = dir.path().join("job_meta");
+        let sysroot_dir = sandbox_dir.join("sysroot");
+        let rustc_sysroot = dir.path().join("rustc-sysroot");
+        std::fs::create_dir_all(&sysroot_dir).unwrap();
+        std::fs::create_dir_all(&rustc_sysroot).unwrap();
 
+        let base_darwin = sample_darwin_meta();
+
+        for (label, mutate) in [
+            (
+                "missing sdk_version",
+                Box::new(|m: &mut SysrootMetadata| m.sdk_version = None)
+                    as Box<dyn Fn(&mut SysrootMetadata)>,
+            ),
+            (
+                "empty sdk_version",
+                Box::new(|m: &mut SysrootMetadata| m.sdk_version = Some(String::new())),
+            ),
+            (
+                "missing min_macos_version",
+                Box::new(|m: &mut SysrootMetadata| m.min_macos_version = None),
+            ),
+            (
+                "empty min_macos_version",
+                Box::new(|m: &mut SysrootMetadata| m.min_macos_version = Some(String::new())),
+            ),
+            (
+                "missing arch",
+                Box::new(|m: &mut SysrootMetadata| m.arch = None),
+            ),
+            (
+                "bad arch",
+                Box::new(|m: &mut SysrootMetadata| m.arch = Some("x86_64".to_string())),
+            ),
+        ] {
+            let mut m = base_darwin.clone();
+            mutate(&mut m);
+            let err = translate_cc_args_to_lld(
+                &["foo.o".to_string(), "-o".to_string(), "app".to_string()],
+                Path::new("/usr/bin/rust-lld"),
+                &sysroot_dir,
+                &rustc_sysroot,
+                &m,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, LldDriverError::InvalidMetadata(_)),
+                "expected InvalidMetadata for {label}, got {err:?}"
+            );
+        }
+
+        // Relative paths with cwd == None must fail with UnsupportedFlag.
+        for rel_case in [
+            vec!["foo.o".to_string()],
+            vec!["-o".to_string(), "app".to_string()],
+            vec!["-Lrel".to_string()],
+            vec!["-Frel".to_string()],
+            vec!["-isysroot".to_string(), "sdk".to_string()],
+        ] {
+            let err = translate_cc_args_to_lld_with_cwd(
+                &rel_case,
+                Path::new("/usr/bin/rust-lld"),
+                &sysroot_dir,
+                &rustc_sysroot,
+                &base_darwin,
+                false,
+                None,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, LldDriverError::UnsupportedFlag(_)),
+                "expected UnsupportedFlag for {rel_case:?} with cwd=None, got {err:?}"
+            );
+        }
+
+        // Missing Linux pt_interp returns InvalidMetadata.
         let mut broken_linux_meta = sample_meta(false);
         broken_linux_meta.pt_interp = None;
         let meta_err = translate_cc_args_to_lld(
@@ -2099,6 +2740,444 @@ mod tests {
         assert!(
             matches!(meta_err, LldDriverError::InvalidMetadata(_)),
             "expected InvalidMetadata for missing Linux pt_interp, got {meta_err:?}"
+        );
+    }
+
+    #[test]
+    fn translate_darwin_basic_rustc_invocation_emits_flavor_platform_syslibroot_ext_and_frameworks() {
+        let dir = TempDir::new().unwrap();
+        let sandbox_dir = dir.path().join("job_darwin_basic");
+        let sysroot_dir = sandbox_dir.join("sysroot");
+        let sdk_dir = sysroot_dir.join("sdk");
+        let work_dir = sandbox_dir.join("src");
+        let deps_dir = sandbox_dir.join("deps");
+        let rustc_sysroot = dir.path().join("toolchain");
+        let rustlib_dir = rustc_sysroot
+            .join("lib")
+            .join("rustlib")
+            .join("aarch64-apple-darwin")
+            .join("lib");
+        std::fs::create_dir_all(&sdk_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::create_dir_all(&deps_dir).unwrap();
+        std::fs::create_dir_all(&rustlib_dir).unwrap();
+
+        let mut meta = sample_darwin_meta();
+        meta.ext_dirs = vec!["ext/0".to_string()];
+        meta.framework_dirs = vec!["ext/frameworks/0".to_string()];
+
+        let args = vec![
+            "-arch".to_string(),
+            "arm64".to_string(),
+            "-mmacosx-version-min=13.0".to_string(),
+            "-mmacos-version-min=13.0".to_string(),
+            "-mtargetos=macos13.0".to_string(),
+            "-nodefaultlibs".to_string(),
+            "-m64".to_string(),
+            "-fuse-ld=lld".to_string(),
+            "-B/usr/bin".to_string(),
+            "-B".to_string(),
+            "/usr/libexec".to_string(),
+            "-isysroot".to_string(),
+            "../sysroot/sdk".to_string(),
+            format!("-isysroot={}", sdk_dir.display()),
+            "-library-path".to_string(),
+            deps_dir.to_string_lossy().into_owned(),
+            "-L".to_string(),
+            rustlib_dir.to_string_lossy().into_owned(),
+            "-Wl,-x".to_string(),
+            "-Wl,-no_exported_symbols".to_string(),
+            "-dead_strip".to_string(),
+            "-lSystem".to_string(),
+            "-l".to_string(),
+            "c++".to_string(),
+            "main.o".to_string(),
+            "-o".to_string(),
+            "../emit/app".to_string(),
+        ];
+
+        let (prefix_rust_lld, lld_args) = translate_cc_args_to_lld_with_cwd(
+            &args,
+            Path::new("/opt/rust/bin/rust-lld"),
+            &sysroot_dir,
+            &rustc_sysroot,
+            &meta,
+            false,
+            Some(&work_dir),
+        )
+        .unwrap();
+        assert_eq!(prefix_rust_lld, vec!["-flavor", "darwin"]);
+
+        let (prefix_ld64, lld_args_ld64) = translate_cc_args_to_lld_with_cwd(
+            &args,
+            Path::new("/usr/bin/ld64.lld"),
+            &sysroot_dir,
+            &rustc_sysroot,
+            &meta,
+            false,
+            Some(&work_dir),
+        )
+        .unwrap();
+        assert!(prefix_ld64.is_empty());
+        assert_eq!(lld_args, lld_args_ld64);
+
+        assert_eq!(
+            &lld_args[0..8],
+            &[
+                "-arch",
+                "arm64",
+                "-platform_version",
+                "macos",
+                "13.0",
+                "14.5",
+                "-syslibroot",
+                &sdk_dir.to_string_lossy(),
+            ]
+        );
+        assert!(lld_args.contains(&"-x".to_string()));
+        assert!(lld_args.contains(&"-no_exported_symbols".to_string()));
+        assert!(lld_args.contains(&"-dead_strip".to_string()));
+        assert!(lld_args.contains(&"-lSystem".to_string()));
+        assert!(lld_args.contains(&"-lc++".to_string()));
+        assert!(lld_args.contains(&work_dir.join("main.o").to_string_lossy().into_owned()));
+        assert!(lld_args.contains(&sandbox_dir.join("emit/app").to_string_lossy().into_owned()));
+        assert!(lld_args.windows(2).any(|w| w == ["-L", &deps_dir.to_string_lossy()]));
+        assert!(lld_args.windows(2).any(|w| w == ["-L", &rustlib_dir.to_string_lossy()]));
+        assert!(!lld_args.iter().any(|a| {
+            a == "-nodefaultlibs"
+                || a == "-m64"
+                || a.starts_with("-mmacos")
+                || a.starts_with("-mtargetos")
+                || a.starts_with("-isysroot")
+                || a.starts_with("-fuse-ld")
+                || a.starts_with("-B")
+                || a == "/usr/libexec"
+        }));
+
+        let len = lld_args.len();
+        assert_eq!(
+            &lld_args[len - 4..len],
+            &[
+                "-L",
+                &sysroot_dir.join("ext/0").to_string_lossy(),
+                "-F",
+                &sysroot_dir.join("ext/frameworks/0").to_string_lossy(),
+            ]
+        );
+    }
+
+    #[test]
+    fn translate_darwin_allows_rpath_at_tokens_without_rsp_expansion() {
+        let dir = TempDir::new().unwrap();
+        let sandbox_dir = dir.path().join("job_rpath");
+        let sysroot_dir = sandbox_dir.join("sysroot");
+        let work_dir = sandbox_dir.join("src");
+        let rustc_sysroot = dir.path().join("toolchain");
+        std::fs::create_dir_all(&sysroot_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::create_dir_all(&rustc_sysroot).unwrap();
+
+        let meta = sample_darwin_meta();
+        let (_, lld_args) = translate_cc_args_to_lld_with_cwd(
+            &[
+                "-Wl,-rpath,@loader_path/../lib".to_string(),
+                "-Xlinker".to_string(),
+                "-rpath".to_string(),
+                "-Xlinker".to_string(),
+                "@rpath/Frameworks".to_string(),
+                "-rpath".to_string(),
+                "@executable_path/lib".to_string(),
+                "-rpath".to_string(),
+                "@loader_path".to_string(),
+                "main.o".to_string(),
+            ],
+            Path::new("/usr/bin/rust-lld"),
+            &sysroot_dir,
+            &rustc_sysroot,
+            &meta,
+            false,
+            Some(&work_dir),
+        )
+        .unwrap();
+
+        assert!(lld_args.windows(2).any(|w| w == ["-rpath", "@loader_path/../lib"]));
+        assert!(lld_args.windows(2).any(|w| w == ["-rpath", "@rpath/Frameworks"]));
+        assert!(lld_args.windows(2).any(|w| w == ["-rpath", "@executable_path/lib"]));
+        assert!(lld_args.windows(2).any(|w| w == ["-rpath", "@loader_path"]));
+    }
+
+    #[test]
+    fn translate_darwin_allows_confined_rustc_paths_and_rejects_escape() {
+        let dir = TempDir::new().unwrap();
+        let sandbox_dir = dir.path().join("job_confine");
+        let sysroot_dir = sandbox_dir.join("sysroot");
+        let work_dir = sandbox_dir.join("src");
+        let tmp_dir = sandbox_dir.join("tmp");
+        let rustc_sysroot = dir.path().join("toolchain");
+        let rustlib_dir = rustc_sysroot
+            .join("lib")
+            .join("rustlib")
+            .join("aarch64-apple-darwin")
+            .join("lib");
+        std::fs::create_dir_all(&sysroot_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::fs::create_dir_all(&rustlib_dir).unwrap();
+
+        let meta = sample_darwin_meta();
+        let syms = tmp_dir.join("syms");
+        let lto_o = tmp_dir.join("lto.o");
+        let lto_cache = tmp_dir.join("lto_cache");
+        let rlib = rustlib_dir.join("libfoo.rlib");
+
+        let (_, ok_args) = translate_cc_args_to_lld_with_cwd(
+            &[
+                format!("-Wl,-exported_symbols_list,{}", syms.display()),
+                format!("-Wl,-object_path_lto,{}", lto_o.display()),
+                "-cache_path_lto".to_string(),
+                lto_cache.to_string_lossy().into_owned(),
+                format!("-Wl,-force_load,{}", rlib.display()),
+                "-framework".to_string(),
+                "CoreFoundation".to_string(),
+                "-weak_framework".to_string(),
+                "Metal".to_string(),
+                "-Wl,-undefined,dynamic_lookup".to_string(),
+                "main.o".to_string(),
+            ],
+            Path::new("/usr/bin/ld64.lld"),
+            &sysroot_dir,
+            &rustc_sysroot,
+            &meta,
+            false,
+            Some(&work_dir),
+        )
+        .unwrap();
+
+        assert!(ok_args.windows(2).any(|w| w == ["-exported_symbols_list", &syms.to_string_lossy()]));
+        assert!(ok_args.windows(2).any(|w| w == ["-object_path_lto", &lto_o.to_string_lossy()]));
+        assert!(ok_args.windows(2).any(|w| w == ["-cache_path_lto", &lto_cache.to_string_lossy()]));
+        assert!(ok_args.windows(2).any(|w| w == ["-force_load", &rlib.to_string_lossy()]));
+        assert!(ok_args.windows(2).any(|w| w == ["-framework", "CoreFoundation"]));
+        assert!(ok_args.windows(2).any(|w| w == ["-weak_framework", "Metal"]));
+        assert!(ok_args.windows(2).any(|w| w == ["-undefined", "dynamic_lookup"]));
+
+        let bad_cases: Vec<Vec<String>> = vec![
+            vec!["-exported_symbols_list".into(), "/etc/passwd".into()],
+            vec!["-exported_symbols_list".into(), rlib.to_string_lossy().into_owned()],
+            vec!["-isysroot".into(), "/host/sdk".into()],
+            vec!["-F".into(), "/opt/homebrew/Frameworks".into()],
+            vec!["-L".into(), "/usr/lib".into()],
+            vec!["-o".into(), "/tmp/escape".into()],
+            vec!["-o".into(), String::new()],
+            vec!["-oapp".into()],
+            vec!["-order_file".into(), "x".into()],
+            vec!["-Wl,-order_file,x".into()],
+            vec!["-lto_library".into(), "/tmp/x".into()],
+            vec!["-lazy_library".into(), "/tmp/x".into()],
+            vec!["-lazy_framework".into(), "Foo".into()],
+            vec!["-load_hidden".into(), "x".into()],
+            vec!["-ld_classic".into()],
+            vec!["-ld_new".into()],
+            vec!["-lazy-lSystem".into()],
+            vec!["/etc/passwd".into()],
+            vec!["-dylib".into()],
+            vec!["-shared".into()],
+            vec!["-bundle".into()],
+            vec!["-install_name".into(), "foo".into()],
+            vec!["-sectcreate".into(), "a".into(), "b".into(), "c".into()],
+            vec!["-filelist".into(), "x".into()],
+            vec!["-syslibroot".into(), "/".into()],
+            vec!["-arch".into(), "x86_64".into()],
+            vec!["-Xlinker".into(), "-rpath".into(), "main.o".into()],
+            vec!["-Wl,@evil.rsp".into()],
+            vec!["-Xlinker".into(), "@evil.rsp".into()],
+            vec!["@".into()],
+            vec!["-undefined".into(), "suppress".into()],
+            vec!["-Wl,-rpath".into()],
+            vec!["-Wl,".into()],
+            vec!["-Wl,-x,".into()],
+            vec!["-l:libfoo.a".into()],
+            vec!["-l../evil".into()],
+            vec!["-rpath".into(), "/usr/lib".into()],
+            vec!["-rpath".into(), "@loader_path/bad path".into()],
+            vec!["-Bshareable".into()],
+        ];
+        for bad in bad_cases {
+            let err = translate_cc_args_to_lld_with_cwd(
+                &bad,
+                Path::new("/usr/bin/ld64.lld"),
+                &sysroot_dir,
+                &rustc_sysroot,
+                &meta,
+                false,
+                Some(&work_dir),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, LldDriverError::UnsupportedFlag(_)),
+                "expected UnsupportedFlag for {bad:?}, got {err:?}"
+            );
+        }
+
+        let missing_rsp_err = translate_cc_args_to_lld_with_cwd(
+            &["@evil.rsp".to_string()],
+            Path::new("/usr/bin/ld64.lld"),
+            &sysroot_dir,
+            &rustc_sysroot,
+            &meta,
+            false,
+            Some(&work_dir),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(missing_rsp_err, LldDriverError::ResponseFile { .. }),
+            "expected ResponseFile for missing @evil.rsp, got {missing_rsp_err:?}"
+        );
+    }
+
+    #[test]
+    fn run_lld_driver_darwin_spawns_in_empty_cwd_and_isolated_rsp_dir() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = TempDir::new().unwrap();
+        let sandbox_dir = dir.path().join("job_darwin_spawn");
+        let sysroot_dir = sandbox_dir.join("sysroot");
+        let decoy_dir = sandbox_dir.join("decoy_src");
+        let rustc_sysroot = dir.path().join("toolchain");
+        std::fs::create_dir_all(&sysroot_dir).unwrap();
+        std::fs::create_dir_all(&decoy_dir).unwrap();
+        std::fs::create_dir_all(&rustc_sysroot).unwrap();
+
+        let meta = sample_darwin_meta();
+        std::fs::write(
+            sysroot_dir.join(crate::client::sysroot::SYSROOT_METADATA_REL_PATH),
+            serde_json::to_vec(&meta).unwrap(),
+        )
+        .unwrap();
+
+        // Decoy @loader_path file inside decoy_dir must NOT be opened as a response file.
+        std::fs::write(decoy_dir.join("@loader_path"), b"-evil-flag\n").unwrap();
+        let (_, decoy_args) = translate_cc_args_to_lld_with_cwd(
+            &[
+                "-rpath".to_string(),
+                "@loader_path".to_string(),
+                "main.o".to_string(),
+            ],
+            Path::new("/usr/bin/ld64.lld"),
+            &sysroot_dir,
+            &rustc_sysroot,
+            &meta,
+            false,
+            Some(&decoy_dir),
+        )
+        .unwrap();
+        assert!(decoy_args.windows(2).any(|w| w == ["-rpath", "@loader_path"]));
+        assert!(!decoy_args.contains(&"-evil-flag".to_string()));
+
+        let pwd_file = dir.path().join("child_pwd.txt");
+        let cwd_entries_file = dir.path().join("child_cwd_entries.txt");
+        let args_file = dir.path().join("child_args.txt");
+        let rsp_dir_pwd_file = dir.path().join("rsp_dir_pwd.txt");
+        let rsp_dir_entries_file = dir.path().join("rsp_dir_entries.txt");
+        let fake_ld64 = dir.path().join("ld64.lld");
+        let script = format!(
+            "#!/bin/sh\npwd -P > '{}'\nls -A > '{}'\nprintf '%s\\n' \"$@\" > '{}'\n: > '{}'\n: > '{}'\nfor a in \"$@\"; do\n  case \"$a\" in\n    @*)\n      rsp=\"${{a#@}}\"\n      rsp_dir=\"$(dirname \"$rsp\")\"\n      (cd \"$rsp_dir\" && pwd -P) > '{}'\n      ls -A \"$rsp_dir\" > '{}'\n      ;;\n  esac\ndone\n",
+            pwd_file.display(),
+            cwd_entries_file.display(),
+            args_file.display(),
+            rsp_dir_pwd_file.display(),
+            rsp_dir_entries_file.display(),
+            rsp_dir_pwd_file.display(),
+            rsp_dir_entries_file.display(),
+        );
+        std::fs::write(&fake_ld64, script).unwrap();
+        std::fs::set_permissions(&fake_ld64, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let expected_tmp_root = std::fs::canonicalize(
+            std::env::var_os("TMPDIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir),
+        )
+        .unwrap();
+        let orig_cwd = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+
+        let fallback_file = dir.path().join("fallback.txt");
+        let main_o = sandbox_dir.join("main.o");
+        let out_bin = sandbox_dir.join("app");
+        let small_code = run_lld_driver_inner(
+            &[
+                main_o.to_string_lossy().into_owned(),
+                "-o".to_string(),
+                out_bin.to_string_lossy().into_owned(),
+            ],
+            &fake_ld64,
+            &sysroot_dir,
+            &rustc_sysroot,
+            Some(&fallback_file),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(small_code, 0);
+        assert!(!fallback_file.exists());
+
+        let small_pwd = PathBuf::from(std::fs::read_to_string(&pwd_file).unwrap().trim());
+        assert!(
+            small_pwd.starts_with(&expected_tmp_root),
+            "expected child pwd {} under {}",
+            small_pwd.display(),
+            expected_tmp_root.display()
+        );
+        assert_ne!(small_pwd, orig_cwd);
+        assert!(std::fs::read_to_string(&cwd_entries_file).unwrap().trim().is_empty());
+
+        // Above DRIVER_RSP_THRESHOLD_BYTES: @<rsp> lives in a separate temp dir containing only args.rsp.
+        let mut big_args = Vec::new();
+        let mut approx_bytes = 0usize;
+        let mut idx = 0usize;
+        while approx_bytes <= DRIVER_RSP_THRESHOLD_BYTES + 1024 {
+            let obj = sandbox_dir.join(format!("obj_{idx}_{}.o", "x".repeat(64)));
+            approx_bytes += obj.as_os_str().len();
+            big_args.push(obj.to_string_lossy().into_owned());
+            idx += 1;
+        }
+        big_args.push("-o".to_string());
+        big_args.push(out_bin.to_string_lossy().into_owned());
+
+        let big_code = run_lld_driver_inner(
+            &big_args,
+            &fake_ld64,
+            &sysroot_dir,
+            &rustc_sysroot,
+            Some(&fallback_file),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(big_code, 0);
+        assert!(!fallback_file.exists());
+
+        let big_pwd = PathBuf::from(std::fs::read_to_string(&pwd_file).unwrap().trim());
+        assert!(big_pwd.starts_with(&expected_tmp_root));
+        assert_ne!(big_pwd, orig_cwd);
+        assert!(std::fs::read_to_string(&cwd_entries_file).unwrap().trim().is_empty());
+
+        let recorded_args = std::fs::read_to_string(&args_file).unwrap();
+        let rsp_arg = recorded_args
+            .lines()
+            .find(|l| l.starts_with('@'))
+            .expect("expected @rsp arg above DRIVER_RSP_THRESHOLD_BYTES");
+        let rsp_path = PathBuf::from(rsp_arg.strip_prefix('@').unwrap());
+        assert_eq!(rsp_path.file_name().and_then(|n| n.to_str()), Some("args.rsp"));
+        let rsp_dir = PathBuf::from(std::fs::read_to_string(&rsp_dir_pwd_file).unwrap().trim());
+        assert!(rsp_dir.starts_with(&expected_tmp_root));
+        assert_ne!(rsp_dir, big_pwd);
+        assert_eq!(
+            std::fs::read_to_string(&rsp_dir_entries_file).unwrap().trim(),
+            "args.rsp"
         );
     }
 }

@@ -477,8 +477,62 @@ fn is_valid_missing_native_lib_component(name: &str) -> bool {
             .any(|c| matches!(c, '/' | '\\' | '\0' | '"') || c.is_control())
 }
 
+// Single-arch 64-bit little-endian ARM64 Mach-O executable header constants.
+const MACHO_MAGIC_64_LE: [u8; 4] = [0xcf, 0xfa, 0xed, 0xfe]; // 0xfeedfacf LE
+const MACHO_CPU_TYPE_ARM64: u32 = 0x0100_000c; // CPU_TYPE_ARM64
+const MACHO_FILETYPE_EXECUTE: u32 = 2; // MH_EXECUTE
+const MACHO_HEADER_64_BYTES: usize = 32;
+
+/// Validates that `header` (at least 32 bytes from offset 0 of a file of length `file_size`)
+/// is a single-arch 64-bit little-endian ARM64 Mach-O executable (`MH_EXECUTE`), rejecting
+/// fat/universal binaries (`0xcafebabe`/`0xbebafeca`/`0xcafebabf`/`0xbfbafeca`), ELF,
+/// truncated load commands (`32 + sizeofcmds > file_size`), and non-ARM64 / non-executable Mach-O.
+/// Exported `pub` so integration tests under `tests/` can assert directly on linked outputs.
+pub fn validate_macho_arm64_executable_header(
+    header: &[u8],
+    file_size: u64,
+) -> Result<(), String> {
+    if header.len() < MACHO_HEADER_64_BYTES || file_size < MACHO_HEADER_64_BYTES as u64 {
+        return Err(format!("Mach-O output too small ({file_size} bytes)"));
+    }
+    let magic = &header[0..4];
+    if matches!(
+        magic,
+        [0xca, 0xfe, 0xba, 0xbe]
+            | [0xbe, 0xba, 0xfe, 0xca]
+            | [0xca, 0xfe, 0xba, 0xbf]
+            | [0xbf, 0xba, 0xfe, 0xca]
+    ) {
+        return Err("fat/universal Mach-O executable is unsupported".to_string());
+    }
+    if magic != MACHO_MAGIC_64_LE {
+        return Err(format!("unexpected Mach-O magic {:02x?}", magic));
+    }
+    let cputype = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+    if cputype != MACHO_CPU_TYPE_ARM64 {
+        return Err(format!(
+            "unexpected Mach-O cputype 0x{cputype:08x} (expected arm64)"
+        ));
+    }
+    let filetype = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
+    if filetype != MACHO_FILETYPE_EXECUTE {
+        return Err(format!(
+            "unexpected Mach-O filetype {filetype} (expected MH_EXECUTE=2)"
+        ));
+    }
+    let sizeofcmds = u32::from_le_bytes([header[20], header[21], header[22], header[23]]) as u64;
+    if (MACHO_HEADER_64_BYTES as u64).saturating_add(sizeofcmds) > file_size {
+        return Err(format!(
+            "Mach-O load commands (32 + {sizeofcmds}) exceed file size {file_size}"
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn parse_lld_missing_native_libs(stderr: &[u8]) -> Vec<String> {
-    const NEEDLE: &str = "unable to find library -l";
+    const GNU_NEEDLE: &str = "unable to find library -l";
+    const DARWIN_LIB_NEEDLE: &str = "library not found for -l";
+    const DARWIN_FW_NEEDLE: &str = "framework not found ";
 
     let lossy = String::from_utf8_lossy(stderr);
     let mut texts = Vec::new();
@@ -498,8 +552,8 @@ pub(crate) fn parse_lld_missing_native_libs(stderr: &[u8]) -> Vec<String> {
     for text in &texts {
         for diag_line in text.lines() {
             let mut offset = 0;
-            while let Some(pos) = diag_line[offset..].find(NEEDLE) {
-                let start = offset + pos + NEEDLE.len();
+            while let Some(pos) = diag_line[offset..].find(GNU_NEEDLE) {
+                let start = offset + pos + GNU_NEEDLE.len();
                 let rest = &diag_line[start..];
                 let token_end = rest
                     .find(|c: char| c.is_ascii_whitespace())
@@ -516,6 +570,52 @@ pub(crate) fn parse_lld_missing_native_libs(stderr: &[u8]) -> Vec<String> {
                     }
                 }
                 offset = start + token_end;
+            }
+
+            let mut offset = 0;
+            while let Some(pos) = diag_line[offset..].find(DARWIN_LIB_NEEDLE) {
+                let start = offset + pos + DARWIN_LIB_NEEDLE.len();
+                let rest = &diag_line[start..];
+                let token_end = rest
+                    .find(|c: char| c.is_ascii_whitespace())
+                    .unwrap_or(rest.len());
+                let token = rest[..token_end].trim_end_matches(['\r', ',', ';', ')', '"', '\'']);
+                if !token.starts_with(':')
+                    && is_valid_missing_native_lib_component(token)
+                    && seen.insert(token.to_string())
+                {
+                    libs.push(token.to_string());
+                    if libs.len() >= MAX_MISSING_NATIVE_LIBS {
+                        return libs;
+                    }
+                }
+                offset = start + token_end;
+            }
+
+            let mut offset = 0;
+            while let Some(pos) = diag_line[offset..].find(DARWIN_FW_NEEDLE) {
+                let start = offset + pos + DARWIN_FW_NEEDLE.len();
+                let rest = &diag_line[start..];
+                let after_prefix = rest
+                    .strip_prefix("for -framework ")
+                    .or_else(|| rest.strip_prefix("for -weak_framework "))
+                    .unwrap_or(rest);
+                let consumed_prefix = rest.len() - after_prefix.len();
+                let token_end = after_prefix
+                    .find(|c: char| c.is_ascii_whitespace())
+                    .unwrap_or(after_prefix.len());
+                let name = after_prefix[..token_end]
+                    .trim_end_matches(['\r', ',', ';', ')', '"', '\'']);
+                if is_valid_missing_native_lib_component(name) {
+                    let emit = format!("framework:{name}");
+                    if seen.insert(emit.clone()) {
+                        libs.push(emit);
+                        if libs.len() >= MAX_MISSING_NATIVE_LIBS {
+                            return libs;
+                        }
+                    }
+                }
+                offset = start + consumed_prefix + token_end;
             }
         }
     }
@@ -1741,6 +1841,7 @@ enum CollectedEmitFile {
         digest: String,
         size_bytes: u64,
         leaks: crate::path_leak::CanonicalPathLeaks,
+        is_valid_macho_exe: bool,
     },
 }
 
@@ -1853,6 +1954,7 @@ impl Executor for LocalProcessExecutor {
             rustc_sysroot: PathBuf,
             env_fallback_file: String,
             host_driver_exe: Option<PathBuf>,
+            is_darwin: bool,
         }
 
         let (sysroot_lld_env, sysroot_client_glibc, has_lld_fallback_sentinel) =
@@ -1892,6 +1994,7 @@ impl Executor for LocalProcessExecutor {
                         missing_native_libs: Vec::new(),
                     };
                 }
+                let is_darwin = sysroot_meta.flavor == crate::client::sysroot::SysrootFlavor::Darwin;
                 let sysroot_client_glibc = sysroot_meta
                     .linux_client_glibc()
                     .map(|(major, minor)| GlibcVersion { major, minor });
@@ -1915,6 +2018,7 @@ impl Executor for LocalProcessExecutor {
                         rustc_sysroot: rustc_sysroot.to_path_buf(),
                         env_fallback_file: format!("{CANONICAL_PREFIX}/ctl/lld_fallback.txt"),
                         host_driver_exe: Some(canon_driver),
+                        is_darwin,
                     }
                 } else {
                     SysrootLldEnv {
@@ -1929,6 +2033,7 @@ impl Executor for LocalProcessExecutor {
                             .to_string_lossy()
                             .into_owned(),
                         host_driver_exe: None,
+                        is_darwin,
                     }
                 };
                 (Some(env_cfg), sysroot_client_glibc, true)
@@ -2154,12 +2259,14 @@ impl Executor for LocalProcessExecutor {
                         .unwrap_or(Path::new("/usr"))
                         .to_path_buf()
                 });
+            let is_darwin_sysroot = sysroot_lld_env.as_ref().is_some_and(|e| e.is_darwin);
             let mut env_vars: Vec<(String, String)> = ctx
                 .normalized_env
                 .iter()
                 .filter(|e| {
                     e.key != crate::worker::lld_driver::ENV_LLD_THREADS
                         && e.key != crate::worker::lld_driver::ENV_LLD_BOOST_IPC_SOCKET
+                        && (!is_darwin_sysroot || e.key != "SDKROOT")
                 })
                 .map(|e| (e.key.clone(), e.value.clone()))
                 .collect();
@@ -2184,6 +2291,12 @@ impl Executor for LocalProcessExecutor {
                     crate::worker::lld_driver::ENV_LLD_THREADS.to_string(),
                     effective_cpu_slots.to_string(),
                 ));
+                if lld_env.is_darwin {
+                    env_vars.push((
+                        "SDKROOT".to_string(),
+                        format!("{}/sdk", lld_env.env_sysroot_dir),
+                    ));
+                }
             }
             if bc_lld_sock_path.is_some() && bc_lld_err_path.is_some() {
                 env_vars.push((
@@ -2259,7 +2372,11 @@ impl Executor for LocalProcessExecutor {
             cmd.args(&spawn_args)
                 .env_clear()
                 .current_dir(&child_cwd);
+            let is_darwin_sysroot = sysroot_lld_env.as_ref().is_some_and(|e| e.is_darwin);
             for env in &ctx.normalized_env {
+                if is_darwin_sysroot && env.key == "SDKROOT" {
+                    continue;
+                }
                 cmd.env(&env.key, env.value.replace(CANONICAL_PREFIX, sandbox_root_str));
             }
             cmd.env("TMPDIR", &ctx.sandbox.tmp_dir)
@@ -2311,6 +2428,9 @@ impl Executor for LocalProcessExecutor {
                         crate::worker::lld_driver::ENV_LLD_THREADS,
                         effective_cpu_slots.to_string(),
                     );
+                if lld_env.is_darwin {
+                    cmd.env("SDKROOT", format!("{}/sdk", lld_env.env_sysroot_dir));
+                }
             }
             if let (Some(sock_path), Some(err_path)) = (&bc_lld_sock_path, &bc_lld_err_path) {
                 cmd.env(
@@ -3765,6 +3885,8 @@ impl Executor for LocalProcessExecutor {
             crate::path_leak::PathLeakNeedles::for_non_ns_sandbox(sandbox_root_str)
         });
         let mut path_leaks = crate::path_leak::CanonicalPathLeaks::default();
+        let is_darwin_sysroot = sysroot_lld_env.as_ref().is_some_and(|e| e.is_darwin);
+        let mut saw_valid_macho_exe = false;
         let mut to_upload: Vec<OutputUploadEntry> = Vec::with_capacity(emitted.len());
         let mut outputs = Vec::with_capacity(emitted.len());
         for (rel_path, rel_buf, full_path) in emitted {
@@ -3774,6 +3896,11 @@ impl Executor for LocalProcessExecutor {
             let full_c = full_path.clone();
             let link_mode = ctx.link_mode;
             let is_depfile = rel_path.ends_with(".d");
+            let is_macho_exe_candidate = is_darwin_sysroot
+                && !is_depfile
+                && !rel_path.ends_with(".rmeta")
+                && !rel_path.ends_with(".rlib")
+                && !rel_path.contains(".dSYM/");
             let should_scan_leak =
                 !is_depfile && !rel_path.ends_with(".rmeta") && !path_leaks.both();
             let needles_c = Arc::clone(&leak_needles);
@@ -3823,12 +3950,50 @@ impl Executor for LocalProcessExecutor {
                             leaks,
                         })
                     } else {
-                        if matches!(
-                            link_mode,
-                            LinkMode::WorkerNativeLibc | LinkMode::ClientVirtualSysroot
-                        ) {
-                            inspect_opened_elf(&file, &rel_c, &full_c, enforce_os_dt_needed)?;
-                        }
+                        let is_valid_macho_exe = if is_macho_exe_candidate {
+                            let mut header = [0u8; MACHO_HEADER_64_BYTES];
+                            let mut read = 0usize;
+                            while read < header.len() {
+                                match std::os::unix::fs::FileExt::read_at(
+                                    &file,
+                                    &mut header[read..],
+                                    read as u64,
+                                ) {
+                                    Ok(0) => break,
+                                    Ok(n) => read += n,
+                                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                                        continue;
+                                    }
+                                    Err(e) => {
+                                        return Err(ExecutionOutcome::ExecutionError(format!(
+                                            "failed reading output {}: {e}",
+                                            full_c.display()
+                                        )));
+                                    }
+                                }
+                            }
+                            if let Err(reason) =
+                                validate_macho_arm64_executable_header(&header[..read], size_bytes)
+                            {
+                                return Err(ExecutionOutcome::LinkFallback {
+                                    reason: format!(
+                                        "invalid Darwin Mach-O output {rel_c}: {reason}"
+                                    ),
+                                    missing_native_libs: Vec::new(),
+                                });
+                            }
+                            true
+                        } else {
+                            if !is_darwin_sysroot
+                                && matches!(
+                                    link_mode,
+                                    LinkMode::WorkerNativeLibc | LinkMode::ClientVirtualSysroot
+                                )
+                            {
+                                inspect_opened_elf(&file, &rel_c, &full_c, enforce_os_dt_needed)?;
+                            }
+                            false
+                        };
                         let (digest, actual_size) = safe_fs::hash_opened_file_streaming(&mut file)
                             .map_err(|e| {
                                 ExecutionOutcome::ExecutionError(format!(
@@ -3850,6 +4015,7 @@ impl Executor for LocalProcessExecutor {
                             digest,
                             size_bytes: actual_size,
                             leaks,
+                            is_valid_macho_exe,
                         })
                     }
                 },
@@ -3886,10 +4052,22 @@ impl Executor for LocalProcessExecutor {
                         );
                     }
 
-                    if matches!(
-                        ctx.link_mode,
-                        LinkMode::WorkerNativeLibc | LinkMode::ClientVirtualSysroot
-                    ) && crate::elf::is_elf_bytes(&data)
+                    if is_macho_exe_candidate {
+                        if let Err(reason) =
+                            validate_macho_arm64_executable_header(&data, data.len() as u64)
+                        {
+                            return ExecutionOutcome::LinkFallback {
+                                reason: format!("invalid Darwin Mach-O output {rel_path}: {reason}"),
+                                missing_native_libs: Vec::new(),
+                            };
+                        }
+                        saw_valid_macho_exe = true;
+                    } else if !is_darwin_sysroot
+                        && matches!(
+                            ctx.link_mode,
+                            LinkMode::WorkerNativeLibc | LinkMode::ClientVirtualSysroot
+                        )
+                        && crate::elf::is_elf_bytes(&data)
                     {
                         if enforce_os_dt_needed {
                             match crate::elf::check_native_elf_dt_needed(&data) {
@@ -3953,7 +4131,11 @@ impl Executor for LocalProcessExecutor {
                     digest,
                     size_bytes,
                     leaks,
+                    is_valid_macho_exe,
                 } => {
+                    if is_valid_macho_exe {
+                        saw_valid_macho_exe = true;
+                    }
                     path_leaks.merge(leaks);
                     if seen_digests.insert(digest.clone()) && !already_uploaded.contains(&digest) {
                         to_upload.push(OutputUploadEntry {
@@ -3973,6 +4155,14 @@ impl Executor for LocalProcessExecutor {
                     });
                 }
             }
+        }
+
+        if is_darwin_sysroot && !saw_valid_macho_exe {
+            return ExecutionOutcome::LinkFallback {
+                reason: "Darwin ClientVirtualSysroot link produced no valid ARM64 Mach-O executable"
+                    .to_string(),
+                missing_native_libs: Vec::new(),
+            };
         }
 
         let total_output_bytes: u64 = outputs
@@ -9022,6 +9212,299 @@ print("FORK_CONTAINED")
                 d_text.contains("testing/src/lib.rs"),
                 "{mode_name} case 4 .d must contain testing/src/lib.rs, got:\n{d_text}"
             );
+        }
+    }
+
+    #[test]
+    fn parse_lld_missing_native_libs_parses_darwin_libs_and_frameworks() {
+        let stderr = b"\
+rust-lld: error: unable to find library -lfoo\n\
+rust-lld: error: library not found for -lbar\n\
+rust-lld: error: framework not found for -framework CoreAudio\n\
+rust-lld: error: framework not found for -weak_framework Metal\n\
+ld64.lld: error: framework not found Security\n\
+rust-lld: error: library not found for -lbar\n\
+rust-lld: error: framework not found for -framework CoreAudio,\n\
+rust-lld: error: library not found for -l:libbad.tbd\n\
+rust-lld: error: library not found for -l../evil\n\
+rust-lld: error: framework not found for -framework ../Evil\n\
+";
+        let parsed = parse_lld_missing_native_libs(stderr);
+        assert_eq!(
+            parsed,
+            vec![
+                "foo".to_string(),
+                "bar".to_string(),
+                "framework:CoreAudio".to_string(),
+                "framework:Metal".to_string(),
+                "framework:Security".to_string(),
+            ]
+        );
+        assert!(!parsed.contains(&"framework:for".to_string()));
+
+        let json_line = serde_json::json!({
+            "$message_type": "diagnostic",
+            "message": "linking with `shardc-lld-driver` failed: exit status: 1",
+            "rendered": "error: linking failed\n  = note: rust-lld: error: library not found for -lzstd'\n          rust-lld: error: framework not found for -framework IOKit\r\n",
+            "children": [
+                {
+                    "message": "ld64.lld: error: framework not found for -weak_framework AppKit",
+                    "rendered": null,
+                    "children": []
+                }
+            ]
+        });
+        assert_eq!(
+            parse_lld_missing_native_libs(format!("{json_line}\n").as_bytes()),
+            vec![
+                "zstd".to_string(),
+                "framework:IOKit".to_string(),
+                "framework:AppKit".to_string(),
+            ]
+        );
+    }
+
+    fn make_test_macho_arm64_header(cputype: u32, filetype: u32, sizeofcmds: u32) -> [u8; 32] {
+        let mut h = [0u8; 32];
+        h[0..4].copy_from_slice(&MACHO_MAGIC_64_LE);
+        h[4..8].copy_from_slice(&cputype.to_le_bytes());
+        h[12..16].copy_from_slice(&filetype.to_le_bytes());
+        h[20..24].copy_from_slice(&sizeofcmds.to_le_bytes());
+        h
+    }
+
+    #[test]
+    fn validate_macho_arm64_executable_header_accepts_arm64_exe_and_rejects_fat_elf_and_corrupt() {
+        let valid = make_test_macho_arm64_header(MACHO_CPU_TYPE_ARM64, MACHO_FILETYPE_EXECUTE, 64);
+        assert!(validate_macho_arm64_executable_header(&valid, 96).is_ok());
+
+        // Too small (< 32 bytes)
+        assert!(validate_macho_arm64_executable_header(&valid[..16], 16).is_err());
+        assert!(validate_macho_arm64_executable_header(&valid, 16).is_err());
+
+        // Fat / universal Mach-O magic variants
+        for fat_magic in [
+            [0xca, 0xfe, 0xba, 0xbe],
+            [0xbe, 0xba, 0xfe, 0xca],
+            [0xca, 0xfe, 0xba, 0xbf],
+            [0xbf, 0xba, 0xfe, 0xca],
+        ] {
+            let mut fat = valid;
+            fat[0..4].copy_from_slice(&fat_magic);
+            let err = validate_macho_arm64_executable_header(&fat, 256).unwrap_err();
+            assert!(err.contains("fat/universal"), "unexpected err: {err}");
+        }
+
+        // ELF
+        let mut elf = valid;
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        assert!(validate_macho_arm64_executable_header(&elf, 256).is_err());
+
+        // x86_64 Mach-O
+        let x86 = make_test_macho_arm64_header(0x0100_0007, MACHO_FILETYPE_EXECUTE, 0);
+        assert!(validate_macho_arm64_executable_header(&x86, 256).is_err());
+
+        // MH_DYLIB (6) and MH_OBJECT (1)
+        let dylib = make_test_macho_arm64_header(MACHO_CPU_TYPE_ARM64, 6, 0);
+        assert!(validate_macho_arm64_executable_header(&dylib, 256).is_err());
+        let obj = make_test_macho_arm64_header(MACHO_CPU_TYPE_ARM64, 1, 0);
+        assert!(validate_macho_arm64_executable_header(&obj, 256).is_err());
+
+        // Truncated load commands (32 + sizeofcmds > file_size)
+        let trunc = make_test_macho_arm64_header(MACHO_CPU_TYPE_ARM64, MACHO_FILETYPE_EXECUTE, 100);
+        assert!(validate_macho_arm64_executable_header(&trunc, 128).is_err());
+    }
+
+    #[tokio::test]
+    async fn executor_darwin_sysroot_injects_sdkroot_and_validates_small_and_large_macho_outputs() {
+        let dir = TempDir::new().unwrap();
+        let mgr = SandboxManager::new(
+            dir.path().join("cas"),
+            dir.path().join("work"),
+            32 * 1024 * 1024,
+            true,
+        )
+        .unwrap();
+
+        let darwin_meta = crate::client::sysroot::SysrootMetadata {
+            version: crate::client::sysroot::SYSROOT_METADATA_VERSION,
+            flavor: crate::client::sysroot::SysrootFlavor::Darwin,
+            target_triple: "aarch64-apple-darwin".to_string(),
+            client_glibc: None,
+            pt_interp: None,
+            has_pie_crt: false,
+            has_non_pie_crt: false,
+            sdk_version: Some("14.5".to_string()),
+            min_macos_version: Some("13.0".to_string()),
+            arch: Some("arm64".to_string()),
+            ext_dirs: Vec::new(),
+            framework_dirs: Vec::new(),
+        };
+        let meta_digest = mgr
+            .cas
+            .put_bytes(
+                None,
+                false,
+                &serde_json::to_vec(&darwin_meta).unwrap(),
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let mut sdk_entries = vec![crate::tree_bundle::TreeEntry {
+            rel_path: "usr/lib/libSystem.tbd".to_string(),
+            kind: crate::tree_bundle::TreeEntryKind::Regular {
+                is_executable: false,
+                data: b"--- !tapi-tbd\n".to_vec(),
+            },
+        }];
+        let sdk_bundle_bytes = crate::tree_bundle::encode_tree_bundle(&mut sdk_entries).unwrap();
+        let sdk_digest = blake3::hash(&sdk_bundle_bytes).to_hex().to_string();
+        let _sdk_pin = mgr
+            .tree_cache
+            .put_bundle(&sdk_digest, &sdk_bundle_bytes, Duration::from_secs(60), &mgr.cas)
+            .unwrap();
+
+        let tc_bin = dir.path().join("tc/bin");
+        std::fs::create_dir_all(&tc_bin).unwrap();
+        let sdkroot_record = dir.path().join("recorded_sdkroot.txt");
+        let payload_src = dir.path().join("payload.bin");
+        let mock_rustc = tc_bin.join("mock-darwin-rustc.sh");
+        let script = format!(
+            "#!/bin/sh\nset -e\nprintf '%s' \"$SDKROOT\" > '{}'\nout_dir=''\nprev=''\nfor a in \"$@\"; do\n  if [ \"$prev\" = '--out-dir' ]; then out_dir=\"$a\"; fi\n  prev=\"$a\"\ndone\nmkdir -p \"$out_dir/demo_darwin.dSYM/Contents\"\nprintf 'dep: src/main.rs\\n' > \"$out_dir/demo_darwin.d\"\nprintf 'rmeta' > \"$out_dir/libdemo_darwin.rmeta\"\nprintf 'plist' > \"$out_dir/demo_darwin.dSYM/Contents/Info.plist\"\ncp '{}' \"$out_dir/demo_darwin\"\nchmod +x \"$out_dir/demo_darwin\"\n",
+            sdkroot_record.display(),
+            payload_src.display(),
+        );
+        std::fs::write(&mock_rustc, script).unwrap();
+        std::fs::set_permissions(&mock_rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let valid_header =
+            make_test_macho_arm64_header(MACHO_CPU_TYPE_ARM64, MACHO_FILETYPE_EXECUTE, 0);
+        let mut fat_header = valid_header;
+        fat_header[0..4].copy_from_slice(&[0xca, 0xfe, 0xba, 0xbe]);
+        let mut elf_header = valid_header;
+        elf_header[0..4].copy_from_slice(b"\x7fELF");
+
+        let large_size = MAX_INLINE_OUTPUT_FILE_BYTES + 1024;
+        let run_case = |job_id: &str, header: &[u8], total_len: usize| {
+            let mgr = &mgr;
+            let sdk_digest = sdk_digest.clone();
+            let meta_digest = meta_digest.clone();
+            let mock_rustc = mock_rustc.clone();
+            let payload_src = payload_src.clone();
+            let sdkroot_record = sdkroot_record.clone();
+            let mut data = vec![0u8; total_len];
+            data[..header.len()].copy_from_slice(header);
+            std::fs::write(&payload_src, &data).unwrap();
+            let job_id = job_id.to_string();
+            async move {
+                let sb = mgr
+                    .materialize(
+                        &job_id,
+                        &[
+                            InputFile {
+                                canonical_path: "sysroot/sdk".to_string(),
+                                kind: InputKind::TreeBundle as i32,
+                                is_executable: false,
+                                digest: sdk_digest,
+                                symlink_target: String::new(),
+                            },
+                            InputFile {
+                                canonical_path: "sysroot/metadata.json".to_string(),
+                                kind: InputKind::Regular as i32,
+                                is_executable: false,
+                                digest: meta_digest,
+                                symlink_target: String::new(),
+                            },
+                        ],
+                    )
+                    .unwrap();
+                let expected_sdkroot = sb.job_dir.join("sysroot/sdk");
+                let uploader = Arc::new(MockUploader::default());
+                let (_tx, rx) = tokio::sync::oneshot::channel();
+                let outcome = LocalProcessExecutor::new()
+                    .execute(
+                        ExecutionContext {
+                            job_id,
+                            rustc_bin: mock_rustc,
+                            sandbox: sb,
+                            normalized_args: vec![
+                                "--crate-type".to_string(),
+                                "bin".to_string(),
+                                "--out-dir".to_string(),
+                                format!("{CANONICAL_PREFIX}/emit"),
+                            ],
+                            normalized_env: vec![EnvVar {
+                                key: "SDKROOT".to_string(),
+                                value: "/Applications/Xcode.app/bogus".to_string(),
+                            }],
+                            timeout: Duration::from_secs(10),
+                            jobserver_fifo: None,
+                            pipelined_tx: None,
+                            shard_execution: None,
+                            link_mode: LinkMode::ClientVirtualSysroot,
+                            worker_glibc: Some(GlibcVersion {
+                                major: 2,
+                                minor: 39,
+                            }),
+                            sysroot_lld: Some(SysrootLldConfig {
+                                lld_bin: PathBuf::from("/usr/bin/rust-lld"),
+                                driver_bin: PathBuf::from("/usr/bin/false"),
+                                target_triple: "aarch64-apple-darwin".to_string(),
+                            }),
+                            bitcode_shard: None,
+                            parallel_frontend_threads: 0,
+                            cpu_slots: 1,
+                            slot_control_tx: None,
+                        },
+                        rx,
+                        uploader,
+                    )
+                    .await;
+                let seen_sdkroot = std::fs::read_to_string(&sdkroot_record).unwrap();
+                assert_eq!(seen_sdkroot, expected_sdkroot.to_string_lossy());
+                outcome
+            }
+        };
+
+        // 1. Small valid ARM64 Mach-O succeeds with linked_glibc == None.
+        match run_case("job_darwin_small_ok", &valid_header, 128).await {
+            ExecutionOutcome::Completed { result, .. } => {
+                assert_eq!(result.exit_code, 0);
+                assert_eq!(result.linked_glibc, None);
+                assert!(result.outputs.iter().any(|o| o.rel_path == "demo_darwin"));
+            }
+            other => panic!("expected Completed for small Mach-O, got {other:?}"),
+        }
+
+        // 2. Large valid ARM64 Mach-O (> MAX_INLINE_OUTPUT_FILE_BYTES) succeeds with linked_glibc == None.
+        match run_case("job_darwin_large_ok", &valid_header, large_size).await {
+            ExecutionOutcome::Completed { result, .. } => {
+                assert_eq!(result.exit_code, 0);
+                assert_eq!(result.linked_glibc, None);
+                assert!(result.outputs.iter().any(|o| o.rel_path == "demo_darwin"));
+            }
+            other => panic!("expected Completed for large Mach-O, got {other:?}"),
+        }
+
+        // 3. Small and Large fat Mach-O and ELF return LinkFallback.
+        for (job_id, hdr, len) in [
+            ("job_darwin_small_fat", &fat_header[..], 128),
+            ("job_darwin_large_fat", &fat_header[..], large_size),
+            ("job_darwin_small_elf", &elf_header[..], 128),
+            ("job_darwin_large_elf", &elf_header[..], large_size),
+        ] {
+            match run_case(job_id, hdr, len).await {
+                ExecutionOutcome::LinkFallback {
+                    reason,
+                    missing_native_libs,
+                } => {
+                    assert!(
+                        reason.contains("invalid Darwin Mach-O output"),
+                        "unexpected reason for {job_id}: {reason}"
+                    );
+                    assert!(missing_native_libs.is_empty());
+                }
+                other => panic!("expected LinkFallback for {job_id}, got {other:?}"),
+            }
         }
     }
 }
