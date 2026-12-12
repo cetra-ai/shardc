@@ -392,6 +392,8 @@ async fn send_success_completion(
                     linked_glibc: None,
                     orig_compile_ms: 0,
                     orig_worker_speed_score: 0.0,
+                    embeds_canonical_src_path: false,
+                    embeds_canonical_out_path: false,
                 }),
                 duration_ms: 5,
                 inline_outputs: Vec::new(),

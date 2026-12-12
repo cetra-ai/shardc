@@ -656,6 +656,8 @@ pub enum DaemonResponse {
         #[serde(default)]
         has_manifest_dir_mount_worker: bool,
         #[serde(default)]
+        has_workspace_layout_worker: bool,
+        #[serde(default)]
         probe_unavailable: bool,
     },
     ClusterStatusInvalidated,
@@ -718,6 +720,7 @@ pub enum ExecuteRemoteStreamEvent {
 }
 
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum RemoteDaemonOutcome {
     Completed {
         result: ActionResult,
@@ -972,6 +975,7 @@ pub struct ClusterCapabilities {
     pub has_sysroot_lld_worker: bool,
     pub min_native_linking_glibc: Option<(u32, u32)>,
     pub has_manifest_dir_mount_worker: bool,
+    pub has_workspace_layout_worker: bool,
 }
 
 impl ClusterCapabilities {
@@ -994,6 +998,10 @@ impl ClusterCapabilities {
             .workers
             .iter()
             .any(|w| w.supports_manifest_dir_mount);
+        let has_workspace_layout_worker = status
+            .workers
+            .iter()
+            .any(|w| w.supports_workspace_layout);
         Self {
             has_tree_bundle_worker,
             supports_crates_io_fetch: status.supports_crates_io_fetch,
@@ -1001,6 +1009,7 @@ impl ClusterCapabilities {
             has_sysroot_lld_worker,
             min_native_linking_glibc,
             has_manifest_dir_mount_worker,
+            has_workspace_layout_worker,
         }
     }
 }
@@ -1089,6 +1098,8 @@ impl ClusterHostSnapshot {
         let requires_tree_bundles = crate::action_key::request_has_tree_bundles(req);
         let requires_manifest_dir_mount =
             crate::action_key::requested_manifest_dir_mount(req).is_some();
+        let requires_workspace_layout =
+            crate::action_key::canonical_ws_rel_dir(req).is_some();
         let require_cranelift = crate::action_key::request_requires_cranelift(req);
         let effective_min_glibc = req.min_worker_glibc.as_ref().or(req.client_glibc.as_ref());
 
@@ -1108,6 +1119,9 @@ impl ClusterHostSnapshot {
                     return false;
                 }
                 if requires_manifest_dir_mount && !w.supports_manifest_dir_mount {
+                    return false;
+                }
+                if requires_workspace_layout && !w.supports_workspace_layout {
                     return false;
                 }
                 if needs_glibc && !glibc_at_least(w.glibc_version.as_ref(), effective_min_glibc) {
@@ -4468,6 +4482,7 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                     has_sysroot_lld_worker: caps.has_sysroot_lld_worker,
                     min_native_linking_glibc: caps.min_native_linking_glibc,
                     has_manifest_dir_mount_worker: caps.has_manifest_dir_mount_worker,
+                    has_workspace_layout_worker: caps.has_workspace_layout_worker,
                     probe_unavailable,
                 },
             )
@@ -6503,6 +6518,7 @@ async fn execute_remote_pipeline(
                     let retry_without_tree_bundles = has_tree_bundles
                         && req.link_mode == crate::proto::LinkMode::None as i32
                         && crate::action_key::requested_manifest_dir_mount(&req).is_none()
+                        && crate::action_key::canonical_ws_rel_dir(&req).is_none()
                         && reason.to_ascii_lowercase().contains("no eligible");
                     return RemotePipelineOutcome::Fallback {
                         reason: format!("coordinator unavailable: {reason}"),
@@ -6897,6 +6913,8 @@ async fn run_execute_shards_uds(
                             linked_glibc: None,
                             orig_compile_ms: 0,
                             orig_worker_speed_score: 0.0,
+                            embeds_canonical_src_path: false,
+                            embeds_canonical_out_path: false,
                         },
                         preloaded,
                         false,
@@ -9692,6 +9710,7 @@ impl DaemonClient {
                 has_sysroot_lld_worker,
                 min_native_linking_glibc,
                 has_manifest_dir_mount_worker,
+                has_workspace_layout_worker,
                 probe_unavailable,
             } => Ok(if probe_unavailable {
                 None
@@ -9703,6 +9722,7 @@ impl DaemonClient {
                     has_sysroot_lld_worker,
                     min_native_linking_glibc,
                     has_manifest_dir_mount_worker,
+                    has_workspace_layout_worker,
                 })
             }),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
@@ -10628,6 +10648,8 @@ esac
             linked_glibc: None,
             orig_compile_ms: 0,
             orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
         };
         let (downloaded, bwob_avoided) =
             download_action_outputs(&cas_pool, &result, HashMap::new(), false, None, 0)
@@ -10654,6 +10676,8 @@ esac
                 linked_glibc: None,
                 orig_compile_ms: 0,
                 orig_worker_speed_score: 0.0,
+                embeds_canonical_src_path: false,
+                embeds_canonical_out_path: false,
             },
             HashMap::new(),
             false,
@@ -10680,6 +10704,8 @@ esac
                 linked_glibc: None,
                 orig_compile_ms: 0,
                 orig_worker_speed_score: 0.0,
+                embeds_canonical_src_path: false,
+                embeds_canonical_out_path: false,
             },
             HashMap::new(),
             false,
@@ -11185,6 +11211,8 @@ esac
                                     linked_glibc: None,
                                     orig_compile_ms: 0,
                                     orig_worker_speed_score: 0.0,
+                                    embeds_canonical_src_path: false,
+                                    embeds_canonical_out_path: false,
                                 }),
                                 duration_ms: 1,
                                 inline_outputs: Vec::new(),
@@ -11418,6 +11446,7 @@ esac
                 supports_tree_bundles: false,
                 supports_native_linking: false,
                 supports_manifest_dir_mount: false,
+                supports_workspace_layout: false,
             }],
             cluster_cores: 16,
             total_active_jobs: 0,
@@ -11450,6 +11479,7 @@ esac
             supports_tree_bundles: false,
             supports_native_linking: false,
             supports_manifest_dir_mount: false,
+            supports_workspace_layout: false,
         });
         let snap2 = ClusterHostSnapshot::from_status(&with_unprobed);
         assert!(snap2.matches("aarch64-apple-darwin"));
@@ -11533,6 +11563,7 @@ esac
                     supports_tree_bundles: false,
                     supports_native_linking: false,
                     supports_manifest_dir_mount: false,
+                    supports_workspace_layout: false,
                 },
                 WorkerSummary {
                     worker_id: "x86".to_string(),
@@ -11551,6 +11582,7 @@ esac
                     supports_tree_bundles: false,
                     supports_native_linking: false,
                     supports_manifest_dir_mount: false,
+                    supports_workspace_layout: false,
                 },
             ],
             cluster_cores: 16,
@@ -11662,6 +11694,7 @@ esac
             supports_tree_bundles: false,
             supports_native_linking: false,
             supports_manifest_dir_mount: false,
+            supports_workspace_layout: false,
         };
 
         let status_both = ClusterStatus {
@@ -11820,6 +11853,8 @@ esac
                             linked_glibc: None,
                             orig_compile_ms: 0,
                             orig_worker_speed_score: 0.0,
+                            embeds_canonical_src_path: false,
+                            embeds_canonical_out_path: false,
                         })),
                         inline_blobs: Vec::new(),
                         slow_spillover: false,
@@ -13669,6 +13704,8 @@ esac
                                 linked_glibc: None,
                                 orig_compile_ms: 0,
                                 orig_worker_speed_score: 0.0,
+                                embeds_canonical_src_path: false,
+                                embeds_canonical_out_path: false,
                             })),
                             inline_blobs: Vec::new(),
                             slow_spillover: false,
@@ -13816,6 +13853,7 @@ esac
                         supports_tree_bundles: self.supports_tree_bundles.load(Ordering::Acquire),
                         supports_native_linking: false,
                         supports_manifest_dir_mount: false,
+                        supports_workspace_layout: false,
                     }],
                     cluster_cores: 8,
                     total_active_jobs: 0,
@@ -13931,6 +13969,7 @@ esac
                 has_sysroot_lld_worker: false,
                 min_native_linking_glibc: None,
                 has_manifest_dir_mount_worker: false,
+                has_workspace_layout_worker: false,
             }
         );
         assert!(client.has_tree_bundle_worker(&coord_url).await.unwrap());
@@ -13953,6 +13992,7 @@ esac
                 has_sysroot_lld_worker: false,
                 min_native_linking_glibc: None,
                 has_manifest_dir_mount_worker: false,
+                has_workspace_layout_worker: false,
             }
         );
         assert!(!client.has_tree_bundle_worker(&coord_url).await.unwrap());
@@ -14146,6 +14186,8 @@ esac
                                 linked_glibc: None,
                                 orig_compile_ms: 0,
                                 orig_worker_speed_score: 0.0,
+                                embeds_canonical_src_path: false,
+                                embeds_canonical_out_path: false,
                             })),
                             inline_blobs: Vec::new(),
                             slow_spillover: false,
@@ -14548,6 +14590,8 @@ esac
                                 linked_glibc: None,
                                 orig_compile_ms: 0,
                                 orig_worker_speed_score: 0.0,
+                                embeds_canonical_src_path: false,
+                                embeds_canonical_out_path: false,
                             })),
                             inline_blobs: vec![encode_inline_blob(
                                 inline_d.digest,
@@ -15393,6 +15437,8 @@ esac
                                 linked_glibc: None,
                                 orig_compile_ms: 0,
                                 orig_worker_speed_score: 0.0,
+                                embeds_canonical_src_path: false,
+                                embeds_canonical_out_path: false,
                             })),
                             inline_blobs: Vec::new(),
                             slow_spillover: false,
@@ -15761,6 +15807,8 @@ esac
                                 linked_glibc: None,
                                 orig_compile_ms: 0,
                                 orig_worker_speed_score: 0.0,
+                                embeds_canonical_src_path: false,
+                                embeds_canonical_out_path: false,
                             })),
                             inline_blobs: Vec::new(),
                             slow_spillover: false,
@@ -15991,6 +16039,8 @@ esac
                                 linked_glibc: None,
                                 orig_compile_ms: 0,
                                 orig_worker_speed_score: 0.0,
+                                embeds_canonical_src_path: false,
+                                embeds_canonical_out_path: false,
                             })),
                             inline_blobs: Vec::new(),
                             slow_spillover: false,
@@ -16164,6 +16214,7 @@ esac
                             .supports_native_linking
                             .load(Ordering::Acquire),
                         supports_manifest_dir_mount: false,
+                        supports_workspace_layout: false,
                     }],
                     cluster_cores: 8,
                     total_active_jobs: 0,
@@ -16193,6 +16244,8 @@ esac
                             linked_glibc: Some(g),
                             orig_compile_ms: 0,
                             orig_worker_speed_score: 0.0,
+                            embeds_canonical_src_path: false,
+                            embeds_canonical_out_path: false,
                         }),
                         inline_blobs: Vec::new(),
                     }))
@@ -16251,6 +16304,8 @@ esac
                                 linked_glibc,
                                 orig_compile_ms: 0,
                                 orig_worker_speed_score: 0.0,
+                                embeds_canonical_src_path: false,
+                                embeds_canonical_out_path: false,
                             })
                         }
                         MockExecBehavior::LinkFallback(reason) => {
@@ -16623,6 +16678,7 @@ esac
                 supports_tree_bundles: false,
                 supports_native_linking: false,
                 supports_manifest_dir_mount: false,
+                supports_workspace_layout: false,
             }],
             cluster_cores: 8,
             total_active_jobs: 0,
@@ -16642,6 +16698,7 @@ esac
                 has_sysroot_lld_worker: false,
                 min_native_linking_glibc: None,
                 has_manifest_dir_mount_worker: false,
+                has_workspace_layout_worker: false,
             }
         );
 
@@ -16664,6 +16721,7 @@ esac
                     supports_tree_bundles: false,
                     supports_native_linking: false,
                     supports_manifest_dir_mount: false,
+                    supports_workspace_layout: false,
                 },
                 WorkerSummary {
                     worker_id: "w-native-new".to_string(),
@@ -16682,6 +16740,7 @@ esac
                     supports_tree_bundles: true,
                     supports_native_linking: true,
                     supports_manifest_dir_mount: false,
+                    supports_workspace_layout: false,
                 },
                 WorkerSummary {
                     worker_id: "w-native-mid-lld".to_string(),
@@ -16700,6 +16759,7 @@ esac
                     supports_tree_bundles: true,
                     supports_native_linking: true,
                     supports_manifest_dir_mount: false,
+                    supports_workspace_layout: false,
                 },
             ],
             cluster_cores: 20,
@@ -16720,6 +16780,7 @@ esac
                 has_sysroot_lld_worker: true,
                 min_native_linking_glibc: Some((2, 35)),
                 has_manifest_dir_mount_worker: false,
+                has_workspace_layout_worker: false,
             }
         );
 
@@ -16838,6 +16899,7 @@ esac
                 has_sysroot_lld_worker: true,
                 min_native_linking_glibc: Some((2, 35)),
                 has_manifest_dir_mount_worker: false,
+                has_workspace_layout_worker: false,
             }
         );
 
@@ -16857,6 +16919,7 @@ esac
                 has_sysroot_lld_worker: false,
                 min_native_linking_glibc: None,
                 has_manifest_dir_mount_worker: false,
+                has_workspace_layout_worker: false,
             }
         );
 
@@ -16889,6 +16952,8 @@ esac
             linked_glibc,
             orig_compile_ms: 0,
             orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
         };
 
         // LinkMode::None always passes.
@@ -18261,6 +18326,7 @@ esac
                         supports_tree_bundles: true,
                         supports_native_linking: true,
                         supports_manifest_dir_mount: false,
+                        supports_workspace_layout: false,
                     }],
                     cluster_cores: 16,
                     total_active_jobs: 0,
@@ -18516,6 +18582,7 @@ esac
                         supports_tree_bundles: true,
                         supports_native_linking: true,
                         supports_manifest_dir_mount: false,
+                        supports_workspace_layout: false,
                     }],
                     cluster_cores: 16,
                     total_active_jobs: 0,
@@ -18852,6 +18919,8 @@ esac
             linked_glibc: None,
             orig_compile_ms: 0,
             orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
         };
 
         struct TraceMockCas {
@@ -20083,6 +20152,8 @@ esac
                                 linked_glibc: None,
                                 orig_compile_ms: 0,
                                 orig_worker_speed_score: 0.0,
+                                embeds_canonical_src_path: false,
+                                embeds_canonical_out_path: false,
                             })),
                             inline_blobs: Vec::new(),
                             slow_spillover: false,
@@ -20855,6 +20926,8 @@ esac
             linked_glibc: None,
             orig_compile_ms: 0,
             orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
         };
 
         let hints_queue = Arc::new(std::sync::Mutex::new(VecDeque::new()));
@@ -21258,6 +21331,8 @@ esac
                                 linked_glibc,
                                 orig_compile_ms: 0,
                                 orig_worker_speed_score: 0.0,
+                                embeds_canonical_src_path: false,
+                                embeds_canonical_out_path: false,
                             })),
                             inline_blobs: Vec::new(),
                             slow_spillover: false,
@@ -21864,6 +21939,8 @@ esac
             linked_glibc: None,
             orig_compile_ms: 0,
             orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
         };
         let mut blobs = HashMap::new();
         blobs.insert(out_digest, out_bytes);
@@ -21967,6 +22044,8 @@ esac
             linked_glibc: Some(g239),
             orig_compile_ms: 0,
             orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
         };
         let (mut req, input_paths, input_digest) =
             make_large_input_fixture(dir.path(), "incompat.rs", b'i');
@@ -22022,6 +22101,8 @@ esac
             linked_glibc: None,
             orig_compile_ms: 0,
             orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
         };
         let harness = spawn_m8a_mock_harness(
             M8aPrepareMode::Unimplemented,
@@ -22098,6 +22179,8 @@ esac
             linked_glibc: None,
             orig_compile_ms: 0,
             orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
         };
         let mut blobs = HashMap::new();
         blobs.insert(out_digest, out_bytes);
@@ -23427,6 +23510,7 @@ esac
             supports_tree_bundles: true,
             supports_native_linking: false,
             supports_manifest_dir_mount,
+            supports_workspace_layout: false,
         };
 
         let no_mount_status = ClusterStatus {
@@ -23468,6 +23552,85 @@ esac
         );
         assert_eq!(
             snap_mixed.best_eligible_worker_speed(&real_req, None, false),
+            Some(2.5)
+        );
+    }
+
+    #[test]
+    fn cluster_capabilities_and_best_speed_respect_supports_workspace_layout() {
+        use crate::proto::{EnvVar, ToolchainInfo, WorkerSummary};
+
+        let base_req = make_client_test_request("1.101.0-nightly", false);
+        let tc = ToolchainInfo {
+            rustc_release: base_req.rustc_release.clone(),
+            commit_hash: base_req.rustc_commit_hash.clone(),
+            commit_date: base_req.rustc_commit_date.clone(),
+            host_triple: base_req.host_triple.clone(),
+            llvm_version: base_req.llvm_version.clone(),
+            target_triples: vec![base_req.target_triple.clone()],
+            cgu_sharding_supported: false,
+            supports_sysroot_lld_linking: false,
+            bitcode_sharding_supported: false,
+            llvm_targets: Vec::new(),
+            parallel_frontend_supported: false,
+            cranelift_supported: false,
+        };
+        let make_worker = |id: &str, speed: f64, supports_workspace_layout: bool| WorkerSummary {
+            worker_id: id.to_string(),
+            cpu_cores: 8,
+            max_concurrent_jobs: 8,
+            active_jobs: 0,
+            toolchains: vec![tc.clone()],
+            glibc_version: None,
+            speed_score: speed,
+            auto_install_toolchains: false,
+            last_heartbeat_ms_ago: 0,
+            rtt_ms: 1.0,
+            supports_tree_bundles: true,
+            supports_native_linking: false,
+            supports_manifest_dir_mount: false,
+            supports_workspace_layout,
+        };
+
+        let no_ws_status = ClusterStatus {
+            workers: vec![make_worker("w-fast-no-ws", 12.0, false)],
+            ..Default::default()
+        };
+        assert!(!ClusterCapabilities::from_status(&no_ws_status).has_workspace_layout_worker);
+
+        let mixed_status = ClusterStatus {
+            workers: vec![
+                make_worker("w-fast-no-ws", 12.0, false),
+                make_worker("w-slow-ws", 2.5, true),
+            ],
+            ..Default::default()
+        };
+        assert!(ClusterCapabilities::from_status(&mixed_status).has_workspace_layout_worker);
+
+        let snap_no_ws = ClusterHostSnapshot::from_status(&no_ws_status);
+        let snap_mixed = ClusterHostSnapshot::from_status(&mixed_status);
+
+        let mut canonical_req = base_req.clone();
+        canonical_req.normalized_env = vec![EnvVar {
+            key: "CARGO_MANIFEST_DIR".to_string(),
+            value: "/__shardc__/src".to_string(),
+        }];
+        assert_eq!(
+            snap_mixed.best_eligible_worker_speed(&canonical_req, None, false),
+            Some(12.0)
+        );
+
+        let mut ws_req = base_req;
+        ws_req.normalized_env = vec![EnvVar {
+            key: "CARGO_MANIFEST_DIR".to_string(),
+            value: "/__shardc__/ws/crates/demo".to_string(),
+        }];
+        assert_eq!(
+            snap_no_ws.best_eligible_worker_speed(&ws_req, None, false),
+            None
+        );
+        assert_eq!(
+            snap_mixed.best_eligible_worker_speed(&ws_req, None, false),
             Some(2.5)
         );
     }

@@ -72,6 +72,50 @@ pub fn validate_real_manifest_dir_mount_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Validates a canonical workspace manifest dir (`/__shardc__/ws` or `/__shardc__/ws/<rel>`).
+/// Rules: UTF-8, len <= 4096, no NUL/CR/LF/control chars, no `..`/`.`/empty segments after
+/// `/__shardc__/ws/`, no trailing `/`, and no segment equal to `"__shardc__"`.
+pub fn validate_canonical_ws_manifest_dir(value: &str) -> Result<(), String> {
+    if value.len() > MAX_MANIFEST_DIR_MOUNT_LEN {
+        return Err(format!(
+            "invalid canonical workspace CARGO_MANIFEST_DIR length: {}",
+            value.len()
+        ));
+    }
+    if value.chars().any(|c| c.is_ascii_control()) {
+        return Err(
+            "canonical workspace CARGO_MANIFEST_DIR contains forbidden control characters"
+                .to_string(),
+        );
+    }
+    if value == crate::action_key::CANONICAL_WS_DIR {
+        return Ok(());
+    }
+    let Some(rel) = value.strip_prefix("/__shardc__/ws/") else {
+        return Err(format!(
+            "canonical workspace CARGO_MANIFEST_DIR must be /__shardc__/ws or /__shardc__/ws/<rel>: {value:?}"
+        ));
+    };
+    if rel.is_empty() || rel.ends_with('/') {
+        return Err(format!(
+            "canonical workspace CARGO_MANIFEST_DIR must not be empty or end with '/': {value:?}"
+        ));
+    }
+    for seg in rel.split('/') {
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || seg == "__shardc__"
+            || seg.contains('\\')
+        {
+            return Err(format!(
+                "canonical workspace CARGO_MANIFEST_DIR contains invalid segment {seg:?}: {value:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 const FORBIDDEN_ENV_KEYS_UPPER: &[&str] = &[
     "PATH",
     "TMPDIR",
@@ -867,7 +911,13 @@ fn validate_normalized_env(env: &[EnvVar]) -> Result<(), String> {
             }
             seen_manifest_dir = true;
             if !value.is_empty() && value != crate::action_key::CANONICAL_SRC_DIR {
-                validate_real_manifest_dir_mount_path(value)?;
+                if value == crate::action_key::CANONICAL_WS_DIR
+                    || value.starts_with("/__shardc__/ws/")
+                {
+                    validate_canonical_ws_manifest_dir(value)?;
+                } else {
+                    validate_real_manifest_dir_mount_path(value)?;
+                }
             }
         }
     }
@@ -1282,5 +1332,71 @@ mod tests {
             value: "/etc/foo".to_string(),
         }];
         assert!(validate_execute_request_args_and_env(&reserved).is_err());
+    }
+
+    #[test]
+    fn validate_canonical_ws_manifest_dir_accepts_valid_and_rejects_traversal_and_malformed() {
+        for valid in [
+            "/__shardc__/ws",
+            "/__shardc__/ws/testing",
+            "/__shardc__/ws/crates/foo",
+        ] {
+            assert_eq!(
+                validate_canonical_ws_manifest_dir(valid),
+                Ok(()),
+                "expected acceptance for {valid:?}"
+            );
+            let mut req = base_valid_request();
+            req.normalized_env = vec![EnvVar {
+                key: "CARGO_MANIFEST_DIR".to_string(),
+                value: valid.to_string(),
+            }];
+            assert_eq!(
+                validate_execute_request_args_and_env(&req),
+                Ok(()),
+                "expected env validation acceptance for {valid:?}"
+            );
+        }
+
+        let too_long = format!("/__shardc__/ws/{}", "a".repeat(4096));
+        let invalid_cases = [
+            "",
+            "/__shardc__/src",
+            "/__shardc__/ws/",
+            "/__shardc__/ws/testing/",
+            "/__shardc__/ws/..",
+            "/__shardc__/ws/a/../b",
+            "/__shardc__/ws/./a",
+            "/__shardc__/ws/a//b",
+            "/__shardc__/ws/__shardc__/a",
+            "/__shardc__/ws/a\\b",
+            "/__shardc__/ws/a\nb",
+            "/__shardc__/ws/a\0b",
+            "/__shardc__/ws/a\rb",
+            too_long.as_str(),
+        ];
+        for invalid in invalid_cases {
+            assert!(
+                validate_canonical_ws_manifest_dir(invalid).is_err(),
+                "expected rejection for {invalid:?}"
+            );
+        }
+
+        // Also ensure validate_normalized_env rejects malformed /__shardc__/ws/ paths.
+        for bad_env_val in [
+            "/__shardc__/ws/",
+            "/__shardc__/ws/a/../b",
+            "/__shardc__/ws/__shardc__/a",
+        ] {
+            let mut req = base_valid_request();
+            req.normalized_env = vec![EnvVar {
+                key: "CARGO_MANIFEST_DIR".to_string(),
+                value: bad_env_val.to_string(),
+            }];
+            assert!(
+                validate_execute_request_args_and_env(&req).is_err(),
+                "expected env validation rejection for {bad_env_val:?}"
+            );
+        }
     }
 }

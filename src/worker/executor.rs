@@ -3136,6 +3136,8 @@ impl Executor for LocalProcessExecutor {
                     linked_glibc: None,
                     orig_compile_ms: 0,
                     orig_worker_speed_score: 0.0,
+                    embeds_canonical_src_path: false,
+                    embeds_canonical_out_path: false,
                 },
                 inline_outputs: Vec::new(),
             };
@@ -3312,6 +3314,8 @@ impl Executor for LocalProcessExecutor {
                     linked_glibc: None,
                     orig_compile_ms: 0,
                     orig_worker_speed_score: 0.0,
+                    embeds_canonical_src_path: false,
+                    embeds_canonical_out_path: false,
                 },
                 inline_outputs: Vec::new(),
             };
@@ -3904,6 +3908,8 @@ impl Executor for LocalProcessExecutor {
                 },
                 orig_compile_ms: 0,
                 orig_worker_speed_score: 0.0,
+                embeds_canonical_src_path: false,
+                embeds_canonical_out_path: false,
             },
             inline_outputs,
         }

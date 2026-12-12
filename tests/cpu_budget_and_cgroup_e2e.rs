@@ -494,6 +494,7 @@ async fn connect_mock_worker(
             tenant_pool: "default".to_string(),
             sandbox_mode: sandbox_mode.to_string(),
             supports_manifest_dir_mount: false,
+            supports_workspace_layout: false,
         })),
     })
     .await
@@ -539,6 +540,8 @@ fn completed_job_msg(job_id: String, duration_ms: u64) -> WorkerToCoordinator {
                 linked_glibc: None,
                 orig_compile_ms: 0,
                 orig_worker_speed_score: 0.0,
+                embeds_canonical_src_path: false,
+                embeds_canonical_out_path: false,
             }),
             inline_outputs: Vec::new(),
             duration_ms,

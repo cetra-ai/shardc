@@ -22,15 +22,42 @@ fn write_str(h: &mut blake3::Hasher, s: &str) {
 }
 
 pub const CANONICAL_SRC_DIR: &str = "/__shardc__/src";
+pub const CANONICAL_WS_DIR: &str = "/__shardc__/ws";
+
+/// Returns the canonical workspace-relative crate subdirectory (`""` for `/__shardc__/ws`,
+/// or `"crates/foo"` for `/__shardc__/ws/crates/foo`) when `normalized_env` sets
+/// `CARGO_MANIFEST_DIR` to `/__shardc__/ws` or `/__shardc__/ws/<non-empty-rel>`.
+pub fn canonical_ws_rel_dir_from_env(env: &[crate::proto::EnvVar]) -> Option<&str> {
+    let val = env
+        .iter()
+        .find(|e| e.key == "CARGO_MANIFEST_DIR")
+        .map(|e| e.value.as_str())?;
+    if val == CANONICAL_WS_DIR {
+        Some("")
+    } else {
+        val.strip_prefix("/__shardc__/ws/")
+            .filter(|rel| !rel.is_empty())
+    }
+}
+
+/// Convenience wrapper over `ExecuteRequest.normalized_env`.
+pub fn canonical_ws_rel_dir(req: &ExecuteRequest) -> Option<&str> {
+    canonical_ws_rel_dir_from_env(&req.normalized_env)
+}
 
 /// Returns the requested real `CARGO_MANIFEST_DIR` bind-mount path when
 /// `normalized_env` specifies a non-empty `CARGO_MANIFEST_DIR` other than
-/// `/__shardc__/src`.
+/// `/__shardc__/src`, `/__shardc__/ws`, and `/__shardc__/ws/...`.
 pub fn requested_manifest_dir_mount_from_env(env: &[crate::proto::EnvVar]) -> Option<&str> {
     env.iter()
         .find(|e| e.key == "CARGO_MANIFEST_DIR")
         .map(|e| e.value.as_str())
-        .filter(|v| !v.is_empty() && *v != CANONICAL_SRC_DIR)
+        .filter(|v| {
+            !v.is_empty()
+                && *v != CANONICAL_SRC_DIR
+                && *v != CANONICAL_WS_DIR
+                && !v.starts_with("/__shardc__/ws/")
+        })
 }
 
 /// Convenience wrapper over `ExecuteRequest.normalized_env`.
@@ -2231,5 +2258,62 @@ mod tests {
             compute_action_key(&req_llvm),
             compute_action_key(&req_clif)
         );
+    }
+
+    #[test]
+    fn canonical_ws_rel_dir_and_requested_manifest_dir_mount_matrix() {
+        use crate::proto::EnvVar;
+
+        let make_env = |val: &str| {
+            vec![EnvVar {
+                key: "CARGO_MANIFEST_DIR".to_string(),
+                value: val.to_string(),
+            }]
+        };
+
+        // Empty value -> neither canonical ws nor real mount.
+        let empty = make_env("");
+        assert_eq!(canonical_ws_rel_dir_from_env(&empty), None);
+        assert_eq!(requested_manifest_dir_mount_from_env(&empty), None);
+
+        // /__shardc__/src -> neither canonical ws nor real mount.
+        let canonical_src = make_env("/__shardc__/src");
+        assert_eq!(canonical_ws_rel_dir_from_env(&canonical_src), None);
+        assert_eq!(requested_manifest_dir_mount_from_env(&canonical_src), None);
+
+        // /__shardc__/ws -> canonical ws root (""), NOT a real mount.
+        let ws_root = make_env("/__shardc__/ws");
+        assert_eq!(canonical_ws_rel_dir_from_env(&ws_root), Some(""));
+        assert_eq!(requested_manifest_dir_mount_from_env(&ws_root), None);
+
+        // /__shardc__/ws/crates/foo -> canonical ws member ("crates/foo"), NOT a real mount.
+        let ws_member = make_env("/__shardc__/ws/crates/foo");
+        assert_eq!(
+            canonical_ws_rel_dir_from_env(&ws_member),
+            Some("crates/foo")
+        );
+        assert_eq!(requested_manifest_dir_mount_from_env(&ws_member), None);
+
+        // Malformed /__shardc__/ws/ -> neither canonical ws nor real mount (caught by validator).
+        let ws_trailing_slash = make_env("/__shardc__/ws/");
+        assert_eq!(canonical_ws_rel_dir_from_env(&ws_trailing_slash), None);
+        assert_eq!(
+            requested_manifest_dir_mount_from_env(&ws_trailing_slash),
+            None
+        );
+
+        // Real host path -> real mount, NOT canonical ws.
+        let real_path = make_env("/home/u/ws");
+        assert_eq!(canonical_ws_rel_dir_from_env(&real_path), None);
+        assert_eq!(
+            requested_manifest_dir_mount_from_env(&real_path),
+            Some("/home/u/ws")
+        );
+
+        // Convenience wrapper on ExecuteRequest.
+        let mut req = sample_request();
+        req.normalized_env = ws_member;
+        assert_eq!(canonical_ws_rel_dir(&req), Some("crates/foo"));
+        assert_eq!(requested_manifest_dir_mount(&req), None);
     }
 }

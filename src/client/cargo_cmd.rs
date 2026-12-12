@@ -1456,6 +1456,7 @@ mod tests {
             supports_tree_bundles: false,
             supports_native_linking: false,
             supports_manifest_dir_mount: false,
+            supports_workspace_layout: false,
         };
 
         let status = ClusterStatus {
@@ -1567,6 +1568,7 @@ mod tests {
             supports_tree_bundles: false,
             supports_native_linking: false,
             supports_manifest_dir_mount: false,
+            supports_workspace_layout: false,
         };
         let linux_only_worker = WorkerSummary {
             worker_id: "w-linux-only".to_string(),
@@ -1595,6 +1597,7 @@ mod tests {
             supports_tree_bundles: false,
             supports_native_linking: false,
             supports_manifest_dir_mount: false,
+            supports_workspace_layout: false,
         };
         let status = ClusterStatus {
             workers: vec![linux_cross_worker, linux_only_worker],

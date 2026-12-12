@@ -8422,6 +8422,8 @@ mod tests {
             linked_glibc: None,
             orig_compile_ms: 0,
             orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
         };
         let mapping = PathMapping {
             src_root: proj_dir.path().to_path_buf(),
@@ -8554,6 +8556,7 @@ mod tests {
                     supports_tree_bundles: false,
                     supports_native_linking: false,
                     supports_manifest_dir_mount: false,
+                    supports_workspace_layout: false,
                 },
                 WorkerSummary {
                     worker_id: "w-slow".to_string(),
@@ -8569,6 +8572,7 @@ mod tests {
                     supports_tree_bundles: false,
                     supports_native_linking: false,
                     supports_manifest_dir_mount: false,
+                    supports_workspace_layout: false,
                 },
             ],
             cluster_cores: 12,
@@ -8607,6 +8611,7 @@ mod tests {
                 supports_tree_bundles: false,
                 supports_native_linking: false,
                 supports_manifest_dir_mount: false,
+                supports_workspace_layout: false,
             }],
             cluster_cores: 16,
             total_active_jobs: 0,
@@ -8941,6 +8946,7 @@ mod tests {
                     supports_tree_bundles: false,
                     supports_native_linking: false,
                     supports_manifest_dir_mount: false,
+                    supports_workspace_layout: false,
                 },
                 WorkerSummary {
                     worker_id: "w-host-only".to_string(),
@@ -8969,6 +8975,7 @@ mod tests {
                     supports_tree_bundles: false,
                     supports_native_linking: false,
                     supports_manifest_dir_mount: false,
+                    supports_workspace_layout: false,
                 },
             ],
             cluster_cores: 24,
@@ -9019,6 +9026,7 @@ mod tests {
                     supports_tree_bundles: false,
                     supports_native_linking: false,
                     supports_manifest_dir_mount: false,
+                    supports_workspace_layout: false,
                 },
                 WorkerSummary {
                     worker_id: "w-nightly-cross".to_string(),
@@ -9050,6 +9058,7 @@ mod tests {
                     supports_tree_bundles: false,
                     supports_native_linking: false,
                     supports_manifest_dir_mount: false,
+                    supports_workspace_layout: false,
                 },
                 WorkerSummary {
                     worker_id: "w-stable".to_string(),
@@ -9078,6 +9087,7 @@ mod tests {
                     supports_tree_bundles: false,
                     supports_native_linking: false,
                     supports_manifest_dir_mount: false,
+                    supports_workspace_layout: false,
                 },
                 WorkerSummary {
                     worker_id: "w-stable-bc".to_string(),
@@ -9106,6 +9116,7 @@ mod tests {
                     supports_tree_bundles: false,
                     supports_native_linking: false,
                     supports_manifest_dir_mount: false,
+                    supports_workspace_layout: false,
                 },
             ],
             cluster_cores: 32,
@@ -9162,6 +9173,7 @@ mod tests {
                     supports_tree_bundles: false,
                     supports_native_linking: false,
                     supports_manifest_dir_mount: false,
+                    supports_workspace_layout: false,
                 },
                 WorkerSummary {
                     worker_id: "w-clif".to_string(),
@@ -9193,6 +9205,7 @@ mod tests {
                     supports_tree_bundles: false,
                     supports_native_linking: false,
                     supports_manifest_dir_mount: false,
+                    supports_workspace_layout: false,
                 },
             ],
             ..Default::default()
@@ -9358,6 +9371,7 @@ mod tests {
                         supports_tree_bundles: idx == 0,
                         supports_native_linking: false,
                         supports_manifest_dir_mount: false,
+                        supports_workspace_layout: false,
                     }],
                     cluster_cores: 4,
                     total_active_jobs: 0,
@@ -9436,6 +9450,8 @@ mod tests {
                                 linked_glibc: None,
                                 orig_compile_ms: 0,
                                 orig_worker_speed_score: 0.0,
+                                embeds_canonical_src_path: false,
+                                embeds_canonical_out_path: false,
                             })),
                             inline_blobs: Vec::new(),
                             slow_spillover: false,
@@ -9779,6 +9795,8 @@ mod tests {
             linked_glibc: None,
             orig_compile_ms: 0,
             orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
         };
 
         let mapping = PathMapping {
@@ -10096,6 +10114,8 @@ mod tests {
             }),
             orig_compile_ms: 0,
             orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
         };
 
         let mapping = PathMapping {
@@ -10216,6 +10236,8 @@ mod tests {
             }),
             orig_compile_ms: 0,
             orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
         };
 
         let mut output_blobs = HashMap::new();
@@ -10270,6 +10292,7 @@ mod tests {
             has_sysroot_lld_worker: true,
             min_native_linking_glibc: Some((2, 35)),
             has_manifest_dir_mount_worker: false,
+            has_workspace_layout_worker: false,
         };
         let newer_worker_caps = ClusterCapabilities {
             min_native_linking_glibc: Some((2, 39)),
@@ -11032,6 +11055,8 @@ mod tests {
             linked_glibc: None,
             orig_compile_ms: 0,
             orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
         };
 
         let mut staged_output_files = HashMap::new();
@@ -11259,6 +11284,8 @@ mod tests {
                     linked_glibc: None,
                     orig_compile_ms: 0,
                     orig_worker_speed_score: 0.0,
+                    embeds_canonical_src_path: false,
+                    embeds_canonical_out_path: false,
                 },
                 output_blobs,
                 staged_output_files: HashMap::new(),
@@ -11311,6 +11338,8 @@ mod tests {
                     linked_glibc: None,
                     orig_compile_ms: 0,
                     orig_worker_speed_score: 0.0,
+                    embeds_canonical_src_path: false,
+                    embeds_canonical_out_path: false,
                 },
                 output_blobs: HashMap::new(),
                 staged_output_files: HashMap::new(),
@@ -11391,6 +11420,8 @@ mod tests {
             linked_glibc: None,
             orig_compile_ms: 0,
             orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
         };
         let mat_reject = materialize_remote_outputs(
             &test_result,
@@ -11558,6 +11589,8 @@ mod tests {
             linked_glibc: None,
             orig_compile_ms: 0,
             orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
         };
         let err = materialize_remote_outputs(
             &canonical_result,
@@ -11609,6 +11642,8 @@ mod tests {
             linked_glibc: None,
             orig_compile_ms: 0,
             orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
         };
         let out = materialize_remote_outputs(
             &real_result,
