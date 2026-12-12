@@ -892,6 +892,7 @@ async fn e2e_dylib_proc_macro_enforces_host_abi_isolation_and_skips_linux_auto_i
         llvm_targets: Vec::new(),
         parallel_frontend_supported: false,
         cranelift_supported: false,
+        supports_darwin_lld_linking: false,
     };
 
     let mut w_linux = MockWorkerHandle::connect(
@@ -1015,6 +1016,7 @@ async fn e2e_dylib_proc_macro_enforces_host_abi_isolation_and_skips_linux_auto_i
         llvm_targets: Vec::new(),
         parallel_frontend_supported: false,
         cranelift_supported: false,
+        supports_darwin_lld_linking: false,
     };
     let mut w_macos = MockWorkerHandle::connect(
         coord.channel.clone(),
@@ -1071,6 +1073,7 @@ async fn e2e_cross_target_auto_install_dispatched_to_linux_worker() {
         llvm_targets: Vec::new(),
         parallel_frontend_supported: false,
         cranelift_supported: false,
+        supports_darwin_lld_linking: false,
     };
 
     let mut w_linux = MockWorkerHandle::connect(

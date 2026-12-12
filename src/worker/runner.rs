@@ -1541,6 +1541,8 @@ fn aggregate_toolchain_infos(
             aggregated[idx].cgu_sharding_supported |= tc.info.cgu_sharding_supported;
             aggregated[idx].supports_sysroot_lld_linking |=
                 allow_sysroot_lld && tc.info.supports_sysroot_lld_linking;
+            aggregated[idx].supports_darwin_lld_linking |=
+                allow_sysroot_lld && tc.info.supports_darwin_lld_linking;
             aggregated[idx].bitcode_sharding_supported |= tc.info.bitcode_sharding_supported;
             aggregated[idx].parallel_frontend_supported |= tc.info.parallel_frontend_supported;
             aggregated[idx].cranelift_supported |= tc.info.cranelift_supported;
@@ -1560,6 +1562,8 @@ fn aggregate_toolchain_infos(
             let mut info = tc.info.clone();
             info.supports_sysroot_lld_linking =
                 allow_sysroot_lld && info.supports_sysroot_lld_linking;
+            info.supports_darwin_lld_linking =
+                allow_sysroot_lld && info.supports_darwin_lld_linking;
             let mut dedup_targets = Vec::with_capacity(info.target_triples.len());
             for triple in info.target_triples {
                 if !dedup_targets.contains(&triple) {
@@ -1894,7 +1898,9 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
     if !allow_sysroot_lld {
         for tc in &mut discovered {
             tc.info.supports_sysroot_lld_linking = false;
+            tc.info.supports_darwin_lld_linking = false;
             tc.lld_bin = None;
+            tc.darwin_lld_bin = None;
         }
     }
     let toolchains = Arc::new(RwLock::new(discovered));
@@ -2604,7 +2610,9 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                                         Ok(Ok(Some(mut tc))) => {
                                             if !allow_sysroot_lld {
                                                 tc.info.supports_sysroot_lld_linking = false;
+                                                tc.info.supports_darwin_lld_linking = false;
                                                 tc.lld_bin = None;
+                                                tc.darwin_lld_bin = None;
                                             }
                                             if !enable_bitcode_sharding {
                                                 tc.info.bitcode_sharding_supported = false;
@@ -4707,6 +4715,7 @@ fn find_matching_toolchain_inner(
             Err(_) => return None,
         };
     let require_cranelift = crate::action_key::request_requires_cranelift(req);
+    let require_darwin_lld = crate::worker::toolchain::is_darwin_target(&req.target_triple);
     let matches = |tc: &&DiscoveredToolchain, require_host: bool| -> bool {
         tc.info.rustc_release == req.rustc_release
             && tc.info.commit_hash == req.rustc_commit_hash
@@ -4721,8 +4730,13 @@ fn find_matching_toolchain_inner(
             && (!require_cranelift || tc.info.cranelift_supported)
             && (!require_cgu_plugin || tc.cgu_plugin_path.as_ref().is_some_and(|p| p.is_file()))
             && (!require_lld
-                || (tc.info.supports_sysroot_lld_linking
-                    && tc.lld_bin.as_ref().is_some_and(|p| p.is_file())))
+                || if require_darwin_lld {
+                    tc.info.supports_darwin_lld_linking
+                        && tc.darwin_lld_bin.as_ref().is_some_and(|p| p.is_file())
+                } else {
+                    tc.info.supports_sysroot_lld_linking
+                        && tc.lld_bin.as_ref().is_some_and(|p| p.is_file())
+                })
             && match require_bitcode_target_arch {
                 Some(arch) => {
                     tc.info.bitcode_sharding_supported
@@ -4747,7 +4761,11 @@ fn find_matching_toolchain_inner(
             rustc_bin: tc.rustc_bin.clone(),
             host_triple: tc.info.host_triple.clone(),
             cgu_plugin_path: tc.cgu_plugin_path.clone(),
-            lld_bin: tc.lld_bin.clone(),
+            lld_bin: if require_lld && require_darwin_lld {
+                tc.darwin_lld_bin.clone()
+            } else {
+                tc.lld_bin.clone()
+            },
             llvm_lib_path: tc.llvm_lib_path.clone(),
             parallel_frontend_supported: tc.info.parallel_frontend_supported,
         })
@@ -6161,6 +6179,7 @@ mod tests {
             llvm_targets: Vec::new(),
             parallel_frontend_supported: false,
             cranelift_supported: false,
+            supports_darwin_lld_linking: false,
         };
         let toolchains = vec![
             DiscoveredToolchain {
@@ -6168,6 +6187,7 @@ mod tests {
                 rustc_bin: PathBuf::from("/opt/sysroot-host/bin/rustc"),
                 cgu_plugin_path: None,
                 lld_bin: None,
+                darwin_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -6179,6 +6199,7 @@ mod tests {
                 rustc_bin: PathBuf::from("/opt/sysroot-cross/bin/rustc"),
                 cgu_plugin_path: None,
                 lld_bin: None,
+                darwin_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -6264,10 +6285,12 @@ mod tests {
                 llvm_targets: Vec::new(),
                 parallel_frontend_supported: false,
                 cranelift_supported: false,
+                supports_darwin_lld_linking: false,
             },
             rustc_bin: PathBuf::from(bin),
             cgu_plugin_path: None,
             lld_bin: None,
+            darwin_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         };
@@ -6554,10 +6577,12 @@ mod tests {
                 },
                 parallel_frontend_supported: false,
                 cranelift_supported: false,
+                supports_darwin_lld_linking: supported,
             },
             rustc_bin: PathBuf::from(bin),
             cgu_plugin_path: supported.then(|| PathBuf::from("/tmp/libshardc_codegen.so")),
             lld_bin: supported.then(|| PathBuf::from("/tmp/rust-lld")),
+            darwin_lld_bin: supported.then(|| PathBuf::from("/tmp/rust-lld")),
             llvm_lib_path: supported.then(|| PathBuf::from("/tmp/libLLVM.so.22")),
             rustup_toolchain_name: None,
         };
@@ -6630,10 +6655,12 @@ mod tests {
                 llvm_targets: Vec::new(),
                 parallel_frontend_supported,
                 cranelift_supported: false,
+                supports_darwin_lld_linking: false,
             },
             rustc_bin: PathBuf::from(bin),
             cgu_plugin_path: None,
             lld_bin: None,
+            darwin_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         };
@@ -6675,10 +6702,12 @@ mod tests {
                 llvm_targets: Vec::new(),
                 parallel_frontend_supported: false,
                 cranelift_supported,
+                supports_darwin_lld_linking: false,
             },
             rustc_bin: PathBuf::from(bin),
             cgu_plugin_path: None,
             lld_bin: None,
+            darwin_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         };
@@ -6720,10 +6749,12 @@ mod tests {
                 llvm_targets: Vec::new(),
                 parallel_frontend_supported: false,
                 cranelift_supported,
+                supports_darwin_lld_linking: false,
             },
             rustc_bin: PathBuf::from(bin),
             cgu_plugin_path: None,
             lld_bin: None,
+            darwin_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         };
@@ -6803,10 +6834,12 @@ mod tests {
                     llvm_targets: Vec::new(),
                     parallel_frontend_supported: false,
                     cranelift_supported: false,
+                    supports_darwin_lld_linking: false,
                 },
                 rustc_bin: PathBuf::from("/opt/nightly-cached/bin/rustc"),
                 cgu_plugin_path: None,
                 lld_bin: None,
+                darwin_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -6824,10 +6857,12 @@ mod tests {
                     llvm_targets: Vec::new(),
                     parallel_frontend_supported: false,
                     cranelift_supported: false,
+                    supports_darwin_lld_linking: false,
                 },
                 rustc_bin: PathBuf::from("/opt/nightly-uncached/bin/rustc"),
                 cgu_plugin_path: None,
                 lld_bin: None,
+                darwin_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -6845,10 +6880,12 @@ mod tests {
                     llvm_targets: Vec::new(),
                     parallel_frontend_supported: false,
                     cranelift_supported: false,
+                    supports_darwin_lld_linking: false,
                 },
                 rustc_bin: PathBuf::from("/opt/stable/bin/rustc"),
                 cgu_plugin_path: None,
                 lld_bin: None,
+                darwin_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -6887,10 +6924,12 @@ mod tests {
                 llvm_targets: Vec::new(),
                 parallel_frontend_supported: false,
                 cranelift_supported: false,
+                supports_darwin_lld_linking: false,
             },
             rustc_bin: PathBuf::from(bin),
             cgu_plugin_path: plugin,
             lld_bin: None,
+            darwin_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         };
@@ -7767,10 +7806,12 @@ mod tests {
                 llvm_targets: Vec::new(),
                 parallel_frontend_supported: false,
                 cranelift_supported: false,
+                supports_darwin_lld_linking: false,
             },
             rustc_bin: PathBuf::from(bin),
             cgu_plugin_path: None,
             lld_bin: None,
+            darwin_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         };
@@ -7849,6 +7890,7 @@ mod tests {
             rustc_bin: toolchains[0].rustc_bin.clone(),
             cgu_plugin_path: None,
             lld_bin: Some(real_lld.clone()),
+            darwin_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         }];
@@ -7932,10 +7974,12 @@ mod tests {
                 llvm_targets: Vec::new(),
                 parallel_frontend_supported: false,
                 cranelift_supported: false,
+                supports_darwin_lld_linking: false,
             },
             rustc_bin: PathBuf::from("/opt/rustc/bin/rustc"),
             cgu_plugin_path: None,
             lld_bin: None,
+            darwin_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         };
@@ -8113,10 +8157,12 @@ mod tests {
                 llvm_targets: Vec::new(),
                 parallel_frontend_supported: true,
                 cranelift_supported: false,
+                supports_darwin_lld_linking: false,
             },
             rustc_bin: PathBuf::from("/opt/rustc/bin/rustc"),
             cgu_plugin_path: None,
             lld_bin: None,
+            darwin_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         };
@@ -9042,10 +9088,12 @@ mod tests {
                 llvm_targets: vec!["aarch64".to_string(), "x86_64".to_string()],
                 parallel_frontend_supported: false,
                 cranelift_supported: false,
+                supports_darwin_lld_linking: false,
             },
             rustc_bin: PathBuf::from("/opt/aarch64/bin/rustc"),
             cgu_plugin_path: None,
             lld_bin: None,
+            darwin_lld_bin: None,
             llvm_lib_path: Some(llvm_lib.clone()),
             rustup_toolchain_name: None,
         };
@@ -9806,6 +9854,7 @@ mod tests {
             bitcode_sharding_supported: false,
             parallel_frontend_supported: false,
             cranelift_supported: false,
+            supports_darwin_lld_linking: false,
         };
 
         let req = ExecuteRequest {
@@ -9827,6 +9876,7 @@ mod tests {
             rustc_bin: PathBuf::from("/opt/lld-only/bin/rustc"),
             cgu_plugin_path: None,
             lld_bin: Some(lld_path.clone()),
+            darwin_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         };
@@ -9839,6 +9889,7 @@ mod tests {
             rustc_bin: PathBuf::from("/opt/llvm-only/bin/rustc"),
             cgu_plugin_path: None,
             lld_bin: None,
+            darwin_lld_bin: None,
             llvm_lib_path: Some(llvm_path.clone()),
             rustup_toolchain_name: None,
         };
@@ -9851,6 +9902,7 @@ mod tests {
             rustc_bin: PathBuf::from("/opt/both/bin/rustc"),
             cgu_plugin_path: None,
             lld_bin: Some(lld_path.clone()),
+            darwin_lld_bin: None,
             llvm_lib_path: Some(llvm_path.clone()),
             rustup_toolchain_name: None,
         };

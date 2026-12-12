@@ -7304,6 +7304,7 @@ mod tests {
             llvm_targets: Vec::new(),
             parallel_frontend_supported: false,
             cranelift_supported: false,
+            supports_darwin_lld_linking: false,
         }
     }
 
@@ -9865,6 +9866,7 @@ mod tests {
             llvm_targets: Vec::new(),
             parallel_frontend_supported: false,
             cranelift_supported: false,
+            supports_darwin_lld_linking: false,
         };
         let (linux_tx, mut linux_rx) = connect_mock_worker_opts(
             coord.channel.clone(),
@@ -9945,6 +9947,7 @@ mod tests {
             llvm_targets: Vec::new(),
             parallel_frontend_supported: false,
             cranelift_supported: false,
+            supports_darwin_lld_linking: false,
         };
         let (mac_tx, mut mac_rx) = connect_mock_worker_opts(
             coord.channel.clone(),
@@ -10001,6 +10004,7 @@ mod tests {
             llvm_targets: Vec::new(),
             parallel_frontend_supported: false,
             cranelift_supported: false,
+            supports_darwin_lld_linking: false,
         };
         linux_tx
             .send(WorkerToCoordinator {
@@ -13525,6 +13529,7 @@ mod tests {
             llvm_targets: vec!["x86_64".to_string()],
             parallel_frontend_supported: false,
             cranelift_supported: false,
+            supports_darwin_lld_linking: false,
         };
         let arm_tc = ToolchainInfo {
             rustc_release: "1.99.0".to_string(),
@@ -13539,6 +13544,7 @@ mod tests {
             llvm_targets: vec!["aarch64".to_string(), "x86_64".to_string()],
             parallel_frontend_supported: false,
             cranelift_supported: false,
+            supports_darwin_lld_linking: false,
         };
 
         let (x86_tx, mut x86_rx) = connect_mock_worker_opts(
@@ -14164,6 +14170,7 @@ mod tests {
             llvm_targets: vec!["x86_64".to_string()],
             parallel_frontend_supported: false,
             cranelift_supported: false,
+            supports_darwin_lld_linking: false,
         };
         let arm_tc = ToolchainInfo {
             rustc_release: "1.99.0".to_string(),
@@ -14178,6 +14185,7 @@ mod tests {
             llvm_targets: vec!["aarch64".to_string(), "x86_64".to_string()],
             parallel_frontend_supported: false,
             cranelift_supported: false,
+            supports_darwin_lld_linking: false,
         };
         let glibc = Some(GlibcVersion {
             major: 2,

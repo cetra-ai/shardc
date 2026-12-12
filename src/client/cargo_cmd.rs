@@ -1441,6 +1441,7 @@ mod tests {
             llvm_targets: Vec::new(),
             parallel_frontend_supported: false,
             cranelift_supported: false,
+            supports_darwin_lld_linking: false,
         };
         let worker = |id: &str, max_jobs: u32, hosts: &[&str]| WorkerSummary {
             worker_id: id.to_string(),
@@ -1559,6 +1560,7 @@ mod tests {
                 llvm_targets: Vec::new(),
                 parallel_frontend_supported: false,
                 cranelift_supported: false,
+                supports_darwin_lld_linking: false,
             }],
             glibc_version: None,
             speed_score: 1.0,
@@ -1588,6 +1590,7 @@ mod tests {
                 llvm_targets: Vec::new(),
                 parallel_frontend_supported: false,
                 cranelift_supported: false,
+                supports_darwin_lld_linking: false,
             }],
             glibc_version: None,
             speed_score: 1.0,

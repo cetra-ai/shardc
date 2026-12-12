@@ -417,6 +417,7 @@ fn sample_nightly_toolchain(commit_hash: &str, cranelift_supported: bool) -> Too
         llvm_targets: Vec::new(),
         parallel_frontend_supported: false,
         cranelift_supported,
+        supports_darwin_lld_linking: false,
     }
 }
 

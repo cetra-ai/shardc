@@ -682,6 +682,8 @@ pub enum DaemonResponse {
         #[serde(default)]
         has_sysroot_lld_worker: bool,
         #[serde(default)]
+        has_darwin_lld_worker: bool,
+        #[serde(default)]
         min_native_linking_glibc: Option<(u32, u32)>,
         #[serde(default)]
         has_manifest_dir_mount_worker: bool,
@@ -1003,6 +1005,7 @@ pub struct ClusterCapabilities {
     pub supports_crates_io_fetch: bool,
     pub has_native_linking_worker: bool,
     pub has_sysroot_lld_worker: bool,
+    pub has_darwin_lld_worker: bool,
     pub min_native_linking_glibc: Option<(u32, u32)>,
     pub has_manifest_dir_mount_worker: bool,
     pub has_workspace_layout_worker: bool,
@@ -1017,6 +1020,12 @@ impl ClusterCapabilities {
                 && w.toolchains
                     .iter()
                     .any(|tc| tc.supports_sysroot_lld_linking)
+        });
+        let has_darwin_lld_worker = status.workers.iter().any(|w| {
+            w.supports_tree_bundles
+                && w.toolchains
+                    .iter()
+                    .any(|tc| tc.supports_darwin_lld_linking)
         });
         let min_native_linking_glibc = status
             .workers
@@ -1037,6 +1046,7 @@ impl ClusterCapabilities {
             supports_crates_io_fetch: status.supports_crates_io_fetch,
             has_native_linking_worker,
             has_sysroot_lld_worker,
+            has_darwin_lld_worker,
             min_native_linking_glibc,
             has_manifest_dir_mount_worker,
             has_workspace_layout_worker,
@@ -1175,6 +1185,8 @@ impl ClusterHostSnapshot {
                         }
                     }
                 }
+                let require_darwin_lld =
+                    crate::worker::toolchain::is_darwin_target(&req.target_triple);
                 w.toolchains.iter().any(|tc| {
                     tc.commit_hash != "unknown"
                         && tc.rustc_release == req.rustc_release
@@ -1183,7 +1195,11 @@ impl ClusterHostSnapshot {
                         && (parsed_link_mode != crate::proto::LinkMode::WorkerNativeLibc
                             || tc.host_triple == req.target_triple)
                         && (parsed_link_mode != crate::proto::LinkMode::ClientVirtualSysroot
-                            || tc.supports_sysroot_lld_linking)
+                            || if require_darwin_lld {
+                                tc.supports_darwin_lld_linking
+                            } else {
+                                tc.supports_sysroot_lld_linking
+                            })
                         && tc.llvm_version == req.llvm_version
                         && tc.target_triples.iter().any(|t| t == &req.target_triple)
                         && (!require_cgu_sharding || tc.cgu_sharding_supported)
@@ -4643,6 +4659,7 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                     supports_crates_io_fetch: caps.supports_crates_io_fetch,
                     has_native_linking_worker: caps.has_native_linking_worker,
                     has_sysroot_lld_worker: caps.has_sysroot_lld_worker,
+                    has_darwin_lld_worker: caps.has_darwin_lld_worker,
                     min_native_linking_glibc: caps.min_native_linking_glibc,
                     has_manifest_dir_mount_worker: caps.has_manifest_dir_mount_worker,
                     has_workspace_layout_worker: caps.has_workspace_layout_worker,
@@ -9995,6 +10012,7 @@ impl DaemonClient {
                 supports_crates_io_fetch,
                 has_native_linking_worker,
                 has_sysroot_lld_worker,
+                has_darwin_lld_worker,
                 min_native_linking_glibc,
                 has_manifest_dir_mount_worker,
                 has_workspace_layout_worker,
@@ -10007,6 +10025,7 @@ impl DaemonClient {
                     supports_crates_io_fetch,
                     has_native_linking_worker,
                     has_sysroot_lld_worker,
+                    has_darwin_lld_worker,
                     min_native_linking_glibc,
                     has_manifest_dir_mount_worker,
                     has_workspace_layout_worker,
@@ -11442,6 +11461,7 @@ esac
             llvm_targets: Vec::new(),
             parallel_frontend_supported: false,
             cranelift_supported: false,
+            supports_darwin_lld_linking: false,
         };
         worker_tx
             .send(WorkerToCoordinator {
@@ -11727,6 +11747,7 @@ esac
                     llvm_targets: Vec::new(),
                     parallel_frontend_supported: false,
                     cranelift_supported: false,
+                    supports_darwin_lld_linking: false,
                 }],
                 glibc_version: None,
                 speed_score: 4.0,
@@ -11818,6 +11839,7 @@ esac
             llvm_targets: Vec::new(),
             parallel_frontend_supported: false,
             cranelift_supported: false,
+            supports_darwin_lld_linking: false,
         };
         let x86_tc = ToolchainInfo {
             rustc_release: req_pure.rustc_release.clone(),
@@ -11832,6 +11854,7 @@ esac
             llvm_targets: Vec::new(),
             parallel_frontend_supported: false,
             cranelift_supported: false,
+            supports_darwin_lld_linking: false,
         };
 
         let status = ClusterStatus {
@@ -11969,6 +11992,7 @@ esac
             llvm_targets: Vec::new(),
             parallel_frontend_supported: false,
             cranelift_supported,
+            supports_darwin_lld_linking: false,
         };
         let make_worker = |id: &str, speed: f64, cranelift_supported: bool| WorkerSummary {
             worker_id: id.to_string(),
@@ -14258,6 +14282,7 @@ esac
                 supports_crates_io_fetch: true,
                 has_native_linking_worker: false,
                 has_sysroot_lld_worker: false,
+                has_darwin_lld_worker: false,
                 min_native_linking_glibc: None,
                 has_manifest_dir_mount_worker: false,
                 has_workspace_layout_worker: false,
@@ -14281,6 +14306,7 @@ esac
                 supports_crates_io_fetch: false,
                 has_native_linking_worker: false,
                 has_sysroot_lld_worker: false,
+                has_darwin_lld_worker: false,
                 min_native_linking_glibc: None,
                 has_manifest_dir_mount_worker: false,
                 has_workspace_layout_worker: false,
@@ -16928,6 +16954,7 @@ esac
                 llvm_targets: Vec::new(),
                 parallel_frontend_supported: false,
                 cranelift_supported: false,
+                supports_darwin_lld_linking: false,
             }
         }
 
@@ -16987,6 +17014,7 @@ esac
                 supports_crates_io_fetch: false,
                 has_native_linking_worker: false,
                 has_sysroot_lld_worker: false,
+                has_darwin_lld_worker: false,
                 min_native_linking_glibc: None,
                 has_manifest_dir_mount_worker: false,
                 has_workspace_layout_worker: false,
@@ -17069,6 +17097,7 @@ esac
                 supports_crates_io_fetch: true,
                 has_native_linking_worker: true,
                 has_sysroot_lld_worker: true,
+                has_darwin_lld_worker: false,
                 min_native_linking_glibc: Some((2, 35)),
                 has_manifest_dir_mount_worker: false,
                 has_workspace_layout_worker: false,
@@ -17188,6 +17217,7 @@ esac
                 supports_crates_io_fetch: true,
                 has_native_linking_worker: true,
                 has_sysroot_lld_worker: true,
+                has_darwin_lld_worker: false,
                 min_native_linking_glibc: Some((2, 35)),
                 has_manifest_dir_mount_worker: false,
                 has_workspace_layout_worker: false,
@@ -17208,6 +17238,7 @@ esac
                 supports_crates_io_fetch: false,
                 has_native_linking_worker: false,
                 has_sysroot_lld_worker: false,
+                has_darwin_lld_worker: false,
                 min_native_linking_glibc: None,
                 has_manifest_dir_mount_worker: false,
                 has_workspace_layout_worker: false,
@@ -18605,6 +18636,7 @@ esac
                             llvm_targets: Vec::new(),
                             parallel_frontend_supported: false,
                             cranelift_supported: false,
+                            supports_darwin_lld_linking: false,
                         }],
                         glibc_version: Some(GlibcVersion {
                             major: 2,
@@ -18861,6 +18893,7 @@ esac
                             llvm_targets: Vec::new(),
                             parallel_frontend_supported: false,
                             cranelift_supported: false,
+                            supports_darwin_lld_linking: false,
                         }],
                         glibc_version: Some(GlibcVersion {
                             major: 2,
@@ -19131,6 +19164,7 @@ esac
                     llvm_targets: Vec::new(),
                     parallel_frontend_supported: false,
                     cranelift_supported: false,
+                    supports_darwin_lld_linking: false,
                 };
                 let make_w = |id: &str, host: &str, minor: u32| WorkerSummary {
                     worker_id: id.to_string(),
@@ -24048,6 +24082,7 @@ esac
             llvm_targets: Vec::new(),
             parallel_frontend_supported: false,
             cranelift_supported: false,
+            supports_darwin_lld_linking: false,
         };
         let make_worker = |id: &str, speed: f64, supports_manifest_dir_mount: bool| WorkerSummary {
             worker_id: id.to_string(),
@@ -24127,6 +24162,7 @@ esac
             llvm_targets: Vec::new(),
             parallel_frontend_supported: false,
             cranelift_supported: false,
+            supports_darwin_lld_linking: false,
         };
         let make_worker = |id: &str, speed: f64, supports_workspace_layout: bool| WorkerSummary {
             worker_id: id.to_string(),
@@ -24186,5 +24222,218 @@ esac
             snap_mixed.best_eligible_worker_speed(&ws_req, None, false),
             Some(2.5)
         );
+    }
+
+    #[tokio::test]
+    async fn cluster_capabilities_propagates_has_darwin_lld_worker_independently_of_gnu_lld() {
+        use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
+        use crate::proto::{
+            ExecuteEvent, ExecuteShardsEvent, ExecuteShardsRequest, GetActionResultResponse,
+            LinkMode, ToolchainInfo, WorkerSummary,
+        };
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        fn make_tc(gnu_lld: bool, darwin_lld: bool) -> ToolchainInfo {
+            ToolchainInfo {
+                rustc_release: "1.99.1".to_string(),
+                commit_hash: "deadbeef".to_string(),
+                commit_date: "2026-11-01".to_string(),
+                host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                llvm_version: "23.1.5".to_string(),
+                target_triples: vec![
+                    "x86_64-unknown-linux-gnu".to_string(),
+                    "aarch64-apple-darwin".to_string(),
+                ],
+                cgu_sharding_supported: false,
+                supports_sysroot_lld_linking: gnu_lld,
+                supports_darwin_lld_linking: darwin_lld,
+                bitcode_sharding_supported: false,
+                llvm_targets: Vec::new(),
+                parallel_frontend_supported: false,
+                cranelift_supported: false,
+            }
+        }
+
+        let make_worker =
+            |id: &str, speed: f64, tree_bundles: bool, gnu_lld: bool, darwin_lld: bool| {
+                WorkerSummary {
+                    worker_id: id.to_string(),
+                    cpu_cores: 8,
+                    max_concurrent_jobs: 8,
+                    active_jobs: 0,
+                    toolchains: vec![make_tc(gnu_lld, darwin_lld)],
+                    glibc_version: None,
+                    speed_score: speed,
+                    auto_install_toolchains: false,
+                    last_heartbeat_ms_ago: 0,
+                    rtt_ms: 1.0,
+                    supports_tree_bundles: tree_bundles,
+                    supports_native_linking: false,
+                    supports_manifest_dir_mount: false,
+                    supports_workspace_layout: false,
+                }
+            };
+
+        // 1. GNU-only worker sets has_sysroot_lld_worker=true, has_darwin_lld_worker=false.
+        let gnu_only_status = ClusterStatus {
+            workers: vec![make_worker("w-gnu", 9.0, true, true, false)],
+            ..Default::default()
+        };
+        let caps_gnu = ClusterCapabilities::from_status(&gnu_only_status);
+        assert!(caps_gnu.has_sysroot_lld_worker);
+        assert!(!caps_gnu.has_darwin_lld_worker);
+
+        // 2. Worker with supports_darwin_lld_linking=true but supports_tree_bundles=false does NOT enable has_darwin_lld_worker.
+        let gated_status = ClusterStatus {
+            workers: vec![make_worker("w-no-bundle", 9.0, false, false, true)],
+            ..Default::default()
+        };
+        let caps_gated = ClusterCapabilities::from_status(&gated_status);
+        assert!(!caps_gated.has_darwin_lld_worker);
+        assert!(!caps_gated.has_sysroot_lld_worker);
+
+        // 3. Darwin-only lld worker (gnu=false, darwin=true) sets has_darwin_lld_worker=true, has_sysroot_lld_worker=false.
+        let darwin_only_status = ClusterStatus {
+            workers: vec![make_worker("w-darwin", 3.5, true, false, true)],
+            ..Default::default()
+        };
+        let caps_darwin = ClusterCapabilities::from_status(&darwin_only_status);
+        assert!(caps_darwin.has_darwin_lld_worker);
+        assert!(!caps_darwin.has_sysroot_lld_worker);
+
+        // 4. ClusterHostSnapshot::best_eligible_worker_speed routes Darwin ClientVirtualSysroot only to darwin_lld workers.
+        let mixed_status = ClusterStatus {
+            workers: vec![
+                make_worker("w-gnu-fast", 10.0, true, true, false),
+                make_worker("w-darwin-slow", 4.0, true, false, true),
+            ],
+            ..Default::default()
+        };
+        let snap = ClusterHostSnapshot::from_status(&mixed_status);
+        let mut darwin_req = make_client_test_request("1.99.1", false);
+        darwin_req.rustc_commit_hash = "deadbeef".to_string();
+        darwin_req.llvm_version = "23.1.5".to_string();
+        darwin_req.host_triple = "x86_64-unknown-linux-gnu".to_string();
+        darwin_req.target_triple = "aarch64-apple-darwin".to_string();
+        darwin_req.link_mode = LinkMode::ClientVirtualSysroot as i32;
+        assert_eq!(
+            snap.best_eligible_worker_speed(&darwin_req, None, false),
+            Some(4.0)
+        );
+
+        let mut linux_req = darwin_req.clone();
+        linux_req.target_triple = "x86_64-unknown-linux-gnu".to_string();
+        assert_eq!(
+            snap.best_eligible_worker_speed(&linux_req, None, false),
+            Some(10.0)
+        );
+
+        // 5. UDS round-trip through DaemonClient::cluster_capabilities propagates has_darwin_lld_worker.
+        #[derive(Clone)]
+        struct DynamicCapsExec {
+            status: Arc<std::sync::Mutex<ClusterStatus>>,
+        }
+
+        #[tonic::async_trait]
+        impl ExecutionService for DynamicCapsExec {
+            async fn get_cluster_status(
+                &self,
+                _request: tonic::Request<GetClusterStatusRequest>,
+            ) -> Result<tonic::Response<ClusterStatus>, tonic::Status> {
+                Ok(tonic::Response::new(self.status.lock().unwrap().clone()))
+            }
+
+            async fn get_action_result(
+                &self,
+                _request: tonic::Request<GetActionResultRequest>,
+            ) -> Result<tonic::Response<GetActionResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn prepare_action(
+                &self,
+                _request: tonic::Request<crate::proto::PrepareActionRequest>,
+            ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn get_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::GetCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::GetCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn put_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::PutCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::PutCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type ExecuteStream =
+                tokio_stream::wrappers::ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
+            async fn execute(
+                &self,
+                _request: tonic::Request<ExecuteRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type ExecuteShardsStream =
+                tokio_stream::wrappers::ReceiverStream<Result<ExecuteShardsEvent, tonic::Status>>;
+            async fn execute_shards(
+                &self,
+                _request: tonic::Request<ExecuteShardsRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteShardsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        let shared_status = Arc::new(std::sync::Mutex::new(darwin_only_status));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let coord_url = format!("http://{addr}");
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let server_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(ExecutionServiceServer::new(DynamicCapsExec {
+                    status: shared_status,
+                }))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("daemon.sock");
+        let uds_listener = UnixListener::bind(&sock_path).unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+        let accept_state = Arc::clone(&state);
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = uds_listener.accept().await else {
+                    break;
+                };
+                let conn_state = Arc::clone(&accept_state);
+                tokio::spawn(async move {
+                    let _ = handle_connection(conn_state, stream).await;
+                });
+            }
+        });
+
+        let client = DaemonClient {
+            socket_path: sock_path,
+        };
+        let roundtrip_caps = client
+            .cluster_capabilities(&coord_url)
+            .await
+            .unwrap()
+            .expect("known capabilities");
+        assert!(roundtrip_caps.has_darwin_lld_worker);
+        assert!(!roundtrip_caps.has_sysroot_lld_worker);
+
+        accept_task.abort();
+        server_task.abort();
     }
 }
