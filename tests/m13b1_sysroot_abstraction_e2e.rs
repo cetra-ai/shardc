@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -40,6 +41,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Code;
+use walkdir::WalkDir;
 
 const RUSTC_RELEASE: &str = "1.99.1";
 const RUSTC_COMMIT: &str = "4d91de4e48198da2e33413efdcd9cd2cc0c46688";
@@ -136,6 +138,41 @@ fn generate_ephemeral_test_pki(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
     );
 
     (ca_pem, server_pem, server_key)
+}
+
+struct WritableTempDir(TempDir);
+
+impl WritableTempDir {
+    fn new() -> Self {
+        Self(TempDir::new().unwrap())
+    }
+
+    fn path(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+impl Drop for WritableTempDir {
+    fn drop(&mut self) {
+        for entry in WalkDir::new(self.0.path())
+            .follow_links(false)
+            .contents_first(false)
+            .into_iter()
+            .flatten()
+        {
+            if entry.file_type().is_dir()
+                && let Ok(meta) = entry.metadata()
+            {
+                let mode = meta.permissions().mode();
+                if (mode & 0o700) != 0o700 {
+                    let _ = fs::set_permissions(
+                        entry.path(),
+                        fs::Permissions::from_mode(mode | 0o700),
+                    );
+                }
+            }
+        }
+    }
 }
 
 struct MultiTenantCoord {
@@ -838,6 +875,12 @@ async fn m13b1_e2e_darwin_two_mount_manifest_validation_sandbox_and_flavor_misma
         .await
         .unwrap_err();
     assert_eq!(err.code(), Code::InvalidArgument);
+    assert!(
+        err.message()
+            .contains("TreeBundle \"sysroot\" cannot be combined with \"sysroot/sdk\" or \"sysroot/ext\""),
+        "unexpected error message for mixed layout: {}",
+        err.message()
+    );
 
     // 3. Coordinator rejects Linux ClientVirtualSysroot with "sysroot/sdk".
     let linux_with_sdk_manifest = vec![
@@ -866,9 +909,19 @@ async fn m13b1_e2e_darwin_two_mount_manifest_validation_sandbox_and_flavor_misma
         .await
         .unwrap_err();
     assert_eq!(err.code(), Code::InvalidArgument);
+    assert!(
+        err.message()
+            .contains("Linux CLIENT_VIRTUAL_SYSROOT does not allow \"sysroot/sdk\", \"sysroot/ext\", or \"sysroot/metadata.json\""),
+        "unexpected error message for Linux sysroot/sdk: {}",
+        err.message()
+    );
 
     // 4. Coordinator rejects forbidden Darwin link args (-syslibroot, @evil.rsp, -exported_symbols_list).
-    for forbidden_flag in ["-syslibroot", "@evil.rsp", "-exported_symbols_list"] {
+    for (forbidden_flag, expected_substr) in [
+        ("-syslibroot", "forbidden Darwin link-arg flag"),
+        ("@evil.rsp", "disallowed Darwin link-arg token"),
+        ("-exported_symbols_list", "forbidden Darwin link-arg flag"),
+    ] {
         let mut bad_args = valid_darwin_args.clone();
         bad_args.push("-C".to_string());
         bad_args.push(format!("link-arg={forbidden_flag}"));
@@ -886,10 +939,15 @@ async fn m13b1_e2e_darwin_two_mount_manifest_validation_sandbox_and_flavor_misma
             Code::InvalidArgument,
             "expected InvalidArgument for forbidden Darwin link-arg {forbidden_flag}"
         );
+        assert!(
+            err.message().contains(expected_substr) && err.message().contains(forbidden_flag),
+            "unexpected error message for forbidden Darwin link-arg {forbidden_flag}: {}",
+            err.message()
+        );
     }
 
     // 5. Worker SandboxManager materializes sysroot/{sdk,metadata.json,ext} and validates flavor/target.
-    let sb_root = TempDir::new().unwrap();
+    let sb_root = WritableTempDir::new();
     let mgr = SandboxManager::new(
         sb_root.path().join("cas"),
         sb_root.path().join("work"),
@@ -897,7 +955,7 @@ async fn m13b1_e2e_darwin_two_mount_manifest_validation_sandbox_and_flavor_misma
         true,
     )
     .unwrap();
-    let _src_pin = mgr
+    let _src_digest = mgr
         .cas
         .put_bytes(None, false, b"fn main() {}\n", Duration::from_secs(60))
         .unwrap();
@@ -982,16 +1040,16 @@ fn write_and_hash(path: &Path, bytes: &[u8]) -> String {
 mod linux_bwob_regression {
     use std::fs;
     use std::io::{Read, Write};
-    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use shardc::client::daemon::{DaemonClient, DaemonRequest};
+    use shardc::client::trace::TraceRecord;
     use shardc::config::Config;
     use shardc::coordinator::{CoordinatorState, serve_coordinator_on_listener};
     use shardc::proto::execution_service_client::ExecutionServiceClient;
-    use shardc::proto::{GetClusterStatusRequest, LinkMode, MAX_GRPC_MESSAGE_BYTES};
+    use shardc::proto::{GetClusterStatusRequest, MAX_GRPC_MESSAGE_BYTES};
     use shardc::stub::{STUB_FILE_LEN, read_stub_file};
     use shardc::worker::run_worker_with_shutdown_with_driver_exe;
     use tempfile::TempDir;
@@ -1001,6 +1059,8 @@ mod linux_bwob_regression {
     use tokio::task::JoinHandle;
     use tonic::transport::{Channel, Endpoint};
     use walkdir::WalkDir;
+
+    use super::WritableTempDir;
 
     const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
     const SANITIZED_ENV_VARS: &[&str] = &[
@@ -1017,6 +1077,7 @@ mod linux_bwob_regression {
         "SHARDC_DISABLE",
         "SHARDC_NO_CACHE",
         "SHARDC_CONFIG",
+        "SHARDC_TRACE_FILE",
         "SHARDC_WRAPPER_MODE",
         "SHARDC_COLOCATED_WORKER",
         "SHARDC_MAX_LOCAL_JOBS",
@@ -1032,6 +1093,8 @@ mod linux_bwob_regression {
         "SHARDC_DATA_DIR",
         "SHARDC_DAEMON_SOCKET",
         "SHARDC_BWOB",
+        "SHARDC_BWOB_LOCAL_OVERFLOW",
+        "SHARDC_BWOB_MAX_LOCAL_HYDRATE_BYTES",
         "RUSTDOC",
         "SHARDC_REAL_RUSTDOC",
         "RUSTC_WRAPPER",
@@ -1134,34 +1197,36 @@ mod linux_bwob_regression {
             let _ = DaemonClient::for_socket(&self.daemon_socket)
                 .shutdown()
                 .await;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if !self.daemon_socket.exists()
+                    || tokio::net::UnixStream::connect(&self.daemon_socket)
+                        .await
+                        .is_err()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+
+    struct AbortOnDrop(JoinHandle<()>);
+
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
         }
     }
 
     struct RealWorkerGuard {
-        _dir: TempDir,
         shutdown_tx: Option<oneshot::Sender<()>>,
         task: Option<JoinHandle<anyhow::Result<()>>>,
+        _dir: WritableTempDir,
     }
 
     impl Drop for RealWorkerGuard {
         fn drop(&mut self) {
-            for entry in WalkDir::new(self._dir.path())
-                .follow_links(false)
-                .into_iter()
-                .flatten()
-            {
-                if entry.file_type().is_dir()
-                    && let Ok(meta) = entry.metadata()
-                {
-                    let mode = meta.permissions().mode();
-                    if (mode & 0o700) != 0o700 {
-                        let _ = fs::set_permissions(
-                            entry.path(),
-                            fs::Permissions::from_mode(mode | 0o700),
-                        );
-                    }
-                }
-            }
             if let Some(tx) = self.shutdown_tx.take() {
                 let _ = tx.send(());
             }
@@ -1173,7 +1238,7 @@ mod linux_bwob_regression {
 
     impl RealWorkerGuard {
         fn spawn(coord_url: &str) -> Self {
-            let dir = TempDir::new().unwrap();
+            let dir = WritableTempDir::new();
             let mut worker_cfg = Config {
                 data_dir: Some(dir.path().to_path_buf()),
                 ..Config::default()
@@ -1194,9 +1259,9 @@ mod linux_bwob_regression {
                 .await
             });
             Self {
-                _dir: dir,
                 shutdown_tx: Some(shutdown_tx),
                 task: Some(task),
+                _dir: dir,
             }
         }
 
@@ -1219,9 +1284,9 @@ mod linux_bwob_regression {
         let state = CoordinatorState::open(&coord_cfg).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let coord_url = format!("http://{}", listener.local_addr().unwrap());
-        let coord_task = tokio::spawn(async move {
+        let _coord_task = AbortOnDrop(tokio::spawn(async move {
             let _ = serve_coordinator_on_listener(listener, Arc::clone(&state)).await;
-        });
+        }));
 
         let channel: Channel = Endpoint::from_shared(coord_url.clone())
             .unwrap()
@@ -1283,14 +1348,18 @@ mod linux_bwob_regression {
             "fn main() { println!(\"m13b1-linux-bwob:{}\", core_lib::value()); }\n",
         )
         .unwrap();
+        let env = ClientTestEnv::new().await;
+        let trace_path = env.client_data_dir.parent().unwrap().join("trace.jsonl");
         let cfg_path = ws.path().join("shardc.toml");
         fs::write(
             &cfg_path,
-            format!("[client]\ncoordinator_url = \"{coord_url}\"\n"),
+            format!(
+                "[client]\ncoordinator_url = \"{coord_url}\"\ntrace_file = \"{}\"\n",
+                trace_path.display()
+            ),
         )
         .unwrap();
 
-        let env = ClientTestEnv::new().await;
         let out = env
             .shardc_command(
                 ws.path(),
@@ -1339,12 +1408,31 @@ mod linux_bwob_regression {
             "m13b1-linux-bwob:42"
         );
 
-        // Ensure LinkMode enum stays referenced when verifying status/capabilities.
-        let _ = LinkMode::ClientVirtualSysroot;
+        let trace_contents =
+            fs::read_to_string(&trace_path).expect("trace_file must be written by cargo build");
+        let records: Vec<TraceRecord> = trace_contents
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str::<TraceRecord>(l).expect("valid TraceRecord JSONL line"))
+            .collect();
+        let app_rec = records
+            .iter()
+            .find(|r| r.crate_name.as_deref() == Some("app_bin"))
+            .unwrap_or_else(|| panic!("expected TraceRecord for app_bin in {records:?}"));
+        assert!(
+            matches!(app_rec.outcome.as_str(), "remote_miss" | "remote_hit"),
+            "expected app_bin to execute remotely, got outcome={:?} (fallback_reason={:?})",
+            app_rec.outcome,
+            app_rec.fallback_reason,
+        );
+        assert_eq!(
+            app_rec.link_mode.as_deref(),
+            Some("client_virtual_sysroot"),
+            "expected app_bin to link with ClientVirtualSysroot"
+        );
 
         env.shutdown_daemon().await;
         worker.shutdown().await;
-        coord_task.abort();
     }
 }
 

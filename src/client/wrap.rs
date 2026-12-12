@@ -1771,7 +1771,8 @@ async fn run_wrap_traced(
                 cli_native_libs: classified.cli_native_libs.clone(),
                 has_untracked_externs: fallback_dag_ctx.has_untracked_externs,
                 has_native_search_dirs: !classified.native_search_dirs.is_empty()
-                    || !classified.external_native_search_dirs.is_empty(),
+                    || !classified.external_native_search_dirs.is_empty()
+                    || !classified.external_framework_search_dirs.is_empty(),
             })
         } else {
             None

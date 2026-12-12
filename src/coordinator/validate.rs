@@ -532,6 +532,7 @@ impl DarwinLinkArgValidator {
                 self.push_single_darwin_subtoken(sub)?;
             }
             if self.pending != PendingDarwinLinkArg::None {
+                self.pending = PendingDarwinLinkArg::None;
                 return Err(format!(
                     "dangling Darwin link-arg flag inside -Wl, token: {tok:?}"
                 ));

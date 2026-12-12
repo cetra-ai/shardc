@@ -186,6 +186,9 @@ impl SandboxManager {
         for entry in manifest {
             let kind = InputKind::try_from(entry.kind)
                 .map_err(|_| anyhow::anyhow!("unknown InputKind value: {}", entry.kind))?;
+            if kind == InputKind::Symlink && entry.canonical_path == "sysroot/metadata.json" {
+                anyhow::bail!("Symlink entry for \"sysroot/metadata.json\" is disallowed");
+            }
             if kind == InputKind::TreeBundle {
                 if !matches!(
                     entry.canonical_path.as_str(),
