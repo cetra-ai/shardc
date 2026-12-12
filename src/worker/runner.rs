@@ -1927,6 +1927,30 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
         tracing::debug!("no LLVM 19+ clang toolchain discovered; remote C execution disabled");
     }
 
+    let dsymutil_path_cfg = config.worker.dsymutil_path.clone();
+    let dsymutil_bin = tokio::task::spawn_blocking(move || {
+        crate::worker::toolchain::discover_darwin_dsymutil(dsymutil_path_cfg.as_deref())
+    })
+    .await
+    .unwrap_or(None);
+    if let Some(ref bin) = dsymutil_bin {
+        tracing::info!(dsymutil_bin = %bin.display(), "discovered darwin dsymutil");
+    } else {
+        tracing::debug!("no darwin dsymutil discovered; Darwin packed debuginfo links will fall back");
+    }
+
+    let llvm_ar_path_cfg = config.worker.llvm_ar_path.clone();
+    let llvm_ar_bin = tokio::task::spawn_blocking(move || {
+        crate::worker::toolchain::discover_darwin_llvm_ar(llvm_ar_path_cfg.as_deref())
+    })
+    .await
+    .unwrap_or(None);
+    if let Some(ref bin) = llvm_ar_bin {
+        tracing::info!(llvm_ar_bin = %bin.display(), "discovered darwin llvm-ar");
+    } else {
+        tracing::debug!("no darwin llvm-ar discovered; Darwin .rlib bitcode sharding disabled");
+    }
+
     let base_score = tokio::task::spawn_blocking(measure_cpu_speed_score)
         .await
         .unwrap_or(1.0);
@@ -2161,8 +2185,8 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                 supports_manifest_dir_mount: is_linux_ns,
                 supports_workspace_layout: true,
                 clang: discovered_clang.as_ref().as_ref().map(|c| c.info.clone()),
-                supports_darwin_dsymutil: false,
-                supports_darwin_llvm_ar: false,
+                supports_darwin_dsymutil: allow_sysroot_lld && dsymutil_bin.is_some(),
+                supports_darwin_llvm_ar: llvm_ar_bin.is_some(),
             })),
         };
         if out_tx.send(reg_msg).await.is_err() {
@@ -2449,6 +2473,8 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                                 let out_tx_c = out_tx.clone();
                                 let speed_score_c = Arc::clone(&speed_score);
                                 let driver_bin_c = driver_bin.clone();
+                                let dsymutil_bin_c = dsymutil_bin.clone();
+                                let llvm_ar_bin_c = llvm_ar_bin.clone();
                                 let bg_uploads_c = Arc::clone(&bg_uploads);
                                 let local_cas_c =
                                     direct_cas_auth.as_ref().map(|_| Arc::clone(&sandbox_mgr.cas));
@@ -2478,6 +2504,8 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                                         base_score,
                                         glibc_version,
                                         driver_bin_c,
+                                        dsymutil_bin_c,
+                                        llvm_ar_bin_c,
                                         Some(bg_uploads_c),
                                         local_cas_c,
                                         max_cached_binary_bytes,
@@ -3674,6 +3702,7 @@ async fn run_bitcode_cgu_task(
             bc_bytes,
             spec,
             job_timeout,
+            None,
         ) => res,
     };
     let obj_bytes = match compile_res {
@@ -4140,6 +4169,8 @@ async fn run_assigned_job(
     base_score: f64,
     glibc_version: Option<GlibcVersion>,
     driver_bin: Option<PathBuf>,
+    dsymutil_bin: Option<PathBuf>,
+    llvm_ar_bin: Option<PathBuf>,
     bg_uploads: Option<Arc<BackgroundUploadSupervisor>>,
     local_cas_for_direct_fetch: Option<Arc<CasStore>>,
     max_cached_binary_bytes: Option<u64>,
@@ -4154,6 +4185,22 @@ async fn run_assigned_job(
     if let Err(reason) = crate::coordinator::validate::validate_execute_request_args_and_env(&req) {
         remove_cancel(&active_cancels, &job_id);
         send_job_error(&out_tx, job_id, reason).await;
+        return;
+    }
+    let requires_darwin_dsymutil = crate::action_key::request_requires_darwin_dsymutil(&req);
+    if requires_darwin_dsymutil && dsymutil_bin.is_none() {
+        remove_cancel(&active_cancels, &job_id);
+        let _ = out_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobLinkFallback(
+                    JobLinkFallback {
+                        job_id,
+                        reason: "worker does not have darwin dsymutil installed".to_string(),
+                        missing_native_libs: Vec::new(),
+                    },
+                )),
+            })
+            .await;
         return;
     }
     if !is_linux_ns && crate::action_key::requested_manifest_dir_mount(&req).is_some() {
@@ -4689,7 +4736,9 @@ async fn run_assigned_job(
         (
             Some(BitcodeShardExecutionConfig {
                 parent_job_id: job_id.clone(),
+                target_triple: req.target_triple.clone(),
                 llvm_lib_path,
+                llvm_ar_bin: llvm_ar_bin.clone(),
                 codegen_spec: bc_spec.codegen_spec,
                 explicit_codegen_units: bc_spec.explicit_codegen_units,
                 emit_tx,
@@ -4869,6 +4918,11 @@ async fn run_assigned_job(
                             lld_bin,
                             driver_bin,
                             target_triple: req.target_triple.clone(),
+                            dsymutil_bin: if requires_darwin_dsymutil {
+                                dsymutil_bin.clone()
+                            } else {
+                                None
+                            },
                         }
                     })
                 } else {
@@ -8458,6 +8512,8 @@ mod tests {
             None,
             None,
             None,
+            None,
+            None,
             0,
             false,
             false,
@@ -8640,6 +8696,8 @@ mod tests {
             None,
             None,
             None,
+            None,
+            None,
             0,
             false,
             false,
@@ -8710,6 +8768,8 @@ mod tests {
             Duration::from_secs(10),
             speed_score,
             5.0,
+            None,
+            None,
             None,
             None,
             None,

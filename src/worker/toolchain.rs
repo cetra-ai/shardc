@@ -11,6 +11,159 @@ pub fn is_darwin_target(target_triple: &str) -> bool {
     target_triple.ends_with("-apple-darwin")
 }
 
+const DEFAULT_DARWIN_DSYMUTIL_NAMES: &[&str] = &[
+    "dsymutil",
+    "llvm-dsymutil",
+    "dsymutil-23",
+    "dsymutil-22",
+    "dsymutil-21",
+    "dsymutil-20",
+    "dsymutil-19",
+];
+const DEFAULT_DARWIN_LLVM_AR_NAMES: &[&str] = &[
+    "llvm-ar",
+    "llvm-ar-23",
+    "llvm-ar-22",
+    "llvm-ar-21",
+    "llvm-ar-20",
+    "llvm-ar-19",
+];
+const DEFAULT_LLVM_TOOL_DIRS: &[&str] = &["/usr/bin", "/usr/local/bin"];
+
+fn is_executable_tool_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn find_tool_in_path(name: &Path) -> Option<PathBuf> {
+    let path_env = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_env) {
+        let candidate = dir.join(name);
+        if is_executable_tool_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn verify_tool_version_within_5s(bin: &Path) -> bool {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let Ok(mut child) = Command::new(bin)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+fn discover_llvm_tool(configured: Option<&Path>, candidate_names: &[&str]) -> Option<PathBuf> {
+    if let Some(path) = configured {
+        if path.as_os_str().is_empty() {
+            return None;
+        }
+        let resolved = if path.components().count() == 1 && !path.is_absolute() {
+            find_tool_in_path(path)?
+        } else {
+            path.to_path_buf()
+        };
+        if !is_executable_tool_file(&resolved) || !verify_tool_version_within_5s(&resolved) {
+            return None;
+        }
+        return std::fs::canonicalize(&resolved).ok();
+    }
+
+    let mut seen_canonical = std::collections::HashSet::new();
+    let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+
+    for &name in candidate_names {
+        for dir in path_dirs
+            .iter()
+            .map(PathBuf::as_path)
+            .chain(DEFAULT_LLVM_TOOL_DIRS.iter().map(Path::new))
+        {
+            let candidate = dir.join(name);
+            if !is_executable_tool_file(&candidate) {
+                continue;
+            }
+            let Ok(canon) = std::fs::canonicalize(&candidate) else {
+                continue;
+            };
+            if !seen_canonical.insert(canon.clone()) {
+                continue;
+            }
+            if verify_tool_version_within_5s(&canon) {
+                return Some(canon);
+            }
+        }
+    }
+
+    None
+}
+
+/// Discovers a working `dsymutil` executable for Darwin `-C split-debuginfo=packed`.
+/// Explicit-path fail-closed semantics (mirroring `discover_clang`):
+/// - When `configured` is `Some(path)`, ONLY `path` is probed (no fallback to `PATH`/`/usr/bin`);
+///   returns `None` if `path` does not exist or `<path> --version` fails.
+/// - When `configured` is `None`, probes in order: `"dsymutil"`, `"llvm-dsymutil"`,
+///   `"dsymutil-23"`, `"dsymutil-22"`, `"dsymutil-21"`, `"dsymutil-20"`, `"dsymutil-19"`
+///   via `PATH`, `/usr/bin`, and `/usr/local/bin`.
+///
+/// Verifies `<bin> --version` exits 0 within 5s. Returns canonicalized `PathBuf`.
+pub fn discover_darwin_dsymutil(configured: Option<&Path>) -> Option<PathBuf> {
+    discover_llvm_tool(configured, DEFAULT_DARWIN_DSYMUTIL_NAMES)
+}
+
+/// Discovers a working `llvm-ar` executable supporting `--format=darwin` for Mach-O `.rlib` repacking.
+/// Same explicit-path fail-closed semantics as `discover_darwin_dsymutil`:
+/// - When `configured` is `Some(path)`, ONLY `path` is probed (no fallback).
+/// - When `configured` is `None`, probes in order: `"llvm-ar"`, `"llvm-ar-23"`, `"llvm-ar-22"`,
+///   `"llvm-ar-21"`, `"llvm-ar-20"`, `"llvm-ar-19"` via `PATH`, `/usr/bin`, and `/usr/local/bin`.
+///
+/// Verifies `<bin> --version` exits 0 within 5s. Returns canonicalized `PathBuf`.
+pub fn discover_darwin_llvm_ar(configured: Option<&Path>) -> Option<PathBuf> {
+    discover_llvm_tool(configured, DEFAULT_DARWIN_LLVM_AR_NAMES)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ProbedLldBins {
     /// GNU/ELF-capable lld (`rust-lld`, `gcc-ld/ld.lld`, or `/usr/bin/ld.lld`).
@@ -1803,5 +1956,65 @@ Available unstable options:
         assert!(!try_install_cranelift_component("../nightly-2026-11-03"));
         assert!(!try_install_cranelift_component("nightly;echo"));
         assert!(!try_install_cranelift_component("nightly&&id"));
+    }
+
+    #[test]
+    fn discover_darwin_dsymutil_and_llvm_ar_find_installed_and_fail_closed_on_missing_configured_path()
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Empty explicit path must fail closed without falling back to system PATH.
+        assert_eq!(discover_darwin_dsymutil(Some(Path::new(""))), None);
+        assert_eq!(discover_darwin_llvm_ar(Some(Path::new(""))), None);
+
+        // Missing explicit path must fail closed without falling back to system tools.
+        let missing = dir.path().join("does-not-exist-tool");
+        assert_eq!(discover_darwin_dsymutil(Some(&missing)), None);
+        assert_eq!(discover_darwin_llvm_ar(Some(&missing)), None);
+
+        // Failing explicit executable (--version exits 1) must fail closed.
+        let failing_bin = dir.path().join("failing-tool");
+        std::fs::write(&failing_bin, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&failing_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(discover_darwin_dsymutil(Some(&failing_bin)), None);
+        assert_eq!(discover_darwin_llvm_ar(Some(&failing_bin)), None);
+
+        // Working explicit executable succeeds and returns canonicalized path via symlink.
+        let ok_real = dir.path().join("ok-tool-real");
+        std::fs::write(&ok_real, "#!/bin/sh\necho 'LLVM version 21.0'\nexit 0\n").unwrap();
+        std::fs::set_permissions(&ok_real, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ok_link = dir.path().join("ok-tool-link");
+        std::os::unix::fs::symlink(&ok_real, &ok_link).unwrap();
+        let canon_real = std::fs::canonicalize(&ok_real).unwrap();
+        assert_eq!(
+            discover_darwin_dsymutil(Some(&ok_link)).as_deref(),
+            Some(canon_real.as_path())
+        );
+        assert_eq!(
+            discover_darwin_llvm_ar(Some(&ok_link)).as_deref(),
+            Some(canon_real.as_path())
+        );
+
+        // Auto-discovery on Linux test host finds installed dsymutil / llvm-ar if present.
+        let found_dsymutil = discover_darwin_dsymutil(None);
+        if std::path::Path::new("/usr/bin/dsymutil-21").exists()
+            || std::path::Path::new("/usr/bin/dsymutil").exists()
+        {
+            assert!(
+                found_dsymutil.is_some(),
+                "expected discover_darwin_dsymutil(None) to find installed dsymutil"
+            );
+        }
+        let found_llvm_ar = discover_darwin_llvm_ar(None);
+        if std::path::Path::new("/usr/bin/llvm-ar-21").exists()
+            || std::path::Path::new("/usr/bin/llvm-ar").exists()
+        {
+            assert!(
+                found_llvm_ar.is_some(),
+                "expected discover_darwin_llvm_ar(None) to find installed llvm-ar"
+            );
+        }
     }
 }

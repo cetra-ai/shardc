@@ -23,6 +23,7 @@ pub struct BwrapMountSpec<'a> {
     pub rustc_sysroot: &'a Path,
     pub lld_driver_host_exe: Option<&'a Path>,
     pub lld_bin_host: Option<&'a Path>,
+    pub dsymutil_bin_host: Option<&'a Path>,
     pub bc_objs_host_dir: Option<&'a Path>,
     pub bc_lld_sock_host_path: Option<&'a Path>,
     pub lld_boost_sock_host_path: Option<&'a Path>,
@@ -446,6 +447,7 @@ mod imp {
         max_job_fsize_bytes: u64,
         timeout: Duration,
         cgroup_cpu: &CgroupCpuController,
+        target_triple: Option<&str>,
     ) -> anyhow::Result<Vec<u8>> {
         anyhow::ensure!(!bc_bytes.is_empty(), "LLVM bitcode input is empty");
         anyhow::ensure!(
@@ -692,6 +694,7 @@ mod imp {
             );
         }
 
+        let target_triple_owned = target_triple.map(str::to_string);
         tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
             let _keep_dir_alive = work_dir_guard;
             let mut file = safe_fs::open_confined_regular_file(&out_dir, Path::new("output.o"))
@@ -704,8 +707,11 @@ mod imp {
             let obj_bytes = safe_fs::read_opened_file_bounded(&mut file, MAX_BITCODE_OBJECT_BYTES)
                 .context("failed reading bounded bitcode object output.o")?;
             anyhow::ensure!(
-                crate::elf::is_elf_bytes(&obj_bytes),
-                "bwrap bitcode helper output.o is empty or not a valid ELF object ({} bytes)",
+                crate::worker::bitcode::is_valid_bitcode_object_bytes(
+                    &obj_bytes,
+                    target_triple_owned.as_deref(),
+                ),
+                "bwrap bitcode helper output.o is empty or not a valid ELF/Mach-O object ({} bytes)",
                 obj_bytes.len()
             );
             Ok(obj_bytes)
@@ -1079,6 +1085,10 @@ mod imp {
                 maybe_mount_ro_dir(&mut args, &mut mounted_ro, canon_parent)?;
             }
         }
+        if spec.lld_driver_host_exe.is_some() || spec.dsymutil_bin_host.is_some() {
+            args.push(OsString::from("--dir"));
+            args.push(OsString::from(format!("{CANONICAL_PREFIX}/bin")));
+        }
         if let Some(driver_exe) = spec.lld_driver_host_exe {
             let canon_exe = std::fs::canonicalize(driver_exe).with_context(|| {
                 format!(
@@ -1086,13 +1096,33 @@ mod imp {
                     driver_exe.display()
                 )
             })?;
-            args.push(OsString::from("--dir"));
-            args.push(OsString::from(format!("{CANONICAL_PREFIX}/bin")));
             args.push(OsString::from("--ro-bind"));
             args.push(canon_exe.into_os_string());
             args.push(OsString::from(format!(
                 "{CANONICAL_PREFIX}/bin/shardc-lld-driver"
             )));
+        }
+        if let Some(dsym_bin) = spec.dsymutil_bin_host {
+            let canon_dsym = std::fs::canonicalize(dsym_bin).with_context(|| {
+                format!(
+                    "failed to canonicalize dsymutil executable {}",
+                    dsym_bin.display()
+                )
+            })?;
+            anyhow::ensure!(
+                canon_dsym.is_file(),
+                "dsymutil executable {} is not a regular file",
+                canon_dsym.display()
+            );
+            if let Some(dsym_parent) = dsym_bin.parent() {
+                mount_clang_dir_and_libs(&mut args, &mut mounted_ro, dsym_parent)?;
+            }
+            if let Some(canon_parent) = canon_dsym.parent() {
+                mount_clang_dir_and_libs(&mut args, &mut mounted_ro, canon_parent)?;
+            }
+            args.push(OsString::from("--symlink"));
+            args.push(canon_dsym.into_os_string());
+            args.push(OsString::from(format!("{CANONICAL_PREFIX}/bin/dsymutil")));
         }
 
         // Read-only job inputs (src/ and out/ always exist; deps/, native/, sysroot/ are optional).
@@ -1196,7 +1226,12 @@ mod imp {
         args.push(OsString::from(format!("{CANONICAL_PREFIX}/tmp")));
         args.push(OsString::from("--setenv"));
         args.push(OsString::from("PATH"));
-        args.push(OsString::from("/usr/bin:/bin"));
+        let sandbox_path = if spec.dsymutil_bin_host.is_some() {
+            format!("{CANONICAL_PREFIX}/bin:/usr/bin:/bin")
+        } else {
+            "/usr/bin:/bin".to_string()
+        };
+        args.push(OsString::from(sandbox_path));
 
         args.push(OsString::from("--"));
         args.push(spec.rustc_bin.as_os_str().to_os_string());
@@ -1243,6 +1278,7 @@ mod imp {
         _max_job_fsize_bytes: u64,
         _timeout: Duration,
         _cgroup_cpu: &CgroupCpuController,
+        _target_triple: Option<&str>,
     ) -> anyhow::Result<Vec<u8>> {
         anyhow::bail!("linux-ns bwrap bitcode compile is only supported on Linux")
     }
@@ -1290,6 +1326,7 @@ pub async fn run_bwrap_bitcode_compile_with_cgroup(
     max_job_fsize_bytes: u64,
     timeout: Duration,
     cgroup_cpu: &CgroupCpuController,
+    target_triple: Option<&str>,
 ) -> anyhow::Result<Vec<u8>> {
     imp::run_bwrap_bitcode_compile_with_cgroup(
         bwrap_bin,
@@ -1300,6 +1337,7 @@ pub async fn run_bwrap_bitcode_compile_with_cgroup(
         max_job_fsize_bytes,
         timeout,
         cgroup_cpu,
+        target_triple,
     )
     .await
 }
@@ -1325,6 +1363,7 @@ pub async fn run_bwrap_bitcode_compile(
         max_job_fsize_bytes,
         timeout,
         &CgroupCpuController::Disabled,
+        None,
     )
     .await
 }
@@ -2173,6 +2212,7 @@ exit 0
                 rustc_sysroot: &rustc_sysroot,
                 lld_driver_host_exe: None,
                 lld_bin_host: None,
+                dsymutil_bin_host: None,
                 bc_objs_host_dir: None,
                 bc_lld_sock_host_path: None,
                 lld_boost_sock_host_path: None,
@@ -2408,6 +2448,7 @@ fn main() {
             crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
             Duration::from_secs(30),
             &cgroup_cpu,
+            None,
         )
         .await
         .unwrap_err();
@@ -2444,6 +2485,7 @@ fn main() {
                 rustc_sysroot: &rustc_sysroot,
                 lld_driver_host_exe: None,
                 lld_bin_host: None,
+                dsymutil_bin_host: None,
                 bc_objs_host_dir: None,
                 bc_lld_sock_host_path: None,
                 lld_boost_sock_host_path: None,
@@ -2617,5 +2659,97 @@ fn main() {
         assert_ne!(err_out.exit_code, 0);
         assert!(err_out.object_bytes.is_none());
         assert!(!err_out.stderr.is_empty());
+    }
+
+    #[test]
+    fn build_bwrap_rustc_command_symlinks_dsymutil_and_prepends_bin_path() {
+        let dir = TempDir::new().unwrap();
+        let fake_tc = dir.path().join("fake-tc");
+        let rustc_sysroot = fake_tc.join("sysroot");
+        let rustc_bin_dir = fake_tc.join("bin");
+        let rustc_bin = rustc_bin_dir.join("rustc");
+        std::fs::create_dir_all(&rustc_sysroot).unwrap();
+        std::fs::create_dir_all(&rustc_bin_dir).unwrap();
+        std::fs::write(&rustc_bin, b"#!/bin/sh\n").unwrap();
+
+        let llvm_prefix = dir.path().join("custom-llvm");
+        let llvm_bin = llvm_prefix.join("bin");
+        let llvm_lib = llvm_prefix.join("lib");
+        std::fs::create_dir_all(&llvm_bin).unwrap();
+        std::fs::create_dir_all(&llvm_lib).unwrap();
+        let real_dsym = llvm_bin.join("dsymutil-real");
+        std::fs::write(&real_dsym, b"#!/bin/sh\n").unwrap();
+        let dsym_link = llvm_bin.join("dsymutil");
+        std::os::unix::fs::symlink(&real_dsym, &dsym_link).unwrap();
+
+        let driver_bin = dir.path().join("shardc-lld-driver");
+        std::fs::write(&driver_bin, b"#!/bin/sh\n").unwrap();
+
+        let job_dir = dir.path().join("job");
+        let ctl_dir = dir.path().join("ctl");
+        let bwrap_bin = Path::new("/usr/bin/bwrap");
+        let args: Vec<String> = Vec::new();
+        let env: Vec<(String, String)> = Vec::new();
+
+        let spec = BwrapMountSpec {
+            bwrap_bin,
+            job_dir: &job_dir,
+            ctl_dir: &ctl_dir,
+            rustc_bin: &rustc_bin,
+            rustc_sysroot: &rustc_sysroot,
+            lld_driver_host_exe: Some(&driver_bin),
+            lld_bin_host: None,
+            dsymutil_bin_host: Some(&dsym_link),
+            bc_objs_host_dir: None,
+            bc_lld_sock_host_path: None,
+            lld_boost_sock_host_path: None,
+            env_vars: &env,
+            jobserver_fifo_in_sandbox: None,
+            in_sandbox_cwd: "/__shardc__/src",
+            in_sandbox_args: &args,
+            max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+            real_manifest_dir_mount: None,
+            canonical_ws_rel_dir: None,
+            cpu_slots: 1,
+            cgroup_cpu: &CgroupCpuController::Disabled,
+        };
+        let (cmd, _) = build_bwrap_rustc_command(&spec).unwrap();
+        let argv: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+
+        let canon_dsym = std::fs::canonicalize(&dsym_link).unwrap();
+        let canon_dsym_str = canon_dsym.to_string_lossy().into_owned();
+        assert!(
+            argv.windows(3)
+                .any(|w| w == ["--symlink", canon_dsym_str.as_str(), "/__shardc__/bin/dsymutil"]),
+            "expected --symlink <canon_dsym> /__shardc__/bin/dsymutil in {argv:?}"
+        );
+        assert_eq!(
+            argv.windows(2)
+                .filter(|w| *w == ["--dir", "/__shardc__/bin"])
+                .count(),
+            1,
+            "expected deduplicated --dir /__shardc__/bin in {argv:?}"
+        );
+        let llvm_bin_str = llvm_bin.to_string_lossy().into_owned();
+        let llvm_lib_str = llvm_lib.to_string_lossy().into_owned();
+        assert!(
+            argv.windows(3)
+                .any(|w| w == ["--ro-bind", llvm_bin_str.as_str(), llvm_bin_str.as_str()]),
+            "expected --ro-bind for custom llvm bin dir in {argv:?}"
+        );
+        assert!(
+            argv.windows(3)
+                .any(|w| w == ["--ro-bind", llvm_lib_str.as_str(), llvm_lib_str.as_str()]),
+            "expected --ro-bind for custom llvm lib dir in {argv:?}"
+        );
+        assert!(
+            argv.windows(3)
+                .any(|w| w == ["--setenv", "PATH", "/__shardc__/bin:/usr/bin:/bin"]),
+            "expected /__shardc__/bin prepended to PATH in {argv:?}"
+        );
     }
 }
