@@ -1519,6 +1519,10 @@ impl DirectCasPool {
         let mut endpoint = Endpoint::from_shared(canonical_url.to_string())?
             .connect_timeout(self.connect_timeout)
             .tcp_nodelay(true)
+            .tcp_keepalive(Some(crate::transport::GRPC_TCP_KEEPALIVE))
+            .http2_keep_alive_interval(crate::transport::GRPC_HTTP2_KEEPALIVE_INTERVAL)
+            .keep_alive_timeout(crate::transport::GRPC_HTTP2_KEEPALIVE_TIMEOUT)
+            .keep_alive_while_idle(true)
             .initial_stream_window_size(HTTP2_STREAM_WINDOW_BYTES)
             .initial_connection_window_size(HTTP2_CONN_WINDOW_BYTES);
         if crate::transport::is_https_url(canonical_url) {

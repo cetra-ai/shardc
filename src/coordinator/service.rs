@@ -7175,10 +7175,14 @@ pub async fn serve_coordinator_on_listener(
         transport.auth_interceptor,
     );
 
-    let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+    let incoming = TcpIncoming::from(listener)
+        .with_nodelay(Some(true))
+        .with_keepalive(Some(crate::transport::GRPC_TCP_KEEPALIVE));
     let mut builder = tonic::transport::Server::builder()
         .initial_stream_window_size(HTTP2_STREAM_WINDOW_BYTES)
-        .initial_connection_window_size(HTTP2_CONN_WINDOW_BYTES);
+        .initial_connection_window_size(HTTP2_CONN_WINDOW_BYTES)
+        .http2_keepalive_interval(Some(crate::transport::GRPC_HTTP2_KEEPALIVE_INTERVAL))
+        .http2_keepalive_timeout(Some(crate::transport::GRPC_HTTP2_KEEPALIVE_TIMEOUT));
     if let Some(tls_cfg) = transport.tls_config {
         builder = builder
             .tls_config(tls_cfg)

@@ -1958,7 +1958,8 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
             let listener = tokio::net::TcpListener::bind(listen_addr).await?;
             let local_addr = listener.local_addr()?;
             let incoming = tonic::transport::server::TcpIncoming::from(listener)
-                .with_nodelay(Some(true));
+                .with_nodelay(Some(true))
+                .with_keepalive(Some(crate::transport::GRPC_TCP_KEEPALIVE));
             let (listener_shutdown_tx, listener_shutdown_rx) = oneshot::channel::<()>();
             let service = DirectCasServiceImpl {
                 cas: Arc::clone(&sandbox_mgr.cas),
@@ -1968,6 +1969,10 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                 let res = tonic::transport::Server::builder()
                     .initial_stream_window_size(HTTP2_STREAM_WINDOW_BYTES)
                     .initial_connection_window_size(HTTP2_CONN_WINDOW_BYTES)
+                    .http2_keepalive_interval(Some(
+                        crate::transport::GRPC_HTTP2_KEEPALIVE_INTERVAL,
+                    ))
+                    .http2_keepalive_timeout(Some(crate::transport::GRPC_HTTP2_KEEPALIVE_TIMEOUT))
                     .add_service(
                         crate::proto::cas_service_server::CasServiceServer::new(service)
                             .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)

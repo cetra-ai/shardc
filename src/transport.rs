@@ -18,6 +18,13 @@ use crate::config::{ClientConfig, CoordinatorConfig, WorkerConfig};
 use crate::coordinator::auth::{AuthPrincipal, TokenStore, now_unix_secs};
 use crate::direct_fetch::constant_time_eq_32;
 
+/// TCP and HTTP/2 keepalive defaults for all long-lived gRPC connections.
+/// Prevents wedged TCP sockets (e.g. Tailscale/VPN/NAT rebinds entering multi-minute
+/// TCP retransmission backoff) from stalling multiplexed RPCs indefinitely.
+pub const GRPC_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+pub const GRPC_HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+pub const GRPC_HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Redacted secret wrapper so `Config` / `Debug` formatting never leaks cluster tokens.
 #[derive(Clone, Eq)]
 pub struct AuthTokenSecret(String);
@@ -410,7 +417,11 @@ impl CoordinatorClientTransport {
         let mut endpoint = Endpoint::from_shared(coordinator_url.to_string())
             .with_context(|| format!("invalid coordinator endpoint {coordinator_url:?}"))?
             .connect_timeout(connect_timeout)
-            .tcp_nodelay(true);
+            .tcp_nodelay(true)
+            .tcp_keepalive(Some(GRPC_TCP_KEEPALIVE))
+            .http2_keep_alive_interval(GRPC_HTTP2_KEEPALIVE_INTERVAL)
+            .keep_alive_timeout(GRPC_HTTP2_KEEPALIVE_TIMEOUT)
+            .keep_alive_while_idle(true);
         if let Some((stream_win, conn_win)) = http2_windows {
             endpoint = endpoint
                 .initial_stream_window_size(stream_win)
@@ -921,5 +932,19 @@ mod tests {
         .unwrap();
         assert!(valid_mt.auth_interceptor.is_enabled());
         assert!(valid_mt.auth_interceptor.is_multi_tenant());
+    }
+
+    #[test]
+    fn keepalive_defaults_are_bounded_and_build_endpoint_succeeds() {
+        assert!(GRPC_TCP_KEEPALIVE >= Duration::from_secs(10));
+        assert!(GRPC_HTTP2_KEEPALIVE_INTERVAL >= Duration::from_secs(10));
+        assert!(GRPC_HTTP2_KEEPALIVE_TIMEOUT > Duration::ZERO);
+        assert!(GRPC_HTTP2_KEEPALIVE_TIMEOUT < GRPC_HTTP2_KEEPALIVE_INTERVAL);
+
+        let transport = CoordinatorClientTransport::default();
+        let (endpoint, _interceptor) = transport
+            .build_endpoint("http://127.0.0.1:50051", Duration::from_secs(2), None)
+            .unwrap();
+        assert_eq!(endpoint.uri().to_string(), "http://127.0.0.1:50051/");
     }
 }
