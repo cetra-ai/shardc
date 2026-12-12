@@ -2343,8 +2343,13 @@ fn batch_upload_blobs_blocking(
     Ok((uploaded, session_bindings, pin_guards))
 }
 
-fn validate_input_manifest(manifest: &[InputFile], link_mode: i32) -> Result<(), Status> {
+fn validate_input_manifest(
+    manifest: &[InputFile],
+    link_mode: i32,
+    target_triple: &str,
+) -> Result<(), Status> {
     let mut seen_tree_roots: HashSet<&str> = HashSet::new();
+    let mut has_sysroot_metadata_file = false;
     for entry in manifest {
         let kind = InputKind::try_from(entry.kind).map_err(|_| {
             Status::invalid_argument(format!(
@@ -2360,12 +2365,29 @@ fn validate_input_manifest(manifest: &[InputFile], link_mode: i32) -> Result<(),
                         entry.canonical_path
                     ))
                 })?;
+                if entry.canonical_path == "sysroot/metadata.json" {
+                    if has_sysroot_metadata_file {
+                        return Err(Status::invalid_argument(
+                            "duplicate Regular entry for \"sysroot/metadata.json\"",
+                        ));
+                    }
+                    has_sysroot_metadata_file = true;
+                }
             }
-            InputKind::Symlink => {}
+            InputKind::Symlink => {
+                if entry.canonical_path == "sysroot/metadata.json" {
+                    return Err(Status::invalid_argument(
+                        "Symlink entry for \"sysroot/metadata.json\" is disallowed",
+                    ));
+                }
+            }
             InputKind::TreeBundle => {
-                if !matches!(entry.canonical_path.as_str(), "src" | "out" | "sysroot") {
+                if !matches!(
+                    entry.canonical_path.as_str(),
+                    "src" | "out" | "sysroot" | "sysroot/sdk" | "sysroot/ext"
+                ) {
                     return Err(Status::invalid_argument(format!(
-                        "invalid TreeBundle canonical_path {:?}: expected \"src\", \"out\", or \"sysroot\"",
+                        "invalid TreeBundle canonical_path {:?}: expected \"src\", \"out\", \"sysroot\", \"sysroot/sdk\", or \"sysroot/ext\"",
                         entry.canonical_path
                     )));
                 }
@@ -2397,6 +2419,14 @@ fn validate_input_manifest(manifest: &[InputFile], link_mode: i32) -> Result<(),
         }
     }
 
+    if seen_tree_roots.contains("sysroot")
+        && (seen_tree_roots.contains("sysroot/sdk") || seen_tree_roots.contains("sysroot/ext"))
+    {
+        return Err(Status::invalid_argument(
+            "TreeBundle \"sysroot\" cannot be combined with \"sysroot/sdk\" or \"sysroot/ext\"",
+        ));
+    }
+
     if !seen_tree_roots.is_empty() {
         for entry in manifest {
             let kind = InputKind::try_from(entry.kind).expect("validated in pass 1");
@@ -2406,6 +2436,9 @@ fn validate_input_manifest(manifest: &[InputFile], link_mode: i32) -> Result<(),
                         || entry
                             .canonical_path
                             .strip_prefix(root)
+                            .is_some_and(|rest| rest.starts_with('/'))
+                        || root
+                            .strip_prefix(entry.canonical_path.as_str())
                             .is_some_and(|rest| rest.starts_with('/'))
                     {
                         return Err(Status::invalid_argument(format!(
@@ -2418,9 +2451,39 @@ fn validate_input_manifest(manifest: &[InputFile], link_mode: i32) -> Result<(),
         }
     }
 
-    if link_mode == LinkMode::ClientVirtualSysroot as i32 && !seen_tree_roots.contains("sysroot") {
+    if link_mode == LinkMode::ClientVirtualSysroot as i32 {
+        if crate::worker::toolchain::is_darwin_target(target_triple) {
+            if seen_tree_roots.contains("sysroot") {
+                return Err(Status::invalid_argument(
+                    "Darwin CLIENT_VIRTUAL_SYSROOT does not allow single-mount \"sysroot\" TreeBundle",
+                ));
+            }
+            if !seen_tree_roots.contains("sysroot/sdk") || !has_sysroot_metadata_file {
+                return Err(Status::invalid_argument(
+                    "Darwin CLIENT_VIRTUAL_SYSROOT requires \"sysroot/sdk\" TreeBundle and \"sysroot/metadata.json\" Regular input",
+                ));
+            }
+        } else {
+            if seen_tree_roots.contains("sysroot/sdk")
+                || seen_tree_roots.contains("sysroot/ext")
+                || has_sysroot_metadata_file
+            {
+                return Err(Status::invalid_argument(
+                    "Linux CLIENT_VIRTUAL_SYSROOT does not allow \"sysroot/sdk\", \"sysroot/ext\", or \"sysroot/metadata.json\"",
+                ));
+            }
+            if !seen_tree_roots.contains("sysroot") {
+                return Err(Status::invalid_argument(
+                    "CLIENT_VIRTUAL_SYSROOT requires a sysroot TreeBundle input",
+                ));
+            }
+        }
+    } else if seen_tree_roots.contains("sysroot/sdk")
+        || seen_tree_roots.contains("sysroot/ext")
+        || has_sysroot_metadata_file
+    {
         return Err(Status::invalid_argument(
-            "CLIENT_VIRTUAL_SYSROOT requires a sysroot TreeBundle input",
+            "\"sysroot/sdk\", \"sysroot/ext\", and \"sysroot/metadata.json\" require CLIENT_VIRTUAL_SYSROOT link_mode",
         ));
     }
 
@@ -2917,7 +2980,7 @@ impl ExecutionService for ExecutionServiceImpl {
                 req.protocol_version, PROTOCOL_VERSION
             )));
         }
-        validate_input_manifest(&req.input_manifest, req.link_mode)?;
+        validate_input_manifest(&req.input_manifest, req.link_mode, &req.target_triple)?;
         crate::coordinator::validate::validate_execute_request_args_and_env(&req)
             .map_err(Status::invalid_argument)?;
 
@@ -2970,7 +3033,11 @@ impl ExecutionService for ExecutionServiceImpl {
                 base_req.protocol_version, PROTOCOL_VERSION
             )));
         }
-        validate_input_manifest(&base_req.input_manifest, base_req.link_mode)?;
+        validate_input_manifest(
+            &base_req.input_manifest,
+            base_req.link_mode,
+            &base_req.target_triple,
+        )?;
         crate::coordinator::validate::validate_execute_shards_request(&req)
             .map_err(Status::invalid_argument)?;
 
@@ -7304,6 +7371,7 @@ mod tests {
             llvm_targets: Vec::new(),
             parallel_frontend_supported: false,
             cranelift_supported: false,
+            supports_darwin_lld_linking: false,
         }
     }
 
@@ -9865,6 +9933,7 @@ mod tests {
             llvm_targets: Vec::new(),
             parallel_frontend_supported: false,
             cranelift_supported: false,
+            supports_darwin_lld_linking: false,
         };
         let (linux_tx, mut linux_rx) = connect_mock_worker_opts(
             coord.channel.clone(),
@@ -9945,6 +10014,7 @@ mod tests {
             llvm_targets: Vec::new(),
             parallel_frontend_supported: false,
             cranelift_supported: false,
+            supports_darwin_lld_linking: false,
         };
         let (mac_tx, mut mac_rx) = connect_mock_worker_opts(
             coord.channel.clone(),
@@ -10001,6 +10071,7 @@ mod tests {
             llvm_targets: Vec::new(),
             parallel_frontend_supported: false,
             cranelift_supported: false,
+            supports_darwin_lld_linking: false,
         };
         linux_tx
             .send(WorkerToCoordinator {
@@ -13525,6 +13596,7 @@ mod tests {
             llvm_targets: vec!["x86_64".to_string()],
             parallel_frontend_supported: false,
             cranelift_supported: false,
+            supports_darwin_lld_linking: false,
         };
         let arm_tc = ToolchainInfo {
             rustc_release: "1.99.0".to_string(),
@@ -13539,6 +13611,7 @@ mod tests {
             llvm_targets: vec!["aarch64".to_string(), "x86_64".to_string()],
             parallel_frontend_supported: false,
             cranelift_supported: false,
+            supports_darwin_lld_linking: false,
         };
 
         let (x86_tx, mut x86_rx) = connect_mock_worker_opts(
@@ -14164,6 +14237,7 @@ mod tests {
             llvm_targets: vec!["x86_64".to_string()],
             parallel_frontend_supported: false,
             cranelift_supported: false,
+            supports_darwin_lld_linking: false,
         };
         let arm_tc = ToolchainInfo {
             rustc_release: "1.99.0".to_string(),
@@ -14178,6 +14252,7 @@ mod tests {
             llvm_targets: vec!["aarch64".to_string(), "x86_64".to_string()],
             parallel_frontend_supported: false,
             cranelift_supported: false,
+            supports_darwin_lld_linking: false,
         };
         let glibc = Some(GlibcVersion {
             major: 2,
@@ -20051,5 +20126,174 @@ mod tests {
             .into_inner();
         assert_eq!(st_after.completed_count, 1);
         assert_eq!(st_after.pending_count, 0);
+    }
+
+    #[test]
+    fn validate_input_manifest_accepts_darwin_two_mount_and_rejects_mixed_layouts() {
+        let d1 = blake3::hash(b"sdk").to_hex().to_string();
+        let d2 = blake3::hash(b"meta").to_hex().to_string();
+        let d3 = blake3::hash(b"ext").to_hex().to_string();
+        let d4 = blake3::hash(b"sysroot").to_hex().to_string();
+
+        let tree_entry = |path: &str, digest: &str| InputFile {
+            canonical_path: path.to_string(),
+            kind: InputKind::TreeBundle as i32,
+            is_executable: false,
+            digest: digest.to_string(),
+            symlink_target: String::new(),
+        };
+        let reg_entry = |path: &str, digest: &str| InputFile {
+            canonical_path: path.to_string(),
+            kind: InputKind::Regular as i32,
+            is_executable: false,
+            digest: digest.to_string(),
+            symlink_target: String::new(),
+        };
+        let sym_entry = |path: &str| InputFile {
+            canonical_path: path.to_string(),
+            kind: InputKind::Symlink as i32,
+            is_executable: false,
+            digest: String::new(),
+            symlink_target: "other".to_string(),
+        };
+
+        let darwin_target = "aarch64-apple-darwin";
+        let linux_target = "x86_64-unknown-linux-gnu";
+        let vsys_mode = LinkMode::ClientVirtualSysroot as i32;
+        let none_mode = LinkMode::None as i32;
+
+        // Valid Darwin two-mount without ext
+        assert!(validate_input_manifest(
+            &[
+                tree_entry("sysroot/sdk", &d1),
+                reg_entry("sysroot/metadata.json", &d2),
+            ],
+            vsys_mode,
+            darwin_target,
+        )
+        .is_ok());
+
+        // Valid Darwin two-mount with optional sysroot/ext
+        assert!(validate_input_manifest(
+            &[
+                tree_entry("sysroot/sdk", &d1),
+                reg_entry("sysroot/metadata.json", &d2),
+                tree_entry("sysroot/ext", &d3),
+            ],
+            vsys_mode,
+            darwin_target,
+        )
+        .is_ok());
+
+        // Valid Linux single-mount
+        assert!(validate_input_manifest(&[tree_entry("sysroot", &d4)], vsys_mode, linux_target).is_ok());
+
+        // Darwin missing sysroot/metadata.json -> Err
+        assert!(validate_input_manifest(&[tree_entry("sysroot/sdk", &d1)], vsys_mode, darwin_target).is_err());
+
+        // Darwin missing sysroot/sdk -> Err
+        assert!(validate_input_manifest(
+            &[
+                reg_entry("sysroot/metadata.json", &d2),
+                tree_entry("sysroot/ext", &d3),
+            ],
+            vsys_mode,
+            darwin_target,
+        )
+        .is_err());
+
+        // Duplicate sysroot/metadata.json -> Err
+        assert!(validate_input_manifest(
+            &[
+                tree_entry("sysroot/sdk", &d1),
+                reg_entry("sysroot/metadata.json", &d2),
+                reg_entry("sysroot/metadata.json", &d3),
+            ],
+            vsys_mode,
+            darwin_target,
+        )
+        .is_err());
+
+        // Symlink sysroot/metadata.json -> Err
+        assert!(validate_input_manifest(
+            &[
+                tree_entry("sysroot/sdk", &d1),
+                sym_entry("sysroot/metadata.json"),
+            ],
+            vsys_mode,
+            darwin_target,
+        )
+        .is_err());
+
+        // Darwin rejects single-mount "sysroot"
+        assert!(validate_input_manifest(&[tree_entry("sysroot", &d4)], vsys_mode, darwin_target).is_err());
+
+        // Mixed layouts ("sysroot" + "sysroot/sdk" or "sysroot/ext") -> Err
+        assert!(validate_input_manifest(
+            &[
+                tree_entry("sysroot", &d4),
+                tree_entry("sysroot/sdk", &d1),
+                reg_entry("sysroot/metadata.json", &d2),
+            ],
+            vsys_mode,
+            darwin_target,
+        )
+        .is_err());
+        assert!(validate_input_manifest(
+            &[tree_entry("sysroot", &d4), tree_entry("sysroot/ext", &d3)],
+            vsys_mode,
+            linux_target,
+        )
+        .is_err());
+
+        // Linux rejects Darwin two-mount paths
+        assert!(validate_input_manifest(
+            &[
+                tree_entry("sysroot/sdk", &d1),
+                reg_entry("sysroot/metadata.json", &d2),
+            ],
+            vsys_mode,
+            linux_target,
+        )
+        .is_err());
+
+        // Non-ClientVirtualSysroot rejects Darwin two-mount paths
+        assert!(validate_input_manifest(
+            &[
+                tree_entry("sysroot/sdk", &d1),
+                reg_entry("sysroot/metadata.json", &d2),
+            ],
+            none_mode,
+            darwin_target,
+        )
+        .is_err());
+        assert!(validate_input_manifest(
+            &[reg_entry("sysroot/metadata.json", &d2)],
+            none_mode,
+            darwin_target,
+        )
+        .is_err());
+
+        // Bidirectional collision: Regular or Symlink at "sysroot" collides with "sysroot/sdk"
+        assert!(validate_input_manifest(
+            &[
+                reg_entry("sysroot", &d4),
+                tree_entry("sysroot/sdk", &d1),
+                reg_entry("sysroot/metadata.json", &d2),
+            ],
+            vsys_mode,
+            darwin_target,
+        )
+        .is_err());
+        assert!(validate_input_manifest(
+            &[
+                sym_entry("sysroot"),
+                tree_entry("sysroot/sdk", &d1),
+                reg_entry("sysroot/metadata.json", &d2),
+            ],
+            vsys_mode,
+            darwin_target,
+        )
+        .is_err());
     }
 }

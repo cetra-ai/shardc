@@ -6,14 +6,85 @@ use anyhow::Context;
 
 use crate::proto::{GlibcVersion, ToolchainInfo};
 
+/// Returns `true` iff `target_triple` targets Apple macOS Darwin (`*-apple-darwin`).
+pub fn is_darwin_target(target_triple: &str) -> bool {
+    target_triple.ends_with("-apple-darwin")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProbedLldBins {
+    /// GNU/ELF-capable lld (`rust-lld`, `gcc-ld/ld.lld`, or `/usr/bin/ld.lld`).
+    pub gnu_lld_bin: Option<PathBuf>,
+    /// Darwin/Mach-O-capable lld (`rust-lld` or `/usr/bin/ld64.lld` / `/bin/ld64.lld`).
+    pub darwin_lld_bin: Option<PathBuf>,
+}
+
 #[derive(Debug, Clone)]
 pub struct DiscoveredToolchain {
     pub info: ToolchainInfo,
     pub rustc_bin: PathBuf,
     pub cgu_plugin_path: Option<PathBuf>,
     pub lld_bin: Option<PathBuf>,
+    pub darwin_lld_bin: Option<PathBuf>,
     pub llvm_lib_path: Option<PathBuf>,
     pub rustup_toolchain_name: Option<String>,
+}
+
+fn probe_lld_bins_with_system_candidates(
+    sysroot: &Path,
+    host_triple: &str,
+    gnu_system_candidates: &[&Path],
+    darwin_system_candidates: &[&Path],
+) -> ProbedLldBins {
+    let rust_lld = sysroot
+        .join("lib")
+        .join("rustlib")
+        .join(host_triple)
+        .join("bin")
+        .join("rust-lld");
+    if rust_lld.is_file() {
+        return ProbedLldBins {
+            gnu_lld_bin: Some(rust_lld.clone()),
+            darwin_lld_bin: Some(rust_lld),
+        };
+    }
+
+    let gcc_ld_lld = sysroot
+        .join("lib")
+        .join("rustlib")
+        .join(host_triple)
+        .join("bin")
+        .join("gcc-ld")
+        .join("ld.lld");
+    let gnu_lld_bin = if gcc_ld_lld.is_file() {
+        Some(gcc_ld_lld)
+    } else {
+        gnu_system_candidates
+            .iter()
+            .find(|candidate| candidate.is_file())
+            .map(|candidate| candidate.to_path_buf())
+    };
+
+    let darwin_lld_bin = darwin_system_candidates
+        .iter()
+        .find(|candidate| candidate.is_file())
+        .map(|candidate| candidate.to_path_buf());
+
+    ProbedLldBins {
+        gnu_lld_bin,
+        darwin_lld_bin,
+    }
+}
+
+/// Probes GNU/ELF-capable and Darwin/Mach-O-capable `lld` binaries for the given
+/// toolchain sysroot and host triple.
+pub fn probe_lld_bins_for_toolchain(sysroot: &Path, host_triple: &str) -> ProbedLldBins {
+    probe_lld_bins_with_system_candidates(
+        sysroot,
+        host_triple,
+        &[Path::new("/usr/bin/ld.lld"), Path::new("/bin/ld.lld")],
+        &[Path::new("/usr/bin/ld64.lld"), Path::new("/bin/ld64.lld")],
+    )
 }
 
 /// Probes for `rust-lld` or `ld.lld` for the given toolchain sysroot and host triple.
@@ -22,31 +93,7 @@ pub struct DiscoveredToolchain {
 /// 2. `<sysroot>/lib/rustlib/<host_triple>/bin/gcc-ld/ld.lld`
 /// 3. `/usr/bin/ld.lld` or `/bin/ld.lld`
 pub fn probe_lld_for_toolchain(sysroot: &Path, host_triple: &str) -> Option<PathBuf> {
-    let rust_lld = sysroot
-        .join("lib")
-        .join("rustlib")
-        .join(host_triple)
-        .join("bin")
-        .join("rust-lld");
-    if rust_lld.is_file() {
-        return Some(rust_lld);
-    }
-    let gcc_ld_lld = sysroot
-        .join("lib")
-        .join("rustlib")
-        .join(host_triple)
-        .join("bin")
-        .join("gcc-ld")
-        .join("ld.lld");
-    if gcc_ld_lld.is_file() {
-        return Some(gcc_ld_lld);
-    }
-    for candidate in [Path::new("/usr/bin/ld.lld"), Path::new("/bin/ld.lld")] {
-        if candidate.is_file() {
-            return Some(candidate.to_path_buf());
-        }
-    }
-    None
+    probe_lld_bins_for_toolchain(sysroot, host_triple).gnu_lld_bin
 }
 
 /// Returns `true` if `<sysroot>/lib/rustlib/<host_triple>/codegen-backends/` contains
@@ -203,8 +250,9 @@ pub fn probe_rustc_binary_in_dir(
     if !direct_bin.is_file() {
         return Ok(None);
     }
-    let lld_bin = probe_lld_for_toolchain(&sysroot_path, &host_triple);
-    let supports_sysroot_lld_linking = lld_bin.is_some();
+    let probed_lld = probe_lld_bins_for_toolchain(&sysroot_path, &host_triple);
+    let supports_sysroot_lld_linking = probed_lld.gnu_lld_bin.is_some();
+    let supports_darwin_lld_linking = probed_lld.darwin_lld_bin.is_some();
     let llvm_probe = if llvm_version_supports_bitcode_sharding(&llvm_version) {
         crate::worker::bitcode::probe_llvm_lib_for_toolchain(&sysroot_path)
     } else {
@@ -232,10 +280,12 @@ pub fn probe_rustc_binary_in_dir(
             llvm_targets,
             parallel_frontend_supported,
             cranelift_supported,
+            supports_darwin_lld_linking,
         },
         rustc_bin: direct_bin,
         cgu_plugin_path: None,
-        lld_bin,
+        lld_bin: probed_lld.gnu_lld_bin,
+        darwin_lld_bin: probed_lld.darwin_lld_bin,
         llvm_lib_path,
         rustup_toolchain_name: None,
     }))
@@ -256,6 +306,7 @@ fn merge_into_existing(existing: &mut DiscoveredToolchain, tc: DiscoveredToolcha
     }
     existing.info.cgu_sharding_supported |= tc.info.cgu_sharding_supported;
     existing.info.supports_sysroot_lld_linking |= tc.info.supports_sysroot_lld_linking;
+    existing.info.supports_darwin_lld_linking |= tc.info.supports_darwin_lld_linking;
     existing.info.bitcode_sharding_supported |= tc.info.bitcode_sharding_supported;
     existing.info.parallel_frontend_supported |= tc.info.parallel_frontend_supported;
     existing.info.cranelift_supported |= tc.info.cranelift_supported;
@@ -264,6 +315,9 @@ fn merge_into_existing(existing: &mut DiscoveredToolchain, tc: DiscoveredToolcha
     }
     if existing.lld_bin.is_none() {
         existing.lld_bin = tc.lld_bin;
+    }
+    if existing.darwin_lld_bin.is_none() && tc.darwin_lld_bin.is_some() {
+        existing.darwin_lld_bin = tc.darwin_lld_bin;
     }
     if existing.llvm_lib_path.is_none() {
         existing.llvm_lib_path = tc.llvm_lib_path;
@@ -965,12 +1019,14 @@ release: 1.88.0
             llvm_targets: Vec::new(),
             parallel_frontend_supported: false,
             cranelift_supported: false,
+            supports_darwin_lld_linking: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
             rustc_bin: PathBuf::from("/usr/bin/rustc"),
             cgu_plugin_path: None,
             lld_bin: None,
+            darwin_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         }];
@@ -987,6 +1043,7 @@ release: 1.88.0
                 rustc_bin: PathBuf::from("/usr/bin/rustc"),
                 cgu_plugin_path: None,
                 lld_bin: None,
+                darwin_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -1018,10 +1075,12 @@ release: 1.88.0
                 llvm_targets: Vec::new(),
                 parallel_frontend_supported: false,
                 cranelift_supported: false,
+                supports_darwin_lld_linking: false,
             },
             rustc_bin: PathBuf::from(rustc_bin),
             cgu_plugin_path: None,
             lld_bin: None,
+            darwin_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         };
@@ -1139,12 +1198,14 @@ release: 1.88.0
             llvm_targets: Vec::new(),
             parallel_frontend_supported: false,
             cranelift_supported: false,
+            supports_darwin_lld_linking: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
             rustc_bin: PathBuf::from("/opt/nightly/bin/rustc"),
             cgu_plugin_path: None,
             lld_bin: None,
+            darwin_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         }];
@@ -1158,6 +1219,7 @@ release: 1.88.0
                 rustc_bin: PathBuf::from("/opt/nightly/bin/rustc"),
                 cgu_plugin_path: Some(PathBuf::from("/cache/libshardc_codegen.so")),
                 lld_bin: None,
+                darwin_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: Some("nightly-2026-11-03".to_string()),
             },
@@ -1186,6 +1248,7 @@ release: 1.88.0
                 rustc_bin: PathBuf::from("/opt/nightly/bin/rustc"),
                 cgu_plugin_path: None,
                 lld_bin: None,
+                darwin_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -1255,12 +1318,14 @@ release: 1.88.0
             llvm_targets: Vec::new(),
             parallel_frontend_supported: false,
             cranelift_supported: false,
+            supports_darwin_lld_linking: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
             rustc_bin: PathBuf::from("/opt/tc/bin/rustc"),
             cgu_plugin_path: None,
             lld_bin: None,
+            darwin_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         }];
@@ -1273,6 +1338,7 @@ release: 1.88.0
                 rustc_bin: PathBuf::from("/opt/tc/bin/rustc"),
                 cgu_plugin_path: None,
                 lld_bin: Some(rust_lld.clone()),
+                darwin_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -1280,6 +1346,162 @@ release: 1.88.0
         assert_eq!(list.len(), 1);
         assert!(list[0].info.supports_sysroot_lld_linking);
         assert_eq!(list[0].lld_bin, Some(rust_lld));
+    }
+
+    #[test]
+    fn probe_lld_bins_distinguishes_rust_lld_from_gcc_ld_lld_and_merges_darwin_capability() {
+        assert!(is_darwin_target("aarch64-apple-darwin"));
+        assert!(is_darwin_target("x86_64-apple-darwin"));
+        assert!(!is_darwin_target("x86_64-unknown-linux-gnu"));
+        assert!(!is_darwin_target("aarch64-unknown-linux-musl"));
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let sysroot = dir.path().join("sysroot");
+        let host = "x86_64-unknown-linux-gnu";
+
+        // 1. Empty sysroot with empty system candidates yields None for both.
+        assert_eq!(
+            probe_lld_bins_with_system_candidates(&sysroot, host, &[], &[]),
+            ProbedLldBins {
+                gnu_lld_bin: None,
+                darwin_lld_bin: None,
+            }
+        );
+
+        // 2. gcc-ld/ld.lld satisfies GNU only, NEVER Darwin.
+        let gcc_ld = sysroot
+            .join("lib")
+            .join("rustlib")
+            .join(host)
+            .join("bin")
+            .join("gcc-ld")
+            .join("ld.lld");
+        std::fs::create_dir_all(gcc_ld.parent().unwrap()).unwrap();
+        std::fs::write(&gcc_ld, b"gnu-ld").unwrap();
+        assert_eq!(
+            probe_lld_bins_with_system_candidates(&sysroot, host, &[], &[]),
+            ProbedLldBins {
+                gnu_lld_bin: Some(gcc_ld.clone()),
+                darwin_lld_bin: None,
+            }
+        );
+
+        // 3. System ld64.lld satisfies Darwin when present while GNU stays gcc-ld/ld.lld,
+        // and system ld.lld satisfies GNU only when gcc-ld/ld.lld is absent.
+        let sys_bin = dir.path().join("usr_bin");
+        std::fs::create_dir_all(&sys_bin).unwrap();
+        let sys_ld_lld = sys_bin.join("ld.lld");
+        let sys_ld64_lld = sys_bin.join("ld64.lld");
+        std::fs::write(&sys_ld_lld, b"sys-gnu").unwrap();
+        std::fs::write(&sys_ld64_lld, b"sys-darwin").unwrap();
+        assert_eq!(
+            probe_lld_bins_with_system_candidates(
+                &sysroot,
+                host,
+                &[sys_ld_lld.as_path()],
+                &[sys_ld64_lld.as_path()],
+            ),
+            ProbedLldBins {
+                gnu_lld_bin: Some(gcc_ld),
+                darwin_lld_bin: Some(sys_ld64_lld.clone()),
+            }
+        );
+        // If only gnu system candidate is given as darwin candidate? No, test that ld.lld alone
+        // with empty darwin candidates still produces darwin_lld_bin == None.
+        let bare_sysroot = dir.path().join("bare-sysroot");
+        assert_eq!(
+            probe_lld_bins_with_system_candidates(
+                &bare_sysroot,
+                host,
+                &[sys_ld_lld.as_path()],
+                &[],
+            ),
+            ProbedLldBins {
+                gnu_lld_bin: Some(sys_ld_lld),
+                darwin_lld_bin: None,
+            }
+        );
+
+        // 4. rust-lld satisfies BOTH GNU and Darwin and takes precedence over gcc-ld/ld.lld and ld64.lld.
+        let rust_lld = sysroot
+            .join("lib")
+            .join("rustlib")
+            .join(host)
+            .join("bin")
+            .join("rust-lld");
+        std::fs::create_dir_all(rust_lld.parent().unwrap()).unwrap();
+        std::fs::write(&rust_lld, b"rust-lld").unwrap();
+        assert_eq!(
+            probe_lld_bins_with_system_candidates(
+                &sysroot,
+                host,
+                &[],
+                &[sys_ld64_lld.as_path()],
+            ),
+            ProbedLldBins {
+                gnu_lld_bin: Some(rust_lld.clone()),
+                darwin_lld_bin: Some(rust_lld.clone()),
+            }
+        );
+
+        // 5. merge_toolchain_into OR-merges supports_darwin_lld_linking and preserves darwin_lld_bin.
+        let base_info = ToolchainInfo {
+            rustc_release: "1.88.0".to_string(),
+            commit_hash: "abc123".to_string(),
+            commit_date: "2025-06-23".to_string(),
+            host_triple: host.to_string(),
+            llvm_version: "20.1.5".to_string(),
+            target_triples: vec![host.to_string()],
+            cgu_sharding_supported: false,
+            supports_sysroot_lld_linking: false,
+            bitcode_sharding_supported: false,
+            llvm_targets: Vec::new(),
+            parallel_frontend_supported: false,
+            cranelift_supported: false,
+            supports_darwin_lld_linking: false,
+        };
+        let mut list = vec![DiscoveredToolchain {
+            info: base_info.clone(),
+            rustc_bin: PathBuf::from("/opt/tc/bin/rustc"),
+            cgu_plugin_path: None,
+            lld_bin: None,
+            darwin_lld_bin: None,
+            llvm_lib_path: None,
+            rustup_toolchain_name: None,
+        }];
+        let mut darwin_info = base_info.clone();
+        darwin_info.supports_sysroot_lld_linking = true;
+        darwin_info.supports_darwin_lld_linking = true;
+        merge_toolchain_into(
+            &mut list,
+            DiscoveredToolchain {
+                info: darwin_info,
+                rustc_bin: PathBuf::from("/opt/tc/bin/rustc"),
+                cgu_plugin_path: None,
+                lld_bin: Some(rust_lld.clone()),
+                darwin_lld_bin: Some(rust_lld.clone()),
+                llvm_lib_path: None,
+                rustup_toolchain_name: None,
+            },
+        );
+        assert!(list[0].info.supports_darwin_lld_linking);
+        assert_eq!(list[0].darwin_lld_bin, Some(rust_lld.clone()));
+
+        // Merging a toolchain without darwin lld must not clobber existing darwin capability.
+        merge_toolchain_into(
+            &mut list,
+            DiscoveredToolchain {
+                info: base_info,
+                rustc_bin: PathBuf::from("/opt/tc/bin/rustc"),
+                cgu_plugin_path: None,
+                lld_bin: None,
+                darwin_lld_bin: None,
+                llvm_lib_path: None,
+                rustup_toolchain_name: None,
+            },
+        );
+        assert!(list[0].info.supports_darwin_lld_linking);
+        assert_eq!(list[0].darwin_lld_bin, Some(rust_lld));
     }
 
     #[test]
@@ -1297,12 +1519,14 @@ release: 1.88.0
             llvm_targets: vec!["x86_64".to_string()],
             parallel_frontend_supported: false,
             cranelift_supported: false,
+            supports_darwin_lld_linking: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
             rustc_bin: PathBuf::from("/opt/tc/bin/rustc"),
             cgu_plugin_path: None,
             lld_bin: None,
+            darwin_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         }];
@@ -1317,6 +1541,7 @@ release: 1.88.0
                 rustc_bin: PathBuf::from("/opt/tc/bin/rustc"),
                 cgu_plugin_path: None,
                 lld_bin: None,
+                darwin_lld_bin: None,
                 llvm_lib_path: Some(PathBuf::from("/opt/tc/lib/libLLVM.so.21")),
                 rustup_toolchain_name: None,
             },
@@ -1346,6 +1571,7 @@ release: 1.88.0
                 rustc_bin: PathBuf::from("/opt/tc/bin/rustc"),
                 cgu_plugin_path: None,
                 lld_bin: None,
+                darwin_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -1416,12 +1642,14 @@ Available unstable options:
             llvm_targets: Vec::new(),
             parallel_frontend_supported: false,
             cranelift_supported: false,
+            supports_darwin_lld_linking: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
             rustc_bin: PathBuf::from("/opt/nightly/bin/rustc"),
             cgu_plugin_path: None,
             lld_bin: None,
+            darwin_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         }];
@@ -1435,6 +1663,7 @@ Available unstable options:
                 rustc_bin: PathBuf::from("/opt/nightly/bin/rustc"),
                 cgu_plugin_path: None,
                 lld_bin: None,
+                darwin_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -1453,6 +1682,7 @@ Available unstable options:
                 rustc_bin: PathBuf::from("/opt/nightly/bin/rustc"),
                 cgu_plugin_path: None,
                 lld_bin: None,
+                darwin_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -1518,12 +1748,14 @@ Available unstable options:
             llvm_targets: Vec::new(),
             parallel_frontend_supported: false,
             cranelift_supported: false,
+            supports_darwin_lld_linking: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
             rustc_bin: PathBuf::from("/opt/nightly/bin/rustc"),
             cgu_plugin_path: None,
             lld_bin: None,
+            darwin_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         }];
@@ -1537,6 +1769,7 @@ Available unstable options:
                 rustc_bin: PathBuf::from("/opt/nightly/bin/rustc"),
                 cgu_plugin_path: None,
                 lld_bin: None,
+                darwin_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -1555,6 +1788,7 @@ Available unstable options:
                 rustc_bin: PathBuf::from("/opt/nightly/bin/rustc"),
                 cgu_plugin_path: None,
                 lld_bin: None,
+                darwin_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },

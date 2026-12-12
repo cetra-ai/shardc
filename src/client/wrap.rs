@@ -17,7 +17,7 @@ use crate::action_key::compute_action_key;
 use crate::cas::{CasStore, decode_inline_blob, decompress_chunk, encode_blob_chunks};
 use crate::client::classify::{
     Classification, ClassifiedLocalLink, ClassifiedRemote, CrateTimeKind, DagLocalContext,
-    RemoteLinkKind, SearchDir, classify_rustc_args, crate_time_key, expand_response_files,
+    RemoteLinkKind, SearchDir, classify_rustc_args_for_host, crate_time_key, expand_response_files,
     lexical_normalize,
 };
 use crate::client::collect::{
@@ -31,7 +31,8 @@ use crate::client::daemon::{
 };
 use crate::client::dag::{
     ArtifactKind, BUILD_RECIPE_VERSION, BuildRecipe, DagStore, DepEntry, NativeLibKind,
-    NativeLibSpec, RecipeExtern, filter_native_libs_for_dag_record, is_standard_os_runtime_lib,
+    NativeLibSpec, RecipeExtern, filter_native_libs_for_dag_record,
+    is_standard_os_runtime_lib_for_target,
 };
 use crate::client::shadow::{
     ShadowResolveContext, apply_shadow_substitutions_to_resolved_deps, resolve_shadow_proc_macros,
@@ -695,22 +696,37 @@ fn is_native_linux_glibc_link_eligible(
 }
 
 fn is_native_worker_glibc_compatible(
-    client_glibc: GlibcVersion,
+    client_glibc: Option<GlibcVersion>,
     caps: ClusterCapabilities,
 ) -> bool {
-    let client_ver = (client_glibc.major, client_glibc.minor);
+    let Some(cg) = client_glibc else {
+        return false;
+    };
+    let client_ver = (cg.major, cg.minor);
     caps.has_native_linking_worker
         && caps.min_native_linking_glibc.is_some_and(|w| w <= client_ver)
 }
 
 fn should_prepare_base_sysroot(
     is_proc_macro: bool,
-    client_glibc: GlibcVersion,
+    target_triple: &str,
+    client_glibc: Option<GlibcVersion>,
     caps: ClusterCapabilities,
     requires_virtual_sysroot: bool,
 ) -> bool {
-    caps.has_tree_bundle_worker
-        && caps.has_sysroot_lld_worker
+    let is_darwin = crate::worker::toolchain::is_darwin_target(target_triple);
+    let has_lld = if is_darwin {
+        caps.has_darwin_lld_worker
+    } else {
+        caps.has_sysroot_lld_worker
+    };
+    if !caps.has_tree_bundle_worker || !has_lld {
+        return false;
+    }
+    if is_darwin {
+        return !is_proc_macro;
+    }
+    client_glibc.is_some()
         && (requires_virtual_sysroot
             || !is_proc_macro
             || !is_native_worker_glibc_compatible(client_glibc, caps))
@@ -718,30 +734,36 @@ fn should_prepare_base_sysroot(
 
 fn select_remote_link_mode(
     is_proc_macro: bool,
-    client_glibc: GlibcVersion,
+    target_triple: &str,
+    client_glibc: Option<GlibcVersion>,
     caps: ClusterCapabilities,
     has_base_sysroot: bool,
     requires_virtual_sysroot: bool,
 ) -> Option<LinkMode> {
-    let sysroot_compatible =
-        caps.has_tree_bundle_worker && caps.has_sysroot_lld_worker && has_base_sysroot;
+    let is_darwin = crate::worker::toolchain::is_darwin_target(target_triple);
+    let has_lld = if is_darwin {
+        caps.has_darwin_lld_worker
+    } else {
+        caps.has_sysroot_lld_worker
+    };
+    let sysroot_compatible = caps.has_tree_bundle_worker && has_lld && has_base_sysroot;
+    if is_darwin {
+        return (!is_proc_macro && sysroot_compatible).then_some(LinkMode::ClientVirtualSysroot);
+    }
     if requires_virtual_sysroot {
-        return if sysroot_compatible {
-            Some(LinkMode::ClientVirtualSysroot)
-        } else {
-            None
-        };
+        return (client_glibc.is_some() && sysroot_compatible)
+            .then_some(LinkMode::ClientVirtualSysroot);
     }
     let native_compatible = is_native_worker_glibc_compatible(client_glibc, caps);
     if is_proc_macro {
         if native_compatible {
             Some(LinkMode::WorkerNativeLibc)
-        } else if sysroot_compatible {
+        } else if client_glibc.is_some() && sysroot_compatible {
             Some(LinkMode::ClientVirtualSysroot)
         } else {
             None
         }
-    } else if sysroot_compatible {
+    } else if client_glibc.is_some() && sysroot_compatible {
         Some(LinkMode::ClientVirtualSysroot)
     } else if native_compatible {
         Some(LinkMode::WorkerNativeLibc)
@@ -752,21 +774,33 @@ fn select_remote_link_mode(
 
 fn should_prepare_base_sysroot_opt(
     is_proc_macro: bool,
-    client_glibc: GlibcVersion,
+    target_triple: &str,
+    client_glibc: Option<GlibcVersion>,
     caps: Option<ClusterCapabilities>,
     requires_virtual_sysroot: bool,
 ) -> bool {
     match caps {
-        Some(c) => {
-            should_prepare_base_sysroot(is_proc_macro, client_glibc, c, requires_virtual_sysroot)
+        Some(c) => should_prepare_base_sysroot(
+            is_proc_macro,
+            target_triple,
+            client_glibc,
+            c,
+            requires_virtual_sysroot,
+        ),
+        None => {
+            if crate::worker::toolchain::is_darwin_target(target_triple) {
+                !is_proc_macro
+            } else {
+                client_glibc.is_some()
+            }
         }
-        None => true, // Optimistically prepare sysroot on probe_unavailable
     }
 }
 
 fn select_remote_link_mode_opt(
     is_proc_macro: bool,
-    client_glibc: GlibcVersion,
+    target_triple: &str,
+    client_glibc: Option<GlibcVersion>,
     caps: Option<ClusterCapabilities>,
     has_base_sysroot: bool,
     requires_virtual_sysroot: bool,
@@ -774,15 +808,17 @@ fn select_remote_link_mode_opt(
     match caps {
         Some(c) => select_remote_link_mode(
             is_proc_macro,
+            target_triple,
             client_glibc,
             c,
             has_base_sysroot,
             requires_virtual_sysroot,
         ),
         None => {
-            if has_base_sysroot {
+            let is_darwin = crate::worker::toolchain::is_darwin_target(target_triple);
+            if has_base_sysroot && (is_darwin || client_glibc.is_some()) && (!is_darwin || !is_proc_macro) {
                 Some(LinkMode::ClientVirtualSysroot)
-            } else if !requires_virtual_sysroot {
+            } else if !is_darwin && !requires_virtual_sysroot && client_glibc.is_some() {
                 Some(LinkMode::WorkerNativeLibc)
             } else {
                 None
@@ -801,6 +837,7 @@ fn build_proactive_external_lib_requests(
         let kind = match spec.kind {
             NativeLibKind::Dylib => ExternalLibKind::Dylib,
             NativeLibKind::Static => ExternalLibKind::Static,
+            NativeLibKind::Framework => ExternalLibKind::Framework,
         };
         let req = ExternalLibRequest {
             kind,
@@ -817,15 +854,21 @@ fn build_proactive_external_lib_requests(
 fn compute_needs_external_sysroot(
     classified: &ClassifiedRemote,
     proactive_libs: &[ExternalLibRequest],
+    target_triple: &str,
 ) -> (bool, bool) {
     let proc_macro_has_external_dylib = classified.is_proc_macro_crate
-        && proactive_libs.iter().any(|l| {
-            l.kind == ExternalLibKind::Dylib
-                && (l.verbatim || !is_standard_os_runtime_lib(&l.name))
+        && proactive_libs.iter().any(|l| match l.kind {
+            ExternalLibKind::Dylib => {
+                l.verbatim || !is_standard_os_runtime_lib_for_target(&l.name, target_triple)
+            }
+            ExternalLibKind::Framework => true,
+            ExternalLibKind::Static | ExternalLibKind::AnyHint => false,
         });
     let needs_external = classified.requires_external_native_linking
         || proactive_libs.iter().any(|l| match l.kind {
-            ExternalLibKind::Dylib => l.verbatim || !is_standard_os_runtime_lib(&l.name),
+            ExternalLibKind::Dylib => {
+                l.verbatim || !is_standard_os_runtime_lib_for_target(&l.name, target_triple)
+            }
             ExternalLibKind::Static => {
                 let filename = if l.verbatim {
                     l.name.clone()
@@ -836,6 +879,10 @@ fn compute_needs_external_sysroot(
                     .native_search_dirs
                     .iter()
                     .any(|d| d.path.join(&filename).is_file())
+            }
+            ExternalLibKind::Framework => {
+                !crate::worker::toolchain::is_darwin_target(target_triple)
+                    || !classified.external_framework_search_dirs.is_empty()
             }
             ExternalLibKind::AnyHint => true,
         });
@@ -882,7 +929,13 @@ fn has_non_portable_local_so_dep(files: &[crate::client::dag::ResolvedDepFile]) 
 }
 
 fn missing_lib_token_to_request(token: &str) -> ExternalLibRequest {
-    if let Some(v) = token.strip_prefix(':') {
+    if let Some(name) = token.strip_prefix("framework:").filter(|s| !s.is_empty()) {
+        ExternalLibRequest {
+            kind: ExternalLibKind::Framework,
+            name: name.to_string(),
+            verbatim: false,
+        }
+    } else if let Some(v) = token.strip_prefix(':') {
         ExternalLibRequest {
             kind: ExternalLibKind::AnyHint,
             name: v.to_string(),
@@ -1329,13 +1382,15 @@ async fn run_wrap_traced(
     let bwob_enabled = config.resolved_bwob(false);
 
     let classify_started = trace.is_some().then(Instant::now);
-    let classification = classify_rustc_args(
+    let classification = classify_rustc_args_for_host(
         args,
         cwd,
         manifest_dir,
         out_dir_env,
         cargo_target_dir_env,
         &config.client.exclude_crates,
+        cfg!(all(target_os = "macos", target_arch = "aarch64"))
+            .then_some("aarch64-apple-darwin"),
     );
     if let (Some(t), Some(started)) = (trace.as_mut(), classify_started) {
         t.set_classify_ms(started.elapsed().as_millis() as u64);
@@ -1716,7 +1771,8 @@ async fn run_wrap_traced(
                 cli_native_libs: classified.cli_native_libs.clone(),
                 has_untracked_externs: fallback_dag_ctx.has_untracked_externs,
                 has_native_search_dirs: !classified.native_search_dirs.is_empty()
-                    || !classified.external_native_search_dirs.is_empty(),
+                    || !classified.external_native_search_dirs.is_empty()
+                    || !classified.external_framework_search_dirs.is_empty(),
             })
         } else {
             None
@@ -1882,7 +1938,7 @@ async fn run_wrap_traced(
         &resolved_deps.native_libs,
     );
     let (needs_external_sysroot, proc_macro_has_external_dylib) =
-        compute_needs_external_sysroot(&classified, &proactive_libs);
+        compute_needs_external_sysroot(&classified, &proactive_libs, &target_triple);
     if is_remote_link && proc_macro_has_external_dylib {
         tracing::debug!(
             "proc-macro crate has external dynamic library dependency; falling back locally"
@@ -2101,10 +2157,10 @@ async fn run_wrap_traced(
     let (base_sysroot_meta, selected_link_mode) = if is_remote_link
         && let Some(dc) = daemon
     {
-        let cg = client_glibc.expect("is_native_linux_glibc_link_eligible guarantees client_glibc");
         let sysroot_meta = if should_prepare_base_sysroot_opt(
             classified.is_proc_macro_crate,
-            cg,
+            &target_triple,
+            client_glibc,
             daemon_caps,
             needs_external_sysroot,
         ) {
@@ -2144,7 +2200,8 @@ async fn run_wrap_traced(
         };
         let selected = select_remote_link_mode_opt(
             classified.is_proc_macro_crate,
-            cg,
+            &target_triple,
+            client_glibc,
             daemon_caps,
             sysroot_meta.is_some(),
             needs_external_sysroot,
@@ -7397,12 +7454,10 @@ async fn try_remote_execute(
     );
 
     if is_remote_link {
-        let client_glibc = req
-            .client_glibc
-            .expect("is_native_linux_glibc_link_eligible guarantees client_glibc");
         base_data = if should_prepare_base_sysroot(
             is_proc_macro_crate,
-            client_glibc,
+            &req.target_triple,
+            req.client_glibc,
             caps,
             needs_external_sysroot,
         ) {
@@ -7452,7 +7507,8 @@ async fn try_remote_execute(
         };
         let Some(selected) = select_remote_link_mode(
             is_proc_macro_crate,
-            client_glibc,
+            &req.target_triple,
+            req.client_glibc,
             caps,
             initial_sysroot_bundle.is_some(),
             needs_external_sysroot,
@@ -8581,6 +8637,8 @@ mod tests {
     use super::*;
     use std::time::Instant;
 
+    use crate::client::classify::classify_rustc_args;
+
     use crate::client::dag::ResolvedDeps;
     use crate::coordinator::{CoordinatorState, serve_coordinator_on_listener};
     use crate::proto::{InputKind, OutputFile};
@@ -9339,6 +9397,7 @@ mod tests {
                         llvm_targets: Vec::new(),
                         parallel_frontend_supported: false,
                         cranelift_supported: false,
+                        supports_darwin_lld_linking: false,
                     }],
                     glibc_version: Some(GlibcVersion {
                         major: 2,
@@ -9732,6 +9791,7 @@ mod tests {
                         llvm_targets: Vec::new(),
                         parallel_frontend_supported: false,
                         cranelift_supported: false,
+                        supports_darwin_lld_linking: false,
                     }],
                     glibc_version: None,
                     speed_score: 2.0,
@@ -9761,6 +9821,7 @@ mod tests {
                         llvm_targets: Vec::new(),
                         parallel_frontend_supported: false,
                         cranelift_supported: false,
+                        supports_darwin_lld_linking: false,
                     }],
                     glibc_version: None,
                     speed_score: 1.5,
@@ -9812,6 +9873,7 @@ mod tests {
                         llvm_targets: Vec::new(),
                         parallel_frontend_supported: false,
                         cranelift_supported: false,
+                        supports_darwin_lld_linking: false,
                     }],
                     glibc_version: None,
                     speed_score: 2.0,
@@ -9844,6 +9906,7 @@ mod tests {
                         llvm_targets: vec!["x86_64".to_string(), "aarch64".to_string()],
                         parallel_frontend_supported: false,
                         cranelift_supported: false,
+                        supports_darwin_lld_linking: false,
                     }],
                     glibc_version: None,
                     speed_score: 3.0,
@@ -9873,6 +9936,7 @@ mod tests {
                         llvm_targets: Vec::new(),
                         parallel_frontend_supported: false,
                         cranelift_supported: false,
+                        supports_darwin_lld_linking: false,
                     }],
                     glibc_version: None,
                     speed_score: 1.0,
@@ -9902,6 +9966,7 @@ mod tests {
                         llvm_targets: vec!["x86_64".to_string(), "aarch64".to_string()],
                         parallel_frontend_supported: false,
                         cranelift_supported: false,
+                        supports_darwin_lld_linking: false,
                     }],
                     glibc_version: None,
                     speed_score: 1.0,
@@ -9959,6 +10024,7 @@ mod tests {
                         llvm_targets: Vec::new(),
                         parallel_frontend_supported: false,
                         cranelift_supported: false,
+                        supports_darwin_lld_linking: false,
                     }],
                     glibc_version: None,
                     speed_score: 2.0,
@@ -9991,6 +10057,7 @@ mod tests {
                         llvm_targets: Vec::new(),
                         parallel_frontend_supported: false,
                         cranelift_supported: true,
+                        supports_darwin_lld_linking: false,
                     }],
                     glibc_version: None,
                     speed_score: 3.0,
@@ -11092,15 +11159,18 @@ mod tests {
 
     #[test]
     fn select_remote_link_mode_artifact_aware_precedence() {
-        let client_glibc = GlibcVersion {
+        let linux_target = "x86_64-unknown-linux-gnu";
+        let darwin_target = "aarch64-apple-darwin";
+        let client_glibc = Some(GlibcVersion {
             major: 2,
             minor: 35,
-        };
+        });
         let older_or_equal_caps = ClusterCapabilities {
             has_tree_bundle_worker: true,
             supports_crates_io_fetch: false,
             has_native_linking_worker: true,
             has_sysroot_lld_worker: true,
+            has_darwin_lld_worker: false,
             min_native_linking_glibc: Some((2, 35)),
             has_manifest_dir_mount_worker: false,
             has_workspace_layout_worker: false,
@@ -11131,19 +11201,23 @@ mod tests {
             min_native_linking_glibc: Some((2, 31)),
             ..older_or_equal_caps
         };
+        let darwin_lld_caps = ClusterCapabilities {
+            has_darwin_lld_worker: true,
+            ..older_or_equal_caps
+        };
 
         // 1. bin / --test (`is_proc_macro == false`): prefers CLIENT_VIRTUAL_SYSROOT whenever
         //    sysroot_compatible, even if an equal/older-glibc WORKER_NATIVE_LIBC worker exists.
         assert_eq!(
-            select_remote_link_mode(false, client_glibc, older_or_equal_caps, true, false),
+            select_remote_link_mode(false, linux_target, client_glibc, older_or_equal_caps, true, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode(false, client_glibc, newer_worker_caps, true, false),
+            select_remote_link_mode(false, linux_target, client_glibc, newer_worker_caps, true, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode(false, client_glibc, no_native_caps, true, false),
+            select_remote_link_mode(false, linux_target, client_glibc, no_native_caps, true, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
 
@@ -11151,25 +11225,26 @@ mod tests {
         // sysroot is unavailable or lld/bundles are unsupported, iff worker_glibc <= client_glibc
         // AND requires_virtual_sysroot == false.
         assert_eq!(
-            select_remote_link_mode(false, client_glibc, older_or_equal_caps, false, false),
+            select_remote_link_mode(false, linux_target, client_glibc, older_or_equal_caps, false, false),
             Some(LinkMode::WorkerNativeLibc)
         );
         assert_eq!(
-            select_remote_link_mode(false, client_glibc, no_lld_caps, true, false),
+            select_remote_link_mode(false, linux_target, client_glibc, no_lld_caps, true, false),
             Some(LinkMode::WorkerNativeLibc)
         );
         assert_eq!(
-            select_remote_link_mode(false, client_glibc, no_bundle_caps, true, false),
+            select_remote_link_mode(false, linux_target, client_glibc, no_bundle_caps, true, false),
             Some(LinkMode::WorkerNativeLibc)
         );
         // Newer worker + no sysroot/lld -> None (local fallback).
         assert_eq!(
-            select_remote_link_mode(false, client_glibc, newer_worker_caps, false, false),
+            select_remote_link_mode(false, linux_target, client_glibc, newer_worker_caps, false, false),
             None
         );
         assert_eq!(
             select_remote_link_mode(
                 false,
+                linux_target,
                 client_glibc,
                 ClusterCapabilities {
                     has_sysroot_lld_worker: false,
@@ -11185,41 +11260,42 @@ mod tests {
         //    min_native_linking_glibc <= client_glibc, even if sysroot_lld + base_sysroot exist
         //    (when requires_virtual_sysroot == false).
         assert_eq!(
-            select_remote_link_mode(true, client_glibc, older_or_equal_caps, true, false),
+            select_remote_link_mode(true, linux_target, client_glibc, older_or_equal_caps, true, false),
             Some(LinkMode::WorkerNativeLibc)
         );
         assert_eq!(
-            select_remote_link_mode(true, client_glibc, older_or_equal_caps, false, false),
+            select_remote_link_mode(true, linux_target, client_glibc, older_or_equal_caps, false, false),
             Some(LinkMode::WorkerNativeLibc)
         );
         assert_eq!(
-            select_remote_link_mode(true, client_glibc, no_lld_caps, false, false),
+            select_remote_link_mode(true, linux_target, client_glibc, no_lld_caps, false, false),
             Some(LinkMode::WorkerNativeLibc)
         );
 
         // proc-macro falls back to CLIENT_VIRTUAL_SYSROOT when only newer-glibc workers exist
         // (or no native-linking workers exist) and sysroot_compatible is true.
         assert_eq!(
-            select_remote_link_mode(true, client_glibc, newer_worker_caps, true, false),
+            select_remote_link_mode(true, linux_target, client_glibc, newer_worker_caps, true, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode(true, client_glibc, no_native_caps, true, false),
+            select_remote_link_mode(true, linux_target, client_glibc, no_native_caps, true, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
 
         // proc-macro returns None when neither native_compatible nor sysroot_compatible holds.
         assert_eq!(
-            select_remote_link_mode(true, client_glibc, newer_worker_caps, false, false),
+            select_remote_link_mode(true, linux_target, client_glibc, newer_worker_caps, false, false),
             None
         );
         assert_eq!(
-            select_remote_link_mode(true, client_glibc, no_native_caps, false, false),
+            select_remote_link_mode(true, linux_target, client_glibc, no_native_caps, false, false),
             None
         );
         assert_eq!(
             select_remote_link_mode(
                 true,
+                linux_target,
                 client_glibc,
                 ClusterCapabilities {
                     has_sysroot_lld_worker: false,
@@ -11231,71 +11307,71 @@ mod tests {
             None
         );
         assert_eq!(
-            select_remote_link_mode(true, client_glibc, ClusterCapabilities::default(), true, false),
+            select_remote_link_mode(true, linux_target, client_glibc, ClusterCapabilities::default(), true, false),
             None
         );
 
         // Native-linking worker with unknown glibc (`min_native_linking_glibc: None`) is treated as
         // incompatible for native linking and falls back to ClientVirtualSysroot / None.
         assert_eq!(
-            select_remote_link_mode(true, client_glibc, unknown_native_glibc_caps, true, false),
+            select_remote_link_mode(true, linux_target, client_glibc, unknown_native_glibc_caps, true, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode(true, client_glibc, unknown_native_glibc_caps, false, false),
+            select_remote_link_mode(true, linux_target, client_glibc, unknown_native_glibc_caps, false, false),
             None
         );
         assert_eq!(
-            select_remote_link_mode(false, client_glibc, unknown_native_glibc_caps, true, false),
+            select_remote_link_mode(false, linux_target, client_glibc, unknown_native_glibc_caps, true, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode(false, client_glibc, unknown_native_glibc_caps, false, false),
+            select_remote_link_mode(false, linux_target, client_glibc, unknown_native_glibc_caps, false, false),
             None
         );
 
         // Strictly older worker glibc (2.31 < 2.35): proc-macro picks WorkerNativeLibc, bin picks ClientVirtualSysroot.
         assert_eq!(
-            select_remote_link_mode(true, client_glibc, strictly_older_worker_caps, true, false),
+            select_remote_link_mode(true, linux_target, client_glibc, strictly_older_worker_caps, true, false),
             Some(LinkMode::WorkerNativeLibc)
         );
         assert_eq!(
-            select_remote_link_mode(false, client_glibc, strictly_older_worker_caps, true, false),
+            select_remote_link_mode(false, linux_target, client_glibc, strictly_older_worker_caps, true, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
 
         // 3. When requires_virtual_sysroot == true, NEVER selects WorkerNativeLibc for either
         //    bin/--test or proc-macro!
         assert_eq!(
-            select_remote_link_mode(false, client_glibc, older_or_equal_caps, true, true),
+            select_remote_link_mode(false, linux_target, client_glibc, older_or_equal_caps, true, true),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode(false, client_glibc, older_or_equal_caps, false, true),
+            select_remote_link_mode(false, linux_target, client_glibc, older_or_equal_caps, false, true),
             None
         );
         assert_eq!(
-            select_remote_link_mode(false, client_glibc, no_lld_caps, true, true),
+            select_remote_link_mode(false, linux_target, client_glibc, no_lld_caps, true, true),
             None
         );
         assert_eq!(
-            select_remote_link_mode(false, client_glibc, no_bundle_caps, true, true),
+            select_remote_link_mode(false, linux_target, client_glibc, no_bundle_caps, true, true),
             None
         );
         assert_eq!(
-            select_remote_link_mode(true, client_glibc, older_or_equal_caps, true, true),
+            select_remote_link_mode(true, linux_target, client_glibc, older_or_equal_caps, true, true),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode(true, client_glibc, older_or_equal_caps, false, true),
+            select_remote_link_mode(true, linux_target, client_glibc, older_or_equal_caps, false, true),
             None
         );
         assert_eq!(
-            select_remote_link_mode(true, client_glibc, strictly_older_worker_caps, true, true),
+            select_remote_link_mode(true, linux_target, client_glibc, strictly_older_worker_caps, true, true),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode(true, client_glibc, no_lld_caps, true, true),
+            select_remote_link_mode(true, linux_target, client_glibc, no_lld_caps, true, true),
             None
         );
 
@@ -11304,66 +11380,77 @@ mod tests {
         //    or when sysroot_lld/tree_bundles are missing.
         assert!(should_prepare_base_sysroot(
             false,
+            linux_target,
             client_glibc,
             older_or_equal_caps,
             false
         ));
         assert!(should_prepare_base_sysroot(
             false,
+            linux_target,
             client_glibc,
             newer_worker_caps,
             false
         ));
         assert!(!should_prepare_base_sysroot(
             false,
+            linux_target,
             client_glibc,
             no_lld_caps,
             false
         ));
         assert!(!should_prepare_base_sysroot(
             false,
+            linux_target,
             client_glibc,
             no_bundle_caps,
             false
         ));
         assert!(!should_prepare_base_sysroot(
             true,
+            linux_target,
             client_glibc,
             older_or_equal_caps,
             false
         ));
         assert!(should_prepare_base_sysroot(
             true,
+            linux_target,
             client_glibc,
             older_or_equal_caps,
             true
         ));
         assert!(!should_prepare_base_sysroot(
             true,
+            linux_target,
             client_glibc,
             no_lld_caps,
             true
         ));
         assert!(!should_prepare_base_sysroot(
             false,
+            linux_target,
             client_glibc,
             no_bundle_caps,
             true
         ));
         assert!(should_prepare_base_sysroot(
             true,
+            linux_target,
             client_glibc,
             newer_worker_caps,
             false
         ));
         assert!(should_prepare_base_sysroot(
             true,
+            linux_target,
             client_glibc,
             no_native_caps,
             false
         ));
         assert!(!should_prepare_base_sysroot(
             true,
+            linux_target,
             client_glibc,
             ClusterCapabilities {
                 has_sysroot_lld_worker: false,
@@ -11371,37 +11458,90 @@ mod tests {
             },
             false,
         ));
+
+        // 5. Darwin target with client_glibc = None: uses has_darwin_lld_worker, rejects proc-macro,
+        //    and Linux target fails closed when client_glibc = None.
+        assert!(!should_prepare_base_sysroot(
+            false,
+            darwin_target,
+            None,
+            older_or_equal_caps,
+            false
+        ));
+        assert!(should_prepare_base_sysroot(
+            false,
+            darwin_target,
+            None,
+            darwin_lld_caps,
+            false
+        ));
+        assert!(!should_prepare_base_sysroot(
+            true,
+            darwin_target,
+            None,
+            darwin_lld_caps,
+            true
+        ));
+        assert_eq!(
+            select_remote_link_mode(false, darwin_target, None, darwin_lld_caps, true, false),
+            Some(LinkMode::ClientVirtualSysroot)
+        );
+        assert_eq!(
+            select_remote_link_mode(false, darwin_target, None, older_or_equal_caps, true, false),
+            None
+        );
+        assert_eq!(
+            select_remote_link_mode(true, darwin_target, None, darwin_lld_caps, true, false),
+            None
+        );
+        assert!(!should_prepare_base_sysroot(
+            false,
+            linux_target,
+            None,
+            older_or_equal_caps,
+            false
+        ));
+        assert_eq!(
+            select_remote_link_mode(false, linux_target, None, older_or_equal_caps, true, false),
+            None
+        );
     }
 
     #[test]
     fn select_remote_link_mode_opt_optimistic_on_unknown_and_respects_external_sysroot() {
-        let client_glibc = GlibcVersion {
+        let linux_target = "x86_64-unknown-linux-gnu";
+        let darwin_target = "aarch64-apple-darwin";
+        let client_glibc = Some(GlibcVersion {
             major: 2,
             minor: 35,
-        };
+        });
 
         // Unknown capabilities (None) optimistically prepare base sysroot regardless of
         // is_proc_macro or requires_virtual_sysroot.
         assert!(should_prepare_base_sysroot_opt(
             false,
+            linux_target,
             client_glibc,
             None,
             false
         ));
         assert!(should_prepare_base_sysroot_opt(
             false,
+            linux_target,
             client_glibc,
             None,
             true
         ));
         assert!(should_prepare_base_sysroot_opt(
             true,
+            linux_target,
             client_glibc,
             None,
             false
         ));
         assert!(should_prepare_base_sysroot_opt(
             true,
+            linux_target,
             client_glibc,
             None,
             true
@@ -11411,31 +11551,59 @@ mod tests {
         // WorkerNativeLibc when base sysroot is missing and !requires_virtual_sysroot;
         // None when base sysroot is missing and requires_virtual_sysroot.
         assert_eq!(
-            select_remote_link_mode_opt(false, client_glibc, None, true, false),
+            select_remote_link_mode_opt(false, linux_target, client_glibc, None, true, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode_opt(false, client_glibc, None, true, true),
+            select_remote_link_mode_opt(false, linux_target, client_glibc, None, true, true),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode_opt(true, client_glibc, None, true, false),
+            select_remote_link_mode_opt(true, linux_target, client_glibc, None, true, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode_opt(false, client_glibc, None, false, false),
+            select_remote_link_mode_opt(false, linux_target, client_glibc, None, false, false),
             Some(LinkMode::WorkerNativeLibc)
         );
         assert_eq!(
-            select_remote_link_mode_opt(true, client_glibc, None, false, false),
+            select_remote_link_mode_opt(true, linux_target, client_glibc, None, false, false),
             Some(LinkMode::WorkerNativeLibc)
         );
         assert_eq!(
-            select_remote_link_mode_opt(false, client_glibc, None, false, true),
+            select_remote_link_mode_opt(false, linux_target, client_glibc, None, false, true),
             None
         );
         assert_eq!(
-            select_remote_link_mode_opt(true, client_glibc, None, false, true),
+            select_remote_link_mode_opt(true, linux_target, client_glibc, None, false, true),
+            None
+        );
+
+        // Darwin with unknown capabilities (None): prepares non-proc-macro sysroot, never selects WorkerNativeLibc.
+        assert!(should_prepare_base_sysroot_opt(
+            false,
+            darwin_target,
+            None,
+            None,
+            false
+        ));
+        assert!(!should_prepare_base_sysroot_opt(
+            true,
+            darwin_target,
+            None,
+            None,
+            false
+        ));
+        assert_eq!(
+            select_remote_link_mode_opt(false, darwin_target, None, None, true, false),
+            Some(LinkMode::ClientVirtualSysroot)
+        );
+        assert_eq!(
+            select_remote_link_mode_opt(false, darwin_target, None, None, false, false),
+            None
+        );
+        assert_eq!(
+            select_remote_link_mode_opt(true, darwin_target, None, None, true, false),
             None
         );
 
@@ -11443,12 +11611,13 @@ mod tests {
         let empty_caps = ClusterCapabilities::default();
         assert!(!should_prepare_base_sysroot_opt(
             false,
+            linux_target,
             client_glibc,
             Some(empty_caps),
             false
         ));
         assert_eq!(
-            select_remote_link_mode_opt(false, client_glibc, Some(empty_caps), true, false),
+            select_remote_link_mode_opt(false, linux_target, client_glibc, Some(empty_caps), true, false),
             None
         );
     }
@@ -11546,6 +11715,7 @@ mod tests {
             verbatim_static_files: Vec::new(),
             cli_native_libs: Vec::new(),
             external_native_search_dirs: Vec::new(),
+            external_framework_search_dirs: Vec::new(),
             requires_external_native_linking: false,
             has_user_src_remap: false,
             normalized_args: Vec::new(),
@@ -11553,7 +11723,11 @@ mod tests {
 
         // Standard OS runtime dylib + in-target static archive -> (false, false).
         assert_eq!(
-            compute_needs_external_sysroot(&base_classified, &proactive[..2]),
+            compute_needs_external_sysroot(
+                &base_classified,
+                &proactive[..2],
+                "x86_64-unknown-linux-gnu",
+            ),
             (false, false)
         );
         // Transitive external static archive not in native_search_dirs -> (true, false) even for proc-macro!
@@ -11563,16 +11737,28 @@ mod tests {
             ..base_classified.clone()
         };
         assert_eq!(
-            compute_needs_external_sysroot(&pm_classified, &proactive[3..4]),
+            compute_needs_external_sysroot(
+                &pm_classified,
+                &proactive[3..4],
+                "x86_64-unknown-linux-gnu",
+            ),
             (true, false)
         );
         // Transitive external dylib -> (true, false) for bin, (true, true) for proc-macro.
         assert_eq!(
-            compute_needs_external_sysroot(&base_classified, &proactive[2..3]),
+            compute_needs_external_sysroot(
+                &base_classified,
+                &proactive[2..3],
+                "x86_64-unknown-linux-gnu",
+            ),
             (true, false)
         );
         assert_eq!(
-            compute_needs_external_sysroot(&pm_classified, &proactive[2..3]),
+            compute_needs_external_sysroot(
+                &pm_classified,
+                &proactive[2..3],
+                "x86_64-unknown-linux-gnu",
+            ),
             (true, true)
         );
         // Verbatim dylib even named "c" -> (true, true) on proc-macro.
@@ -11582,7 +11768,11 @@ mod tests {
             verbatim: true,
         }];
         assert_eq!(
-            compute_needs_external_sysroot(&pm_classified, &verbatim_c),
+            compute_needs_external_sysroot(
+                &pm_classified,
+                &verbatim_c,
+                "x86_64-unknown-linux-gnu",
+            ),
             (true, true)
         );
         // requires_external_native_linking alone -> (true, false).
@@ -11591,7 +11781,11 @@ mod tests {
             ..base_classified
         };
         assert_eq!(
-            compute_needs_external_sysroot(&ext_flag_classified, &[]),
+            compute_needs_external_sysroot(
+                &ext_flag_classified,
+                &[],
+                "x86_64-unknown-linux-gnu",
+            ),
             (true, false)
         );
 
@@ -13654,6 +13848,208 @@ mod tests {
         assert_eq!(
             dag_store.load_build_recipe(&rlib_digest).unwrap().as_ref(),
             Some(&recipe)
+        );
+    }
+
+    #[test]
+    fn compute_needs_external_sysroot_uses_darwin_os_runtime_libs_and_framework_token() {
+        let tmp = TempDir::new().unwrap();
+        let base_classified = ClassifiedRemote {
+            input_rs_abs: tmp.path().join("src/main.rs"),
+            input_rs_arg_idx: 0,
+            input_rs_is_relative: true,
+            client_out_dir: tmp.path().join("target/debug"),
+            derived_target_root: None,
+            cargo_target_dir: None,
+            target_triple: Some("aarch64-apple-darwin".to_string()),
+            crate_name: Some("app".to_string()),
+            opt_level: "0".to_string(),
+            split_debuginfo: None,
+            is_metadata_only: false,
+            is_proc_macro_crate: false,
+            crate_time_kind: CrateTimeKind::Bin,
+            remote_link_kind: RemoteLinkKind::Bin,
+            json_artifacts_requested: false,
+            direct_externs: Vec::new(),
+            dep_search_dirs: Vec::new(),
+            native_search_dirs: Vec::new(),
+            verbatim_static_files: Vec::new(),
+            cli_native_libs: Vec::new(),
+            external_native_search_dirs: Vec::new(),
+            external_framework_search_dirs: Vec::new(),
+            requires_external_native_linking: false,
+            has_user_src_remap: false,
+            normalized_args: Vec::new(),
+        };
+        let pm_classified = ClassifiedRemote {
+            is_proc_macro_crate: true,
+            remote_link_kind: RemoteLinkKind::ProcMacro,
+            ..base_classified.clone()
+        };
+
+        // Proactive mapping preserves NativeLibKind::Framework -> ExternalLibKind::Framework.
+        let proactive_fw = build_proactive_external_lib_requests(
+            &[NativeLibSpec {
+                kind: NativeLibKind::Framework,
+                name: "Security".to_string(),
+                verbatim: false,
+                bundle: false,
+            }],
+            &[NativeLibSpec {
+                kind: NativeLibKind::Dylib,
+                name: "System".to_string(),
+                verbatim: false,
+                bundle: false,
+            }],
+        );
+        assert_eq!(
+            proactive_fw,
+            vec![
+                ExternalLibRequest {
+                    kind: ExternalLibKind::Framework,
+                    name: "Security".to_string(),
+                    verbatim: false,
+                },
+                ExternalLibRequest {
+                    kind: ExternalLibKind::Dylib,
+                    name: "System".to_string(),
+                    verbatim: false,
+                },
+            ]
+        );
+
+        // On Darwin: standard OS runtime libs (System/iconv/resolv/objc) and SDK frameworks
+        // (with empty external_framework_search_dirs) do NOT trigger external sysroot.
+        let darwin_std_libs = build_proactive_external_lib_requests(
+            &[
+                NativeLibSpec {
+                    kind: NativeLibKind::Dylib,
+                    name: "System".to_string(),
+                    verbatim: false,
+                    bundle: false,
+                },
+                NativeLibSpec {
+                    kind: NativeLibKind::Dylib,
+                    name: "iconv".to_string(),
+                    verbatim: false,
+                    bundle: false,
+                },
+                NativeLibSpec {
+                    kind: NativeLibKind::Dylib,
+                    name: "resolv".to_string(),
+                    verbatim: false,
+                    bundle: false,
+                },
+                NativeLibSpec {
+                    kind: NativeLibKind::Dylib,
+                    name: "objc".to_string(),
+                    verbatim: false,
+                    bundle: false,
+                },
+            ],
+            &[],
+        );
+        assert_eq!(
+            compute_needs_external_sysroot(
+                &base_classified,
+                &darwin_std_libs,
+                "aarch64-apple-darwin",
+            ),
+            (false, false)
+        );
+        assert_eq!(
+            compute_needs_external_sysroot(
+                &base_classified,
+                &proactive_fw,
+                "aarch64-apple-darwin",
+            ),
+            (false, false)
+        );
+        // Proc-macro on Darwin treats Framework as disallowed external dylib -> proc_macro_has_external_dylib = true
+        // (needs_external remains false when external_framework_search_dirs is empty, and becomes true when non-empty).
+        assert_eq!(
+            compute_needs_external_sysroot(&pm_classified, &proactive_fw, "aarch64-apple-darwin"),
+            (false, true)
+        );
+        let pm_ext_fw_classified = ClassifiedRemote {
+            is_proc_macro_crate: true,
+            remote_link_kind: RemoteLinkKind::ProcMacro,
+            external_framework_search_dirs: vec![PathBuf::from("/opt/homebrew/Frameworks")],
+            ..base_classified.clone()
+        };
+        assert_eq!(
+            compute_needs_external_sysroot(
+                &pm_ext_fw_classified,
+                &proactive_fw,
+                "aarch64-apple-darwin",
+            ),
+            (true, true)
+        );
+
+        // External framework search dir triggers needs_external on Darwin even for Framework dep.
+        let ext_fw_classified = ClassifiedRemote {
+            external_framework_search_dirs: vec![PathBuf::from("/opt/homebrew/Frameworks")],
+            ..base_classified.clone()
+        };
+        assert_eq!(
+            compute_needs_external_sysroot(
+                &ext_fw_classified,
+                &proactive_fw[..1],
+                "aarch64-apple-darwin",
+            ),
+            (true, false)
+        );
+
+        // Linux lib `c` is NOT a Darwin standard runtime lib -> needs_external = true on Darwin.
+        let linux_c = vec![ExternalLibRequest {
+            kind: ExternalLibKind::Dylib,
+            name: "c".to_string(),
+            verbatim: false,
+        }];
+        assert_eq!(
+            compute_needs_external_sysroot(&base_classified, &linux_c, "aarch64-apple-darwin"),
+            (true, false)
+        );
+        assert_eq!(
+            compute_needs_external_sysroot(&pm_classified, &linux_c, "aarch64-apple-darwin"),
+            (true, true)
+        );
+
+        // On Linux: Darwin `System` and any stray `Framework` DAG dep require external sysroot
+        // (so Linux augmented sysroot fails closed on Framework).
+        assert_eq!(
+            compute_needs_external_sysroot(
+                &base_classified,
+                &proactive_fw[1..2],
+                "x86_64-unknown-linux-gnu",
+            ),
+            (true, false)
+        );
+        assert_eq!(
+            compute_needs_external_sysroot(
+                &base_classified,
+                &proactive_fw[..1],
+                "x86_64-unknown-linux-gnu",
+            ),
+            (true, false)
+        );
+
+        // missing_lib_token_to_request parses `framework:<Name>` and ignores empty `framework:`.
+        assert_eq!(
+            missing_lib_token_to_request("framework:Security"),
+            ExternalLibRequest {
+                kind: ExternalLibKind::Framework,
+                name: "Security".to_string(),
+                verbatim: false,
+            }
+        );
+        assert_eq!(
+            missing_lib_token_to_request("framework:"),
+            ExternalLibRequest {
+                kind: ExternalLibKind::AnyHint,
+                name: "framework:".to_string(),
+                verbatim: false,
+            }
         );
     }
 }

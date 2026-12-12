@@ -114,7 +114,15 @@ fn default_true() -> bool {
 pub enum NativeLibKind {
     Dylib,
     Static,
+    Framework,
 }
+
+pub const LINUX_STANDARD_RUNTIME_LIBS: &[&str] = &[
+    "c", "m", "pthread", "dl", "rt", "util", "gcc_s",
+];
+pub const DARWIN_STANDARD_RUNTIME_LIBS: &[&str] = &[
+    "System", "iconv", "resolv", "objc",
+];
 
 /// Path-independent native library link requirement observed from `-l` CLI flags.
 /// Never contains checkout-specific `-L native=` paths!
@@ -135,7 +143,17 @@ pub struct NativeLibSpec {
 /// Returns true for standard Linux glibc OS runtime libraries already shipped in the
 /// Client Base Sysroot (`sysroot/lib/`).
 pub fn is_standard_os_runtime_lib(name: &str) -> bool {
-    matches!(name, "c" | "m" | "dl" | "pthread" | "rt" | "util" | "gcc_s")
+    LINUX_STANDARD_RUNTIME_LIBS.contains(&name)
+}
+
+/// Returns `true` iff `name` is a standard OS runtime library provided by the
+/// base virtual sysroot for `target_triple`.
+pub fn is_standard_os_runtime_lib_for_target(name: &str, target_triple: &str) -> bool {
+    if crate::worker::toolchain::is_darwin_target(target_triple) {
+        DARWIN_STANDARD_RUNTIME_LIBS.contains(&name)
+    } else {
+        is_standard_os_runtime_lib(name)
+    }
 }
 
 /// Filters CLI native libs for recording on an emitted crate artifact:
@@ -3193,6 +3211,177 @@ mod tests {
             assert!(
                 dag.shadow_lock_path(&macos_digest, bad_triple).is_err(),
                 "expected lock path error for triple {bad_triple:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn is_standard_os_runtime_lib_for_target_distinguishes_linux_and_darwin() {
+        for lib in LINUX_STANDARD_RUNTIME_LIBS {
+            assert!(is_standard_os_runtime_lib(lib));
+            assert!(is_standard_os_runtime_lib_for_target(
+                lib,
+                "x86_64-unknown-linux-gnu"
+            ));
+            assert!(is_standard_os_runtime_lib_for_target(
+                lib,
+                "aarch64-unknown-linux-gnu"
+            ));
+            assert!(!is_standard_os_runtime_lib_for_target(
+                lib,
+                "aarch64-apple-darwin"
+            ));
+        }
+        for lib in DARWIN_STANDARD_RUNTIME_LIBS {
+            assert!(!is_standard_os_runtime_lib(lib));
+            assert!(!is_standard_os_runtime_lib_for_target(
+                lib,
+                "x86_64-unknown-linux-gnu"
+            ));
+            assert!(is_standard_os_runtime_lib_for_target(
+                lib,
+                "aarch64-apple-darwin"
+            ));
+            assert!(is_standard_os_runtime_lib_for_target(
+                lib,
+                "x86_64-apple-darwin"
+            ));
+        }
+        for ext in ["ssl", "z", "Security", "CoreFoundation"] {
+            assert!(!is_standard_os_runtime_lib(ext));
+            assert!(!is_standard_os_runtime_lib_for_target(
+                ext,
+                "x86_64-unknown-linux-gnu"
+            ));
+            assert!(!is_standard_os_runtime_lib_for_target(
+                ext,
+                "aarch64-apple-darwin"
+            ));
+        }
+    }
+
+    #[test]
+    fn dag_native_libs_propagates_framework_specs_transitively() {
+        let tmp = TempDir::new().unwrap();
+        let dag = DagStore::new(tmp.path().join("dag"));
+        let deps0 = tmp.path().join("deps0");
+        let deps1 = tmp.path().join("deps1");
+
+        let cf_fw = NativeLibSpec {
+            kind: NativeLibKind::Framework,
+            name: "CoreFoundation".to_string(),
+            verbatim: false,
+            bundle: false,
+        };
+        let sec_fw = NativeLibSpec {
+            kind: NativeLibKind::Framework,
+            name: "Security".to_string(),
+            verbatim: false,
+            bundle: false,
+        };
+        let bundled_static = NativeLibSpec {
+            kind: NativeLibKind::Static,
+            name: "internal_a".to_string(),
+            verbatim: false,
+            bundle: true,
+        };
+
+        // Serde roundtrip uses "framework" snake_case variant.
+        let json = serde_json::to_string(&cf_fw).unwrap();
+        assert!(json.contains(r#""kind":"framework""#), "got {json}");
+        assert_eq!(
+            serde_json::from_str::<NativeLibSpec>(&json).unwrap(),
+            cf_fw
+        );
+
+        // Non-proc-macro records preserve Framework and deduplicate; proc-macro drops all.
+        assert!(filter_native_libs_for_dag_record(std::slice::from_ref(&cf_fw), true).is_empty());
+        let filtered = filter_native_libs_for_dag_record(
+            &[bundled_static, cf_fw.clone(), sec_fw.clone(), cf_fw.clone()],
+            false,
+        );
+        assert_eq!(filtered, vec![cf_fw.clone(), sec_fw.clone()]);
+
+        // Upstream sys crate records CoreFoundation; mid crate depends on sys and adds Security;
+        // proc-macro .dylib dep with a sidecar must not leak.
+        let sys_rlib = deps0.join("libcore_foundation_sys-111.rlib");
+        let sys_rmeta = deps0.join("libcore_foundation_sys-111.rmeta");
+        let sys_rlib_digest = write_and_hash(&sys_rlib, b"sys rlib");
+        let sys_rmeta_digest = write_and_hash(&sys_rmeta, b"sys rmeta");
+        dag.record(&sys_rlib_digest, &[]).unwrap();
+        dag.record(&sys_rmeta_digest, &[]).unwrap();
+        dag.record_bidirectional_pair(
+            "libcore_foundation_sys-111.rlib",
+            &sys_rlib_digest,
+            "libcore_foundation_sys-111.rmeta",
+            &sys_rmeta_digest,
+        )
+        .unwrap();
+        dag.record_native_libs(&sys_rlib_digest, std::slice::from_ref(&cf_fw))
+            .unwrap();
+
+        let pm_dylib = deps0.join("libmacro_helper-222.dylib");
+        let pm_dylib_digest = write_and_hash(&pm_dylib, b"pm dylib");
+        dag.record(&pm_dylib_digest, &[]).unwrap();
+        dag.record_native_libs(
+            &pm_dylib_digest,
+            &[NativeLibSpec {
+                kind: NativeLibKind::Framework,
+                name: "LeakedFromProcMacro".to_string(),
+                verbatim: false,
+                bundle: false,
+            }],
+        )
+        .unwrap();
+
+        let mid_rlib = deps1.join("libmid-333.rlib");
+        let mid_rmeta = deps1.join("libmid-333.rmeta");
+        let mid_rlib_digest = write_and_hash(&mid_rlib, b"mid rlib");
+        let mid_rmeta_digest = write_and_hash(&mid_rmeta, b"mid rmeta");
+        let mid_deps = vec![
+            DepEntry {
+                filename: "libcore_foundation_sys-111.rlib".to_string(),
+                digest: sys_rlib_digest,
+                artifact_kind: ArtifactKind::Rlib,
+            },
+            DepEntry {
+                filename: "libmacro_helper-222.dylib".to_string(),
+                digest: pm_dylib_digest,
+                artifact_kind: ArtifactKind::Dylib,
+            },
+        ];
+        dag.record(&mid_rlib_digest, &mid_deps).unwrap();
+        dag.record(&mid_rmeta_digest, &mid_deps).unwrap();
+        dag.record_bidirectional_pair(
+            "libmid-333.rlib",
+            &mid_rlib_digest,
+            "libmid-333.rmeta",
+            &mid_rmeta_digest,
+        )
+        .unwrap();
+        dag.record_native_libs(&mid_rmeta_digest, &[sec_fw.clone(), cf_fw.clone()])
+            .unwrap();
+
+        let direct_externs = vec![DirectExtern {
+            arg_idx: 0,
+            attached_eq: false,
+            prefix_with_eq: "mid=".to_string(),
+            crate_name: "mid".to_string(),
+            path: mid_rlib,
+        }];
+        let search_dirs = vec![
+            SearchDir { path: deps0, idx: 0 },
+            SearchDir { path: deps1, idx: 1 },
+        ];
+
+        for prefer_rmeta in [false, true] {
+            let resolved = dag
+                .resolve_transitive_closure_with_mode(&direct_externs, &search_dirs, prefer_rmeta)
+                .unwrap();
+            assert_eq!(
+                resolved.native_libs,
+                vec![sec_fw.clone(), cf_fw.clone()],
+                "prefer_rmeta={prefer_rmeta}"
             );
         }
     }

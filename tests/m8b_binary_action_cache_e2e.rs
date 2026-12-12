@@ -180,6 +180,7 @@ fn make_opposite_arch_bitcode_toolchain(
         llvm_targets,
         parallel_frontend_supported: false,
         cranelift_supported: false,
+        supports_darwin_lld_linking: false,
     }
 }
 

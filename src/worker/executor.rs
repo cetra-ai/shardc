@@ -150,6 +150,7 @@ pub struct PipelinedMetadataEmit {
 pub struct SysrootLldConfig {
     pub lld_bin: PathBuf,
     pub driver_bin: PathBuf,
+    pub target_triple: String,
 }
 
 pub struct BitcodeShardExecutionConfig {
@@ -1882,10 +1883,18 @@ impl Executor for LocalProcessExecutor {
                         };
                     }
                 };
-                let client_glibc = GlibcVersion {
-                    major: sysroot_meta.client_glibc.0,
-                    minor: sysroot_meta.client_glibc.1,
-                };
+                if let Err(e) = crate::client::sysroot::validate_sysroot_flavor_matches_target(
+                    &sysroot_meta,
+                    &lld_cfg.target_triple,
+                ) {
+                    return ExecutionOutcome::LinkFallback {
+                        reason: format!("sysroot flavor/target mismatch: {e}"),
+                        missing_native_libs: Vec::new(),
+                    };
+                }
+                let sysroot_client_glibc = sysroot_meta
+                    .linux_client_glibc()
+                    .map(|(major, minor)| GlibcVersion { major, minor });
                 let env_cfg = if is_linux_ns {
                     let canon_driver = match std::fs::canonicalize(&lld_cfg.driver_bin) {
                         Ok(p) => p,
@@ -1922,7 +1931,7 @@ impl Executor for LocalProcessExecutor {
                         host_driver_exe: None,
                     }
                 };
-                (Some(env_cfg), Some(client_glibc), true)
+                (Some(env_cfg), sysroot_client_glibc, true)
             } else {
                 (None, None, false)
             };
@@ -5742,9 +5751,13 @@ mod tests {
 
         let bundle = crate::client::sysroot::build_client_base_sysroot(&tc.info.host_triple)
             .expect("build_client_base_sysroot");
+        let linux_glibc = bundle
+            .metadata
+            .linux_client_glibc()
+            .expect("Linux base sysroot must record client_glibc");
         let expected_client_glibc = GlibcVersion {
-            major: bundle.metadata.client_glibc.0,
-            minor: bundle.metadata.client_glibc.1,
+            major: linux_glibc.0,
+            minor: linux_glibc.1,
         };
 
         let dir = TempDir::new().unwrap();
@@ -5825,7 +5838,11 @@ else
 fi
 exec "$SHARDC_LLD_BIN" "$@"
 "#,
-                pt_interp = bundle.metadata.pt_interp,
+                pt_interp = bundle
+                    .metadata
+                    .pt_interp
+                    .as_deref()
+                    .expect("Linux base sysroot must record pt_interp"),
             ),
         )
         .unwrap();
@@ -5888,6 +5905,7 @@ exec "$SHARDC_LLD_BIN" "$@"
                     sysroot_lld: Some(SysrootLldConfig {
                         lld_bin: lld_bin.clone(),
                         driver_bin: driver_sh.clone(),
+                        target_triple: tc.info.host_triple.clone(),
                     }),
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
@@ -6002,6 +6020,7 @@ exec "$SHARDC_LLD_BIN" "$@"
                     sysroot_lld: Some(SysrootLldConfig {
                         lld_bin: lld_bin.clone(),
                         driver_bin: sentinel_driver,
+                        target_triple: tc.info.host_triple.clone(),
                     }),
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
@@ -6081,6 +6100,7 @@ exec "$SHARDC_LLD_BIN" "$@"
                     sysroot_lld: Some(SysrootLldConfig {
                         lld_bin,
                         driver_bin: driver_sh,
+                        target_triple: tc.info.host_triple.clone(),
                     }),
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
@@ -6116,6 +6136,7 @@ exec "$SHARDC_LLD_BIN" "$@"
                     sysroot_lld: Some(SysrootLldConfig {
                         lld_bin: PathBuf::from("/usr/bin/ld.lld"),
                         driver_bin: PathBuf::from("/usr/bin/false"),
+                        target_triple: tc.info.host_triple,
                     }),
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
@@ -6138,12 +6159,17 @@ exec "$SHARDC_LLD_BIN" "$@"
     ) -> (String, crate::worker::tree_cache::TreePinGuard) {
         let meta = crate::client::sysroot::SysrootMetadata {
             version: crate::client::sysroot::SYSROOT_METADATA_VERSION,
+            flavor: crate::client::sysroot::SysrootFlavor::Linux,
             target_triple: "x86_64-unknown-linux-gnu".to_string(),
-            client_glibc: (2, 35),
-            pt_interp: "/lib64/ld-linux-x86-64.so.2".to_string(),
+            client_glibc: Some((2, 35)),
+            pt_interp: Some("/lib64/ld-linux-x86-64.so.2".to_string()),
             has_pie_crt: true,
             has_non_pie_crt: false,
+            sdk_version: None,
+            min_macos_version: None,
+            arch: None,
             ext_dirs: Vec::new(),
+            framework_dirs: Vec::new(),
         };
         let meta_bytes = serde_json::to_vec(&meta).unwrap();
         let mut entries = vec![crate::tree_bundle::TreeEntry {
@@ -6300,6 +6326,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     sysroot_lld: Some(SysrootLldConfig {
                         lld_bin: PathBuf::from("/usr/bin/ld.lld"),
                         driver_bin: PathBuf::from("/usr/bin/false"),
+                        target_triple: "x86_64-unknown-linux-gnu".to_string(),
                     }),
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
@@ -6364,6 +6391,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     sysroot_lld: Some(SysrootLldConfig {
                         lld_bin: PathBuf::from("/usr/bin/ld.lld"),
                         driver_bin: PathBuf::from("/usr/bin/false"),
+                        target_triple: "x86_64-unknown-linux-gnu".to_string(),
                     }),
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
@@ -6479,6 +6507,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                             sysroot_lld: Some(SysrootLldConfig {
                                 lld_bin: PathBuf::from("/usr/bin/ld.lld"),
                                 driver_bin: PathBuf::from("/usr/bin/true"),
+                                target_triple: "x86_64-unknown-linux-gnu".to_string(),
                             }),
                             bitcode_shard: None,
                             parallel_frontend_threads: 0,
@@ -6758,6 +6787,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     sysroot_lld: Some(SysrootLldConfig {
                         lld_bin: PathBuf::from("/usr/bin/ld.lld"),
                         driver_bin: PathBuf::from("/usr/bin/true"),
+                        target_triple: "x86_64-unknown-linux-gnu".to_string(),
                     }),
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
@@ -7175,12 +7205,17 @@ rust-lld: error: unable to find library -l\"quoted\n\
         std::fs::create_dir_all(&sysroot_dir).unwrap();
         let meta = crate::client::sysroot::SysrootMetadata {
             version: crate::client::sysroot::SYSROOT_METADATA_VERSION,
+            flavor: crate::client::sysroot::SysrootFlavor::Linux,
             target_triple: "x86_64-unknown-linux-gnu".to_string(),
-            client_glibc: (2, 31),
-            pt_interp: "/lib64/ld-linux-x86-64.so.2".to_string(),
+            client_glibc: Some((2, 31)),
+            pt_interp: Some("/lib64/ld-linux-x86-64.so.2".to_string()),
             has_pie_crt: true,
             has_non_pie_crt: true,
+            sdk_version: None,
+            min_macos_version: None,
+            arch: None,
             ext_dirs: Vec::new(),
+            framework_dirs: Vec::new(),
         };
         std::fs::write(
             sysroot_dir.join(crate::client::sysroot::SYSROOT_METADATA_REL_PATH),
@@ -7214,6 +7249,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     sysroot_lld: Some(SysrootLldConfig {
                         lld_bin: dir.path().join("rust-lld"),
                         driver_bin: dir.path().join("shardc-lld-driver"),
+                        target_triple: "x86_64-unknown-linux-gnu".to_string(),
                     }),
                     bitcode_shard: Some(BitcodeShardExecutionConfig {
                         parent_job_id: "job_bc_lld_err_sentinel".to_string(),
@@ -8189,12 +8225,17 @@ fn main() {
 
         let meta = crate::client::sysroot::SysrootMetadata {
             version: crate::client::sysroot::SYSROOT_METADATA_VERSION,
+            flavor: crate::client::sysroot::SysrootFlavor::Linux,
             target_triple: tc.info.host_triple.clone(),
-            client_glibc: (2, 35),
-            pt_interp: "/lib64/ld-linux-x86-64.so.2".to_string(),
+            client_glibc: Some((2, 35)),
+            pt_interp: Some("/lib64/ld-linux-x86-64.so.2".to_string()),
             has_pie_crt: true,
             has_non_pie_crt: false,
+            sdk_version: None,
+            min_macos_version: None,
+            arch: None,
             ext_dirs: Vec::new(),
+            framework_dirs: Vec::new(),
         };
         let meta_digest = mgr
             .cas
@@ -8274,6 +8315,7 @@ fn main() {
                         sysroot_lld: Some(SysrootLldConfig {
                             lld_bin: fake_lld,
                             driver_bin: fake_driver,
+                            target_triple: tc.info.host_triple.clone(),
                         }),
                         bitcode_shard: None,
                         parallel_frontend_threads: 0,

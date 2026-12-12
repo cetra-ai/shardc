@@ -57,6 +57,10 @@ pub enum LldDriverError {
     UnsupportedFlag(String),
     #[error("client virtual sysroot does not include non-PIE CRT objects")]
     MissingNonPieCrt,
+    #[error("unsupported client virtual sysroot flavor: {0}")]
+    UnsupportedFlavor(String),
+    #[error("invalid client virtual sysroot metadata: {0}")]
+    InvalidMetadata(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -426,6 +430,15 @@ pub fn translate_cc_args_to_lld_with_options(
     meta: &crate::client::sysroot::SysrootMetadata,
     strip_lto_flags: bool,
 ) -> Result<(Vec<String>, Vec<String>), LldDriverError> {
+    let pt_interp = match meta.flavor {
+        crate::client::sysroot::SysrootFlavor::Linux => meta
+            .pt_interp
+            .as_deref()
+            .ok_or_else(|| LldDriverError::InvalidMetadata("missing pt_interp".into()))?,
+        crate::client::sysroot::SysrootFlavor::Darwin => {
+            return Err(LldDriverError::UnsupportedFlavor("darwin".to_string()));
+        }
+    };
     if !sysroot_dir.is_absolute() {
         return Err(LldDriverError::InvalidEnv(format!(
             "sysroot_dir must be absolute: {}",
@@ -707,7 +720,7 @@ pub fn translate_cc_args_to_lld_with_options(
         }
         LinkFlavor::Pie => {
             lld_args.push("-pie".to_string());
-            lld_args.push(format!("--dynamic-linker={}", meta.pt_interp));
+            lld_args.push(format!("--dynamic-linker={pt_interp}"));
             (
                 vec![
                     crt_dir.join("Scrt1.o"),
@@ -721,7 +734,7 @@ pub fn translate_cc_args_to_lld_with_options(
             if !meta.has_non_pie_crt {
                 return Err(LldDriverError::MissingNonPieCrt);
             }
-            lld_args.push(format!("--dynamic-linker={}", meta.pt_interp));
+            lld_args.push(format!("--dynamic-linker={pt_interp}"));
             (
                 vec![
                     crt_dir.join("crt1.o"),
@@ -1190,18 +1203,23 @@ pub fn run_lld_driver_from_env(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client::sysroot::{SYSROOT_METADATA_VERSION, SysrootMetadata};
+    use crate::client::sysroot::{SYSROOT_METADATA_VERSION, SysrootFlavor, SysrootMetadata};
     use tempfile::TempDir;
 
     fn sample_meta(has_non_pie_crt: bool) -> SysrootMetadata {
         SysrootMetadata {
             version: SYSROOT_METADATA_VERSION,
+            flavor: SysrootFlavor::Linux,
             target_triple: "x86_64-unknown-linux-gnu".to_string(),
-            client_glibc: (2, 31),
-            pt_interp: "/lib64/ld-linux-x86-64.so.2".to_string(),
+            client_glibc: Some((2, 31)),
+            pt_interp: Some("/lib64/ld-linux-x86-64.so.2".to_string()),
             has_pie_crt: true,
             has_non_pie_crt,
+            sdk_version: None,
+            min_macos_version: None,
+            arch: None,
             ext_dirs: Vec::new(),
+            framework_dirs: Vec::new(),
         }
     }
 
@@ -2033,5 +2051,54 @@ mod tests {
         server_big.join().unwrap();
         let _ = std::fs::remove_file(&sock_big);
         assert!(err.contains("4 KiB"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn translate_cc_args_returns_unsupported_flavor_for_darwin_in_m13b1() {
+        let dir = TempDir::new().unwrap();
+        let sysroot_dir = dir.path().join("sysroot");
+        let rustc_sysroot = dir.path().join("rustc-sysroot");
+        let darwin_meta = SysrootMetadata {
+            version: SYSROOT_METADATA_VERSION,
+            flavor: SysrootFlavor::Darwin,
+            target_triple: "aarch64-apple-darwin".to_string(),
+            client_glibc: None,
+            pt_interp: None,
+            has_pie_crt: false,
+            has_non_pie_crt: false,
+            sdk_version: Some("14.5".to_string()),
+            min_macos_version: Some("13.0".to_string()),
+            arch: Some("arm64".to_string()),
+            ext_dirs: Vec::new(),
+            framework_dirs: Vec::new(),
+        };
+
+        let err = translate_cc_args_to_lld(
+            &["foo.o".to_string(), "-o".to_string(), "app".to_string()],
+            Path::new("/usr/bin/rust-lld"),
+            &sysroot_dir,
+            &rustc_sysroot,
+            &darwin_meta,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, LldDriverError::UnsupportedFlavor(ref f) if f == "darwin"),
+            "expected UnsupportedFlavor(\"darwin\"), got {err:?}"
+        );
+
+        let mut broken_linux_meta = sample_meta(false);
+        broken_linux_meta.pt_interp = None;
+        let meta_err = translate_cc_args_to_lld(
+            &["foo.o".to_string(), "-o".to_string(), "app".to_string()],
+            Path::new("/usr/bin/rust-lld"),
+            &sysroot_dir,
+            &rustc_sysroot,
+            &broken_linux_meta,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(meta_err, LldDriverError::InvalidMetadata(_)),
+            "expected InvalidMetadata for missing Linux pt_interp, got {meta_err:?}"
+        );
     }
 }

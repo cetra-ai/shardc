@@ -1961,8 +1961,16 @@ impl CoordinatorState {
                             if !w.supports_tree_bundles {
                                 continue;
                             }
+                            let is_darwin =
+                                crate::worker::toolchain::is_darwin_target(&req.target_triple);
                             if !w.toolchains.is_empty()
-                                && !w.toolchains.iter().any(|tc| tc.supports_sysroot_lld_linking)
+                                && !w.toolchains.iter().any(|tc| {
+                                    if is_darwin {
+                                        tc.supports_darwin_lld_linking
+                                    } else {
+                                        tc.supports_sysroot_lld_linking
+                                    }
+                                })
                             {
                                 continue;
                             }
@@ -3230,6 +3238,7 @@ impl CoordinatorState {
                     target_triples: Vec<String>,
                     cgu_sharding_supported: bool,
                     supports_sysroot_lld_linking: bool,
+                    supports_darwin_lld_linking: bool,
                     bitcode_sharding_supported: bool,
                     llvm_targets: Vec<String>,
                     parallel_frontend_supported: bool,
@@ -3251,6 +3260,7 @@ impl CoordinatorState {
                             target_triples,
                             cgu_sharding_supported: tc.cgu_sharding_supported,
                             supports_sysroot_lld_linking: tc.supports_sysroot_lld_linking,
+                            supports_darwin_lld_linking: tc.supports_darwin_lld_linking,
                             bitcode_sharding_supported: tc.bitcode_sharding_supported,
                             llvm_targets,
                             parallel_frontend_supported: tc.parallel_frontend_supported,
@@ -3268,6 +3278,7 @@ impl CoordinatorState {
                             target_triples: self.target_triples.clone(),
                             cgu_sharding_supported: self.cgu_sharding_supported,
                             supports_sysroot_lld_linking: self.supports_sysroot_lld_linking,
+                            supports_darwin_lld_linking: self.supports_darwin_lld_linking,
                             bitcode_sharding_supported: self.bitcode_sharding_supported,
                             llvm_targets: self.llvm_targets.clone(),
                             parallel_frontend_supported: self.parallel_frontend_supported,
@@ -4429,7 +4440,11 @@ fn toolchain_matches_spec(
         && (parsed_link_mode != crate::proto::LinkMode::WorkerNativeLibc
             || tc.host_triple == target_triple)
         && (parsed_link_mode != crate::proto::LinkMode::ClientVirtualSysroot
-            || tc.supports_sysroot_lld_linking)
+            || if crate::worker::toolchain::is_darwin_target(target_triple) {
+                tc.supports_darwin_lld_linking
+            } else {
+                tc.supports_sysroot_lld_linking
+            })
         && tc.llvm_version == llvm_version
         && tc.target_triples.iter().any(|t| t == target_triple)
         && (!require_cgu_sharding || tc.cgu_sharding_supported)
@@ -4960,6 +4975,7 @@ mod tests {
             llvm_targets: Vec::new(),
             parallel_frontend_supported: false,
             cranelift_supported: false,
+            supports_darwin_lld_linking: false,
         }
     }
 
@@ -5997,6 +6013,7 @@ mod tests {
             llvm_targets: vec!["x86_64".to_string()],
             parallel_frontend_supported: false,
             cranelift_supported: false,
+            supports_darwin_lld_linking: false,
         };
         let arm_tc = ToolchainInfo {
             rustc_release: "1.99.0".to_string(),
@@ -6011,6 +6028,7 @@ mod tests {
             llvm_targets: vec!["aarch64".to_string(), "x86_64".to_string()],
             parallel_frontend_supported: false,
             cranelift_supported: false,
+            supports_darwin_lld_linking: false,
         };
 
         let mut req = sharding_request();
@@ -6626,6 +6644,7 @@ mod tests {
             llvm_targets: Vec::new(),
             parallel_frontend_supported: true,
             cranelift_supported: false,
+            supports_darwin_lld_linking: false,
         };
         let exact_no_pf = ToolchainInfo {
             host_triple: "x86_64-unknown-linux-gnu".to_string(),
@@ -7491,6 +7510,7 @@ mod tests {
             llvm_targets: vec!["x86_64".to_string()],
             parallel_frontend_supported: false,
             cranelift_supported: false,
+            supports_darwin_lld_linking: false,
         };
 
         let register = |principal: &AuthPrincipal,
@@ -7752,6 +7772,7 @@ mod tests {
             llvm_targets: Vec::new(),
             parallel_frontend_supported: false,
             cranelift_supported: false,
+            supports_darwin_lld_linking: false,
         };
 
         let register = |id: &str, sandbox_mode: &str| {
@@ -8469,6 +8490,7 @@ mod tests {
             llvm_targets: Vec::new(),
             parallel_frontend_supported: false,
             cranelift_supported,
+            supports_darwin_lld_linking: false,
         };
         let register_worker_tc =
             |worker_id: &str, speed: f64, auto_install: bool, tc: ToolchainInfo| {
@@ -9568,5 +9590,158 @@ mod tests {
             .collect();
         assert!(flags.contains(&true));
         assert!(flags.contains(&false));
+    }
+
+    #[test]
+    fn toolchain_matches_spec_requires_darwin_lld_for_darwin_and_preserves_in_canonical_key() {
+        let gnu_only_tc = ToolchainInfo {
+            rustc_release: "1.99.0-nightly".to_string(),
+            commit_hash: "abcdef1234567890".to_string(),
+            commit_date: "2026-11-03".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "21.1".to_string(),
+            target_triples: vec![
+                "x86_64-unknown-linux-gnu".to_string(),
+                "aarch64-apple-darwin".to_string(),
+            ],
+            cgu_sharding_supported: false,
+            supports_sysroot_lld_linking: true,
+            supports_darwin_lld_linking: false,
+            bitcode_sharding_supported: false,
+            llvm_targets: Vec::new(),
+            parallel_frontend_supported: false,
+            cranelift_supported: false,
+        };
+        let darwin_capable_tc = ToolchainInfo {
+            supports_darwin_lld_linking: true,
+            ..gnu_only_tc.clone()
+        };
+
+        // 1. ClientVirtualSysroot targeting Darwin requires supports_darwin_lld_linking.
+        assert!(!toolchain_matches_spec(
+            &gnu_only_tc,
+            "1.99.0-nightly",
+            "abcdef1234567890",
+            "aarch64-apple-darwin",
+            "21.1",
+            "aarch64-apple-darwin",
+            crate::proto::LinkMode::ClientVirtualSysroot,
+            false,
+            false,
+            false,
+            None,
+        ));
+        assert!(toolchain_matches_spec(
+            &darwin_capable_tc,
+            "1.99.0-nightly",
+            "abcdef1234567890",
+            "aarch64-apple-darwin",
+            "21.1",
+            "aarch64-apple-darwin",
+            crate::proto::LinkMode::ClientVirtualSysroot,
+            false,
+            false,
+            false,
+            None,
+        ));
+
+        // Linux ClientVirtualSysroot accepts GNU-only lld as well as Darwin-capable lld.
+        assert!(toolchain_matches_spec(
+            &gnu_only_tc,
+            "1.99.0-nightly",
+            "abcdef1234567890",
+            "x86_64-unknown-linux-gnu",
+            "21.1",
+            "x86_64-unknown-linux-gnu",
+            crate::proto::LinkMode::ClientVirtualSysroot,
+            false,
+            false,
+            false,
+            None,
+        ));
+
+        // LinkMode::None does not require supports_darwin_lld_linking.
+        assert!(toolchain_matches_spec(
+            &gnu_only_tc,
+            "1.99.0-nightly",
+            "abcdef1234567890",
+            "aarch64-apple-darwin",
+            "21.1",
+            "aarch64-apple-darwin",
+            crate::proto::LinkMode::None,
+            false,
+            false,
+            false,
+            None,
+        ));
+
+        // 2. CanonicalToolchainKey preserves supports_darwin_lld_linking in multi-tenant GetClusterStatus.
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                require_sandboxed_workers: Some(false),
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+
+        let worker_token = AuthPrincipal::Worker {
+            token_id: "tok_w".to_string(),
+            allowed_pools: vec![crate::config::DEFAULT_TENANT_POOL.to_string()],
+            worker_id_prefix: None,
+        };
+
+        let register = |id: &str, tc: ToolchainInfo| {
+            let sid = state.alloc_session_id();
+            let (tx, rx) = mpsc::channel(8);
+            let (sd_tx, sd_rx) = oneshot::channel();
+            state
+                .register_worker_for_principal(
+                    &worker_token,
+                    sid,
+                    WorkerRegister {
+                        worker_id: id.to_string(),
+                        cpu_cores: 4,
+                        max_concurrent_jobs: 4,
+                        toolchains: vec![tc],
+                        glibc_version: None,
+                        auto_install_toolchains: false,
+                        speed_score: 1.0,
+                        rtt_ms: 0.0,
+                        supports_tree_bundles: true,
+                        supports_native_linking: false,
+                        cas_advertise_url: String::new(),
+                        supports_conditional_overlapped_upload: false,
+                        tenant_pool: crate::config::DEFAULT_TENANT_POOL.to_string(),
+                        ..Default::default()
+                    },
+                    tx,
+                    sd_tx,
+                )
+                .unwrap();
+            (rx, sd_rx)
+        };
+        let _r1 = register("w-gnu-only", gnu_only_tc);
+        let _r2 = register("w-darwin-lld", darwin_capable_tc);
+
+        let tenant = AuthPrincipal::Tenant {
+            token_id: "tok_t1".to_string(),
+            tenant_id: "acme".to_string(),
+            allowed_pools: vec![crate::config::DEFAULT_TENANT_POOL.to_string()],
+            quotas: Default::default(),
+            suspended: false,
+        };
+        let status = state.cluster_status_for_principal(&tenant, None).unwrap();
+        assert_eq!(status.workers.len(), 2);
+        let darwin_flags: Vec<bool> = status
+            .workers
+            .iter()
+            .flat_map(|w| w.toolchains.iter().map(|tc| tc.supports_darwin_lld_linking))
+            .collect();
+        assert!(darwin_flags.contains(&true));
+        assert!(darwin_flags.contains(&false));
     }
 }

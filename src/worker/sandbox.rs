@@ -186,10 +186,16 @@ impl SandboxManager {
         for entry in manifest {
             let kind = InputKind::try_from(entry.kind)
                 .map_err(|_| anyhow::anyhow!("unknown InputKind value: {}", entry.kind))?;
+            if kind == InputKind::Symlink && entry.canonical_path == "sysroot/metadata.json" {
+                anyhow::bail!("Symlink entry for \"sysroot/metadata.json\" is disallowed");
+            }
             if kind == InputKind::TreeBundle {
-                if !matches!(entry.canonical_path.as_str(), "src" | "out" | "sysroot") {
+                if !matches!(
+                    entry.canonical_path.as_str(),
+                    "src" | "out" | "sysroot" | "sysroot/sdk" | "sysroot/ext"
+                ) {
                     anyhow::bail!(
-                        "TreeBundle canonical_path must be \"src\", \"out\", or \"sysroot\", got {:?}",
+                        "TreeBundle canonical_path must be \"src\", \"out\", \"sysroot\", \"sysroot/sdk\", or \"sysroot/ext\", got {:?}",
                         entry.canonical_path
                     );
                 }
@@ -204,6 +210,13 @@ impl SandboxManager {
                 }
             }
         }
+        if tree_roots.contains("sysroot")
+            && (tree_roots.contains("sysroot/sdk") || tree_roots.contains("sysroot/ext"))
+        {
+            anyhow::bail!(
+                "TreeBundle \"sysroot\" cannot be combined with \"sysroot/sdk\" or \"sysroot/ext\""
+            );
+        }
         if !tree_roots.is_empty() {
             for entry in manifest {
                 let kind = InputKind::try_from(entry.kind)
@@ -211,9 +224,13 @@ impl SandboxManager {
                 if matches!(kind, InputKind::Regular | InputKind::Symlink) {
                     for &root in &tree_roots {
                         if entry.canonical_path == root
-                            || (entry.canonical_path.len() > root.len()
-                                && entry.canonical_path.starts_with(root)
-                                && entry.canonical_path.as_bytes()[root.len()] == b'/')
+                            || entry
+                                .canonical_path
+                                .strip_prefix(root)
+                                .is_some_and(|rest| rest.starts_with('/'))
+                            || root
+                                .strip_prefix(entry.canonical_path.as_str())
+                                .is_some_and(|rest| rest.starts_with('/'))
                         {
                             anyhow::bail!(
                                 "manifest entry {:?} collides with TreeBundle prefix {:?}",
@@ -334,13 +351,19 @@ impl SandboxManager {
                     })?;
                 }
                 InputKind::TreeBundle => {
-                    if !matches!(entry.canonical_path.as_str(), "src" | "out" | "sysroot") {
+                    if !matches!(
+                        entry.canonical_path.as_str(),
+                        "src" | "out" | "sysroot" | "sysroot/sdk" | "sysroot/ext"
+                    ) {
                         anyhow::bail!(
-                            "TreeBundle canonical_path must be \"src\", \"out\", or \"sysroot\", got {:?}",
+                            "TreeBundle canonical_path must be \"src\", \"out\", \"sysroot\", \"sysroot/sdk\", or \"sysroot/ext\", got {:?}",
                             entry.canonical_path
                         );
                     }
-                    if entry.canonical_path == "sysroot" {
+                    if matches!(
+                        entry.canonical_path.as_str(),
+                        "sysroot" | "sysroot/sdk" | "sysroot/ext"
+                    ) {
                         fs::create_dir_all(&dest).with_context(|| {
                             format!("failed to create sysroot directory {}", dest.display())
                         })?;
@@ -1214,6 +1237,171 @@ mod tests {
                         kind: InputKind::Regular as i32,
                         is_executable: false,
                         digest: reg_digest,
+                        symlink_target: String::new(),
+                    },
+                ],
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn sandbox_materializes_darwin_two_mount_sysroot_and_rejects_prefix_collision() {
+        use crate::tree_bundle::{TreeEntry, TreeEntryKind, encode_tree_bundle};
+
+        let mut sdk_entries = vec![TreeEntry {
+            rel_path: "usr/lib/libSystem.tbd".to_string(),
+            kind: TreeEntryKind::Regular {
+                is_executable: false,
+                data: b"--- !tapi-tbd\n".to_vec(),
+            },
+        }];
+        let sdk_bundle = encode_tree_bundle(&mut sdk_entries).unwrap();
+        let sdk_digest = blake3::hash(&sdk_bundle).to_hex().to_string();
+
+        let mut ext_entries = vec![TreeEntry {
+            rel_path: "0/libfoo.tbd".to_string(),
+            kind: TreeEntryKind::Regular {
+                is_executable: false,
+                data: b"--- !tapi-tbd\n".to_vec(),
+            },
+        }];
+        let ext_bundle = encode_tree_bundle(&mut ext_entries).unwrap();
+        let ext_digest = blake3::hash(&ext_bundle).to_hex().to_string();
+
+        let dir = TempDir::new().unwrap();
+        let mgr = SandboxManager::new(
+            dir.path().join("cas"),
+            dir.path().join("work"),
+            4 * 1024 * 1024,
+            true,
+        )
+        .unwrap();
+        let _sdk_pin = mgr
+            .tree_cache
+            .put_bundle(&sdk_digest, &sdk_bundle, Duration::from_secs(60), &mgr.cas)
+            .unwrap();
+        let _ext_pin = mgr
+            .tree_cache
+            .put_bundle(&ext_digest, &ext_bundle, Duration::from_secs(60), &mgr.cas)
+            .unwrap();
+        let meta_digest = mgr
+            .cas
+            .put_bytes(
+                None,
+                false,
+                br#"{"version":1,"flavor":"darwin"}"#,
+                Duration::from_secs(60),
+            )
+            .unwrap();
+
+        let sb = mgr
+            .materialize(
+                "job-darwin-two-mount-ok",
+                &[
+                    InputFile {
+                        canonical_path: "sysroot/sdk".to_string(),
+                        kind: InputKind::TreeBundle as i32,
+                        is_executable: false,
+                        digest: sdk_digest.clone(),
+                        symlink_target: String::new(),
+                    },
+                    InputFile {
+                        canonical_path: "sysroot/metadata.json".to_string(),
+                        kind: InputKind::Regular as i32,
+                        is_executable: false,
+                        digest: meta_digest.clone(),
+                        symlink_target: String::new(),
+                    },
+                    InputFile {
+                        canonical_path: "sysroot/ext".to_string(),
+                        kind: InputKind::TreeBundle as i32,
+                        is_executable: false,
+                        digest: ext_digest.clone(),
+                        symlink_target: String::new(),
+                    },
+                ],
+            )
+            .unwrap();
+
+        assert_eq!(
+            fs::read(sb.job_dir.join("sysroot/sdk/usr/lib/libSystem.tbd")).unwrap(),
+            b"--- !tapi-tbd\n"
+        );
+        assert_eq!(
+            fs::read(sb.job_dir.join("sysroot/metadata.json")).unwrap(),
+            br#"{"version":1,"flavor":"darwin"}"#
+        );
+        assert_eq!(
+            fs::read(sb.job_dir.join("sysroot/ext/0/libfoo.tbd")).unwrap(),
+            b"--- !tapi-tbd\n"
+        );
+
+        // TreeBundle-vs-TreeBundle prefix collision: "sysroot" + "sysroot/sdk"
+        assert!(
+            mgr.materialize(
+                "job-darwin-collide-tree",
+                &[
+                    InputFile {
+                        canonical_path: "sysroot".to_string(),
+                        kind: InputKind::TreeBundle as i32,
+                        is_executable: false,
+                        digest: sdk_digest.clone(),
+                        symlink_target: String::new(),
+                    },
+                    InputFile {
+                        canonical_path: "sysroot/sdk".to_string(),
+                        kind: InputKind::TreeBundle as i32,
+                        is_executable: false,
+                        digest: ext_digest,
+                        symlink_target: String::new(),
+                    },
+                ],
+            )
+            .is_err()
+        );
+
+        // Bidirectional collision: Regular "sysroot" + TreeBundle "sysroot/sdk"
+        assert!(
+            mgr.materialize(
+                "job-darwin-collide-reg-parent",
+                &[
+                    InputFile {
+                        canonical_path: "sysroot".to_string(),
+                        kind: InputKind::Regular as i32,
+                        is_executable: false,
+                        digest: meta_digest.clone(),
+                        symlink_target: String::new(),
+                    },
+                    InputFile {
+                        canonical_path: "sysroot/sdk".to_string(),
+                        kind: InputKind::TreeBundle as i32,
+                        is_executable: false,
+                        digest: sdk_digest.clone(),
+                        symlink_target: String::new(),
+                    },
+                ],
+            )
+            .is_err()
+        );
+
+        // Bidirectional collision: Symlink "sysroot" + TreeBundle "sysroot/sdk"
+        assert!(
+            mgr.materialize(
+                "job-darwin-collide-sym-parent",
+                &[
+                    InputFile {
+                        canonical_path: "sysroot".to_string(),
+                        kind: InputKind::Symlink as i32,
+                        is_executable: false,
+                        digest: String::new(),
+                        symlink_target: "src".to_string(),
+                    },
+                    InputFile {
+                        canonical_path: "sysroot/sdk".to_string(),
+                        kind: InputKind::TreeBundle as i32,
+                        is_executable: false,
+                        digest: sdk_digest,
                         symlink_target: String::new(),
                     },
                 ],
