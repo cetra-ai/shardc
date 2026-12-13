@@ -55,29 +55,29 @@ use crate::proto::{
     BatchUploadBlobsResponse, BitcodeCguResult, BitcodeCguTask, BitcodeShardSpec, BlobChunk,
     BuildSourceProto, BuildStatusProto, CHUNK_SIZE_BYTES, CObjectResult, ClusterStatus,
     CoordinatorToWorker, CratesIoHint, CreateTokenRequest, CreateTokenResponse, DeliverShardObjects,
-    DirectBlobHint, DownloadBlobRequest, DrainWorkerRequest, DrainWorkerResponse, ExecuteCRequest,
-    ExecuteCResponse, ExecuteEvent,
-    ExecuteRequest, ExecuteShardsEvent, ExecuteShardsRequest, FindMissingBlobsRequest,
-    FindMissingBlobsResponse, GetActionResultRequest, GetActionResultResponse, GetBuildRequest,
-    GetBuildResponse, GetCObjectResultRequest, GetCObjectResultResponse, GetClusterStatusRequest,
-    GetPrewarmStatsRequest, GetPrewarmStatsResponse, GetUsageRequest, GetUsageResponse,
-    GlibcVersion, HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, HeartbeatAck, InlineBlob,
-    InputFile, InputKind, InstallToolchain, JobSlotsGrant, LeasePrewarmSpecsRequest,
-    LeasePrewarmSpecsResponse, LinkFallbackEvent, LinkMode, ListBuildsRequest, ListBuildsResponse,
-    ListTokensRequest, ListTokensResponse, ListWorkersRequest, ListWorkersResponse,
-    MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_INPUT_FILE_BYTES,
-    MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, MissingBlobsEvent, OutputFile,
-    PROTOCOL_VERSION, PipelinedMetadataEvent, PrepareActionRequest, PrepareActionResponse,
-    PrewarmReportOutcomeProto, PutCObjectResultRequest, PutCObjectResultResponse,
-    ReleaseSessionLeaseRequest, ReleaseSessionLeaseResponse, RenewSessionLeaseRequest,
-    RenewSessionLeaseResponse, ReportBuildRequest, ReportBuildResponse,
+    DirectBlobHint, DownloadBlobRequest, DrainWorkerRequest, DrainWorkerResponse, DrainWorkerSignal,
+    ExecuteCRequest, ExecuteCResponse, ExecuteEvent, ExecuteRequest, ExecuteShardsEvent,
+    ExecuteShardsRequest, FindMissingBlobsRequest, FindMissingBlobsResponse, GetActionResultRequest,
+    GetActionResultResponse, GetBuildRequest, GetBuildResponse, GetCObjectResultRequest,
+    GetCObjectResultResponse, GetClusterStatusRequest, GetPrewarmStatsRequest,
+    GetPrewarmStatsResponse, GetUsageRequest, GetUsageResponse, GlibcVersion,
+    HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, HeartbeatAck, InlineBlob, InputFile,
+    InputKind, InstallToolchain, JobSlotsGrant, LeasePrewarmSpecsRequest, LeasePrewarmSpecsResponse,
+    LinkFallbackEvent, LinkMode, ListBuildsRequest, ListBuildsResponse, ListTokensRequest,
+    ListTokensResponse, ListWorkersRequest, ListWorkersResponse, MAX_GRPC_MESSAGE_BYTES,
+    MAX_INLINE_INPUT_FILE_BYTES, MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES,
+    MissingBlobsEvent, OutputFile, PROTOCOL_VERSION, PipelinedMetadataEvent, PrepareActionRequest,
+    PrepareActionResponse, PrewarmReportOutcomeProto, PutCObjectResultRequest,
+    PutCObjectResultResponse, ReleaseSessionLeaseRequest, ReleaseSessionLeaseResponse,
+    RenewSessionLeaseRequest, RenewSessionLeaseResponse, ReportBuildRequest, ReportBuildResponse,
     ReportPrewarmResultRequest, ReportPrewarmResultResponse, RevokeTokenRequest,
     RevokeTokenResponse, RotateTokenRequest, RotateTokenResponse, SetTenantSuspendedRequest,
     SetTenantSuspendedResponse, ShardCguArtifact, ShardObjectsEvent, ShardRole, ShardSpec,
     ShardsAccepted, TokenRole, UpdateTenantQuotasRequest, UpdateTenantQuotasResponse,
     UploadBlobLiveAck, UploadBlobLiveStage, UploadBlobResponse, UsageBucketProto, WhoAmIRequest,
-    WhoAmIResponse, WorkerRegistered, WorkerToCoordinator, batch_download_blob_event,
-    coordinator_to_worker, execute_event, execute_shards_event, worker_to_coordinator,
+    WhoAmIResponse, WorkerAdminInfo, WorkerRegistered, WorkerToCoordinator,
+    batch_download_blob_event, coordinator_to_worker, execute_event, execute_shards_event,
+    worker_to_coordinator,
 };
 use crate::transport::extract_principal;
 use crate::worker::codegen_plugin::is_safe_filename;
@@ -7037,6 +7037,13 @@ impl WorkerService for WorkerServiceImpl {
                                 }
                                 Some(worker_to_coordinator::Msg::Draining(_)) => {
                                     state.touch_worker_liveness(&worker_id, session_id);
+                                    if state.mark_worker_draining(&worker_id, session_id) {
+                                        tracing::info!(
+                                            %worker_id,
+                                            session_id,
+                                            "worker reported draining state"
+                                        );
+                                    }
                                 }
                                 None => {}
                             },
@@ -7239,16 +7246,91 @@ impl AdminService for AdminServiceImpl {
 
     async fn list_workers(
         &self,
-        _request: Request<ListWorkersRequest>,
+        request: Request<ListWorkersRequest>,
     ) -> Result<Response<ListWorkersResponse>, Status> {
-        Err(Status::unimplemented("M11a Phase 3"))
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[AuthRole::Legacy, AuthRole::Admin],
+            "AdminService/ListWorkers",
+        )?;
+        let snap = self.state.list_workers_admin();
+        let workers = snap
+            .workers
+            .into_iter()
+            .map(|w| WorkerAdminInfo {
+                worker_id: w.worker_id,
+                pool: w.pool,
+                cpu_cores: w.cpu_cores,
+                max_concurrent_jobs: w.max_concurrent_jobs,
+                active_jobs: w.active_jobs,
+                active_bitcode_tasks: w.active_bitcode_tasks,
+                occupied_slots: w.occupied_slots,
+                draining: w.draining,
+                connected_at_unix_secs: w.connected_at_unix_secs,
+                idle_since_unix_secs: w.idle_since_unix_secs,
+            })
+            .collect();
+        Ok(Response::new(ListWorkersResponse {
+            workers,
+            wait_queue_depth: snap.wait_queue_depth,
+            dispatchable_wait_queue_depth: snap.dispatchable_wait_queue_depth,
+            ready_occupied_slots: snap.ready_occupied_slots,
+        }))
     }
 
     async fn drain_worker(
         &self,
-        _request: Request<DrainWorkerRequest>,
+        request: Request<DrainWorkerRequest>,
     ) -> Result<Response<DrainWorkerResponse>, Status> {
-        Err(Status::unimplemented("M11a Phase 3"))
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[AuthRole::Legacy, AuthRole::Admin],
+            "AdminService/DrainWorker",
+        )?;
+        let worker_id = request.into_inner().worker_id;
+        if worker_id.trim().is_empty() {
+            return Err(Status::invalid_argument("worker_id must not be empty"));
+        }
+        let outcome = self.state.drain_worker(&worker_id);
+        if let Some(tx) = outcome.worker_tx {
+            let msg = CoordinatorToWorker {
+                msg: Some(coordinator_to_worker::Msg::Drain(DrainWorkerSignal {})),
+            };
+            match tx.try_send(Ok(msg)) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(msg)) => {
+                    match tokio::time::timeout(Duration::from_secs(2), tx.send(msg)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) => {
+                            tracing::warn!(
+                                %worker_id,
+                                "failed to send Drain signal: worker session channel closed"
+                            );
+                        }
+                        Err(_) => {
+                            tracing::warn!(
+                                %worker_id,
+                                "timed out sending Drain signal to worker session channel"
+                            );
+                        }
+                    }
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    tracing::warn!(
+                        %worker_id,
+                        "failed to send Drain signal: worker session channel closed"
+                    );
+                }
+            }
+        }
+        Ok(Response::new(DrainWorkerResponse {
+            found: outcome.found,
+            draining: outcome.draining,
+            active_jobs: outcome.active_jobs,
+            active_bitcode_tasks: outcome.active_bitcode_tasks,
+        }))
     }
 }
 
@@ -21367,6 +21449,252 @@ mod tests {
             other => panic!("expected CancelJob, got {other:?}"),
         }
         assert_eq!(coord.state.tenant_active_job_count("acme"), 0);
+        drop(w_tx);
+    }
+
+    #[tokio::test]
+    async fn admin_list_and_drain_workers_auth_matrix() {
+        use crate::proto::admin_service_client::AdminServiceClient;
+        use crate::transport::BearerAuthInterceptor;
+        use tonic::service::interceptor::InterceptedService;
+
+        // 1. Legacy coordinator: Legacy caller succeeds on ListWorkers/DrainWorker,
+        // while CreateToken/ListTokens still fail with FailedPrecondition.
+        let legacy_coord = spawn_test_coordinator().await;
+        let (_legacy_w_tx, mut legacy_w_rx) =
+            connect_mock_worker(legacy_coord.channel.clone(), "w-legacy-1", None).await;
+        let mut legacy_admin = AdminServiceClient::new(legacy_coord.channel.clone());
+
+        let legacy_list = legacy_admin
+            .list_workers(ListWorkersRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(legacy_list.workers.len(), 1);
+        assert_eq!(legacy_list.workers[0].worker_id, "w-legacy-1");
+        assert!(!legacy_list.workers[0].draining);
+
+        let empty_err = legacy_admin
+            .drain_worker(DrainWorkerRequest {
+                worker_id: "   ".to_string(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(empty_err.code(), Code::InvalidArgument);
+
+        let absent = legacy_admin
+            .drain_worker(DrainWorkerRequest {
+                worker_id: "w-missing".to_string(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!absent.found);
+        assert!(!absent.draining);
+        assert_eq!(absent.active_jobs, 0);
+        assert_eq!(absent.active_bitcode_tasks, 0);
+
+        let legacy_drain = legacy_admin
+            .drain_worker(DrainWorkerRequest {
+                worker_id: "w-legacy-1".to_string(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(legacy_drain.found);
+        assert!(legacy_drain.draining);
+        match tokio::time::timeout(Duration::from_secs(2), legacy_w_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::Drain(_)) => {}
+            other => panic!("expected Drain signal on legacy worker, got {other:?}"),
+        }
+
+        let create_err = legacy_admin
+            .create_token(CreateTokenRequest {
+                role: TokenRole::Tenant as i32,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(create_err.code(), Code::FailedPrecondition);
+        let list_tok_err = legacy_admin
+            .list_tokens(ListTokensRequest {
+                include_revoked: false,
+                tenant_id: None,
+                role: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(list_tok_err.code(), Code::FailedPrecondition);
+
+        // 2. Multi-tenant coordinator: Admin succeeds; Tenant/Worker/Prewarmer -> PermissionDenied.
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = true;
+            cfg.coordinator.require_sandboxed_workers = Some(false);
+        })
+        .await;
+        let store = coord.state.auth_store.as_ref().unwrap();
+        let admin_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Admin,
+                tenant_id: None,
+                allowed_pools: Vec::new(),
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "admin".to_string(),
+            })
+            .unwrap();
+        let tenant_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("acme".to_string()),
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "tenant".to_string(),
+            })
+            .unwrap();
+        let prewarmer_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Prewarmer,
+                tenant_id: None,
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "prewarmer".to_string(),
+            })
+            .unwrap();
+        let worker_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Worker,
+                tenant_id: None,
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "worker".to_string(),
+            })
+            .unwrap();
+
+        let interceptor_for = |secret: &crate::transport::AuthTokenSecret| {
+            BearerAuthInterceptor::from_optional_token(Some(secret)).unwrap()
+        };
+
+        // Connect a worker so Admin ListWorkers/DrainWorker observe a live entry.
+        let mut wrk_cli = WorkerServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            interceptor_for(&worker_tok.plaintext_token),
+        ));
+        let (w_tx, w_rx) = mpsc::channel::<WorkerToCoordinator>(8);
+        w_tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                worker_id: "w-mt-auth-1".to_string(),
+                cpu_cores: 4,
+                max_concurrent_jobs: 4,
+                toolchains: vec![sample_toolchain()],
+                tenant_pool: "default".to_string(),
+                sandbox_mode: crate::config::SANDBOX_MODE_NONE.to_string(),
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+        let mut w_stream = wrk_cli
+            .worker_session(ReceiverStream::new(w_rx))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(matches!(
+            w_stream.message().await.unwrap().unwrap().msg,
+            Some(coordinator_to_worker::Msg::Registered(_))
+        ));
+
+        for (role_name, secret) in [
+            ("Tenant", &tenant_tok.plaintext_token),
+            ("Prewarmer", &prewarmer_tok.plaintext_token),
+            ("Worker", &worker_tok.plaintext_token),
+        ] {
+            let mut adm = AdminServiceClient::new(InterceptedService::new(
+                coord.channel.clone(),
+                interceptor_for(secret),
+            ));
+            let list_err = adm.list_workers(ListWorkersRequest {}).await.unwrap_err();
+            assert_eq!(
+                list_err.code(),
+                Code::PermissionDenied,
+                "{role_name} must get PermissionDenied on ListWorkers"
+            );
+            let drain_err = adm
+                .drain_worker(DrainWorkerRequest {
+                    worker_id: "w-mt-auth-1".to_string(),
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(
+                drain_err.code(),
+                Code::PermissionDenied,
+                "{role_name} must get PermissionDenied on DrainWorker"
+            );
+        }
+
+        let mut mt_admin = AdminServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            interceptor_for(&admin_tok.plaintext_token),
+        ));
+        let mt_list = mt_admin
+            .list_workers(ListWorkersRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(mt_list.workers.len(), 1);
+        assert_eq!(mt_list.workers[0].worker_id, "w-mt-auth-1");
+
+        let mt_empty = mt_admin
+            .drain_worker(DrainWorkerRequest {
+                worker_id: String::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(mt_empty.code(), Code::InvalidArgument);
+
+        let mt_unknown = mt_admin
+            .drain_worker(DrainWorkerRequest {
+                worker_id: "does-not-exist".to_string(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!mt_unknown.found);
+        assert!(!mt_unknown.draining);
+
+        let mt_drain = mt_admin
+            .drain_worker(DrainWorkerRequest {
+                worker_id: "w-mt-auth-1".to_string(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(mt_drain.found);
+        assert!(mt_drain.draining);
+        match tokio::time::timeout(Duration::from_secs(2), w_stream.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::Drain(_)) => {}
+            other => panic!("expected Drain signal on multi-tenant worker, got {other:?}"),
+        }
+
         drop(w_tx);
     }
 }
