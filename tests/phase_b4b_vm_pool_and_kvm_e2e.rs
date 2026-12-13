@@ -50,7 +50,7 @@ use shardc::worker::vm_pool::{
     MicroVmPoolConfig, VmBackend,
 };
 use shardc::worker::vmm_launcher_proto::VmCgroupStatus;
-use shardc::worker::{WarmTenantsTracker, run_worker_with_vm_pool};
+use shardc::worker::{WarmTenantsTracker, run_worker_with_shutdown, run_worker_with_vm_pool};
 use tempfile::TempDir;
 use tokio::net::{TcpListener, UnixStream};
 use tokio::sync::oneshot;
@@ -794,7 +794,7 @@ impl VmBackend for UdsGuestVmBackend {
 }
 
 struct KvmWorkerGuard {
-    _data_dir: TempDir,
+    _data_dir: Option<TempDir>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<anyhow::Result<()>>>,
 }
@@ -843,7 +843,18 @@ impl KvmWorkerGuard {
         });
 
         Self {
-            _data_dir: data_dir,
+            _data_dir: Some(data_dir),
+            shutdown_tx: Some(shutdown_tx),
+            task: Some(task),
+        }
+    }
+
+    fn spawn_production(cfg: Config) -> Self {
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let task = tokio::spawn(async move { run_worker_with_shutdown(&cfg, shutdown_rx).await });
+
+        Self {
+            _data_dir: None,
             shutdown_tx: Some(shutdown_tx),
             task: Some(task),
         }
@@ -1627,6 +1638,51 @@ async fn b4b_live_kvm_multi_tenant_pool_rustc_clang_bitcode_and_drain() {
         ..launcher_cfg_1.clone()
     };
 
+    type LauncherHandle = (Option<oneshot::Sender<()>>, JoinHandle<anyhow::Result<()>>);
+
+    struct LiveKvmSessionGuard {
+        launchers: Vec<LauncherHandle>,
+        cgroup_rels: Vec<String>,
+        session_root: PathBuf,
+        cleaned: bool,
+    }
+
+    impl LiveKvmSessionGuard {
+        async fn cleanup(mut self) {
+            for (tx, _) in &mut self.launchers {
+                if let Some(tx) = tx.take() {
+                    let _ = tx.send(());
+                }
+            }
+            for (_, handle) in self.launchers.drain(..) {
+                let _ = handle.await;
+            }
+            for cg in self.cgroup_rels.drain(..) {
+                let _ = fs::remove_dir(Path::new("/sys/fs/cgroup").join(cg));
+            }
+            let _ = fs::remove_dir_all(&self.session_root);
+            self.cleaned = true;
+        }
+    }
+
+    impl Drop for LiveKvmSessionGuard {
+        fn drop(&mut self) {
+            if self.cleaned {
+                return;
+            }
+            for (tx, handle) in self.launchers.drain(..) {
+                if let Some(sender) = tx {
+                    let _ = sender.send(());
+                }
+                handle.abort();
+            }
+            for cg in self.cgroup_rels.drain(..) {
+                let _ = fs::remove_dir(Path::new("/sys/fs/cgroup").join(cg));
+            }
+            let _ = fs::remove_dir_all(&self.session_root);
+        }
+    }
+
     let (l1_tx, l1_rx) = oneshot::channel();
     let l1_handle = tokio::spawn(run_vmm_launcher_server(
         launcher_cfg_1.clone(),
@@ -1639,6 +1695,12 @@ async fn b4b_live_kvm_multi_tenant_pool_rustc_clang_bitcode_and_drain() {
         Arc::new(RealVmmLauncherOps),
         l2_rx,
     ));
+    let session_guard = LiveKvmSessionGuard {
+        launchers: vec![(Some(l1_tx), l1_handle), (Some(l2_tx), l2_handle)],
+        cgroup_rels: vec![cg_rel_1, cg_rel_2],
+        session_root: session_root.clone(),
+        cleaned: false,
+    };
     for sock in [&launcher_cfg_1.socket_path, &launcher_cfg_2.socket_path] {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !sock.exists() {
@@ -1843,40 +1905,54 @@ async fn b4b_live_kvm_multi_tenant_pool_rustc_clang_bitcode_and_drain() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    // 4. Bitcode CGU sharding across two live KVM workers.
-    let store_2 = Arc::new(
-        ErofsToolchainStore::open(k2_dir.join("toolchains"), Some(&probe.mkfs_erofs_path))
-            .expect("open EROFS store 2"),
-    );
-    let warm_2 = Arc::new(WarmTenantsTracker::new());
-    let staging_2 = k2_dir.join("staging");
-    fs::create_dir_all(&staging_2).unwrap();
-    let driver_2 = SingleVmFirecrackerDriver::new(MicroVmDriverConfig {
-        launcher_socket: launcher_cfg_2.socket_path.clone(),
-        vcpu_count: 2,
-        mem_size_mib: 512,
-        scratch_size_mib: 512,
-        scratch_cas_max_bytes: 256 * 1024 * 1024,
-        staging_dir: Some(staging_2),
-        rpc_timeout: Duration::from_secs(15),
-        boot_timeout: Duration::from_secs(30),
-    });
-    let pool_2 = MicroVmPool::new(
-        pool_cfg,
-        Arc::new(FirecrackerVmBackend::new(driver_2)),
-        store_2,
-        Arc::clone(&warm_2),
-    );
-    let worker_2 = KvmWorkerGuard::spawn_with_pool(
-        &coord.coord_url,
-        ca_pem,
-        worker_tok,
-        "w-live-2",
-        4,
-        true,
-        Arc::clone(&pool_2),
-    );
+    // 4. Bitcode CGU sharding across w-live-1 and a production vm_pool.is_none() worker (w-live-2).
+    let w2_data_dir = session_root.join("w2-data");
+    let w2_vm_staging = w2_data_dir.join("worker").join("vm-staging");
+    fs::create_dir_all(&w2_vm_staging).unwrap();
+    let w2_stale_spill = w2_vm_staging.join("stale-crash-spill.bin");
+    fs::write(&w2_stale_spill, b"stale").unwrap();
+
+    let mut w2_cfg = Config {
+        data_dir: Some(w2_data_dir.clone()),
+        ..Config::default()
+    };
+    w2_cfg.worker.coordinator_url = coord.coord_url.clone();
+    w2_cfg.worker.worker_id = Some("w-live-2".to_string());
+    w2_cfg.worker.max_concurrent_jobs = 4;
+    w2_cfg.worker.vm_max_vcpus = 2;
+    w2_cfg.worker.vm_max_mem_mib = 512;
+    w2_cfg.worker.vm_scratch_size_mib = 512;
+    w2_cfg.worker.vm_scratch_cas_max_bytes = 256 * 1024 * 1024;
+    w2_cfg.worker.max_warm_vms = 4;
+    w2_cfg.worker.vm_idle_ttl_secs = 120;
+    w2_cfg.worker.vm_drop_caches_grace_secs = 1;
+    w2_cfg.worker.allow_root = unsafe { libc::geteuid() == 0 };
+    w2_cfg.worker.enable_cgu_sharding = true;
+    w2_cfg.worker.auto_install_toolchains = false;
+    w2_cfg.worker.sandbox_mode = SANDBOX_MODE_KVM_MICROVM.to_string();
+    w2_cfg.worker.tls_ca_cert = Some(ca_pem);
+    w2_cfg.worker.auth_token_env = Some(worker_tok);
+    w2_cfg.worker.tenant_pool = "default".to_string();
+    w2_cfg.worker.kvm_data_dir = Some(k2_dir.clone());
+    w2_cfg.worker.kvm_launcher_socket = Some(launcher_cfg_2.socket_path.clone());
+    w2_cfg.worker.kvm_kernel_path = Some(probe.kernel_path.clone());
+    w2_cfg.worker.kvm_rootfs_path = Some(probe.rootfs_path.clone());
+    w2_cfg.worker.firecracker_path = Some(probe.firecracker_path.clone());
+    w2_cfg.worker.jailer_path = Some(probe.jailer_path.clone());
+    w2_cfg.worker.mkfs_erofs_path = Some(probe.mkfs_erofs_path.clone());
+
+    let worker_2 = KvmWorkerGuard::spawn_production(w2_cfg);
     let w2_summary = wait_for_worker_ready(&mut admin_exec, "w-live-2").await;
+    assert_eq!(w2_summary.sandbox_mode, SANDBOX_MODE_KVM_MICROVM);
+    assert!(
+        w2_vm_staging.is_dir(),
+        "production worker must keep {} outside SandboxManager::new's wiped work_dir",
+        w2_vm_staging.display()
+    );
+    assert!(
+        !w2_stale_spill.exists(),
+        "production worker startup must clean stale vm-staging entries"
+    );
 
     if w1_summary
         .toolchains
@@ -1913,33 +1989,78 @@ async fn b4b_live_kvm_multi_tenant_pool_rustc_clang_bitcode_and_drain() {
         assert!(bc_out.was_sharded);
     }
 
-    // 5. Graceful drain of both live KVM workers -> all microVMs and chroots removed cleanly.
-    for wid in ["w-live-1", "w-live-2"] {
-        let resp = admin_svc
-            .drain_worker(DrainWorkerRequest {
-                worker_id: wid.to_string(),
-            })
-            .await
-            .unwrap()
-            .into_inner();
-        assert!(resp.found);
-    }
+    // 5a. Graceful drain of w-live-1 first so the next linked-binary job is guaranteed to hit w-live-2.
+    let resp_1 = admin_svc
+        .drain_worker(DrainWorkerRequest {
+            worker_id: "w-live-1".to_string(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(resp_1.found);
     worker_1.wait_exited_ok(Duration::from_secs(15)).await;
-    worker_2.wait_exited_ok(Duration::from_secs(15)).await;
     assert_eq!(pool_1.stats_snapshot().total_vms, 0);
-    assert_eq!(pool_2.stats_snapshot().total_vms, 0);
     assert!(warm_1.snapshot().is_empty());
-    assert!(warm_2.snapshot().is_empty());
+    assert_eq!(fs::read_dir(&chroots_1).unwrap().count(), 0);
+
+    // 5b. Linked binary (>16 KiB) on production vm_pool.is_none() worker w-live-2 spills cleanly
+    // through <data_dir>/worker/vm-staging and verifies/uploads to CAS.
+    let bin2_src = upload_cas_bytes(
+        &mut cas_a,
+        b"fn main() { println!(\"live-prod-vm-staging|{}\", std::env::consts::ARCH); }\n",
+    )
+    .await;
+    let mut bin2_req = build_rust_execute_request(
+        &tc,
+        "live_prod_bin",
+        "bin",
+        "src/main.rs",
+        bin2_src,
+        &["--emit=dep-info,link"],
+        LinkMode::WorkerNativeLibc,
+    );
+    bin2_req.client_glibc = w2_summary.glibc_version;
+    bin2_req.max_worker_glibc = w2_summary.glibc_version;
+    let mut bin2_stream = exec_a.execute(bin2_req).await.unwrap().into_inner();
+    let bin2_out = recv_execute_completed(&mut bin2_stream, JOB_TIMEOUT).await;
+    assert_eq!(bin2_out.result.exit_code, 0);
+    let bin2_file = bin2_out
+        .result
+        .outputs
+        .iter()
+        .find(|f| f.rel_path == "live_prod_bin" && f.is_executable)
+        .expect("linked binary output file must be present");
+    let bin2_bytes = fetch_output_bytes(&mut cas_a, &bin2_out.inline_blobs, bin2_file).await;
+    assert!(
+        bin2_bytes.len() > MAX_INLINE_OUTPUT_FILE_BYTES,
+        "expected linked binary > {} bytes to exercise vm-staging spill, got {}",
+        MAX_INLINE_OUTPUT_FILE_BYTES,
+        bin2_bytes.len()
+    );
+    assert!(
+        bin2_bytes.starts_with(b"\x7fELF"),
+        "expected ELF executable output from live KVM worker"
+    );
+    assert!(w2_vm_staging.is_dir());
+    assert_eq!(
+        fs::read_dir(&w2_vm_staging).unwrap().count(),
+        0,
+        "vm-staging must have no leftover spill directories after upload"
+    );
+
+    // 5c. Graceful drain of production worker w-live-2 -> chroots removed cleanly.
+    let resp_2 = admin_svc
+        .drain_worker(DrainWorkerRequest {
+            worker_id: "w-live-2".to_string(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(resp_2.found);
+    worker_2.wait_exited_ok(Duration::from_secs(15)).await;
 
     let chroots_2 = k2_dir.join("chroots").join(exec_name);
-    assert_eq!(fs::read_dir(&chroots_1).unwrap().count(), 0);
     assert_eq!(fs::read_dir(&chroots_2).unwrap().count(), 0);
 
-    let _ = l1_tx.send(());
-    let _ = l2_tx.send(());
-    let _ = l1_handle.await;
-    let _ = l2_handle.await;
-    let _ = fs::remove_dir(Path::new("/sys/fs/cgroup").join(cg_rel_1));
-    let _ = fs::remove_dir(Path::new("/sys/fs/cgroup").join(cg_rel_2));
-    let _ = fs::remove_dir_all(&session_root);
+    session_guard.cleanup().await;
 }

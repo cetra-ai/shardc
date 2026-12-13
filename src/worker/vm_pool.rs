@@ -49,6 +49,32 @@ pub trait VmBackend: Send + Sync {
     fn read_host_memory(&self) -> Option<HostMemorySnapshot>;
 }
 
+struct TaintOnDrop<'a> {
+    tainted: &'a AtomicBool,
+    armed: bool,
+}
+
+impl<'a> TaintOnDrop<'a> {
+    fn new(tainted: &'a AtomicBool) -> Self {
+        Self {
+            tainted,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TaintOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.tainted.store(true, Ordering::Release);
+        }
+    }
+}
+
 pub struct FirecrackerManagedVm {
     vm_id: String,
     tenant_id: String,
@@ -106,7 +132,9 @@ impl ManagedVm for FirecrackerManagedVm {
         let handle = guard_opt
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("microVM {} already destroyed", self.vm_id))?;
+        let mut taint_guard = TaintOnDrop::new(&self.tainted);
         let res = handle.mount_toolchain_slot(slot, guard).await;
+        taint_guard.disarm();
         self.sync_tainted_from_handle(handle);
         res
     }
@@ -116,7 +144,9 @@ impl ManagedVm for FirecrackerManagedVm {
         let handle = guard_opt
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("microVM {} already destroyed", self.vm_id))?;
+        let mut taint_guard = TaintOnDrop::new(&self.tainted);
         let res = handle.unmount_toolchain_slot(slot).await;
+        taint_guard.disarm();
         self.sync_tainted_from_handle(handle);
         res
     }
@@ -136,7 +166,9 @@ impl ManagedVm for FirecrackerManagedVm {
         let handle = guard_opt
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("microVM {} already destroyed", self.vm_id))?;
+        let mut taint_guard = TaintOnDrop::new(&self.tainted);
         let res = handle.drop_caches().await;
+        taint_guard.disarm();
         self.sync_tainted_from_handle(handle);
         res
     }
@@ -403,6 +435,7 @@ struct AcquireReservationGuard {
     req_slots: u32,
     pinned_slot: Option<usize>,
     busy_slot: Option<usize>,
+    mutating_slot: bool,
     armed: bool,
 }
 
@@ -418,6 +451,7 @@ impl Drop for AcquireReservationGuard {
             return;
         }
         self.armed = false;
+        let taint_now = self.mutating_slot || self.entry.vm.is_tainted();
         let (destroy_entry, sync_entry) = {
             let mut guard = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
             let state = &mut *guard;
@@ -434,13 +468,27 @@ impl Drop for AcquireReservationGuard {
                     st.slots[slot_idx].active_job_pins =
                         st.slots[slot_idx].active_job_pins.saturating_sub(1);
                 }
-                if st.active_jobs == 0 && (st.removed || st.tainted || st.retiring || draining) {
-                    if !st.removed {
+                if taint_now {
+                    st.tainted = true;
+                }
+                if taint_now
+                    || (st.active_jobs == 0
+                        && (st.removed || st.tainted || st.retiring || draining))
+                {
+                    let remove_state = st.active_jobs == 0;
+                    let removed_now = if !st.removed {
                         st.removed = true;
+                        true
+                    } else {
+                        false
+                    };
+                    if remove_state {
+                        state.vm_states.remove(&self.entry.vm_id);
+                    }
+                    if removed_now {
                         state.vms.remove(&self.entry.vm_id);
                         self.pool.sync_warm_tenants_locked(state);
                     }
-                    state.vm_states.remove(&self.entry.vm_id);
                     destroy = true;
                 } else if !st.removed && !st.tainted {
                     sync = true;
@@ -739,10 +787,30 @@ impl MicroVmPool {
             }
 
             if let Some(mut r_guard) = restore_guard {
-                let vm = self
-                    .backend
-                    .restore_tenant_vm(tenant_id, req_slots)
+                let backend = Arc::clone(&self.backend);
+                let tenant_owned = tenant_id.to_string();
+                let pool_ref = Arc::clone(self);
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                tokio::spawn(async move {
+                    let res = backend.restore_tenant_vm(&tenant_owned, req_slots).await;
+                    if let Err(Ok(vm)) = tx.send(res) {
+                        if let Err(err) = vm.destroy().await {
+                            tracing::warn!(
+                                vm_id = %vm.vm_id(),
+                                tenant_id = %vm.tenant_id(),
+                                error = %err,
+                                "failed to destroy orphaned restored microVM after acquire cancellation"
+                            );
+                        }
+                        let mut state = pool_ref.state.lock().unwrap_or_else(|e| e.into_inner());
+                        state.total_destroys += 1;
+                    }
+                });
+                let vm = rx
                     .await
+                    .map_err(|_| {
+                        anyhow::anyhow!("restore task exited unexpectedly for tenant {tenant_id}")
+                    })?
                     .with_context(|| {
                         format!("failed restoring microVM for tenant {tenant_id}")
                     })?;
@@ -870,6 +938,7 @@ impl MicroVmPool {
                 req_slots,
                 pinned_slot: None,
                 busy_slot: None,
+                mutating_slot: false,
                 armed: true,
             },
             ExistingMountPlan::FastPath { slot_idx } => AcquireReservationGuard {
@@ -878,6 +947,7 @@ impl MicroVmPool {
                 req_slots,
                 pinned_slot: Some(slot_idx),
                 busy_slot: None,
+                mutating_slot: false,
                 armed: true,
             },
             ExistingMountPlan::MountSlot { slot_idx, .. } => AcquireReservationGuard {
@@ -886,6 +956,7 @@ impl MicroVmPool {
                 req_slots,
                 pinned_slot: None,
                 busy_slot: Some(slot_idx),
+                mutating_slot: false,
                 armed: true,
             },
         };
@@ -900,10 +971,11 @@ impl MicroVmPool {
                 let hash = toolchain_hash.expect("MountSlot plan requires toolchain_hash");
                 let mount_guard = self.erofs_store.acquire_mount(hash)?;
 
+                res_guard.mutating_slot = true;
                 if needs_unmount {
                     if let Err(err) = entry.vm.unmount_toolchain_slot(slot_idx as u8).await {
                         if entry.vm.is_tainted() {
-                            self.mark_entry_tainted_and_destroy_if_idle(&entry).await;
+                            self.taint_and_destroy_entry(&entry).await;
                         }
                         return Err(err);
                     }
@@ -916,7 +988,7 @@ impl MicroVmPool {
                 if let Err(err) = entry.vm.mount_toolchain_slot(slot_idx as u8, mount_guard).await
                 {
                     if entry.vm.is_tainted() {
-                        self.mark_entry_tainted_and_destroy_if_idle(&entry).await;
+                        self.taint_and_destroy_entry(&entry).await;
                     }
                     return Err(err);
                 }
@@ -931,6 +1003,7 @@ impl MicroVmPool {
                         st.slots[slot_idx].last_used_seq = seq;
                         st.slots[slot_idx].busy = false;
                     }
+                    res_guard.mutating_slot = false;
                 }
                 res_guard.busy_slot = None;
                 res_guard.pinned_slot = Some(slot_idx);
@@ -940,7 +1013,7 @@ impl MicroVmPool {
 
         if let Err(err) = self.sync_vm_cpu_max(&entry).await {
             if entry.vm.is_tainted() {
-                self.mark_entry_tainted_and_destroy_if_idle(&entry).await;
+                self.taint_and_destroy_entry(&entry).await;
             }
             return Err(err);
         }
@@ -1110,28 +1183,28 @@ impl MicroVmPool {
         }
     }
 
-    async fn mark_entry_tainted_and_destroy_if_idle(&self, entry: &VmEntryHandle) {
-        let to_destroy = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+    async fn taint_and_destroy_entry(&self, entry: &Arc<VmEntryHandle>) {
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let state = &mut *guard;
+            let mut removed_now = false;
             if let Some(st) = state.vm_states.get_mut(&entry.vm_id) {
                 st.tainted = true;
-                if st.active_jobs == 0 && !st.removed {
-                    Self::remove_vm_locked(&mut state, &entry.vm_id)
-                } else {
-                    None
+                if !st.removed {
+                    st.removed = true;
+                    state.vms.remove(&entry.vm_id);
+                    removed_now = true;
                 }
-            } else {
-                None
+                if st.active_jobs == 0 {
+                    state.vm_states.remove(&entry.vm_id);
+                }
             }
-        };
-        if let Some(removed_entry) = to_destroy {
-            {
-                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                self.sync_warm_tenants_locked(&state);
-                self.pool_wake_notify.notify_waiters();
+            if removed_now {
+                self.sync_warm_tenants_locked(state);
             }
-            self.destroy_vm_once(&removed_entry).await;
+            self.pool_wake_notify.notify_waiters();
         }
+        self.destroy_vm_once(entry).await;
     }
 
     async fn sync_vm_cpu_max(&self, entry: &VmEntryHandle) -> anyhow::Result<()> {
@@ -1299,7 +1372,7 @@ impl MicroVmPool {
                         "idle drop_caches failed on microVM"
                     );
                     if entry.vm.is_tainted() {
-                        self.mark_entry_tainted_and_destroy_if_idle(&entry).await;
+                        self.taint_and_destroy_entry(&entry).await;
                     }
                 }
             }
@@ -1356,9 +1429,9 @@ impl MicroVmPool {
                 (Arc::clone(&item.0), item.1)
             };
             let res = entry.vm.unmount_toolchain_slot(slot_idx as u8).await;
-            let tainted_to_destroy = {
+            let mut should_taint_destroy = false;
+            {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                let mut destroy = None;
                 match res {
                     Ok(()) => {
                         state.total_gc_unmounts += 1;
@@ -1366,6 +1439,7 @@ impl MicroVmPool {
                             st.slots[slot_idx].mounted_hash = None;
                             st.slots[slot_idx].busy = false;
                         }
+                        self.pool_wake_notify.notify_waiters();
                     }
                     Err(ref err) => {
                         tracing::debug!(
@@ -1376,24 +1450,18 @@ impl MicroVmPool {
                         );
                         if let Some(st) = state.vm_states.get_mut(&entry.vm_id) {
                             st.slots[slot_idx].busy = false;
-                            if entry.vm.is_tainted() {
-                                st.tainted = true;
-                                if st.active_jobs == 0 && !st.removed {
-                                    destroy = Self::remove_vm_locked(&mut state, &entry.vm_id);
-                                }
-                            }
+                        }
+                        if entry.vm.is_tainted() {
+                            should_taint_destroy = true;
+                        } else {
+                            self.pool_wake_notify.notify_waiters();
                         }
                     }
                 }
-                if destroy.is_some() {
-                    self.sync_warm_tenants_locked(&state);
-                }
-                self.pool_wake_notify.notify_waiters();
-                destroy
-            };
+            }
             busy_guard.mark_finished(idx);
-            if let Some(d_entry) = tainted_to_destroy {
-                self.destroy_vm_once(&d_entry).await;
+            if should_taint_destroy {
+                self.taint_and_destroy_entry(&entry).await;
             }
         }
     }
@@ -1644,27 +1712,7 @@ impl VmJobLease {
 
     pub async fn mark_tainted_and_probe_oom(&self) -> Option<VmCgroupStatus> {
         let cgroup_status = self.entry.vm.query_cgroup_status().await.ok();
-        {
-            let mut guard = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
-            let state = &mut *guard;
-            let mut removed_now = false;
-            if let Some(st) = state.vm_states.get_mut(&self.entry.vm_id) {
-                st.tainted = true;
-                if !st.removed {
-                    st.removed = true;
-                    state.vms.remove(&self.entry.vm_id);
-                    removed_now = true;
-                }
-                if st.active_jobs == 0 {
-                    state.vm_states.remove(&self.entry.vm_id);
-                }
-            }
-            if removed_now {
-                self.pool.sync_warm_tenants_locked(state);
-            }
-            self.pool.pool_wake_notify.notify_waiters();
-        }
-        self.pool.destroy_vm_once(&self.entry).await;
+        self.pool.taint_and_destroy_entry(&self.entry).await;
         cgroup_status
     }
 
@@ -1874,6 +1922,7 @@ mod tests {
         drop_caches_calls: AtomicU64,
         cpu_max_updates: Mutex<Vec<u32>>,
         cgroup_status: Mutex<VmCgroupStatus>,
+        mount_hook: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
     }
 
     impl MockManagedVm {
@@ -1897,7 +1946,12 @@ mod tests {
                     oom_killed: false,
                     alive: true,
                 }),
+                mount_hook: Mutex::new(None),
             }
+        }
+
+        fn set_mount_hook(&self, started: Arc<Notify>, release: Arc<Notify>) {
+            *self.mount_hook.lock().unwrap() = Some((started, release));
         }
 
         fn set_oom_killed(&self, oom: bool) {
@@ -1935,6 +1989,11 @@ mod tests {
             guard: ErofsMountGuard,
         ) -> anyhow::Result<String> {
             self.mount_calls.fetch_add(1, Ordering::SeqCst);
+            let hook = self.mount_hook.lock().unwrap().clone();
+            if let Some((started, release)) = hook {
+                started.notify_one();
+                release.notified().await;
+            }
             let mut slots = self.slots.lock().unwrap();
             let idx = usize::from(slot);
             anyhow::ensure!(slots[idx].is_none(), "slot {slot} already mounted");
@@ -1978,6 +2037,8 @@ mod tests {
 
     struct MockVmBackend {
         restore_delay: Duration,
+        allocate_before_delay: bool,
+        restore_started: Option<Arc<Notify>>,
         next_id: AtomicU64,
         restore_count: AtomicU64,
         host_memory: Mutex<Option<HostMemorySnapshot>>,
@@ -1988,6 +2049,26 @@ mod tests {
         fn new(restore_delay: Duration) -> Arc<Self> {
             Arc::new(Self {
                 restore_delay,
+                allocate_before_delay: false,
+                restore_started: None,
+                next_id: AtomicU64::new(1),
+                restore_count: AtomicU64::new(0),
+                host_memory: Mutex::new(Some(HostMemorySnapshot {
+                    mem_total_bytes: 16 * 1024 * 1024 * 1024,
+                    mem_available_bytes: 12 * 1024 * 1024 * 1024,
+                })),
+                created_vms: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn new_allocate_before_delay(
+            restore_delay: Duration,
+            restore_started: Arc<Notify>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                restore_delay,
+                allocate_before_delay: true,
+                restore_started: Some(restore_started),
                 next_id: AtomicU64::new(1),
                 restore_count: AtomicU64::new(0),
                 host_memory: Mutex::new(Some(HostMemorySnapshot {
@@ -2040,17 +2121,32 @@ mod tests {
             tenant_id: &str,
             _initial_cpu_slots: u32,
         ) -> anyhow::Result<Arc<dyn ManagedVm>> {
+            let allocate = || {
+                let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+                self.restore_count.fetch_add(1, Ordering::SeqCst);
+                let vm = Arc::new(MockManagedVm::new(
+                    format!("vm-{id}"),
+                    tenant_id.to_string(),
+                ));
+                self.created_vms.lock().unwrap().push(Arc::clone(&vm));
+                vm
+            };
+
+            if self.allocate_before_delay {
+                let vm = allocate();
+                if let Some(ref notify) = self.restore_started {
+                    notify.notify_one();
+                }
+                if !self.restore_delay.is_zero() {
+                    tokio::time::sleep(self.restore_delay).await;
+                }
+                return Ok(vm);
+            }
+
             if !self.restore_delay.is_zero() {
                 tokio::time::sleep(self.restore_delay).await;
             }
-            let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-            self.restore_count.fetch_add(1, Ordering::SeqCst);
-            let vm = Arc::new(MockManagedVm::new(
-                format!("vm-{id}"),
-                tenant_id.to_string(),
-            ));
-            self.created_vms.lock().unwrap().push(Arc::clone(&vm));
-            Ok(vm)
+            Ok(allocate())
         }
 
         fn read_host_memory(&self) -> Option<HostMemorySnapshot> {
@@ -2532,5 +2628,119 @@ mod tests {
         assert_eq!(pool3.stats_snapshot().total_vms, 0);
         assert!(warm3.snapshot().is_empty());
         post_cancel.finish().await;
+    }
+
+    #[tokio::test]
+    async fn pool_cancel_mid_mount_taints_and_destroys_vm() {
+        let tainted_flag = AtomicBool::new(false);
+        {
+            let mut guard = TaintOnDrop::new(&tainted_flag);
+            guard.disarm();
+        }
+        assert!(!tainted_flag.load(Ordering::Acquire));
+        {
+            let _guard = TaintOnDrop::new(&tainted_flag);
+        }
+        assert!(tainted_flag.load(Ordering::Acquire));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, tcs) = make_store_with_toolchains(tmp.path(), 1);
+        let backend = MockVmBackend::new(Duration::ZERO);
+        let warm = Arc::new(WarmTenantsTracker::new());
+        let pool = MicroVmPool::new(test_pool_config(), backend.clone(), store, warm.clone());
+
+        let initial = pool.acquire_lease("tenant-a", None, 1).await.unwrap();
+        let vm1_id = initial.vm_id().to_string();
+        initial.finish().await;
+
+        let vm1 = backend.vm_by_id(&vm1_id);
+        let mount_started = Arc::new(Notify::new());
+        let mount_release = Arc::new(Notify::new());
+        vm1.set_mount_hook(Arc::clone(&mount_started), Arc::clone(&mount_release));
+
+        {
+            let acq = pool.acquire_lease("tenant-a", Some(&tcs[0].1), 1);
+            tokio::pin!(acq);
+            tokio::select! {
+                _ = &mut acq => panic!("acquire_lease must stay blocked on mount_release"),
+                _ = mount_started.notified() => {}
+            }
+            // Dropping `acq` here cancels mid-mount_toolchain_slot.
+        }
+
+        for _ in 0..50 {
+            if vm1.destroyed.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            vm1.destroyed.load(Ordering::Acquire),
+            "cancelling acquire_lease mid-mount must destroy the VM"
+        );
+        assert_eq!(pool.stats_snapshot().total_vms, 0);
+        assert_eq!(pool.stats_snapshot().total_destroys, 1);
+        assert!(warm.snapshot().is_empty());
+
+        let replacement = pool
+            .acquire_lease("tenant-a", Some(&tcs[0].1), 1)
+            .await
+            .unwrap();
+        assert_ne!(
+            replacement.vm_id(),
+            vm1_id,
+            "tainted cancelled VM must never be reused"
+        );
+        replacement.finish().await;
+        pool.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn pool_cancel_mid_restore_destroys_orphaned_vm() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, tcs) = make_store_with_toolchains(tmp.path(), 1);
+        let restore_started = Arc::new(Notify::new());
+        let backend =
+            MockVmBackend::new_allocate_before_delay(Duration::from_millis(60), restore_started.clone());
+        let warm = Arc::new(WarmTenantsTracker::new());
+        let pool = MicroVmPool::new(test_pool_config(), backend.clone(), store, warm.clone());
+
+        {
+            let acq = pool.acquire_lease("tenant-a", Some(&tcs[0].1), 1);
+            tokio::pin!(acq);
+            tokio::select! {
+                _ = &mut acq => panic!("acquire_lease must stay blocked during restore delay"),
+                _ = restore_started.notified() => {}
+            }
+            // Dropping `acq` here cancels mid-restore after MockVmBackend allocated the VM.
+        }
+
+        let created = backend.created_vms.lock().unwrap().clone();
+        assert_eq!(created.len(), 1);
+        let orphaned_vm = &created[0];
+
+        for _ in 0..100 {
+            if orphaned_vm.destroyed.load(Ordering::Acquire)
+                && pool.stats_snapshot().total_destroys >= 1
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            orphaned_vm.destroyed.load(Ordering::Acquire),
+            "orphaned VM allocated before restore cancellation must be destroyed"
+        );
+        assert_eq!(pool.stats_snapshot().total_vms, 0);
+        assert_eq!(pool.stats_snapshot().total_destroys, 1);
+        assert!(warm.snapshot().is_empty());
+
+        let next = pool
+            .acquire_lease("tenant-a", Some(&tcs[0].1), 1)
+            .await
+            .unwrap();
+        assert_ne!(next.vm_id(), orphaned_vm.vm_id());
+        next.finish().await;
+        pool.shutdown_all().await;
     }
 }

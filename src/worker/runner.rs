@@ -3250,7 +3250,7 @@ async fn run_worker_inner(
     if let Some(ref store) = erofs_store {
         reconcile_erofs_store_at_startup(store, &discovered).await?;
     }
-    let (kvm_ctx, _vm_pool_bg_guard) = if is_microvm {
+    let (kvm_ctx, vm_pool_bg_guard) = if is_microvm {
         let store = erofs_store
             .clone()
             .expect("erofs_store must be initialized in kvm-microvm mode");
@@ -3266,7 +3266,19 @@ async fn run_worker_inner(
                     config.worker.vm_max_mem_mib,
                     host_total_bytes,
                 );
-                let vm_staging_dir = config.worker_work_dir().join("vm-staging");
+                let vm_staging_dir = config.resolved_data_dir().join("worker").join("vm-staging");
+                match std::fs::remove_dir_all(&vm_staging_dir) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(e).with_context(|| {
+                            format!(
+                                "failed cleaning stale KVM staging dir {}",
+                                vm_staging_dir.display()
+                            )
+                        });
+                    }
+                }
                 std::fs::create_dir_all(&vm_staging_dir).with_context(|| {
                     format!(
                         "failed creating KVM staging dir {}",
@@ -4921,6 +4933,7 @@ async fn run_worker_inner(
     }
     .await;
 
+    drop(vm_pool_bg_guard);
     if let Some(ref kvm) = kvm_ctx {
         kvm.pool.shutdown_all().await;
     }
