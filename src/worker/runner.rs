@@ -2660,7 +2660,24 @@ async fn run_worker_inner(
         &config.worker.cas_listen,
         &config.worker.cas_advertise,
     )?;
-    let transport = CoordinatorClientTransport::from_worker_config(&config.worker)?;
+    anyhow::ensure!(
+        !(config.worker.auth_token_ssm_param.is_some()
+            && (config.worker.auth_token_file.is_some()
+                || config.worker.auth_token_env.is_some())),
+        "worker.auth_token_ssm_param cannot be combined with worker.auth_token_file or SHARDC_AUTH_TOKEN"
+    );
+    let transport = if let Some(ref ssm_param) = config.worker.auth_token_ssm_param {
+        let fetched = crate::worker::imds::fetch_ssm_parameter_via_imds(ssm_param).await?;
+        tracing::info!(
+            ssm_param = %ssm_param,
+            "loaded worker bearer token from AWS SSM Parameter Store via IMDSv2"
+        );
+        let mut worker_cfg = config.worker.clone();
+        worker_cfg.auth_token_env = Some(fetched);
+        CoordinatorClientTransport::from_worker_config(&worker_cfg)?
+    } else {
+        CoordinatorClientTransport::from_worker_config(&config.worker)?
+    };
     let (endpoint, auth_interceptor) = transport.build_endpoint(
         &config.worker.coordinator_url,
         Duration::from_secs(5),
