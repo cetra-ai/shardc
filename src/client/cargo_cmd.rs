@@ -1096,6 +1096,7 @@ pub async fn run_cargo(
         .env(CARGO_SHIM_ACTIVE_ENV, "1")
         .env_remove("SHARDC_AUTH_TOKEN")
         .env_remove("SHARDC_BUILD_ID")
+        .env_remove("SHARDC_DISABLE_SHADOW_PROC_MACROS")
         .env_remove(HYDRATION_RUN_ID_ENV)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
@@ -1107,6 +1108,10 @@ pub async fn run_cargo(
     let is_fix_mode = is_cargo_fix_or_clippy_fix_invocation(cargo_args);
     if is_fix_mode {
         cmd.env("SHARDC_REMOTE_CLIPPY", "0");
+        // Cargo's internal fix proxy compiles workspace members directly without
+        // RUSTC_WRAPPER, so it cannot run isolated shadow-taint rebuilds on deps
+        // compiled against Linux shadow proc-macros (would fail with E0463).
+        cmd.env("SHARDC_DISABLE_SHADOW_PROC_MACROS", "1");
     }
     if std::env::var_os("CARGO_INCREMENTAL").is_none()
         && std::env::var_os("CARGO_BUILD_INCREMENTAL").is_none()

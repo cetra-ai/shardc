@@ -1814,7 +1814,16 @@ async fn run_wrap_traced(
     let mut shadow_worker_host: Option<String> = None;
     let mut shadow_fallback_reason: Option<String> = None;
 
-    if resolved_deps.has_dylib_inputs
+    let shadow_proc_macros_disabled = client_env
+        .get("SHARDC_DISABLE_SHADOW_PROC_MACROS")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+
+    if resolved_deps.has_dylib_inputs && shadow_proc_macros_disabled {
+        tracing::debug!(
+            "SHARDC_DISABLE_SHADOW_PROC_MACROS set; skipping shadow proc-macro substitution"
+        );
+        shadow_fallback_reason = Some("shadow_proc_macro_disabled".to_string());
+    } else if resolved_deps.has_dylib_inputs
         && (!is_remote_link
             || (crate::worker::toolchain::is_darwin_target(&target_triple)
                 && !classified.is_proc_macro_crate))
