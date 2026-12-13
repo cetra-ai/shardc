@@ -14,12 +14,12 @@ use crate::action_key::{
     canonical_ws_rel_dir, request_has_tree_bundles, request_needs_glibc,
     request_requires_cranelift, request_requires_host_abi, requested_manifest_dir_mount,
 };
-use crate::cas::{CasKeyMode, CasStore, HotChunkCache};
+use crate::cas::{CasBlobKey, CasError, CasKeyMode, CasStore, HotChunkCache, PinGuard};
 use crate::config::{
     Config, CoordinatorConfig, SANDBOX_MODE_LINUX_NS, normalize_and_validate_sandbox_mode,
     normalize_tenant_pool, validate_pool_name,
 };
-use crate::coordinator::auth::{AuthPrincipal, TokenStore};
+use crate::coordinator::auth::{AuthPrincipal, LiveTrialStatus, TokenStore, TrialLimitViolation};
 use crate::coordinator::builds::BuildStore;
 use crate::coordinator::cas_visibility::CasVisibilityStore;
 use crate::coordinator::crates_io::CratesIoFetcher;
@@ -35,6 +35,7 @@ use crate::proto::{
     JobPipelinedMetadata, OutputFile, ShardCompileError, ShardCompleted, ToolchainInfo,
     WorkerHeartbeat, WorkerRegister, WorkerSummary, coordinator_to_worker,
 };
+use crate::s3_cas::{S3CasConfig, S3CasStore};
 use crate::stub::is_stub_eligible_output;
 
 const AUTO_INSTALL_COOLDOWN: Duration = Duration::from_secs(300);
@@ -44,6 +45,75 @@ const MAX_SESSION_ID_LEN: usize = 128;
 pub const LIVE_UPLOAD_RING_MAX_BYTES: usize = 8 * 1024 * 1024;
 const WORKER_UPLOAD_PROVENANCE_TTL: Duration = Duration::from_secs(15 * 60);
 const MAX_UPLOADED_DIGESTS_PER_WORKER_TOKEN: usize = 65_536;
+const S3_SPILL_CHANNEL_CAPACITY: usize = 256;
+const S3_SPILL_MAX_CONCURRENCY: usize = 4;
+const PENDING_PRESIGNED_PRUNE_THRESHOLD: usize = 4096;
+const PENDING_PRESIGNED_MAX_ENTRIES: usize = 16_384;
+
+#[derive(Debug, Clone, Copy)]
+struct PendingPresignedUpload {
+    raw_size_bytes: u64,
+    expires_at: Instant,
+}
+
+struct SpillInflightGuard {
+    inflight: Arc<Mutex<HashSet<String>>>,
+    digest: String,
+}
+
+impl SpillInflightGuard {
+    fn new(inflight: Arc<Mutex<HashSet<String>>>, digest: String) -> Self {
+        Self { inflight, digest }
+    }
+}
+
+impl Drop for SpillInflightGuard {
+    fn drop(&mut self) {
+        self.inflight
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.digest);
+    }
+}
+
+async fn run_s3_spill_dispatcher(
+    mut rx: mpsc::Receiver<(String, u64)>,
+    cas: Arc<CasStore>,
+    s3: Arc<S3CasStore>,
+    inflight: Arc<Mutex<HashSet<String>>>,
+) {
+    let sem = Arc::new(tokio::sync::Semaphore::new(S3_SPILL_MAX_CONCURRENCY));
+    while let Some((digest, raw_size_bytes)) = rx.recv().await {
+        let guard = SpillInflightGuard::new(Arc::clone(&inflight), digest.clone());
+        let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
+            break;
+        };
+        let cas = Arc::clone(&cas);
+        let s3 = Arc::clone(&s3);
+        tokio::spawn(async move {
+            let _guard = guard;
+            let _permit = permit;
+            if s3.contains(&digest) {
+                return;
+            }
+            let key = CasBlobKey::new(&digest, false);
+            let Ok(_pin) = cas.pin(&key, Duration::ZERO) else {
+                return;
+            };
+            let Ok(path) = cas.blob_path(&key) else {
+                return;
+            };
+            if let Err(err) = s3.put_zstd_from_file(&digest, &path, raw_size_bytes).await {
+                tracing::warn!(
+                    %digest,
+                    raw_size_bytes,
+                    error = %err,
+                    "background S3 CAS spill upload failed"
+                );
+            }
+        });
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum LiveUploadTerminal {
@@ -393,6 +463,7 @@ pub enum SessionLeaseError {
 struct ActiveSessionLease {
     expires_at: Instant,
     digests: HashSet<String>,
+    s3_digests: HashSet<String>,
 }
 
 #[derive(Debug)]
@@ -409,6 +480,7 @@ struct SessionLeaseInner {
     total_pinned_bytes: u64,
     ns_pinned_blobs: HashMap<String, HashMap<String, (u64, usize)>>,
     ns_pinned_bytes: HashMap<String, u64>,
+    s3_pinned_digests: HashMap<String, usize>,
     last_cap_warn: Option<Instant>,
 }
 
@@ -551,8 +623,21 @@ struct WorkerSessionEntry {
     cas_advertise_url: Option<String>,
     direct_fetch_hmac_secret: Option<DirectFetchSecret>,
     last_heartbeat: Instant,
+    draining: bool,
+    connected_at_unix_secs: u64,
+    idle_since_unix_secs: Option<u64>,
     tx: mpsc::Sender<Result<CoordinatorToWorker, Status>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
+}
+
+fn mark_worker_busy_locked(worker: &mut WorkerSessionEntry) {
+    worker.idle_since_unix_secs = None;
+}
+
+fn refresh_worker_idle_locked(worker: &mut WorkerSessionEntry, now_secs: u64) {
+    if worker.active_jobs.is_empty() && worker.active_bitcode_tasks.is_empty() {
+        worker.idle_since_unix_secs = Some(now_secs);
+    }
 }
 
 fn worker_active_load(w: &WorkerSessionEntry) -> usize {
@@ -838,10 +923,12 @@ struct RegistryInner {
     bitcode_emit_txs: HashMap<String, mpsc::UnboundedSender<BitcodeCguEmit>>,
     bitcode_tasks: HashMap<String, InFlightBitcodeTask>,
     tenant_active_jobs: HashMap<String, usize>,
+    tenant_active_since: HashMap<String, Instant>,
     tenant_queued_waiters: HashMap<String, usize>,
     auto_install_history: HashMap<(String, String, String, bool), Instant>,
     wait_queue: BTreeMap<u64, QueuedWaiter>,
     next_waiter_seq: u64,
+    last_cluster_activity_unix_secs: u64,
 }
 
 #[derive(Debug, Default)]
@@ -890,14 +977,52 @@ impl Drop for WorkerDigestLease {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminWorkerSnapshot {
+    pub worker_id: String,
+    pub pool: String,
+    pub cpu_cores: u32,
+    pub max_concurrent_jobs: u32,
+    pub active_jobs: u32,
+    pub active_bitcode_tasks: u32,
+    pub occupied_slots: u32,
+    pub draining: bool,
+    pub connected_at_unix_secs: u64,
+    pub idle_since_unix_secs: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AdminWorkersSnapshot {
+    pub workers: Vec<AdminWorkerSnapshot>,
+    pub wait_queue_depth: u64,
+    pub dispatchable_wait_queue_depth: u64,
+    pub ready_occupied_slots: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct DrainWorkerOutcome {
+    pub found: bool,
+    pub draining: bool,
+    pub active_jobs: u32,
+    pub active_bitcode_tasks: u32,
+    pub worker_tx: Option<mpsc::Sender<Result<CoordinatorToWorker, Status>>>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CoordinatorMetricsSnapshot {
     pub workers_connected: usize,
+    pub workers_draining: usize,
     pub cluster_cores: u32,
     pub active_jobs: usize,
     pub wait_queue_depth: usize,
+    pub cluster_idle_seconds: u64,
+    /// pool -> (ready_count, draining_count)
+    pub pool_workers: std::collections::BTreeMap<String, (usize, usize)>,
+    pub pool_wait_queue_depth: std::collections::BTreeMap<String, usize>,
     pub cas_bytes: u64,
     pub cas_blobs: u64,
+    pub s3_cas_blobs: u64,
+    pub s3_cas_bytes: u64,
     pub tenant_active_jobs: HashMap<String, usize>,
     pub tenant_queued_jobs: HashMap<String, usize>,
     pub tenant_private_cas_bytes: HashMap<String, u64>,
@@ -919,6 +1044,10 @@ pub struct CoordinatorState {
     pub builds: Arc<BuildStore>,
     pub prewarm_queue: Arc<PrewarmQueueStore>,
     pub live_uploads: Arc<LiveUploadRegistry>,
+    pub s3_cas: Option<Arc<S3CasStore>>,
+    s3_spill_tx: Mutex<Option<mpsc::Sender<(String, u64)>>>,
+    s3_spill_inflight: Arc<Mutex<HashSet<String>>>,
+    pending_presigned_uploads: Mutex<HashMap<(String, String), PendingPresignedUpload>>,
     inner: Mutex<RegistryInner>,
     worker_cas_auth: Mutex<WorkerCasAuthInner>,
     session_leases: Mutex<SessionLeaseInner>,
@@ -927,6 +1056,7 @@ pub struct CoordinatorState {
     action_cache_hits: AtomicU64,
     action_cache_misses: AtomicU64,
     next_session_id: AtomicU64,
+    started_at_unix_secs: u64,
 }
 
 fn build_crates_io_fetcher(config: &CoordinatorConfig) -> Option<Arc<CratesIoFetcher>> {
@@ -1068,6 +1198,58 @@ impl CoordinatorState {
         builds: Arc<BuildStore>,
         prewarm_queue: Arc<PrewarmQueueStore>,
     ) -> Arc<Self> {
+        Self::with_auth_visibility_usage_builds_prewarm_and_s3_cas(
+            cas,
+            action_cache,
+            config,
+            crates_io_fetcher,
+            auth_store,
+            cas_visibility,
+            usage,
+            builds,
+            prewarm_queue,
+            None,
+        )
+    }
+
+    pub fn with_s3_cas(
+        cas: Arc<CasStore>,
+        action_cache: Arc<ActionCache>,
+        config: CoordinatorConfig,
+        s3_cas: Option<Arc<S3CasStore>>,
+    ) -> Arc<Self> {
+        let crates_io_fetcher = build_crates_io_fetcher(&config);
+        let prewarm_queue = PrewarmQueueStore::in_memory(
+            config.prewarm_max_queue_entries,
+            config.prewarm_max_attempts,
+        );
+        Self::with_auth_visibility_usage_builds_prewarm_and_s3_cas(
+            cas,
+            action_cache,
+            config,
+            crates_io_fetcher,
+            None,
+            None,
+            UsageStore::in_memory(),
+            BuildStore::in_memory(),
+            prewarm_queue,
+            s3_cas,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_auth_visibility_usage_builds_prewarm_and_s3_cas(
+        cas: Arc<CasStore>,
+        action_cache: Arc<ActionCache>,
+        config: CoordinatorConfig,
+        crates_io_fetcher: Option<Arc<CratesIoFetcher>>,
+        auth_store: Option<Arc<TokenStore>>,
+        cas_visibility: Option<Arc<CasVisibilityStore>>,
+        usage: Arc<UsageStore>,
+        builds: Arc<BuildStore>,
+        prewarm_queue: Arc<PrewarmQueueStore>,
+        s3_cas: Option<Arc<S3CasStore>>,
+    ) -> Arc<Self> {
         let hot_cache = HotChunkCache::new(config.hot_cache_max_bytes);
         action_cache.set_max_private_entries_per_namespace(
             (config.max_private_ac_entries_per_tenant > 0)
@@ -1081,8 +1263,16 @@ impl CoordinatorState {
             );
             let vis_e = Arc::clone(vis);
             let hot_e = Arc::clone(&hot_cache);
+            let s3_e = s3_cas.clone();
             cas.set_eviction_hook(Arc::new(move |digests| {
-                if let Err(err) = vis_e.remove_evicted_digests(digests) {
+                let non_s3: Vec<String> = digests
+                    .iter()
+                    .filter(|d| s3_e.as_ref().is_none_or(|s3| !s3.contains(d)))
+                    .cloned()
+                    .collect();
+                if !non_s3.is_empty()
+                    && let Err(err) = vis_e.remove_evicted_digests(&non_s3)
+                {
                     tracing::warn!(
                         error = %err,
                         "failed to prune evicted digests from cas_visibility"
@@ -1117,6 +1307,10 @@ impl CoordinatorState {
             builds,
             prewarm_queue,
             live_uploads: Arc::new(LiveUploadRegistry::default()),
+            s3_cas,
+            s3_spill_tx: Mutex::new(None),
+            s3_spill_inflight: Arc::new(Mutex::new(HashSet::new())),
+            pending_presigned_uploads: Mutex::new(HashMap::new()),
             inner: Mutex::new(RegistryInner::default()),
             worker_cas_auth: Mutex::new(WorkerCasAuthInner::default()),
             session_leases: Mutex::new(SessionLeaseInner::default()),
@@ -1125,6 +1319,7 @@ impl CoordinatorState {
             action_cache_hits: AtomicU64::new(0),
             action_cache_misses: AtomicU64::new(0),
             next_session_id: AtomicU64::new(1),
+            started_at_unix_secs: current_unix_secs(),
         })
     }
 
@@ -1152,9 +1347,17 @@ impl CoordinatorState {
             config.coordinator.action_cache_max_entries,
             config.coordinator.action_cache_max_bytes,
         )?);
+        let s3_cas = match S3CasConfig::from_coordinator_config(&config.coordinator)? {
+            Some(cfg) => Some(S3CasStore::open(&config.coordinator_s3_index_path(), cfg)?),
+            None => None,
+        };
         let cas_visibility = if config.coordinator.multi_tenant {
             let vis = CasVisibilityStore::open(&config.coordinator_cas_visibility_path())?;
-            vis.reconcile_with_cas(&cas.all_digests())?;
+            let mut live_digests = cas.all_digests();
+            if let Some(ref s3) = s3_cas {
+                live_digests.extend(s3.all_digests());
+            }
+            vis.reconcile_with_cas(&live_digests)?;
             Some(vis)
         } else {
             None
@@ -1167,7 +1370,7 @@ impl CoordinatorState {
             config.coordinator.prewarm_max_attempts,
         )?;
         let crates_io_fetcher = build_crates_io_fetcher(&config.coordinator);
-        Ok(Self::with_auth_visibility_usage_builds_and_prewarm(
+        Ok(Self::with_auth_visibility_usage_builds_prewarm_and_s3_cas(
             cas,
             action_cache,
             config.coordinator.clone(),
@@ -1177,6 +1380,7 @@ impl CoordinatorState {
             usage,
             builds,
             prewarm_queue,
+            s3_cas,
         ))
     }
 
@@ -1208,6 +1412,128 @@ impl CoordinatorState {
         self.auth_store
             .as_ref()
             .is_some_and(|store| store.is_tenant_suspended(tenant_id))
+    }
+
+    fn credit_active_compile_ms(&self, tenant_id: &str, delta_ms: u64) {
+        if tenant_id.is_empty() || delta_ms == 0 {
+            return;
+        }
+        self.usage.record_active_compile_ms(tenant_id, delta_ms);
+        if let Some(store) = self.auth_store.as_ref() {
+            store.record_trial_active_compile_ms(tenant_id, delta_ms);
+        }
+    }
+
+    pub fn live_in_flight_active_compile_ms(&self, tenant_id: &str) -> u64 {
+        if tenant_id.is_empty() {
+            return 0;
+        }
+        let inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        inner
+            .tenant_active_since
+            .get(tenant_id)
+            .map_or(0, |t| u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX))
+    }
+
+    pub fn checkpoint_active_compile_ms(&self, only_tenant: Option<&str>) {
+        let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        let credits: Vec<(String, u64)> = inner
+            .tenant_active_since
+            .iter_mut()
+            .filter(|(ns, _)| only_tenant.is_none_or(|t| ns.as_str() == t))
+            .filter_map(|(ns, active_since)| {
+                let elapsed_ms = u64::try_from(active_since.elapsed().as_millis()).unwrap_or(u64::MAX);
+                if elapsed_ms > 0 {
+                    *active_since += Duration::from_millis(elapsed_ms);
+                    Some((ns.clone(), elapsed_ms))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (ns, elapsed_ms) in credits {
+            self.credit_active_compile_ms(&ns, elapsed_ms);
+        }
+    }
+
+    pub fn check_trial_limit(&self, tenant_id: &str) -> Result<(), TrialLimitViolation> {
+        let Some(store) = self.auth_store.as_ref() else {
+            return Ok(());
+        };
+        if tenant_id.is_empty() {
+            return Ok(());
+        }
+        let inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        let live_in_flight_ms = inner
+            .tenant_active_since
+            .get(tenant_id)
+            .map_or(0, |t| u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX));
+        store.check_trial_limit(
+            tenant_id,
+            live_in_flight_ms,
+            crate::coordinator::auth::now_unix_secs(),
+        )
+    }
+
+    pub fn live_trial_status(&self, tenant_id: &str) -> LiveTrialStatus {
+        let Some(store) = self.auth_store.as_ref() else {
+            return LiveTrialStatus::default();
+        };
+        if tenant_id.is_empty() {
+            return LiveTrialStatus::default();
+        }
+        let inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        let live_in_flight_ms = inner
+            .tenant_active_since
+            .get(tenant_id)
+            .map_or(0, |t| u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX));
+        store.live_trial_status(
+            tenant_id,
+            live_in_flight_ms,
+            crate::coordinator::auth::now_unix_secs(),
+        )
+    }
+
+    pub fn shutdown_all_workers(&self) {
+        let (shutdown_txs, orphaned_senders, orphaned_bitcode) = {
+            let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+            let workers = std::mem::take(&mut inner.workers);
+            let mut shutdown_txs = Vec::with_capacity(workers.len());
+            let mut senders = Vec::new();
+            let mut bitcode_orphans = Vec::new();
+            let mut credits = Vec::new();
+            for (_worker_id, mut entry) in workers {
+                if let Some(stx) = entry.shutdown_tx.take() {
+                    shutdown_txs.push(stx);
+                }
+                drain_worker_orphans_locked(
+                    &mut inner,
+                    entry,
+                    &mut senders,
+                    &mut bitcode_orphans,
+                    &mut credits,
+                );
+            }
+            for (ns, ms) in credits {
+                self.credit_active_compile_ms(&ns, ms);
+            }
+            let waiter_keys: Vec<u64> = inner.wait_queue.keys().copied().collect();
+            for key in waiter_keys {
+                if let Some(w) = remove_waiter_locked(&mut inner, key) {
+                    w.notify.notify_one();
+                }
+            }
+            (shutdown_txs, senders, bitcode_orphans)
+        };
+
+        for stx in shutdown_txs {
+            let _ = stx.send(());
+        }
+        notify_worker_orphans(
+            orphaned_senders,
+            orphaned_bitcode,
+            "coordinator shutting down",
+        );
     }
 
     pub fn cancel_tenant_queued_waiters(&self, tenant_id: &str) -> usize {
@@ -1557,6 +1883,7 @@ impl CoordinatorState {
             inner
                 .auto_install_history
                 .retain(|(wid, _, _, _), _| wid != &reg.worker_id);
+            let connected_at_unix_secs = current_unix_secs();
             let new_entry = WorkerSessionEntry {
                 worker_id: reg.worker_id.clone(),
                 session_id,
@@ -1584,16 +1911,29 @@ impl CoordinatorState {
                 cas_advertise_url,
                 direct_fetch_hmac_secret,
                 last_heartbeat: Instant::now(),
+                draining: false,
+                connected_at_unix_secs,
+                idle_since_unix_secs: Some(connected_at_unix_secs),
                 tx,
                 shutdown_tx: Some(shutdown_tx),
             };
             let old_entry = inner.workers.insert(reg.worker_id, new_entry);
             let mut senders = Vec::new();
             let mut bitcode_orphans = Vec::new();
+            let mut credits = Vec::new();
             let mut old_shutdown = None;
             if let Some(mut old) = old_entry {
                 old_shutdown = old.shutdown_tx.take();
-                drain_worker_orphans_locked(&mut inner, old, &mut senders, &mut bitcode_orphans);
+                drain_worker_orphans_locked(
+                    &mut inner,
+                    old,
+                    &mut senders,
+                    &mut bitcode_orphans,
+                    &mut credits,
+                );
+            }
+            for (ns, ms) in credits {
+                self.credit_active_compile_ms(&ns, ms);
             }
             wake_eligible_waiters_locked(&mut inner);
             (senders, bitcode_orphans, old_shutdown)
@@ -1830,7 +2170,17 @@ impl CoordinatorState {
                 .retain(|(wid, _, _, _), _| wid != worker_id);
             let mut senders = Vec::new();
             let mut bitcode_orphans = Vec::new();
-            drain_worker_orphans_locked(&mut inner, old, &mut senders, &mut bitcode_orphans);
+            let mut credits = Vec::new();
+            drain_worker_orphans_locked(
+                &mut inner,
+                old,
+                &mut senders,
+                &mut bitcode_orphans,
+                &mut credits,
+            );
+            for (ns, ms) in credits {
+                self.credit_active_compile_ms(&ns, ms);
+            }
             wake_eligible_waiters_locked(&mut inner);
             (senders, bitcode_orphans)
         };
@@ -1892,6 +2242,7 @@ impl CoordinatorState {
             let mut shutdown_txs = Vec::new();
             let mut senders = Vec::new();
             let mut bitcode_orphans = Vec::new();
+            let mut credits = Vec::new();
             for worker_id in &expired_ids {
                 if let Some(mut old) = inner.workers.remove(worker_id) {
                     if let Some(stx) = old.shutdown_tx.take() {
@@ -1902,11 +2253,15 @@ impl CoordinatorState {
                         old,
                         &mut senders,
                         &mut bitcode_orphans,
+                        &mut credits,
                     );
                     inner
                         .auto_install_history
                         .retain(|(wid, _, _, _), _| wid != worker_id);
                 }
+            }
+            for (ns, ms) in credits {
+                self.credit_active_compile_ms(&ns, ms);
             }
             if !expired_ids.is_empty() {
                 wake_eligible_waiters_locked(&mut inner);
@@ -1992,7 +2347,7 @@ impl CoordinatorState {
             })
             .filter(|w| {
                 has_matching_worker = true;
-                worker_active_load(w) < w.max_concurrent_jobs as usize
+                !w.draining && worker_active_load(w) < w.max_concurrent_jobs as usize
             })
             .collect();
 
@@ -2014,7 +2369,7 @@ impl CoordinatorState {
                 let requires_darwin_dsymutil =
                     crate::action_key::request_requires_darwin_dsymutil(req);
                 for w in workers.values() {
-                    if !w.auto_install_toolchains || !worker_matches_access(w, access) {
+                    if w.draining || !w.auto_install_toolchains || !worker_matches_access(w, access) {
                         continue;
                     }
                     if requires_tree_bundles && !w.supports_tree_bundles {
@@ -2248,6 +2603,7 @@ impl CoordinatorState {
                 None,
             );
         worker.active_jobs.insert(job_id.clone());
+        mark_worker_busy_locked(worker);
         let worker_id = worker.worker_id.clone();
         let speed_score = effective_worker_speed(worker.last_speed_score);
         let session_id = worker.session_id;
@@ -2335,7 +2691,7 @@ impl CoordinatorState {
             })
             .filter(|w| {
                 has_matching_worker = true;
-                worker_active_load(w) < w.max_concurrent_jobs as usize
+                !w.draining && worker_active_load(w) < w.max_concurrent_jobs as usize
             })
             .collect();
 
@@ -2417,6 +2773,7 @@ impl CoordinatorState {
             .clone()
             .expect("chosen worker matched worker_supports_c_job");
         worker.active_jobs.insert(job_id.clone());
+        mark_worker_busy_locked(worker);
         let worker_id = worker.worker_id.clone();
         let session_id = worker.session_id;
         let owner_token_id = worker.owner_token_id.clone();
@@ -2492,7 +2849,8 @@ impl CoordinatorState {
             .workers
             .values()
             .filter(|w| {
-                worker_matches_access(w, access)
+                !w.draining
+                    && worker_matches_access(w, access)
                     && matches_requirements(
                         w,
                         req,
@@ -2538,6 +2896,7 @@ impl CoordinatorState {
             let (event_tx, event_rx) = mpsc::unbounded_channel();
             let worker = inner.workers.get_mut(&wid).expect("chosen worker exists");
             worker.active_jobs.insert(job_id.clone());
+            mark_worker_busy_locked(worker);
             let worker_id = worker.worker_id.clone();
             let session_id = worker.session_id;
             let owner_token_id = worker.owner_token_id.clone();
@@ -2630,7 +2989,8 @@ impl CoordinatorState {
             .workers
             .values()
             .filter(|w| {
-                worker_matches_access(w, access)
+                !w.draining
+                    && worker_matches_access(w, access)
                     && exclude_worker_id.is_none_or(|ex| w.worker_id != ex)
                     && matches_requirements(
                         w,
@@ -2676,6 +3036,7 @@ impl CoordinatorState {
             let (event_tx, event_rx) = mpsc::unbounded_channel();
             let worker = inner.workers.get_mut(&wid).expect("chosen worker exists");
             worker.active_jobs.insert(job_id.clone());
+            mark_worker_busy_locked(worker);
             let worker_id = worker.worker_id.clone();
             let session_id = worker.session_id;
             let owner_token_id = worker.owner_token_id.clone();
@@ -2764,7 +3125,8 @@ impl CoordinatorState {
             .workers
             .values()
             .filter(|w| {
-                worker_matches_access(w, access)
+                !w.draining
+                    && worker_matches_access(w, access)
                     && worker_matches_spec(
                         w,
                         &req.rustc_release,
@@ -2789,7 +3151,8 @@ impl CoordinatorState {
                     && w.max_concurrent_jobs > 0
                     && worker_active_load(w) < w.max_concurrent_jobs as usize
                     && inner.workers.values().any(|other| {
-                        other.worker_id != w.worker_id
+                        !other.draining
+                            && other.worker_id != w.worker_id
                             && worker_matches_access(other, access)
                             && other.cpu_cores > 0
                             && other.max_concurrent_jobs > 0
@@ -2841,6 +3204,7 @@ impl CoordinatorState {
                 Some(target_arch),
             );
         worker.active_jobs.insert(job_id.clone());
+        mark_worker_busy_locked(worker);
         let worker_id = worker.worker_id.clone();
         let speed_score = effective_worker_speed(worker.last_speed_score);
         let session_id = worker.session_id;
@@ -3031,7 +3395,8 @@ impl CoordinatorState {
             .workers
             .values()
             .filter(|w| {
-                worker_matches_access(w, access)
+                !w.draining
+                    && worker_matches_access(w, access)
                     && w.worker_id != shard0_worker_id
                     && exclude_worker_id != Some(w.worker_id.as_str())
                     && worker_matches_bitcode_cgu(w, commit_hash, llvm_version, target_arch)
@@ -3046,6 +3411,7 @@ impl CoordinatorState {
         let (done_tx, done_rx) = oneshot::channel();
         let worker = inner.workers.get_mut(&chosen_id).expect("chosen worker exists");
         worker.active_bitcode_tasks.insert(task_id.clone());
+        mark_worker_busy_locked(worker);
         let worker_id = worker.worker_id.clone();
         let session_id = worker.session_id;
         let owner_token_id = worker.owner_token_id.clone();
@@ -3082,13 +3448,18 @@ impl CoordinatorState {
                 return;
             }
             let task = inner.bitcode_tasks.remove(&done.task_id).expect("checked above");
-            dec_tenant_active(&mut inner, &task.namespace, 1);
+            if let Some((ns, elapsed_ms)) = dec_tenant_active(&mut inner, &task.namespace, 1) {
+                self.credit_active_compile_ms(&ns, elapsed_ms);
+            }
+            let now_secs = current_unix_secs();
             if let Some(worker) = inner.workers.get_mut(&task.worker_id)
                 && worker.session_id == task.session_id
             {
                 worker.active_bitcode_tasks.remove(&done.task_id);
+                refresh_worker_idle_locked(worker, now_secs);
                 worker.last_heartbeat = Instant::now();
             }
+            inner.last_cluster_activity_unix_secs = now_secs;
             wake_eligible_waiters_locked(&mut inner);
             task.done_tx
         };
@@ -3101,15 +3472,20 @@ impl CoordinatorState {
             let Some(task) = inner.bitcode_tasks.remove(task_id) else {
                 return;
             };
-            dec_tenant_active(&mut inner, &task.namespace, 1);
+            if let Some((ns, elapsed_ms)) = dec_tenant_active(&mut inner, &task.namespace, 1) {
+                self.credit_active_compile_ms(&ns, elapsed_ms);
+            }
+            let now_secs = current_unix_secs();
             let tx = if let Some(worker) = inner.workers.get_mut(&task.worker_id)
                 && worker.session_id == task.session_id
             {
                 worker.active_bitcode_tasks.remove(task_id);
+                refresh_worker_idle_locked(worker, now_secs);
                 Some(worker.tx.clone())
             } else {
                 None
             };
+            inner.last_cluster_activity_unix_secs = now_secs;
             wake_eligible_waiters_locked(&mut inner);
             tx
         };
@@ -3138,16 +3514,25 @@ impl CoordinatorState {
                 .collect();
             let had_tasks = !task_ids.is_empty();
             let mut targets = Vec::new();
+            let now_secs = current_unix_secs();
             for task_id in task_ids {
                 if let Some(task) = inner.bitcode_tasks.remove(&task_id) {
-                    dec_tenant_active(&mut inner, &task.namespace, 1);
+                    if let Some((ns, elapsed_ms)) =
+                        dec_tenant_active(&mut inner, &task.namespace, 1)
+                    {
+                        self.credit_active_compile_ms(&ns, elapsed_ms);
+                    }
                     if let Some(worker) = inner.workers.get_mut(&task.worker_id)
                         && worker.session_id == task.session_id
                     {
                         worker.active_bitcode_tasks.remove(&task_id);
+                        refresh_worker_idle_locked(worker, now_secs);
                         targets.push((task_id, worker.tx.clone()));
                     }
                 }
+            }
+            if had_tasks {
+                inner.last_cluster_activity_unix_secs = now_secs;
             }
             if removed_parent || had_tasks {
                 wake_eligible_waiters_locked(&mut inner);
@@ -3217,14 +3602,21 @@ impl CoordinatorState {
                 return;
             }
             let job = inner.in_flight_jobs.remove(job_id).expect("checked above");
-            dec_tenant_active(&mut inner, &job.namespace, job.reserved_slots);
+            if let Some((ns, elapsed_ms)) =
+                dec_tenant_active(&mut inner, &job.namespace, job.reserved_slots)
+            {
+                self.credit_active_compile_ms(&ns, elapsed_ms);
+            }
+            let now_secs = current_unix_secs();
             if let Some(worker) = inner.workers.get_mut(&job.worker_id)
                 && worker.session_id == job.session_id
             {
                 worker.active_jobs.remove(job_id);
                 worker.reserved_extra_slots.remove(job_id);
+                refresh_worker_idle_locked(worker, now_secs);
                 worker.last_heartbeat = Instant::now();
             }
+            inner.last_cluster_activity_unix_secs = now_secs;
             wake_eligible_waiters_locked(&mut inner);
             job.event_tx
         };
@@ -3241,16 +3633,23 @@ impl CoordinatorState {
             let Some(job) = inner.in_flight_jobs.remove(job_id) else {
                 return;
             };
-            dec_tenant_active(&mut inner, &job.namespace, job.reserved_slots);
+            if let Some((ns, elapsed_ms)) =
+                dec_tenant_active(&mut inner, &job.namespace, job.reserved_slots)
+            {
+                self.credit_active_compile_ms(&ns, elapsed_ms);
+            }
+            let now_secs = current_unix_secs();
             let tx = if let Some(worker) = inner.workers.get_mut(&job.worker_id)
                 && worker.session_id == job.session_id
             {
                 worker.active_jobs.remove(job_id);
                 worker.reserved_extra_slots.remove(job_id);
+                refresh_worker_idle_locked(worker, now_secs);
                 Some(worker.tx.clone())
             } else {
                 None
             };
+            inner.last_cluster_activity_unix_secs = now_secs;
             wake_eligible_waiters_locked(&mut inner);
             tx
         };
@@ -3288,6 +3687,9 @@ impl CoordinatorState {
             let mut total_active_jobs = 0u32;
 
             for w in inner.workers.values() {
+                if w.draining {
+                    continue;
+                }
                 if require_sandboxed && w.sandbox_mode != SANDBOX_MODE_LINUX_NS {
                     continue;
                 }
@@ -3340,6 +3742,11 @@ impl CoordinatorState {
             action_cache_hits: self.cache_hits(),
             action_cache_misses: self.cache_misses(),
             supports_crates_io_fetch: self.crates_io_fetcher.is_some(),
+            advertised_burst_cores: effective_advertised_burst_cores(
+                self.config.advertised_burst_cores,
+                cluster_cores,
+                None,
+            ),
         })
     }
 
@@ -3478,7 +3885,7 @@ impl CoordinatorState {
                     let inner = self.inner.lock().expect("coordinator state mutex poisoned");
                     let mut map: BTreeMap<GroupKey, GroupAcc> = BTreeMap::new();
                     for w in inner.workers.values() {
-                        if !worker_matches_access(w, &access) {
+                        if w.draining || !worker_matches_access(w, &access) {
                             continue;
                         }
                         let mut canonical_toolchains: Vec<CanonicalToolchainKey> = w
@@ -3670,9 +4077,81 @@ impl CoordinatorState {
                     action_cache_hits,
                     action_cache_misses,
                     supports_crates_io_fetch: self.crates_io_fetcher.is_some(),
+                    advertised_burst_cores: effective_advertised_burst_cores(
+                        self.config.advertised_burst_cores,
+                        cluster_cores,
+                        slot_cap,
+                    ),
                 })
             }
         }
+    }
+
+    pub fn list_workers_admin(&self) -> AdminWorkersSnapshot {
+        let inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        let mut workers = Vec::with_capacity(inner.workers.len());
+        let mut ready_occupied_slots = 0u64;
+        for w in inner.workers.values() {
+            let occupied = worker_active_load(w);
+            if !w.draining {
+                ready_occupied_slots = ready_occupied_slots.saturating_add(occupied as u64);
+            }
+            workers.push(AdminWorkerSnapshot {
+                worker_id: w.worker_id.clone(),
+                pool: w.tenant_pool.clone(),
+                cpu_cores: w.cpu_cores,
+                max_concurrent_jobs: w.max_concurrent_jobs,
+                active_jobs: u32::try_from(w.active_jobs.len()).unwrap_or(u32::MAX),
+                active_bitcode_tasks: u32::try_from(w.active_bitcode_tasks.len())
+                    .unwrap_or(u32::MAX),
+                occupied_slots: u32::try_from(occupied).unwrap_or(u32::MAX),
+                draining: w.draining,
+                connected_at_unix_secs: w.connected_at_unix_secs,
+                idle_since_unix_secs: w.idle_since_unix_secs.unwrap_or(0),
+            });
+        }
+        workers.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
+        AdminWorkersSnapshot {
+            workers,
+            wait_queue_depth: inner.wait_queue.len() as u64,
+            dispatchable_wait_queue_depth: compute_dispatchable_wait_queue_depth_locked(&inner)
+                as u64,
+            ready_occupied_slots,
+        }
+    }
+
+    pub fn drain_worker(&self, worker_id: &str) -> DrainWorkerOutcome {
+        let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        let Some(worker) = inner.workers.get_mut(worker_id) else {
+            return DrainWorkerOutcome {
+                found: false,
+                draining: false,
+                active_jobs: 0,
+                active_bitcode_tasks: 0,
+                worker_tx: None,
+            };
+        };
+        worker.draining = true;
+        DrainWorkerOutcome {
+            found: true,
+            draining: true,
+            active_jobs: u32::try_from(worker.active_jobs.len()).unwrap_or(u32::MAX),
+            active_bitcode_tasks: u32::try_from(worker.active_bitcode_tasks.len())
+                .unwrap_or(u32::MAX),
+            worker_tx: Some(worker.tx.clone()),
+        }
+    }
+
+    pub fn mark_worker_draining(&self, worker_id: &str, session_id: u64) -> bool {
+        let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        let Some(worker) = inner.workers.get_mut(worker_id) else {
+            return false;
+        };
+        if worker.session_id != session_id {
+            return false;
+        }
+        worker.draining = true;
+        true
     }
 
     pub fn renew_session_lease(&self, session_id: &str, now: Instant) -> Result<u64, &'static str> {
@@ -3721,7 +4200,7 @@ impl CoordinatorState {
                     release_session_digests_locked(
                         &mut leases,
                         &key.0,
-                        removed.digests,
+                        removed,
                         &mut freed_guards,
                     );
                 }
@@ -3750,6 +4229,7 @@ impl CoordinatorState {
                         ActiveSessionLease {
                             expires_at,
                             digests: HashSet::new(),
+                            s3_digests: HashSet::new(),
                         },
                     );
                     Ok(ttl_secs)
@@ -3781,7 +4261,7 @@ impl CoordinatorState {
                 release_session_digests_locked(
                     &mut leases,
                     namespace,
-                    removed.digests,
+                    removed,
                     &mut freed_guards,
                 );
                 true
@@ -3820,7 +4300,7 @@ impl CoordinatorState {
                     release_session_digests_locked(
                         &mut leases,
                         &key.0,
-                        removed.digests,
+                        removed,
                         &mut freed_guards,
                     );
                 }
@@ -3855,7 +4335,7 @@ impl CoordinatorState {
                     release_session_digests_locked(
                         &mut leases,
                         &key.0,
-                        removed.digests,
+                        removed,
                         &mut freed_guards,
                     );
                 }
@@ -3892,7 +4372,7 @@ impl CoordinatorState {
         let cas_max_bytes = self.cas.max_bytes();
         let max_pin_bytes = ((cas_max_bytes as f64) * self.config.session_lease_max_fraction)
             .clamp(0.0, cas_max_bytes as f64) as u64;
-        if max_pin_bytes == 0 {
+        if max_pin_bytes == 0 && self.s3_cas.is_none() {
             return;
         }
 
@@ -3926,11 +4406,13 @@ impl CoordinatorState {
                 if leases
                     .sessions
                     .get(&key)
-                    .is_some_and(|l| l.digests.contains(&d))
+                    .is_some_and(|l| l.digests.contains(&d) || l.s3_digests.contains(&d))
                 {
                     continue;
                 }
-                if let Some(existing_size) = leases.pinned_blobs.get(&d).map(|b| b.size_bytes) {
+                if max_pin_bytes > 0
+                    && let Some(existing_size) = leases.pinned_blobs.get(&d).map(|b| b.size_bytes)
+                {
                     if ns_allows_pin_locked(leases, namespace, &d, existing_size, max_ns_pin_bytes)
                     {
                         leases
@@ -3965,11 +4447,41 @@ impl CoordinatorState {
 
         let mut unused_guards: Vec<crate::cas::PinGuard> = Vec::new();
         for d in need_pin {
-            let Ok((guard, size_bytes)) = self
-                .cas
-                .pin_with_size(&crate::cas::CasBlobKey::new(&d, false), CAS_PIN_GRACE)
-            else {
-                continue;
+            let pin_attempt = if max_pin_bytes == 0 {
+                Err(CasError::NotFound(d.clone()))
+            } else {
+                self.cas
+                    .pin_with_size(&CasBlobKey::new(&d, false), CAS_PIN_GRACE)
+            };
+            let (guard, size_bytes) = match pin_attempt {
+                Ok(pair) => pair,
+                Err(CasError::NotFound(_)) => {
+                    if self.s3_cas.as_ref().is_some_and(|s3| s3.contains(&d)) {
+                        let check_now = Instant::now();
+                        let should_break = {
+                            let mut leases_guard = self
+                                .session_leases
+                                .lock()
+                                .expect("session leases mutex poisoned");
+                            let leases = &mut *leases_guard;
+                            if let Some(lease) = leases.sessions.get_mut(&key)
+                                && lease.expires_at > check_now
+                            {
+                                if lease.s3_digests.insert(d.clone()) {
+                                    *leases.s3_pinned_digests.entry(d).or_insert(0) += 1;
+                                }
+                                false
+                            } else {
+                                true
+                            }
+                        };
+                        if should_break {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                Err(_) => continue,
             };
             let check_now = Instant::now();
             let should_break = {
@@ -4066,6 +4578,16 @@ impl CoordinatorState {
                                 },
                                 !ns_ok,
                             );
+                            if self.s3_cas.as_ref().is_some_and(|s3| s3.contains(&d))
+                                && leases
+                                    .sessions
+                                    .get_mut(&key)
+                                    .expect("checked above")
+                                    .s3_digests
+                                    .insert(d.clone())
+                            {
+                                *leases.s3_pinned_digests.entry(d).or_insert(0) += 1;
+                            }
                         }
                     }
                     false
@@ -4202,7 +4724,10 @@ impl CoordinatorState {
                 if vis.namespace_stats(namespace).1 <= max_private_cas_bytes {
                     return evicted_count;
                 }
-                if skip_digests.contains(&digest.as_str()) || self.cas.is_pinned(&digest) {
+                if skip_digests.contains(&digest.as_str())
+                    || self.cas.is_pinned(&digest)
+                    || self.is_session_s3_pinned(&digest)
+                {
                     skipped_in_page += 1;
                     continue;
                 }
@@ -4269,24 +4794,66 @@ impl CoordinatorState {
     pub fn metrics_snapshot(&self) -> CoordinatorMetricsSnapshot {
         let (
             workers_connected,
+            workers_draining,
             cluster_cores,
             active_jobs,
             wait_queue_depth,
+            cluster_idle_seconds,
+            pool_workers,
+            pool_wait_queue_depth,
             tenant_active_jobs,
             tenant_queued_jobs,
         ) = {
             let inner = self.inner.lock().expect("coordinator state mutex poisoned");
+            let workers_draining = inner.workers.values().filter(|w| w.draining).count();
             let cluster_cores = inner
                 .workers
                 .values()
+                .filter(|w| !w.draining)
                 .map(|w| w.max_concurrent_jobs)
                 .fold(0u32, u32::saturating_add);
             let active_jobs = inner.in_flight_jobs.len() + inner.bitcode_tasks.len();
+            let cluster_idle_seconds = if !inner.in_flight_jobs.is_empty()
+                || !inner.bitcode_tasks.is_empty()
+                || !inner.wait_queue.is_empty()
+            {
+                0
+            } else {
+                current_unix_secs().saturating_sub(
+                    inner
+                        .last_cluster_activity_unix_secs
+                        .max(self.started_at_unix_secs),
+                )
+            };
+            let mut pool_workers: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+            for w in inner.workers.values() {
+                let entry = pool_workers.entry(w.tenant_pool.clone()).or_default();
+                if w.draining {
+                    entry.1 += 1;
+                } else {
+                    entry.0 += 1;
+                }
+            }
+            let mut pool_wait_queue_depth: BTreeMap<String, usize> = BTreeMap::new();
+            for waiter in inner.wait_queue.values() {
+                let pool = waiter
+                    .access
+                    .allowed_pools
+                    .as_deref()
+                    .and_then(|p| p.first())
+                    .map(String::as_str)
+                    .unwrap_or(crate::config::DEFAULT_TENANT_POOL);
+                *pool_wait_queue_depth.entry(pool.to_string()).or_insert(0) += 1;
+            }
             (
                 inner.workers.len(),
+                workers_draining,
                 cluster_cores,
                 active_jobs,
                 inner.wait_queue.len(),
+                cluster_idle_seconds,
+                pool_workers,
+                pool_wait_queue_depth,
                 inner.tenant_active_jobs.clone(),
                 inner.tenant_queued_waiters.clone(),
             )
@@ -4318,14 +4885,21 @@ impl CoordinatorState {
 
         let tenant_usage_totals = self.usage.snapshot_all_totals();
         let prewarm_queue_counts = self.prewarm_queue.snapshot_counts();
+        let (s3_cas_blobs, s3_cas_bytes) = self.s3_cas.as_ref().map_or((0, 0), |s| s.stats());
 
         CoordinatorMetricsSnapshot {
             workers_connected,
+            workers_draining,
             cluster_cores,
             active_jobs,
             wait_queue_depth,
+            cluster_idle_seconds,
+            pool_workers,
+            pool_wait_queue_depth,
             cas_bytes: cas_stats.total_bytes,
             cas_blobs: cas_stats.blob_count,
+            s3_cas_blobs,
+            s3_cas_bytes,
             tenant_active_jobs,
             tenant_queued_jobs,
             tenant_private_cas_bytes,
@@ -4333,6 +4907,167 @@ impl CoordinatorState {
             tenant_usage_totals,
             prewarm_queue_counts,
         }
+    }
+
+    pub fn is_session_s3_pinned(&self, digest: &str) -> bool {
+        self.session_leases
+            .lock()
+            .expect("session leases mutex poisoned")
+            .s3_pinned_digests
+            .contains_key(digest)
+    }
+
+    pub fn pin_or_verify_blob_any_tier(
+        &self,
+        digest: &str,
+        grace: Duration,
+    ) -> Result<(Option<PinGuard>, u64), CasError> {
+        match self
+            .cas
+            .pin_with_size(&CasBlobKey::new(digest, false), grace)
+        {
+            Ok((pin, size)) => Ok((Some(pin), size)),
+            Err(CasError::NotFound(_)) => {
+                if let Some(meta) = self.s3_cas.as_ref().and_then(|s3| s3.get_meta(digest)) {
+                    Ok((None, meta.raw_size_bytes))
+                } else {
+                    Err(CasError::NotFound(digest.to_string()))
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn record_pending_presigned_upload(
+        &self,
+        caller_key: &str,
+        digest: &str,
+        raw_size_bytes: u64,
+        ttl: Duration,
+    ) -> bool {
+        let now = Instant::now();
+        let expires_at = now + ttl;
+        let mut pending = self
+            .pending_presigned_uploads
+            .lock()
+            .expect("pending_presigned_uploads mutex poisoned");
+        if pending.len() >= PENDING_PRESIGNED_PRUNE_THRESHOLD {
+            pending.retain(|_, v| v.expires_at > now);
+        }
+        let key = (caller_key.to_string(), digest.to_string());
+        if pending.len() >= PENDING_PRESIGNED_MAX_ENTRIES && !pending.contains_key(&key) {
+            return false;
+        }
+        pending.insert(
+            key,
+            PendingPresignedUpload {
+                raw_size_bytes,
+                expires_at,
+            },
+        );
+        true
+    }
+
+    pub fn take_pending_presigned_upload(&self, caller_key: &str, digest: &str) -> Option<u64> {
+        let now = Instant::now();
+        let mut pending = self
+            .pending_presigned_uploads
+            .lock()
+            .expect("pending_presigned_uploads mutex poisoned");
+        let entry = pending.remove(&(caller_key.to_string(), digest.to_string()))?;
+        (entry.expires_at > now).then_some(entry.raw_size_bytes)
+    }
+
+    pub fn enqueue_s3_spill(&self, digest: String, raw_size_bytes: u64) {
+        let Some(ref s3) = self.s3_cas else {
+            return;
+        };
+        if raw_size_bytes < s3.tier_threshold_bytes() || s3.contains(&digest) {
+            return;
+        }
+        {
+            let mut inflight = self
+                .s3_spill_inflight
+                .lock()
+                .expect("s3_spill_inflight mutex poisoned");
+            if !inflight.insert(digest.clone()) {
+                return;
+            }
+        }
+        let tx = {
+            let mut tx_guard = self.s3_spill_tx.lock().expect("s3_spill_tx mutex poisoned");
+            if tx_guard.as_ref().is_some_and(|tx| tx.is_closed()) {
+                *tx_guard = None;
+            }
+            if let Some(ref existing) = *tx_guard {
+                Some(existing.clone())
+            } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let (tx, rx) = mpsc::channel::<(String, u64)>(S3_SPILL_CHANNEL_CAPACITY);
+                let cas = Arc::clone(&self.cas);
+                let s3 = Arc::clone(s3);
+                let inflight = Arc::clone(&self.s3_spill_inflight);
+                handle.spawn(run_s3_spill_dispatcher(rx, cas, s3, inflight));
+                *tx_guard = Some(tx.clone());
+                Some(tx)
+            } else {
+                None
+            }
+        };
+        let Some(tx) = tx else {
+            self.s3_spill_inflight
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&digest);
+            return;
+        };
+        if tx.try_send((digest.clone(), raw_size_bytes)).is_err() {
+            self.s3_spill_inflight
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&digest);
+        }
+    }
+}
+
+fn compute_dispatchable_wait_queue_depth_locked(inner: &RegistryInner) -> usize {
+    let mut queued_by_ns: HashMap<&str, (usize, Option<u32>)> = HashMap::new();
+    for waiter in inner.wait_queue.values() {
+        let entry = queued_by_ns
+            .entry(waiter.access.namespace.as_str())
+            .or_insert((0, waiter.access.max_concurrent_jobs));
+        entry.0 += 1;
+        entry.1 = match (entry.1, waiter.access.max_concurrent_jobs) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+    }
+    let mut dispatchable = 0usize;
+    for (ns, (queued, cap_opt)) in queued_by_ns {
+        let add = match cap_opt {
+            Some(cap) => {
+                let active = inner.tenant_active_jobs.get(ns).copied().unwrap_or(0);
+                let remaining = (cap as usize).saturating_sub(active);
+                queued.min(remaining)
+            }
+            None => queued,
+        };
+        dispatchable = dispatchable.saturating_add(add);
+    }
+    dispatchable
+}
+
+fn effective_advertised_burst_cores(
+    configured: u32,
+    cluster_cores: u32,
+    slot_cap: Option<u32>,
+) -> u32 {
+    if configured == 0 || cluster_cores == 0 {
+        return 0;
+    }
+    match slot_cap {
+        Some(cap) => configured.min(cap),
+        None => configured,
     }
 }
 
@@ -4411,10 +5146,18 @@ fn maybe_warn_session_pin_cap(
 fn release_session_digests_locked(
     leases: &mut SessionLeaseInner,
     namespace: &str,
-    digests: HashSet<String>,
+    removed: ActiveSessionLease,
     freed_guards: &mut Vec<PinnedSessionBlob>,
 ) {
-    for digest in digests {
+    for digest in removed.s3_digests {
+        if let Some(ref_count) = leases.s3_pinned_digests.get_mut(&digest) {
+            *ref_count = ref_count.saturating_sub(1);
+            if *ref_count == 0 {
+                leases.s3_pinned_digests.remove(&digest);
+            }
+        }
+    }
+    for digest in removed.digests {
         if let Some(ns_map) = leases.ns_pinned_blobs.get_mut(namespace)
             && let Some((size_bytes, ns_ref)) = ns_map.get_mut(&digest)
         {
@@ -4558,6 +5301,9 @@ fn free_worker_slot_counts(
     workers
         .iter()
         .filter_map(|(id, w)| {
+            if w.draining {
+                return None;
+            }
             let free = (w.max_concurrent_jobs as usize).saturating_sub(worker_active_load(w));
             (free > 0).then(|| (id.clone(), free))
         })
@@ -4787,14 +5533,20 @@ fn drain_worker_orphans_locked(
     old: WorkerSessionEntry,
     job_senders: &mut Vec<mpsc::UnboundedSender<JobEvent>>,
     bitcode_orphans: &mut Vec<OrphanedBitcodeTask>,
+    credits: &mut Vec<(String, u64)>,
 ) {
+    if !old.active_jobs.is_empty() || !old.active_bitcode_tasks.is_empty() {
+        inner.last_cluster_activity_unix_secs = current_unix_secs();
+    }
     let session_id = old.session_id;
     for job_id in old.active_jobs {
         if let Some(existing) = inner.in_flight_jobs.get(&job_id)
             && existing.session_id == session_id
             && let Some(job) = inner.in_flight_jobs.remove(&job_id)
         {
-            dec_tenant_active(inner, &job.namespace, job.reserved_slots);
+            if let Some(credit) = dec_tenant_active(inner, &job.namespace, job.reserved_slots) {
+                credits.push(credit);
+            }
             job_senders.push(job.event_tx);
         }
     }
@@ -4803,7 +5555,9 @@ fn drain_worker_orphans_locked(
             && existing.session_id == session_id
             && let Some(task) = inner.bitcode_tasks.remove(&task_id)
         {
-            dec_tenant_active(inner, &task.namespace, 1);
+            if let Some(credit) = dec_tenant_active(inner, &task.namespace, 1) {
+                credits.push(credit);
+            }
             bitcode_orphans.push(OrphanedBitcodeTask {
                 task_id,
                 parent_job_id: task.parent_job_id,
@@ -5155,7 +5909,7 @@ fn release_job_slots_locked(
             }
         }
     }
-    dec_tenant_active(inner, &ns, actual);
+    let _ = dec_tenant_active(inner, &ns, actual);
     wake_eligible_waiters_locked(inner);
     actual
 }
@@ -5164,19 +5918,31 @@ fn inc_tenant_active(inner: &mut RegistryInner, ns: &str, delta: usize) {
     if ns.is_empty() || delta == 0 {
         return;
     }
-    *inner.tenant_active_jobs.entry(ns.to_string()).or_insert(0) += delta;
+    let entry = inner.tenant_active_jobs.entry(ns.to_string()).or_insert(0);
+    let prev = *entry;
+    *entry += delta;
+    if prev == 0 {
+        inner
+            .tenant_active_since
+            .insert(ns.to_string(), Instant::now());
+    }
 }
 
-fn dec_tenant_active(inner: &mut RegistryInner, ns: &str, delta: usize) {
+fn dec_tenant_active(inner: &mut RegistryInner, ns: &str, delta: usize) -> Option<(String, u64)> {
     if ns.is_empty() || delta == 0 {
-        return;
+        return None;
     }
     if let Some(count) = inner.tenant_active_jobs.get_mut(ns) {
         *count = count.saturating_sub(delta);
         if *count == 0 {
             inner.tenant_active_jobs.remove(ns);
+            if let Some(started) = inner.tenant_active_since.remove(ns) {
+                let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                return Some((ns.to_string(), elapsed_ms));
+            }
         }
     }
+    None
 }
 
 #[derive(Clone, Copy)]
@@ -7088,6 +7854,9 @@ mod tests {
                 supports_darwin_dsymutil: false,
                 supports_darwin_llvm_ar: false,
                 last_heartbeat: Instant::now(),
+                draining: false,
+                connected_at_unix_secs: 0,
+                idle_since_unix_secs: Some(0),
                 tx,
                 shutdown_tx: Some(sd_tx),
             }
@@ -7454,6 +8223,8 @@ mod tests {
                 max_concurrent_jobs: 16,
                 max_private_cas_bytes: 1024,
                 max_session_pin_bytes: 512,
+                max_active_compile_ms: None,
+                trial_expires_at_unix_secs: None,
             },
             suspended: false,
         };
@@ -7836,6 +8607,8 @@ mod tests {
                 max_concurrent_jobs: 4,
                 max_private_cas_bytes: 1024,
                 max_session_pin_bytes: 512,
+                max_active_compile_ms: None,
+                trial_expires_at_unix_secs: None,
             },
             suspended: false,
         };
@@ -8768,6 +9541,8 @@ mod tests {
                         max_concurrent_jobs: 16,
                         max_private_cas_bytes: 123_456,
                         max_session_pin_bytes: 32_768,
+                        max_active_compile_ms: None,
+                        trial_expires_at_unix_secs: None,
                     },
                 )
                 .unwrap();
@@ -9119,6 +9894,8 @@ mod tests {
                 max_concurrent_jobs: 16,
                 max_private_cas_bytes: 1024,
                 max_session_pin_bytes: 512,
+                max_active_compile_ms: None,
+                trial_expires_at_unix_secs: None,
             },
             suspended: false,
         };
@@ -9226,6 +10003,8 @@ mod tests {
                 max_concurrent_jobs: 16,
                 max_private_cas_bytes: 1024,
                 max_session_pin_bytes: 512,
+                max_active_compile_ms: None,
+                trial_expires_at_unix_secs: None,
             },
             suspended: false,
         };
@@ -9846,6 +10625,8 @@ mod tests {
                 max_concurrent_jobs: 16,
                 max_private_cas_bytes: 1024,
                 max_session_pin_bytes: 512,
+                max_active_compile_ms: None,
+                trial_expires_at_unix_secs: None,
             },
             suspended: false,
         };
@@ -10280,6 +11061,8 @@ mod tests {
                 max_concurrent_jobs: 2,
                 max_private_cas_bytes: 1024 * 1024,
                 max_session_pin_bytes: 1024 * 1024,
+                max_active_compile_ms: None,
+                trial_expires_at_unix_secs: None,
             },
             suspended: false,
         };
@@ -10610,5 +11393,1055 @@ mod tests {
         assert!(flags.contains(&(false, false)));
         assert!(flags.contains(&(true, false)));
         assert!(flags.contains(&(false, true)));
+    }
+
+    #[tokio::test]
+    async fn drain_worker_excludes_all_dispatch_paths_and_preserves_waiters_and_slot_grants() {
+        let (_dir, state) = test_state();
+
+        let commit = "abcdef1234567890".to_string();
+        let llvm_ver = "21.1".to_string();
+        let tc = ToolchainInfo {
+            rustc_release: "1.99.0-nightly".to_string(),
+            commit_hash: commit.clone(),
+            commit_date: "2026-11-03".to_string(),
+            host_triple: "aarch64-apple-darwin".to_string(),
+            llvm_version: llvm_ver.clone(),
+            target_triples: vec!["aarch64-apple-darwin".to_string()],
+            cgu_sharding_supported: true,
+            supports_sysroot_lld_linking: false,
+            bitcode_sharding_supported: true,
+            llvm_targets: vec!["aarch64".to_string()],
+            parallel_frontend_supported: true,
+            cranelift_supported: false,
+            supports_darwin_lld_linking: false,
+        };
+        let clang = ClangToolchainInfo {
+            clang_version: "19.1.7".to_string(),
+            version_banner: "clang 19.1.7".to_string(),
+            supported_targets: vec!["aarch64-apple-darwin".to_string()],
+            supported_languages: vec!["c".to_string()],
+        };
+
+        let reg = |id: &str, auto_install: bool| {
+            let sid = state.alloc_session_id();
+            let (tx, _rx) = mpsc::channel(16);
+            let (sd_tx, _sd_rx) = oneshot::channel();
+            state.register_worker(
+                sid,
+                WorkerRegister {
+                    worker_id: id.to_string(),
+                    cpu_cores: 4,
+                    max_concurrent_jobs: 4,
+                    toolchains: vec![tc.clone()],
+                    clang: Some(clang.clone()),
+                    auto_install_toolchains: auto_install,
+                    speed_score: 5.0,
+                    ..Default::default()
+                },
+                tx,
+                sd_tx,
+            );
+            sid
+        };
+
+        // 1. Unknown worker drain returns found: false; stale session_id mark_worker_draining returns false.
+        let missing = state.drain_worker("w-missing");
+        assert!(!missing.found);
+        assert!(!missing.draining);
+        assert!(missing.worker_tx.is_none());
+
+        let s1 = reg("w-1", true);
+        let s2 = reg("w-2", false);
+        assert!(!state.mark_worker_draining("w-1", s1 + 999));
+
+        // 2. Start a job on w-1 and a bitcode parent/task on w-1 -> w-2 before draining w-2.
+        let mut req = sharding_request();
+        req.estimated_duration_ms = 100;
+        req.parallel_frontend_threads = 2;
+        let access = state.dispatch_access_for_principal(&AuthPrincipal::Legacy);
+
+        let running_job = match state.try_assign_job_for_waiter_with_access(
+            &req,
+            Some("w-2"),
+            None,
+            true,
+            &access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned on w-1, got {other:?}"),
+        };
+        assert_eq!(running_job.worker_id, "w-1");
+
+        // Drain w-1: idempotent, reports active_jobs = 1, excludes w-1 from free_worker_slot_counts & cluster_status.
+        let d1 = state.drain_worker("w-1");
+        assert!(d1.found);
+        assert!(d1.draining);
+        assert_eq!(d1.active_jobs, 1);
+        assert!(d1.worker_tx.is_some());
+        let d1_again = state.drain_worker("w-1");
+        assert!(d1_again.found && d1_again.draining);
+
+        {
+            let inner = state.inner.lock().unwrap();
+            let free = free_worker_slot_counts(&inner.workers);
+            assert!(!free.contains_key("w-1"));
+            assert!(free.contains_key("w-2"));
+        }
+        let status = state.cluster_status(None).unwrap();
+        assert_eq!(status.workers.len(), 1);
+        assert_eq!(status.workers[0].worker_id, "w-2");
+
+        // Already-running job on draining w-1 still receives grant_extra_job_slots.
+        let (granted, grant_tx) = state.grant_extra_job_slots(s1, &running_job.job_id, 1);
+        assert_eq!(granted, 1);
+        assert!(grant_tx.is_some());
+
+        // Sharded & client-shards & bitcode shard0 require non-draining workers:
+        // With w-1 draining and w-2 ready, sharded has <2 ready workers -> None;
+        // client_shards excluding w-2 -> None; bitcode shard0 has no ready secondary worker -> None.
+        assert!(
+            state
+                .try_assign_sharded_job_with_access(&req, None, &access)
+                .is_none()
+        );
+        assert!(
+            state
+                .try_assign_client_shards_with_access(&req, Some("w-2"), 2, None, &access)
+                .is_none()
+        );
+        assert!(
+            state
+                .try_assign_bitcode_shard0_with_access(&req, &access)
+                .is_none()
+        );
+
+        // With w-1 draining, bitcode CGU task cannot be assigned to w-1 (even if w-2 is parent).
+        let _emit_rx = state.register_bitcode_parent("bc-parent".to_string());
+        assert!(
+            state
+                .try_assign_bitcode_cgu_task_with_access(
+                    "bc-parent",
+                    "cgu.0",
+                    "w-2",
+                    None,
+                    &commit,
+                    &llvm_ver,
+                    "aarch64",
+                    &access,
+                )
+                .is_none()
+        );
+        state.cleanup_bitcode_parent_and_tasks("bc-parent", "cleanup");
+
+        // Now mark w-2 draining via mark_worker_draining with matching session_id.
+        assert!(state.mark_worker_draining("w-2", s2));
+
+        // Both workers draining:
+        // - Rust dispatch returns Busy (preserving waiter, not NoEligibleWorker)
+        // - C dispatch returns AllWorkersBusy (not NoMatchingWorker)
+        // - Unmatched Rust toolchain does NOT send auto_install to draining w-1
+        assert!(matches!(
+            state.try_assign_job_for_waiter_with_access(&req, None, None, false, &access),
+            AssignDecision::Busy
+        ));
+        assert!(matches!(
+            state.try_assign_c_job(&access, "aarch64-apple-darwin", "c", None, None),
+            AssignCJobOutcome::AllWorkersBusy
+        ));
+        let mut unmatched_req = req.clone();
+        unmatched_req.rustc_commit_hash = "9999999999999999".to_string();
+        match state.try_assign_job_for_waiter_with_access(
+            &unmatched_req,
+            None,
+            None,
+            false,
+            &access,
+        ) {
+            AssignDecision::NoEligibleWorker {
+                auto_install_targets,
+            } => assert!(
+                auto_install_targets.is_empty(),
+                "draining workers must not receive auto_install_targets"
+            ),
+            other => panic!("expected NoEligibleWorker, got {other:?}"),
+        }
+
+        // Queued waiter is NOT fast-failed while matching draining worker is connected,
+        // and wakes when a replacement ready worker registers.
+        let waiter = state.register_queue_waiter_with_access(&req, None, access.clone());
+        let notified = waiter.notified_owned();
+        // Finishing running_job on draining w-1 calls wake_eligible_waiters_locked:
+        // Pass 1 keeps waiter queued (not woken), Pass 2 sees 0 free ready slots.
+        state.finish_job(s1, &running_job.job_id, JobEvent::Failed("done".to_string()));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), notified)
+                .await
+                .is_err(),
+            "waiter must stay queued while matching draining worker is connected"
+        );
+        let notified2 = waiter.notified_owned();
+        let _s3 = reg("w-3", false);
+        tokio::time::timeout(Duration::from_secs(1), notified2)
+            .await
+            .expect("waiter should wake when replacement ready worker connects");
+        drop(waiter);
+    }
+
+    #[test]
+    fn list_workers_admin_tracks_idleness_bitcode_occupied_slots_and_dispatchable_queue() {
+        use crate::coordinator::auth::TenantQuotas;
+        let (_dir, state) = test_state();
+
+        let commit = "abcdef1234567890".to_string();
+        let llvm_ver = "21.1".to_string();
+        let tc = ToolchainInfo {
+            rustc_release: "1.99.0-nightly".to_string(),
+            commit_hash: commit.clone(),
+            commit_date: "2026-11-03".to_string(),
+            host_triple: "aarch64-apple-darwin".to_string(),
+            llvm_version: llvm_ver.clone(),
+            target_triples: vec!["aarch64-apple-darwin".to_string()],
+            cgu_sharding_supported: true,
+            supports_sysroot_lld_linking: false,
+            bitcode_sharding_supported: true,
+            llvm_targets: vec!["aarch64".to_string()],
+            parallel_frontend_supported: true,
+            cranelift_supported: false,
+            supports_darwin_lld_linking: false,
+        };
+
+        let reg = |id: &str| {
+            let sid = state.alloc_session_id();
+            let (tx, _rx) = mpsc::channel(16);
+            let (sd_tx, _sd_rx) = oneshot::channel();
+            state.register_worker(
+                sid,
+                WorkerRegister {
+                    worker_id: id.to_string(),
+                    cpu_cores: 8,
+                    max_concurrent_jobs: 8,
+                    toolchains: vec![tc.clone()],
+                    speed_score: 5.0,
+                    ..Default::default()
+                },
+                tx,
+                sd_tx,
+            );
+            sid
+        };
+
+        let s_a = reg("w-a");
+        let s_b = reg("w-b");
+
+        // Connected workers start idle with non-zero idle_since_unix_secs.
+        let snap0 = state.list_workers_admin();
+        assert_eq!(snap0.workers.len(), 2);
+        assert!(snap0.workers[0].connected_at_unix_secs > 0);
+        assert_eq!(
+            snap0.workers[0].idle_since_unix_secs,
+            snap0.workers[0].connected_at_unix_secs
+        );
+        assert_eq!(snap0.ready_occupied_slots, 0);
+
+        // Assign a job on w-a and grant 2 extra slots -> idle_since becomes 0, occupied_slots = 3.
+        let mut req = sharding_request();
+        req.estimated_duration_ms = 100;
+        req.parallel_frontend_threads = 2;
+        let legacy_access = state.dispatch_access_for_principal(&AuthPrincipal::Legacy);
+        let job_a = match state.try_assign_job_for_waiter_with_access(
+            &req,
+            Some("w-b"),
+            None,
+            false,
+            &legacy_access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned on w-a, got {other:?}"),
+        };
+        let (granted, _) = state.grant_extra_job_slots(s_a, &job_a.job_id, 2);
+        assert_eq!(granted, 2);
+
+        let snap1 = state.list_workers_admin();
+        let wa1 = snap1.workers.iter().find(|w| w.worker_id == "w-a").unwrap();
+        assert_eq!(wa1.active_jobs, 1);
+        assert_eq!(wa1.occupied_slots, 3);
+        assert_eq!(wa1.idle_since_unix_secs, 0);
+        assert_eq!(snap1.ready_occupied_slots, 3);
+
+        // Drain w-a while job is active -> ready_occupied_slots excludes draining w-a.
+        assert!(state.drain_worker("w-a").draining);
+        let snap2 = state.list_workers_admin();
+        let wa2 = snap2.workers.iter().find(|w| w.worker_id == "w-a").unwrap();
+        assert!(wa2.draining);
+        assert_eq!(wa2.occupied_slots, 3);
+        assert_eq!(snap2.ready_occupied_slots, 0);
+
+        // Finish job_a -> w-a idle_since_unix_secs restored (> 0).
+        state.finish_job(s_a, &job_a.job_id, JobEvent::Failed("done".to_string()));
+        let snap3 = state.list_workers_admin();
+        let wa3 = snap3.workers.iter().find(|w| w.worker_id == "w-a").unwrap();
+        assert_eq!(wa3.active_jobs, 0);
+        assert_eq!(wa3.occupied_slots, 0);
+        assert!(wa3.idle_since_unix_secs > 0);
+
+        // Bitcode CGU task on w-b clears idle_since_unix_secs and restores on finish.
+        let _emit_rx = state.register_bitcode_parent("bc-p".to_string());
+        let bc_task = state
+            .try_assign_bitcode_cgu_task_with_access(
+                "bc-p",
+                "cgu.0",
+                "w-a",
+                None,
+                &commit,
+                &llvm_ver,
+                "aarch64",
+                &legacy_access,
+            )
+            .expect("w-b should take bitcode CGU task");
+        let snap4 = state.list_workers_admin();
+        let wb4 = snap4.workers.iter().find(|w| w.worker_id == "w-b").unwrap();
+        assert_eq!(wb4.active_bitcode_tasks, 1);
+        assert_eq!(wb4.occupied_slots, 1);
+        assert_eq!(wb4.idle_since_unix_secs, 0);
+        assert_eq!(snap4.ready_occupied_slots, 1);
+
+        state.finish_bitcode_cgu_task(
+            s_b,
+            BitcodeCguDone {
+                task_id: bc_task.task_id,
+                parent_job_id: "bc-p".to_string(),
+                cgu_id: "cgu.0".to_string(),
+                ok: true,
+                ..Default::default()
+            },
+        );
+        state.cleanup_bitcode_parent_and_tasks("bc-p", "done");
+        let snap5 = state.list_workers_admin();
+        let wb5 = snap5.workers.iter().find(|w| w.worker_id == "w-b").unwrap();
+        assert_eq!(wb5.active_bitcode_tasks, 0);
+        assert_eq!(wb5.occupied_slots, 0);
+        assert!(wb5.idle_since_unix_secs > 0);
+
+        // Dispatchable wait queue depth:
+        // - Starter tenant "sat" at 32/32 active + 50 queued -> 0 dispatchable
+        // - Starter tenant "part" at 30/32 active + 5 queued -> 2 dispatchable
+        // - Pro tenant "pro" at 10/128 active + 4 queued -> 4 dispatchable
+        // - Legacy (uncapped) + 3 queued -> 3 dispatchable
+        // Total wait_queue_depth = 62, dispatchable_wait_queue_depth = 9.
+        {
+            let mut inner = state.inner.lock().unwrap();
+            inner.tenant_active_jobs.insert("sat".to_string(), 32);
+            inner.tenant_active_jobs.insert("part".to_string(), 30);
+            inner.tenant_active_jobs.insert("pro".to_string(), 10);
+        }
+        let mk_tenant_access = |ns: &str, quotas: TenantQuotas| {
+            state.dispatch_access_for_principal(&AuthPrincipal::Tenant {
+                token_id: format!("tok-{ns}"),
+                tenant_id: ns.to_string(),
+                allowed_pools: vec!["default".to_string()],
+                quotas,
+                suspended: false,
+            })
+        };
+        let sat_access = mk_tenant_access("sat", TenantQuotas::starter());
+        let part_access = mk_tenant_access("part", TenantQuotas::starter());
+        let pro_access = mk_tenant_access("pro", TenantQuotas::pro());
+
+        let mut guards = Vec::new();
+        for _ in 0..50 {
+            guards.push(state.register_queue_waiter_with_access(&req, None, sat_access.clone()));
+        }
+        for _ in 0..5 {
+            guards.push(state.register_queue_waiter_with_access(&req, None, part_access.clone()));
+        }
+        for _ in 0..4 {
+            guards.push(state.register_queue_waiter_with_access(&req, None, pro_access.clone()));
+        }
+        for _ in 0..3 {
+            guards.push(state.register_queue_waiter_with_access(&req, None, legacy_access.clone()));
+        }
+
+        let snap6 = state.list_workers_admin();
+        assert_eq!(snap6.wait_queue_depth, 62);
+        assert_eq!(snap6.dispatchable_wait_queue_depth, 9);
+        drop(guards);
+    }
+
+    #[test]
+    fn advertised_burst_cores_respects_roles_quotas_host_triple_and_draining() {
+        use crate::config::SANDBOX_MODE_NONE;
+        use crate::coordinator::auth::TenantQuotas;
+        let dir = TempDir::new().unwrap();
+        let make_state_with_burst = |advertised_burst_cores: u32, sub: &str| {
+            let mut cfg = Config {
+                data_dir: Some(dir.path().join(sub)),
+                ..Config::default()
+            };
+            cfg.coordinator.advertised_burst_cores = advertised_burst_cores;
+            cfg.coordinator.multi_tenant = true;
+            cfg.coordinator.require_sandboxed_workers = Some(false);
+            CoordinatorState::open(&cfg).unwrap()
+        };
+
+        let tc_x86 = ToolchainInfo {
+            rustc_release: "1.99.0".to_string(),
+            commit_hash: "abcdef1234567890".to_string(),
+            commit_date: "2026-11-03".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "21.1".to_string(),
+            target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+            ..Default::default()
+        };
+
+        let admin = AuthPrincipal::Admin {
+            token_id: "tok_admin".to_string(),
+        };
+        let prewarmer = AuthPrincipal::Prewarmer {
+            token_id: "tok_pw".to_string(),
+            allowed_pools: vec!["default".to_string()],
+        };
+        let starter = AuthPrincipal::Tenant {
+            token_id: "tok_starter".to_string(),
+            tenant_id: "t-starter".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            quotas: TenantQuotas::starter(),
+            suspended: false,
+        };
+        let pro = AuthPrincipal::Tenant {
+            token_id: "tok_pro".to_string(),
+            tenant_id: "t-pro".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            quotas: TenantQuotas::pro(),
+            suspended: false,
+        };
+
+        // 1. Disabled (advertised_burst_cores == 0) returns 0 even with a matching worker online.
+        let disabled_state = make_state_with_burst(0, "disabled");
+        let worker_tok = AuthPrincipal::Worker {
+            token_id: "tok_w".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            worker_id_prefix: None,
+        };
+        let sid_dis = disabled_state.alloc_session_id();
+        let (tx_dis, _rx_dis) = mpsc::channel(8);
+        let (sd_dis, _sd_rx_dis) = oneshot::channel();
+        disabled_state
+            .register_worker_for_principal(
+                &worker_tok,
+                sid_dis,
+                WorkerRegister {
+                    worker_id: "w-dis".to_string(),
+                    cpu_cores: 4,
+                    max_concurrent_jobs: 4,
+                    toolchains: vec![tc_x86.clone()],
+                    tenant_pool: "default".to_string(),
+                    sandbox_mode: SANDBOX_MODE_NONE.to_string(),
+                    ..Default::default()
+                },
+                tx_dis,
+                sd_dis,
+            )
+            .unwrap();
+        assert_eq!(
+            disabled_state
+                .cluster_status_for_principal(&pro, Some("x86_64-unknown-linux-gnu"))
+                .unwrap()
+                .advertised_burst_cores,
+            0
+        );
+
+        // 2. Enabled (128), 0 workers -> 0 for all roles.
+        let state = make_state_with_burst(128, "enabled");
+        for p in [&admin, &prewarmer, &starter, &pro, &AuthPrincipal::Legacy] {
+            let st = state
+                .cluster_status_for_principal(p, Some("x86_64-unknown-linux-gnu"))
+                .unwrap();
+            assert_eq!(st.cluster_cores, 0);
+            assert_eq!(st.advertised_burst_cores, 0);
+        }
+
+        // 3. Connect 4-core x86_64 worker ->
+        //    mismatched host_triple returns 0; matching host_triple returns:
+        //    Starter = min(128, 32) = 32, Pro = 128, Admin/Prewarmer/Legacy = 128.
+        let sid = state.alloc_session_id();
+        let (tx, _rx) = mpsc::channel(8);
+        let (sd_tx, _sd_rx) = oneshot::channel();
+        state
+            .register_worker_for_principal(
+                &worker_tok,
+                sid,
+                WorkerRegister {
+                    worker_id: "w-base".to_string(),
+                    cpu_cores: 4,
+                    max_concurrent_jobs: 4,
+                    toolchains: vec![tc_x86],
+                    tenant_pool: "default".to_string(),
+                    sandbox_mode: SANDBOX_MODE_NONE.to_string(),
+                    ..Default::default()
+                },
+                tx,
+                sd_tx,
+            )
+            .unwrap();
+
+        for p in [&admin, &prewarmer, &starter, &pro, &AuthPrincipal::Legacy] {
+            let mismatched = state
+                .cluster_status_for_principal(p, Some("aarch64-unknown-linux-gnu"))
+                .unwrap();
+            assert_eq!(mismatched.cluster_cores, 0);
+            assert_eq!(mismatched.advertised_burst_cores, 0);
+        }
+
+        assert_eq!(
+            state
+                .cluster_status_for_principal(&starter, Some("x86_64-unknown-linux-gnu"))
+                .unwrap()
+                .advertised_burst_cores,
+            32
+        );
+        assert_eq!(
+            state
+                .cluster_status_for_principal(&pro, Some("x86_64-unknown-linux-gnu"))
+                .unwrap()
+                .advertised_burst_cores,
+            128
+        );
+        for p in [&admin, &prewarmer, &AuthPrincipal::Legacy] {
+            let st = state
+                .cluster_status_for_principal(p, Some("x86_64-unknown-linux-gnu"))
+                .unwrap();
+            assert_eq!(st.cluster_cores, 4);
+            assert_eq!(st.advertised_burst_cores, 128);
+        }
+
+        // 4. Once sole worker is draining -> cluster_cores == 0 and advertised_burst_cores == 0.
+        assert!(state.drain_worker("w-base").draining);
+        for p in [&admin, &prewarmer, &starter, &pro, &AuthPrincipal::Legacy] {
+            let st = state
+                .cluster_status_for_principal(p, Some("x86_64-unknown-linux-gnu"))
+                .unwrap();
+            assert_eq!(st.cluster_cores, 0);
+            assert_eq!(st.advertised_burst_cores, 0);
+        }
+    }
+
+    fn test_s3_config(endpoint_url: Option<String>, tier_threshold_bytes: u64) -> S3CasConfig {
+        S3CasConfig {
+            bucket: "test-bucket".to_string(),
+            region: "us-east-1".to_string(),
+            endpoint_url,
+            prefix: "cas/".to_string(),
+            tier_threshold_bytes,
+            presign_ttl_secs: 300,
+            access_key_id: "AKIAIOSFODNN7EXAMPLE".to_string(),
+            secret_access_key: crate::transport::AuthTokenSecret::new(
+                "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+            )
+            .unwrap(),
+            session_token: None,
+        }
+    }
+
+    #[test]
+    fn s3_backed_blob_survives_ssd_eviction_and_visibility_reconcile() {
+        let dir = TempDir::new().unwrap();
+        let cas = CasStore::open(dir.path().join("cas"), CasKeyMode::DigestOnly, 1024 * 1024).unwrap();
+        let ac = Arc::new(ActionCache::open(&dir.path().join("ac.db"), 100, 1024 * 1024).unwrap());
+        let vis = CasVisibilityStore::open(&dir.path().join("vis.db")).unwrap();
+        let s3 = S3CasStore::open(
+            &dir.path().join("s3_cas_index.db"),
+            test_s3_config(Some("http://127.0.0.1:9".to_string()), 128 * 1024),
+        )
+        .unwrap();
+
+        let state = CoordinatorState::with_auth_visibility_usage_builds_prewarm_and_s3_cas(
+            Arc::clone(&cas),
+            Arc::clone(&ac),
+            CoordinatorConfig {
+                multi_tenant: true,
+                ..CoordinatorConfig::default()
+            },
+            None,
+            None,
+            Some(Arc::clone(&vis)),
+            UsageStore::in_memory(),
+            BuildStore::in_memory(),
+            PrewarmQueueStore::in_memory(16, 2),
+            Some(Arc::clone(&s3)),
+        );
+
+        let s3_payload = b"s3-backed-evictable-from-ssd";
+        let ssd_payload = b"ssd-only-evictable-payload";
+        let d_s3 = cas.put_bytes(None, false, s3_payload, Duration::from_secs(60)).unwrap();
+        let d_ssd = cas.put_bytes(None, false, ssd_payload, Duration::from_secs(60)).unwrap();
+        vis.record_blob("acme", &d_s3, s3_payload.len() as u64).unwrap();
+        vis.record_blob("acme", &d_ssd, ssd_payload.len() as u64).unwrap();
+        s3.record_uploaded(&d_s3, s3_payload.len() as u64, 16).unwrap();
+
+        state.hot_cache.insert(
+            d_s3.clone(),
+            Arc::new(vec![BlobChunk {
+                digest: d_s3.clone(),
+                total_size: s3_payload.len() as u64,
+                offset: 0,
+                raw_len: s3_payload.len() as u32,
+                zstd_data: s3_payload.to_vec(),
+                session_id: String::new(),
+            }]),
+        );
+        state.hot_cache.insert(
+            d_ssd.clone(),
+            Arc::new(vec![BlobChunk {
+                digest: d_ssd.clone(),
+                total_size: ssd_payload.len() as u64,
+                offset: 0,
+                raw_len: ssd_payload.len() as u32,
+                zstd_data: ssd_payload.to_vec(),
+                session_id: String::new(),
+            }]),
+        );
+        assert!(state.hot_cache.get(&d_s3).is_some());
+        assert!(state.hot_cache.get(&d_ssd).is_some());
+
+        // Evict all SSD blobs past CAS_PIN_GRACE: visibility must survive for d_s3,
+        // be pruned for d_ssd, and hot_cache must be cleared for BOTH.
+        let evicted = cas.evict_to_bytes_at(0, Instant::now() + Duration::from_secs(120));
+        assert_eq!(evicted, 2);
+        assert!(vis.is_visible("acme", &d_s3));
+        assert!(!vis.is_visible("acme", &d_ssd));
+        assert!(state.hot_cache.get(&d_s3).is_none());
+        assert!(state.hot_cache.get(&d_ssd).is_none());
+
+        // Restart-safe visibility reconciliation via CoordinatorState::open unions SSD + S3 index.
+        let restart_dir = TempDir::new().unwrap();
+        let mut restart_cfg = Config {
+            data_dir: Some(restart_dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                cas_max_bytes: 0, // also verify S3-only session pin works when max_pin_bytes == 0
+                s3_bucket: Some("test-bucket".to_string()),
+                s3_region: "us-east-1".to_string(),
+                s3_endpoint_url: Some("http://127.0.0.1:9".to_string()),
+                s3_access_key_id: Some("AKIAIOSFODNN7EXAMPLE".to_string()),
+                s3_secret_access_key: Some(
+                    crate::transport::AuthTokenSecret::new(
+                        "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+                    )
+                    .unwrap(),
+                ),
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        restart_cfg.coordinator.session_lease_ttl_secs = 60;
+
+        let s3_only_pinned = blake3::hash(b"restart-s3-only-pinned").to_hex().to_string();
+        let s3_only_unpinned = blake3::hash(b"restart-s3-only-unpinned").to_hex().to_string();
+        let dangling_digest = blake3::hash(b"restart-dangling").to_hex().to_string();
+        {
+            let pre_s3 = S3CasStore::open(
+                &restart_cfg.coordinator_s3_index_path(),
+                S3CasConfig::from_coordinator_config(&restart_cfg.coordinator).unwrap().unwrap(),
+            )
+            .unwrap();
+            pre_s3.record_uploaded(&s3_only_pinned, 500, 120).unwrap();
+            pre_s3.record_uploaded(&s3_only_unpinned, 500, 120).unwrap();
+
+            let pre_vis =
+                CasVisibilityStore::open(&restart_cfg.coordinator_cas_visibility_path()).unwrap();
+            pre_vis.record_blob("acme", &s3_only_pinned, 500).unwrap();
+            pre_vis.record_blob("acme", &s3_only_unpinned, 500).unwrap();
+            pre_vis.record_blob("acme", &dangling_digest, 500).unwrap();
+        }
+
+        let reopened = CoordinatorState::open(&restart_cfg).unwrap();
+        let reopened_vis = reopened.cas_visibility.as_ref().unwrap();
+        assert!(reopened_vis.is_visible("acme", &s3_only_pinned));
+        assert!(reopened_vis.is_visible("acme", &s3_only_unpinned));
+        assert!(!reopened_vis.is_visible("acme", &dangling_digest));
+
+        // Active BwoB session S3-only pin works even when cas_max_bytes == 0,
+        // deduplicates repeated pins in the same session, and survives soft-LRU quota eviction.
+        let t0 = Instant::now();
+        assert_eq!(reopened.renew_session_lease_in("acme", "s1", t0), Ok(60));
+        reopened.pin_digests_for_session_in("acme", "s1", None, [s3_only_pinned.as_str()]);
+        reopened.pin_digests_for_session_in("acme", "s1", None, [s3_only_pinned.as_str()]);
+        assert!(reopened.is_session_s3_pinned(&s3_only_pinned));
+        assert_eq!(reopened.session_lease_pinned_bytes(), 0);
+        {
+            let leases = reopened.session_leases.lock().unwrap();
+            assert_eq!(leases.s3_pinned_digests.get(&s3_only_pinned).copied(), Some(1));
+        }
+
+        // Second session pins the same digest (refcount -> 2), then expires/releases.
+        assert_eq!(reopened.renew_session_lease_in("acme", "s2", t0), Ok(60));
+        reopened.pin_digests_for_session_in("acme", "s2", None, [s3_only_pinned.as_str()]);
+        {
+            let leases = reopened.session_leases.lock().unwrap();
+            assert_eq!(leases.s3_pinned_digests.get(&s3_only_pinned).copied(), Some(2));
+        }
+
+        // Soft-LRU eviction with 1-byte cap evicts s3_only_unpinned but preserves s3_only_pinned.
+        let soft_evicted = reopened.enforce_tenant_private_cas_quota("acme", 1, &[]);
+        assert_eq!(soft_evicted, 1);
+        assert!(reopened_vis.is_visible("acme", &s3_only_pinned));
+        assert!(!reopened_vis.is_visible("acme", &s3_only_unpinned));
+
+        // Missing/expired session lease exits pin_digests_for_session_in cleanly without pinning.
+        reopened.pin_digests_for_session_in("acme", "missing-sess", None, [s3_only_unpinned.as_str()]);
+        assert!(!reopened.is_session_s3_pinned(&s3_only_unpinned));
+
+        // Releasing both sessions drops s3_pinned_digests refcount to 0, allowing eviction.
+        assert!(reopened.release_session_lease_in("acme", "s1"));
+        assert!(reopened.is_session_s3_pinned(&s3_only_pinned));
+        assert!(reopened.release_session_lease_in("acme", "s2"));
+        assert!(!reopened.is_session_s3_pinned(&s3_only_pinned));
+        let final_evicted = reopened.enforce_tenant_private_cas_quota("acme", 1, &[]);
+        assert_eq!(final_evicted, 1);
+        assert!(!reopened_vis.is_visible("acme", &s3_only_pinned));
+    }
+
+    #[tokio::test]
+    async fn s3_spill_uploads_large_blob_and_skips_small_blob() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let uploaded_puts = Arc::new(Mutex::new(Vec::<(String, Vec<u8>)>::new()));
+        let puts_srv = Arc::clone(&uploaded_puts);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let puts = Arc::clone(&puts_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let header_text = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let mut lines = header_text.split("\r\n");
+                    let req_line = lines.next().unwrap_or("");
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("").to_string();
+                    let mut content_length = 0usize;
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    while buf.len() < header_end + content_length {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = buf[header_end..header_end + content_length].to_vec();
+                    if method == "PUT" {
+                        puts.lock().unwrap().push((path, body));
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    } else {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let dir = TempDir::new().unwrap();
+        let cas = CasStore::open(dir.path().join("cas"), CasKeyMode::DigestOnly, 4 * 1024 * 1024)
+            .unwrap();
+        let ac = Arc::new(ActionCache::open(&dir.path().join("ac.db"), 100, 1024 * 1024).unwrap());
+        let s3 = S3CasStore::open(
+            &dir.path().join("s3_cas_index.db"),
+            test_s3_config(Some(format!("http://{addr}")), 1024),
+        )
+        .unwrap();
+        let state = CoordinatorState::with_s3_cas(
+            Arc::clone(&cas),
+            ac,
+            CoordinatorConfig::default(),
+            Some(Arc::clone(&s3)),
+        );
+
+        let small_payload = vec![0x11u8; 512];
+        let large_payload: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
+        let small_digest = cas
+            .put_bytes(None, false, &small_payload, Duration::from_secs(60))
+            .unwrap();
+        let large_digest = cas
+            .put_bytes(None, false, &large_payload, Duration::from_secs(60))
+            .unwrap();
+
+        state.enqueue_s3_spill(small_digest.clone(), small_payload.len() as u64);
+        // Enqueue large blob twice to verify in-flight deduplication.
+        state.enqueue_s3_spill(large_digest.clone(), large_payload.len() as u64);
+        state.enqueue_s3_spill(large_digest.clone(), large_payload.len() as u64);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let done = s3.contains(&large_digest)
+                && state.s3_spill_inflight.lock().unwrap().is_empty();
+            if done {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for background S3 spill upload"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        assert!(!s3.contains(&small_digest));
+        let puts = uploaded_puts.lock().unwrap();
+        assert_eq!(puts.len(), 1);
+        assert!(puts[0].0.contains(&large_digest));
+        let decoded = zstd::stream::decode_all(&puts[0].1[..]).unwrap();
+        assert_eq!(decoded, large_payload);
+
+        let snap = state.metrics_snapshot();
+        assert_eq!(snap.s3_cas_blobs, 1);
+        assert_eq!(snap.s3_cas_bytes, large_payload.len() as u64);
+
+        srv.abort();
+    }
+
+    #[test]
+    fn pin_or_verify_blob_any_tier_and_pending_upload_tickets() {
+        let dir = TempDir::new().unwrap();
+        let cas = CasStore::open(dir.path().join("cas"), CasKeyMode::DigestOnly, 1024 * 1024).unwrap();
+        let ac = Arc::new(ActionCache::open(&dir.path().join("ac.db"), 100, 1024 * 1024).unwrap());
+        let s3 = S3CasStore::open(
+            &dir.path().join("s3_cas_index.db"),
+            test_s3_config(Some("http://127.0.0.1:9".to_string()), 128 * 1024),
+        )
+        .unwrap();
+        let state = CoordinatorState::with_s3_cas(
+            Arc::clone(&cas),
+            ac,
+            CoordinatorConfig::default(),
+            Some(Arc::clone(&s3)),
+        );
+
+        let ssd_payload = b"tier1-ssd-blob";
+        let ssd_digest = cas
+            .put_bytes(None, false, ssd_payload, Duration::from_secs(60))
+            .unwrap();
+        let s3_only_digest = blake3::hash(b"tier2-s3-only-blob").to_hex().to_string();
+        s3.record_uploaded(&s3_only_digest, 200_000, 42_000).unwrap();
+        let missing_digest = blake3::hash(b"not-anywhere").to_hex().to_string();
+
+        let (ssd_pin, ssd_size) = state
+            .pin_or_verify_blob_any_tier(&ssd_digest, Duration::from_secs(5))
+            .unwrap();
+        assert!(ssd_pin.is_some());
+        assert_eq!(ssd_size, ssd_payload.len() as u64);
+        drop(ssd_pin);
+
+        let (s3_pin, s3_size) = state
+            .pin_or_verify_blob_any_tier(&s3_only_digest, Duration::from_secs(5))
+            .unwrap();
+        assert!(s3_pin.is_none());
+        assert_eq!(s3_size, 200_000);
+
+        assert!(matches!(
+            state.pin_or_verify_blob_any_tier(&missing_digest, Duration::from_secs(5)),
+            Err(CasError::NotFound(_))
+        ));
+        assert!(matches!(
+            state.pin_or_verify_blob_any_tier("not-a-valid-digest", Duration::from_secs(5)),
+            Err(CasError::InvalidDigest(_))
+        ));
+
+        // Enqueueing spill outside a Tokio runtime returns cleanly without leaking inflight.
+        state.enqueue_s3_spill(ssd_digest.clone(), 256 * 1024);
+        assert!(state.s3_spill_inflight.lock().unwrap().is_empty());
+
+        // Pending pre-signed upload tickets: single-use, TTL expiry, pruning, and hard cap.
+        assert!(state.record_pending_presigned_upload("w-1", &s3_only_digest, 1234, Duration::from_secs(60)));
+        assert_eq!(state.take_pending_presigned_upload("w-1", &s3_only_digest), Some(1234));
+        assert_eq!(state.take_pending_presigned_upload("w-1", &s3_only_digest), None);
+
+        assert!(state.record_pending_presigned_upload("w-1", &s3_only_digest, 555, Duration::ZERO));
+        assert_eq!(state.take_pending_presigned_upload("w-1", &s3_only_digest), None);
+
+        // Expired entries >= 4096 are pruned on insert.
+        for i in 0..PENDING_PRESIGNED_PRUNE_THRESHOLD {
+            assert!(state.record_pending_presigned_upload(
+                "w-prune",
+                &format!("expired-{i}"),
+                10,
+                Duration::ZERO,
+            ));
+        }
+        assert_eq!(
+            state.pending_presigned_uploads.lock().unwrap().len(),
+            PENDING_PRESIGNED_PRUNE_THRESHOLD
+        );
+        assert!(state.record_pending_presigned_upload("w-prune", "fresh", 99, Duration::from_secs(60)));
+        assert_eq!(state.pending_presigned_uploads.lock().unwrap().len(), 1);
+        assert_eq!(state.take_pending_presigned_upload("w-prune", "fresh"), Some(99));
+
+        // Hard cap at 16,384 live entries rejects new keys while allowing updates to existing keys.
+        for i in 0..PENDING_PRESIGNED_MAX_ENTRIES {
+            assert!(state.record_pending_presigned_upload(
+                "w-cap",
+                &format!("k-{i}"),
+                i as u64,
+                Duration::from_secs(60),
+            ));
+        }
+        assert!(!state.record_pending_presigned_upload(
+            "w-cap",
+            "overflow",
+            1,
+            Duration::from_secs(60),
+        ));
+        assert!(state.record_pending_presigned_upload(
+            "w-cap",
+            "k-0",
+            777,
+            Duration::from_secs(60),
+        ));
+        assert_eq!(state.take_pending_presigned_upload("w-cap", "k-0"), Some(777));
+    }
+
+    #[tokio::test]
+    async fn active_compile_ms_unions_overlapping_multi_slot_jobs_and_excludes_wait_queue() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        cfg.coordinator.multi_tenant = true;
+        cfg.coordinator.require_sandboxed_workers = Some(true);
+        cfg.coordinator.parallel_frontend_threads = 4;
+        let state = CoordinatorState::open(&cfg).unwrap();
+        let store = state.auth_store.as_ref().unwrap();
+        let trial_quotas = crate::coordinator::auth::TenantQuotas {
+            max_active_compile_ms: Some(60_000),
+            trial_expires_at_unix_secs: Some(u64::MAX / 4),
+            ..crate::coordinator::auth::TenantQuotas::starter()
+        };
+        store.update_tenant_quotas("acme", trial_quotas).unwrap();
+
+        let access = DispatchAccess {
+            allowed_pools: Some(vec!["default".to_string()]),
+            require_sandboxed: true,
+            allow_auto_install: false,
+            namespace: "acme".to_string(),
+            fair_share_weight: 1,
+            max_concurrent_jobs: Some(8),
+        };
+        let mut req = sharding_request();
+        req.estimated_duration_ms = 5_000;
+        req.is_workspace_crate = true;
+        req.source_bytes = 128 * 1024;
+        req.parallel_frontend_threads = 2;
+        req.normalized_args = vec!["-C".to_string(), "codegen-units=2".to_string()];
+
+        // Wait-queue dwell time must NOT accrue active_compile_ms.
+        let waiter = state
+            .try_register_queue_waiter_with_access(&req, None, access.clone())
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(state.live_in_flight_active_compile_ms("acme"), 0);
+        assert_eq!(state.live_trial_status("acme").active_compile_ms, 0);
+        drop(waiter);
+
+        // Register a sandboxed worker with 8 slots and dispatch two overlapping multi-slot jobs.
+        let mut tc = sharding_toolchain(true);
+        tc.parallel_frontend_supported = true;
+        let sid = state.alloc_session_id();
+        let (tx, _rx) = mpsc::channel(32);
+        let (sd_tx, _sd_rx) = oneshot::channel();
+        let worker_principal = AuthPrincipal::Worker {
+            token_id: "wtok".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            worker_id_prefix: None,
+        };
+        state
+            .register_worker_for_principal(
+                &worker_principal,
+                sid,
+                WorkerRegister {
+                    worker_id: "w-union".to_string(),
+                    cpu_cores: 8,
+                    max_concurrent_jobs: 8,
+                    toolchains: vec![tc],
+                    speed_score: 10.0,
+                    tenant_pool: "default".to_string(),
+                    sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
+                    ..Default::default()
+                },
+                tx,
+                sd_tx,
+            )
+            .unwrap();
+        let j1 = match state.try_assign_job_for_waiter_with_access(&req, None, None, true, &access) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned j1, got {other:?}"),
+        };
+        let j2 = match state.try_assign_job_for_waiter_with_access(&req, None, None, true, &access) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned j2, got {other:?}"),
+        };
+        assert_eq!(j1.cpu_slots, 2);
+        assert_eq!(j2.cpu_slots, 2);
+        assert_eq!(state.tenant_active_job_count("acme"), 4);
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let before_j1_finish = state.live_trial_status("acme").active_compile_ms;
+        assert!(before_j1_finish >= 20);
+
+        // Finishing j1 while j2 is still active must NOT credit or clear the union interval.
+        state.finish_job(sid, &j1.job_id, JobEvent::Failed("done".to_string()));
+        assert_eq!(state.tenant_active_job_count("acme"), 2);
+        assert!(state.live_in_flight_active_compile_ms("acme") >= 20);
+        assert_eq!(
+            store.get_tenant_policy("acme").unwrap().trial_active_compile_ms,
+            0
+        );
+
+        // Checkpointing advances the cursor without dipping live_trial_status.
+        state.checkpoint_active_compile_ms(Some("acme"));
+        let after_checkpoint = state.live_trial_status("acme").active_compile_ms;
+        assert!(after_checkpoint >= before_j1_finish);
+        assert!(store.get_tenant_policy("acme").unwrap().trial_active_compile_ms >= 20);
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        state.finish_job(sid, &j2.job_id, JobEvent::Failed("done".to_string()));
+        assert_eq!(state.tenant_active_job_count("acme"), 0);
+        assert_eq!(state.live_in_flight_active_compile_ms("acme"), 0);
+
+        let final_trial_ms = state.live_trial_status("acme").active_compile_ms;
+        assert!(final_trial_ms >= after_checkpoint);
+        let (totals, _) = state.usage.query_usage("acme", None, None, 24).unwrap();
+        assert_eq!(totals.active_compile_ms, final_trial_ms);
+
+        state.unregister_worker_session("w-union", sid);
     }
 }

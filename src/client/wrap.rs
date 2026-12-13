@@ -64,12 +64,13 @@ use crate::client::trace::TraceSession;
 use crate::config::Config;
 use crate::proto::cas_service_client::CasServiceClient;
 use crate::proto::execution_service_client::ExecutionServiceClient;
+use crate::proto::identity_service_client::IdentityServiceClient;
 use crate::proto::{
     ActionResult, BlobChunk, BuildSourceProto, CANONICAL_PREFIX, ClusterStatus, CrateKindProto,
     CrateOutcomeProto, CratesIoHint, DownloadBlobRequest, ExecuteRequest, FindMissingBlobsRequest,
     GetActionResultRequest, GetClusterStatusRequest, GlibcVersion, HTTP2_CONN_WINDOW_BYTES,
     HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputFile, InputKind, LinkMode, MAX_GRPC_MESSAGE_BYTES,
-    MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile, PROTOCOL_VERSION, execute_event,
+    MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile, PROTOCOL_VERSION, WhoAmIRequest, execute_event,
 };
 use crate::stub::{
     StubArtifactKind, StubMetadata, is_stub_eligible_output, read_stub_file, write_stub_atomic,
@@ -2686,6 +2687,7 @@ async fn run_wrap_traced(
                 disable_shardable_fallback: bool,
                 canonical_src_path_leak: bool,
                 reason: Option<String>,
+                user_notice: Option<String>,
             },
         }
 
@@ -3040,6 +3042,7 @@ async fn run_wrap_traced(
                                             outcome_disable_shardable_fallback,
                                             outcome_canonical_src_path_leak,
                                             outcome_reason,
+                                            mut outcome_user_notice,
                                         ) = match outcome {
                                             FinalizeRemoteOutcome::RetryWithoutTreeBundles => {
                                                 let _ = dc
@@ -3057,6 +3060,7 @@ async fn run_wrap_traced(
                                                         "retry_without_tree_bundles_exhausted"
                                                             .to_string(),
                                                     ),
+                                                    None,
                                                 )
                                             }
                                             FinalizeRemoteOutcome::Fallback {
@@ -3066,6 +3070,7 @@ async fn run_wrap_traced(
                                                 disable_shardable_fallback,
                                                 canonical_src_path_leak,
                                                 reason,
+                                                user_notice,
                                             } => (
                                                 missing_native_libs,
                                                 missing_env_keys,
@@ -3073,6 +3078,7 @@ async fn run_wrap_traced(
                                                 disable_shardable_fallback,
                                                 canonical_src_path_leak,
                                                 reason,
+                                                user_notice,
                                             ),
                                             FinalizeRemoteOutcome::Completed(_) => unreachable!(),
                                         };
@@ -3143,6 +3149,11 @@ async fn run_wrap_traced(
                                                                     )
                                                                     .await;
                                                             }
+                                                            if let Some(notice) =
+                                                                outcome_user_notice.take()
+                                                            {
+                                                                eprintln!("shardc: {notice}");
+                                                            }
                                                             break AttemptOutcome::Completed(out);
                                                         }
                                                         Err(err) => {
@@ -3164,6 +3175,7 @@ async fn run_wrap_traced(
                                                                 disable_shardable_fallback: outcome_disable_shardable_fallback,
                                                                 canonical_src_path_leak: false,
                                                                 reason: Some("speculative_promote_failed".to_string()),
+                                                                user_notice: outcome_user_notice,
                                                             };
                                                         }
                                                     }
@@ -3180,6 +3192,7 @@ async fn run_wrap_traced(
                                                         disable_shardable_fallback: outcome_disable_shardable_fallback,
                                                         canonical_src_path_leak: outcome_canonical_src_path_leak,
                                                         reason: outcome_reason,
+                                                        user_notice: outcome_user_notice,
                                                     };
                                                 }
                                             }
@@ -3197,6 +3210,7 @@ async fn run_wrap_traced(
                                                 disable_shardable_fallback: outcome_disable_shardable_fallback,
                                                 canonical_src_path_leak: outcome_canonical_src_path_leak,
                                                 reason: outcome_reason,
+                                                user_notice: outcome_user_notice,
                                             };
                                         }
                                     }
@@ -3247,6 +3261,7 @@ async fn run_wrap_traced(
                                                     disable_shardable_fallback: false,
                                                     canonical_src_path_leak: false,
                                                     reason: Some("speculative_promote_failed".to_string()),
+                                                    user_notice: None,
                                                 };
                                             }
                                         }
@@ -3352,6 +3367,7 @@ async fn run_wrap_traced(
                                             reason: Some(
                                                 "retry_without_tree_bundles_exhausted".to_string(),
                                             ),
+                                            user_notice: None,
                                         };
                                     }
                                     FinalizeRemoteOutcome::Fallback {
@@ -3361,6 +3377,7 @@ async fn run_wrap_traced(
                                         disable_shardable_fallback,
                                         canonical_src_path_leak,
                                         reason,
+                                        user_notice,
                                     } => {
                                         break AttemptOutcome::Fallback {
                                             missing_native_libs,
@@ -3369,6 +3386,7 @@ async fn run_wrap_traced(
                                             disable_shardable_fallback,
                                             canonical_src_path_leak,
                                             reason,
+                                            user_notice,
                                         };
                                     }
                                 }
@@ -3389,6 +3407,7 @@ async fn run_wrap_traced(
                         missing_env_keys,
                         manifest_env_key: Some(key),
                         reason,
+                        user_notice,
                         ..
                     } => {
                         if daemon_can_mount_real_manifest {
@@ -3451,6 +3470,7 @@ async fn run_wrap_traced(
                             disable_shardable_fallback: true,
                             canonical_src_path_leak: false,
                             reason,
+                            user_notice,
                         };
                     }
                     AttemptOutcome::Fallback {
@@ -3458,6 +3478,7 @@ async fn run_wrap_traced(
                         missing_env_keys,
                         manifest_env_key: None,
                         canonical_src_path_leak: true,
+                        user_notice,
                         ..
                     } => {
                         let _ = dc
@@ -3520,6 +3541,7 @@ async fn run_wrap_traced(
                             disable_shardable_fallback: true,
                             canonical_src_path_leak: false,
                             reason: Some("src_dir_path_baked_in_output".to_string()),
+                            user_notice,
                         };
                     }
                     AttemptOutcome::Fallback {
@@ -3529,6 +3551,7 @@ async fn run_wrap_traced(
                         disable_shardable_fallback: true,
                         canonical_src_path_leak: false,
                         reason,
+                        user_notice,
                     } => {
                         break 'reactive AttemptOutcome::Fallback {
                             missing_native_libs,
@@ -3537,6 +3560,7 @@ async fn run_wrap_traced(
                             disable_shardable_fallback: true,
                             canonical_src_path_leak: false,
                             reason,
+                            user_notice,
                         };
                     }
                     AttemptOutcome::Fallback {
@@ -3546,6 +3570,7 @@ async fn run_wrap_traced(
                         disable_shardable_fallback: false,
                         canonical_src_path_leak: false,
                         reason,
+                        user_notice,
                     } => {
                         if config.client.auto_env_discovery && !missing_env_keys.is_empty() {
                             let learnable = record_learned_env_and_warn_secrets(
@@ -3645,6 +3670,7 @@ async fn run_wrap_traced(
                             disable_shardable_fallback: false,
                             canonical_src_path_leak: false,
                             reason,
+                            user_notice,
                         };
                     }
                 }
@@ -3661,8 +3687,12 @@ async fn run_wrap_traced(
                 AttemptOutcome::Fallback {
                     disable_shardable_fallback: no_shard,
                     reason,
+                    user_notice,
                     ..
                 } => {
+                    if let Some(notice) = user_notice {
+                        eprintln!("shardc: {notice}");
+                    }
                     disable_shardable_fallback = no_shard || preserve_manifest_env_paths;
                     if (preserve_manifest_env_paths || ws_rel.is_some())
                         && reason
@@ -3919,13 +3949,23 @@ async fn run_wrap_traced(
             .await
         }
         Err(err) => {
-            tracing::warn!(error = %err, "remote execution failed; falling back to local rustc");
+            let trial_notice = err
+                .chain()
+                .find_map(|c| c.downcast_ref::<tonic::Status>())
+                .and_then(crate::client::daemon::parse_trial_limit_notice);
+            let effective_shardable_fallback = if let Some(notice) = trial_notice {
+                eprintln!("shardc: {notice}");
+                None
+            } else {
+                tracing::warn!(error = %err, "remote execution failed; falling back to local rustc");
+                shardable_fallback
+            };
             let reason_str = format!("direct_remote_error: {err}");
             if let Some(t) = trace.as_mut() {
                 t.set_fallback(reason_str.clone());
             }
             run_shardable_or_local_fallback(
-                shardable_fallback,
+                effective_shardable_fallback,
                 fallback_dag_ctx,
                 daemon,
                 config,
@@ -4089,6 +4129,9 @@ pub async fn run_status(config: &Config) -> anyhow::Result<()> {
             Some((HTTP2_STREAM_WINDOW_BYTES, HTTP2_CONN_WINDOW_BYTES)),
         )
         .await?;
+    let mut identity_client = IdentityServiceClient::new(channel.clone())
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
     let mut client = ExecutionServiceClient::new(channel)
         .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
@@ -4102,6 +4145,28 @@ pub async fn run_status(config: &Config) -> anyhow::Result<()> {
         "{}",
         format_cluster_status(&config.client.coordinator_url, &status)
     );
+
+    if let Ok(Ok(whoami_resp)) = tokio::time::timeout(
+        Duration::from_secs(5),
+        identity_client.who_am_i(WhoAmIRequest {}),
+    )
+    .await
+    {
+        let whoami = whoami_resp.into_inner();
+        let now_unix_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if let Some(line) = crate::client::onboard::format_trial_status_line(
+            whoami.trial_active_compile_ms,
+            whoami.trial_max_active_compile_ms,
+            whoami.trial_expires_at_unix_secs,
+            whoami.trial_limit_reached,
+            now_unix_secs,
+        ) {
+            println!("Trial:        {line}");
+        }
+    }
 
     Ok(())
 }
@@ -5032,6 +5097,7 @@ enum FinalizeRemoteOutcome {
         disable_shardable_fallback: bool,
         canonical_src_path_leak: bool,
         reason: Option<String>,
+        user_notice: Option<String>,
     },
 }
 
@@ -5158,6 +5224,7 @@ fn try_finalize_remote(
                             disable_shardable_fallback: true,
                             canonical_src_path_leak: false,
                             reason: Some(reason),
+                            user_notice: None,
                         };
                     }
                     Err(MaterializeError::CanonicalOutPathLeak) => {
@@ -5175,6 +5242,7 @@ fn try_finalize_remote(
                             disable_shardable_fallback: true,
                             canonical_src_path_leak: false,
                             reason: Some(reason),
+                            user_notice: None,
                         };
                     }
                     Err(MaterializeError::CanonicalSrcPathLeak) => {
@@ -5192,6 +5260,7 @@ fn try_finalize_remote(
                             disable_shardable_fallback: true,
                             canonical_src_path_leak: true,
                             reason: Some(reason),
+                            user_notice: None,
                         };
                     }
                     Err(MaterializeError::NotFound(digest)) => {
@@ -5280,6 +5349,8 @@ fn try_finalize_remote(
             retry_without_tree_bundles,
             missing_native_libs,
             stats,
+            user_notice,
+            disable_shardable_fallback,
         }) => {
             tracing::debug!(
                 %reason,
@@ -5298,9 +5369,10 @@ fn try_finalize_remote(
                 missing_native_libs,
                 missing_env_keys: Vec::new(),
                 manifest_env_key: None,
-                disable_shardable_fallback: false,
+                disable_shardable_fallback,
                 canonical_src_path_leak: false,
                 reason: Some(reason),
+                user_notice,
             };
         }
         Ok(RemoteDaemonOutcome::MissingStubs {
@@ -5328,6 +5400,7 @@ fn try_finalize_remote(
                     disable_shardable_fallback: false,
                     canonical_src_path_leak: false,
                     reason: Some("shadow_proc_macro_cas_evicted".to_string()),
+                    user_notice: None,
                 };
             }
             if let Some(t) = trace {
@@ -5359,6 +5432,7 @@ fn try_finalize_remote(
         disable_shardable_fallback: fallback_disable_shardable,
         canonical_src_path_leak: false,
         reason: fallback_reason,
+        user_notice: None,
     }
 }
 
@@ -6666,7 +6740,11 @@ async fn try_client_assembler_sharding(
             Ok(ClientShardsEvent::Unavailable {
                 reason,
                 retry_without_tree_bundles,
+                user_notice,
             }) => {
+                if let Some(notice) = user_notice {
+                    eprintln!("shardc: {notice}");
+                }
                 tracing::debug!(
                     %reason,
                     retry_without_tree_bundles,
@@ -7188,7 +7266,14 @@ async fn try_client_assembler_sharding(
                             stderr,
                         }));
                     }
-                    Ok(ClientShardsEvent::Unavailable { reason, .. }) => {
+                    Ok(ClientShardsEvent::Unavailable {
+                        reason,
+                        user_notice,
+                        ..
+                    }) => {
+                        if let Some(notice) = user_notice {
+                            eprintln!("shardc: {notice}");
+                        }
                         if barrier_ready_sent {
                             tracing::debug!(
                                 %reason,
@@ -9942,6 +10027,7 @@ mod tests {
             action_cache_hits: 0,
             action_cache_misses: 0,
             supports_crates_io_fetch: false,
+            advertised_burst_cores: 0,
         };
         let empty_text = format_cluster_status("http://127.0.0.1:9876", &empty_status);
         assert!(empty_text.contains("Coordinator: http://127.0.0.1:9876\n"));
@@ -10018,6 +10104,7 @@ mod tests {
             action_cache_hits: 3,
             action_cache_misses: 1,
             supports_crates_io_fetch: false,
+            advertised_burst_cores: 0,
         };
         let text = format_cluster_status("http://10.0.0.1:9876", &populated_status);
         assert!(text.contains("Coordinator: http://10.0.0.1:9876\n"));
@@ -10059,6 +10146,7 @@ mod tests {
             action_cache_hits: 0,
             action_cache_misses: 0,
             supports_crates_io_fetch: false,
+            advertised_burst_cores: 0,
         };
         let rtt_text = format_cluster_status("http://10.0.0.1:9876", &rtt_status);
         assert!(rtt_text.contains("w-wan: 0/16 jobs, 16 cores, speed=3.62, rtt=191.0ms, glibc=n/a"));
@@ -10432,6 +10520,7 @@ mod tests {
             action_cache_hits: 0,
             action_cache_misses: 0,
             supports_crates_io_fetch: false,
+            advertised_burst_cores: 0,
         };
         let rendered = format_cluster_status("http://127.0.0.1:9876", &status);
         assert!(rendered.contains("1.90.0 (x86_64-unknown-linux-gnu [+aarch64-apple-darwin])"));
@@ -10589,6 +10678,7 @@ mod tests {
             action_cache_hits: 0,
             action_cache_misses: 0,
             supports_crates_io_fetch: false,
+            advertised_burst_cores: 0,
         };
 
         let rendered = format_cluster_status("http://127.0.0.1:9876", &status);
@@ -10854,6 +10944,7 @@ mod tests {
                     action_cache_hits: 0,
                     action_cache_misses: 0,
                     supports_crates_io_fetch: false,
+                    advertised_burst_cores: 0,
                 }))
             }
 
@@ -11036,6 +11127,42 @@ mod tests {
             ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status>
             {
                 Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
             }
         }
 
@@ -12961,6 +13088,7 @@ mod tests {
                 disable_shardable_fallback,
                 canonical_src_path_leak: _,
                 reason,
+                user_notice: _,
             } => {
                 assert!(missing_native_libs.is_empty());
                 assert_eq!(missing_env_keys, vec!["FOO".to_string()]);
@@ -13022,6 +13150,7 @@ mod tests {
                 disable_shardable_fallback,
                 canonical_src_path_leak: _,
                 reason,
+                user_notice: _,
             } => {
                 assert!(missing_native_libs.is_empty());
                 assert_eq!(missing_env_keys, vec!["MY_DYN_KEY".to_string()]);
@@ -13139,6 +13268,7 @@ mod tests {
                 disable_shardable_fallback,
                 canonical_src_path_leak: _,
                 reason,
+                user_notice: _,
             } => {
                 assert!(missing_native_libs.is_empty());
                 assert!(missing_env_keys.is_empty());
@@ -13192,6 +13322,7 @@ mod tests {
                 disable_shardable_fallback,
                 canonical_src_path_leak: _,
                 reason,
+                user_notice: _,
             } => {
                 assert!(missing_native_libs.is_empty());
                 assert!(missing_env_keys.is_empty());

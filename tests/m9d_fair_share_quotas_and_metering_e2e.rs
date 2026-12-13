@@ -996,12 +996,16 @@ async fn m9d_e2e_weighted_fair_share_and_burst_cap_under_contention() {
         max_concurrent_jobs: 2,
         max_private_cas_bytes: 1024 * 1024,
         max_session_pin_bytes: 1024 * 1024,
+        max_active_compile_ms: None,
+        trial_expires_at_unix_secs: None,
     };
     let pro_quotas = TenantQuotas {
         fair_share_weight: 4,
         max_concurrent_jobs: 8,
         max_private_cas_bytes: 1024 * 1024,
         max_session_pin_bytes: 1024 * 1024,
+        max_active_compile_ms: None,
+        trial_expires_at_unix_secs: None,
     };
 
     let (_s_id, starter_secret) = create_token(
@@ -1336,6 +1340,8 @@ async fn m9d_e2e_soft_private_cas_lru_eviction_never_fails_builds_and_preserves_
         max_concurrent_jobs: 32,
         max_private_cas_bytes: 128 * 1024,
         max_session_pin_bytes: 1024 * 1024,
+        max_active_compile_ms: None,
+        trial_expires_at_unix_secs: None,
     };
     let (_pw_id, pw_secret) =
         create_token(&coord, AuthRole::Prewarmer, None, &["default"], None, "pw");

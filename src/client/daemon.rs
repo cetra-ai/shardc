@@ -96,6 +96,21 @@ const IMPLICIT_BUILD_IDLE_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 const EXPLICIT_BUILD_STALE_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_BUILD_STDERR_BYTES: usize = 64 * 1024;
 const MAX_IN_MEMORY_SPANS_PER_BUILD: usize = 4096;
+const TRIAL_NOTICE_COOLDOWN: Duration = Duration::from_secs(30);
+
+pub(crate) fn parse_trial_limit_notice(status: &tonic::Status) -> Option<String> {
+    if status.code() != Code::ResourceExhausted {
+        return None;
+    }
+    let msg = status.message();
+    let rest = msg.strip_prefix("trial_limit_reached:")?;
+    let clean_msg = rest
+        .split_once(": ")
+        .map(|(_, body)| body.trim())
+        .filter(|body| !body.is_empty())
+        .unwrap_or("Free trial limit reached. Upgrade at https://shardc.dev/dashboard");
+    Some(format!("{clean_msg} — falling back to local compilation"))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UploadPriority {
@@ -603,6 +618,7 @@ pub enum ClientShardsEvent {
     Unavailable {
         reason: String,
         retry_without_tree_bundles: bool,
+        user_notice: Option<String>,
     },
     MissingStubs {
         missing_stubs: Vec<(String, PathBuf)>,
@@ -633,6 +649,10 @@ pub enum RemoteDaemonOutcomeWire {
         missing_native_libs: Vec<String>,
         #[serde(default)]
         stats: RemoteTraceStats,
+        #[serde(default)]
+        user_notice: Option<String>,
+        #[serde(default)]
+        disable_shardable_fallback: bool,
     },
     MissingStubs {
         missing_stubs: Vec<(String, PathBuf)>,
@@ -681,6 +701,8 @@ pub enum DaemonResponse {
         reason: String,
         #[serde(default)]
         retry_without_tree_bundles: bool,
+        #[serde(default)]
+        user_notice: Option<String>,
     },
     ExecuteShardsMissingStubs {
         missing_stubs: Vec<(String, PathBuf)>,
@@ -753,8 +775,13 @@ pub enum DaemonResponse {
         size_bytes: u64,
     },
     CObjectMiss,
+    CObjectMissWithNotice {
+        user_notice: String,
+    },
     CObjectStored {
         stored: bool,
+        #[serde(default)]
+        user_notice: Option<String>,
     },
     ClangWorkerAvailable {
         available: bool,
@@ -768,6 +795,8 @@ pub enum DaemonResponse {
         digest: Option<String>,
         size_bytes: u64,
         fallback_reason: Option<String>,
+        #[serde(default)]
+        user_notice: Option<String>,
     },
     Ack,
     ShutdownAck,
@@ -801,12 +830,28 @@ pub struct SerializedExecuteCRequest {
 }
 
 #[derive(Debug)]
+pub enum CObjectGetOutcome {
+    Hit(CObjectHitOutcome),
+    Miss { user_notice: Option<String> },
+}
+
+#[derive(Debug)]
+pub struct CObjectPutOutcome {
+    pub stored: bool,
+    pub user_notice: Option<String>,
+}
+
+#[derive(Debug)]
 pub enum ExecuteCRemoteOutcome {
     Completed {
         hit: CObjectHitOutcome,
         cache_hit: bool,
     },
     Fallback(String),
+    FallbackWithNotice {
+        reason: String,
+        user_notice: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -847,6 +892,8 @@ pub enum RemoteDaemonOutcome {
         retry_without_tree_bundles: bool,
         missing_native_libs: Vec<String>,
         stats: RemoteTraceStats,
+        user_notice: Option<String>,
+        disable_shardable_fallback: bool,
     },
     MissingStubs {
         missing_stubs: Vec<(String, PathBuf)>,
@@ -1587,6 +1634,7 @@ fn pack_tree_bundle_with_cache(
 #[derive(Clone)]
 enum UploadOutcome {
     Transport(String),
+    TrialLimit { reason: String, notice: String },
     Other(String),
 }
 
@@ -1606,15 +1654,30 @@ struct CasChannelPool {
     channel_gen: u64,
     channels: Vec<CoordinatorChannel>,
     next_idx: AtomicUsize,
+    http_client: reqwest::Client,
+    presigned_download_supported: AtomicBool,
 }
 
 impl CasChannelPool {
-    fn from_single_channel(channel_gen: u64, channel: CoordinatorChannel) -> Self {
+    fn new(channel_gen: u64, channels: Vec<CoordinatorChannel>) -> Self {
+        let http_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .read_timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(120))
+            .build()
+            .expect("failed to build presigned HTTP client");
         Self {
             channel_gen,
-            channels: vec![channel],
+            channels,
             next_idx: AtomicUsize::new(0),
+            http_client,
+            presigned_download_supported: AtomicBool::new(true),
         }
+    }
+
+    fn from_single_channel(channel_gen: u64, channel: CoordinatorChannel) -> Self {
+        Self::new(channel_gen, vec![channel])
     }
 
     fn next_client(&self) -> CasServiceClient<CoordinatorChannel> {
@@ -1622,6 +1685,63 @@ impl CasChannelPool {
         CasServiceClient::new(self.channels[idx].clone())
             .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+    }
+
+    async fn fetch_presigned_download_urls(&self, digests: &[String]) -> HashMap<String, String> {
+        let mut urls = HashMap::new();
+        if digests.is_empty() || !self.presigned_download_supported.load(Ordering::Relaxed) {
+            return urls;
+        }
+        let mut unique_digests: Vec<String> = Vec::with_capacity(digests.len());
+        let mut requested: HashSet<&str> = HashSet::with_capacity(digests.len());
+        for d in digests {
+            if requested.insert(d.as_str()) {
+                unique_digests.push(d.clone());
+            }
+        }
+        for chunk in unique_digests.chunks(crate::s3_cas::MAX_PRESIGNED_RPC_ITEMS) {
+            if !self.presigned_download_supported.load(Ordering::Relaxed) {
+                break;
+            }
+            let mut client = self.next_client();
+            match client
+                .get_presigned_download_urls(crate::proto::GetPresignedDownloadUrlsRequest {
+                    digests: chunk.to_vec(),
+                })
+                .await
+            {
+                Ok(resp) => {
+                    for entry in resp.into_inner().urls {
+                        if !requested.contains(entry.digest.as_str()) {
+                            continue;
+                        }
+                        if let Err(err) = validate_presigned_download_url(&entry.url) {
+                            tracing::debug!(
+                                digest = %entry.digest,
+                                error = %err,
+                                "ignoring invalid presigned download URL"
+                            );
+                            continue;
+                        }
+                        urls.insert(entry.digest, entry.url);
+                    }
+                }
+                Err(status) if status.code() == Code::Unimplemented => {
+                    self.presigned_download_supported
+                        .store(false, Ordering::Relaxed);
+                    break;
+                }
+                Err(status) => {
+                    tracing::debug!(
+                        code = ?status.code(),
+                        message = %status.message(),
+                        "GetPresignedDownloadUrls failed; falling back to gRPC CAS"
+                    );
+                    break;
+                }
+            }
+        }
+        urls
     }
 }
 
@@ -2515,11 +2635,34 @@ struct DaemonState {
     wan_rtt_threshold_ms: u64,
     wan_zstd_level: u32,
     shadow_negative_cache: ShadowNegativeCache,
+    last_trial_notice_at: std::sync::Mutex<Option<Instant>>,
 }
 
 type ShadowNegativeCache = std::sync::Mutex<HashMap<(String, String, String), (String, Instant)>>;
 
 impl DaemonState {
+    fn maybe_emit_trial_notice_msg(&self, notice: String) -> Option<String> {
+        let now = Instant::now();
+        let mut guard = self
+            .last_trial_notice_at
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(prev) = *guard
+            && now.duration_since(prev) < TRIAL_NOTICE_COOLDOWN
+        {
+            return None;
+        }
+        *guard = Some(now);
+        Some(notice)
+    }
+
+    fn maybe_emit_trial_notice(&self, status: &tonic::Status) -> (bool, Option<String>) {
+        if let Some(notice) = parse_trial_limit_notice(status) {
+            (true, self.maybe_emit_trial_notice_msg(notice))
+        } else {
+            (false, None)
+        }
+    }
     fn channel_cache_key(&self, coordinator_url: &str) -> (String, String) {
         (
             coordinator_url.to_string(),
@@ -2689,11 +2832,7 @@ impl DaemonState {
         let mut guard = self.cas_channels.lock().await;
         let pool = guard.entry(key).or_insert_with(|| {
             let channel_gen = self.next_channel_gen.fetch_add(1, Ordering::Relaxed);
-            Arc::new(CasChannelPool {
-                channel_gen,
-                channels,
-                next_idx: AtomicUsize::new(0),
-            })
+            Arc::new(CasChannelPool::new(channel_gen, channels))
         });
         Ok(Arc::clone(pool))
     }
@@ -3695,6 +3834,15 @@ impl DaemonState {
                     );
                     state.clear_sysroot_prewarm_started(&coordinator_url, &target_triple);
                 }
+                Err(UploadError::TrialLimit { reason, .. }) => {
+                    tracing::debug!(
+                        %coordinator_url,
+                        %target_triple,
+                        %reason,
+                        "sysroot prewarm upload hit trial limit"
+                    );
+                    state.clear_sysroot_prewarm_started(&coordinator_url, &target_triple);
+                }
                 Err(UploadError::Other(reason)) => {
                     tracing::debug!(
                         %coordinator_url,
@@ -3956,6 +4104,7 @@ pub async fn run_daemon_with_shutdown(
         wan_rtt_threshold_ms: config.client.wan_rtt_threshold_ms,
         wan_zstd_level: config.client.wan_zstd_level,
         shadow_negative_cache: std::sync::Mutex::new(HashMap::new()),
+        last_trial_notice_at: std::sync::Mutex::new(None),
     });
 
     let tick_interval = idle_timeout
@@ -4511,6 +4660,8 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                     retry_without_tree_bundles,
                     missing_native_libs,
                     stats,
+                    user_notice,
+                    disable_shardable_fallback,
                 } => {
                     let resp = DaemonResponse::ExecuteRemoteResult {
                         outcome: RemoteDaemonOutcomeWire::Fallback {
@@ -4518,6 +4669,8 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                             retry_without_tree_bundles,
                             missing_native_libs,
                             stats,
+                            user_notice,
+                            disable_shardable_fallback,
                         },
                     };
                     write_json_frame(&mut write_half, &resp).await?;
@@ -4691,11 +4844,14 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                             .await?;
                         }
                         Err(err) => {
+                            let message = err
+                                .chain()
+                                .find_map(|c| c.downcast_ref::<tonic::Status>())
+                                .and_then(parse_trial_limit_notice)
+                                .unwrap_or_else(|| format!("HydrateStubs failed: {err:#}"));
                             write_json_frame(
                                 &mut write_half,
-                                &DaemonResponse::Error {
-                                    message: format!("HydrateStubs failed: {err:#}"),
-                                },
+                                &DaemonResponse::Error { message },
                             )
                             .await?;
                         }
@@ -5131,6 +5287,7 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                     stderr,
                     object_path,
                     rel_path,
+                    true,
                 )
                 .await
             };
@@ -5305,7 +5462,10 @@ async fn enqueue_async_put_c_object(
         || stdout.len() > MAX_C_OBJECT_STDIO_BYTES
         || stderr.len() > MAX_C_OBJECT_STDIO_BYTES
     {
-        return DaemonResponse::CObjectStored { stored: false };
+        return DaemonResponse::CObjectStored {
+            stored: false,
+            user_notice: None,
+        };
     }
 
     let key = state.channel_cache_key(&coordinator_url);
@@ -5318,12 +5478,18 @@ async fn enqueue_async_put_c_object(
             })
     };
     if c_cache_unsupported {
-        return DaemonResponse::CObjectStored { stored: false };
+        return DaemonResponse::CObjectStored {
+            stored: false,
+            user_notice: None,
+        };
     }
 
     let Ok(queue_permit) = state.bg_c_put_queue_sem.clone().try_acquire_owned() else {
         tracing::debug!("async PutCObject queue saturated; dropping cache write");
-        return DaemonResponse::CObjectStored { stored: false };
+        return DaemonResponse::CObjectStored {
+            stored: false,
+            user_notice: None,
+        };
     };
 
     let staging_dir = state.staging_dir.clone();
@@ -5335,11 +5501,17 @@ async fn enqueue_async_put_c_object(
         Ok(Ok(snapshot)) => snapshot,
         Ok(Err(err)) => {
             tracing::debug!(error = %err, "async PutCObject snapshot failed");
-            return DaemonResponse::CObjectStored { stored: false };
+            return DaemonResponse::CObjectStored {
+                stored: false,
+                user_notice: None,
+            };
         }
         Err(err) => {
             tracing::debug!(error = %err, "async PutCObject snapshot task panicked");
-            return DaemonResponse::CObjectStored { stored: false };
+            return DaemonResponse::CObjectStored {
+                stored: false,
+                user_notice: None,
+            };
         }
     };
 
@@ -5362,11 +5534,20 @@ async fn enqueue_async_put_c_object(
             stderr,
             snapshot_path,
             rel_path,
+            false,
         )
         .await;
     });
 
-    DaemonResponse::CObjectStored { stored: true }
+    DaemonResponse::CObjectStored {
+        stored: true,
+        user_notice: None,
+    }
+}
+
+struct StageCObjectError {
+    reason: &'static str,
+    trial_notice: Option<String>,
 }
 
 async fn stage_c_object_output(
@@ -5377,14 +5558,20 @@ async fn stage_c_object_output(
     effective_staging_dir: &Path,
     staged_tracker: &SharedStagedTracker,
     log_ctx: &str,
-) -> Result<PathBuf, &'static str> {
+) -> Result<PathBuf, StageCObjectError> {
     if CasStore::validate_digest(&obj.digest).is_err() || obj.is_executable {
-        return Err("invalid object_file metadata");
+        return Err(StageCObjectError {
+            reason: "invalid object_file metadata",
+            trial_notice: None,
+        });
     }
 
     if let Some(inline) = inline_object {
         if inline.digest != obj.digest {
-            return Err("inline object digest mismatch");
+            return Err(StageCObjectError {
+                reason: "inline object digest mismatch",
+                trial_notice: None,
+            });
         }
         let staging_dir_clone = effective_staging_dir.to_path_buf();
         let expected_size = obj.size_bytes;
@@ -5446,11 +5633,17 @@ async fn stage_c_object_output(
             Ok(Ok(path)) => Ok(path),
             Ok(Err(err)) => {
                 tracing::debug!(error = %err, "{log_ctx_owned} inline staging failed");
-                Err("inline staging failed")
+                Err(StageCObjectError {
+                    reason: "inline staging failed",
+                    trial_notice: None,
+                })
             }
             Err(err) => {
                 tracing::debug!(error = %err, "{log_ctx_owned} inline staging task panicked");
-                Err("inline staging panicked")
+                Err(StageCObjectError {
+                    reason: "inline staging panicked",
+                    trial_notice: None,
+                })
             }
         }
     } else {
@@ -5458,7 +5651,10 @@ async fn stage_c_object_output(
             Ok(pool) => pool,
             Err(err) => {
                 tracing::debug!(%coordinator_url, error = %err, "{log_ctx} CAS pool connect failed");
-                return Err("cas pool connect failed");
+                return Err(StageCObjectError {
+                    reason: "cas pool connect failed",
+                    trial_notice: None,
+                });
             }
         };
         match download_verified_blob_to_file(
@@ -5477,13 +5673,32 @@ async fn stage_c_object_output(
                 state
                     .evict_cas_pool(coordinator_url, cas_pool.channel_gen)
                     .await;
-                Err("cas download transport error")
+                Err(StageCObjectError {
+                    reason: "cas download transport error",
+                    trial_notice: None,
+                })
             }
-            Err(OutputDownloadError::NotFound(_)) | Err(OutputDownloadError::Other(_)) => {
-                Err("cas download failed")
+            Err(OutputDownloadError::NotFound(_)) => Err(StageCObjectError {
+                reason: "cas download failed",
+                trial_notice: None,
+            }),
+            Err(OutputDownloadError::Other(err)) => {
+                let trial_notice = err
+                    .chain()
+                    .find_map(|c| c.downcast_ref::<tonic::Status>())
+                    .and_then(parse_trial_limit_notice);
+                Err(StageCObjectError {
+                    reason: "cas download failed",
+                    trial_notice,
+                })
             }
         }
     }
+}
+
+struct StreamUploadError {
+    reason: String,
+    trial_notice: Option<String>,
 }
 
 async fn stream_upload_blob_from_path(
@@ -5494,13 +5709,16 @@ async fn stream_upload_blob_from_path(
     size_bytes: u64,
     session_id: &str,
     log_ctx: &str,
-) -> Result<(), String> {
+) -> Result<(), StreamUploadError> {
     let cas_pool = state
         .get_or_connect_cas_pool(coordinator_url)
         .await
         .map_err(|err| {
             tracing::debug!(%coordinator_url, error = %err, "{log_ctx} CAS pool connect failed");
-            format!("CAS pool connect failed: {err}")
+            StreamUploadError {
+                reason: format!("CAS pool connect failed: {err}"),
+                trial_notice: None,
+            }
         })?;
 
     let (res_tx, mut res_rx) = mpsc::channel::<Result<BlobChunk, CasError>>(8);
@@ -5538,7 +5756,10 @@ async fn stream_upload_blob_from_path(
         .await;
     if let Some(err) = enc_err.lock().unwrap_or_else(|p| p.into_inner()).clone() {
         tracing::debug!(%digest, error = %err, "{log_ctx} stream encode failed");
-        return Err(format!("stream encode failed: {err}"));
+        return Err(StreamUploadError {
+            reason: format!("stream encode failed: {err}"),
+            trial_notice: None,
+        });
     }
     if let Err(status) = rpc_res {
         tracing::debug!(%coordinator_url, %digest, %status, "{log_ctx} UploadBlob failed");
@@ -5547,18 +5768,31 @@ async fn stream_upload_blob_from_path(
                 .evict_cas_pool(coordinator_url, cas_pool.channel_gen)
                 .await;
         }
-        return Err(format!("UploadBlob failed: {status}"));
+        return Err(StreamUploadError {
+            reason: format!("UploadBlob failed: {status}"),
+            trial_notice: parse_trial_limit_notice(&status),
+        });
     }
     let _ = (&mut bridge_guard.0).await;
     let _ = (&mut enc_guard.0).await;
     if let Some(err) = enc_err.lock().unwrap_or_else(|p| p.into_inner()).clone() {
         tracing::debug!(%digest, error = %err, "{log_ctx} stream encode failed after UploadBlob");
-        return Err(format!("stream encode failed: {err}"));
+        return Err(StreamUploadError {
+            reason: format!("stream encode failed: {err}"),
+            trial_notice: None,
+        });
     }
     Ok(())
 }
 
 fn execute_c_fallback(reason: impl Into<String>) -> DaemonResponse {
+    execute_c_fallback_with_notice(reason, None)
+}
+
+fn execute_c_fallback_with_notice(
+    reason: impl Into<String>,
+    user_notice: Option<String>,
+) -> DaemonResponse {
     DaemonResponse::ExecuteCRemoteResult {
         cache_hit: false,
         exit_code: 0,
@@ -5568,6 +5802,7 @@ fn execute_c_fallback(reason: impl Into<String>) -> DaemonResponse {
         digest: None,
         size_bytes: 0,
         fallback_reason: Some(reason.into()),
+        user_notice,
     }
 }
 
@@ -5648,7 +5883,11 @@ async fn handle_execute_c_remote(
                 if is_transport_status(&status) {
                     state.evict_channel(coordinator_url, channel_gen).await;
                 }
-                return execute_c_fallback(format!("FindMissingBlobs failed: {status}"));
+                let (_, user_notice) = state.maybe_emit_trial_notice(&status);
+                return execute_c_fallback_with_notice(
+                    format!("FindMissingBlobs failed: {status}"),
+                    user_notice,
+                );
             }
         };
         if !missing.is_empty() {
@@ -5659,7 +5898,7 @@ async fn handle_execute_c_remote(
             else {
                 return execute_c_fallback("upload scheduler closed");
             };
-            if let Err(reason) = stream_upload_blob_from_path(
+            if let Err(err) = stream_upload_blob_from_path(
                 state,
                 coordinator_url,
                 &request.preprocessed_digest,
@@ -5670,7 +5909,10 @@ async fn handle_execute_c_remote(
             )
             .await
             {
-                return execute_c_fallback(reason);
+                let user_notice = err
+                    .trial_notice
+                    .and_then(|n| state.maybe_emit_trial_notice_msg(n));
+                return execute_c_fallback_with_notice(err.reason, user_notice);
             }
         }
         None
@@ -5704,7 +5946,11 @@ async fn handle_execute_c_remote(
                 if is_transport_status(&status) {
                     state.evict_channel(coordinator_url, channel_gen).await;
                 }
-                return execute_c_fallback(format!("ExecuteC RPC failed: {status}"));
+                let (_, user_notice) = state.maybe_emit_trial_notice(&status);
+                return execute_c_fallback_with_notice(
+                    format!("ExecuteC RPC failed: {status}"),
+                    user_notice,
+                );
             }
         };
 
@@ -5716,7 +5962,7 @@ async fn handle_execute_c_remote(
             else {
                 return execute_c_fallback("upload scheduler closed");
             };
-            if let Err(reason) = stream_upload_blob_from_path(
+            if let Err(err) = stream_upload_blob_from_path(
                 state,
                 coordinator_url,
                 &request.preprocessed_digest,
@@ -5727,7 +5973,10 @@ async fn handle_execute_c_remote(
             )
             .await
             {
-                return execute_c_fallback(reason);
+                let user_notice = err
+                    .trial_notice
+                    .and_then(|n| state.maybe_emit_trial_notice_msg(n));
+                return execute_c_fallback_with_notice(err.reason, user_notice);
             }
             continue;
         }
@@ -5761,7 +6010,12 @@ async fn handle_execute_c_remote(
         .await
         {
             Ok(path) => path,
-            Err(reason) => return execute_c_fallback(reason),
+            Err(err) => {
+                let user_notice = err
+                    .trial_notice
+                    .and_then(|n| state.maybe_emit_trial_notice_msg(n));
+                return execute_c_fallback_with_notice(err.reason, user_notice);
+            }
         };
 
         return DaemonResponse::ExecuteCRemoteResult {
@@ -5773,6 +6027,7 @@ async fn handle_execute_c_remote(
             digest: Some(obj.digest),
             size_bytes: obj.size_bytes,
             fallback_reason: None,
+            user_notice: None,
         };
     }
 
@@ -5825,6 +6080,9 @@ async fn handle_get_c_object(
             if is_transport_status(&status) {
                 state.evict_channel(coordinator_url, channel_gen).await;
             }
+            if let (_, Some(user_notice)) = state.maybe_emit_trial_notice(&status) {
+                return DaemonResponse::CObjectMissWithNotice { user_notice };
+            }
             return DaemonResponse::CObjectMiss;
         }
     };
@@ -5842,7 +6100,7 @@ async fn handle_get_c_object(
         return DaemonResponse::CObjectMiss;
     };
 
-    let Ok(staged_path) = stage_c_object_output(
+    let staged_path = match stage_c_object_output(
         state,
         coordinator_url,
         &obj,
@@ -5852,8 +6110,16 @@ async fn handle_get_c_object(
         "GetCObject",
     )
     .await
-    else {
-        return DaemonResponse::CObjectMiss;
+    {
+        Ok(path) => path,
+        Err(err) => {
+            if let Some(notice) = err.trial_notice
+                && let Some(user_notice) = state.maybe_emit_trial_notice_msg(notice)
+            {
+                return DaemonResponse::CObjectMissWithNotice { user_notice };
+            }
+            return DaemonResponse::CObjectMiss;
+        }
     };
 
     DaemonResponse::CObjectHit {
@@ -5876,23 +6142,33 @@ async fn handle_put_c_object(
     stderr: Vec<u8>,
     object_path: PathBuf,
     rel_path: String,
+    emit_notice: bool,
 ) -> DaemonResponse {
     if exit_code != 0
         || stdout.len() > MAX_C_OBJECT_STDIO_BYTES
         || stderr.len() > MAX_C_OBJECT_STDIO_BYTES
     {
-        return DaemonResponse::CObjectStored { stored: false };
+        return DaemonResponse::CObjectStored {
+            stored: false,
+            user_notice: None,
+        };
     }
 
     let (channel_gen, channel) = match state.get_or_connect_channel(coordinator_url).await {
         Ok(c) => c,
         Err(err) => {
             tracing::debug!(%coordinator_url, error = %err, "PutCObject channel connect failed");
-            return DaemonResponse::CObjectStored { stored: false };
+            return DaemonResponse::CObjectStored {
+                stored: false,
+                user_notice: None,
+            };
         }
     };
     if state.is_c_object_cache_unsupported(coordinator_url, channel_gen) {
-        return DaemonResponse::CObjectStored { stored: false };
+        return DaemonResponse::CObjectStored {
+            stored: false,
+            user_notice: None,
+        };
     }
 
     let Some(_permit) = state
@@ -5900,7 +6176,10 @@ async fn handle_put_c_object(
         .acquire(UploadPriority::BackgroundCacheWrite)
         .await
     else {
-        return DaemonResponse::CObjectStored { stored: false };
+        return DaemonResponse::CObjectStored {
+            stored: false,
+            user_notice: None,
+        };
     };
 
     let hash_path = object_path.clone();
@@ -5912,15 +6191,24 @@ async fn handle_put_c_object(
         Ok(Ok(pair)) => pair,
         Ok(Err(err)) => {
             tracing::debug!(error = %err, "PutCObject hash_file_streaming failed");
-            return DaemonResponse::CObjectStored { stored: false };
+            return DaemonResponse::CObjectStored {
+                stored: false,
+                user_notice: None,
+            };
         }
         Err(err) => {
             tracing::debug!(error = %err, "PutCObject hash task panicked");
-            return DaemonResponse::CObjectStored { stored: false };
+            return DaemonResponse::CObjectStored {
+                stored: false,
+                user_notice: None,
+            };
         }
     };
     if size_bytes > MAX_CLIENT_C_OBJECT_UPLOAD_BYTES {
-        return DaemonResponse::CObjectStored { stored: false };
+        return DaemonResponse::CObjectStored {
+            stored: false,
+            user_notice: None,
+        };
     }
 
     let mut lease_cas_client = CasServiceClient::new(channel.clone())
@@ -5958,11 +6246,17 @@ async fn handle_put_c_object(
             Ok(Ok(blob)) => Some(blob),
             Ok(Err(err)) => {
                 tracing::debug!(error = %err, "PutCObject inline read failed");
-                return DaemonResponse::CObjectStored { stored: false };
+                return DaemonResponse::CObjectStored {
+                    stored: false,
+                    user_notice: None,
+                };
             }
             Err(err) => {
                 tracing::debug!(error = %err, "PutCObject inline read task panicked");
-                return DaemonResponse::CObjectStored { stored: false };
+                return DaemonResponse::CObjectStored {
+                    stored: false,
+                    user_notice: None,
+                };
             }
         }
     } else {
@@ -5980,12 +6274,20 @@ async fn handle_put_c_object(
                 if is_transport_status(&status) {
                     state.evict_channel(coordinator_url, channel_gen).await;
                 }
-                return DaemonResponse::CObjectStored { stored: false };
+                let user_notice = if emit_notice {
+                    state.maybe_emit_trial_notice(&status).1
+                } else {
+                    None
+                };
+                return DaemonResponse::CObjectStored {
+                    stored: false,
+                    user_notice,
+                };
             }
         };
 
         if !missing.is_empty()
-            && stream_upload_blob_from_path(
+            && let Err(err) = stream_upload_blob_from_path(
                 state,
                 coordinator_url,
                 &digest,
@@ -5995,9 +6297,17 @@ async fn handle_put_c_object(
                 "PutCObject",
             )
             .await
-            .is_err()
         {
-            return DaemonResponse::CObjectStored { stored: false };
+            let user_notice = if emit_notice {
+                err.trial_notice
+                    .and_then(|n| state.maybe_emit_trial_notice_msg(n))
+            } else {
+                None
+            };
+            return DaemonResponse::CObjectStored {
+                stored: false,
+                user_notice,
+            };
         }
         None
     };
@@ -6022,17 +6332,29 @@ async fn handle_put_c_object(
     match exec_client.put_c_object_result(put_req).await {
         Ok(resp) => DaemonResponse::CObjectStored {
             stored: resp.into_inner().stored,
+            user_notice: None,
         },
         Err(status) if status.code() == Code::Unimplemented => {
             state.mark_c_object_cache_unsupported(coordinator_url, channel_gen);
-            DaemonResponse::CObjectStored { stored: false }
+            DaemonResponse::CObjectStored {
+                stored: false,
+                user_notice: None,
+            }
         }
         Err(status) => {
             tracing::debug!(%coordinator_url, %status, "PutCObjectResult RPC failed");
             if is_transport_status(&status) {
                 state.evict_channel(coordinator_url, channel_gen).await;
             }
-            DaemonResponse::CObjectStored { stored: false }
+            let user_notice = if emit_notice {
+                state.maybe_emit_trial_notice(&status).1
+            } else {
+                None
+            };
+            DaemonResponse::CObjectStored {
+                stored: false,
+                user_notice,
+            }
         }
     }
 }
@@ -6123,6 +6445,8 @@ enum RemotePipelineOutcome {
         retry_without_tree_bundles: bool,
         missing_native_libs: Vec<String>,
         stats: RemoteTraceStats,
+        user_notice: Option<String>,
+        disable_shardable_fallback: bool,
     },
     MissingStubs {
         missing_stubs: Vec<(String, PathBuf)>,
@@ -6139,6 +6463,7 @@ enum OutputDownloadError {
 
 enum UploadError {
     Transport(String),
+    TrialLimit { reason: String, notice: String },
     Other(String),
 }
 
@@ -6407,6 +6732,8 @@ async fn try_complete_from_ac_hit(
                 retry_without_tree_bundles: false,
                 missing_native_libs: Vec::new(),
                 stats: stats.clone(),
+                user_notice: None,
+                disable_shardable_fallback: false,
             });
         }
     };
@@ -6465,14 +6792,25 @@ async fn try_complete_from_ac_hit(
                 retry_without_tree_bundles: false,
                 missing_native_libs: Vec::new(),
                 stats: stats.clone(),
+                user_notice: None,
+                disable_shardable_fallback: false,
             })
         }
-        Err(OutputDownloadError::Other(err)) => Some(RemotePipelineOutcome::Fallback {
-            reason: format!("action cache output verification failed: {err:#}"),
-            retry_without_tree_bundles: false,
-            missing_native_libs: Vec::new(),
-            stats: stats.clone(),
-        }),
+        Err(OutputDownloadError::Other(err)) => {
+            let (disable_shardable_fallback, user_notice) = err
+                .chain()
+                .find_map(|c| c.downcast_ref::<tonic::Status>())
+                .map(|s| state.maybe_emit_trial_notice(s))
+                .unwrap_or((false, None));
+            Some(RemotePipelineOutcome::Fallback {
+                reason: format!("action cache output verification failed: {err:#}"),
+                retry_without_tree_bundles: false,
+                missing_native_libs: Vec::new(),
+                stats: stats.clone(),
+                user_notice,
+                disable_shardable_fallback,
+            })
+        }
     }
 }
 
@@ -6499,6 +6837,8 @@ async fn execute_remote_pipeline(
                 retry_without_tree_bundles: false,
                 missing_native_libs: Vec::new(),
                 stats,
+                user_notice: None,
+                disable_shardable_fallback: false,
             };
         }
     };
@@ -6523,6 +6863,8 @@ async fn execute_remote_pipeline(
                 retry_without_tree_bundles: false,
                 missing_native_libs: Vec::new(),
                 stats,
+                user_notice: None,
+                disable_shardable_fallback: false,
             };
         }
     };
@@ -6542,6 +6884,8 @@ async fn execute_remote_pipeline(
                 retry_without_tree_bundles: false,
                 missing_native_libs: Vec::new(),
                 stats,
+                user_notice: None,
+                disable_shardable_fallback: false,
             };
         }
     };
@@ -6573,6 +6917,8 @@ async fn execute_remote_pipeline(
                     retry_without_tree_bundles: false,
                     missing_native_libs: Vec::new(),
                     stats,
+                    user_notice: None,
+                    disable_shardable_fallback: false,
                 };
             }
             Err(err) => {
@@ -6581,6 +6927,8 @@ async fn execute_remote_pipeline(
                     retry_without_tree_bundles: false,
                     missing_native_libs: Vec::new(),
                     stats,
+                    user_notice: None,
+                    disable_shardable_fallback: false,
                 };
             }
         }
@@ -6602,6 +6950,8 @@ async fn execute_remote_pipeline(
                         retry_without_tree_bundles: false,
                         missing_native_libs: Vec::new(),
                         stats,
+                        user_notice: None,
+                        disable_shardable_fallback: false,
                     };
                 }
                 Err(err) => {
@@ -6610,6 +6960,8 @@ async fn execute_remote_pipeline(
                         retry_without_tree_bundles: false,
                         missing_native_libs: Vec::new(),
                         stats,
+                        user_notice: None,
+                        disable_shardable_fallback: false,
                     };
                 }
             }
@@ -6699,11 +7051,15 @@ async fn execute_remote_pipeline(
                     if is_transport_status(&status) {
                         state.evict_channel(coordinator_url, channel_gen).await;
                     }
+                    let (disable_shardable_fallback, user_notice) =
+                        state.maybe_emit_trial_notice(&status);
                     return RemotePipelineOutcome::Fallback {
                         reason: format!("PrepareAction failed: {status}"),
                         retry_without_tree_bundles: false,
                         missing_native_libs: Vec::new(),
                         stats,
+                        user_notice,
+                        disable_shardable_fallback,
                     };
                 }
             }
@@ -6754,11 +7110,15 @@ async fn execute_remote_pipeline(
                     if is_transport_status(&status) {
                         state.evict_channel(coordinator_url, channel_gen).await;
                     }
+                    let (disable_shardable_fallback, user_notice) =
+                        state.maybe_emit_trial_notice(&status);
                     return RemotePipelineOutcome::Fallback {
                         reason: format!("GetActionResult failed: {status}"),
                         retry_without_tree_bundles: false,
                         missing_native_libs: Vec::new(),
                         stats,
+                        user_notice,
+                        disable_shardable_fallback,
                     };
                 }
             }
@@ -6779,6 +7139,8 @@ async fn execute_remote_pipeline(
                         retry_without_tree_bundles: false,
                         missing_native_libs: Vec::new(),
                         stats,
+                        user_notice: None,
+                        disable_shardable_fallback: false,
                     };
                 }
                 Err(err) => {
@@ -6787,6 +7149,8 @@ async fn execute_remote_pipeline(
                         retry_without_tree_bundles: false,
                         missing_native_libs: Vec::new(),
                         stats,
+                        user_notice: None,
+                        disable_shardable_fallback: false,
                     };
                 }
             }
@@ -6820,11 +7184,15 @@ async fn execute_remote_pipeline(
                     if is_transport_status(&status) {
                         state.evict_channel(coordinator_url, channel_gen).await;
                     }
+                    let (disable_shardable_fallback, user_notice) =
+                        state.maybe_emit_trial_notice(&status);
                     return RemotePipelineOutcome::Fallback {
                         reason: format!("FindMissingBlobs failed: {status}"),
                         retry_without_tree_bundles: false,
                         missing_native_libs: Vec::new(),
                         stats,
+                        user_notice,
+                        disable_shardable_fallback,
                     };
                 }
             }
@@ -6884,6 +7252,19 @@ async fn execute_remote_pipeline(
                         retry_without_tree_bundles: false,
                         missing_native_libs: Vec::new(),
                         stats,
+                        user_notice: None,
+                        disable_shardable_fallback: false,
+                    };
+                }
+                UploadError::TrialLimit { reason, notice } => {
+                    let user_notice = state.maybe_emit_trial_notice_msg(notice);
+                    return RemotePipelineOutcome::Fallback {
+                        reason,
+                        retry_without_tree_bundles: false,
+                        missing_native_libs: Vec::new(),
+                        stats,
+                        user_notice,
+                        disable_shardable_fallback: true,
                     };
                 }
                 UploadError::Other(reason) => {
@@ -6892,6 +7273,8 @@ async fn execute_remote_pipeline(
                         retry_without_tree_bundles: false,
                         missing_native_libs: Vec::new(),
                         stats,
+                        user_notice: None,
+                        disable_shardable_fallback: false,
                     };
                 }
             },
@@ -6917,6 +7300,8 @@ async fn execute_remote_pipeline(
                 if is_transport_status(&status) {
                     state.evict_channel(coordinator_url, channel_gen).await;
                 }
+                let (disable_shardable_fallback, user_notice) =
+                    state.maybe_emit_trial_notice(&status);
                 let retry_without_tree_bundles = has_tree_bundles
                     && status.code() == Code::InvalidArgument
                     && req.link_mode != crate::proto::LinkMode::ClientVirtualSysroot as i32;
@@ -6925,6 +7310,8 @@ async fn execute_remote_pipeline(
                     retry_without_tree_bundles,
                     missing_native_libs: Vec::new(),
                     stats,
+                    user_notice,
+                    disable_shardable_fallback,
                 };
             }
         };
@@ -6939,6 +7326,8 @@ async fn execute_remote_pipeline(
                     if is_transport_status(&status) {
                         state.evict_channel(coordinator_url, channel_gen).await;
                     }
+                    let (disable_shardable_fallback, user_notice) =
+                        state.maybe_emit_trial_notice(&status);
                     let retry_without_tree_bundles = has_tree_bundles
                         && status.code() == Code::InvalidArgument
                         && req.link_mode != crate::proto::LinkMode::ClientVirtualSysroot as i32;
@@ -6947,6 +7336,8 @@ async fn execute_remote_pipeline(
                         retry_without_tree_bundles,
                         missing_native_libs: Vec::new(),
                         stats,
+                        user_notice,
+                        disable_shardable_fallback,
                     };
                 }
             };
@@ -7127,6 +7518,8 @@ async fn execute_remote_pipeline(
                                 retry_without_tree_bundles: false,
                                 missing_native_libs: Vec::new(),
                                 stats,
+                                user_notice: None,
+                                disable_shardable_fallback: false,
                             };
                         }
                         let mut preloaded = match verify_inline_blobs(ev.inline_blobs) {
@@ -7139,6 +7532,8 @@ async fn execute_remote_pipeline(
                                     retry_without_tree_bundles: false,
                                     missing_native_libs: Vec::new(),
                                     stats,
+                                    user_notice: None,
+                                    disable_shardable_fallback: false,
                                 };
                             }
                         };
@@ -7220,6 +7615,8 @@ async fn execute_remote_pipeline(
                                     retry_without_tree_bundles: false,
                                     missing_native_libs: Vec::new(),
                                     stats,
+                                    user_notice: None,
+                                    disable_shardable_fallback: false,
                                 };
                             }
                             Err(OutputDownloadError::Transport(status)) => {
@@ -7231,9 +7628,16 @@ async fn execute_remote_pipeline(
                                     retry_without_tree_bundles: false,
                                     missing_native_libs: Vec::new(),
                                     stats,
+                                    user_notice: None,
+                                    disable_shardable_fallback: false,
                                 };
                             }
                             Err(OutputDownloadError::Other(err)) => {
+                                let (disable_shardable_fallback, user_notice) = err
+                                    .chain()
+                                    .find_map(|c| c.downcast_ref::<tonic::Status>())
+                                    .map(|s| state.maybe_emit_trial_notice(s))
+                                    .unwrap_or((false, None));
                                 return RemotePipelineOutcome::Fallback {
                                     reason: format!(
                                         "executed output verification failed: {err:#}"
@@ -7241,6 +7645,8 @@ async fn execute_remote_pipeline(
                                     retry_without_tree_bundles: false,
                                     missing_native_libs: Vec::new(),
                                     stats,
+                                    user_notice,
+                                    disable_shardable_fallback,
                                 };
                             }
                         }
@@ -7276,6 +7682,8 @@ async fn execute_remote_pipeline(
                         retry_without_tree_bundles: false,
                         missing_native_libs: Vec::new(),
                         stats,
+                        user_notice: None,
+                        disable_shardable_fallback: false,
                     };
                 }
                 Some(execute_event::Event::UnavailableReason(reason)) => {
@@ -7289,6 +7697,8 @@ async fn execute_remote_pipeline(
                         retry_without_tree_bundles,
                         missing_native_libs: Vec::new(),
                         stats,
+                        user_notice: None,
+                        disable_shardable_fallback: false,
                     };
                 }
                 Some(execute_event::Event::LinkFallback(fb)) => {
@@ -7298,6 +7708,8 @@ async fn execute_remote_pipeline(
                         retry_without_tree_bundles: false,
                         missing_native_libs: fb.missing_native_libs,
                         stats,
+                        user_notice: None,
+                        disable_shardable_fallback: false,
                     };
                 }
                 None => {}
@@ -7336,6 +7748,19 @@ async fn execute_remote_pipeline(
                             retry_without_tree_bundles: false,
                             missing_native_libs: Vec::new(),
                             stats,
+                            user_notice: None,
+                            disable_shardable_fallback: false,
+                        };
+                    }
+                    UploadError::TrialLimit { reason, notice } => {
+                        let user_notice = state.maybe_emit_trial_notice_msg(notice);
+                        return RemotePipelineOutcome::Fallback {
+                            reason,
+                            retry_without_tree_bundles: false,
+                            missing_native_libs: Vec::new(),
+                            stats,
+                            user_notice,
+                            disable_shardable_fallback: true,
                         };
                     }
                     UploadError::Other(reason) => {
@@ -7344,6 +7769,8 @@ async fn execute_remote_pipeline(
                             retry_without_tree_bundles: false,
                             missing_native_libs: Vec::new(),
                             stats,
+                            user_notice: None,
+                            disable_shardable_fallback: false,
                         };
                     }
                 },
@@ -7365,6 +7792,8 @@ async fn execute_remote_pipeline(
             retry_without_tree_bundles: false,
             missing_native_libs: Vec::new(),
             stats,
+            user_notice: None,
+            disable_shardable_fallback: false,
         };
     }
 
@@ -7373,6 +7802,8 @@ async fn execute_remote_pipeline(
         retry_without_tree_bundles: false,
         missing_native_libs: Vec::new(),
         stats,
+        user_notice: None,
+        disable_shardable_fallback: false,
     }
 }
 
@@ -7380,12 +7811,14 @@ async fn send_shards_unavailable(
     write_half: &mut OwnedWriteHalf,
     reason: String,
     retry_without_tree_bundles: bool,
+    user_notice: Option<String>,
 ) -> anyhow::Result<()> {
     write_json_frame(
         write_half,
         &DaemonResponse::ExecuteShardsUnavailable {
             reason,
             retry_without_tree_bundles,
+            user_notice,
         },
     )
     .await
@@ -7417,7 +7850,7 @@ async fn run_execute_shards_uds(
     ) {
         Ok(v) => v,
         Err(reason) => {
-            send_shards_unavailable(write_half, reason, false).await?;
+            send_shards_unavailable(write_half, reason, false, None).await?;
             return Ok(());
         }
     };
@@ -7435,7 +7868,7 @@ async fn run_execute_shards_uds(
         {
                 Ok(Ok(res)) => res,
                 Ok(Err(reason)) => {
-                    send_shards_unavailable(write_half, reason, false).await?;
+                    send_shards_unavailable(write_half, reason, false, None).await?;
                     return Ok(());
                 }
                 Err(err) => {
@@ -7443,6 +7876,7 @@ async fn run_execute_shards_uds(
                         write_half,
                         format!("classify_inline_inputs task failed: {err}"),
                         false,
+                        None,
                     )
                     .await?;
                     return Ok(());
@@ -7459,7 +7893,7 @@ async fn run_execute_shards_uds(
             {
                 Ok(Ok(inline_inputs)) => exec_req.inline_inputs = inline_inputs,
                 Ok(Err(reason)) => {
-                    send_shards_unavailable(write_half, reason, false).await?;
+                    send_shards_unavailable(write_half, reason, false, None).await?;
                     return Ok(());
                 }
                 Err(err) => {
@@ -7467,6 +7901,7 @@ async fn run_execute_shards_uds(
                         write_half,
                         format!("read_inline_inputs task failed: {err}"),
                         false,
+                        None,
                     )
                     .await?;
                     return Ok(());
@@ -7482,6 +7917,7 @@ async fn run_execute_shards_uds(
                 write_half,
                 format!("coordinator connect failed: {err:#}"),
                 false,
+                None,
             )
             .await?;
             return Ok(());
@@ -7507,6 +7943,7 @@ async fn run_execute_shards_uds(
                 write_half,
                 format!("coordinator CAS pool connect failed: {err:#}"),
                 false,
+                None,
             )
             .await?;
             return Ok(());
@@ -7551,12 +7988,14 @@ async fn run_execute_shards_uds(
                 if is_transport_status(&status) {
                     state.evict_channel(coordinator_url, channel_gen).await;
                 }
+                let (_, user_notice) = state.maybe_emit_trial_notice(&status);
                 let retry_without_tree_bundles =
                     has_tree_bundles && status.code() == Code::InvalidArgument;
                 send_shards_unavailable(
                     write_half,
                     format!("ExecuteShards RPC failed: {status}"),
                     retry_without_tree_bundles,
+                    user_notice,
                 )
                 .await?;
                 return Ok(());
@@ -7572,12 +8011,14 @@ async fn run_execute_shards_uds(
                     if is_transport_status(&status) {
                         state.evict_channel(coordinator_url, channel_gen).await;
                     }
+                    let (_, user_notice) = state.maybe_emit_trial_notice(&status);
                     let retry_without_tree_bundles =
                         has_tree_bundles && status.code() == Code::InvalidArgument;
                     send_shards_unavailable(
                         write_half,
                         format!("ExecuteShards stream error: {status}"),
                         retry_without_tree_bundles,
+                        user_notice,
                     )
                     .await?;
                     return Ok(());
@@ -7639,6 +8080,7 @@ async fn run_execute_shards_uds(
                                 write_half,
                                 format!("shard inline output verification failed: {err:#}"),
                                 false,
+                                None,
                             )
                             .await?;
                             return Ok(());
@@ -7653,6 +8095,7 @@ async fn run_execute_shards_uds(
                                 write_half,
                                 format!("shard artifact {} missing object file", art.cgu_name),
                                 false,
+                                None,
                             )
                             .await?;
                             return Ok(());
@@ -7700,6 +8143,7 @@ async fn run_execute_shards_uds(
                                 write_half,
                                 format!("shard output {digest} missing from CAS"),
                                 false,
+                                None,
                             )
                             .await?;
                             return Ok(());
@@ -7712,15 +8156,22 @@ async fn run_execute_shards_uds(
                                 write_half,
                                 format!("shard output download failed: {status}"),
                                 false,
+                                None,
                             )
                             .await?;
                             return Ok(());
                         }
                         Err(OutputDownloadError::Other(err)) => {
+                            let (_, user_notice) = err
+                                .chain()
+                                .find_map(|c| c.downcast_ref::<tonic::Status>())
+                                .map(|s| state.maybe_emit_trial_notice(s))
+                                .unwrap_or((false, None));
                             send_shards_unavailable(
                                 write_half,
                                 format!("shard output verification failed: {err:#}"),
                                 false,
+                                user_notice,
                             )
                             .await?;
                             return Ok(());
@@ -7760,7 +8211,8 @@ async fn run_execute_shards_uds(
                 Some(execute_shards_event::Event::UnavailableReason(reason)) => {
                     let retry_without_tree_bundles = has_tree_bundles
                         && reason.to_ascii_lowercase().contains("no eligible");
-                    send_shards_unavailable(write_half, reason, retry_without_tree_bundles).await?;
+                    send_shards_unavailable(write_half, reason, retry_without_tree_bundles, None)
+                        .await?;
                     return Ok(());
                 }
                 None => {}
@@ -7790,16 +8242,22 @@ async fn run_execute_shards_uds(
                     stats.bytes_uploaded = stats.bytes_uploaded.saturating_add(uploaded);
                 }
                 Err(err) => {
-                    let reason = match err {
+                    let (reason, user_notice) = match err {
                         UploadError::Transport(status) => {
                             state
                                 .evict_cas_pool(coordinator_url, cas_pool.channel_gen)
                                 .await;
-                            format!("ExecuteShards retry UploadBlob failed: {status}")
+                            (
+                                format!("ExecuteShards retry UploadBlob failed: {status}"),
+                                None,
+                            )
                         }
-                        UploadError::Other(msg) => msg,
+                        UploadError::TrialLimit { reason, notice } => {
+                            (reason, state.maybe_emit_trial_notice_msg(notice))
+                        }
+                        UploadError::Other(msg) => (msg, None),
                     };
-                    send_shards_unavailable(write_half, reason, false).await?;
+                    send_shards_unavailable(write_half, reason, false, user_notice).await?;
                     return Ok(());
                 }
             }
@@ -7820,6 +8278,7 @@ async fn run_execute_shards_uds(
                 write_half,
                 "ExecuteShards missing blobs after upload retry".to_string(),
                 false,
+                None,
             )
             .await?;
             return Ok(());
@@ -7836,6 +8295,7 @@ async fn run_execute_shards_uds(
         write_half,
         "ExecuteShards failed after retry".to_string(),
         false,
+        None,
     )
     .await?;
     Ok(())
@@ -7888,6 +8348,10 @@ async fn wait_upload_rx(
             return match outcome {
                 Ok(()) => Ok(()),
                 Err(UploadOutcome::Transport(msg)) => Err(UploadError::Transport(msg.clone())),
+                Err(UploadOutcome::TrialLimit { reason, notice }) => Err(UploadError::TrialLimit {
+                    reason: reason.clone(),
+                    notice: notice.clone(),
+                }),
                 Err(UploadOutcome::Other(msg)) => Err(UploadError::Other(msg.clone())),
             };
         }
@@ -8152,7 +8616,12 @@ async fn upload_missing_blobs_from_paths(
                             map.insert(coord_url.clone(), pool_gen);
                         }
                         Err(status) => {
-                            let outcome = if is_transport_status(&status) {
+                            let outcome = if let Some(notice) = parse_trial_limit_notice(&status) {
+                                UploadOutcome::TrialLimit {
+                                    reason: format!("BatchUploadBlobs failed: {status}"),
+                                    notice,
+                                }
+                            } else if is_transport_status(&status) {
                                 UploadOutcome::Transport(status.to_string())
                             } else {
                                 UploadOutcome::Other(format!("BatchUploadBlobs failed: {status}"))
@@ -8172,7 +8641,12 @@ async fn upload_missing_blobs_from_paths(
                             Ok(())
                         }
                         Err(status) => {
-                            if is_transport_status(&status) {
+                            if let Some(notice) = parse_trial_limit_notice(&status) {
+                                Err(UploadOutcome::TrialLimit {
+                                    reason: format!("UploadBlob failed for {digest}: {status}"),
+                                    notice,
+                                })
+                            } else if is_transport_status(&status) {
                                 Err(UploadOutcome::Transport(status.to_string()))
                             } else {
                                 Err(UploadOutcome::Other(format!(
@@ -8239,7 +8713,12 @@ async fn upload_missing_blobs_from_paths(
                     return;
                 }
                 if let Err(status) = rpc_res {
-                    let outcome = if is_transport_status(&status) {
+                    let outcome = if let Some(notice) = parse_trial_limit_notice(&status) {
+                        UploadOutcome::TrialLimit {
+                            reason: format!("UploadBlob failed for {digest}: {status}"),
+                            notice,
+                        }
+                    } else if is_transport_status(&status) {
                         UploadOutcome::Transport(status.to_string())
                     } else {
                         UploadOutcome::Other(format!("UploadBlob failed for {digest}: {status}"))
@@ -8397,7 +8876,7 @@ async fn download_action_outputs(
     };
 
     let mut output_blobs: HashMap<String, Vec<u8>> = HashMap::with_capacity(unique_outputs.len());
-    let mut join_set: JoinSet<Result<(String, Vec<u8>), OutputDownloadError>> = JoinSet::new();
+    let mut pending_outputs: Vec<(String, u64)> = Vec::with_capacity(unique_outputs.len());
     for (digest, expected_size) in unique_outputs {
         if let Some(data) = preloaded.remove(&digest) {
             if data.len() as u64 != expected_size {
@@ -8409,8 +8888,16 @@ async fn download_action_outputs(
                 )));
             }
             output_blobs.insert(digest, data);
-            continue;
+        } else {
+            pending_outputs.push((digest, expected_size));
         }
+    }
+
+    let needed_digests: Vec<String> = pending_outputs.iter().map(|(d, _)| d.clone()).collect();
+    let mut presigned_urls = cas_pool.fetch_presigned_download_urls(&needed_digests).await;
+
+    let mut join_set: JoinSet<Result<(String, Vec<u8>), OutputDownloadError>> = JoinSet::new();
+    for (digest, expected_size) in pending_outputs {
         while join_set.len() >= MAX_CONCURRENT_CAS_TRANSFERS {
             let (d, data) = join_set
                 .join_next()
@@ -8424,10 +8911,31 @@ async fn download_action_outputs(
             output_blobs.insert(d, data);
         }
         let client = cas_pool.next_client();
+        let presigned_url = presigned_urls.remove(&digest);
+        let http_client = cas_pool.http_client.clone();
         let direct_attempt = direct_pool_opt
             .as_ref()
             .and_then(|pool| direct_hints.remove(&digest).map(|hint| (pool.clone(), hint)));
         join_set.spawn(async move {
+            if let Some(url) = presigned_url {
+                match download_verified_blob_from_presigned_url_bytes(
+                    &http_client,
+                    &url,
+                    &digest,
+                    expected_size,
+                )
+                .await
+                {
+                    Ok(data) => return Ok((digest, data)),
+                    Err(err) => {
+                        tracing::debug!(
+                            %digest,
+                            error = %err,
+                            "presigned HTTP download failed; falling back to direct/gRPC CAS"
+                        );
+                    }
+                }
+            }
             let data = fetch_with_direct_fallback(
                 &digest,
                 direct_attempt,
@@ -8973,6 +9481,270 @@ where
     }
 }
 
+fn validate_presigned_download_url(raw: &str) -> anyhow::Result<reqwest::Url> {
+    let url = reqwest::Url::parse(raw)
+        .with_context(|| format!("invalid presigned download URL {raw:?}"))?;
+    anyhow::ensure!(
+        matches!(url.scheme(), "http" | "https"),
+        "presigned download URL scheme must be http or https, got {:?}",
+        url.scheme()
+    );
+    anyhow::ensure!(
+        url.has_host(),
+        "presigned download URL {raw:?} must include a host"
+    );
+    anyhow::ensure!(
+        url.username().is_empty() && url.password().is_none(),
+        "presigned download URL must not contain userinfo"
+    );
+    anyhow::ensure!(
+        url.fragment().is_none(),
+        "presigned download URL must not contain a fragment"
+    );
+    Ok(url)
+}
+
+struct BoundedBlake3Writer<W: std::io::Write> {
+    inner: W,
+    hasher: blake3::Hasher,
+    written: u64,
+    expected_size: u64,
+}
+
+impl<W: std::io::Write> std::io::Write for BoundedBlake3Writer<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let next_written = self.written.checked_add(buf.len() as u64).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "decompressed size overflow",
+            )
+        })?;
+        if next_written > self.expected_size {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "presigned download exceeded expected size: {next_written} > {}",
+                    self.expected_size
+                ),
+            ));
+        }
+        self.inner.write_all(buf)?;
+        self.hasher.update(buf);
+        self.written = next_written;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn decode_presigned_zstd_stream<W: std::io::Write>(
+    mut rx: mpsc::Receiver<Option<Vec<u8>>>,
+    expected_digest: &str,
+    expected_size: u64,
+    inner: W,
+) -> anyhow::Result<W> {
+    let bounded = BoundedBlake3Writer {
+        inner,
+        hasher: blake3::Hasher::new(),
+        written: 0,
+        expected_size,
+    };
+    let mut decoder = zstd::stream::write::Decoder::new(bounded)
+        .context("failed to initialize zstd decoder for presigned download")?;
+    let mut saw_eof = false;
+    let mut compressed_bytes = 0u64;
+    while let Some(maybe_chunk) = rx.blocking_recv() {
+        match maybe_chunk {
+            Some(chunk) => {
+                if chunk.is_empty() {
+                    continue;
+                }
+                compressed_bytes = compressed_bytes.saturating_add(chunk.len() as u64);
+                decoder
+                    .write_all(&chunk)
+                    .context("presigned zstd decompression failed")?;
+            }
+            None => {
+                saw_eof = true;
+                break;
+            }
+        }
+    }
+    anyhow::ensure!(
+        saw_eof,
+        "presigned HTTP download stream aborted before EOF for {expected_digest}"
+    );
+    anyhow::ensure!(
+        compressed_bytes > 0,
+        "presigned HTTP download returned empty response body for {expected_digest}"
+    );
+    let mut bounded = decoder
+        .finish()
+        .context("presigned zstd stream failed to finish cleanly")?;
+    bounded.flush()?;
+    anyhow::ensure!(
+        bounded.written == expected_size,
+        "presigned download size mismatch for {expected_digest}: expected {expected_size}, got {}",
+        bounded.written
+    );
+    let actual_digest = bounded.hasher.finalize().to_hex();
+    anyhow::ensure!(
+        actual_digest.as_str() == expected_digest,
+        "presigned download BLAKE3 mismatch: expected {expected_digest}, got {actual_digest}"
+    );
+    Ok(bounded.inner)
+}
+
+async fn stream_presigned_zstd_response_to_blocking<T, F>(
+    http: &reqwest::Client,
+    url: &str,
+    expected_digest: &str,
+    spawn_writer: F,
+) -> anyhow::Result<T>
+where
+    F: FnOnce(mpsc::Receiver<Option<Vec<u8>>>) -> tokio::task::JoinHandle<anyhow::Result<T>>,
+{
+    let parsed_url = validate_presigned_download_url(url)?;
+    CasStore::validate_digest(expected_digest)?;
+
+    let mut resp = http
+        .get(parsed_url)
+        .send()
+        .await
+        .context("presigned HTTP GET request failed")?;
+    anyhow::ensure!(
+        resp.status() == reqwest::StatusCode::OK,
+        "presigned HTTP GET returned status {}",
+        resp.status()
+    );
+
+    let (tx, rx) = mpsc::channel::<Option<Vec<u8>>>(8);
+    let blocking_handle = spawn_writer(rx);
+
+    let stream_res: anyhow::Result<bool> = async {
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    if tx.send(Some(chunk.to_vec())).await.is_err() {
+                        return Ok(false);
+                    }
+                }
+                Ok(None) => {
+                    let _ = tx.send(None).await;
+                    return Ok(true);
+                }
+                Err(e) => {
+                    return Err(anyhow::Error::from(e).context("presigned HTTP stream read failed"));
+                }
+            }
+        }
+    }
+    .await;
+
+    drop(tx);
+    match stream_res {
+        Err(err) => {
+            let _ = blocking_handle.await;
+            Err(err)
+        }
+        Ok(false) => match blocking_handle.await {
+            Ok(Err(e)) => Err(e),
+            Err(je) => Err(anyhow::anyhow!("presigned decode task failed: {je}")),
+            Ok(Ok(_)) => Err(anyhow::anyhow!("presigned decode task exited early")),
+        },
+        Ok(true) => blocking_handle
+            .await
+            .map_err(|je| anyhow::anyhow!("presigned decode task failed: {je}"))?,
+    }
+}
+
+async fn download_verified_blob_from_presigned_url_to_staging(
+    http: &reqwest::Client,
+    url: &str,
+    expected_digest: &str,
+    expected_size: u64,
+    staging_dir: &Path,
+    tracker: Option<&SharedStagedTracker>,
+) -> anyhow::Result<PathBuf> {
+    let staging_dir = staging_dir.to_path_buf();
+    let digest_owned = expected_digest.to_string();
+    let tracker_owned = tracker.cloned();
+    stream_presigned_zstd_response_to_blocking(http, url, expected_digest, move |rx| {
+        tokio::task::spawn_blocking(move || -> anyhow::Result<PathBuf> {
+            struct UnlinkOnDrop {
+                path: Option<PathBuf>,
+            }
+            impl Drop for UnlinkOnDrop {
+                fn drop(&mut self) {
+                    if let Some(p) = self.path.take() {
+                        let _ = std::fs::remove_file(p);
+                    }
+                }
+            }
+
+            std::fs::create_dir_all(&staging_dir).with_context(|| {
+                format!(
+                    "failed to create client staging directory {}",
+                    staging_dir.display()
+                )
+            })?;
+            let path = staging_dir.join(format!(
+                "{STAGING_FILE_PREFIX}{}-{}",
+                std::process::id(),
+                Uuid::new_v4()
+            ));
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .with_context(|| format!("failed to create staging file {}", path.display()))?;
+            let mut unlink_guard = UnlinkOnDrop {
+                path: Some(path.clone()),
+            };
+
+            let writer = BufWriter::new(file);
+            let writer =
+                decode_presigned_zstd_stream(rx, &digest_owned, expected_size, writer)?;
+            drop(writer);
+
+            let accepted = tracker_owned
+                .as_ref()
+                .is_none_or(|t| t.record(path.clone()));
+            if !accepted {
+                anyhow::bail!("staging guard already closed");
+            }
+            unlink_guard.path = None;
+            Ok(path)
+        })
+    })
+    .await
+}
+
+async fn download_verified_blob_from_presigned_url_bytes(
+    http: &reqwest::Client,
+    url: &str,
+    expected_digest: &str,
+    expected_size: u64,
+) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(
+        expected_size <= MAX_BINARY_BLOB_BYTES,
+        "presigned blob size {expected_size} exceeds MAX_BINARY_BLOB_BYTES ({MAX_BINARY_BLOB_BYTES})"
+    );
+    let expected_usize =
+        usize::try_from(expected_size).context("presigned blob size exceeds usize")?;
+    let initial_cap = expected_usize.min(16 * 1024 * 1024);
+    let digest_owned = expected_digest.to_string();
+    stream_presigned_zstd_response_to_blocking(http, url, expected_digest, move |rx| {
+        tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
+            let buf = Vec::with_capacity(initial_cap);
+            decode_presigned_zstd_stream(rx, &digest_owned, expected_size, buf)
+        })
+    })
+    .await
+}
+
 struct DownloadedActionOutputs {
     output_blobs: HashMap<String, Vec<u8>>,
     staged_output_files: HashMap<String, PathBuf>,
@@ -9067,7 +9839,7 @@ async fn download_action_outputs_staged(
     let mut staged_output_files: HashMap<String, PathBuf> =
         HashMap::with_capacity(unique_outputs.len());
     let mut bytes_downloaded: u64 = 0;
-    let mut join_set: JoinSet<Result<(String, u64, PathBuf), OutputDownloadError>> = JoinSet::new();
+    let mut pending_outputs: Vec<(String, u64)> = Vec::with_capacity(unique_outputs.len());
 
     for (digest, expected_size) in unique_outputs {
         if let Some(data) = preloaded.remove(&digest) {
@@ -9081,8 +9853,17 @@ async fn download_action_outputs_staged(
             }
             bytes_downloaded = bytes_downloaded.saturating_add(expected_size);
             output_blobs.insert(digest, data);
-            continue;
+        } else {
+            pending_outputs.push((digest, expected_size));
         }
+    }
+
+    let needed_digests: Vec<String> = pending_outputs.iter().map(|(d, _)| d.clone()).collect();
+    let mut presigned_urls = cas_pool.fetch_presigned_download_urls(&needed_digests).await;
+
+    let mut join_set: JoinSet<Result<(String, u64, PathBuf), OutputDownloadError>> = JoinSet::new();
+
+    for (digest, expected_size) in pending_outputs {
         while join_set.len() >= MAX_CONCURRENT_CAS_TRANSFERS {
             let (d, sz, path) = join_set
                 .join_next()
@@ -9099,10 +9880,33 @@ async fn download_action_outputs_staged(
         let client = cas_pool.next_client();
         let dir = staging_dir.to_path_buf();
         let tr = tracker.clone();
+        let presigned_url = presigned_urls.remove(&digest);
+        let http_client = cas_pool.http_client.clone();
         let direct_attempt = direct_pool_opt
             .as_ref()
             .and_then(|pool| direct_hints.remove(&digest).map(|hint| (pool.clone(), hint)));
         join_set.spawn(async move {
+            if let Some(url) = presigned_url {
+                match download_verified_blob_from_presigned_url_to_staging(
+                    &http_client,
+                    &url,
+                    &digest,
+                    expected_size,
+                    &dir,
+                    Some(&tr),
+                )
+                .await
+                {
+                    Ok(path) => return Ok((digest, expected_size, path)),
+                    Err(err) => {
+                        tracing::debug!(
+                            %digest,
+                            error = %err,
+                            "presigned HTTP staged download failed; falling back to direct/gRPC CAS"
+                        );
+                    }
+                }
+            }
             let path = fetch_with_direct_fallback(
                 &digest,
                 direct_attempt,
@@ -9225,6 +10029,121 @@ async fn hydrate_targets_via_cas(
     let mut hydrated_bytes = 0u64;
     let mut missing_digests: Vec<String> = Vec::new();
     let mut use_fallback = batch_unsupported;
+
+    let presigned_urls = cas_pool.fetch_presigned_download_urls(&digests).await;
+    if !presigned_urls.is_empty() {
+        enum PresignedHydrateOutcome {
+            Hydrated {
+                digest: String,
+                count: usize,
+                bytes: u64,
+            },
+            HttpFailed,
+        }
+
+        let mut join_set: JoinSet<Result<PresignedHydrateOutcome, OutputDownloadError>> =
+            JoinSet::new();
+        for (digest, url) in presigned_urls {
+            let Some(group) = remaining.get(&digest).cloned() else {
+                continue;
+            };
+            while join_set.len() >= MAX_CONCURRENT_CAS_TRANSFERS {
+                if let PresignedHydrateOutcome::Hydrated {
+                    digest: done_digest,
+                    count,
+                    bytes,
+                } = join_set
+                    .join_next()
+                    .await
+                    .expect("join_set non-empty")
+                    .map_err(|e| {
+                        OutputDownloadError::Other(anyhow::anyhow!(
+                            "presigned hydrate task failed: {e}"
+                        ))
+                    })??
+                {
+                    hydrated_count += count;
+                    hydrated_bytes = hydrated_bytes.saturating_add(bytes);
+                    remaining.remove(&done_digest);
+                }
+            }
+
+            let http_client = cas_pool.http_client.clone();
+            let expected_size = group[0].stub.size_bytes;
+            let staging_dir_c = staging_dir.to_path_buf();
+            let tracker_c = tracker.cloned();
+            join_set.spawn(async move {
+                match download_verified_blob_from_presigned_url_to_staging(
+                    &http_client,
+                    &url,
+                    &digest,
+                    expected_size,
+                    &staging_dir_c,
+                    tracker_c.as_ref(),
+                )
+                .await
+                {
+                    Ok(staged_path) => {
+                        let digest_for_blocking = digest.clone();
+                        let (count, bytes) = tokio::task::spawn_blocking(move || {
+                            hydrate_targets_from_staged_file(
+                                &digest_for_blocking,
+                                &staged_path,
+                                &group,
+                            )
+                        })
+                        .await
+                        .map_err(|e| {
+                            OutputDownloadError::Other(anyhow::anyhow!(
+                                "hydrate blocking task failed: {e}"
+                            ))
+                        })?
+                        .map_err(OutputDownloadError::Other)?;
+                        Ok(PresignedHydrateOutcome::Hydrated {
+                            digest,
+                            count,
+                            bytes,
+                        })
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            %digest,
+                            error = %err,
+                            "presigned HTTP hydrate failed; leaving digest for gRPC fallback"
+                        );
+                        Ok(PresignedHydrateOutcome::HttpFailed)
+                    }
+                }
+            });
+        }
+
+        while let Some(joined) = join_set.join_next().await {
+            if let PresignedHydrateOutcome::Hydrated {
+                digest: done_digest,
+                count,
+                bytes,
+            } = joined.map_err(|e| {
+                OutputDownloadError::Other(anyhow::anyhow!("presigned hydrate task failed: {e}"))
+            })??
+            {
+                hydrated_count += count;
+                hydrated_bytes = hydrated_bytes.saturating_add(bytes);
+                remaining.remove(&done_digest);
+            }
+        }
+    }
+
+    if remaining.is_empty() {
+        return Ok((
+            HydrateOutcome::Ok {
+                hydrated_count,
+                hydrated_bytes,
+            },
+            false,
+        ));
+    }
+
+    let digests: Vec<String> = remaining.keys().cloned().collect();
 
     if !use_fallback {
         let mut client = cas_pool.next_client();
@@ -9645,9 +10564,11 @@ impl ClientShardsStream {
             DaemonResponse::ExecuteShardsUnavailable {
                 reason,
                 retry_without_tree_bundles,
+                user_notice,
             } => Ok(ClientShardsEvent::Unavailable {
                 reason,
                 retry_without_tree_bundles,
+                user_notice,
             }),
             DaemonResponse::ExecuteShardsMissingStubs { missing_stubs } => {
                 Ok(ClientShardsEvent::MissingStubs { missing_stubs })
@@ -10157,12 +11078,16 @@ impl DaemonClient {
                         retry_without_tree_bundles,
                         missing_native_libs,
                         stats,
+                        user_notice,
+                        disable_shardable_fallback,
                     } => {
                         return Ok(RemoteDaemonOutcome::Fallback {
                             reason,
                             retry_without_tree_bundles,
                             missing_native_libs,
                             stats,
+                            user_notice,
+                            disable_shardable_fallback,
                         });
                     }
                     RemoteDaemonOutcomeWire::MissingStubs {
@@ -10977,6 +11902,21 @@ impl DaemonClient {
         cache_key: &str,
         staging_dir: &Path,
     ) -> anyhow::Result<Option<CObjectHitOutcome>> {
+        match self
+            .get_c_object_outcome(coordinator_url, cache_key, staging_dir)
+            .await?
+        {
+            CObjectGetOutcome::Hit(hit) => Ok(Some(hit)),
+            CObjectGetOutcome::Miss { .. } => Ok(None),
+        }
+    }
+
+    pub async fn get_c_object_outcome(
+        &self,
+        coordinator_url: &str,
+        cache_key: &str,
+        staging_dir: &Path,
+    ) -> anyhow::Result<CObjectGetOutcome> {
         let mut stream = UnixStream::connect(&self.socket_path)
             .await
             .with_context(|| {
@@ -11002,7 +11942,7 @@ impl DaemonClient {
                 staged_path,
                 digest,
                 size_bytes,
-            } => Ok(Some(CObjectHitOutcome {
+            } => Ok(CObjectGetOutcome::Hit(CObjectHitOutcome {
                 exit_code,
                 stdout,
                 stderr,
@@ -11011,7 +11951,10 @@ impl DaemonClient {
                 size_bytes,
                 uds_claim_guard: UdsClaimGuard { _stream: stream },
             })),
-            DaemonResponse::CObjectMiss => Ok(None),
+            DaemonResponse::CObjectMiss => Ok(CObjectGetOutcome::Miss { user_notice: None }),
+            DaemonResponse::CObjectMissWithNotice { user_notice } => Ok(CObjectGetOutcome::Miss {
+                user_notice: Some(user_notice),
+            }),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
         }
@@ -11053,6 +11996,33 @@ impl DaemonClient {
         rel_path: &str,
         async_mode: bool,
     ) -> anyhow::Result<bool> {
+        Ok(self
+            .put_c_object_with_mode_outcome(
+                coordinator_url,
+                cache_key,
+                exit_code,
+                stdout,
+                stderr,
+                object_path,
+                rel_path,
+                async_mode,
+            )
+            .await?
+            .stored)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn put_c_object_with_mode_outcome(
+        &self,
+        coordinator_url: &str,
+        cache_key: &str,
+        exit_code: i32,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+        object_path: &Path,
+        rel_path: &str,
+        async_mode: bool,
+    ) -> anyhow::Result<CObjectPutOutcome> {
         let mut stream = UnixStream::connect(&self.socket_path)
             .await
             .with_context(|| {
@@ -11076,7 +12046,13 @@ impl DaemonClient {
         )
         .await?;
         match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
-            DaemonResponse::CObjectStored { stored } => Ok(stored),
+            DaemonResponse::CObjectStored {
+                stored,
+                user_notice,
+            } => Ok(CObjectPutOutcome {
+                stored,
+                user_notice,
+            }),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
         }
@@ -11182,8 +12158,15 @@ impl DaemonClient {
                 digest,
                 size_bytes,
                 fallback_reason,
+                user_notice,
             } => {
                 if let Some(reason) = fallback_reason.filter(|r| !r.is_empty()) {
+                    if let Some(user_notice) = user_notice {
+                        return Ok(ExecuteCRemoteOutcome::FallbackWithNotice {
+                            reason,
+                            user_notice,
+                        });
+                    }
                     return Ok(ExecuteCRemoteOutcome::Fallback(reason));
                 }
                 if exit_code == 0
@@ -11681,6 +12664,7 @@ esac
         .await
         .map_err(|e| match e {
             UploadError::Transport(s) => anyhow::anyhow!("transport: {s}"),
+            UploadError::TrialLimit { reason, .. } => anyhow::anyhow!("trial_limit: {reason}"),
             UploadError::Other(s) => anyhow::anyhow!("other: {s}"),
         })
         .unwrap();
@@ -11867,6 +12851,7 @@ esac
             wan_rtt_threshold_ms: 10,
             wan_zstd_level: 5,
             shadow_negative_cache: std::sync::Mutex::new(HashMap::new()),
+            last_trial_notice_at: std::sync::Mutex::new(None),
         };
 
         let (c1, slots1) = state.try_claim_local_slot().expect("first claim");
@@ -11979,6 +12964,7 @@ esac
             wan_rtt_threshold_ms: 10,
             wan_zstd_level: 5,
             shadow_negative_cache: std::sync::Mutex::new(HashMap::new()),
+            last_trial_notice_at: std::sync::Mutex::new(None),
         });
 
         // 1. Speculative permit blocks while a normal permit is held and wakes immediately on release.
@@ -12165,6 +13151,7 @@ esac
             wan_rtt_threshold_ms: 10,
             wan_zstd_level: 5,
             shadow_negative_cache: std::sync::Mutex::new(HashMap::new()),
+            last_trial_notice_at: std::sync::Mutex::new(None),
         };
 
         // 1. Unit behavior: mark, check, forget, clear, and bounding.
@@ -12550,6 +13537,7 @@ esac
             action_cache_hits: 0,
             action_cache_misses: 0,
             supports_crates_io_fetch: false,
+            advertised_burst_cores: 0,
         };
 
         let snap = ClusterHostSnapshot::from_status(&linux_only);
@@ -12698,6 +13686,7 @@ esac
             action_cache_hits: 0,
             action_cache_misses: 0,
             supports_crates_io_fetch: false,
+            advertised_burst_cores: 0,
         };
         let snap = ClusterHostSnapshot::from_status(&status);
 
@@ -13077,6 +14066,38 @@ esac
         ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status> {
             Err(tonic::Status::unimplemented("session lease not implemented in mock"))
         }
+
+        async fn get_presigned_download_urls(
+            &self,
+            _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+        ) -> Result<tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented(
+                "presigned S3 CAS RPC not implemented",
+            ))
+        }
+
+        async fn request_presigned_upload_urls(
+            &self,
+            _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+        ) -> Result<
+            tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+            tonic::Status,
+        > {
+            Err(tonic::Status::unimplemented(
+                "presigned S3 CAS RPC not implemented",
+            ))
+        }
+
+        async fn confirm_presigned_uploads(
+            &self,
+            _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+        ) -> Result<tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented(
+                "presigned S3 CAS RPC not implemented",
+            ))
+        }
     }
 
     async fn spawn_mock_coordinator(
@@ -13165,6 +14186,7 @@ esac
             wan_rtt_threshold_ms: 10,
             wan_zstd_level: 5,
             shadow_negative_cache: std::sync::Mutex::new(HashMap::new()),
+            last_trial_notice_at: std::sync::Mutex::new(None),
         })
     }
 
@@ -13696,6 +14718,42 @@ esac
             {
                 Err(tonic::Status::unimplemented("session lease not implemented in mock"))
             }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
         }
 
         let dir = tempfile::tempdir().unwrap();
@@ -13937,6 +14995,42 @@ esac
             {
                 Err(tonic::Status::unimplemented("session lease not implemented in mock"))
             }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
         }
 
         let dir = tempfile::tempdir().unwrap();
@@ -14006,6 +15100,7 @@ esac
         while let Some(res) = tasks.join_next().await {
             res.unwrap().unwrap_or_else(|e| match e {
                 UploadError::Transport(s) => panic!("unexpected transport error: {s}"),
+                UploadError::TrialLimit { reason, .. } => panic!("unexpected trial limit: {reason}"),
                 UploadError::Other(s) => panic!("unexpected upload error: {s}"),
             });
         }
@@ -14401,6 +15496,42 @@ esac
             {
                 Err(tonic::Status::unimplemented("session lease not implemented in mock"))
             }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
         }
 
         let dir = tempfile::tempdir().unwrap();
@@ -14481,6 +15612,7 @@ esac
         .await
         .map_err(|e| match e {
             UploadError::Transport(s) => anyhow::anyhow!("transport: {s}"),
+            UploadError::TrialLimit { reason, .. } => anyhow::anyhow!("trial_limit: {reason}"),
             UploadError::Other(s) => anyhow::anyhow!("other: {s}"),
         })
         .unwrap();
@@ -14754,6 +15886,42 @@ esac
             {
                 Err(tonic::Status::unimplemented("session lease not implemented in mock"))
             }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
         }
 
         #[derive(Clone)]
@@ -14998,6 +16166,7 @@ esac
                     action_cache_hits: 0,
                     action_cache_misses: 0,
                     supports_crates_io_fetch: self.supports_crates_io_fetch.load(Ordering::Acquire),
+                    advertised_burst_cores: 0,
                 }))
             }
 
@@ -15256,6 +16425,42 @@ esac
             ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status>
             {
                 Err(tonic::Status::unimplemented("session lease not implemented in mock"))
+            }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
             }
         }
 
@@ -15635,6 +16840,42 @@ esac
             ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status>
             {
                 Err(tonic::Status::unimplemented("session lease not implemented in mock"))
+            }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
             }
         }
 
@@ -16093,6 +17334,42 @@ esac
             {
                 Err(tonic::Status::unimplemented("session lease not implemented in mock"))
             }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
         }
 
         let small1_bytes = b"small-rlib-artifact-1".to_vec();
@@ -16517,6 +17794,42 @@ esac
                     .push(request.into_inner().session_id);
                 Ok(tonic::Response::new(ReleaseSessionLeaseResponse {}))
             }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
         }
 
         #[derive(Clone)]
@@ -16892,6 +18205,42 @@ esac
             ) -> Result<tonic::Response<ReleaseSessionLeaseResponse>, tonic::Status> {
                 Err(tonic::Status::unimplemented(
                     "legacy coordinator has no session leases",
+                ))
+            }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
                 ))
             }
         }
@@ -17408,6 +18757,7 @@ esac
                     action_cache_hits: 0,
                     action_cache_misses: 0,
                     supports_crates_io_fetch: false,
+                    advertised_burst_cores: 0,
                 }))
             }
 
@@ -17843,6 +19193,7 @@ esac
             action_cache_hits: 0,
             action_cache_misses: 0,
             supports_crates_io_fetch: false,
+            advertised_burst_cores: 0,
         };
         assert_eq!(
             ClusterCapabilities::from_status(&empty),
@@ -17883,6 +19234,7 @@ esac
             action_cache_hits: 0,
             action_cache_misses: 0,
             supports_crates_io_fetch: false,
+            advertised_burst_cores: 0,
         };
         assert_eq!(
             ClusterCapabilities::from_status(&gated_status),
@@ -17976,6 +19328,7 @@ esac
             action_cache_hits: 0,
             action_cache_misses: 0,
             supports_crates_io_fetch: true,
+            advertised_burst_cores: 0,
         };
         assert_eq!(
             ClusterCapabilities::from_status(&mixed_status),
@@ -18423,6 +19776,42 @@ esac
             {
                 Err(tonic::Status::unimplemented("not used"))
             }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
         }
 
         #[derive(Clone)]
@@ -18622,6 +20011,7 @@ esac
         .await
         .unwrap_or_else(|e| match e {
             UploadError::Transport(s) => panic!("unexpected transport error: {s}"),
+            UploadError::TrialLimit { reason, .. } => panic!("unexpected trial limit: {reason}"),
             UploadError::Other(s) => panic!("unexpected upload error: {s}"),
         });
         assert_eq!(
@@ -18880,6 +20270,42 @@ esac
             {
                 Err(tonic::Status::unimplemented("unused"))
             }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
         }
 
         struct UnusedExec;
@@ -19055,6 +20481,7 @@ esac
         .await
         .unwrap_or_else(|e| match e {
             UploadError::Transport(s) => panic!("unexpected transport error: {s}"),
+            UploadError::TrialLimit { reason, .. } => panic!("unexpected trial limit: {reason}"),
             UploadError::Other(s) => panic!("unexpected upload error: {s}"),
         });
         let uploaded_guard = uploaded.lock().unwrap();
@@ -19085,6 +20512,8 @@ esac
                 retry_without_tree_bundles: false,
                 missing_native_libs: vec!["ssl".to_string(), ":libcrypto.so.3".to_string()],
                 stats: RemoteTraceStats::default(),
+                user_notice: None,
+                disable_shardable_fallback: false,
             },
         };
         let json = serde_json::to_vec(&wire).unwrap();
@@ -19192,6 +20621,42 @@ esac
             ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status>
             {
                 Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
             }
         }
 
@@ -19645,6 +21110,7 @@ esac
                     action_cache_hits: 0,
                     action_cache_misses: 0,
                     supports_crates_io_fetch: true,
+                    advertised_burst_cores: 0,
                 }))
             }
 
@@ -19912,6 +21378,7 @@ esac
                     action_cache_hits: 0,
                     action_cache_misses: 0,
                     supports_crates_io_fetch: true,
+                    advertised_burst_cores: 0,
                 }))
             }
 
@@ -20202,6 +21669,7 @@ esac
                     action_cache_hits: 0,
                     action_cache_misses: 0,
                     supports_crates_io_fetch: true,
+                    advertised_burst_cores: 0,
                 }))
             }
 
@@ -20638,6 +22106,42 @@ esac
             {
                 Err(tonic::Status::unimplemented("unused"))
             }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
         }
 
         #[derive(Clone, Copy)]
@@ -21010,6 +22514,42 @@ esac
                     crate::proto::ReleaseSessionLeaseResponse {},
                 ))
             }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
         }
 
         let dir = tempfile::tempdir().unwrap();
@@ -21242,6 +22782,42 @@ esac
             {
                 Err(tonic::Status::unimplemented("unused"))
             }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
         }
 
         let dir = tempfile::tempdir().unwrap();
@@ -21291,6 +22867,7 @@ esac
         .await
         .map_err(|e| match e {
             UploadError::Transport(s) => anyhow::anyhow!("transport: {s}"),
+            UploadError::TrialLimit { reason, .. } => anyhow::anyhow!("trial_limit: {reason}"),
             UploadError::Other(s) => anyhow::anyhow!("other: {s}"),
         })
         .unwrap();
@@ -21464,6 +23041,42 @@ esac
                 _request: tonic::Request<ReleaseSessionLeaseRequest>,
             ) -> Result<tonic::Response<ReleaseSessionLeaseResponse>, tonic::Status> {
                 Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
             }
         }
 
@@ -21679,6 +23292,42 @@ esac
                 _request: tonic::Request<ReleaseSessionLeaseRequest>,
             ) -> Result<tonic::Response<ReleaseSessionLeaseResponse>, tonic::Status> {
                 Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
             }
         }
 
@@ -22048,6 +23697,42 @@ esac
             ) -> Result<tonic::Response<ReleaseSessionLeaseResponse>, tonic::Status> {
                 Err(tonic::Status::unimplemented("unused"))
             }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
         }
 
         let big_len = CHUNK_SIZE_BYTES + 256 * 1024;
@@ -22401,6 +24086,42 @@ esac
                 _request: tonic::Request<ReleaseSessionLeaseRequest>,
             ) -> Result<tonic::Response<ReleaseSessionLeaseResponse>, tonic::Status> {
                 Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
             }
         }
 
@@ -23323,6 +25044,42 @@ esac
             {
                 Err(tonic::Status::unimplemented("unused"))
             }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
         }
 
         struct MockExec {
@@ -24022,6 +25779,42 @@ esac
             ) -> Result<tonic::Response<ReleaseSessionLeaseResponse>, tonic::Status> {
                 Ok(tonic::Response::new(ReleaseSessionLeaseResponse {}))
             }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
         }
 
         #[tonic::async_trait]
@@ -24501,6 +26294,42 @@ esac
                 _request: tonic::Request<ReleaseSessionLeaseRequest>,
             ) -> Result<tonic::Response<ReleaseSessionLeaseResponse>, tonic::Status> {
                 Ok(tonic::Response::new(ReleaseSessionLeaseResponse {}))
+            }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
             }
         }
 
@@ -25118,6 +26947,42 @@ esac
             {
                 Err(tonic::Status::unimplemented("unused"))
             }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
         }
 
         let dir = tempfile::tempdir().unwrap();
@@ -25180,6 +27045,7 @@ esac
         .await
         .map_err(|e| match e {
             UploadError::Transport(s) => anyhow::anyhow!("transport: {s}"),
+            UploadError::TrialLimit { reason, .. } => anyhow::anyhow!("trial_limit: {reason}"),
             UploadError::Other(s) => anyhow::anyhow!("other: {s}"),
         })
         .unwrap();
@@ -26512,6 +28378,7 @@ esac
                     action_cache_hits: 0,
                     action_cache_misses: 0,
                     supports_crates_io_fetch: true,
+                    advertised_burst_cores: 0,
                 }))
             }
 
@@ -26619,5 +28486,1121 @@ esac
 
         accept_task.abort();
         server_task.abort();
+    }
+
+    #[derive(Clone)]
+    enum MockHttpRoute {
+        Ok(Vec<u8>),
+        Status(u16),
+        Redirect(&'static str),
+        Truncated { total_len: usize, partial: Vec<u8> },
+    }
+
+    async fn spawn_mock_presigned_http_server(
+        routes: HashMap<String, MockHttpRoute>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let routes = Arc::new(routes);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let routes = Arc::clone(&routes);
+                tokio::spawn(async move {
+                    let mut req_buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    loop {
+                        match stream.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                req_buf.extend_from_slice(&tmp[..n]);
+                                if req_buf.windows(4).any(|w| w == b"\r\n\r\n")
+                                    || req_buf.len() > 16 * 1024
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let req_line = String::from_utf8_lossy(&req_buf);
+                    let raw_target = req_line
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let path = raw_target.split('?').next().unwrap_or(raw_target);
+                    match routes.get(path) {
+                        Some(MockHttpRoute::Ok(body)) => {
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes()).await;
+                            let _ = stream.write_all(body).await;
+                            let _ = stream.shutdown().await;
+                        }
+                        Some(MockHttpRoute::Status(code)) => {
+                            let header = format!(
+                                "HTTP/1.1 {code} Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = stream.write_all(header.as_bytes()).await;
+                            let _ = stream.shutdown().await;
+                        }
+                        Some(MockHttpRoute::Redirect(loc)) => {
+                            let header = format!(
+                                "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = stream.write_all(header.as_bytes()).await;
+                            let _ = stream.shutdown().await;
+                        }
+                        Some(MockHttpRoute::Truncated { total_len, partial }) => {
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {total_len}\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = stream.write_all(header.as_bytes()).await;
+                            let _ = stream.write_all(partial).await;
+                            let _ = stream.flush().await;
+                            drop(stream);
+                        }
+                        None => {
+                            let _ = stream
+                                .write_all(
+                                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                            let _ = stream.shutdown().await;
+                        }
+                    }
+                });
+            }
+        });
+        (base_url, task)
+    }
+
+    fn assert_no_staging_files_in(staging_dir: &Path) {
+        if !staging_dir.exists() {
+            return;
+        }
+        let entries: Vec<_> = std::fs::read_dir(staging_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(STAGING_FILE_PREFIX))
+            })
+            .collect();
+        assert!(
+            entries.is_empty(),
+            "expected zero staging files remaining, found {entries:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn client_presigned_http_download_verifies_blake3_and_rejects_corrupt_payload() {
+        let valid_payload: Vec<u8> = (0..(256 * 1024 + 137))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let valid_digest = blake3::hash(&valid_payload).to_hex().to_string();
+        let valid_zstd = zstd::encode_all(valid_payload.as_slice(), 0).unwrap();
+
+        let empty_digest = blake3::hash(b"").to_hex().to_string();
+        let empty_zstd = zstd::encode_all(&b""[..], 0).unwrap();
+
+        let wrong_payload = vec![b'B'; valid_payload.len()];
+        let wrong_zstd = zstd::encode_all(wrong_payload.as_slice(), 0).unwrap();
+
+        let oversize_payload = vec![b'Z'; 4096];
+        let oversize_zstd = zstd::encode_all(oversize_payload.as_slice(), 0).unwrap();
+
+        let mut routes = HashMap::new();
+        routes.insert("/valid".to_string(), MockHttpRoute::Ok(valid_zstd.clone()));
+        routes.insert("/empty".to_string(), MockHttpRoute::Ok(empty_zstd));
+        routes.insert("/wrong-blake3".to_string(), MockHttpRoute::Ok(wrong_zstd));
+        routes.insert(
+            "/corrupt-zstd".to_string(),
+            MockHttpRoute::Ok(b"not-a-valid-zstd-frame".to_vec()),
+        );
+        routes.insert("/oversize".to_string(), MockHttpRoute::Ok(oversize_zstd));
+        routes.insert(
+            "/truncated".to_string(),
+            MockHttpRoute::Truncated {
+                total_len: valid_zstd.len() + 1024,
+                partial: valid_zstd[..16].to_vec(),
+            },
+        );
+        routes.insert(
+            "/redirect".to_string(),
+            MockHttpRoute::Redirect("/valid"),
+        );
+
+        let (base_url, server_task) = spawn_mock_presigned_http_server(routes).await;
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .read_timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let staging_dir = dir.path().join("staging");
+        let tracker = SharedStagedTracker::new();
+        let guard = StagedFilesGuard {
+            tracker: tracker.clone(),
+        };
+
+        // 1. Valid multi-chunk payload: both _to_staging and _bytes succeed.
+        let staged_path = download_verified_blob_from_presigned_url_to_staging(
+            &http,
+            &format!("{base_url}/valid?X-Amz-Signature=deadbeef"),
+            &valid_digest,
+            valid_payload.len() as u64,
+            &staging_dir,
+            Some(&tracker),
+        )
+        .await
+        .expect("valid presigned staged download should succeed");
+        assert!(
+            staged_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(STAGING_FILE_PREFIX))
+        );
+        assert_eq!(std::fs::read(&staged_path).unwrap(), valid_payload);
+
+        let downloaded_bytes = download_verified_blob_from_presigned_url_bytes(
+            &http,
+            &format!("{base_url}/valid?X-Amz-Signature=deadbeef"),
+            &valid_digest,
+            valid_payload.len() as u64,
+        )
+        .await
+        .expect("valid presigned bytes download should succeed");
+        assert_eq!(downloaded_bytes, valid_payload);
+
+        // 2. Empty 0-byte zstd-framed blob succeeds on both helpers.
+        let empty_staged = download_verified_blob_from_presigned_url_to_staging(
+            &http,
+            &format!("{base_url}/empty"),
+            &empty_digest,
+            0,
+            &staging_dir,
+            Some(&tracker),
+        )
+        .await
+        .expect("empty presigned staged download should succeed");
+        assert_eq!(std::fs::read(&empty_staged).unwrap(), b"");
+        let empty_bytes = download_verified_blob_from_presigned_url_bytes(
+            &http,
+            &format!("{base_url}/empty"),
+            &empty_digest,
+            0,
+        )
+        .await
+        .expect("empty presigned bytes download should succeed");
+        assert!(empty_bytes.is_empty());
+
+        drop(guard);
+        assert_no_staging_files_in(&staging_dir);
+
+        // 3. Corrupt BLAKE3, corrupt zstd, oversize zstd bomb, mid-stream HTTP truncation, and 302 redirect all fail cleanly with zero leaked staging files.
+        for (path, expected_sz) in [
+            ("/wrong-blake3", valid_payload.len() as u64),
+            ("/corrupt-zstd", valid_payload.len() as u64),
+            ("/oversize", 1024u64),
+            ("/truncated", valid_payload.len() as u64),
+            ("/redirect", valid_payload.len() as u64),
+        ] {
+            let err_staged = download_verified_blob_from_presigned_url_to_staging(
+                &http,
+                &format!("{base_url}{path}"),
+                &valid_digest,
+                expected_sz,
+                &staging_dir,
+                None,
+            )
+            .await
+            .expect_err("invalid presigned staged download must fail");
+            let _ = err_staged;
+            assert_no_staging_files_in(&staging_dir);
+
+            let err_bytes = download_verified_blob_from_presigned_url_bytes(
+                &http,
+                &format!("{base_url}{path}"),
+                &valid_digest,
+                expected_sz,
+            )
+            .await
+            .expect_err("invalid presigned bytes download must fail");
+            let _ = err_bytes;
+        }
+
+        // 4. Closed tracker rejects recording and unlinks staging file deterministically.
+        let closed_err = download_verified_blob_from_presigned_url_to_staging(
+            &http,
+            &format!("{base_url}/valid"),
+            &valid_digest,
+            valid_payload.len() as u64,
+            &staging_dir,
+            Some(&tracker),
+        )
+        .await
+        .expect_err("closed tracker must reject staged download");
+        assert!(
+            closed_err.to_string().contains("staging guard already closed"),
+            "unexpected error: {closed_err:#}"
+        );
+        assert_no_staging_files_in(&staging_dir);
+
+        // 5. Invalid URL schemes / userinfo / fragments and oversize _bytes are rejected.
+        for bad_url in [
+            "ftp://127.0.0.1/blob",
+            "http://user:pass@127.0.0.1/blob",
+            "http://127.0.0.1/blob#frag",
+        ] {
+            assert!(
+                download_verified_blob_from_presigned_url_to_staging(
+                    &http,
+                    bad_url,
+                    &valid_digest,
+                    valid_payload.len() as u64,
+                    &staging_dir,
+                    None,
+                )
+                .await
+                .is_err()
+            );
+            assert!(
+                download_verified_blob_from_presigned_url_bytes(
+                    &http,
+                    bad_url,
+                    &valid_digest,
+                    valid_payload.len() as u64,
+                )
+                .await
+                .is_err()
+            );
+        }
+        assert!(
+            download_verified_blob_from_presigned_url_bytes(
+                &http,
+                &format!("{base_url}/valid"),
+                &valid_digest,
+                MAX_BINARY_BLOB_BYTES + 1,
+            )
+            .await
+            .is_err()
+        );
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn download_action_outputs_staged_uses_presigned_http_and_falls_back_on_error() {
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::{
+            BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
+            FindMissingBlobsResponse, PresignedBlobUrl, ReleaseSessionLeaseResponse,
+            RenewSessionLeaseResponse, UploadBlobResponse,
+        };
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        #[derive(Clone)]
+        struct PresignedOutputTestCas {
+            blobs: Arc<HashMap<String, Vec<u8>>>,
+            presigned_urls: Arc<HashMap<String, String>>,
+            presigned_unimplemented: bool,
+            presigned_calls: Arc<AtomicUsize>,
+            download_blob_calls: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+
+        #[tonic::async_trait]
+        impl CasService for PresignedOutputTestCas {
+            async fn find_missing_blobs(
+                &self,
+                _request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn upload_blob(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::UploadBlobLiveAck, tonic::Status>,
+            >;
+
+            async fn upload_blob_live(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type DownloadBlobStream =
+                tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+            async fn download_blob(
+                &self,
+                request: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                let digest = request.into_inner().digest;
+                self.download_blob_calls
+                    .lock()
+                    .unwrap()
+                    .push(digest.clone());
+                let Some(bytes) = self.blobs.get(&digest) else {
+                    return Err(tonic::Status::not_found(digest));
+                };
+                let chunks = encode_blob_chunks(&digest, bytes)
+                    .map_err(|e| tonic::Status::internal(e.to_string()))?;
+                let (tx, rx) = mpsc::channel(8);
+                tokio::spawn(async move {
+                    for c in chunks {
+                        let _ = tx.send(Ok(c)).await;
+                    }
+                });
+                Ok(tonic::Response::new(ReceiverStream::new(rx)))
+            }
+
+            async fn batch_upload_blobs(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<BatchUploadBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type BatchDownloadBlobsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<BatchDownloadBlobEvent, tonic::Status>,
+            >;
+
+            async fn batch_download_blobs(
+                &self,
+                _request: tonic::Request<BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn renew_session_lease(
+                &self,
+                _request: tonic::Request<RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<RenewSessionLeaseResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn release_session_lease(
+                &self,
+                _request: tonic::Request<ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<ReleaseSessionLeaseResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn get_presigned_download_urls(
+                &self,
+                request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                self.presigned_calls.fetch_add(1, Ordering::SeqCst);
+                if self.presigned_unimplemented {
+                    return Err(tonic::Status::unimplemented("S3 CAS not configured"));
+                }
+                let mut urls = Vec::new();
+                for digest in request.into_inner().digests {
+                    if let Some(url) = self.presigned_urls.get(&digest) {
+                        let raw_size_bytes = self
+                            .blobs
+                            .get(&digest)
+                            .map_or(0, |b| b.len() as u64);
+                        urls.push(PresignedBlobUrl {
+                            digest,
+                            url: url.clone(),
+                            raw_size_bytes,
+                            expires_at_unix_secs: 0,
+                        });
+                    }
+                }
+                Ok(tonic::Response::new(
+                    crate::proto::GetPresignedDownloadUrlsResponse { urls },
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        let http_payload: Vec<u8> = (0..(200 * 1024 + 17)).map(|i| (i % 241) as u8).collect();
+        let http_digest = blake3::hash(&http_payload).to_hex().to_string();
+        let http_zstd = zstd::encode_all(http_payload.as_slice(), 0).unwrap();
+
+        let fallback_payload = b"fallback-grpc-payload-when-http-500".to_vec();
+        let fallback_digest = blake3::hash(&fallback_payload).to_hex().to_string();
+
+        let mut routes = HashMap::new();
+        routes.insert("/ok".to_string(), MockHttpRoute::Ok(http_zstd));
+        routes.insert("/fail".to_string(), MockHttpRoute::Status(500));
+        let (http_base, http_task) = spawn_mock_presigned_http_server(routes).await;
+
+        let mut blobs = HashMap::new();
+        blobs.insert(http_digest.clone(), http_payload.clone());
+        blobs.insert(fallback_digest.clone(), fallback_payload.clone());
+        let mut presigned_urls = HashMap::new();
+        presigned_urls.insert(http_digest.clone(), format!("{http_base}/ok"));
+        presigned_urls.insert(fallback_digest.clone(), format!("{http_base}/fail"));
+
+        let presigned_calls = Arc::new(AtomicUsize::new(0));
+        let download_blob_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mock_cas = PresignedOutputTestCas {
+            blobs: Arc::new(blobs.clone()),
+            presigned_urls: Arc::new(presigned_urls),
+            presigned_unimplemented: false,
+            presigned_calls: Arc::clone(&presigned_calls),
+            download_blob_calls: Arc::clone(&download_blob_calls),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let grpc_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(mock_cas))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let channel = Endpoint::from_shared(coord_url)
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let cas_pool = CasChannelPool::from_single_channel(
+            1,
+            crate::transport::wrap_unauthenticated_channel(channel),
+        );
+
+        let action_result = ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: vec![
+                OutputFile {
+                    rel_path: "target/http_out.rlib".to_string(),
+                    digest: http_digest.clone(),
+                    size_bytes: http_payload.len() as u64,
+                    is_executable: false,
+                },
+                OutputFile {
+                    rel_path: "target/fallback_out.rmeta".to_string(),
+                    digest: fallback_digest.clone(),
+                    size_bytes: fallback_payload.len() as u64,
+                    is_executable: false,
+                },
+            ],
+            linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let staging_dir = dir.path().join("staging");
+        let tracker = SharedStagedTracker::new();
+        let _guard = StagedFilesGuard {
+            tracker: tracker.clone(),
+        };
+
+        // 1. Staged download uses HTTP for http_digest and falls back to gRPC for fallback_digest.
+        let staged_out = download_action_outputs_staged(
+            &cas_pool,
+            &action_result,
+            HashMap::new(),
+            false,
+            &staging_dir,
+            &tracker,
+            None,
+            0,
+        )
+        .await
+        .expect("staged download with HTTP + fallback should succeed");
+        assert_eq!(
+            std::fs::read(&staged_out.staged_output_files[&http_digest]).unwrap(),
+            http_payload
+        );
+        assert_eq!(
+            std::fs::read(&staged_out.staged_output_files[&fallback_digest]).unwrap(),
+            fallback_payload
+        );
+        assert_eq!(presigned_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(*download_blob_calls.lock().unwrap(), vec![fallback_digest.clone()]);
+
+        // 2. Non-staged download_action_outputs also uses HTTP and falls back cleanly to gRPC.
+        download_blob_calls.lock().unwrap().clear();
+        let (bytes_out, _) = download_action_outputs(
+            &cas_pool,
+            &action_result,
+            HashMap::new(),
+            false,
+            None,
+            0,
+        )
+        .await
+        .expect("in-memory download with HTTP + fallback should succeed");
+        assert_eq!(bytes_out[&http_digest], http_payload);
+        assert_eq!(bytes_out[&fallback_digest], fallback_payload);
+        assert_eq!(presigned_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(*download_blob_calls.lock().unwrap(), vec![fallback_digest.clone()]);
+
+        // 3. Unimplemented response is cached so subsequent downloads skip GetPresignedDownloadUrls.
+        let unimpl_calls = Arc::new(AtomicUsize::new(0));
+        let unimpl_dl_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let unimpl_cas = PresignedOutputTestCas {
+            blobs: Arc::new(blobs),
+            presigned_urls: Arc::new(HashMap::new()),
+            presigned_unimplemented: true,
+            presigned_calls: Arc::clone(&unimpl_calls),
+            download_blob_calls: Arc::clone(&unimpl_dl_calls),
+        };
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url2 = format!("http://{}", listener2.local_addr().unwrap());
+        let incoming2 = TcpIncoming::from(listener2).with_nodelay(Some(true));
+        let grpc_task2 = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(unimpl_cas))
+                .serve_with_incoming(incoming2)
+                .await;
+        });
+        let channel2 = Endpoint::from_shared(coord_url2)
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let unimpl_pool = CasChannelPool::from_single_channel(
+            2,
+            crate::transport::wrap_unauthenticated_channel(channel2),
+        );
+        for _ in 0..2 {
+            let res = download_action_outputs_staged(
+                &unimpl_pool,
+                &action_result,
+                HashMap::new(),
+                false,
+                &staging_dir,
+                &tracker,
+                None,
+                0,
+            )
+            .await
+            .expect("gRPC fallback after Unimplemented should succeed");
+            assert_eq!(
+                std::fs::read(&res.staged_output_files[&http_digest]).unwrap(),
+                http_payload
+            );
+        }
+        assert_eq!(
+            unimpl_calls.load(Ordering::SeqCst),
+            1,
+            "Code::Unimplemented must cache presigned_download_supported=false on first RPC"
+        );
+
+        http_task.abort();
+        grpc_task.abort();
+        grpc_task2.abort();
+    }
+
+    #[tokio::test]
+    async fn hydrate_targets_via_cas_uses_presigned_http_and_falls_back_on_error() {
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::{
+            BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
+            FindMissingBlobsResponse, PresignedBlobUrl, ReleaseSessionLeaseResponse,
+            RenewSessionLeaseResponse, UploadBlobResponse,
+        };
+        use crate::stub::{StubArtifactKind, write_stub_atomic};
+        use std::time::{Duration as StdDuration, SystemTime};
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        #[derive(Clone)]
+        struct PresignedHydrateMockCas {
+            blobs: Arc<HashMap<String, Vec<u8>>>,
+            presigned_urls: Arc<HashMap<String, String>>,
+            batch_calls: Arc<AtomicUsize>,
+            batch_requested_digests: Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+        }
+
+        #[tonic::async_trait]
+        impl CasService for PresignedHydrateMockCas {
+            async fn find_missing_blobs(
+                &self,
+                _request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn upload_blob(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::UploadBlobLiveAck, tonic::Status>,
+            >;
+
+            async fn upload_blob_live(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type DownloadBlobStream =
+                tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+            async fn download_blob(
+                &self,
+                _request: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn batch_upload_blobs(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<BatchUploadBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type BatchDownloadBlobsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<BatchDownloadBlobEvent, tonic::Status>,
+            >;
+
+            async fn batch_download_blobs(
+                &self,
+                request: tonic::Request<BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                self.batch_calls.fetch_add(1, Ordering::SeqCst);
+                let digests = request.into_inner().digests;
+                self.batch_requested_digests
+                    .lock()
+                    .unwrap()
+                    .push(digests.clone());
+                let blobs = Arc::clone(&self.blobs);
+                let (tx, rx) = mpsc::channel(16);
+                tokio::spawn(async move {
+                    for digest in digests {
+                        let Some(bytes) = blobs.get(&digest) else {
+                            let _ = tx
+                                .send(Ok(BatchDownloadBlobEvent {
+                                    event: Some(
+                                        batch_download_blob_event::Event::NotFoundDigest(digest),
+                                    ),
+                                }))
+                                .await;
+                            continue;
+                        };
+                        let chunks = encode_blob_chunks(&digest, bytes).unwrap();
+                        for c in chunks {
+                            let _ = tx
+                                .send(Ok(BatchDownloadBlobEvent {
+                                    event: Some(batch_download_blob_event::Event::Chunk(c)),
+                                }))
+                                .await;
+                        }
+                    }
+                });
+                Ok(tonic::Response::new(ReceiverStream::new(rx)))
+            }
+
+            async fn renew_session_lease(
+                &self,
+                _request: tonic::Request<RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<RenewSessionLeaseResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn release_session_lease(
+                &self,
+                _request: tonic::Request<ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<ReleaseSessionLeaseResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn get_presigned_download_urls(
+                &self,
+                request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                let mut urls = Vec::new();
+                for digest in request.into_inner().digests {
+                    if let Some(url) = self.presigned_urls.get(&digest) {
+                        let raw_size_bytes = self
+                            .blobs
+                            .get(&digest)
+                            .map_or(0, |b| b.len() as u64);
+                        urls.push(PresignedBlobUrl {
+                            digest,
+                            url: url.clone(),
+                            raw_size_bytes,
+                            expires_at_unix_secs: 0,
+                        });
+                    }
+                }
+                Ok(tonic::Response::new(
+                    crate::proto::GetPresignedDownloadUrlsResponse { urls },
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        let blob_a: Vec<u8> = (0..(192 * 1024 + 55)).map(|i| (i % 251) as u8).collect();
+        let digest_a = blake3::hash(&blob_a).to_hex().to_string();
+        let zstd_a = zstd::encode_all(blob_a.as_slice(), 0).unwrap();
+
+        let blob_b = b"shared-presigned-hydrate-dylib-payload".to_vec();
+        let digest_b = blake3::hash(&blob_b).to_hex().to_string();
+        let zstd_b = zstd::encode_all(blob_b.as_slice(), 0).unwrap();
+
+        let blob_fail = b"grpc-fallback-hydrate-payload".to_vec();
+        let digest_fail = blake3::hash(&blob_fail).to_hex().to_string();
+
+        let mut routes = HashMap::new();
+        routes.insert("/a".to_string(), MockHttpRoute::Ok(zstd_a));
+        routes.insert("/b".to_string(), MockHttpRoute::Ok(zstd_b));
+        routes.insert("/fail".to_string(), MockHttpRoute::Status(500));
+        let (http_base, http_task) = spawn_mock_presigned_http_server(routes).await;
+
+        let mut blobs = HashMap::new();
+        blobs.insert(digest_a.clone(), blob_a.clone());
+        blobs.insert(digest_b.clone(), blob_b.clone());
+        blobs.insert(digest_fail.clone(), blob_fail.clone());
+
+        let mut presigned_urls = HashMap::new();
+        presigned_urls.insert(digest_a.clone(), format!("{http_base}/a"));
+        presigned_urls.insert(digest_b.clone(), format!("{http_base}/b"));
+        presigned_urls.insert(digest_fail.clone(), format!("{http_base}/fail"));
+
+        let batch_calls = Arc::new(AtomicUsize::new(0));
+        let batch_requested_digests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mock_cas = PresignedHydrateMockCas {
+            blobs: Arc::new(blobs),
+            presigned_urls: Arc::new(presigned_urls),
+            batch_calls: Arc::clone(&batch_calls),
+            batch_requested_digests: Arc::clone(&batch_requested_digests),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let grpc_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(mock_cas))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let channel = Endpoint::from_shared(coord_url)
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let cas_pool = CasChannelPool::from_single_channel(
+            1,
+            crate::transport::wrap_unauthenticated_channel(channel),
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let staging_dir = dir.path().join("staging");
+        let tracker = SharedStagedTracker::new();
+        let _guard = StagedFilesGuard {
+            tracker: tracker.clone(),
+        };
+
+        let t_base = SystemTime::UNIX_EPOCH + StdDuration::from_secs(1_700_000_000);
+        let t1 = t_base + StdDuration::from_secs(11);
+        let t2 = t_base + StdDuration::from_secs(22);
+        let t3 = t_base + StdDuration::from_secs(33);
+
+        let meta_a = StubMetadata {
+            digest: digest_a.clone(),
+            size_bytes: blob_a.len() as u64,
+            is_executable: false,
+            artifact_kind: StubArtifactKind::Rlib,
+            linked_glibc: None,
+        };
+        let meta_b = StubMetadata {
+            digest: digest_b.clone(),
+            size_bytes: blob_b.len() as u64,
+            is_executable: true,
+            artifact_kind: StubArtifactKind::So,
+            linked_glibc: None,
+        };
+        let meta_fail = StubMetadata {
+            digest: digest_fail.clone(),
+            size_bytes: blob_fail.len() as u64,
+            is_executable: false,
+            artifact_kind: StubArtifactKind::Rlib,
+            linked_glibc: None,
+        };
+
+        let make_stub = |name: &str, meta: &StubMetadata, mtime: SystemTime| {
+            let p = dir.path().join(name);
+            write_stub_atomic(&p, meta).unwrap();
+            let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+            f.set_times(std::fs::FileTimes::new().set_modified(mtime))
+                .unwrap();
+            p
+        };
+
+        // 1. Full pre-signed hydration returns Ok immediately without calling BatchDownloadBlobs.
+        let p_a = make_stub("full_a.rlib", &meta_a, t1);
+        let p_b1 = make_stub("full_b1.so", &meta_b, t2);
+        let p_b2 = make_stub("full_b2.so", &meta_b, t3);
+        let full_targets = vec![
+            HydrateTarget {
+                path: p_a.clone(),
+                stub: meta_a.clone(),
+            },
+            HydrateTarget {
+                path: p_b1.clone(),
+                stub: meta_b.clone(),
+            },
+            HydrateTarget {
+                path: p_b2.clone(),
+                stub: meta_b.clone(),
+            },
+        ];
+        let (full_outcome, full_unsup) = hydrate_targets_via_cas(
+            &cas_pool,
+            false,
+            &staging_dir,
+            Some(&tracker),
+            &full_targets,
+            0,
+        )
+        .await
+        .expect("full presigned hydration should succeed");
+        assert!(!full_unsup);
+        assert_eq!(
+            full_outcome,
+            HydrateOutcome::Ok {
+                hydrated_count: 3,
+                hydrated_bytes: (blob_a.len() + blob_b.len() * 2) as u64,
+            }
+        );
+        assert_eq!(
+            batch_calls.load(Ordering::SeqCst),
+            0,
+            "BatchDownloadBlobs must not be called when all targets hydrated via presigned HTTP"
+        );
+        assert_eq!(std::fs::read(&p_a).unwrap(), blob_a);
+        assert_eq!(std::fs::read(&p_b1).unwrap(), blob_b);
+        assert_eq!(std::fs::read(&p_b2).unwrap(), blob_b);
+        assert_eq!(std::fs::metadata(&p_a).unwrap().modified().unwrap(), t1);
+        assert_eq!(std::fs::metadata(&p_b1).unwrap().modified().unwrap(), t2);
+        assert_eq!(std::fs::metadata(&p_b2).unwrap().modified().unwrap(), t3);
+        assert_no_staging_files_in(&staging_dir);
+
+        // 2. Partial HTTP failure leaves only the failed digest for gRPC BatchDownloadBlobs fallback.
+        let p_partial_a = make_stub("partial_a.rlib", &meta_a, t1);
+        let p_partial_fail = make_stub("partial_fail.rlib", &meta_fail, t2);
+        let partial_targets = vec![
+            HydrateTarget {
+                path: p_partial_a.clone(),
+                stub: meta_a,
+            },
+            HydrateTarget {
+                path: p_partial_fail.clone(),
+                stub: meta_fail,
+            },
+        ];
+        let (partial_outcome, partial_unsup) = hydrate_targets_via_cas(
+            &cas_pool,
+            false,
+            &staging_dir,
+            Some(&tracker),
+            &partial_targets,
+            0,
+        )
+        .await
+        .expect("partial presigned + gRPC fallback hydration should succeed");
+        assert!(!partial_unsup);
+        assert_eq!(
+            partial_outcome,
+            HydrateOutcome::Ok {
+                hydrated_count: 2,
+                hydrated_bytes: (blob_a.len() + blob_fail.len()) as u64,
+            }
+        );
+        assert_eq!(batch_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *batch_requested_digests.lock().unwrap(),
+            vec![vec![digest_fail.clone()]]
+        );
+        assert_eq!(std::fs::read(&p_partial_a).unwrap(), blob_a);
+        assert_eq!(std::fs::read(&p_partial_fail).unwrap(), blob_fail);
+        assert_no_staging_files_in(&staging_dir);
+
+        http_task.abort();
+        grpc_task.abort();
+    }
+
+    #[test]
+    fn parse_trial_limit_notice_extracts_compile_cap_and_expired_messages() {
+        let cap_status = tonic::Status::resource_exhausted(
+            "trial_limit_reached:compile_cap: Free trial compile limit (60 min) reached. Upgrade at https://shardc.dev/dashboard",
+        );
+        assert_eq!(
+            parse_trial_limit_notice(&cap_status).as_deref(),
+            Some(
+                "Free trial compile limit (60 min) reached. Upgrade at https://shardc.dev/dashboard — falling back to local compilation"
+            )
+        );
+
+        let exp_status = tonic::Status::resource_exhausted(
+            "trial_limit_reached:expired: 7-day free trial expired. Upgrade at https://shardc.dev/dashboard",
+        );
+        assert_eq!(
+            parse_trial_limit_notice(&exp_status).as_deref(),
+            Some(
+                "7-day free trial expired. Upgrade at https://shardc.dev/dashboard — falling back to local compilation"
+            )
+        );
+
+        let fallback_status = tonic::Status::resource_exhausted("trial_limit_reached:unknown");
+        assert_eq!(
+            parse_trial_limit_notice(&fallback_status).as_deref(),
+            Some(
+                "Free trial limit reached. Upgrade at https://shardc.dev/dashboard — falling back to local compilation"
+            )
+        );
+
+        let other_status = tonic::Status::resource_exhausted("other quota exceeded");
+        assert_eq!(parse_trial_limit_notice(&other_status), None);
+
+        let wrong_code = tonic::Status::permission_denied(
+            "trial_limit_reached:compile_cap: Free trial compile limit (60 min) reached.",
+        );
+        assert_eq!(parse_trial_limit_notice(&wrong_code), None);
+    }
+
+    #[tokio::test]
+    async fn trial_notice_cooldown_suppresses_burst_duplicates_while_disabling_sharding() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+        let status = tonic::Status::resource_exhausted(
+            "trial_limit_reached:compile_cap: Free trial compile limit (60 min) reached. Upgrade at https://shardc.dev/dashboard",
+        );
+
+        let (disable_1, notice_1) = state.maybe_emit_trial_notice(&status);
+        assert!(disable_1);
+        assert!(notice_1.is_some());
+
+        let (disable_2, notice_2) = state.maybe_emit_trial_notice(&status);
+        assert!(disable_2);
+        assert!(notice_2.is_none());
+
+        let non_trial = tonic::Status::unavailable("coordinator restarting");
+        let (disable_3, notice_3) = state.maybe_emit_trial_notice(&non_trial);
+        assert!(!disable_3);
+        assert!(notice_3.is_none());
+    }
+
+    #[test]
+    fn uds_json_backward_compatibility_for_trial_notice_fields() {
+        let miss: DaemonResponse = serde_json::from_str(r#""CObjectMiss""#).unwrap();
+        assert!(matches!(miss, DaemonResponse::CObjectMiss));
+
+        let serialized_miss = serde_json::to_string(&DaemonResponse::CObjectMiss).unwrap();
+        assert_eq!(serialized_miss, r#""CObjectMiss""#);
+
+        let stored: DaemonResponse =
+            serde_json::from_str(r#"{"CObjectStored":{"stored":true}}"#).unwrap();
+        assert!(matches!(
+            stored,
+            DaemonResponse::CObjectStored {
+                stored: true,
+                user_notice: None
+            }
+        ));
+
+        let fallback: DaemonResponse = serde_json::from_str(
+            r#"{"ExecuteRemoteResult":{"outcome":{"Fallback":{"reason":"old","retry_without_tree_bundles":false}}}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            fallback,
+            DaemonResponse::ExecuteRemoteResult {
+                outcome: RemoteDaemonOutcomeWire::Fallback {
+                    user_notice: None,
+                    disable_shardable_fallback: false,
+                    ..
+                }
+            }
+        ));
+
+        let shards_unavail: DaemonResponse = serde_json::from_str(
+            r#"{"ExecuteShardsUnavailable":{"reason":"no workers","retry_without_tree_bundles":true}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            shards_unavail,
+            DaemonResponse::ExecuteShardsUnavailable {
+                retry_without_tree_bundles: true,
+                user_notice: None,
+                ..
+            }
+        ));
     }
 }

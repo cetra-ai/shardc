@@ -818,6 +818,42 @@ async fn m7c1_e2e_legacy_coordinator_download_blob_fallback_hydrates_large_stub(
         ) -> Result<tonic::Response<ReleaseSessionLeaseResponse>, tonic::Status> {
             Err(tonic::Status::unimplemented("unused"))
         }
+
+        async fn get_presigned_download_urls(
+            &self,
+            _request: tonic::Request<shardc::proto::GetPresignedDownloadUrlsRequest>,
+        ) -> Result<
+            tonic::Response<shardc::proto::GetPresignedDownloadUrlsResponse>,
+            tonic::Status,
+        > {
+            Err(tonic::Status::unimplemented(
+                "presigned S3 CAS RPC not implemented",
+            ))
+        }
+
+        async fn request_presigned_upload_urls(
+            &self,
+            _request: tonic::Request<shardc::proto::RequestPresignedUploadUrlsRequest>,
+        ) -> Result<
+            tonic::Response<shardc::proto::RequestPresignedUploadUrlsResponse>,
+            tonic::Status,
+        > {
+            Err(tonic::Status::unimplemented(
+                "presigned S3 CAS RPC not implemented",
+            ))
+        }
+
+        async fn confirm_presigned_uploads(
+            &self,
+            _request: tonic::Request<shardc::proto::ConfirmPresignedUploadsRequest>,
+        ) -> Result<
+            tonic::Response<shardc::proto::ConfirmPresignedUploadsResponse>,
+            tonic::Status,
+        > {
+            Err(tonic::Status::unimplemented(
+                "presigned S3 CAS RPC not implemented",
+            ))
+        }
     }
 
     let blob_bytes = make_pseudorandom_bytes(2 * 1024 * 1024 + 128 * 1024, 0xfeed_face_cafe_beef);
@@ -1029,6 +1065,42 @@ async fn m7c1_e2e_uds_disconnect_unlinks_unclaimed_staged_files_immediately() {
             _request: tonic::Request<ReleaseSessionLeaseRequest>,
         ) -> Result<tonic::Response<ReleaseSessionLeaseResponse>, tonic::Status> {
             Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn get_presigned_download_urls(
+            &self,
+            _request: tonic::Request<shardc::proto::GetPresignedDownloadUrlsRequest>,
+        ) -> Result<
+            tonic::Response<shardc::proto::GetPresignedDownloadUrlsResponse>,
+            tonic::Status,
+        > {
+            Err(tonic::Status::unimplemented(
+                "presigned S3 CAS RPC not implemented",
+            ))
+        }
+
+        async fn request_presigned_upload_urls(
+            &self,
+            _request: tonic::Request<shardc::proto::RequestPresignedUploadUrlsRequest>,
+        ) -> Result<
+            tonic::Response<shardc::proto::RequestPresignedUploadUrlsResponse>,
+            tonic::Status,
+        > {
+            Err(tonic::Status::unimplemented(
+                "presigned S3 CAS RPC not implemented",
+            ))
+        }
+
+        async fn confirm_presigned_uploads(
+            &self,
+            _request: tonic::Request<shardc::proto::ConfirmPresignedUploadsRequest>,
+        ) -> Result<
+            tonic::Response<shardc::proto::ConfirmPresignedUploadsResponse>,
+            tonic::Status,
+        > {
+            Err(tonic::Status::unimplemented(
+                "presigned S3 CAS RPC not implemented",
+            ))
         }
     }
 

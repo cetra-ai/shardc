@@ -10,7 +10,7 @@ use std::process::Stdio;
 use anyhow::Context;
 
 use crate::client::classify::lexical_normalize;
-use crate::client::daemon::{CrateSpanWire, DaemonClient, ExecuteCRemoteOutcome};
+use crate::client::daemon::{CObjectGetOutcome, CrateSpanWire, DaemonClient, ExecuteCRemoteOutcome};
 use crate::config::{Config, MAX_C_OBJECT_STDIO_BYTES};
 use crate::proto::{BuildSourceProto, CrateKindProto, CrateOutcomeProto};
 use crate::worker::codegen_plugin::is_safe_filename;
@@ -1541,10 +1541,10 @@ pub async fn run_cc_wrapper(
 
     if let Some(ref local_cache_key) = cache_key {
         match dc
-            .get_c_object(&config.client.coordinator_url, local_cache_key, staging_dir)
+            .get_c_object_outcome(&config.client.coordinator_url, local_cache_key, staging_dir)
             .await
         {
-            Ok(Some(hit)) => {
+            Ok(CObjectGetOutcome::Hit(hit)) => {
                 let move_res = move_staged_object_to_dest(&hit.staged_path, &abs_obj_path);
                 drop(hit.uds_claim_guard);
                 match move_res {
@@ -1581,7 +1581,11 @@ pub async fn run_cc_wrapper(
                     }
                 }
             }
-            Ok(None) => {}
+            Ok(CObjectGetOutcome::Miss { user_notice }) => {
+                if let Some(notice) = user_notice {
+                    eprintln!("shardc: {notice}");
+                }
+            }
             Err(err) => {
                 tracing::debug!(error = %err, "get_c_object failed open; compiling locally");
             }
@@ -1663,6 +1667,14 @@ pub async fn run_cc_wrapper(
                     tracing::debug!(reason, "remote clang compile fell back to local compiler");
                     Some(format!("remote_c_fallback:{reason}"))
                 }
+                Ok(ExecuteCRemoteOutcome::FallbackWithNotice {
+                    reason,
+                    user_notice,
+                }) => {
+                    eprintln!("shardc: {user_notice}");
+                    tracing::debug!(reason, "remote clang compile fell back to local compiler");
+                    Some(format!("remote_c_fallback:{reason}"))
+                }
                 Err(err) => {
                     tracing::debug!(error = %err, "remote clang compile failed; falling back to local compiler");
                     Some("remote_c_rpc_error".to_string())
@@ -1725,8 +1737,9 @@ pub async fn run_cc_wrapper(
         && std::fs::symlink_metadata(&abs_obj_path).is_ok_and(|m| m.is_file())
         && out.stdout.len() <= MAX_C_OBJECT_STDIO_BYTES
         && out.stderr.len() <= MAX_C_OBJECT_STDIO_BYTES
-        && let Err(err) = dc
-            .put_c_object_with_mode(
+    {
+        match dc
+            .put_c_object_with_mode_outcome(
                 &config.client.coordinator_url,
                 local_cache_key,
                 0,
@@ -1737,8 +1750,16 @@ pub async fn run_cc_wrapper(
                 config.client.async_c_cache_puts,
             )
             .await
-    {
-        tracing::debug!(error = %err, "put_c_object failed open");
+        {
+            Ok(put_out) => {
+                if let Some(notice) = put_out.user_notice {
+                    eprintln!("shardc: {notice}");
+                }
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "put_c_object failed open");
+            }
+        }
     }
 
     Ok(code)

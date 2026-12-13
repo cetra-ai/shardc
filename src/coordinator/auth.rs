@@ -112,6 +112,8 @@ pub struct TenantQuotas {
     pub max_concurrent_jobs: u32,
     pub max_private_cas_bytes: u64,
     pub max_session_pin_bytes: u64,
+    pub max_active_compile_ms: Option<u64>,
+    pub trial_expires_at_unix_secs: Option<u64>,
 }
 
 impl Default for TenantQuotas {
@@ -128,6 +130,8 @@ impl TenantQuotas {
             max_concurrent_jobs: STARTER_MAX_CONCURRENT_JOBS,
             max_private_cas_bytes: STARTER_MAX_PRIVATE_CAS_BYTES,
             max_session_pin_bytes: STARTER_MAX_SESSION_PIN_BYTES,
+            max_active_compile_ms: None,
+            trial_expires_at_unix_secs: None,
         }
     }
 
@@ -138,12 +142,15 @@ impl TenantQuotas {
             max_concurrent_jobs: PRO_MAX_CONCURRENT_JOBS,
             max_private_cas_bytes: PRO_MAX_PRIVATE_CAS_BYTES,
             max_session_pin_bytes: PRO_MAX_SESSION_PIN_BYTES,
+            max_active_compile_ms: None,
+            trial_expires_at_unix_secs: None,
         }
     }
 
     /// Validates `fair_share_weight >= 1`, `max_concurrent_jobs >= 1`,
-    /// and `max_private_cas_bytes <= i64::MAX as u64`, `max_session_pin_bytes <= i64::MAX as u64`
-    /// (SQLite INTEGER compatibility).
+    /// `max_private_cas_bytes <= i64::MAX as u64`, `max_session_pin_bytes <= i64::MAX as u64`,
+    /// and any trial cap fields (`Some(v)` must satisfy `1 <= v <= i64::MAX as u64`)
+    /// for SQLite INTEGER compatibility.
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.fair_share_weight >= 1,
@@ -161,6 +168,23 @@ impl TenantQuotas {
             self.max_session_pin_bytes <= i64::MAX as u64,
             "quotas.max_session_pin_bytes must be <= i64::MAX"
         );
+        if let Some(ms) = self.max_active_compile_ms {
+            anyhow::ensure!(ms >= 1, "quotas.max_active_compile_ms must be >= 1");
+            anyhow::ensure!(
+                ms <= i64::MAX as u64,
+                "quotas.max_active_compile_ms must be <= i64::MAX"
+            );
+        }
+        if let Some(exp) = self.trial_expires_at_unix_secs {
+            anyhow::ensure!(
+                exp >= 1,
+                "quotas.trial_expires_at_unix_secs must be >= 1"
+            );
+            anyhow::ensure!(
+                exp <= i64::MAX as u64,
+                "quotas.trial_expires_at_unix_secs must be <= i64::MAX"
+            );
+        }
         Ok(())
     }
 
@@ -171,28 +195,35 @@ impl TenantQuotas {
             max_concurrent_jobs: self.max_concurrent_jobs,
             max_private_cas_bytes: self.max_private_cas_bytes,
             max_session_pin_bytes: self.max_session_pin_bytes,
+            max_active_compile_ms: self.max_active_compile_ms,
+            trial_expires_at_unix_secs: self.trial_expires_at_unix_secs,
         }
     }
 
     /// Parses and validates quotas from their protobuf representation.
+    /// Normalizes `Some(0) | None => None` for `max_active_compile_ms` and
+    /// `trial_expires_at_unix_secs`.
     pub fn from_proto(p: &crate::proto::TenantQuotasProto) -> anyhow::Result<Self> {
         let q = Self {
             fair_share_weight: p.fair_share_weight,
             max_concurrent_jobs: p.max_concurrent_jobs,
             max_private_cas_bytes: p.max_private_cas_bytes,
             max_session_pin_bytes: p.max_session_pin_bytes,
+            max_active_compile_ms: p.max_active_compile_ms.filter(|&v| v > 0),
+            trial_expires_at_unix_secs: p.trial_expires_at_unix_secs.filter(|&v| v > 0),
         };
         q.validate()?;
         Ok(q)
     }
 }
 
-/// Durable per-tenant scheduling, storage, and suspension policy stored in `tenant_policies`.
+/// Durable per-tenant scheduling, storage, trial, and suspension policy stored in `tenant_policies`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TenantPolicy {
     pub tenant_id: String,
     pub quotas: TenantQuotas,
     pub suspended: bool,
+    pub trial_active_compile_ms: u64,
     pub updated_at_unix_secs: u64,
 }
 
@@ -456,16 +487,113 @@ struct LastUsedState {
 }
 
 /// Durable SQLite-backed hashed bearer token registry with an in-memory `RwLock` lookup cache.
-/// Strict lock order across held locks: `db` -> `policies` -> `cache` (and `db` -> `last_used_state`).
+/// Strict lock order across held locks: `db` -> `policies` -> `pending_trial_compile_ms` -> `cache`
+/// (and `db` -> `last_used_state`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrialLimitViolation {
+    Expired {
+        expires_at_unix_secs: u64,
+    },
+    CompileCap {
+        used_ms: u64,
+        max_ms: u64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LiveTrialStatus {
+    pub active_compile_ms: u64,
+    pub max_active_compile_ms: u64,
+    pub expires_at_unix_secs: u64,
+    pub limit_reached: bool,
+}
+
+fn evaluate_trial_limit(
+    policy: &TenantPolicy,
+    live_in_flight_ms: u64,
+    now_unix_secs: u64,
+) -> Result<(), TrialLimitViolation> {
+    let q = &policy.quotas;
+    if q.max_active_compile_ms.is_none() && q.trial_expires_at_unix_secs.is_none() {
+        return Ok(());
+    }
+    if let Some(exp) = q.trial_expires_at_unix_secs
+        && now_unix_secs >= exp
+    {
+        return Err(TrialLimitViolation::Expired {
+            expires_at_unix_secs: exp,
+        });
+    }
+    if let Some(max) = q.max_active_compile_ms {
+        let used = policy.trial_active_compile_ms.saturating_add(live_in_flight_ms);
+        if used >= max {
+            return Err(TrialLimitViolation::CompileCap {
+                used_ms: used,
+                max_ms: max,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn flush_pending_trial_ms_locked(
+    conn: &mut Connection,
+    pending: &Mutex<HashMap<String, u64>>,
+) -> anyhow::Result<usize> {
+    let drained = {
+        let mut guard = pending
+            .lock()
+            .map_err(|_| anyhow::anyhow!("auth pending_trial_compile_ms mutex poisoned"))?;
+        if guard.is_empty() {
+            return Ok(0);
+        }
+        std::mem::take(&mut *guard)
+    };
+    let count = drained.len();
+    let res: anyhow::Result<()> = (|| {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE tenant_policies
+                 SET trial_active_compile_ms = CASE
+                     WHEN trial_active_compile_ms > 9223372036854775807 - ?1 THEN 9223372036854775807
+                     ELSE trial_active_compile_ms + ?1
+                 END
+                 WHERE tenant_id = ?2",
+            )?;
+            for (tenant_id, delta) in &drained {
+                let delta_i64 = i64::try_from(*delta).unwrap_or(i64::MAX);
+                stmt.execute(params![delta_i64, tenant_id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    })();
+    if let Err(err) = res {
+        if let Ok(mut guard) = pending.lock() {
+            for (tenant_id, delta) in drained {
+                guard
+                    .entry(tenant_id)
+                    .and_modify(|cur| *cur = cur.saturating_add(delta))
+                    .or_insert(delta);
+            }
+        }
+        return Err(err);
+    }
+    Ok(count)
+}
+
 pub struct TokenStore {
     db: Mutex<Connection>,
     policies: RwLock<HashMap<String, TenantPolicy>>,
+    pending_trial_compile_ms: Mutex<HashMap<String, u64>>,
     cache: RwLock<HashMap<[u8; 32], CachedToken>>,
     last_used_state: Mutex<LastUsedState>,
 }
 
 impl Drop for TokenStore {
     fn drop(&mut self) {
+        let _ = self.flush_trial_active_compile_ms();
         let _ = self.flush_last_used();
     }
 }
@@ -706,7 +834,12 @@ fn sql_i64_to_u32(val: i64, field: &str) -> anyhow::Result<u32> {
 const SELECT_TOKEN_COLUMNS: &str = "token_id, token_sha256, role, tenant_id, allowed_pools_json, \
     worker_id_prefix, fair_share_weight, max_concurrent_jobs, max_private_cas_bytes, \
     max_session_pin_bytes, created_at_unix_secs, expires_at_unix_secs, revoked_at_unix_secs, \
-    label, token_hint, last_used_unix_secs";
+    label, token_hint, last_used_unix_secs, max_active_compile_ms, trial_expires_at_unix_secs";
+
+const SELECT_TENANT_POLICY_COLUMNS: &str = "tenant_id, suspended, fair_share_weight, \
+    max_concurrent_jobs, max_private_cas_bytes, max_session_pin_bytes, \
+    max_active_compile_ms, trial_expires_at_unix_secs, trial_active_compile_ms, \
+    updated_at_unix_secs";
 
 fn to_sql_err(msg: String) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, msg.into())
@@ -717,7 +850,19 @@ fn decode_quotas_from_i64(
     max_concurrent_jobs: i64,
     max_private_cas_bytes: i64,
     max_session_pin_bytes: i64,
+    max_active_compile_ms: Option<i64>,
+    trial_expires_at_unix_secs: Option<i64>,
 ) -> rusqlite::Result<TenantQuotas> {
+    let max_active_compile_ms = max_active_compile_ms
+        .map(|v| sql_i64_to_u64(v, "max_active_compile_ms"))
+        .transpose()
+        .map_err(|e| to_sql_err(format!("{e:#}")))?
+        .filter(|&v| v > 0);
+    let trial_expires_at_unix_secs = trial_expires_at_unix_secs
+        .map(|v| sql_i64_to_u64(v, "trial_expires_at_unix_secs"))
+        .transpose()
+        .map_err(|e| to_sql_err(format!("{e:#}")))?
+        .filter(|&v| v > 0);
     Ok(TenantQuotas {
         fair_share_weight: sql_i64_to_u32(fair_share_weight, "fair_share_weight")
             .map_err(|e| to_sql_err(format!("{e:#}")))?,
@@ -727,20 +872,33 @@ fn decode_quotas_from_i64(
             .map_err(|e| to_sql_err(format!("{e:#}")))?,
         max_session_pin_bytes: sql_i64_to_u64(max_session_pin_bytes, "max_session_pin_bytes")
             .map_err(|e| to_sql_err(format!("{e:#}")))?,
+        max_active_compile_ms,
+        trial_expires_at_unix_secs,
     })
 }
 
 fn decode_tenant_policy_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TenantPolicy> {
     let tenant_id: String = row.get(0)?;
     let suspended_raw: i64 = row.get(1)?;
-    let quotas = decode_quotas_from_i64(row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)?;
-    let updated_at_raw: i64 = row.get(6)?;
+    let quotas = decode_quotas_from_i64(
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+    )?;
+    let trial_active_raw: i64 = row.get(8)?;
+    let trial_active_compile_ms = sql_i64_to_u64(trial_active_raw, "trial_active_compile_ms")
+        .map_err(|e| to_sql_err(format!("{e:#}")))?;
+    let updated_at_raw: i64 = row.get(9)?;
     let updated_at_unix_secs = sql_i64_to_u64(updated_at_raw, "updated_at_unix_secs")
         .map_err(|e| to_sql_err(format!("{e:#}")))?;
     Ok(TenantPolicy {
         tenant_id,
         quotas,
         suspended: suspended_raw != 0,
+        trial_active_compile_ms,
         updated_at_unix_secs,
     })
 }
@@ -749,15 +907,12 @@ fn read_tenant_policy_row(
     conn: &Connection,
     tenant_id: &str,
 ) -> Result<Option<TenantPolicy>, TokenStoreError> {
-    conn.query_row(
-        "SELECT tenant_id, suspended, fair_share_weight, max_concurrent_jobs,
-                max_private_cas_bytes, max_session_pin_bytes, updated_at_unix_secs
-         FROM tenant_policies WHERE tenant_id = ?1",
-        params![tenant_id],
-        decode_tenant_policy_row,
-    )
-    .optional()
-    .map_err(|e| TokenStoreError::Internal(e.into()))
+    let sql = format!(
+        "SELECT {SELECT_TENANT_POLICY_COLUMNS} FROM tenant_policies WHERE tenant_id = ?1"
+    );
+    conn.query_row(&sql, params![tenant_id], decode_tenant_policy_row)
+        .optional()
+        .map_err(|e| TokenStoreError::Internal(e.into()))
 }
 
 fn decode_token_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<([u8; 32], TokenRecord)> {
@@ -777,6 +932,8 @@ fn decode_token_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<([u8; 32], Toke
     let label: String = row.get(13)?;
     let token_hint: String = row.get(14)?;
     let last_used_raw: Option<i64> = row.get(15)?;
+    let max_active_compile_ms: Option<i64> = row.get(16)?;
+    let trial_expires_at_unix_secs: Option<i64> = row.get(17)?;
 
     let token_sha256: [u8; 32] = sha_blob
         .try_into()
@@ -795,9 +952,13 @@ fn decode_token_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<([u8; 32], Toke
         max_concurrent_jobs,
         max_private_cas_bytes,
         max_session_pin_bytes,
+        max_active_compile_ms,
+        trial_expires_at_unix_secs,
     ) {
-        (Some(w), Some(j), Some(c), Some(p)) => Some(decode_quotas_from_i64(w, j, c, p)?),
-        (None, None, None, None) => None,
+        (Some(w), Some(j), Some(c), Some(p), mac, tea) => {
+            Some(decode_quotas_from_i64(w, j, c, p, mac, tea)?)
+        }
+        (None, None, None, None, None, None) => None,
         _ => {
             return Err(to_sql_err(format!(
                 "inconsistent quota columns for token {token_id}"
@@ -851,7 +1012,7 @@ fn insert_token_row(
     let revoked_at = opt_u64_to_sql_i64(record.revoked_at_unix_secs, "revoked_at_unix_secs")?;
     let last_used = opt_u64_to_sql_i64(record.last_used_unix_secs, "last_used_unix_secs")?;
 
-    let (w, j, c, p) = match record.quotas {
+    let (w, j, c, p, mac, tea) = match record.quotas {
         Some(q) => (
             Some(i64::from(q.fair_share_weight)),
             Some(i64::from(q.max_concurrent_jobs)),
@@ -863,17 +1024,23 @@ fn insert_token_row(
                 q.max_session_pin_bytes,
                 "quotas.max_session_pin_bytes",
             )?),
+            opt_u64_to_sql_i64(q.max_active_compile_ms, "quotas.max_active_compile_ms")?,
+            opt_u64_to_sql_i64(
+                q.trial_expires_at_unix_secs,
+                "quotas.trial_expires_at_unix_secs",
+            )?,
         ),
-        None => (None, None, None, None),
+        None => (None, None, None, None, None, None),
     };
 
     conn.execute(
         "INSERT INTO auth_tokens (
             token_id, token_sha256, role, tenant_id, allowed_pools_json, worker_id_prefix,
             fair_share_weight, max_concurrent_jobs, max_private_cas_bytes, max_session_pin_bytes,
+            max_active_compile_ms, trial_expires_at_unix_secs,
             created_at_unix_secs, expires_at_unix_secs, revoked_at_unix_secs, label,
             token_hint, last_used_unix_secs
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
         params![
             record.token_id,
             token_sha256.as_slice(),
@@ -885,6 +1052,8 @@ fn insert_token_row(
             j,
             c,
             p,
+            mac,
+            tea,
             created_at,
             expires_at,
             revoked_at,
@@ -944,6 +1113,8 @@ impl TokenStore {
                  max_concurrent_jobs INTEGER,
                  max_private_cas_bytes INTEGER,
                  max_session_pin_bytes INTEGER,
+                 max_active_compile_ms INTEGER,
+                 trial_expires_at_unix_secs INTEGER,
                  created_at_unix_secs INTEGER NOT NULL,
                  expires_at_unix_secs INTEGER,
                  revoked_at_unix_secs INTEGER,
@@ -961,12 +1132,15 @@ impl TokenStore {
                  max_concurrent_jobs INTEGER NOT NULL,
                  max_private_cas_bytes INTEGER NOT NULL,
                  max_session_pin_bytes INTEGER NOT NULL,
+                 max_active_compile_ms INTEGER,
+                 trial_expires_at_unix_secs INTEGER,
+                 trial_active_compile_ms INTEGER NOT NULL DEFAULT 0,
                  updated_at_unix_secs INTEGER NOT NULL
              );",
         )
         .with_context(|| format!("failed to initialize auth_tokens schema in {}", path.display()))?;
 
-        // Migrate pre-M10a auth_tokens schemas before querying SELECT_TOKEN_COLUMNS.
+        // Migrate pre-M10a/pre-trial auth_tokens schemas before querying SELECT_TOKEN_COLUMNS.
         {
             let mut pragma_stmt = conn.prepare("PRAGMA table_info(auth_tokens)")?;
             let existing_cols: HashSet<String> = pragma_stmt
@@ -984,15 +1158,50 @@ impl TokenStore {
                     [],
                 )?;
             }
+            if !existing_cols.contains("max_active_compile_ms") {
+                conn.execute(
+                    "ALTER TABLE auth_tokens ADD COLUMN max_active_compile_ms INTEGER",
+                    [],
+                )?;
+            }
+            if !existing_cols.contains("trial_expires_at_unix_secs") {
+                conn.execute(
+                    "ALTER TABLE auth_tokens ADD COLUMN trial_expires_at_unix_secs INTEGER",
+                    [],
+                )?;
+            }
+        }
+
+        // Migrate pre-trial tenant_policies schemas before querying SELECT_TENANT_POLICY_COLUMNS.
+        {
+            let mut pragma_stmt = conn.prepare("PRAGMA table_info(tenant_policies)")?;
+            let existing_cols: HashSet<String> = pragma_stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<Result<HashSet<_>, _>>()?;
+            if !existing_cols.contains("max_active_compile_ms") {
+                conn.execute(
+                    "ALTER TABLE tenant_policies ADD COLUMN max_active_compile_ms INTEGER",
+                    [],
+                )?;
+            }
+            if !existing_cols.contains("trial_expires_at_unix_secs") {
+                conn.execute(
+                    "ALTER TABLE tenant_policies ADD COLUMN trial_expires_at_unix_secs INTEGER",
+                    [],
+                )?;
+            }
+            if !existing_cols.contains("trial_active_compile_ms") {
+                conn.execute(
+                    "ALTER TABLE tenant_policies ADD COLUMN trial_active_compile_ms INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )?;
+            }
         }
 
         let mut policies_map = HashMap::new();
         {
-            let mut pol_stmt = conn.prepare(
-                "SELECT tenant_id, suspended, fair_share_weight, max_concurrent_jobs,
-                        max_private_cas_bytes, max_session_pin_bytes, updated_at_unix_secs
-                 FROM tenant_policies",
-            )?;
+            let pol_sql = format!("SELECT {SELECT_TENANT_POLICY_COLUMNS} FROM tenant_policies");
+            let mut pol_stmt = conn.prepare(&pol_sql)?;
             let pol_rows = pol_stmt.query_map([], decode_tenant_policy_row)?;
             for row in pol_rows {
                 let policy = row?;
@@ -1033,6 +1242,7 @@ impl TokenStore {
         Ok(Arc::new(Self {
             db: Mutex::new(conn),
             policies: RwLock::new(policies_map),
+            pending_trial_compile_ms: Mutex::new(HashMap::new()),
             cache: RwLock::new(cache),
             last_used_state: Mutex::new(LastUsedState {
                 recorded: recorded_last_used,
@@ -1423,11 +1633,21 @@ impl TokenStore {
         let j = i64::from(quotas.max_concurrent_jobs);
         let c = u64_to_sql_i64(quotas.max_private_cas_bytes, "quotas.max_private_cas_bytes")?;
         let p = u64_to_sql_i64(quotas.max_session_pin_bytes, "quotas.max_session_pin_bytes")?;
+        let mac = opt_u64_to_sql_i64(
+            quotas.max_active_compile_ms,
+            "quotas.max_active_compile_ms",
+        )?;
+        let tea = opt_u64_to_sql_i64(
+            quotas.trial_expires_at_unix_secs,
+            "quotas.trial_expires_at_unix_secs",
+        )?;
 
         let mut db = self
             .db
             .lock()
             .map_err(|_| TokenStoreError::Internal(anyhow::anyhow!("auth db mutex poisoned")))?;
+        flush_pending_trial_ms_locked(&mut db, &self.pending_trial_compile_ms)
+            .map_err(TokenStoreError::Internal)?;
         let tx = db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| TokenStoreError::Internal(e.into()))?;
@@ -1435,26 +1655,32 @@ impl TokenStore {
         tx.execute(
             "INSERT INTO tenant_policies (
                 tenant_id, suspended, fair_share_weight, max_concurrent_jobs,
-                max_private_cas_bytes, max_session_pin_bytes, updated_at_unix_secs
-            ) VALUES (?1, 0, ?2, ?3, ?4, ?5, ?6)
+                max_private_cas_bytes, max_session_pin_bytes,
+                max_active_compile_ms, trial_expires_at_unix_secs,
+                trial_active_compile_ms, updated_at_unix_secs
+            ) VALUES (?1, 0, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8)
             ON CONFLICT(tenant_id) DO UPDATE SET
                 fair_share_weight = excluded.fair_share_weight,
                 max_concurrent_jobs = excluded.max_concurrent_jobs,
                 max_private_cas_bytes = excluded.max_private_cas_bytes,
                 max_session_pin_bytes = excluded.max_session_pin_bytes,
+                max_active_compile_ms = excluded.max_active_compile_ms,
+                trial_expires_at_unix_secs = excluded.trial_expires_at_unix_secs,
                 updated_at_unix_secs = excluded.updated_at_unix_secs",
-            params![tenant_id, w, j, c, p, updated_at_sql],
+            params![tenant_id, w, j, c, p, mac, tea, updated_at_sql],
         )
         .map_err(|e| TokenStoreError::Internal(e.into()))?;
 
-        let suspended_raw: i64 = tx
+        let (suspended_raw, trial_active_raw): (i64, i64) = tx
             .query_row(
-                "SELECT suspended FROM tenant_policies WHERE tenant_id = ?1",
+                "SELECT suspended, trial_active_compile_ms FROM tenant_policies WHERE tenant_id = ?1",
                 params![tenant_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .map_err(|e| TokenStoreError::Internal(e.into()))?;
         let suspended = suspended_raw != 0;
+        let trial_active_compile_ms = sql_i64_to_u64(trial_active_raw, "trial_active_compile_ms")
+            .map_err(TokenStoreError::Internal)?;
 
         let updated_active_tokens = tx
             .execute(
@@ -1462,28 +1688,40 @@ impl TokenStore {
                  SET fair_share_weight = ?1,
                      max_concurrent_jobs = ?2,
                      max_private_cas_bytes = ?3,
-                     max_session_pin_bytes = ?4
-                 WHERE tenant_id = ?5
+                     max_session_pin_bytes = ?4,
+                     max_active_compile_ms = ?5,
+                     trial_expires_at_unix_secs = ?6
+                 WHERE tenant_id = ?7
                    AND role = 'tenant'
                    AND revoked_at_unix_secs IS NULL",
-                params![w, j, c, p, tenant_id],
+                params![w, j, c, p, mac, tea, tenant_id],
             )
             .map_err(|e| TokenStoreError::Internal(e.into()))? as u64;
 
         tx.commit().map_err(|e| TokenStoreError::Internal(e.into()))?;
 
-        let policy = TenantPolicy {
+        let mut policy = TenantPolicy {
             tenant_id: tenant_id.to_string(),
             quotas,
             suspended,
+            trial_active_compile_ms,
             updated_at_unix_secs,
         };
 
-        // Strict lock order: db -> policies -> cache.
-        let mut policies = self.policies.write().map_err(|_| {
-            TokenStoreError::Internal(anyhow::anyhow!("auth policies lock poisoned"))
-        })?;
-        policies.insert(tenant_id.to_string(), policy.clone());
+        // Strict lock order: db -> policies -> pending_trial_compile_ms -> cache.
+        {
+            let mut policies = self.policies.write().map_err(|_| {
+                TokenStoreError::Internal(anyhow::anyhow!("auth policies lock poisoned"))
+            })?;
+            let pending = self.pending_trial_compile_ms.lock().map_err(|_| {
+                TokenStoreError::Internal(anyhow::anyhow!(
+                    "auth pending_trial_compile_ms lock poisoned"
+                ))
+            })?;
+            policy.trial_active_compile_ms =
+                trial_active_compile_ms.saturating_add(pending.get(tenant_id).copied().unwrap_or(0));
+            policies.insert(tenant_id.to_string(), policy.clone());
+        }
 
         let mut cache = self
             .cache
@@ -1519,11 +1757,13 @@ impl TokenStore {
             .db
             .lock()
             .map_err(|_| TokenStoreError::Internal(anyhow::anyhow!("auth db mutex poisoned")))?;
+        flush_pending_trial_ms_locked(&mut db, &self.pending_trial_compile_ms)
+            .map_err(TokenStoreError::Internal)?;
         let tx = db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| TokenStoreError::Internal(e.into()))?;
 
-        let policy = if let Some(mut existing) = read_tenant_policy_row(&tx, tenant_id)? {
+        let mut policy = if let Some(mut existing) = read_tenant_policy_row(&tx, tenant_id)? {
             tx.execute(
                 "UPDATE tenant_policies
                  SET suspended = ?1, updated_at_unix_secs = ?2
@@ -1538,7 +1778,8 @@ impl TokenStore {
             let token_quotas: Option<TenantQuotas> = tx
                 .query_row(
                     "SELECT fair_share_weight, max_concurrent_jobs,
-                            max_private_cas_bytes, max_session_pin_bytes
+                            max_private_cas_bytes, max_session_pin_bytes,
+                            max_active_compile_ms, trial_expires_at_unix_secs
                      FROM auth_tokens
                      WHERE tenant_id = ?1
                        AND role = 'tenant'
@@ -1547,7 +1788,16 @@ impl TokenStore {
                      ORDER BY created_at_unix_secs DESC
                      LIMIT 1",
                     params![tenant_id, updated_at_sql],
-                    |row| decode_quotas_from_i64(row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?),
+                    |row| {
+                        decode_quotas_from_i64(
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                        )
+                    },
                 )
                 .optional()
                 .map_err(|e| TokenStoreError::Internal(e.into()))?;
@@ -1556,30 +1806,51 @@ impl TokenStore {
             let j = i64::from(quotas.max_concurrent_jobs);
             let c = u64_to_sql_i64(quotas.max_private_cas_bytes, "quotas.max_private_cas_bytes")?;
             let p = u64_to_sql_i64(quotas.max_session_pin_bytes, "quotas.max_session_pin_bytes")?;
+            let mac = opt_u64_to_sql_i64(
+                quotas.max_active_compile_ms,
+                "quotas.max_active_compile_ms",
+            )?;
+            let tea = opt_u64_to_sql_i64(
+                quotas.trial_expires_at_unix_secs,
+                "quotas.trial_expires_at_unix_secs",
+            )?;
 
             tx.execute(
                 "INSERT INTO tenant_policies (
                     tenant_id, suspended, fair_share_weight, max_concurrent_jobs,
-                    max_private_cas_bytes, max_session_pin_bytes, updated_at_unix_secs
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![tenant_id, suspended_sql, w, j, c, p, updated_at_sql],
+                    max_private_cas_bytes, max_session_pin_bytes,
+                    max_active_compile_ms, trial_expires_at_unix_secs,
+                    trial_active_compile_ms, updated_at_unix_secs
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9)",
+                params![tenant_id, suspended_sql, w, j, c, p, mac, tea, updated_at_sql],
             )
             .map_err(|e| TokenStoreError::Internal(e.into()))?;
             TenantPolicy {
                 tenant_id: tenant_id.to_string(),
                 quotas,
                 suspended,
+                trial_active_compile_ms: 0,
                 updated_at_unix_secs,
             }
         };
 
         tx.commit().map_err(|e| TokenStoreError::Internal(e.into()))?;
+        let sql_trial_ms = policy.trial_active_compile_ms;
 
-        // Strict lock order: db -> policies -> cache.
-        let mut policies = self.policies.write().map_err(|_| {
-            TokenStoreError::Internal(anyhow::anyhow!("auth policies lock poisoned"))
-        })?;
-        policies.insert(tenant_id.to_string(), policy.clone());
+        // Strict lock order: db -> policies -> pending_trial_compile_ms -> cache.
+        {
+            let mut policies = self.policies.write().map_err(|_| {
+                TokenStoreError::Internal(anyhow::anyhow!("auth policies lock poisoned"))
+            })?;
+            let pending = self.pending_trial_compile_ms.lock().map_err(|_| {
+                TokenStoreError::Internal(anyhow::anyhow!(
+                    "auth pending_trial_compile_ms lock poisoned"
+                ))
+            })?;
+            policy.trial_active_compile_ms =
+                sql_trial_ms.saturating_add(pending.get(tenant_id).copied().unwrap_or(0));
+            policies.insert(tenant_id.to_string(), policy.clone());
+        }
 
         let mut cache = self
             .cache
@@ -1620,6 +1891,86 @@ impl TokenStore {
             .read()
             .map(|p| p.values().cloned().collect())
             .unwrap_or_default()
+    }
+
+    /// Credits active cloud compile milliseconds to `tenant_id` in memory (zero I/O).
+    pub fn record_trial_active_compile_ms(&self, tenant_id: &str, delta_ms: u64) {
+        if tenant_id.is_empty() || delta_ms == 0 {
+            return;
+        }
+        let Ok(mut policies) = self.policies.write() else {
+            return;
+        };
+        let Some(policy) = policies.get_mut(tenant_id) else {
+            return;
+        };
+        if policy.quotas.max_active_compile_ms.is_none()
+            && policy.quotas.trial_expires_at_unix_secs.is_none()
+        {
+            return;
+        }
+        policy.trial_active_compile_ms = policy.trial_active_compile_ms.saturating_add(delta_ms);
+        if let Ok(mut pending) = self.pending_trial_compile_ms.lock() {
+            pending
+                .entry(tenant_id.to_string())
+                .and_modify(|cur| *cur = cur.saturating_add(delta_ms))
+                .or_insert(delta_ms);
+        }
+    }
+
+    /// Flushes pending `trial_active_compile_ms` increments to SQLite in a single `IMMEDIATE` transaction.
+    pub fn flush_trial_active_compile_ms(&self) -> anyhow::Result<usize> {
+        let mut db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("auth db mutex poisoned"))?;
+        flush_pending_trial_ms_locked(&mut db, &self.pending_trial_compile_ms)
+    }
+
+    /// Returns live trial telemetry for `tenant_id` under a single read guard on `policies`.
+    pub fn live_trial_status(
+        &self,
+        tenant_id: &str,
+        live_in_flight_ms: u64,
+        now_unix_secs: u64,
+    ) -> LiveTrialStatus {
+        let Ok(policies) = self.policies.read() else {
+            return LiveTrialStatus::default();
+        };
+        let Some(policy) = policies.get(tenant_id) else {
+            return LiveTrialStatus::default();
+        };
+        let has_trial_cap = policy.quotas.max_active_compile_ms.is_some()
+            || policy.quotas.trial_expires_at_unix_secs.is_some();
+        let active_compile_ms = if has_trial_cap {
+            policy
+                .trial_active_compile_ms
+                .saturating_add(live_in_flight_ms)
+        } else {
+            policy.trial_active_compile_ms
+        };
+        LiveTrialStatus {
+            active_compile_ms,
+            max_active_compile_ms: policy.quotas.max_active_compile_ms.unwrap_or(0),
+            expires_at_unix_secs: policy.quotas.trial_expires_at_unix_secs.unwrap_or(0),
+            limit_reached: evaluate_trial_limit(policy, live_in_flight_ms, now_unix_secs).is_err(),
+        }
+    }
+
+    /// Evaluates whether `tenant_id` is currently within its trial expiry and compile cap.
+    pub fn check_trial_limit(
+        &self,
+        tenant_id: &str,
+        live_in_flight_ms: u64,
+        now_unix_secs: u64,
+    ) -> Result<(), TrialLimitViolation> {
+        let Ok(policies) = self.policies.read() else {
+            return Ok(());
+        };
+        let Some(policy) = policies.get(tenant_id) else {
+            return Ok(());
+        };
+        evaluate_trial_limit(policy, live_in_flight_ms, now_unix_secs)
     }
 }
 
@@ -2090,6 +2441,8 @@ mod tests {
             max_concurrent_jobs: 42,
             max_private_cas_bytes: 65_536,
             max_session_pin_bytes: 16_384,
+            max_active_compile_ms: None,
+            trial_expires_at_unix_secs: None,
         };
         let (policy2, updated2) = store.update_tenant_quotas("acme", custom).unwrap();
         assert_eq!(updated2, 2);
@@ -2218,6 +2571,8 @@ mod tests {
                     max_concurrent_jobs: 32,
                     max_private_cas_bytes: 1024,
                     max_session_pin_bytes: 512,
+                    max_active_compile_ms: None,
+                    trial_expires_at_unix_secs: None,
                 },
                 suspended: false,
             })
@@ -2304,5 +2659,332 @@ mod tests {
                 .is_some()
         );
         assert_eq!(reopened.flush_last_used().unwrap(), 1);
+    }
+
+    #[test]
+    fn tenant_policy_migration_adds_trial_columns_and_preserves_existing_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy-policy-auth.db");
+        let plaintext = format!("sc_live_{}", "b".repeat(64));
+        let sha: [u8; 32] = Sha256::digest(plaintext.as_bytes()).into();
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE auth_tokens (
+                     token_id TEXT PRIMARY KEY,
+                     token_sha256 BLOB NOT NULL UNIQUE,
+                     role TEXT NOT NULL,
+                     tenant_id TEXT,
+                     allowed_pools_json TEXT NOT NULL,
+                     worker_id_prefix TEXT,
+                     fair_share_weight INTEGER,
+                     max_concurrent_jobs INTEGER,
+                     max_private_cas_bytes INTEGER,
+                     max_session_pin_bytes INTEGER,
+                     created_at_unix_secs INTEGER NOT NULL,
+                     expires_at_unix_secs INTEGER,
+                     revoked_at_unix_secs INTEGER,
+                     label TEXT NOT NULL,
+                     token_hint TEXT NOT NULL DEFAULT '',
+                     last_used_unix_secs INTEGER
+                 );
+                 CREATE TABLE tenant_policies (
+                     tenant_id TEXT PRIMARY KEY,
+                     suspended INTEGER NOT NULL DEFAULT 0,
+                     fair_share_weight INTEGER NOT NULL,
+                     max_concurrent_jobs INTEGER NOT NULL,
+                     max_private_cas_bytes INTEGER NOT NULL,
+                     max_session_pin_bytes INTEGER NOT NULL,
+                     updated_at_unix_secs INTEGER NOT NULL
+                 );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO tenant_policies (
+                     tenant_id, suspended, fair_share_weight, max_concurrent_jobs,
+                     max_private_cas_bytes, max_session_pin_bytes, updated_at_unix_secs
+                 ) VALUES ('legacy-trial-co', 0, 2, 16, 4096, 2048, 500)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO auth_tokens (
+                     token_id, token_sha256, role, tenant_id, allowed_pools_json,
+                     worker_id_prefix, fair_share_weight, max_concurrent_jobs,
+                     max_private_cas_bytes, max_session_pin_bytes,
+                     created_at_unix_secs, expires_at_unix_secs, revoked_at_unix_secs,
+                     label, token_hint, last_used_unix_secs
+                 ) VALUES (
+                     'tok_legacy_pol', ?1, 'tenant', 'legacy-trial-co', '[\"default\"]',
+                     NULL, 2, 16, 4096, 2048, 500, NULL, NULL, 'legacy', '', NULL
+                 )",
+                params![sha.as_slice()],
+            )
+            .unwrap();
+        }
+
+        let store = TokenStore::open(&db_path).unwrap();
+        let pol = store.get_tenant_policy("legacy-trial-co").unwrap();
+        assert_eq!(pol.tenant_id, "legacy-trial-co");
+        assert!(!pol.suspended);
+        assert_eq!(pol.trial_active_compile_ms, 0);
+        assert_eq!(pol.updated_at_unix_secs, 500);
+        assert_eq!(
+            pol.quotas,
+            TenantQuotas {
+                fair_share_weight: 2,
+                max_concurrent_jobs: 16,
+                max_private_cas_bytes: 4096,
+                max_session_pin_bytes: 2048,
+                max_active_compile_ms: None,
+                trial_expires_at_unix_secs: None,
+            }
+        );
+
+        let principal = store.authenticate(&plaintext, 600).unwrap();
+        assert_eq!(principal.quotas(), Some(pol.quotas));
+
+        let recs = store.list_tokens(false, Some("legacy-trial-co"), None).unwrap();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].quotas, Some(pol.quotas));
+
+        // Reopen again to confirm migration is idempotent.
+        drop(store);
+        let reopened = TokenStore::open(&db_path).unwrap();
+        assert_eq!(reopened.get_tenant_policy("legacy-trial-co"), Some(pol));
+    }
+
+    #[test]
+    fn update_tenant_quotas_preserves_trial_active_compile_ms_monotonically() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("trial-monotonic-auth.db");
+        let store = TokenStore::open(&db_path).unwrap();
+
+        let trial_quotas = TenantQuotas {
+            max_active_compile_ms: Some(3_600_000),
+            trial_expires_at_unix_secs: Some(1_800_000_000),
+            ..TenantQuotas::starter()
+        };
+        let created = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("trial-co".to_string()),
+                allowed_pools: vec![],
+                worker_id_prefix: None,
+                quotas: Some(trial_quotas),
+                expires_at_unix_secs: None,
+                label: "trial".to_string(),
+            })
+            .unwrap();
+        assert_eq!(created.record.quotas, Some(trial_quotas));
+
+        let (pol0, updated0) = store.update_tenant_quotas("trial-co", trial_quotas).unwrap();
+        assert_eq!(updated0, 1);
+        assert_eq!(pol0.trial_active_compile_ms, 0);
+
+        // Simulate accumulated trial_active_compile_ms directly in SQLite.
+        {
+            let db = store.db.lock().unwrap();
+            db.execute(
+                "UPDATE tenant_policies SET trial_active_compile_ms = 123456 WHERE tenant_id = 'trial-co'",
+                [],
+            )
+            .unwrap();
+        }
+
+        // First quota update with trial fields changed -> trial_active_compile_ms must stay 123456.
+        let updated_trial = TenantQuotas {
+            max_active_compile_ms: Some(7_200_000),
+            trial_expires_at_unix_secs: Some(1_900_000_000),
+            ..TenantQuotas::pro()
+        };
+        let (pol1, updated1) = store
+            .update_tenant_quotas("trial-co", updated_trial)
+            .unwrap();
+        assert_eq!(updated1, 1);
+        assert_eq!(pol1.trial_active_compile_ms, 123_456);
+        assert_eq!(pol1.quotas, updated_trial);
+        assert_eq!(
+            store.get_tenant_policy("trial-co").unwrap().trial_active_compile_ms,
+            123_456
+        );
+        assert_eq!(
+            store
+                .authenticate(created.plaintext_token.as_str(), 1000)
+                .unwrap()
+                .quotas(),
+            Some(updated_trial)
+        );
+
+        // Second quota update clearing trial caps with None -> trial_active_compile_ms STILL preserved.
+        let (pol2, updated2) = store
+            .update_tenant_quotas("trial-co", TenantQuotas::pro())
+            .unwrap();
+        assert_eq!(updated2, 1);
+        assert_eq!(pol2.trial_active_compile_ms, 123_456);
+        assert_eq!(pol2.quotas, TenantQuotas::pro());
+        assert_eq!(
+            store.get_tenant_policy("trial-co").unwrap().trial_active_compile_ms,
+            123_456
+        );
+
+        // Reload from SQLite and verify durability.
+        drop(store);
+        let reopened = TokenStore::open(&db_path).unwrap();
+        let reloaded = reopened.get_tenant_policy("trial-co").unwrap();
+        assert_eq!(reloaded.trial_active_compile_ms, 123_456);
+        assert_eq!(reloaded.quotas, TenantQuotas::pro());
+    }
+
+    #[test]
+    fn from_proto_normalizes_zero_trial_fields_to_none() {
+        let mut proto = TenantQuotas::starter().to_proto();
+        proto.max_active_compile_ms = Some(0);
+        proto.trial_expires_at_unix_secs = Some(0);
+        let parsed = TenantQuotas::from_proto(&proto).unwrap();
+        assert_eq!(parsed.max_active_compile_ms, None);
+        assert_eq!(parsed.trial_expires_at_unix_secs, None);
+
+        proto.max_active_compile_ms = None;
+        proto.trial_expires_at_unix_secs = None;
+        let parsed_none = TenantQuotas::from_proto(&proto).unwrap();
+        assert_eq!(parsed_none.max_active_compile_ms, None);
+        assert_eq!(parsed_none.trial_expires_at_unix_secs, None);
+
+        proto.max_active_compile_ms = Some(60_000);
+        proto.trial_expires_at_unix_secs = Some(1_750_000_000);
+        let parsed_set = TenantQuotas::from_proto(&proto).unwrap();
+        assert_eq!(parsed_set.max_active_compile_ms, Some(60_000));
+        assert_eq!(parsed_set.trial_expires_at_unix_secs, Some(1_750_000_000));
+
+        // validate() directly rejects Some(0) and > i64::MAX.
+        let zero_ms = TenantQuotas {
+            max_active_compile_ms: Some(0),
+            ..TenantQuotas::starter()
+        };
+        assert!(zero_ms.validate().is_err());
+
+        let zero_exp = TenantQuotas {
+            trial_expires_at_unix_secs: Some(0),
+            ..TenantQuotas::starter()
+        };
+        assert!(zero_exp.validate().is_err());
+
+        let too_big = TenantQuotas {
+            max_active_compile_ms: Some((i64::MAX as u64) + 1),
+            ..TenantQuotas::starter()
+        };
+        assert!(too_big.validate().is_err());
+    }
+
+    #[test]
+    fn check_trial_limit_enforces_expiry_and_compile_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("trial-limit-auth.db");
+        let store = TokenStore::open(&db_path).unwrap();
+
+        let trial_quotas = TenantQuotas {
+            max_active_compile_ms: Some(10_000),
+            trial_expires_at_unix_secs: Some(2_000),
+            ..TenantQuotas::starter()
+        };
+        store.update_tenant_quotas("t1", trial_quotas).unwrap();
+
+        // Within both deadlines.
+        assert_eq!(store.check_trial_limit("t1", 5_000, 1_500), Ok(()));
+        assert_eq!(
+            store.live_trial_status("t1", 5_000, 1_500),
+            LiveTrialStatus {
+                active_compile_ms: 5_000,
+                max_active_compile_ms: 10_000,
+                expires_at_unix_secs: 2_000,
+                limit_reached: false,
+            }
+        );
+
+        // Compile cap reached via live in-flight ms.
+        assert_eq!(
+            store.check_trial_limit("t1", 10_000, 1_500),
+            Err(TrialLimitViolation::CompileCap {
+                used_ms: 10_000,
+                max_ms: 10_000,
+            })
+        );
+        assert!(store.live_trial_status("t1", 10_000, 1_500).limit_reached);
+
+        // Expiry checked before compile cap.
+        assert_eq!(
+            store.check_trial_limit("t1", 10_000, 2_000),
+            Err(TrialLimitViolation::Expired {
+                expires_at_unix_secs: 2_000,
+            })
+        );
+        assert!(store.live_trial_status("t1", 0, 2_000).limit_reached);
+
+        // Upgrading to a paid plan (caps cleared) lifts limits and stops adding live_in_flight_ms.
+        store.record_trial_active_compile_ms("t1", 400);
+        store.update_tenant_quotas("t1", TenantQuotas::pro()).unwrap();
+        assert_eq!(store.check_trial_limit("t1", 50_000, 3_000), Ok(()));
+        assert_eq!(
+            store.live_trial_status("t1", 50_000, 3_000),
+            LiveTrialStatus {
+                active_compile_ms: 400,
+                max_active_compile_ms: 0,
+                expires_at_unix_secs: 0,
+                limit_reached: false,
+            }
+        );
+    }
+
+    #[test]
+    fn flush_trial_active_compile_ms_persists_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("trial-flush-auth.db");
+        let store = TokenStore::open(&db_path).unwrap();
+
+        let trial_quotas = TenantQuotas {
+            max_active_compile_ms: Some(10_000),
+            trial_expires_at_unix_secs: Some(2_000_000_000),
+            ..TenantQuotas::starter()
+        };
+        store.update_tenant_quotas("t1", trial_quotas).unwrap();
+
+        store.record_trial_active_compile_ms("t1", 250);
+        store.record_trial_active_compile_ms("t1", 150);
+        assert_eq!(
+            store.live_trial_status("t1", 50, 1_000_000_000),
+            LiveTrialStatus {
+                active_compile_ms: 450,
+                max_active_compile_ms: 10_000,
+                expires_at_unix_secs: 2_000_000_000,
+                limit_reached: false,
+            }
+        );
+
+        assert_eq!(store.flush_trial_active_compile_ms().unwrap(), 1);
+        store.record_trial_active_compile_ms("t1", 100);
+
+        // update_tenant_quotas flushes pending before SQLite tx and preserves monotonic sum.
+        let (pol, _) = store
+            .update_tenant_quotas(
+                "t1",
+                TenantQuotas {
+                    max_active_compile_ms: Some(20_000),
+                    ..trial_quotas
+                },
+            )
+            .unwrap();
+        assert_eq!(pol.trial_active_compile_ms, 500);
+
+        // Record another increment and rely on Drop (or reopen) to persist.
+        store.record_trial_active_compile_ms("t1", 75);
+        drop(store);
+
+        let reopened = TokenStore::open(&db_path).unwrap();
+        assert_eq!(
+            reopened.get_tenant_policy("t1").unwrap().trial_active_compile_ms,
+            575
+        );
     }
 }

@@ -596,12 +596,16 @@ async fn cpu_budget_multi_tenant_cap_reclaim_and_boost_grants() {
         max_concurrent_jobs: 4,
         max_private_cas_bytes: 1024 * 1024,
         max_session_pin_bytes: 1024 * 1024,
+        max_active_compile_ms: None,
+        trial_expires_at_unix_secs: None,
     };
     let tenant_b_quotas = TenantQuotas {
         fair_share_weight: 1,
         max_concurrent_jobs: 1,
         max_private_cas_bytes: 1024 * 1024,
         max_session_pin_bytes: 1024 * 1024,
+        max_active_compile_ms: None,
+        trial_expires_at_unix_secs: None,
     };
 
     let tenant_a_secret = create_token(
@@ -1424,6 +1428,27 @@ impl CasService for ProxyCasService {
         let auth = request.metadata().get("authorization").cloned();
         let req = forward_auth_metadata(auth, request.into_inner());
         self.client().release_session_lease(req).await
+    }
+
+    async fn get_presigned_download_urls(
+        &self,
+        _request: Request<shardc::proto::GetPresignedDownloadUrlsRequest>,
+    ) -> Result<Response<shardc::proto::GetPresignedDownloadUrlsResponse>, Status> {
+        Err(Status::unimplemented("presigned S3 CAS RPC not implemented"))
+    }
+
+    async fn request_presigned_upload_urls(
+        &self,
+        _request: Request<shardc::proto::RequestPresignedUploadUrlsRequest>,
+    ) -> Result<Response<shardc::proto::RequestPresignedUploadUrlsResponse>, Status> {
+        Err(Status::unimplemented("presigned S3 CAS RPC not implemented"))
+    }
+
+    async fn confirm_presigned_uploads(
+        &self,
+        _request: Request<shardc::proto::ConfirmPresignedUploadsRequest>,
+    ) -> Result<Response<shardc::proto::ConfirmPresignedUploadsResponse>, Status> {
+        Err(Status::unimplemented("presigned S3 CAS RPC not implemented"))
     }
 }
 

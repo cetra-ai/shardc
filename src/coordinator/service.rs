@@ -29,8 +29,8 @@ use crate::cas::{
 };
 use crate::config::{Config, MAX_C_OBJECT_STDIO_BYTES};
 use crate::coordinator::auth::{
-    AuthPrincipal, AuthRole, CreateTokenParams, TenantQuotas, TokenRecord, TokenStore,
-    TokenStoreError, now_unix_secs,
+    AuthPrincipal, AuthRole, CreateTokenParams, LiveTrialStatus, TenantQuotas, TokenRecord,
+    TokenStore, TokenStoreError, TrialLimitViolation, now_unix_secs,
 };
 use crate::coordinator::prewarm::extract_prewarm_spec_from_request;
 use crate::coordinator::state::{
@@ -54,28 +54,32 @@ use crate::proto::{
     ActionResult, AssignCJob, AssignJob, BatchDownloadBlobEvent, BatchDownloadBlobsRequest,
     BatchUploadBlobsResponse, BitcodeCguResult, BitcodeCguTask, BitcodeShardSpec, BlobChunk,
     BuildSourceProto, BuildStatusProto, CHUNK_SIZE_BYTES, CObjectResult, ClusterStatus,
-    CoordinatorToWorker, CratesIoHint, CreateTokenRequest, CreateTokenResponse, DeliverShardObjects,
-    DirectBlobHint, DownloadBlobRequest, ExecuteCRequest, ExecuteCResponse, ExecuteEvent,
-    ExecuteRequest, ExecuteShardsEvent, ExecuteShardsRequest, FindMissingBlobsRequest,
-    FindMissingBlobsResponse, GetActionResultRequest, GetActionResultResponse, GetBuildRequest,
-    GetBuildResponse, GetCObjectResultRequest, GetCObjectResultResponse, GetClusterStatusRequest,
-    GetPrewarmStatsRequest, GetPrewarmStatsResponse, GetUsageRequest, GetUsageResponse,
-    GlibcVersion, HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, HeartbeatAck, InlineBlob,
-    InputFile, InputKind, InstallToolchain, JobSlotsGrant, LeasePrewarmSpecsRequest,
-    LeasePrewarmSpecsResponse, LinkFallbackEvent, LinkMode, ListBuildsRequest, ListBuildsResponse,
-    ListTokensRequest, ListTokensResponse, MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_INPUT_FILE_BYTES,
+    ConfirmPresignedUploadsRequest, ConfirmPresignedUploadsResponse, CoordinatorToWorker,
+    CratesIoHint, CreateTokenRequest, CreateTokenResponse, DeliverShardObjects, DirectBlobHint,
+    DownloadBlobRequest, DrainWorkerRequest, DrainWorkerResponse, DrainWorkerSignal,
+    ExecuteCRequest, ExecuteCResponse, ExecuteEvent, ExecuteRequest, ExecuteShardsEvent,
+    ExecuteShardsRequest, FindMissingBlobsRequest, FindMissingBlobsResponse, GetActionResultRequest,
+    GetActionResultResponse, GetBuildRequest, GetBuildResponse, GetCObjectResultRequest,
+    GetCObjectResultResponse, GetClusterStatusRequest, GetPresignedDownloadUrlsRequest,
+    GetPresignedDownloadUrlsResponse, GetPrewarmStatsRequest, GetPrewarmStatsResponse,
+    GetUsageRequest, GetUsageResponse, GlibcVersion, HTTP2_CONN_WINDOW_BYTES,
+    HTTP2_STREAM_WINDOW_BYTES, HeartbeatAck, InlineBlob, InputFile, InputKind, InstallToolchain,
+    JobSlotsGrant, LeasePrewarmSpecsRequest, LeasePrewarmSpecsResponse, LinkFallbackEvent,
+    LinkMode, ListBuildsRequest, ListBuildsResponse, ListTokensRequest, ListTokensResponse,
+    ListWorkersRequest, ListWorkersResponse, MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_INPUT_FILE_BYTES,
     MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, MissingBlobsEvent, OutputFile,
     PROTOCOL_VERSION, PipelinedMetadataEvent, PrepareActionRequest, PrepareActionResponse,
-    PrewarmReportOutcomeProto, PutCObjectResultRequest, PutCObjectResultResponse,
-    ReleaseSessionLeaseRequest, ReleaseSessionLeaseResponse, RenewSessionLeaseRequest,
-    RenewSessionLeaseResponse, ReportBuildRequest, ReportBuildResponse,
-    ReportPrewarmResultRequest, ReportPrewarmResultResponse, RevokeTokenRequest,
-    RevokeTokenResponse, RotateTokenRequest, RotateTokenResponse, SetTenantSuspendedRequest,
-    SetTenantSuspendedResponse, ShardCguArtifact, ShardObjectsEvent, ShardRole, ShardSpec,
-    ShardsAccepted, TokenRole, UpdateTenantQuotasRequest, UpdateTenantQuotasResponse,
-    UploadBlobLiveAck, UploadBlobLiveStage, UploadBlobResponse, UsageBucketProto, WhoAmIRequest,
-    WhoAmIResponse, WorkerRegistered, WorkerToCoordinator, batch_download_blob_event,
-    coordinator_to_worker, execute_event, execute_shards_event, worker_to_coordinator,
+    PresignedBlobUrl, PrewarmReportOutcomeProto, PutCObjectResultRequest,
+    PutCObjectResultResponse, ReleaseSessionLeaseRequest, ReleaseSessionLeaseResponse,
+    RenewSessionLeaseRequest, RenewSessionLeaseResponse, ReportBuildRequest, ReportBuildResponse,
+    ReportPrewarmResultRequest, ReportPrewarmResultResponse, RequestPresignedUploadUrlsRequest,
+    RequestPresignedUploadUrlsResponse, RevokeTokenRequest, RevokeTokenResponse,
+    RotateTokenRequest, RotateTokenResponse, SetTenantSuspendedRequest, SetTenantSuspendedResponse,
+    ShardCguArtifact, ShardObjectsEvent, ShardRole, ShardSpec, ShardsAccepted, TokenRole,
+    UpdateTenantQuotasRequest, UpdateTenantQuotasResponse, UploadBlobLiveAck, UploadBlobLiveStage,
+    UploadBlobResponse, UsageBucketProto, WhoAmIRequest, WhoAmIResponse, WorkerAdminInfo,
+    WorkerRegistered, WorkerToCoordinator, batch_download_blob_event, coordinator_to_worker,
+    execute_event, execute_shards_event, worker_to_coordinator,
 };
 use crate::transport::extract_principal;
 use crate::worker::codegen_plugin::is_safe_filename;
@@ -175,6 +179,29 @@ fn require_not_suspended(principal: &AuthPrincipal) -> Result<(), Status> {
     }
 }
 
+fn trial_violation_to_status(v: TrialLimitViolation) -> Status {
+    match v {
+        TrialLimitViolation::CompileCap { .. } => Status::resource_exhausted(
+            "trial_limit_reached:compile_cap: Free trial compile limit (60 min) reached. Upgrade at https://shardc.dev/dashboard",
+        ),
+        TrialLimitViolation::Expired { .. } => Status::resource_exhausted(
+            "trial_limit_reached:expired: 7-day free trial expired. Upgrade at https://shardc.dev/dashboard",
+        ),
+    }
+}
+
+fn require_trial_within_limits(
+    state: &CoordinatorState,
+    principal: &AuthPrincipal,
+) -> Result<(), Status> {
+    if let Some(tid) = principal.tenant_id() {
+        state
+            .check_trial_limit(tid)
+            .map_err(trial_violation_to_status)?;
+    }
+    Ok(())
+}
+
 fn require_admin_store(
     state: &CoordinatorState,
     principal: &AuthPrincipal,
@@ -271,10 +298,7 @@ fn existing_action_outputs_present_in_cas(
         {
             return false;
         }
-        match state
-            .cas
-            .pin_with_size(&CasBlobKey::new(o.digest.clone(), false), CAS_PIN_GRACE)
-        {
+        match state.pin_or_verify_blob_any_tier(&o.digest, CAS_PIN_GRACE) {
             Ok((_guard, actual_size)) if actual_size == o.size_bytes => {}
             _ => return false,
         }
@@ -355,6 +379,9 @@ fn record_ingested_inline_blobs(
         .map(|(d, raw)| (d.clone(), raw.len() as u64))
         .collect();
     record_visibility_blobs_batch_anyhow(state, caller_namespace, &pairs)?;
+    for (d, sz) in &pairs {
+        state.enqueue_s3_spill(d.clone(), *sz);
+    }
     if is_client_upload {
         let total_bytes: u64 = pairs
             .iter()
@@ -390,15 +417,16 @@ fn verify_and_pin_outputs_or_live(
     let mut pins = Vec::with_capacity(outputs.len());
     let mut committed_outputs = Vec::with_capacity(outputs.len());
     for output in outputs {
-        let key = CasBlobKey::new(output.digest.clone(), false);
         if state.verify_worker_output_provenance(
             worker_token_ids,
             caller_namespace,
             &output.digest,
         ) {
-            match state.cas.pin_with_size(&key, CAS_PIN_GRACE) {
-                Ok((pin, actual_size)) => {
-                    pins.push(pin);
+            match state.pin_or_verify_blob_any_tier(&output.digest, CAS_PIN_GRACE) {
+                Ok((pin_opt, actual_size)) => {
+                    if let Some(pin) = pin_opt {
+                        pins.push(pin);
+                    }
                     committed_outputs.push((output.digest.clone(), actual_size));
                     continue;
                 }
@@ -425,8 +453,11 @@ fn verify_and_pin_outputs_or_live(
             caller_namespace,
             &output.digest,
         ) {
-            let (pin, actual_size) = state.cas.pin_with_size(&key, CAS_PIN_GRACE)?;
-            pins.push(pin);
+            let (pin_opt, actual_size) =
+                state.pin_or_verify_blob_any_tier(&output.digest, CAS_PIN_GRACE)?;
+            if let Some(pin) = pin_opt {
+                pins.push(pin);
+            }
             committed_outputs.push((output.digest.clone(), actual_size));
             continue;
         }
@@ -772,10 +803,7 @@ async fn try_lookup_c_object_in(
         return Ok(None);
     }
 
-    let pin_guard = match state
-        .cas
-        .pin_with_size(&CasBlobKey::new(obj.digest.clone(), false), CAS_PIN_GRACE)
-    {
+    let pin_guard = match state.pin_or_verify_blob_any_tier(&obj.digest, CAS_PIN_GRACE) {
         Ok((guard, actual_size)) if actual_size == obj.size_bytes => guard,
         Ok(_) | Err(CasError::NotFound(_)) => {
             let _ = state.action_cache.delete_c_object_in(hit_ns, cache_key);
@@ -793,7 +821,7 @@ async fn try_lookup_c_object_in(
         );
     }
 
-    let inline_object = if obj.size_bytes <= MAX_INLINE_OUTPUT_FILE_BYTES as u64 {
+    let inline_object = if pin_guard.is_some() && obj.size_bytes <= MAX_INLINE_OUTPUT_FILE_BYTES as u64 {
         let cas = Arc::clone(&state.cas);
         let hot_cache = Arc::clone(&state.hot_cache);
         let obj_clone = obj.clone();
@@ -954,7 +982,13 @@ async fn find_missing_and_pin_blobs(
     }
     if !visible_keys.is_empty() {
         for missing_key in state.cas.find_missing(&visible_keys) {
-            missing_digests.push(missing_key.digest);
+            if !state
+                .s3_cas
+                .as_ref()
+                .is_some_and(|s3| s3.contains(&missing_key.digest))
+            {
+                missing_digests.push(missing_key.digest);
+            }
         }
     }
     if !missing_digests.is_empty()
@@ -971,6 +1005,17 @@ async fn find_missing_and_pin_blobs(
                 Some(namespace),
             )
             .await;
+        if state.s3_cas.is_some() {
+            for d in &fetched {
+                if let Ok((pin, size)) = state
+                    .cas
+                    .pin_with_size(&CasBlobKey::new(d.clone(), false), Duration::ZERO)
+                {
+                    state.enqueue_s3_spill(d.clone(), size);
+                    drop(pin);
+                }
+            }
+        }
         missing_digests.retain(|d| !fetched.contains(d));
     }
     if !session_id.is_empty() {
@@ -997,6 +1042,7 @@ impl CasService for CasServiceImpl {
             "CasService/FindMissingBlobs",
         )?;
         require_not_suspended(&principal)?;
+        require_trial_within_limits(&self.state, &principal)?;
         let req = request.into_inner();
         let ns = principal_namespace(&principal);
         let max_pin_bytes = principal_max_pin_bytes(&principal);
@@ -1028,6 +1074,7 @@ impl CasService for CasServiceImpl {
             "CasService/UploadBlob",
         )?;
         require_not_suspended(&principal)?;
+        require_trial_within_limits(&self.state, &principal)?;
         register_principal_cas_quota(&self.state, &principal);
         let mut stream = request.into_inner();
         let first = stream
@@ -1092,7 +1139,6 @@ impl CasService for CasServiceImpl {
                     vec![resp.digest.clone()],
                 )
                 .await;
-                drop(_pin_guard);
             }
             AuthPrincipal::Worker { token_id, .. } => {
                 self.state
@@ -1107,6 +1153,9 @@ impl CasService for CasServiceImpl {
             }
             AuthPrincipal::Admin { .. } => {}
         }
+        self.state
+            .enqueue_s3_spill(resp.digest.clone(), resp.committed_bytes);
+        drop(_pin_guard);
         Ok(Response::new(resp))
     }
 
@@ -1340,6 +1389,7 @@ impl CasService for CasServiceImpl {
                             .await;
                         }
                     }
+                    state.enqueue_s3_spill(digest.clone(), committed_bytes);
                     drop(_pin_guard);
                     let _ = out_tx
                         .send(Ok(UploadBlobLiveAck {
@@ -1382,6 +1432,7 @@ impl CasService for CasServiceImpl {
             "CasService/DownloadBlob",
         )?;
         require_not_suspended(&principal)?;
+        require_trial_within_limits(&self.state, &principal)?;
         let req = request.into_inner();
         let digest = req.digest;
         let preferred_zstd_level = req.preferred_zstd_level;
@@ -1426,6 +1477,7 @@ impl CasService for CasServiceImpl {
             "CasService/BatchUploadBlobs",
         )?;
         require_not_suspended(&principal)?;
+        require_trial_within_limits(&self.state, &principal)?;
         register_principal_cas_quota(&self.state, &principal);
         let mut stream = request.into_inner();
         let (chunk_tx, mut chunk_rx) = mpsc::channel::<Option<BlobChunk>>(8);
@@ -1489,6 +1541,10 @@ impl CasService for CasServiceImpl {
         }
         let skip_digests: Vec<String> = uploaded.iter().map(|r| r.digest.clone()).collect();
         post_record_visibility_quota_check(&self.state, ns, skip_digests).await;
+        for r in &uploaded {
+            self.state
+                .enqueue_s3_spill(r.digest.clone(), r.committed_bytes);
+        }
         drop(_pin_guards);
         Ok(Response::new(BatchUploadBlobsResponse { uploaded }))
     }
@@ -1511,6 +1567,7 @@ impl CasService for CasServiceImpl {
             "CasService/BatchDownloadBlobs",
         )?;
         require_not_suspended(&principal)?;
+        require_trial_within_limits(&self.state, &principal)?;
         let req = request.into_inner();
         let digests = req.digests;
         let preferred_zstd_level = req.preferred_zstd_level;
@@ -1576,6 +1633,7 @@ impl CasService for CasServiceImpl {
             "CasService/RenewSessionLease",
         )?;
         require_not_suspended(&principal)?;
+        require_trial_within_limits(&self.state, &principal)?;
         let req = request.into_inner();
         let ns = principal_namespace(&principal);
         let ttl_secs = self
@@ -1611,6 +1669,258 @@ impl CasService for CasServiceImpl {
             self.state.release_session_lease_in(ns, &req.session_id);
         }
         Ok(Response::new(ReleaseSessionLeaseResponse {}))
+    }
+
+    async fn get_presigned_download_urls(
+        &self,
+        request: Request<GetPresignedDownloadUrlsRequest>,
+    ) -> Result<Response<GetPresignedDownloadUrlsResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[
+                AuthRole::Legacy,
+                AuthRole::Tenant,
+                AuthRole::Prewarmer,
+                AuthRole::Worker,
+            ],
+            "CasService/GetPresignedDownloadUrls",
+        )?;
+        require_not_suspended(&principal)?;
+        let Some(ref s3) = self.state.s3_cas else {
+            return Err(Status::unimplemented("S3 CAS not configured"));
+        };
+        let req = request.into_inner();
+        if req.digests.len() > crate::s3_cas::MAX_PRESIGNED_RPC_ITEMS {
+            return Err(Status::invalid_argument(format!(
+                "too many digests ({} > {})",
+                req.digests.len(),
+                crate::s3_cas::MAX_PRESIGNED_RPC_ITEMS
+            )));
+        }
+
+        let mut seen = HashSet::with_capacity(req.digests.len());
+        let mut urls = Vec::new();
+        for digest in req.digests {
+            CasStore::validate_digest(&digest).map_err(cas_err_to_status)?;
+            if !seen.insert(digest.clone()) {
+                continue;
+            }
+            let authorized = match &principal {
+                AuthPrincipal::Tenant { .. } | AuthPrincipal::Prewarmer { .. } => {
+                    is_digest_visible_to(&self.state, principal_namespace(&principal), &digest)
+                }
+                AuthPrincipal::Worker { token_id, .. } => {
+                    !self.state.is_multi_tenant()
+                        || self.state.can_worker_download_digest(token_id, &digest)
+                }
+                AuthPrincipal::Legacy => true,
+                AuthPrincipal::Admin { .. } => false,
+            };
+            if !authorized {
+                continue;
+            }
+            if let Some(meta) = s3.get_meta(&digest) {
+                let presigned = s3.presign_get(&digest).map_err(|e| {
+                    Status::internal(format!("failed to presign S3 GET for {digest}: {e}"))
+                })?;
+                urls.push(PresignedBlobUrl {
+                    digest,
+                    url: presigned.url,
+                    raw_size_bytes: meta.raw_size_bytes,
+                    expires_at_unix_secs: presigned.expires_at_unix_secs,
+                });
+            }
+        }
+        Ok(Response::new(GetPresignedDownloadUrlsResponse { urls }))
+    }
+
+    async fn request_presigned_upload_urls(
+        &self,
+        request: Request<RequestPresignedUploadUrlsRequest>,
+    ) -> Result<Response<RequestPresignedUploadUrlsResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[AuthRole::Legacy, AuthRole::Worker],
+            "CasService/RequestPresignedUploadUrls",
+        )?;
+        let Some(ref s3) = self.state.s3_cas else {
+            return Err(Status::unimplemented("S3 CAS not configured"));
+        };
+        let req = request.into_inner();
+        if req.items.len() > crate::s3_cas::MAX_PRESIGNED_RPC_ITEMS {
+            return Err(Status::invalid_argument(format!(
+                "too many upload items ({} > {})",
+                req.items.len(),
+                crate::s3_cas::MAX_PRESIGNED_RPC_ITEMS
+            )));
+        }
+        let caller_key = match &principal {
+            AuthPrincipal::Worker { token_id, .. } => token_id.as_str(),
+            AuthPrincipal::Legacy => "__legacy__",
+            _ => return Err(Status::permission_denied("unauthorized caller")),
+        };
+
+        for item in &req.items {
+            CasStore::validate_digest(&item.digest).map_err(cas_err_to_status)?;
+        }
+
+        let tier_threshold_bytes = s3.tier_threshold_bytes();
+        let ticket_ttl = Duration::from_secs(s3.presign_ttl_secs().saturating_add(60));
+        let mut seen = HashSet::with_capacity(req.items.len());
+        let mut upload_urls = Vec::new();
+        let mut already_present_digests = Vec::new();
+
+        for item in req.items {
+            if !seen.insert(item.digest.clone()) {
+                continue;
+            }
+            if item.raw_size_bytes < tier_threshold_bytes {
+                continue;
+            }
+            if let Some(meta) = s3.get_meta(&item.digest) {
+                let is_public = self
+                    .state
+                    .cas_visibility
+                    .as_ref()
+                    .is_some_and(|v| v.is_public(&item.digest));
+                if meta.raw_size_bytes == item.raw_size_bytes
+                    && (!self.state.is_multi_tenant() || is_public)
+                {
+                    already_present_digests.push(item.digest);
+                }
+                continue;
+            }
+            if self.state.record_pending_presigned_upload(
+                caller_key,
+                &item.digest,
+                item.raw_size_bytes,
+                ticket_ttl,
+            ) {
+                let presigned = s3.presign_put(&item.digest).map_err(|e| {
+                    Status::internal(format!(
+                        "failed to presign S3 PUT for {}: {e}",
+                        item.digest
+                    ))
+                })?;
+                upload_urls.push(PresignedBlobUrl {
+                    digest: item.digest,
+                    url: presigned.url,
+                    raw_size_bytes: item.raw_size_bytes,
+                    expires_at_unix_secs: presigned.expires_at_unix_secs,
+                });
+            }
+        }
+
+        Ok(Response::new(RequestPresignedUploadUrlsResponse {
+            upload_urls,
+            already_present_digests,
+            tier_threshold_bytes,
+        }))
+    }
+
+    async fn confirm_presigned_uploads(
+        &self,
+        request: Request<ConfirmPresignedUploadsRequest>,
+    ) -> Result<Response<ConfirmPresignedUploadsResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[AuthRole::Legacy, AuthRole::Worker],
+            "CasService/ConfirmPresignedUploads",
+        )?;
+        let Some(ref s3) = self.state.s3_cas else {
+            return Err(Status::unimplemented("S3 CAS not configured"));
+        };
+        let req = request.into_inner();
+        if req.items.len() > crate::s3_cas::MAX_PRESIGNED_RPC_ITEMS {
+            return Err(Status::invalid_argument(format!(
+                "too many confirm items ({} > {})",
+                req.items.len(),
+                crate::s3_cas::MAX_PRESIGNED_RPC_ITEMS
+            )));
+        }
+        let caller_key = match &principal {
+            AuthPrincipal::Worker { token_id, .. } => token_id.as_str(),
+            AuthPrincipal::Legacy => "__legacy__",
+            _ => return Err(Status::permission_denied("unauthorized caller")),
+        };
+
+        for item in &req.items {
+            CasStore::validate_digest(&item.digest).map_err(cas_err_to_status)?;
+        }
+
+        let tier_threshold_bytes = s3.tier_threshold_bytes();
+        let mut seen = HashSet::with_capacity(req.items.len());
+        let mut confirmed_digests = Vec::new();
+        let mut missing_digests = Vec::new();
+
+        for item in req.items {
+            if !seen.insert(item.digest.clone()) {
+                continue;
+            }
+            let Some(expected_raw_size) = self
+                .state
+                .take_pending_presigned_upload(caller_key, &item.digest)
+            else {
+                missing_digests.push(item.digest);
+                continue;
+            };
+            if expected_raw_size != item.raw_size_bytes
+                || expected_raw_size < tier_threshold_bytes
+            {
+                missing_digests.push(item.digest);
+                continue;
+            }
+            if let Some(meta) = s3.get_meta(&item.digest) {
+                let is_public = self
+                    .state
+                    .cas_visibility
+                    .as_ref()
+                    .is_some_and(|v| v.is_public(&item.digest));
+                if meta.raw_size_bytes == expected_raw_size
+                    && (!self.state.is_multi_tenant() || is_public)
+                {
+                    confirmed_digests.push(item.digest);
+                } else {
+                    missing_digests.push(item.digest);
+                }
+                continue;
+            }
+            match s3.head_object(&item.digest).await {
+                Ok(Some(s3_size)) if s3_size > 0 => {
+                    s3.record_uploaded(&item.digest, expected_raw_size, s3_size)
+                        .map_err(|e| {
+                            Status::internal(format!(
+                                "failed to record S3 upload metadata for {}: {e}",
+                                item.digest
+                            ))
+                        })?;
+                    if let AuthPrincipal::Worker { token_id, .. } = &principal {
+                        self.state
+                            .record_worker_uploaded_digest(token_id, &item.digest);
+                    }
+                    confirmed_digests.push(item.digest);
+                }
+                Ok(_) => {
+                    missing_digests.push(item.digest);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        digest = %item.digest,
+                        error = %err,
+                        "S3 HEAD check failed during ConfirmPresignedUploads"
+                    );
+                    missing_digests.push(item.digest);
+                }
+            }
+        }
+
+        Ok(Response::new(ConfirmPresignedUploadsResponse {
+            confirmed_digests,
+            missing_digests,
+        }))
     }
 }
 
@@ -1661,6 +1971,10 @@ enum BlobStreamSource {
         zstd_level: i32,
     },
     Live(Arc<LiveUploadEntry>),
+    S3 {
+        total_size: u64,
+        zstd_level: i32,
+    },
 }
 
 enum BlobChunkSinkTarget<'a> {
@@ -1821,7 +2135,18 @@ fn try_open_committed_blob_source(
 ) -> Result<Option<BlobStreamSource>, Status> {
     let (pin, total_size) = match state.cas.pin_with_size(key, Duration::ZERO) {
         Ok(found) => found,
-        Err(CasError::NotFound(_)) => return Ok(None),
+        Err(CasError::NotFound(_)) => {
+            if let Some(meta) = state.s3_cas.as_ref().and_then(|s3| s3.get_meta(digest)) {
+                return Ok(Some(BlobStreamSource::S3 {
+                    total_size: meta.raw_size_bytes,
+                    zstd_level: resolve_download_zstd_level(
+                        meta.raw_size_bytes,
+                        preferred_zstd_level,
+                    ),
+                }));
+            }
+            return Ok(None);
+        }
         Err(err) => return Err(cas_err_to_status(err)),
     };
     let effective_level = resolve_download_zstd_level(total_size, preferred_zstd_level);
@@ -1992,6 +2317,263 @@ async fn stream_blob_source(
                     .hot_cache
                     .insert_with_level(digest, Arc::new(acc), zstd_level);
             }
+            Ok(true)
+        }
+        BlobStreamSource::S3 {
+            total_size,
+            zstd_level,
+        } => {
+            if total_size == 0 {
+                let empty_chunk = BlobChunk {
+                    digest,
+                    total_size: 0,
+                    offset: 0,
+                    zstd_data: Vec::new(),
+                    raw_len: 0,
+                    session_id: String::new(),
+                };
+                return Ok(sink.send_chunk(empty_chunk).await);
+            }
+            let Some(ref s3) = state.s3_cas else {
+                return Err(Status::internal("S3 CAS store not configured"));
+            };
+            let mut resp = match s3.get_zstd_response(&digest).await {
+                Ok(Some(resp)) => resp,
+                Ok(None) => {
+                    let _ = s3.remove_digest(&digest);
+                    return Err(Status::not_found(format!(
+                        "S3 blob {digest} not found in object storage"
+                    )));
+                }
+                Err(err) => {
+                    return Err(Status::internal(format!(
+                        "S3 GET failed for {digest}: {err}"
+                    )));
+                }
+            };
+
+            struct S3RechunkWriter {
+                digest: String,
+                total_size: u64,
+                zstd_level: i32,
+                total_decompressed: u64,
+                next_offset: u64,
+                chunk_idx: usize,
+                hasher: blake3::Hasher,
+                buf: Vec<u8>,
+                out_tx: mpsc::Sender<Result<BlobChunk, Status>>,
+                downstream_closed: bool,
+            }
+
+            impl S3RechunkWriter {
+                fn emit_chunk(&mut self, slice: &[u8]) -> std::io::Result<()> {
+                    let zstd_data = compress_chunk_level(slice, self.zstd_level)
+                        .map_err(|e| std::io::Error::other(e.to_string()))?;
+                    let chunk = BlobChunk {
+                        digest: if self.chunk_idx == 0 {
+                            self.digest.clone()
+                        } else {
+                            String::new()
+                        },
+                        total_size: if self.chunk_idx == 0 {
+                            self.total_size
+                        } else {
+                            0
+                        },
+                        offset: self.next_offset,
+                        zstd_data,
+                        raw_len: slice.len() as u32,
+                        session_id: String::new(),
+                    };
+                    self.next_offset += slice.len() as u64;
+                    self.chunk_idx += 1;
+                    if self.out_tx.blocking_send(Ok(chunk)).is_err() {
+                        self.downstream_closed = true;
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "download stream closed",
+                        ));
+                    }
+                    Ok(())
+                }
+            }
+
+            impl std::io::Write for S3RechunkWriter {
+                fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                    let new_total = self
+                        .total_decompressed
+                        .checked_add(data.len() as u64)
+                        .ok_or_else(|| std::io::Error::other("S3 blob size overflow"))?;
+                    if new_total > self.total_size {
+                        return Err(std::io::Error::other(format!(
+                            "S3 blob {} decompressed size {} exceeds expected {}",
+                            self.digest, new_total, self.total_size
+                        )));
+                    }
+                    self.total_decompressed = new_total;
+                    self.hasher.update(data);
+                    let mut pos = 0;
+                    while pos < data.len() {
+                        if self.buf.is_empty() && data.len() - pos >= CHUNK_SIZE_BYTES {
+                            self.emit_chunk(&data[pos..pos + CHUNK_SIZE_BYTES])?;
+                            pos += CHUNK_SIZE_BYTES;
+                        } else {
+                            let take = (CHUNK_SIZE_BYTES - self.buf.len()).min(data.len() - pos);
+                            self.buf.extend_from_slice(&data[pos..pos + take]);
+                            pos += take;
+                            if self.buf.len() == CHUNK_SIZE_BYTES {
+                                let full = std::mem::take(&mut self.buf);
+                                self.emit_chunk(&full)?;
+                                self.buf.reserve(CHUNK_SIZE_BYTES);
+                            }
+                        }
+                    }
+                    Ok(data.len())
+                }
+
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+
+            let (in_tx, mut in_rx) = mpsc::channel::<Result<Option<Vec<u8>>, String>>(8);
+            let (out_tx, mut out_rx) = mpsc::channel::<Result<BlobChunk, Status>>(8);
+
+            let feeder_handle = tokio::spawn(async move {
+                loop {
+                    match resp.chunk().await {
+                        Ok(Some(chunk)) => {
+                            if chunk.is_empty() {
+                                continue;
+                            }
+                            if in_tx.send(Ok(Some(chunk.to_vec()))).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(None) => {
+                            let _ = in_tx.send(Ok(None)).await;
+                            break;
+                        }
+                        Err(err) => {
+                            let _ = in_tx.send(Err(err.to_string())).await;
+                            break;
+                        }
+                    }
+                }
+            });
+
+            let digest_for_dec = digest.clone();
+            let decode_handle = tokio::task::spawn_blocking(move || {
+                let writer = S3RechunkWriter {
+                    digest: digest_for_dec.clone(),
+                    total_size,
+                    zstd_level,
+                    total_decompressed: 0,
+                    next_offset: 0,
+                    chunk_idx: 0,
+                    hasher: blake3::Hasher::new(),
+                    buf: Vec::with_capacity(CHUNK_SIZE_BYTES),
+                    out_tx: out_tx.clone(),
+                    downstream_closed: false,
+                };
+                let mut decoder = match zstd::stream::write::Decoder::new(writer) {
+                    Ok(d) => d,
+                    Err(err) => {
+                        let _ = out_tx.blocking_send(Err(Status::internal(format!(
+                            "failed to initialize S3 zstd decoder for {digest_for_dec}: {err}"
+                        ))));
+                        return;
+                    }
+                };
+                loop {
+                    match in_rx.blocking_recv() {
+                        Some(Ok(Some(bytes))) => {
+                            if let Err(err) = std::io::Write::write_all(&mut decoder, &bytes) {
+                                if !decoder.get_ref().downstream_closed {
+                                    let _ = out_tx.blocking_send(Err(Status::internal(format!(
+                                        "S3 zstd decode failed for {digest_for_dec}: {err}"
+                                    ))));
+                                }
+                                return;
+                            }
+                        }
+                        Some(Ok(None)) => break,
+                        Some(Err(err)) => {
+                            let _ = out_tx.blocking_send(Err(Status::internal(format!(
+                                "S3 HTTP stream failed for {digest_for_dec}: {err}"
+                            ))));
+                            return;
+                        }
+                        None => {
+                            let _ = out_tx.blocking_send(Err(Status::internal(format!(
+                                "S3 HTTP feeder stopped prematurely for {digest_for_dec}"
+                            ))));
+                            return;
+                        }
+                    }
+                }
+                let mut writer = match decoder.finish() {
+                    Ok(w) => w,
+                    Err(err) => {
+                        let _ = out_tx.blocking_send(Err(Status::internal(format!(
+                            "S3 zstd finish failed for {digest_for_dec}: {err}"
+                        ))));
+                        return;
+                    }
+                };
+                if writer.total_decompressed != writer.total_size {
+                    let _ = out_tx.blocking_send(Err(Status::internal(format!(
+                        "S3 blob {digest_for_dec} decompressed size mismatch: expected {}, got {}",
+                        writer.total_size, writer.total_decompressed
+                    ))));
+                    return;
+                }
+                let actual_digest = writer.hasher.finalize().to_hex();
+                if actual_digest.as_str() != digest_for_dec {
+                    let _ = out_tx.blocking_send(Err(Status::internal(format!(
+                        "S3 blob BLAKE3 mismatch: expected {digest_for_dec}, got {actual_digest}"
+                    ))));
+                    return;
+                }
+                if !writer.buf.is_empty() {
+                    let tail = std::mem::take(&mut writer.buf);
+                    if let Err(err) = writer.emit_chunk(&tail)
+                        && !writer.downstream_closed
+                    {
+                        let _ = out_tx.blocking_send(Err(Status::internal(format!(
+                            "S3 final chunk encode failed for {digest_for_dec}: {err}"
+                        ))));
+                    }
+                }
+            });
+
+            while let Some(res) = out_rx.recv().await {
+                match res {
+                    Ok(chunk) => {
+                        if !sink.send_chunk(chunk).await {
+                            drop(out_rx);
+                            feeder_handle.abort();
+                            let _ = feeder_handle.await;
+                            let _ = decode_handle.await;
+                            return Ok(false);
+                        }
+                    }
+                    Err(status) => {
+                        drop(out_rx);
+                        feeder_handle.abort();
+                        let _ = feeder_handle.await;
+                        let _ = decode_handle.await;
+                        return Err(status);
+                    }
+                }
+            }
+            drop(out_rx);
+            feeder_handle
+                .await
+                .map_err(|e| Status::internal(format!("S3 feeder task failed: {e}")))?;
+            decode_handle
+                .await
+                .map_err(|e| Status::internal(format!("S3 decoder task failed: {e}")))?;
             Ok(true)
         }
         BlobStreamSource::Live(entry) => {
@@ -2546,9 +3128,9 @@ fn pin_manifest_inputs(
             missing_digests.push(entry.digest.clone());
             continue;
         }
-        let key = CasBlobKey::new(entry.digest.clone(), false);
-        match state.cas.pin(&key, CAS_PIN_GRACE) {
-            Ok(pin) => input_pins.push(pin),
+        match state.pin_or_verify_blob_any_tier(&entry.digest, CAS_PIN_GRACE) {
+            Ok((Some(pin), _size)) => input_pins.push(pin),
+            Ok((None, _size)) => {}
             Err(_) => missing_digests.push(entry.digest.clone()),
         }
     }
@@ -2583,6 +3165,17 @@ async fn pin_manifest_inputs_with_crates_io_fallback(
                     )
                     .await;
                 if !fetched.is_empty() {
+                    if state.s3_cas.is_some() {
+                        for d in &fetched {
+                            if let Ok((pin, size)) = state
+                                .cas
+                                .pin_with_size(&CasBlobKey::new(d.clone(), false), Duration::ZERO)
+                            {
+                                state.enqueue_s3_spill(d.clone(), size);
+                                drop(pin);
+                            }
+                        }
+                    }
                     return pin_manifest_inputs(state, caller_namespace, manifest);
                 }
             }
@@ -2628,6 +3221,7 @@ impl ExecutionService for ExecutionServiceImpl {
             "ExecutionService/GetActionResult",
         )?;
         require_not_suspended(&principal)?;
+        require_trial_within_limits(&self.state, &principal)?;
         let req = request.into_inner();
         let ns = principal_namespace(&principal);
         let max_pin_bytes = principal_max_pin_bytes(&principal);
@@ -2677,6 +3271,7 @@ impl ExecutionService for ExecutionServiceImpl {
             "ExecutionService/PrepareAction",
         )?;
         require_not_suspended(&principal)?;
+        require_trial_within_limits(&self.state, &principal)?;
         let req = request.into_inner();
         let ns = principal_namespace(&principal);
         let max_pin_bytes = principal_max_pin_bytes(&principal);
@@ -2763,6 +3358,7 @@ impl ExecutionService for ExecutionServiceImpl {
             "ExecutionService/GetCObjectResult",
         )?;
         require_not_suspended(&principal)?;
+        require_trial_within_limits(&self.state, &principal)?;
         let req = request.into_inner();
         let ns = principal_namespace(&principal);
         let max_pin_bytes = principal_max_pin_bytes(&principal);
@@ -2829,6 +3425,7 @@ impl ExecutionService for ExecutionServiceImpl {
             "ExecutionService/PutCObjectResult",
         )?;
         require_not_suspended(&principal)?;
+        require_trial_within_limits(&self.state, &principal)?;
         register_principal_cas_quota(&self.state, &principal);
         let req = request.into_inner();
         let ns = principal_namespace(&principal);
@@ -2935,6 +3532,8 @@ impl ExecutionService for ExecutionServiceImpl {
 
             record_visibility_blob_status(&self.state, ns, &obj.digest, obj.size_bytes)?;
             self.state.usage.record_cas_upload(ns, obj.size_bytes);
+            self.state
+                .enqueue_s3_spill(obj.digest.clone(), obj.size_bytes);
             (Some(pin), true)
         } else if !is_digest_visible_to(&self.state, ns, &obj.digest) {
             return Err(Status::failed_precondition(
@@ -2946,8 +3545,7 @@ impl ExecutionService for ExecutionServiceImpl {
 
         let pin_guard = match self
             .state
-            .cas
-            .pin_with_size(&CasBlobKey::new(obj.digest.clone(), false), CAS_PIN_GRACE)
+            .pin_or_verify_blob_any_tier(&obj.digest, CAS_PIN_GRACE)
         {
             Ok((guard, actual_size)) if actual_size == obj.size_bytes => guard,
             Ok(_) => {
@@ -2996,6 +3594,7 @@ impl ExecutionService for ExecutionServiceImpl {
             "ExecutionService/ExecuteC",
         )?;
         require_not_suspended(&principal)?;
+        require_trial_within_limits(&self.state, &principal)?;
         register_principal_cas_quota(&self.state, &principal);
 
         let req = request.into_inner();
@@ -3071,7 +3670,11 @@ impl ExecutionService for ExecutionServiceImpl {
                 vec![req.preprocessed_digest.clone()],
             )
             .await;
-            pin
+            self.state.enqueue_s3_spill(
+                req.preprocessed_digest.clone(),
+                req.preprocessed_size_bytes,
+            );
+            Some(pin)
         } else {
             if !is_digest_visible_to(&self.state, ns, &req.preprocessed_digest) {
                 return Ok(Response::new(ExecuteCResponse {
@@ -3079,10 +3682,10 @@ impl ExecutionService for ExecutionServiceImpl {
                     ..Default::default()
                 }));
             }
-            match self.state.cas.pin_with_size(
-                &CasBlobKey::new(req.preprocessed_digest.clone(), false),
-                CAS_PIN_GRACE,
-            ) {
+            match self
+                .state
+                .pin_or_verify_blob_any_tier(&req.preprocessed_digest, CAS_PIN_GRACE)
+            {
                 Ok((guard, actual_size)) if actual_size == req.preprocessed_size_bytes => guard,
                 Ok(_) | Err(CasError::NotFound(_)) => {
                     return Ok(Response::new(ExecuteCResponse {
@@ -3155,9 +3758,16 @@ impl ExecutionService for ExecutionServiceImpl {
 
             let mut waiter: Option<QueueWaiterGuard> = None;
             let mut assigned: AssignedCJob = loop {
-                if waiter.as_ref().is_some_and(QueueWaiterGuard::is_canceled)
-                    || self.state.is_tenant_suspended(ns)
-                {
+                if self.state.is_tenant_suspended(ns) {
+                    drop(waiter);
+                    return Err(Status::permission_denied("tenant account suspended"));
+                }
+                if let Err(v) = self.state.check_trial_limit(ns) {
+                    drop(waiter);
+                    self.state.cancel_tenant_queued_waiters(ns);
+                    return Err(trial_violation_to_status(v));
+                }
+                if waiter.as_ref().is_some_and(QueueWaiterGuard::is_canceled) {
                     drop(waiter);
                     return Err(Status::permission_denied("tenant account suspended"));
                 }
@@ -3207,6 +3817,10 @@ impl ExecutionService for ExecutionServiceImpl {
                             if self.state.is_tenant_suspended(ns) {
                                 return Err(Status::permission_denied("tenant account suspended"));
                             }
+                            if let Err(v) = self.state.check_trial_limit(ns) {
+                                self.state.cancel_tenant_queued_waiters(ns);
+                                return Err(trial_violation_to_status(v));
+                            }
                             match self.state.enqueue_c_waiter(
                                 access.clone(),
                                 &req.target_triple,
@@ -3235,9 +3849,16 @@ impl ExecutionService for ExecutionServiceImpl {
                                 }));
                             }
                             _ = notified_fut => {
-                                if waiter.as_ref().is_some_and(QueueWaiterGuard::is_canceled)
-                                    || self.state.is_tenant_suspended(ns)
-                                {
+                                if self.state.is_tenant_suspended(ns) {
+                                    drop(waiter);
+                                    return Err(Status::permission_denied("tenant account suspended"));
+                                }
+                                if let Err(v) = self.state.check_trial_limit(ns) {
+                                    drop(waiter);
+                                    self.state.cancel_tenant_queued_waiters(ns);
+                                    return Err(trial_violation_to_status(v));
+                                }
+                                if waiter.as_ref().is_some_and(QueueWaiterGuard::is_canceled) {
                                     drop(waiter);
                                     return Err(Status::permission_denied("tenant account suspended"));
                                 }
@@ -3413,7 +4034,9 @@ impl ExecutionService for ExecutionServiceImpl {
                             vec![obj.digest.clone()],
                         )
                         .await;
-                        pin
+                        self.state
+                            .enqueue_s3_spill(obj.digest.clone(), obj.size_bytes);
+                        Some(pin)
                     } else {
                         let worker_tids: Vec<&str> =
                             assigned.owner_token_id.as_deref().into_iter().collect();
@@ -3429,10 +4052,10 @@ impl ExecutionService for ExecutionServiceImpl {
                                 ..Default::default()
                             }));
                         }
-                        let pin = match self.state.cas.pin_with_size(
-                            &CasBlobKey::new(obj.digest.clone(), false),
-                            CAS_PIN_GRACE,
-                        ) {
+                        let pin = match self
+                            .state
+                            .pin_or_verify_blob_any_tier(&obj.digest, CAS_PIN_GRACE)
+                        {
                             Ok((pin, actual_size)) if actual_size == obj.size_bytes => pin,
                             _ => {
                                 return Ok(Response::new(ExecuteCResponse {
@@ -3532,6 +4155,7 @@ impl ExecutionService for ExecutionServiceImpl {
             "ExecutionService/Execute",
         )?;
         require_not_suspended(&principal)?;
+        require_trial_within_limits(&self.state, &principal)?;
         register_principal_cas_quota(&self.state, &principal);
         let req = request.into_inner();
         if req.protocol_version != PROTOCOL_VERSION {
@@ -3582,6 +4206,7 @@ impl ExecutionService for ExecutionServiceImpl {
             "ExecutionService/ExecuteShards",
         )?;
         require_not_suspended(&principal)?;
+        require_trial_within_limits(&self.state, &principal)?;
         register_principal_cas_quota(&self.state, &principal);
         let req = request.into_inner();
         let Some(base_req) = req.base_request.clone() else {
@@ -4681,7 +5306,7 @@ async fn run_bitcode_sharded_attempt(
     let target_arch =
         crate::worker::bitcode::target_arch_from_triple(&req.target_triple).to_string();
     let codegen_spec_proto = analysis.codegen_spec.to_proto();
-    let mut broker_tasks: JoinSet<Option<(PinGuard, WorkerDigestLease)>> = JoinSet::new();
+    let mut broker_tasks: JoinSet<Option<(Option<PinGuard>, WorkerDigestLease)>> = JoinSet::new();
     let mut cgu_obj_pins: Vec<PinGuard> = Vec::new();
     let mut cgu_obj_leases: Vec<WorkerDigestLease> = Vec::new();
     let participating_peer_token_ids: Arc<std::sync::Mutex<HashSet<String>>> =
@@ -4698,8 +5323,10 @@ async fn run_bitcode_sharded_attempt(
                 return ShardedAttemptOutcome::ClientDisconnected;
             }
             Some(res) = broker_tasks.join_next(), if !broker_tasks.is_empty() => {
-                if let Ok(Some((pin, lease))) = res {
-                    cgu_obj_pins.push(pin);
+                if let Ok(Some((pin_opt, lease))) = res {
+                    if let Some(pin) = pin_opt {
+                        cgu_obj_pins.push(pin);
+                    }
                     cgu_obj_leases.push(lease);
                 }
             }
@@ -4755,11 +5382,8 @@ async fn run_bitcode_sharded_attempt(
                             .await;
                             return None;
                         }
-                        match task_state.cas.pin(
-                            &CasBlobKey::new(emit.bc_digest.clone(), false),
-                            CAS_PIN_GRACE,
-                        ) {
-                            Ok(pin) => Some(pin),
+                        match task_state.pin_or_verify_blob_any_tier(&emit.bc_digest, CAS_PIN_GRACE) {
+                            Ok((pin_opt, _)) => pin_opt,
                             Err(_) => {
                                 send_local_bitcode_result(
                                     &task_shard0_tx,
@@ -4858,11 +5482,11 @@ async fn run_bitcode_sharded_attempt(
                                         exclude = Some(remote_worker_id);
                                         continue;
                                     }
-                                    match task_state.cas.pin_with_size(
-                                        &CasBlobKey::new(done.obj_digest.clone(), false),
+                                    match task_state.pin_or_verify_blob_any_tier(
+                                        &done.obj_digest,
                                         CAS_PIN_GRACE,
                                     ) {
-                                        Ok((pin, cas_size)) if cas_size == done.obj_raw_size => {
+                                        Ok((pin_opt, cas_size)) if cas_size == done.obj_raw_size => {
                                             let lease = match task_shard0_owner_token.as_deref() {
                                                 Some(tid) => task_state.authorize_worker_digests(
                                                     tid,
@@ -4870,7 +5494,7 @@ async fn run_bitcode_sharded_attempt(
                                                 ),
                                                 None => task_state.authorize_worker_digests("", &[]),
                                             };
-                                            Some((pin, lease))
+                                            Some((pin_opt, lease))
                                         }
                                         _ => {
                                             exclude = Some(remote_worker_id);
@@ -6009,9 +6633,20 @@ async fn run_execute_task(
 
         let mut waiter: Option<QueueWaiterGuard> = None;
         let assigned = loop {
-            if waiter.as_ref().is_some_and(QueueWaiterGuard::is_canceled)
-                || state.is_tenant_suspended(&caller_namespace)
-            {
+            if state.is_tenant_suspended(&caller_namespace) {
+                drop(waiter);
+                let _ = tx
+                    .send(Err(Status::permission_denied("tenant account suspended")))
+                    .await;
+                return;
+            }
+            if let Err(v) = state.check_trial_limit(&caller_namespace) {
+                drop(waiter);
+                state.cancel_tenant_queued_waiters(&caller_namespace);
+                let _ = tx.send(Err(trial_violation_to_status(v))).await;
+                return;
+            }
+            if waiter.as_ref().is_some_and(QueueWaiterGuard::is_canceled) {
                 drop(waiter);
                 let _ = tx
                     .send(Err(Status::permission_denied("tenant account suspended")))
@@ -6067,6 +6702,11 @@ async fn run_execute_task(
                                 .await;
                             return;
                         }
+                        if let Err(v) = state.check_trial_limit(&caller_namespace) {
+                            state.cancel_tenant_queued_waiters(&caller_namespace);
+                            let _ = tx.send(Err(trial_violation_to_status(v))).await;
+                            return;
+                        }
                         match state.try_register_queue_waiter_with_access(
                             &req,
                             exclude_worker_id.as_deref(),
@@ -6108,9 +6748,20 @@ async fn run_execute_task(
                             return;
                         }
                         _ = notified_fut => {
-                            if waiter.as_ref().is_some_and(QueueWaiterGuard::is_canceled)
-                                || state.is_tenant_suspended(&caller_namespace)
-                            {
+                            if state.is_tenant_suspended(&caller_namespace) {
+                                drop(waiter);
+                                let _ = tx
+                                    .send(Err(Status::permission_denied("tenant account suspended")))
+                                    .await;
+                                return;
+                            }
+                            if let Err(v) = state.check_trial_limit(&caller_namespace) {
+                                drop(waiter);
+                                state.cancel_tenant_queued_waiters(&caller_namespace);
+                                let _ = tx.send(Err(trial_violation_to_status(v))).await;
+                                return;
+                            }
+                            if waiter.as_ref().is_some_and(QueueWaiterGuard::is_canceled) {
                                 drop(waiter);
                                 let _ = tx
                                     .send(Err(Status::permission_denied("tenant account suspended")))
@@ -6293,6 +6944,7 @@ async fn run_execute_task(
                                     continue;
                                 }
                                 _pipelined_pins.extend(pins);
+                                state.enqueue_s3_spill(meta.digest.clone(), data.len() as u64);
                                 post_record_visibility_quota_check(
                                     &state,
                                     &caller_namespace,
@@ -6333,10 +6985,13 @@ async fn run_execute_task(
                             tracing::warn!(%action_key, %worker_id, digest = %meta.digest, "worker pipelined metadata failed CAS provenance check");
                             continue;
                         }
-                        let key = CasBlobKey::new(meta.digest.clone(), false);
-                        let actual_size = match state.cas.pin_with_size(&key, CAS_PIN_GRACE) {
-                            Ok((pin, actual_size)) => {
-                                _pipelined_pins.push(pin);
+                        let actual_size = match state
+                            .pin_or_verify_blob_any_tier(&meta.digest, CAS_PIN_GRACE)
+                        {
+                            Ok((pin_opt, actual_size)) => {
+                                if let Some(pin) = pin_opt {
+                                    _pipelined_pins.push(pin);
+                                }
                                 actual_size
                             }
                             Err(err) => {
@@ -7033,6 +7688,16 @@ impl WorkerService for WorkerServiceImpl {
                                     };
                                     state.finish_job(session_id, &done.job_id, event);
                                 }
+                                Some(worker_to_coordinator::Msg::Draining(_)) => {
+                                    state.touch_worker_liveness(&worker_id, session_id);
+                                    if state.mark_worker_draining(&worker_id, session_id) {
+                                        tracing::info!(
+                                            %worker_id,
+                                            session_id,
+                                            "worker reported draining state"
+                                        );
+                                    }
+                                }
                                 None => {}
                             },
                             Ok(None) | Err(_) => break,
@@ -7066,16 +7731,38 @@ impl IdentityService for IdentityServiceImpl {
             ],
             "IdentityService/WhoAmI",
         )?;
+        let authoritative_quotas = match &principal {
+            AuthPrincipal::Tenant {
+                tenant_id, quotas, ..
+            } => {
+                let policy_quotas = self
+                    .state
+                    .auth_store
+                    .as_ref()
+                    .and_then(|s| s.get_tenant_policy(tenant_id))
+                    .map(|p| p.quotas);
+                Some(policy_quotas.unwrap_or(*quotas).to_proto())
+            }
+            _ => principal.quotas().as_ref().map(TenantQuotas::to_proto),
+        };
+        let trial_status = match principal.tenant_id() {
+            Some(tid) => self.state.live_trial_status(tid),
+            None => LiveTrialStatus::default(),
+        };
         Ok(Response::new(WhoAmIResponse {
             role: principal.role().to_proto() as i32,
             token_id: principal.token_id().unwrap_or_default().to_string(),
             tenant_id: principal.tenant_id().unwrap_or_default().to_string(),
             allowed_pools: principal.allowed_pools().to_vec(),
-            quotas: principal.quotas().as_ref().map(TenantQuotas::to_proto),
+            quotas: authoritative_quotas,
             multi_tenant: self.state.is_multi_tenant(),
             action_key_version: 2,
             supports_crates_io_fetch: self.state.crates_io_fetcher.is_some(),
             suspended: principal.is_suspended(),
+            trial_active_compile_ms: trial_status.active_compile_ms,
+            trial_max_active_compile_ms: trial_status.max_active_compile_ms,
+            trial_expires_at_unix_secs: trial_status.expires_at_unix_secs,
+            trial_limit_reached: trial_status.limit_reached,
         }))
     }
 }
@@ -7185,6 +7872,7 @@ impl AdminService for AdminServiceImpl {
             .ok_or_else(|| Status::invalid_argument("quotas is required"))?;
         let quotas = TenantQuotas::from_proto(&quotas_proto)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        self.state.checkpoint_active_compile_ms(Some(&tenant_id));
         let (policy, updated_active_tokens) =
             tokio::task::spawn_blocking(move || store.update_tenant_quotas(&tenant_id, quotas))
                 .await
@@ -7231,6 +7919,95 @@ impl AdminService for AdminServiceImpl {
             released_session_leases,
         }))
     }
+
+    async fn list_workers(
+        &self,
+        request: Request<ListWorkersRequest>,
+    ) -> Result<Response<ListWorkersResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[AuthRole::Legacy, AuthRole::Admin],
+            "AdminService/ListWorkers",
+        )?;
+        let snap = self.state.list_workers_admin();
+        let workers = snap
+            .workers
+            .into_iter()
+            .map(|w| WorkerAdminInfo {
+                worker_id: w.worker_id,
+                pool: w.pool,
+                cpu_cores: w.cpu_cores,
+                max_concurrent_jobs: w.max_concurrent_jobs,
+                active_jobs: w.active_jobs,
+                active_bitcode_tasks: w.active_bitcode_tasks,
+                occupied_slots: w.occupied_slots,
+                draining: w.draining,
+                connected_at_unix_secs: w.connected_at_unix_secs,
+                idle_since_unix_secs: w.idle_since_unix_secs,
+            })
+            .collect();
+        Ok(Response::new(ListWorkersResponse {
+            workers,
+            wait_queue_depth: snap.wait_queue_depth,
+            dispatchable_wait_queue_depth: snap.dispatchable_wait_queue_depth,
+            ready_occupied_slots: snap.ready_occupied_slots,
+        }))
+    }
+
+    async fn drain_worker(
+        &self,
+        request: Request<DrainWorkerRequest>,
+    ) -> Result<Response<DrainWorkerResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[AuthRole::Legacy, AuthRole::Admin],
+            "AdminService/DrainWorker",
+        )?;
+        let worker_id = request.into_inner().worker_id;
+        if worker_id.trim().is_empty() {
+            return Err(Status::invalid_argument("worker_id must not be empty"));
+        }
+        let outcome = self.state.drain_worker(&worker_id);
+        if let Some(tx) = outcome.worker_tx {
+            let msg = CoordinatorToWorker {
+                msg: Some(coordinator_to_worker::Msg::Drain(DrainWorkerSignal {})),
+            };
+            match tx.try_send(Ok(msg)) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(msg)) => {
+                    match tokio::time::timeout(Duration::from_secs(2), tx.send(msg)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) => {
+                            tracing::warn!(
+                                %worker_id,
+                                "failed to send Drain signal: worker session channel closed"
+                            );
+                        }
+                        Err(_) => {
+                            tracing::warn!(
+                                %worker_id,
+                                "timed out sending Drain signal to worker session channel"
+                            );
+                        }
+                    }
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    tracing::warn!(
+                        %worker_id,
+                        "failed to send Drain signal: worker session channel closed"
+                    );
+                }
+            }
+        }
+        Ok(Response::new(DrainWorkerResponse {
+            found: outcome.found,
+            draining: outcome.draining,
+            active_jobs: outcome.active_jobs,
+            active_bitcode_tasks: outcome.active_bitcode_tasks,
+        }))
+    }
 }
 
 fn usage_counters_to_proto(bucket_start_unix_secs: u64, c: &UsageCounters) -> UsageBucketProto {
@@ -7248,6 +8025,7 @@ fn usage_counters_to_proto(bucket_start_unix_secs: u64, c: &UsageCounters) -> Us
         cas_upload_bytes: c.cas_upload_bytes,
         cas_download_bytes: c.cas_download_bytes,
         peak_private_cas_bytes: c.peak_private_cas_bytes,
+        active_compile_ms: c.active_compile_ms,
     }
 }
 
@@ -7287,7 +8065,14 @@ impl UsageService for UsageServiceImpl {
                         "tenant tokens may only query their own usage",
                     ));
                 }
-                (tenant_id.clone(), Some(quotas.to_proto()))
+                let auth_quotas = self
+                    .state
+                    .auth_store
+                    .as_ref()
+                    .and_then(|s| s.get_tenant_policy(tenant_id))
+                    .map(|p| p.quotas)
+                    .unwrap_or(*quotas);
+                (tenant_id.clone(), Some(auth_quotas.to_proto()))
             }
             AuthPrincipal::Admin { .. } => {
                 let target_tenant = req
@@ -7337,6 +8122,9 @@ impl UsageService for UsageServiceImpl {
             }
         };
 
+        self.state
+            .checkpoint_active_compile_ms(Some(&target_tenant));
+
         let usage = Arc::clone(&self.state.usage);
         let tenant_c = target_tenant.clone();
         let from = req.from_unix_secs;
@@ -7359,6 +8147,7 @@ impl UsageService for UsageServiceImpl {
             .state
             .session_lease_pinned_bytes_in(&target_tenant);
         let current_active_jobs = self.state.tenant_active_job_count(&target_tenant);
+        let trial_status = self.state.live_trial_status(&target_tenant);
 
         Ok(Response::new(GetUsageResponse {
             tenant_id: target_tenant,
@@ -7372,6 +8161,10 @@ impl UsageService for UsageServiceImpl {
             current_session_pinned_bytes,
             current_active_jobs,
             quotas,
+            trial_active_compile_ms: trial_status.active_compile_ms,
+            trial_max_active_compile_ms: trial_status.max_active_compile_ms,
+            trial_expires_at_unix_secs: trial_status.expires_at_unix_secs,
+            trial_limit_reached: trial_status.limit_reached,
         }))
     }
 }
@@ -7668,13 +8461,53 @@ pub async fn run_coordinator(config: &Config) -> anyhow::Result<()> {
         multi_tenant = config.coordinator.multi_tenant,
         "coordinator listening"
     );
-    serve_coordinator_on_listener(listener, state).await
+    let shutdown = async {
+        #[cfg(unix)]
+        {
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(mut sigterm) => {
+                    tokio::select! {
+                        res = tokio::signal::ctrl_c() => {
+                            if let Err(err) = res {
+                                tracing::warn!(error = %err, "failed listening for SIGINT");
+                            }
+                        }
+                        _ = sigterm.recv() => {}
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to install SIGTERM handler; falling back to SIGINT only");
+                    if let Err(err) = tokio::signal::ctrl_c().await {
+                        tracing::warn!(error = %err, "failed listening for SIGINT");
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if let Err(err) = tokio::signal::ctrl_c().await {
+                tracing::warn!(error = %err, "failed listening for SIGINT");
+            }
+        }
+    };
+    serve_coordinator_on_listener_with_shutdown(listener, state, shutdown).await
 }
 
 pub async fn serve_coordinator_on_listener(
     listener: TcpListener,
     state: Arc<CoordinatorState>,
 ) -> anyhow::Result<()> {
+    serve_coordinator_on_listener_with_shutdown(listener, state, std::future::pending::<()>()).await
+}
+
+pub async fn serve_coordinator_on_listener_with_shutdown<F>(
+    listener: TcpListener,
+    state: Arc<CoordinatorState>,
+    shutdown: F,
+) -> anyhow::Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     let transport =
         crate::transport::CoordinatorServerTransport::from_coordinator_config_with_auth_store(
             &state.config,
@@ -7733,16 +8566,23 @@ pub async fn serve_coordinator_on_listener(
                 let should_prune_builds = last_builds_prune.elapsed() >= Duration::from_secs(60);
                 let maintenance_state = Arc::clone(&reaper_state);
                 let _ = tokio::task::spawn_blocking(move || {
+                    maintenance_state.checkpoint_active_compile_ms(None);
                     if let Err(err) = maintenance_state.usage.flush() {
                         tracing::warn!(error = %err, "periodic usage rollup flush failed");
                     }
-                    if let Some(ref store) = maintenance_state.auth_store
-                        && let Err(err) = store.flush_last_used()
-                    {
-                        tracing::warn!(
-                            error = %err,
-                            "failed to flush auth token last_used timestamps"
-                        );
+                    if let Some(ref store) = maintenance_state.auth_store {
+                        if let Err(err) = store.flush_trial_active_compile_ms() {
+                            tracing::warn!(
+                                error = %err,
+                                "failed to flush trial active compile ms"
+                            );
+                        }
+                        if let Err(err) = store.flush_last_used() {
+                            tracing::warn!(
+                                error = %err,
+                                "failed to flush auth token last_used timestamps"
+                            );
+                        }
                     }
                     let evicted = maintenance_state.sweep_all_tenant_private_cas_quotas();
                     if evicted > 0 {
@@ -7833,7 +8673,9 @@ pub async fn serve_coordinator_on_listener(
     );
 
     let prewarm_svc = tonic::service::interceptor::InterceptedService::new(
-        PrewarmServiceServer::new(PrewarmServiceImpl { state })
+        PrewarmServiceServer::new(PrewarmServiceImpl {
+            state: Arc::clone(&state),
+        })
             .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES),
         transport.auth_interceptor,
@@ -7852,7 +8694,13 @@ pub async fn serve_coordinator_on_listener(
             .tls_config(tls_cfg)
             .context("failed to configure coordinator server TLS")?;
     }
-    builder
+    let shutdown_state = Arc::clone(&state);
+    let shutdown_signal = async move {
+        shutdown.await;
+        shutdown_state.checkpoint_active_compile_ms(None);
+        shutdown_state.shutdown_all_workers();
+    };
+    let serve_res = builder
         .add_service(cas_svc)
         .add_service(exec_svc)
         .add_service(worker_svc)
@@ -7861,10 +8709,36 @@ pub async fn serve_coordinator_on_listener(
         .add_service(usage_svc)
         .add_service(build_telemetry_svc)
         .add_service(prewarm_svc)
-        .serve_with_incoming(incoming)
-        .await?;
+        .serve_with_incoming_shutdown(incoming, shutdown_signal)
+        .await;
 
-    Ok(())
+    drop(_reaper_guard);
+    drop(_metrics_guard);
+
+    let flush_state = Arc::clone(&state);
+    let _ = tokio::task::spawn_blocking(move || {
+        flush_state.checkpoint_active_compile_ms(None);
+        if let Err(err) = flush_state.usage.flush() {
+            tracing::warn!(error = %err, "shutdown usage rollup flush failed");
+        }
+        if let Some(ref store) = flush_state.auth_store {
+            if let Err(err) = store.flush_trial_active_compile_ms() {
+                tracing::warn!(
+                    error = %err,
+                    "shutdown trial active compile ms flush failed"
+                );
+            }
+            if let Err(err) = store.flush_last_used() {
+                tracing::warn!(
+                    error = %err,
+                    "shutdown auth token last_used flush failed"
+                );
+            }
+        }
+    })
+    .await;
+
+    serve_res.map_err(Into::into)
 }
 
 #[cfg(test)]
@@ -18771,6 +19645,8 @@ mod tests {
             max_concurrent_jobs: 16,
             max_private_cas_bytes: 1024 * 1024,
             max_session_pin_bytes: 512 * 1024,
+            max_active_compile_ms: None,
+            trial_expires_at_unix_secs: None,
         };
         // Expired token with different quotas must be ignored by Admin quota lookup!
         let _acme_expired = store
@@ -18784,6 +19660,8 @@ mod tests {
                     max_concurrent_jobs: 99,
                     max_private_cas_bytes: 99,
                     max_session_pin_bytes: 99,
+                    max_active_compile_ms: None,
+                    trial_expires_at_unix_secs: None,
                 }),
                 expires_at_unix_secs: Some(1),
                 label: "acme-expired".to_string(),
@@ -21367,5 +22245,433 @@ mod tests {
         }
         assert_eq!(coord.state.tenant_active_job_count("acme"), 0);
         drop(w_tx);
+    }
+
+    #[tokio::test]
+    async fn admin_list_and_drain_workers_auth_matrix() {
+        use crate::proto::admin_service_client::AdminServiceClient;
+        use crate::transport::BearerAuthInterceptor;
+        use tonic::service::interceptor::InterceptedService;
+
+        // 1. Legacy coordinator: Legacy caller succeeds on ListWorkers/DrainWorker,
+        // while CreateToken/ListTokens still fail with FailedPrecondition.
+        let legacy_coord = spawn_test_coordinator().await;
+        let (_legacy_w_tx, mut legacy_w_rx) =
+            connect_mock_worker(legacy_coord.channel.clone(), "w-legacy-1", None).await;
+        let mut legacy_admin = AdminServiceClient::new(legacy_coord.channel.clone());
+
+        let legacy_list = legacy_admin
+            .list_workers(ListWorkersRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(legacy_list.workers.len(), 1);
+        assert_eq!(legacy_list.workers[0].worker_id, "w-legacy-1");
+        assert!(!legacy_list.workers[0].draining);
+
+        let empty_err = legacy_admin
+            .drain_worker(DrainWorkerRequest {
+                worker_id: "   ".to_string(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(empty_err.code(), Code::InvalidArgument);
+
+        let absent = legacy_admin
+            .drain_worker(DrainWorkerRequest {
+                worker_id: "w-missing".to_string(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!absent.found);
+        assert!(!absent.draining);
+        assert_eq!(absent.active_jobs, 0);
+        assert_eq!(absent.active_bitcode_tasks, 0);
+
+        let legacy_drain = legacy_admin
+            .drain_worker(DrainWorkerRequest {
+                worker_id: "w-legacy-1".to_string(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(legacy_drain.found);
+        assert!(legacy_drain.draining);
+        match tokio::time::timeout(Duration::from_secs(2), legacy_w_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::Drain(_)) => {}
+            other => panic!("expected Drain signal on legacy worker, got {other:?}"),
+        }
+
+        let create_err = legacy_admin
+            .create_token(CreateTokenRequest {
+                role: TokenRole::Tenant as i32,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(create_err.code(), Code::FailedPrecondition);
+        let list_tok_err = legacy_admin
+            .list_tokens(ListTokensRequest {
+                include_revoked: false,
+                tenant_id: None,
+                role: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(list_tok_err.code(), Code::FailedPrecondition);
+
+        // 2. Multi-tenant coordinator: Admin succeeds; Tenant/Worker/Prewarmer -> PermissionDenied.
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = true;
+            cfg.coordinator.require_sandboxed_workers = Some(false);
+        })
+        .await;
+        let store = coord.state.auth_store.as_ref().unwrap();
+        let admin_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Admin,
+                tenant_id: None,
+                allowed_pools: Vec::new(),
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "admin".to_string(),
+            })
+            .unwrap();
+        let tenant_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("acme".to_string()),
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "tenant".to_string(),
+            })
+            .unwrap();
+        let prewarmer_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Prewarmer,
+                tenant_id: None,
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "prewarmer".to_string(),
+            })
+            .unwrap();
+        let worker_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Worker,
+                tenant_id: None,
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "worker".to_string(),
+            })
+            .unwrap();
+
+        let interceptor_for = |secret: &crate::transport::AuthTokenSecret| {
+            BearerAuthInterceptor::from_optional_token(Some(secret)).unwrap()
+        };
+
+        // Connect a worker so Admin ListWorkers/DrainWorker observe a live entry.
+        let mut wrk_cli = WorkerServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            interceptor_for(&worker_tok.plaintext_token),
+        ));
+        let (w_tx, w_rx) = mpsc::channel::<WorkerToCoordinator>(8);
+        w_tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                worker_id: "w-mt-auth-1".to_string(),
+                cpu_cores: 4,
+                max_concurrent_jobs: 4,
+                toolchains: vec![sample_toolchain()],
+                tenant_pool: "default".to_string(),
+                sandbox_mode: crate::config::SANDBOX_MODE_NONE.to_string(),
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+        let mut w_stream = wrk_cli
+            .worker_session(ReceiverStream::new(w_rx))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(matches!(
+            w_stream.message().await.unwrap().unwrap().msg,
+            Some(coordinator_to_worker::Msg::Registered(_))
+        ));
+
+        for (role_name, secret) in [
+            ("Tenant", &tenant_tok.plaintext_token),
+            ("Prewarmer", &prewarmer_tok.plaintext_token),
+            ("Worker", &worker_tok.plaintext_token),
+        ] {
+            let mut adm = AdminServiceClient::new(InterceptedService::new(
+                coord.channel.clone(),
+                interceptor_for(secret),
+            ));
+            let list_err = adm.list_workers(ListWorkersRequest {}).await.unwrap_err();
+            assert_eq!(
+                list_err.code(),
+                Code::PermissionDenied,
+                "{role_name} must get PermissionDenied on ListWorkers"
+            );
+            let drain_err = adm
+                .drain_worker(DrainWorkerRequest {
+                    worker_id: "w-mt-auth-1".to_string(),
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(
+                drain_err.code(),
+                Code::PermissionDenied,
+                "{role_name} must get PermissionDenied on DrainWorker"
+            );
+        }
+
+        let mut mt_admin = AdminServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            interceptor_for(&admin_tok.plaintext_token),
+        ));
+        let mt_list = mt_admin
+            .list_workers(ListWorkersRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(mt_list.workers.len(), 1);
+        assert_eq!(mt_list.workers[0].worker_id, "w-mt-auth-1");
+
+        let mt_empty = mt_admin
+            .drain_worker(DrainWorkerRequest {
+                worker_id: String::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(mt_empty.code(), Code::InvalidArgument);
+
+        let mt_unknown = mt_admin
+            .drain_worker(DrainWorkerRequest {
+                worker_id: "does-not-exist".to_string(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!mt_unknown.found);
+        assert!(!mt_unknown.draining);
+
+        let mt_drain = mt_admin
+            .drain_worker(DrainWorkerRequest {
+                worker_id: "w-mt-auth-1".to_string(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(mt_drain.found);
+        assert!(mt_drain.draining);
+        match tokio::time::timeout(Duration::from_secs(2), w_stream.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::Drain(_)) => {}
+            other => panic!("expected Drain signal on multi-tenant worker, got {other:?}"),
+        }
+
+        drop(w_tx);
+    }
+
+    #[tokio::test]
+    async fn serve_coordinator_graceful_shutdown_flushes_active_compile_ms() {
+        use crate::proto::ClangToolchainInfo;
+        use crate::proto::execution_service_client::ExecutionServiceClient;
+        use crate::proto::worker_service_client::WorkerServiceClient;
+        use crate::transport::BearerAuthInterceptor;
+        use tonic::service::interceptor::InterceptedService;
+
+        let dir = TempDir::new().unwrap();
+        let mut config = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        config.coordinator.multi_tenant = true;
+        config.coordinator.require_sandboxed_workers = Some(true);
+        let state = CoordinatorState::open(&config).unwrap();
+        let store = state.auth_store.as_ref().unwrap();
+
+        let trial_quotas = TenantQuotas {
+            max_active_compile_ms: Some(60_000),
+            trial_expires_at_unix_secs: Some(u64::MAX / 4),
+            ..TenantQuotas::starter()
+        };
+        store.update_tenant_quotas("acme", trial_quotas).unwrap();
+        let worker_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Worker,
+                tenant_id: None,
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "w".to_string(),
+            })
+            .unwrap();
+        let acme_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("acme".to_string()),
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "acme".to_string(),
+            })
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let server_state = Arc::clone(&state);
+        let server_task = tokio::spawn(async move {
+            serve_coordinator_on_listener_with_shutdown(listener, server_state, async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+        });
+
+        let channel = Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut worker_client = WorkerServiceClient::new(InterceptedService::new(
+            channel.clone(),
+            BearerAuthInterceptor::from_optional_token(Some(&worker_tok.plaintext_token)).unwrap(),
+        ));
+        let (w_tx, w_rx) = mpsc::channel(16);
+        w_tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::Register(
+                crate::proto::WorkerRegister {
+                    worker_id: "w-shutdown-flush".to_string(),
+                    cpu_cores: 4,
+                    max_concurrent_jobs: 4,
+                    toolchains: Vec::new(),
+                    glibc_version: None,
+                    auto_install_toolchains: false,
+                    speed_score: 5.0,
+                    rtt_ms: 1.0,
+                    supports_tree_bundles: true,
+                    supports_native_linking: false,
+                    cas_advertise_url: String::new(),
+                    supports_conditional_overlapped_upload: false,
+                    tenant_pool: "default".to_string(),
+                    sandbox_mode: crate::config::SANDBOX_MODE_LINUX_NS.to_string(),
+                    supports_manifest_dir_mount: false,
+                    supports_workspace_layout: false,
+                    clang: Some(ClangToolchainInfo {
+                        clang_version: "19.1.7".to_string(),
+                        version_banner: "Ubuntu clang version 19.1.7".to_string(),
+                        supported_targets: vec!["aarch64-apple-darwin".to_string()],
+                        supported_languages: vec!["c".to_string()],
+                    }),
+                    supports_darwin_dsymutil: false,
+                    supports_darwin_llvm_ar: false,
+                },
+            )),
+        })
+        .await
+        .unwrap();
+        let mut w_stream = worker_client
+            .worker_session(ReceiverStream::new(w_rx))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(matches!(
+            w_stream.message().await.unwrap().unwrap().msg,
+            Some(coordinator_to_worker::Msg::Registered(_))
+        ));
+
+        let pp_bytes = b"int graceful_flush(void) { return 42; }\n".to_vec();
+        let pp_digest = blake3::hash(&pp_bytes).to_hex().to_string();
+        let req = ExecuteCRequest {
+            protocol_version: PROTOCOL_VERSION,
+            target_triple: "aarch64-apple-darwin".to_string(),
+            deployment_target: "14.0".to_string(),
+            language: "c".to_string(),
+            compile_flags: vec!["-O2".to_string()],
+            preprocessed_digest: pp_digest.clone(),
+            preprocessed_size_bytes: pp_bytes.len() as u64,
+            inline_preprocessed: Some(InlineBlob {
+                digest: pp_digest,
+                data: pp_bytes.clone(),
+                is_zstd: false,
+                raw_len: pp_bytes.len() as u64,
+            }),
+            output_rel_path: "flush.o".to_string(),
+            no_cache: true,
+            session_id: String::new(),
+            local_idle_slots: 0,
+            prefer_remote_queue: true,
+        };
+        let mut acme_exec = ExecutionServiceClient::new(InterceptedService::new(
+            channel,
+            BearerAuthInterceptor::from_optional_token(Some(&acme_tok.plaintext_token)).unwrap(),
+        ));
+        let client_task = tokio::spawn(async move { acme_exec.execute_c(req).await });
+
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(3), w_stream.message())
+                .await
+                .expect("timed out waiting for AssignCJob")
+                .unwrap()
+                .unwrap()
+                .msg,
+            Some(coordinator_to_worker::Msg::AssignCJob(_))
+        ));
+        assert_eq!(state.tenant_active_job_count("acme"), 1);
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let _ = shutdown_tx.send(());
+
+        tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("graceful shutdown must not hang with open WorkerSession")
+            .unwrap()
+            .unwrap();
+        let _ = client_task.await;
+        drop(w_tx);
+        drop(state);
+
+        let auth_reopened = TokenStore::open(&config.coordinator_auth_db_path()).unwrap();
+        let persisted_trial_ms = auth_reopened
+            .get_tenant_policy("acme")
+            .unwrap()
+            .trial_active_compile_ms;
+        assert!(
+            persisted_trial_ms >= 20,
+            "expected persisted trial_active_compile_ms >= 20, got {persisted_trial_ms}"
+        );
+
+        let usage_reopened =
+            crate::coordinator::usage::UsageStore::open(&config.coordinator_usage_db_path())
+                .unwrap();
+        let (totals, _) = usage_reopened.query_usage("acme", None, None, 24).unwrap();
+        assert!(
+            totals.active_compile_ms >= 20,
+            "expected persisted usage active_compile_ms >= 20, got {}",
+            totals.active_compile_ms
+        );
     }
 }
