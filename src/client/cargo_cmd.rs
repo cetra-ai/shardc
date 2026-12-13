@@ -1470,6 +1470,7 @@ mod tests {
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            clippy_supported: false,
         };
         let worker = |id: &str, max_jobs: u32, hosts: &[&str]| WorkerSummary {
             worker_id: id.to_string(),
@@ -1510,6 +1511,7 @@ mod tests {
             action_cache_misses: 0,
             supports_crates_io_fetch: false,
             advertised_burst_cores: 0,
+            supports_auto_install: false,
         };
 
         assert_eq!(
@@ -1674,6 +1676,7 @@ mod tests {
                 parallel_frontend_supported: false,
                 cranelift_supported: false,
                 supports_darwin_lld_linking: false,
+                clippy_supported: false,
             }],
             glibc_version: None,
             speed_score: 1.0,
@@ -1707,6 +1710,7 @@ mod tests {
                 parallel_frontend_supported: false,
                 cranelift_supported: false,
                 supports_darwin_lld_linking: false,
+                clippy_supported: false,
             }],
             glibc_version: None,
             speed_score: 1.0,
@@ -1732,6 +1736,7 @@ mod tests {
             action_cache_misses: 0,
             supports_crates_io_fetch: false,
             advertised_burst_cores: 0,
+            supports_auto_install: false,
         };
 
         assert_eq!(

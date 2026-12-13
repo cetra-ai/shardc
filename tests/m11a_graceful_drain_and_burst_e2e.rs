@@ -637,6 +637,8 @@ fn make_rlib_execute_request(
         source_bytes: 0,
         is_workspace_crate: true,
         parallel_frontend_threads: 0,
+        driver_kind: shardc::proto::DriverKind::Rustc as i32,
+        rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
     }
 }
 

@@ -6795,6 +6795,7 @@ async fn run_execute_task(
                                     require_cranelift: crate::action_key::request_requires_cranelift(
                                         &req,
                                     ),
+                                    require_clippy: false,
                                 },
                             )),
                         };
@@ -8841,6 +8842,7 @@ mod tests {
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            clippy_supported: false,
         }
     }
 
@@ -8878,6 +8880,8 @@ mod tests {
             source_bytes: 0,
             is_workspace_crate: false,
             parallel_frontend_threads: 0,
+            driver_kind: crate::proto::DriverKind::Rustc as i32,
+            rustdoc_merge_mode: crate::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         }
     }
 
@@ -11403,6 +11407,7 @@ mod tests {
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            clippy_supported: false,
         };
         let (linux_tx, mut linux_rx) = connect_mock_worker_opts(
             coord.channel.clone(),
@@ -11484,6 +11489,7 @@ mod tests {
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            clippy_supported: false,
         };
         let (mac_tx, mut mac_rx) = connect_mock_worker_opts(
             coord.channel.clone(),
@@ -11541,6 +11547,7 @@ mod tests {
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            clippy_supported: false,
         };
         linux_tx
             .send(WorkerToCoordinator {
@@ -15066,6 +15073,7 @@ mod tests {
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            clippy_supported: false,
         };
         let arm_tc = ToolchainInfo {
             rustc_release: "1.99.0".to_string(),
@@ -15081,6 +15089,7 @@ mod tests {
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            clippy_supported: false,
         };
 
         let (x86_tx, mut x86_rx) = connect_mock_worker_opts(
@@ -15707,6 +15716,7 @@ mod tests {
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            clippy_supported: false,
         };
         let arm_tc = ToolchainInfo {
             rustc_release: "1.99.0".to_string(),
@@ -15722,6 +15732,7 @@ mod tests {
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            clippy_supported: false,
         };
         let glibc = Some(GlibcVersion {
             major: 2,

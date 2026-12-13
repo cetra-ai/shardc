@@ -434,6 +434,7 @@ pub fn probe_rustc_binary_in_dir(
             parallel_frontend_supported,
             cranelift_supported,
             supports_darwin_lld_linking,
+            clippy_supported: false,
         },
         rustc_bin: direct_bin,
         cgu_plugin_path: None,
@@ -1332,6 +1333,7 @@ release: 1.88.0
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            clippy_supported: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
@@ -1388,6 +1390,7 @@ release: 1.88.0
                 parallel_frontend_supported: false,
                 cranelift_supported: false,
                 supports_darwin_lld_linking: false,
+                clippy_supported: false,
             },
             rustc_bin: PathBuf::from(rustc_bin),
             cgu_plugin_path: None,
@@ -1452,6 +1455,7 @@ release: 1.88.0
             rustup_toolchain_hint: None,
             requires_host_abi: false,
             require_cranelift: false,
+            require_clippy: false,
         };
         assert!(install_toolchain_blocking(&bad_commit, None).unwrap().is_none());
 
@@ -1464,6 +1468,7 @@ release: 1.88.0
             rustup_toolchain_hint: None,
             requires_host_abi: false,
             require_cranelift: false,
+            require_clippy: false,
         };
         assert!(install_toolchain_blocking(&bad_target, None).unwrap().is_none());
     }
@@ -1511,6 +1516,7 @@ release: 1.88.0
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            clippy_supported: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
@@ -1631,6 +1637,7 @@ release: 1.88.0
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            clippy_supported: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
@@ -1771,6 +1778,7 @@ release: 1.88.0
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            clippy_supported: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
@@ -1832,6 +1840,7 @@ release: 1.88.0
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            clippy_supported: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
@@ -1955,6 +1964,7 @@ Available unstable options:
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            clippy_supported: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
@@ -2061,6 +2071,7 @@ Available unstable options:
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            clippy_supported: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
@@ -2218,6 +2229,7 @@ nightly-2026-11-03-x86_64-unknown-linux-gnu
             rustup_toolchain_hint: Some("nightly".to_string()),
             requires_host_abi: false,
             require_cranelift: false,
+            require_clippy: false,
         };
         assert!(!validate_install_toolchain_request(&floating_only_req, false));
         assert!(validate_install_toolchain_request(&floating_only_req, true));

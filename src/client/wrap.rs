@@ -2843,6 +2843,8 @@ async fn run_wrap_traced(
                 source_bytes: collected.source_bytes,
                 is_workspace_crate,
                 parallel_frontend_threads: config.client.parallel_frontend_threads,
+                driver_kind: crate::proto::DriverKind::Rustc as i32,
+                rustdoc_merge_mode: crate::proto::RustdocMergeMode::RustdocMergeDefault as i32,
             };
 
             let mut mapping = PathMapping {
@@ -3843,6 +3845,8 @@ async fn run_wrap_traced(
         source_bytes: collected.source_bytes,
         is_workspace_crate,
         parallel_frontend_threads: config.client.parallel_frontend_threads,
+        driver_kind: crate::proto::DriverKind::Rustc as i32,
+        rustdoc_merge_mode: crate::proto::RustdocMergeMode::RustdocMergeDefault as i32,
     };
 
     let mut mapping = PathMapping {
@@ -6697,6 +6701,8 @@ async fn try_client_assembler_sharding(
             source_bytes: collected.source_bytes,
             is_workspace_crate: detect_is_workspace_crate(manifest_dir, client_env),
             parallel_frontend_threads: config.client.parallel_frontend_threads,
+            driver_kind: crate::proto::DriverKind::Rustc as i32,
+            rustdoc_merge_mode: crate::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         };
 
         let mapping = PathMapping {
@@ -10028,6 +10034,7 @@ mod tests {
             action_cache_misses: 0,
             supports_crates_io_fetch: false,
             advertised_burst_cores: 0,
+            supports_auto_install: false,
         };
         let empty_text = format_cluster_status("http://127.0.0.1:9876", &empty_status);
         assert!(empty_text.contains("Coordinator: http://127.0.0.1:9876\n"));
@@ -10059,6 +10066,7 @@ mod tests {
                         parallel_frontend_supported: false,
                         cranelift_supported: false,
                         supports_darwin_lld_linking: false,
+                        clippy_supported: false,
                     }],
                     glibc_version: Some(GlibcVersion {
                         major: 2,
@@ -10105,6 +10113,7 @@ mod tests {
             action_cache_misses: 1,
             supports_crates_io_fetch: false,
             advertised_burst_cores: 0,
+            supports_auto_install: false,
         };
         let text = format_cluster_status("http://10.0.0.1:9876", &populated_status);
         assert!(text.contains("Coordinator: http://10.0.0.1:9876\n"));
@@ -10147,6 +10156,7 @@ mod tests {
             action_cache_misses: 0,
             supports_crates_io_fetch: false,
             advertised_burst_cores: 0,
+            supports_auto_install: false,
         };
         let rtt_text = format_cluster_status("http://10.0.0.1:9876", &rtt_status);
         assert!(rtt_text.contains("w-wan: 0/16 jobs, 16 cores, speed=3.62, rtt=191.0ms, glibc=n/a"));
@@ -10464,6 +10474,7 @@ mod tests {
                         parallel_frontend_supported: false,
                         cranelift_supported: false,
                         supports_darwin_lld_linking: false,
+                        clippy_supported: false,
                     }],
                     glibc_version: None,
                     speed_score: 2.0,
@@ -10497,6 +10508,7 @@ mod tests {
                         parallel_frontend_supported: false,
                         cranelift_supported: false,
                         supports_darwin_lld_linking: false,
+                        clippy_supported: false,
                     }],
                     glibc_version: None,
                     speed_score: 1.5,
@@ -10521,6 +10533,7 @@ mod tests {
             action_cache_misses: 0,
             supports_crates_io_fetch: false,
             advertised_burst_cores: 0,
+            supports_auto_install: false,
         };
         let rendered = format_cluster_status("http://127.0.0.1:9876", &status);
         assert!(rendered.contains("1.90.0 (x86_64-unknown-linux-gnu [+aarch64-apple-darwin])"));
@@ -10553,6 +10566,7 @@ mod tests {
                         parallel_frontend_supported: false,
                         cranelift_supported: false,
                         supports_darwin_lld_linking: false,
+                        clippy_supported: false,
                     }],
                     glibc_version: None,
                     speed_score: 2.0,
@@ -10589,6 +10603,7 @@ mod tests {
                         parallel_frontend_supported: false,
                         cranelift_supported: false,
                         supports_darwin_lld_linking: false,
+                        clippy_supported: false,
                     }],
                     glibc_version: None,
                     speed_score: 3.0,
@@ -10622,6 +10637,7 @@ mod tests {
                         parallel_frontend_supported: false,
                         cranelift_supported: false,
                         supports_darwin_lld_linking: false,
+                        clippy_supported: false,
                     }],
                     glibc_version: None,
                     speed_score: 1.0,
@@ -10655,6 +10671,7 @@ mod tests {
                         parallel_frontend_supported: false,
                         cranelift_supported: false,
                         supports_darwin_lld_linking: false,
+                        clippy_supported: false,
                     }],
                     glibc_version: None,
                     speed_score: 1.0,
@@ -10679,6 +10696,7 @@ mod tests {
             action_cache_misses: 0,
             supports_crates_io_fetch: false,
             advertised_burst_cores: 0,
+            supports_auto_install: false,
         };
 
         let rendered = format_cluster_status("http://127.0.0.1:9876", &status);
@@ -10717,6 +10735,7 @@ mod tests {
                         parallel_frontend_supported: false,
                         cranelift_supported: false,
                         supports_darwin_lld_linking: false,
+                        clippy_supported: false,
                     }],
                     glibc_version: None,
                     speed_score: 2.0,
@@ -10753,6 +10772,7 @@ mod tests {
                         parallel_frontend_supported: false,
                         cranelift_supported: true,
                         supports_darwin_lld_linking: false,
+                        clippy_supported: false,
                     }],
                     glibc_version: None,
                     speed_score: 3.0,
@@ -10945,6 +10965,7 @@ mod tests {
                     action_cache_misses: 0,
                     supports_crates_io_fetch: false,
                     advertised_burst_cores: 0,
+                    supports_auto_install: false,
                 }))
             }
 

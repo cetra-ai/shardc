@@ -893,6 +893,8 @@ async fn resolve_shadow_node_inner(
         source_bytes,
         is_workspace_crate: false,
         parallel_frontend_threads: ctx.config.client.parallel_frontend_threads,
+        driver_kind: crate::proto::DriverKind::Rustc as i32,
+        rustdoc_merge_mode: crate::proto::RustdocMergeMode::RustdocMergeDefault as i32,
     };
 
     let outcome = ctx
@@ -1215,6 +1217,7 @@ mod tests {
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            clippy_supported: false,
         }
     }
 
