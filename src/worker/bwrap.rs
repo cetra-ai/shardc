@@ -12,6 +12,7 @@ pub enum WorkerSandboxMode {
         max_job_fsize_bytes: u64,
         helper_exe: Option<PathBuf>,
         cgroup_cpu: CgroupCpuController,
+        seccomp_mode: crate::worker::seccomp::SeccompMode,
     },
 }
 
@@ -40,6 +41,7 @@ pub struct BwrapMountSpec<'a> {
     pub canonical_ws_rel_dir: Option<&'a str>,
     pub cpu_slots: u32,
     pub cgroup_cpu: &'a CgroupCpuController,
+    pub seccomp_mode: crate::worker::seccomp::SeccompMode,
 }
 
 #[derive(Debug, Clone)]
@@ -252,14 +254,7 @@ mod imp {
             OsString::from("--dev"),
             OsString::from("/dev"),
         ]);
-        let seccomp_guard = if seccomp_mode.is_enforced() {
-            let guard = SeccompFdGuard::new_default()?;
-            args.push(OsString::from("--seccomp"));
-            args.push(OsString::from(guard.raw_fd().to_string()));
-            Some(guard)
-        } else {
-            None
-        };
+        let seccomp_guard = prepare_seccomp_arg(&mut args, seccomp_mode)?;
         args.extend([OsString::from("--"), OsString::from(true_bin)]);
 
         let mut cmd = std::process::Command::new(&bwrap_bin);
@@ -292,6 +287,32 @@ mod imp {
         }
 
         Ok(bwrap_bin)
+    }
+
+    fn prepare_seccomp_arg(
+        args: &mut Vec<OsString>,
+        seccomp_mode: SeccompMode,
+    ) -> anyhow::Result<Option<SeccompFdGuard>> {
+        if !seccomp_mode.is_enforced() {
+            return Ok(None);
+        }
+        let guard = SeccompFdGuard::new_default()?;
+        args.push(OsString::from("--seccomp"));
+        args.push(OsString::from(guard.raw_fd().to_string()));
+        Ok(Some(guard))
+    }
+
+    fn attach_seccomp_pre_exec(
+        cmd: &mut tokio::process::Command,
+        guard: Option<&SeccompFdGuard>,
+    ) {
+        if let Some(guard) = guard {
+            let raw_fd = guard.raw_fd();
+            // SAFETY: clears FD_CLOEXEC on `raw_fd` strictly inside the forked child before exec.
+            unsafe {
+                cmd.pre_exec(move || SeccompFdGuard::clear_cloexec_in_pre_exec(raw_fd));
+            }
+        }
     }
 
     fn apply_rlimit_fsize(cmd: &mut tokio::process::Command, max_job_fsize_bytes: u64) {
@@ -466,6 +487,7 @@ mod imp {
         max_job_fsize_bytes: u64,
         timeout: Duration,
         cgroup_cpu: &CgroupCpuController,
+        seccomp_mode: SeccompMode,
     ) -> anyhow::Result<Vec<u8>> {
         anyhow::ensure!(!bc_bytes.is_empty(), "LLVM bitcode input is empty");
         anyhow::ensure!(
@@ -593,6 +615,9 @@ mod imp {
             OsString::from("--setenv"),
             OsString::from("TMPDIR"),
             OsString::from("/tmp"),
+        ]);
+        let seccomp_guard = prepare_seccomp_arg(&mut args, seccomp_mode)?;
+        args.extend([
             OsString::from("--"),
             OsString::from(&helper_in_sandbox),
             OsString::from(INTERNAL_BITCODE_COMPILE_SUBCOMMAND),
@@ -613,6 +638,7 @@ mod imp {
             .process_group(0)
             .kill_on_drop(true);
         apply_rlimit_fsize(&mut cmd, max_job_fsize_bytes);
+        attach_seccomp_pre_exec(&mut cmd, seccomp_guard.as_ref());
 
         let mut child = cmd.spawn().with_context(|| {
             format!(
@@ -620,6 +646,7 @@ mod imp {
                 bwrap_bin.display()
             )
         })?;
+        drop(seccomp_guard);
         let pgid = child
             .id()
             .and_then(|id| i32::try_from(id).ok())
@@ -744,6 +771,7 @@ mod imp {
         max_job_fsize_bytes: u64,
         max_object_bytes: u64,
         cgroup_cpu: &CgroupCpuController,
+        seccomp_mode: SeccompMode,
         mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
     ) -> anyhow::Result<ClangCompileOutcome> {
         anyhow::ensure!(
@@ -881,9 +909,9 @@ mod imp {
             OsString::from("--setenv"),
             OsString::from("PATH"),
             OsString::from("/usr/bin:/bin"),
-            OsString::from("--"),
-            resolved_clang.into_os_string(),
         ]);
+        let seccomp_guard = prepare_seccomp_arg(&mut args, seccomp_mode)?;
+        args.extend([OsString::from("--"), resolved_clang.into_os_string()]);
         for arg in &clang_args {
             args.push(OsString::from(arg));
         }
@@ -900,6 +928,7 @@ mod imp {
             .process_group(0)
             .kill_on_drop(true);
         apply_rlimit_fsize(&mut cmd, max_job_fsize_bytes);
+        attach_seccomp_pre_exec(&mut cmd, seccomp_guard.as_ref());
 
         let started = Instant::now();
         let mut child = cmd.spawn().with_context(|| {
@@ -908,6 +937,7 @@ mod imp {
                 bwrap_bin.display()
             )
         })?;
+        drop(seccomp_guard);
         let pgid = child
             .id()
             .and_then(|id| i32::try_from(id).ok())
@@ -1044,7 +1074,11 @@ mod imp {
 
     pub fn build_bwrap_rustc_command(
         spec: &BwrapMountSpec<'_>,
-    ) -> anyhow::Result<(tokio::process::Command, Option<JobCgroupGuard>)> {
+    ) -> anyhow::Result<(
+        tokio::process::Command,
+        Option<JobCgroupGuard>,
+        Option<SeccompFdGuard>,
+    )> {
         let mut args = vec![
             OsString::from("--unshare-all"),
             OsString::from("--cap-drop"),
@@ -1218,6 +1252,8 @@ mod imp {
         args.push(OsString::from("PATH"));
         args.push(OsString::from("/usr/bin:/bin"));
 
+        let seccomp_guard = prepare_seccomp_arg(&mut args, spec.seccomp_mode)?;
+
         args.push(OsString::from("--"));
         args.push(spec.rustc_bin.as_os_str().to_os_string());
         for arg in spec.in_sandbox_args {
@@ -1228,8 +1264,9 @@ mod imp {
             .cgroup_cpu
             .wrap_bwrap_command(spec.cpu_slots, spec.bwrap_bin, &args)?;
         apply_rlimit_fsize(&mut cmd, spec.max_job_fsize_bytes);
+        attach_seccomp_pre_exec(&mut cmd, seccomp_guard.as_ref());
 
-        Ok((cmd, cg_guard))
+        Ok((cmd, cg_guard, seccomp_guard))
     }
 }
 
@@ -1252,7 +1289,11 @@ mod imp {
 
     pub fn build_bwrap_rustc_command(
         _spec: &BwrapMountSpec<'_>,
-    ) -> anyhow::Result<(tokio::process::Command, Option<JobCgroupGuard>)> {
+    ) -> anyhow::Result<(
+        tokio::process::Command,
+        Option<JobCgroupGuard>,
+        Option<crate::worker::seccomp::SeccompFdGuard>,
+    )> {
         anyhow::bail!("linux-ns bwrap worker sandbox is only supported on Linux")
     }
 
@@ -1266,6 +1307,7 @@ mod imp {
         _max_job_fsize_bytes: u64,
         _timeout: Duration,
         _cgroup_cpu: &CgroupCpuController,
+        _seccomp_mode: crate::worker::seccomp::SeccompMode,
     ) -> anyhow::Result<Vec<u8>> {
         anyhow::bail!("linux-ns bwrap bitcode compile is only supported on Linux")
     }
@@ -1280,6 +1322,7 @@ mod imp {
         _max_job_fsize_bytes: u64,
         _max_object_bytes: u64,
         _cgroup_cpu: &CgroupCpuController,
+        _seccomp_mode: crate::worker::seccomp::SeccompMode,
         _cancel_rx: tokio::sync::oneshot::Receiver<()>,
     ) -> anyhow::Result<ClangCompileOutcome> {
         anyhow::bail!("linux-ns bwrap clang compile is only supported on Linux")
@@ -1306,7 +1349,11 @@ pub fn probe_bwrap_sandbox(bwrap_path: Option<&Path>) -> anyhow::Result<PathBuf>
 /// Constructs a `tokio::process::Command` running `rustc` inside `bwrap` aligned to `/__shardc__`.
 pub fn build_bwrap_rustc_command(
     spec: &BwrapMountSpec<'_>,
-) -> anyhow::Result<(tokio::process::Command, Option<JobCgroupGuard>)> {
+) -> anyhow::Result<(
+    tokio::process::Command,
+    Option<JobCgroupGuard>,
+    Option<crate::worker::seccomp::SeccompFdGuard>,
+)> {
     imp::build_bwrap_rustc_command(spec)
 }
 
@@ -1323,6 +1370,7 @@ pub async fn run_bwrap_bitcode_compile_with_cgroup(
     max_job_fsize_bytes: u64,
     timeout: Duration,
     cgroup_cpu: &CgroupCpuController,
+    seccomp_mode: crate::worker::seccomp::SeccompMode,
 ) -> anyhow::Result<Vec<u8>> {
     imp::run_bwrap_bitcode_compile_with_cgroup(
         bwrap_bin,
@@ -1333,6 +1381,7 @@ pub async fn run_bwrap_bitcode_compile_with_cgroup(
         max_job_fsize_bytes,
         timeout,
         cgroup_cpu,
+        seccomp_mode,
     )
     .await
 }
@@ -1358,6 +1407,7 @@ pub async fn run_bwrap_bitcode_compile(
         max_job_fsize_bytes,
         timeout,
         &CgroupCpuController::Disabled,
+        crate::worker::seccomp::SeccompMode::Enforce,
     )
     .await
 }
@@ -1375,6 +1425,7 @@ pub async fn run_bwrap_clang_compile_with_cgroup(
     max_job_fsize_bytes: u64,
     max_object_bytes: u64,
     cgroup_cpu: &CgroupCpuController,
+    seccomp_mode: crate::worker::seccomp::SeccompMode,
     cancel_rx: tokio::sync::oneshot::Receiver<()>,
 ) -> anyhow::Result<ClangCompileOutcome> {
     imp::run_bwrap_clang_compile_with_cgroup(
@@ -1386,6 +1437,7 @@ pub async fn run_bwrap_clang_compile_with_cgroup(
         max_job_fsize_bytes,
         max_object_bytes,
         cgroup_cpu,
+        seccomp_mode,
         cancel_rx,
     )
     .await
@@ -1453,6 +1505,7 @@ mod tests {
             max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
             helper_exe: None,
             cgroup_cpu: CgroupCpuController::Disabled,
+            seccomp_mode: crate::worker::seccomp::SeccompMode::Enforce,
         });
 
         // (b) Real .rlib compilation inside bwrap
@@ -1974,6 +2027,7 @@ exit 7
             max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
             helper_exe: None,
             cgroup_cpu: CgroupCpuController::Disabled,
+            seccomp_mode: crate::worker::seccomp::SeccompMode::Enforce,
         });
 
         let lib_src = br#"pub const DIR: &str = env!("CARGO_MANIFEST_DIR");
@@ -2218,6 +2272,7 @@ exit 0
                 canonical_ws_rel_dir: None,
                 cpu_slots: 1,
                 cgroup_cpu: &CgroupCpuController::Disabled,
+                seccomp_mode: crate::worker::seccomp::SeccompMode::Enforce,
             };
             build_bwrap_rustc_command(&spec)
         };
@@ -2272,6 +2327,7 @@ exit 0
             max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
             helper_exe: None,
             cgroup_cpu: CgroupCpuController::Disabled,
+            seccomp_mode: crate::worker::seccomp::SeccompMode::Enforce,
         });
 
         let probe_rs = dir.path().join("fifo_probe.rs");
@@ -2441,6 +2497,7 @@ fn main() {
             crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
             Duration::from_secs(30),
             &cgroup_cpu,
+            crate::worker::seccomp::SeccompMode::Enforce,
         )
         .await
         .unwrap_err();
@@ -2489,13 +2546,14 @@ fn main() {
                 canonical_ws_rel_dir: ws_rel,
                 cpu_slots: 1,
                 cgroup_cpu: &CgroupCpuController::Disabled,
+                seccomp_mode: crate::worker::seccomp::SeccompMode::Enforce,
             };
             build_bwrap_rustc_command(&spec)
         };
 
         let job_src = job_dir.join("src").to_string_lossy().into_owned();
 
-        let (cmd_root, _) = build_with_ws(Some("")).unwrap();
+        let (cmd_root, _, _) = build_with_ws(Some("")).unwrap();
         let root_args: Vec<String> = cmd_root
             .as_std()
             .get_args()
@@ -2518,7 +2576,7 @@ fn main() {
             "expected --chdir /__shardc__/ws in {root_args:?}"
         );
 
-        let (cmd_member, _) = build_with_ws(Some("crates/foo")).unwrap();
+        let (cmd_member, _, _) = build_with_ws(Some("crates/foo")).unwrap();
         let member_args: Vec<String> = cmd_member
             .as_std()
             .get_args()
@@ -2582,6 +2640,7 @@ fn main() {
             crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
             crate::coordinator::validate::MAX_REMOTE_C_OBJECT_BYTES,
             &CgroupCpuController::Disabled,
+            crate::worker::seccomp::SeccompMode::Enforce,
             rx_drop,
         )
         .await
@@ -2614,6 +2673,7 @@ fn main() {
             crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
             crate::coordinator::validate::MAX_REMOTE_C_OBJECT_BYTES,
             &CgroupCpuController::Disabled,
+            crate::worker::seccomp::SeccompMode::Enforce,
             rx2,
         )
         .await
@@ -2643,6 +2703,7 @@ fn main() {
             crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
             crate::coordinator::validate::MAX_REMOTE_C_OBJECT_BYTES,
             &CgroupCpuController::Disabled,
+            crate::worker::seccomp::SeccompMode::Enforce,
             rx3,
         )
         .await
@@ -2669,5 +2730,225 @@ fn main() {
             "probe_bwrap_sandbox_with_seccomp(Off) must succeed on Linux with bwrap installed",
         );
         assert_eq!(enforce_bin, off_bin);
+    }
+
+    #[tokio::test]
+    async fn bwrap_seccomp_enforces_denylist_and_allows_threads_and_unix_sockets() {
+        let bwrap_bin = probe_bwrap_sandbox(None)
+            .expect("probe_bwrap_sandbox(None) must succeed on Linux with bwrap installed");
+        let tc = discover_toolchains()
+            .into_iter()
+            .next()
+            .expect("at least one local rustc toolchain required");
+
+        let dir = TempDir::new().unwrap();
+        let probe_bin_dir = dir.path().join("bin");
+        let rustc_sysroot = dir.path().join("sysroot");
+        let job_dir = dir.path().join("job");
+        let ctl_dir = dir.path().join("ctl");
+        std::fs::create_dir_all(&probe_bin_dir).unwrap();
+        std::fs::create_dir_all(&rustc_sysroot).unwrap();
+        for sub in ["src", "out", "emit", "tmp"] {
+            std::fs::create_dir_all(job_dir.join(sub)).unwrap();
+        }
+        std::fs::create_dir_all(&ctl_dir).unwrap();
+
+        let probe_rs = dir.path().join("seccomp_probe.rs");
+        let probe_bin = probe_bin_dir.join("seccomp_probe");
+        let probe_src = format!(
+            r#"unsafe extern "C" {{
+    fn syscall(num: i64, ...) -> i64;
+    fn socket(domain: i32, ty: i32, proto: i32) -> i32;
+    fn close(fd: i32) -> i32;
+    fn personality(persona: u64) -> i32;
+}}
+
+const SYS_UNSHARE: i64 = {sys_unshare};
+const CLONE_NEWUSER: i64 = {clone_newuser};
+const SYS_IO_URING_SETUP: i64 = {sys_io_uring_setup};
+const SYS_BPF: i64 = {sys_bpf};
+const SYS_PTRACE: i64 = {sys_ptrace};
+const AF_NETLINK: i32 = {af_netlink};
+const AF_UNIX: i32 = {af_unix};
+const SOCK_RAW: i32 = {sock_raw};
+const SOCK_STREAM: i32 = {sock_stream};
+const ADDR_NO_RANDOMIZE: u64 = {addr_no_randomize};
+const EPERM: i32 = {eperm};
+
+fn main() {{
+    let h1 = std::thread::spawn(|| 21u32);
+    let h2 = std::thread::spawn(|| 21u32);
+    assert_eq!(h1.join().unwrap() + h2.join().unwrap(), 42);
+
+    unsafe {{
+        assert_eq!(syscall(SYS_UNSHARE, CLONE_NEWUSER), -1);
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(EPERM));
+
+        assert_eq!(
+            syscall(SYS_IO_URING_SETUP, 1i64, std::ptr::null::<u8>()),
+            -1
+        );
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(EPERM));
+
+        assert_eq!(
+            syscall(SYS_BPF, 0i64, std::ptr::null::<u8>(), 0i64),
+            -1
+        );
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(EPERM));
+
+        assert_eq!(syscall(SYS_PTRACE, 0i64, 0i64, 0i64, 0i64), -1);
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(EPERM));
+
+        assert_eq!(socket(AF_NETLINK, SOCK_RAW, 0), -1);
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(EPERM));
+
+        let unix_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        assert!(unix_fd >= 0, "AF_UNIX socket failed: {{}}", std::io::Error::last_os_error());
+        assert_eq!(close(unix_fd), 0);
+
+        let cur_persona = personality(0xffff_ffff);
+        assert!(cur_persona >= 0, "personality query failed: {{}}", std::io::Error::last_os_error());
+        assert_eq!(personality(ADDR_NO_RANDOMIZE), -1);
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(EPERM));
+    }}
+}}
+"#,
+            sys_unshare = libc::SYS_unshare,
+            clone_newuser = libc::CLONE_NEWUSER as i64,
+            sys_io_uring_setup = libc::SYS_io_uring_setup,
+            sys_bpf = libc::SYS_bpf,
+            sys_ptrace = libc::SYS_ptrace,
+            af_netlink = libc::AF_NETLINK,
+            af_unix = libc::AF_UNIX,
+            sock_raw = libc::SOCK_RAW,
+            sock_stream = libc::SOCK_STREAM,
+            addr_no_randomize = libc::ADDR_NO_RANDOMIZE as u64,
+            eperm = libc::EPERM,
+        );
+        std::fs::write(&probe_rs, probe_src).unwrap();
+        let compile_status = std::process::Command::new(&tc.rustc_bin)
+            .arg("--edition")
+            .arg("2024")
+            .arg(&probe_rs)
+            .arg("-o")
+            .arg(&probe_bin)
+            .status()
+            .unwrap();
+        assert!(compile_status.success(), "host compile of seccomp_probe failed");
+
+        let cgroup_required = CgroupCpuController::probe("required", None)
+            .expect("CgroupCpuController::probe(required, None) must succeed");
+
+        let args: Vec<String> = Vec::new();
+        let env: Vec<(String, String)> = Vec::new();
+        for (label, cgroup_cpu) in [
+            ("disabled", &CgroupCpuController::Disabled),
+            ("required", &cgroup_required),
+        ] {
+            let spec = BwrapMountSpec {
+                bwrap_bin: &bwrap_bin,
+                job_dir: &job_dir,
+                ctl_dir: &ctl_dir,
+                rustc_bin: &probe_bin,
+                rustc_sysroot: &rustc_sysroot,
+                lld_driver_host_exe: None,
+                lld_bin_host: None,
+                bc_objs_host_dir: None,
+                bc_lld_sock_host_path: None,
+                lld_boost_sock_host_path: None,
+                env_vars: &env,
+                jobserver_fifo_in_sandbox: None,
+                in_sandbox_cwd: "/__shardc__/src",
+                in_sandbox_args: &args,
+                max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+                real_manifest_dir_mount: None,
+                canonical_ws_rel_dir: None,
+                cpu_slots: 1,
+                cgroup_cpu,
+                seccomp_mode: crate::worker::seccomp::SeccompMode::Enforce,
+            };
+            let (mut cmd, _cg_guard, _seccomp_guard) =
+                build_bwrap_rustc_command(&spec).unwrap();
+            let out = cmd.output().await.unwrap();
+            assert!(
+                out.status.success(),
+                "seccomp_probe failed under cgroup={label} ({}): stdout={} stderr={}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+        }
+    }
+
+    #[test]
+    fn bwrap_seccomp_off_omits_flag_and_guard() {
+        let dir = TempDir::new().unwrap();
+        let fake_tc = dir.path().join("fake-tc");
+        let rustc_sysroot = fake_tc.join("sysroot");
+        let rustc_bin_dir = fake_tc.join("bin");
+        let rustc_bin = rustc_bin_dir.join("rustc");
+        std::fs::create_dir_all(&rustc_sysroot).unwrap();
+        std::fs::create_dir_all(&rustc_bin_dir).unwrap();
+        std::fs::write(&rustc_bin, b"#!/bin/sh\n").unwrap();
+
+        let job_dir = dir.path().join("job");
+        let ctl_dir = dir.path().join("ctl");
+        let bwrap_bin = Path::new("/usr/bin/bwrap");
+        let args: Vec<String> = Vec::new();
+        let env: Vec<(String, String)> = Vec::new();
+
+        let spec_off = BwrapMountSpec {
+            bwrap_bin,
+            job_dir: &job_dir,
+            ctl_dir: &ctl_dir,
+            rustc_bin: &rustc_bin,
+            rustc_sysroot: &rustc_sysroot,
+            lld_driver_host_exe: None,
+            lld_bin_host: None,
+            bc_objs_host_dir: None,
+            bc_lld_sock_host_path: None,
+            lld_boost_sock_host_path: None,
+            env_vars: &env,
+            jobserver_fifo_in_sandbox: None,
+            in_sandbox_cwd: "/__shardc__/src",
+            in_sandbox_args: &args,
+            max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+            real_manifest_dir_mount: None,
+            canonical_ws_rel_dir: None,
+            cpu_slots: 1,
+            cgroup_cpu: &CgroupCpuController::Disabled,
+            seccomp_mode: crate::worker::seccomp::SeccompMode::Off,
+        };
+        let (cmd_off, _, seccomp_guard_off) = build_bwrap_rustc_command(&spec_off).unwrap();
+        assert!(seccomp_guard_off.is_none());
+        let off_args: Vec<String> = cmd_off
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !off_args.iter().any(|a| a == "--seccomp"),
+            "unexpected --seccomp in Off mode: {off_args:?}"
+        );
+
+        let spec_enforce = BwrapMountSpec {
+            seccomp_mode: crate::worker::seccomp::SeccompMode::Enforce,
+            ..spec_off
+        };
+        let (cmd_enforce, _, seccomp_guard_enforce) =
+            build_bwrap_rustc_command(&spec_enforce).unwrap();
+        let guard = seccomp_guard_enforce.expect("Enforce mode must return SeccompFdGuard");
+        let enforce_args: Vec<String> = cmd_enforce
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let expected_fd = guard.raw_fd().to_string();
+        assert!(
+            enforce_args
+                .windows(2)
+                .any(|w| w == ["--seccomp", expected_fd.as_str()]),
+            "expected --seccomp {expected_fd} in Enforce mode: {enforce_args:?}"
+        );
     }
 }

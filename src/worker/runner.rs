@@ -2619,6 +2619,7 @@ async fn run_worker_inner(
             max_job_fsize_bytes: config.worker.max_job_fsize_bytes,
             helper_exe: helper_exe.clone(),
             cgroup_cpu,
+            seccomp_mode,
         }
     } else {
         WorkerSandboxMode::None
@@ -5033,6 +5034,7 @@ async fn run_assigned_c_job(
                     bwrap_bin,
                     max_job_fsize_bytes,
                     cgroup_cpu,
+                    seccomp_mode,
                     ..
                 } => {
                     crate::worker::bwrap::run_bwrap_clang_compile_with_cgroup(
@@ -5044,6 +5046,7 @@ async fn run_assigned_c_job(
                         *max_job_fsize_bytes,
                         crate::coordinator::validate::MAX_REMOTE_C_OBJECT_BYTES,
                         cgroup_cpu,
+                        *seccomp_mode,
                         exec_cancel_rx,
                     )
                     .await

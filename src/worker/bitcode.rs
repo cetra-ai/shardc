@@ -1458,6 +1458,7 @@ pub async fn compile_bc_to_obj_in_sandbox(
             max_job_fsize_bytes,
             helper_exe,
             cgroup_cpu,
+            seccomp_mode,
         } => {
             let helper = helper_exe.as_deref().ok_or_else(|| {
                 anyhow::anyhow!("linux-ns bitcode compile requires helper_exe (fail-closed)")
@@ -1471,6 +1472,7 @@ pub async fn compile_bc_to_obj_in_sandbox(
                 *max_job_fsize_bytes,
                 timeout,
                 cgroup_cpu,
+                *seccomp_mode,
             )
             .await
         }

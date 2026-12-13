@@ -2163,8 +2163,14 @@ impl Executor for LocalProcessExecutor {
                 max_job_fsize_bytes,
                 helper_exe,
                 cgroup_cpu,
+                seccomp_mode,
             } => (
-                Some((bwrap_bin.as_path(), *max_job_fsize_bytes, cgroup_cpu)),
+                Some((
+                    bwrap_bin.as_path(),
+                    *max_job_fsize_bytes,
+                    cgroup_cpu,
+                    *seccomp_mode,
+                )),
                 true,
                 helper_exe.is_some(),
             ),
@@ -2467,8 +2473,8 @@ impl Executor for LocalProcessExecutor {
         }
         let effective_cpu_slots = ctx.cpu_slots.max(1);
 
-        let (mut cmd, private_fifo, cgroup_guard) =
-            if let Some((bwrap_bin, max_job_fsize_bytes, cgroup_cpu)) = bwrap_cfg {
+        let (mut cmd, private_fifo, cgroup_guard, seccomp_guard) =
+            if let Some((bwrap_bin, max_job_fsize_bytes, cgroup_cpu, seccomp_mode)) = bwrap_cfg {
             let private_fifo = match crate::jobserver::PrivateJobserverFifo::create(
                 ctx.sandbox.ctl_dir.join("jobserver.fifo"),
                 effective_cpu_slots,
@@ -2583,9 +2589,12 @@ impl Executor for LocalProcessExecutor {
                 canonical_ws_rel_dir,
                 cpu_slots: effective_cpu_slots,
                 cgroup_cpu,
+                seccomp_mode,
             };
             match build_bwrap_rustc_command(&spec) {
-                Ok((c, cg_guard)) => (c, Some(private_fifo), cg_guard),
+                Ok((c, cg_guard, seccomp_guard)) => {
+                    (c, Some(private_fifo), cg_guard, seccomp_guard)
+                }
                 Err(e) => {
                     return ExecutionOutcome::ExecutionError(format!(
                         "failed constructing bwrap command: {e}"
@@ -2684,7 +2693,7 @@ impl Executor for LocalProcessExecutor {
                     err_path,
                 );
             }
-            (cmd, None, None)
+            (cmd, None, None, None)
         };
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -2742,6 +2751,7 @@ impl Executor for LocalProcessExecutor {
                 ));
             }
         };
+        drop(seccomp_guard);
 
         let pid = child.id();
         let stdout_pipe = child.stdout.take().expect("stdout piped");
@@ -8350,6 +8360,7 @@ sleep 1.5
             max_job_fsize_bytes: 0,
             helper_exe: None,
             cgroup_cpu,
+            seccomp_mode: crate::worker::seccomp::SeccompMode::Enforce,
         });
         let (slot_tx, mut slot_rx) = tokio::sync::mpsc::unbounded_channel();
         let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
@@ -8708,6 +8719,7 @@ fn main() {
             max_job_fsize_bytes: 0,
             helper_exe: None,
             cgroup_cpu,
+            seccomp_mode: crate::worker::seccomp::SeccompMode::Enforce,
         });
         let (slot_tx, mut slot_rx) = tokio::sync::mpsc::unbounded_channel();
         let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
@@ -8852,6 +8864,7 @@ fn main() {
             max_job_fsize_bytes: 0,
             helper_exe: None,
             cgroup_cpu,
+            seccomp_mode: crate::worker::seccomp::SeccompMode::Enforce,
         });
         let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
         let outcome = executor
@@ -8983,6 +8996,7 @@ print("FORK_CONTAINED")
             max_job_fsize_bytes: 0,
             helper_exe: None,
             cgroup_cpu,
+            seccomp_mode: crate::worker::seccomp::SeccompMode::Enforce,
         });
         let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
         let outcome = executor
@@ -9205,6 +9219,7 @@ print("FORK_CONTAINED")
                     max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
                     helper_exe: None,
                     cgroup_cpu: crate::worker::cgroup::CgroupCpuController::Disabled,
+                    seccomp_mode: crate::worker::seccomp::SeccompMode::Enforce,
                 }),
             ));
         }
