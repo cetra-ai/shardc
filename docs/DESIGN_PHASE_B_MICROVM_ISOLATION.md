@@ -190,7 +190,7 @@ All initial design questions are resolved:
 
 ## 5. Milestones
 
-Each milestone is sized to one cohesive ~3–6 phase implementation plan, belongs to a single repository, and builds strictly in order:
+Each milestone is sized to one cohesive ~3–6 phase implementation plan and belongs to a single repository. Milestones build in dependency order; **B3b and B4a are independent parallel tracks after B3a** (converging in B4b), and **B5 can run in parallel with B4b** once B4a locks the VMM launcher CLI/systemd contract:
 
 ### Milestone B1 (`many-rusts`) — Tenant-Aware Protocol, Sandbox Policy Generalization & Warm-VM Affinity
 - **Delivers:** Authoritative `tenant_id` (principal namespace) on all worker job assignments; `"kvm-microvm"` worker sandbox mode in config/CLI/protocol (including new `sandbox_mode` fields on status/admin summaries); unified sandbox policy predicates across Coordinator and Worker (enabling manifest-dir mounts and live slot control, disabling legacy plugin CGU sharding, adding dispatch/status-filtering `require_microvm_workers`); bounded `warm_tenants` heartbeats (with debounced immediate updates on warm-set change), pool/capability-scoped `other_tenants_queued` pressure hints, and latency-credit warm-VM affinity across all four Coordinator dispatch paths (single-job Rust, bitcode Shard 0, remote C, and bitcode CGU tasks) without restricting parallel fan-out.
@@ -214,15 +214,15 @@ Each milestone is sized to one cohesive ~3–6 phase implementation plan, belong
 
 ### Milestone B4a (`many-rusts`) — Privileged VMM Launcher, Base Snapshot & Single-VM Firecracker Driver
 - **Delivers:** Minimal privileged VMM launcher helper with strict path/symlink validation, same-filesystem chroot setup (RO hardlinking of base snapshot & `.erofs` images plus pre-load per-VM scratch disk creation), unique per-VM UID/GID `jailer` launch, `SCM_RIGHTS` API and post-load vsock socket handoff, parent + per-VM host cgroup v2 management, and symlink-safe teardown; fail-closed KVM startup probe (enforcing Firecracker `>= v1.16.2`); one-time host-boot local base snapshot creation + guest-authoritative capability probe (`glibc`, `cc`, `clang`, `lld`, `dsymutil`, `llvm-ar`); single-VM Firecracker snapshot-restore and live toolchain-slot execution driver verified on a real KVM host.
-- **Depends on:** Milestones B1, B2, B3a, and B3b.
+- **Depends on:** Milestones B1, B2, and B3a (**independent of B3b**; can run in parallel with B3b).
 - **Leaves out:** Multi-tenant pool eviction, `virtio-balloon` idle reclamation, multi-VM spill, cloud AMI profile.
 
 ### Milestone B4b (`many-rusts`) — Per-Tenant Pool Supervisor, Queue-Aware Lifecycle & Live KVM E2E
 - **Delivers:** Full per-tenant microVM pool supervisor enforcing 1:1 tenant isolation, `vm_max_vcpus` (`1..=32`) + multi-VM spill, parent + per-VM host memory invariants, 4-slot toolchain LRU eviction + proactive GC unmount + overflow spill, Firecracker `free_page_reporting` + idle cache-drop memory reclamation, and 4-state queue-aware lifecycle (pinned active, warm session, idle TTL + pressure LRU eviction, immediate fault/OOM/M11a-drain teardown); worker runner integration; comprehensive live KVM E2E suite covering real Rust/proc-macro/Darwin-clang/bitcode builds, dynamic toolchain auto-install + live attach, concurrent multi-tenant isolation, and fault/OOM recovery.
-- **Depends on:** Milestone B4a.
+- **Depends on:** Milestones B3b and B4a.
 - **Leaves out:** Cloud AMI baking scripts, systemd launcher packaging, and production host cutover.
 
 ### Milestone B5 (`shardc-cloud`) — Pre-Baked KVM Worker AMI Profile & Deployment Packaging
 - **Delivers:** Opt-in KVM profile for `shardc-cloud`'s M11d Pre-Baked Worker AMI pre-packing all 7 baked Rust toolchains into `.erofs` images + guest kernel/rootfs + Firecracker `>= v1.16.2` & `jailer` at AMI build time (preserving fast burst boot with zero boot-time packing), single-filesystem persistent storage layout (`>= 60 GiB` minimum), systemd units for the unprivileged worker supervisor + privileged VMM launcher helper, and KVM host provisioning/smoke-test runbooks (bare-metal, GCP nested-KVM, and AWS `.metal`).
-- **Depends on:** Milestone B4b and M11d Pre-Baked Worker AMI (merged on `main`).
+- **Depends on:** Milestone B4a (launcher CLI/systemd contract) and M11d Pre-Baked Worker AMI (merged on `main`); can run in parallel with Milestone B4b.
 - **Leaves out:** Billing-tier enforcement for dedicated vs shared VM pools and live production fleet cutover.
