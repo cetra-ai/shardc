@@ -83,6 +83,8 @@ pub enum Command {
         s3_tier_threshold_bytes: Option<u64>,
         #[arg(long)]
         s3_presign_ttl_secs: Option<u64>,
+        #[arg(long)]
+        tenant_auto_install_max_per_day: Option<u32>,
     },
     Worker {
         #[arg(long)]
@@ -1062,6 +1064,7 @@ mod tests {
                     s3_prefix,
                     s3_tier_threshold_bytes,
                     s3_presign_ttl_secs,
+                    tenant_auto_install_max_per_day,
                 } => {
                     assert_eq!(listen.as_deref(), Some("0.0.0.0:9443"));
                     assert!(data_dir.is_none());
@@ -1079,6 +1082,7 @@ mod tests {
                     assert!(s3_prefix.is_none());
                     assert!(s3_tier_threshold_bytes.is_none());
                     assert!(s3_presign_ttl_secs.is_none());
+                    assert!(tenant_auto_install_max_per_day.is_none());
                 }
                 other => panic!("expected Coordinator, got {other:?}"),
             },
@@ -2237,6 +2241,32 @@ mod tests {
                     assert!(imds_spot_monitor);
                 }
                 other => panic!("expected Command::Worker, got {other:?}"),
+            },
+            other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_m11d_coordinator_flags() {
+        let coord_inv = parse_invocation(
+            &args(&[
+                "shardc",
+                "coordinator",
+                "--tenant-auto-install-max-per-day",
+                "7",
+            ]),
+            false,
+        )
+        .unwrap();
+        match coord_inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Coordinator {
+                    tenant_auto_install_max_per_day,
+                    ..
+                } => {
+                    assert_eq!(tenant_auto_install_max_per_day, Some(7));
+                }
+                other => panic!("expected Command::Coordinator, got {other:?}"),
             },
             other => panic!("expected Invocation::Command, got {other:?}"),
         }

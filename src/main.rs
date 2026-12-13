@@ -238,6 +238,7 @@ fn run() -> anyhow::Result<i32> {
                     s3_prefix,
                     s3_tier_threshold_bytes,
                     s3_presign_ttl_secs,
+                    tenant_auto_install_max_per_day,
                 } => {
                     if let Some(l) = listen {
                         config.coordinator.listen_addr = l;
@@ -298,6 +299,9 @@ fn run() -> anyhow::Result<i32> {
                     }
                     if let Some(ttl) = s3_presign_ttl_secs {
                         config.coordinator.s3_presign_ttl_secs = ttl;
+                    }
+                    if let Some(limit) = tenant_auto_install_max_per_day {
+                        config.coordinator.tenant_auto_install_max_per_day = limit;
                     }
                     shardc::config::validate_and_normalize_coordinator_s3_config(
                         &mut config.coordinator,

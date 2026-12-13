@@ -163,6 +163,7 @@ pub const DEFAULT_S3_TIER_THRESHOLD_BYTES: u64 = 128 * 1024; // 128 KiB
 pub const DEFAULT_S3_PRESIGN_TTL_SECS: u64 = 300;
 pub const MIN_S3_PRESIGN_TTL_SECS: u64 = 30;
 pub const MAX_S3_PRESIGN_TTL_SECS: u64 = 3600;
+pub const DEFAULT_TENANT_AUTO_INSTALL_MAX_PER_DAY: u32 = 5;
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
@@ -223,6 +224,7 @@ pub struct CoordinatorConfig {
     pub s3_secret_access_key: Option<crate::transport::AuthTokenSecret>,
     #[serde(skip)]
     pub s3_session_token: Option<crate::transport::AuthTokenSecret>,
+    pub tenant_auto_install_max_per_day: u32,
 }
 
 impl Default for CoordinatorConfig {
@@ -281,6 +283,7 @@ impl Default for CoordinatorConfig {
             s3_access_key_id: None,
             s3_secret_access_key: None,
             s3_session_token: None,
+            tenant_auto_install_max_per_day: DEFAULT_TENANT_AUTO_INSTALL_MAX_PER_DAY,
         }
     }
 }
@@ -810,6 +813,12 @@ impl Config {
         if let Some(val) = env("SHARDC_COORDINATOR_ADVERTISED_BURST_CORES") {
             config.coordinator.advertised_burst_cores =
                 parse_env_int("SHARDC_COORDINATOR_ADVERTISED_BURST_CORES", &val)?;
+        }
+        if let Some(val) = env("SHARDC_COORDINATOR_TENANT_AUTO_INSTALL_MAX_PER_DAY") {
+            config.coordinator.tenant_auto_install_max_per_day = parse_env_int(
+                "SHARDC_COORDINATOR_TENANT_AUTO_INSTALL_MAX_PER_DAY",
+                &val,
+            )?;
         }
         if let Some(val) = env("SHARDC_COORDINATOR_S3_BUCKET") {
             config.coordinator.s3_bucket = Some(val);
@@ -4254,5 +4263,43 @@ async_c_cache_puts = false
                 "unexpected error for endpoint={bad_ep:?}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn config_m11d_tenant_auto_install_max_per_day_default_and_env() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert_eq!(
+            default_cfg.coordinator.tenant_auto_install_max_per_day,
+            DEFAULT_TENANT_AUTO_INSTALL_MAX_PER_DAY
+        );
+        assert_eq!(default_cfg.coordinator.tenant_auto_install_max_per_day, 5);
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("m11d.toml");
+        std::fs::write(
+            &cfg_path,
+            "[coordinator]\n\
+             tenant_auto_install_max_per_day = 10\n",
+        )
+        .unwrap();
+        let toml_cfg = Config::load_with_env(Some(&cfg_path), &|_| None).unwrap();
+        assert_eq!(toml_cfg.coordinator.tenant_auto_install_max_per_day, 10);
+
+        let env_cfg = Config::load_with_env(Some(&cfg_path), &|k| {
+            (k == "SHARDC_COORDINATOR_TENANT_AUTO_INSTALL_MAX_PER_DAY").then(|| "0".to_string())
+        })
+        .unwrap();
+        assert_eq!(env_cfg.coordinator.tenant_auto_install_max_per_day, 0);
+
+        let err = Config::load_with_env(None, &|k| {
+            (k == "SHARDC_COORDINATOR_TENANT_AUTO_INSTALL_MAX_PER_DAY")
+                .then(|| "not-a-num".to_string())
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("SHARDC_COORDINATOR_TENANT_AUTO_INSTALL_MAX_PER_DAY"),
+            "unexpected error: {err}"
+        );
     }
 }
