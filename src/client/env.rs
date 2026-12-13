@@ -1020,15 +1020,22 @@ fn normalize_env_path_value(
     out_dir_norm: Option<&str>,
     manifest_dir_norm: Option<&str>,
     canonical_manifest_dir: Option<&str>,
+    preserve_out_dir_env_path: bool,
 ) -> String {
     if let Some(root) = out_dir_norm {
         if val == root {
+            if preserve_out_dir_env_path {
+                return val.to_string();
+            }
             return format!("{CANONICAL_PREFIX}/out");
         }
         if let Some(suffix) = val
             .strip_prefix(root)
             .and_then(|rest| rest.strip_prefix('/'))
         {
+            if preserve_out_dir_env_path {
+                return val.to_string();
+            }
             return format!("{CANONICAL_PREFIX}/out/{suffix}");
         }
     }
@@ -1054,6 +1061,11 @@ pub struct EnvDiscoveryOptions<'a> {
     pub learned_keys: &'a [String],
     pub auto_discovery: bool,
     pub preserve_manifest_env_paths: bool,
+    /// When `true`, `OUT_DIR` and any normalized env value under `out_dir_env` keep
+    /// their real client path (never rewritten to canonical out path and never
+    /// falling through to `manifest_dir` rewriting even when `OUT_DIR` is nested
+    /// under `CARGO_MANIFEST_DIR`).
+    pub preserve_out_dir_env_path: bool,
     /// Canonical prefix for `CARGO_MANIFEST_DIR`/`CARGO_MANIFEST_PATH` when
     /// `!preserve_manifest_env_paths` (defaults to `"/__shardc__/src"` when `None`).
     pub canonical_manifest_dir: Option<&'a str>,
@@ -1097,6 +1109,37 @@ pub fn can_use_real_manifest_dir_mount(
 ) -> bool {
     crate::client::collect::detect_is_workspace_crate(manifest_dir, client_env)
         && can_use_real_manifest_dir_mount_any_crate(manifest_dir, client_env)
+}
+
+/// Path-safe real `OUT_DIR` bind-mount check for any crate (workspace or registry).
+/// Returns `true` iff `out_dir_env` is UTF-8, matches `client_env["OUT_DIR"]`, and
+/// passes `validate_real_manifest_dir_mount_path`.
+pub fn can_use_real_out_dir_mount(
+    out_dir_env: Option<&Path>,
+    client_env: &HashMap<String, String>,
+) -> bool {
+    let Some(odir_str) = out_dir_env.and_then(Path::to_str) else {
+        return false;
+    };
+    if client_env.get("OUT_DIR").map(String::as_str) != Some(odir_str) {
+        return false;
+    }
+    crate::coordinator::validate::validate_real_manifest_dir_mount_path(odir_str).is_ok()
+}
+
+/// Returns `true` when both `manifest_dir` and `out_dir_env` are present and overlap
+/// after `lexical_normalize` (equal or ancestor/descendant), meaning `bwrap` cannot
+/// bind-mount both real paths simultaneously.
+pub fn real_manifest_and_out_dir_mounts_overlap(
+    manifest_dir: Option<&Path>,
+    out_dir_env: Option<&Path>,
+) -> bool {
+    let (Some(mdir), Some(odir)) = (manifest_dir, out_dir_env) else {
+        return false;
+    };
+    let mdir_norm = lexical_normalize(mdir);
+    let odir_norm = lexical_normalize(odir);
+    crate::coordinator::validate::mount_paths_overlap(&mdir_norm, &odir_norm)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1301,6 +1344,7 @@ pub fn collect_normalized_env_with_clippy_options(
                 out_dir_str.as_deref(),
                 manifest_dir_str.as_deref(),
                 options.canonical_manifest_dir,
+                options.preserve_out_dir_env_path,
             )
         } else {
             val.clone()
@@ -3004,5 +3048,121 @@ pub fn dummy() {}
         }
         assert!(!is_hard_denied_env("RUSTC_WRAPPER"));
         assert!(!is_hard_denied_env("CARGO_PKG_NAME"));
+    }
+
+    #[test]
+    fn collect_normalized_env_preserves_out_dir_without_falling_through_to_manifest_dir() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let out_dir = ws.join("target/debug/build/foo/out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let out_parent = out_dir.parent().unwrap();
+        let ws_str = ws.to_string_lossy().into_owned();
+        let out_str = out_dir.to_string_lossy().into_owned();
+        let gen_file = format!("{out_str}/generated.rs");
+        fs::write(
+            out_parent.join("output"),
+            format!("cargo:rustc-env=GEN_FILE={gen_file}\n"),
+        )
+        .unwrap();
+
+        let mut client_env = HashMap::new();
+        client_env.insert("CARGO_MANIFEST_DIR".to_string(), ws_str.clone());
+        client_env.insert("OUT_DIR".to_string(), out_str.clone());
+        client_env.insert("GEN_FILE".to_string(), gen_file.clone());
+
+        let preserved = collect_normalized_env_with_options(
+            &client_env,
+            Some(&ws),
+            Some(&out_dir),
+            &[],
+            &EnvDiscoveryOptions {
+                auto_discovery: true,
+                preserve_manifest_env_paths: false,
+                preserve_out_dir_env_path: true,
+                ..Default::default()
+            },
+        );
+        let map: HashMap<String, String> = preserved
+            .env_vars
+            .into_iter()
+            .map(|e| (e.key, e.value))
+            .collect();
+        assert_eq!(map.get("OUT_DIR").map(String::as_str), Some(out_str.as_str()));
+        assert_eq!(
+            map.get("GEN_FILE").map(String::as_str),
+            Some(gen_file.as_str())
+        );
+        assert_eq!(
+            map.get("CARGO_MANIFEST_DIR").map(String::as_str),
+            Some("/__shardc__/src")
+        );
+    }
+
+    #[test]
+    fn can_use_real_out_dir_mount_and_overlap_checks() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let nested_out = ws.join("target/debug/build/foo/out");
+        let sibling_out = tmp.path().join("target/debug/build/foo/out");
+        fs::create_dir_all(&nested_out).unwrap();
+        fs::create_dir_all(&sibling_out).unwrap();
+
+        let sibling_str = sibling_out.to_string_lossy().into_owned();
+        let mut env = HashMap::new();
+        env.insert("OUT_DIR".to_string(), sibling_str.clone());
+        assert!(can_use_real_out_dir_mount(Some(&sibling_out), &env));
+        assert!(!can_use_real_out_dir_mount(None, &env));
+
+        // Mismatch between out_dir_env and client_env["OUT_DIR"] is rejected.
+        let mut mismatch_env = HashMap::new();
+        mismatch_env.insert("OUT_DIR".to_string(), "/tmp/other/out".to_string());
+        assert!(!can_use_real_out_dir_mount(
+            Some(&sibling_out),
+            &mismatch_env
+        ));
+
+        // Reserved and unnormalized paths (.. or trailing /) are rejected.
+        for bad in [
+            "/etc/out",
+            "/usr/local/out",
+            "/__shardc__/out",
+            "/tmp",
+            "/tmp/target/../out",
+            "/tmp/target/out/",
+        ] {
+            let mut bad_env = HashMap::new();
+            bad_env.insert("OUT_DIR".to_string(), bad.to_string());
+            assert!(
+                !can_use_real_out_dir_mount(Some(Path::new(bad)), &bad_env),
+                "expected {bad} to be rejected"
+            );
+        }
+
+        // Overlap checks including unnormalized paths with `..` and trailing `/`.
+        assert!(real_manifest_and_out_dir_mounts_overlap(
+            Some(&ws),
+            Some(&nested_out)
+        ));
+        assert!(real_manifest_and_out_dir_mounts_overlap(
+            Some(&ws),
+            Some(&ws.join("crates/../target/debug/build/foo/out/"))
+        ));
+        assert!(real_manifest_and_out_dir_mounts_overlap(
+            Some(&ws),
+            Some(&ws)
+        ));
+        assert!(!real_manifest_and_out_dir_mounts_overlap(
+            Some(&ws),
+            Some(&sibling_out)
+        ));
+        assert!(!real_manifest_and_out_dir_mounts_overlap(
+            Some(&ws),
+            None
+        ));
+        assert!(!real_manifest_and_out_dir_mounts_overlap(
+            None,
+            Some(&sibling_out)
+        ));
     }
 }

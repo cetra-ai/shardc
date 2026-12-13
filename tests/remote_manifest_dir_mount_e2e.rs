@@ -829,3 +829,229 @@ fn parent_dir_escape_include_str_works() {
     env.shutdown_daemon().await;
     worker.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_out_dir_mount_retries_on_leak_caches_learned_env_and_falls_back_on_overlap() {
+    let mut coord = TestCoordinator::start().await;
+    let worker = RealWorkerHandle::spawn_linux_ns(&coord.coord_url, "w-rmdm-out-1");
+    let worker_summary = coord.wait_for_linux_ns_worker_ready("w-rmdm-out-1").await;
+    assert!(
+        worker_summary.supports_out_dir_mount,
+        "expected linux-ns worker to advertise supports_out_dir_mount=true, got {worker_summary:?}"
+    );
+
+    let env = ClientTestEnv::new();
+    let ws = TempDir::new().unwrap();
+    let scratch = TempDir::new().unwrap();
+
+    // Sub-test A (disjoint OUT_DIR): workspace crate `out_leaker` with CARGO_TARGET_DIR in `scratch`.
+    write_file(
+        &ws.path().join("Cargo.toml"),
+        r#"[workspace]
+members = ["crates/out_leaker"]
+resolver = "2"
+"#,
+    );
+    write_file(
+        &ws.path().join("crates/out_leaker/Cargo.toml"),
+        r#"[package]
+name = "out_leaker"
+version = "0.1.0"
+edition = "2021"
+"#,
+    );
+    write_file(
+        &ws.path().join("crates/out_leaker/build.rs"),
+        r#"use std::path::PathBuf;
+
+fn main() {
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    std::fs::write(out_dir.join("msg.txt"), out_dir.to_string_lossy().as_bytes()).unwrap();
+}
+"#,
+    );
+    let out_leaker_lib_rs = ws.path().join("crates/out_leaker/src/lib.rs");
+    write_file(
+        &out_leaker_lib_rs,
+        r#"pub const GEN_DIR: &str = env!("OUT_DIR");
+pub const MSG: &str = include_str!(concat!(env!("OUT_DIR"), "/msg.txt"));
+
+#[test]
+fn out_dir_rodata_and_include_str_match_real_client_out_dir() {
+    let expected = std::env::var("OUT_DIR").unwrap();
+    assert_eq!(GEN_DIR, expected);
+    assert_eq!(MSG, expected);
+}
+"#,
+    );
+
+    let cfg_path = write_client_config(scratch.path(), &coord.coord_url);
+    let cfg_arg = cfg_path.to_str().unwrap();
+    let target_dir = scratch.path().join("target");
+
+    // Build 1: Attempt 1 detects embeds_canonical_out_path, records "OUT_DIR" in learned_env,
+    // retries remotely with real OUT_DIR bind-mount, and succeeds remotely with 0 fallbacks.
+    let trace_1 = scratch.path().join("traces/out_build1.jsonl");
+    let mut cmd_1 = env.shardc_command(
+        ws.path(),
+        &[
+            "--config",
+            cfg_arg,
+            "--bwob",
+            "cargo",
+            "test",
+            "-p",
+            "out_leaker",
+            "--lib",
+        ],
+    );
+    cmd_1
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .env("SHARDC_TRACE_FILE", &trace_1);
+    let out_1 = cmd_1.output().await.unwrap();
+    assert_output_ok(&out_1, "sub-test A build 1: cargo test -p out_leaker --lib");
+
+    let stdout_1 = String::from_utf8_lossy(&out_1.stdout);
+    assert!(
+        stdout_1.contains("out_dir_rodata_and_include_str_match_real_client_out_dir ... ok"),
+        "expected out_dir test to pass on build 1, stdout:\n{stdout_1}"
+    );
+    let recs_1 = parse_trace_jsonl(&trace_1);
+    let rec_1 = find_trace_record(&recs_1, "out_leaker", "test");
+    assert_eq!(
+        rec_1.outcome, "remote_miss",
+        "expected out_leaker to succeed remotely via real OUT_DIR mount retry, got {rec_1:?}"
+    );
+    assert!(
+        !target_dir.join(HYDRATION_LOG_FILENAME).exists(),
+        "expected zero local fallbacks / stub hydrations on build 1"
+    );
+
+    let entries_after_build1 = coord.status().await.action_cache_entries;
+
+    // Build 2: modify src/lib.rs to force recompile; learned_env("OUT_DIR") proactively mounts
+    // real OUT_DIR on Attempt 1 (single remote execution, inserting exactly 1 new AC entry).
+    let mut updated_src = fs::read_to_string(&out_leaker_lib_rs).unwrap();
+    updated_src.push_str("\n// comment to force out_leaker rebuild\n");
+    fs::write(&out_leaker_lib_rs, updated_src).unwrap();
+
+    let trace_2 = scratch.path().join("traces/out_build2.jsonl");
+    let mut cmd_2 = env.shardc_command(
+        ws.path(),
+        &[
+            "--config",
+            cfg_arg,
+            "--bwob",
+            "cargo",
+            "test",
+            "-p",
+            "out_leaker",
+            "--lib",
+        ],
+    );
+    cmd_2
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .env("SHARDC_TRACE_FILE", &trace_2);
+    let out_2 = cmd_2.output().await.unwrap();
+    assert_output_ok(&out_2, "sub-test A build 2: cargo test -p out_leaker --lib");
+
+    let stdout_2 = String::from_utf8_lossy(&out_2.stdout);
+    assert!(
+        stdout_2.contains("out_dir_rodata_and_include_str_match_real_client_out_dir ... ok"),
+        "expected out_dir test to pass on build 2, stdout:\n{stdout_2}"
+    );
+    let recs_2 = parse_trace_jsonl(&trace_2);
+    let rec_2 = find_trace_record(&recs_2, "out_leaker", "test");
+    assert_eq!(
+        rec_2.outcome, "remote_miss",
+        "expected out_leaker to succeed remotely on build 2, got {rec_2:?}"
+    );
+    let entries_after_build2 = coord.status().await.action_cache_entries;
+    assert_eq!(
+        entries_after_build2 - entries_after_build1,
+        1,
+        "expected Build 2 to insert exactly 1 AC entry via proactive OUT_DIR mount (build1={entries_after_build1}, build2={entries_after_build2})"
+    );
+
+    // Sub-test B (overlapping CARGO_MANIFEST_DIR + OUT_DIR):
+    // Root package whose CARGO_TARGET_DIR is inside CARGO_MANIFEST_DIR, baking both
+    // env!("CARGO_MANIFEST_DIR") and env!("OUT_DIR") into .rodata, must fall back locally
+    // cleanly with exit 0 and correct runtime output (never Coordinator InvalidArgument).
+    let ws_overlap = TempDir::new().unwrap();
+    write_file(
+        &ws_overlap.path().join("Cargo.toml"),
+        r#"[package]
+name = "overlap_leaker"
+version = "0.1.0"
+edition = "2021"
+"#,
+    );
+    write_file(
+        &ws_overlap.path().join("build.rs"),
+        r#"use std::path::PathBuf;
+
+fn main() {
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    std::fs::write(out_dir.join("msg.txt"), "overlap-ok").unwrap();
+}
+"#,
+    );
+    write_file(
+        &ws_overlap.path().join("src/lib.rs"),
+        r#"pub fn baked_manifest() -> &'static str {
+    env!("CARGO_MANIFEST_DIR")
+}
+
+pub fn baked_out() -> &'static str {
+    env!("OUT_DIR")
+}
+
+#[test]
+fn overlapping_manifest_and_out_dir_fall_back_cleanly() {
+    let m = std::hint::black_box(baked_manifest());
+    let o = std::hint::black_box(baked_out());
+    assert_eq!(m, std::env::var("EXPECTED_OVERLAP_MANIFEST_DIR").unwrap());
+    assert_eq!(o, std::env::var("OUT_DIR").unwrap());
+    assert_eq!(
+        include_str!(concat!(env!("OUT_DIR"), "/msg.txt")),
+        "overlap-ok"
+    );
+}
+"#,
+    );
+
+    let overlap_target = ws_overlap.path().join("target");
+    let trace_overlap = scratch.path().join("traces/overlap.jsonl");
+    let mut cmd_overlap = env.shardc_command(
+        ws_overlap.path(),
+        &["--config", cfg_arg, "--bwob", "cargo", "test", "--lib"],
+    );
+    cmd_overlap
+        .env("CARGO_TARGET_DIR", &overlap_target)
+        .env("SHARDC_TRACE_FILE", &trace_overlap)
+        .env("EXPECTED_OVERLAP_MANIFEST_DIR", ws_overlap.path());
+    let out_overlap = cmd_overlap.output().await.unwrap();
+    assert_output_ok(&out_overlap, "sub-test B: cargo test --lib (overlap)");
+
+    let stdout_overlap = String::from_utf8_lossy(&out_overlap.stdout);
+    assert!(
+        stdout_overlap.contains("overlapping_manifest_and_out_dir_fall_back_cleanly ... ok"),
+        "expected overlap test to pass, stdout:\n{stdout_overlap}"
+    );
+    let recs_overlap = parse_trace_jsonl(&trace_overlap);
+    let rec_overlap = find_trace_record(&recs_overlap, "overlap_leaker", "test");
+    assert_eq!(
+        rec_overlap.outcome, "local_fallback",
+        "expected clean local_fallback on overlapping mount, got {rec_overlap:?}"
+    );
+    assert!(
+        matches!(
+            rec_overlap.fallback_reason.as_deref(),
+            Some("out_dir_path_baked_in_output" | "src_dir_path_baked_in_output")
+        ),
+        "unexpected overlap fallback reason: {rec_overlap:?}"
+    );
+
+    env.shutdown_daemon().await;
+    worker.shutdown().await;
+}

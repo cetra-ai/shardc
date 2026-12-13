@@ -21,6 +21,7 @@ use crate::client::dag::{
 };
 use crate::client::env::{
     ClippyEnvOptions, EnvDiscoveryOptions, collect_normalized_env_with_clippy_options,
+    real_manifest_and_out_dir_mounts_overlap,
 };
 use crate::client::remote_link::{
     SysrootManifestDigests, build_augmented_sysroot_direct, insert_sysroot_bundle_blobs,
@@ -474,6 +475,7 @@ pub(crate) fn materialize_remote_outputs(
     is_proc_macro_crate: bool,
     reject_manifest_path_env_dep: bool,
     reject_canonical_src_path_leak: bool,
+    reject_canonical_out_path_leak: bool,
     dag_native_libs: &[NativeLibSpec],
     host_build_recipe: Option<&BuildRecipe>,
     shadow_taint_record: Option<&ShadowTaintRecord>,
@@ -597,7 +599,7 @@ pub(crate) fn materialize_remote_outputs(
         });
     }
 
-    if result.embeds_canonical_out_path {
+    if result.embeds_canonical_out_path && reject_canonical_out_path_leak {
         return Err(MaterializeError::CanonicalOutPathLeak);
     }
     if result.embeds_canonical_src_path && reject_canonical_src_path_leak {
@@ -846,6 +848,7 @@ pub(crate) async fn finalize_remote_success(
     is_proc_macro_crate: bool,
     reject_manifest_path_env_dep: bool,
     reject_canonical_src_path_leak: bool,
+    reject_canonical_out_path_leak: bool,
     dag_native_libs: &[NativeLibSpec],
     host_build_recipe: Option<&BuildRecipe>,
     shadow_taint_record: Option<&ShadowTaintRecord>,
@@ -904,6 +907,7 @@ pub(crate) async fn finalize_remote_success(
         is_proc_macro_crate,
         reject_manifest_path_env_dep,
         reject_canonical_src_path_leak,
+        reject_canonical_out_path_leak,
         dag_native_libs,
         host_build_recipe,
         shadow_taint_record,
@@ -919,6 +923,7 @@ pub(crate) enum FinalizeRemoteOutcome {
         manifest_env_key: Option<&'static str>,
         disable_shardable_fallback: bool,
         canonical_src_path_leak: bool,
+        canonical_out_path_leak: bool,
         reason: Option<String>,
         user_notice: Option<String>,
     },
@@ -941,6 +946,7 @@ pub(crate) fn try_finalize_remote(
     is_test_crate: bool,
     reject_manifest_path_env_dep: bool,
     reject_canonical_src_path_leak: bool,
+    reject_canonical_out_path_leak: bool,
     host_build_recipe: Option<&BuildRecipe>,
     shadow_taint_record: Option<&ShadowTaintRecord>,
     has_shadow_tainted_inputs: bool,
@@ -981,6 +987,7 @@ pub(crate) fn try_finalize_remote(
                     is_proc_macro_crate,
                     reject_manifest_path_env_dep,
                     reject_canonical_src_path_leak,
+                    reject_canonical_out_path_leak,
                     dag_native_libs,
                     host_build_recipe,
                     shadow_taint_record,
@@ -1036,6 +1043,7 @@ pub(crate) fn try_finalize_remote(
                             manifest_env_key: Some(key),
                             disable_shardable_fallback: true,
                             canonical_src_path_leak: false,
+                            canonical_out_path_leak: false,
                             reason: Some(reason),
                             user_notice: None,
                         };
@@ -1054,6 +1062,7 @@ pub(crate) fn try_finalize_remote(
                             manifest_env_key: None,
                             disable_shardable_fallback: true,
                             canonical_src_path_leak: false,
+                            canonical_out_path_leak: true,
                             reason: Some(reason),
                             user_notice: None,
                         };
@@ -1072,6 +1081,7 @@ pub(crate) fn try_finalize_remote(
                             manifest_env_key: None,
                             disable_shardable_fallback: true,
                             canonical_src_path_leak: true,
+                            canonical_out_path_leak: false,
                             reason: Some(reason),
                             user_notice: None,
                         };
@@ -1184,6 +1194,7 @@ pub(crate) fn try_finalize_remote(
                 manifest_env_key: None,
                 disable_shardable_fallback,
                 canonical_src_path_leak: false,
+                canonical_out_path_leak: false,
                 reason: Some(reason),
                 user_notice,
             };
@@ -1212,6 +1223,7 @@ pub(crate) fn try_finalize_remote(
                     manifest_env_key: None,
                     disable_shardable_fallback: false,
                     canonical_src_path_leak: false,
+                    canonical_out_path_leak: false,
                     reason: Some("shadow_proc_macro_cas_evicted".to_string()),
                     user_notice: None,
                 };
@@ -1244,6 +1256,7 @@ pub(crate) fn try_finalize_remote(
         manifest_env_key: None,
         disable_shardable_fallback: fallback_disable_shardable,
         canonical_src_path_leak: false,
+        canonical_out_path_leak: false,
         reason: fallback_reason,
         user_notice: None,
     }
@@ -1468,6 +1481,7 @@ pub(crate) enum RemoteExecuteOutcome {
 pub(crate) struct DirectManifestEnvCtx<'a> {
     pub(crate) real_manifest_mount_eligible: bool,
     pub(crate) real_manifest_mount_any_crate_eligible: bool,
+    pub(crate) real_out_dir_mount_eligible: bool,
     pub(crate) proactive_manifest_env_key: Option<&'static str>,
     pub(crate) out_dir_env: Option<&'a Path>,
     pub(crate) input_rs_abs: &'a Path,
@@ -1493,6 +1507,7 @@ fn apply_direct_layout_and_env(
     cwd: &Path,
     client_env: &HashMap<String, String>,
     preserve_manifest_env_paths: bool,
+    preserve_out_dir_env_path: bool,
     has_workspace_layout_worker: bool,
 ) {
     let ws_rel = if preserve_manifest_env_paths
@@ -1521,6 +1536,7 @@ fn apply_direct_layout_and_env(
             learned_keys: &[],
             auto_discovery: config.client.auto_env_discovery,
             preserve_manifest_env_paths,
+            preserve_out_dir_env_path,
             canonical_manifest_dir: canon_mdir.as_deref(),
             ..Default::default()
         },
@@ -1534,7 +1550,7 @@ fn apply_direct_layout_and_env(
         &mapping.src_root,
         cwd,
         ws_rel.is_some(),
-        manifest_env_ctx.out_dir_env.is_some(),
+        manifest_env_ctx.out_dir_env.is_some() && !preserve_out_dir_env_path,
     );
     req.normalized_args = finalize_remote_normalized_args(
         manifest_env_ctx.base_normalized_args.to_vec(),
@@ -1600,6 +1616,7 @@ pub(crate) async fn try_remote_execute(
     let caps = if is_remote_link
         || manifest_env_ctx.real_manifest_mount_eligible
         || manifest_env_ctx.real_manifest_mount_any_crate_eligible
+        || manifest_env_ctx.real_out_dir_mount_eligible
         || manifest_env_ctx.proactive_manifest_env_key.is_some()
         || (!manifest_env_ctx.has_user_src_remap
             && manifest_env_ctx.is_workspace_crate
@@ -1665,8 +1682,12 @@ pub(crate) async fn try_remote_execute(
     let can_mount_real_manifest_any_crate =
         manifest_env_ctx.real_manifest_mount_any_crate_eligible
             && caps.has_manifest_dir_mount_worker;
+    let can_mount_real_out_dir =
+        manifest_env_ctx.real_out_dir_mount_eligible && caps.has_out_dir_mount_worker;
     let mut preserve_manifest_env_paths = false;
     let mut manifest_retry_done = false;
+    let mut preserve_out_dir_env_path = false;
+    let mut out_dir_retry_done = false;
     if let Some(key) = manifest_env_ctx.proactive_manifest_env_key {
         if can_mount_real_manifest {
             preserve_manifest_env_paths = true;
@@ -1686,6 +1707,7 @@ pub(crate) async fn try_remote_execute(
         cwd,
         client_env,
         preserve_manifest_env_paths,
+        preserve_out_dir_env_path,
         caps.has_workspace_layout_worker,
     );
 
@@ -1782,7 +1804,8 @@ pub(crate) async fn try_remote_execute(
                 "cluster has no compatible remote link worker for target; falling back"
             );
             return Ok(RemoteExecuteOutcome::Fallback {
-                disable_shardable_fallback: preserve_manifest_env_paths,
+                disable_shardable_fallback: preserve_manifest_env_paths
+                    || preserve_out_dir_env_path,
                 reason: Some("no_compatible_link_worker".to_string()),
             });
         };
@@ -1828,7 +1851,8 @@ pub(crate) async fn try_remote_execute(
                     "direct append_in_target_native_so_stubs_sync failed; falling back locally"
                 );
                 return Ok(RemoteExecuteOutcome::Fallback {
-                    disable_shardable_fallback: preserve_manifest_env_paths,
+                    disable_shardable_fallback: preserve_manifest_env_paths
+                        || preserve_out_dir_env_path,
                     reason: Some("in_target_native_stubs_failed".to_string()),
                 });
             }
@@ -1876,6 +1900,7 @@ pub(crate) async fn try_remote_execute(
                     is_proc_macro_crate,
                     reject_manifest_path_env_dep,
                     !preserve_manifest_env_paths,
+                    !preserve_out_dir_env_path,
                     dag_native_libs,
                     host_build_recipe,
                     shadow_taint_record,
@@ -1895,7 +1920,8 @@ pub(crate) async fn try_remote_execute(
                             "cached remote output failed # env-dep verification; falling back locally"
                         );
                         return Ok(RemoteExecuteOutcome::Fallback {
-                            disable_shardable_fallback: preserve_manifest_env_paths,
+                            disable_shardable_fallback: preserve_manifest_env_paths
+                                || preserve_out_dir_env_path,
                             reason: Some("materialize_env_dep_mismatch".to_string()),
                         });
                     }
@@ -1903,6 +1929,11 @@ pub(crate) async fn try_remote_execute(
                         if can_mount_real_manifest
                             && !preserve_manifest_env_paths
                             && !manifest_retry_done
+                            && !(preserve_out_dir_env_path
+                                && real_manifest_and_out_dir_mounts_overlap(
+                                    manifest_dir,
+                                    manifest_env_ctx.out_dir_env,
+                                ))
                         {
                             preserve_manifest_env_paths = true;
                             manifest_retry_done = true;
@@ -1915,6 +1946,7 @@ pub(crate) async fn try_remote_execute(
                                 cwd,
                                 client_env,
                                 true,
+                                preserve_out_dir_env_path,
                                 caps.has_workspace_layout_worker,
                             );
                             continue 'reactive;
@@ -1935,6 +1967,31 @@ pub(crate) async fn try_remote_execute(
                         });
                     }
                     Err(MaterializeError::CanonicalOutPathLeak) => {
+                        if can_mount_real_out_dir
+                            && !preserve_out_dir_env_path
+                            && !out_dir_retry_done
+                            && !(preserve_manifest_env_paths
+                                && real_manifest_and_out_dir_mounts_overlap(
+                                    manifest_dir,
+                                    manifest_env_ctx.out_dir_env,
+                                ))
+                        {
+                            preserve_out_dir_env_path = true;
+                            out_dir_retry_done = true;
+                            apply_direct_layout_and_env(
+                                &mut req,
+                                mapping,
+                                config,
+                                manifest_env_ctx,
+                                manifest_dir,
+                                cwd,
+                                client_env,
+                                preserve_manifest_env_paths,
+                                true,
+                                caps.has_workspace_layout_worker,
+                            );
+                            continue 'reactive;
+                        }
                         tracing::warn!(
                             "cached remote output embeds canonical OUT_DIR path; falling back locally"
                         );
@@ -1947,6 +2004,11 @@ pub(crate) async fn try_remote_execute(
                         if can_mount_real_manifest_any_crate
                             && !preserve_manifest_env_paths
                             && !manifest_retry_done
+                            && !(preserve_out_dir_env_path
+                                && real_manifest_and_out_dir_mounts_overlap(
+                                    manifest_dir,
+                                    manifest_env_ctx.out_dir_env,
+                                ))
                         {
                             preserve_manifest_env_paths = true;
                             manifest_retry_done = true;
@@ -1959,6 +2021,7 @@ pub(crate) async fn try_remote_execute(
                                 cwd,
                                 client_env,
                                 true,
+                                preserve_out_dir_env_path,
                                 caps.has_workspace_layout_worker,
                             );
                             continue 'reactive;
@@ -2032,7 +2095,8 @@ pub(crate) async fn try_remote_execute(
                                     "remote linked_glibc incompatible with client glibc; falling back locally"
                                 );
                                 return Ok(RemoteExecuteOutcome::Fallback {
-                                    disable_shardable_fallback: preserve_manifest_env_paths,
+                                    disable_shardable_fallback: preserve_manifest_env_paths
+                                        || preserve_out_dir_env_path,
                                     reason: Some("linked_glibc_incompatible".to_string()),
                                 });
                             }
@@ -2048,6 +2112,7 @@ pub(crate) async fn try_remote_execute(
                                 is_proc_macro_crate,
                                 reject_manifest_path_env_dep,
                                 !preserve_manifest_env_paths,
+                                !preserve_out_dir_env_path,
                                 dag_native_libs,
                                 host_build_recipe,
                                 shadow_taint_record,
@@ -2061,7 +2126,8 @@ pub(crate) async fn try_remote_execute(
                                         "executed output missing from CAS; falling back locally"
                                     );
                                     return Ok(RemoteExecuteOutcome::Fallback {
-                                        disable_shardable_fallback: preserve_manifest_env_paths,
+                                        disable_shardable_fallback: preserve_manifest_env_paths
+                                            || preserve_out_dir_env_path,
                                         reason: Some("materialize_blob_not_found".to_string()),
                                     });
                                 }
@@ -2071,7 +2137,8 @@ pub(crate) async fn try_remote_execute(
                                         "remote output failed # env-dep verification; falling back locally"
                                     );
                                     return Ok(RemoteExecuteOutcome::Fallback {
-                                        disable_shardable_fallback: preserve_manifest_env_paths,
+                                        disable_shardable_fallback: preserve_manifest_env_paths
+                                            || preserve_out_dir_env_path,
                                         reason: Some("materialize_env_dep_mismatch".to_string()),
                                     });
                                 }
@@ -2079,6 +2146,11 @@ pub(crate) async fn try_remote_execute(
                                     if can_mount_real_manifest
                                         && !preserve_manifest_env_paths
                                         && !manifest_retry_done
+                                        && !(preserve_out_dir_env_path
+                                            && real_manifest_and_out_dir_mounts_overlap(
+                                                manifest_dir,
+                                                manifest_env_ctx.out_dir_env,
+                                            ))
                                     {
                                         preserve_manifest_env_paths = true;
                                         manifest_retry_done = true;
@@ -2091,6 +2163,7 @@ pub(crate) async fn try_remote_execute(
                                             cwd,
                                             client_env,
                                             true,
+                                            preserve_out_dir_env_path,
                                             caps.has_workspace_layout_worker,
                                         );
                                         continue 'reactive;
@@ -2111,6 +2184,31 @@ pub(crate) async fn try_remote_execute(
                                     });
                                 }
                                 Err(MaterializeError::CanonicalOutPathLeak) => {
+                                    if can_mount_real_out_dir
+                                        && !preserve_out_dir_env_path
+                                        && !out_dir_retry_done
+                                        && !(preserve_manifest_env_paths
+                                            && real_manifest_and_out_dir_mounts_overlap(
+                                                manifest_dir,
+                                                manifest_env_ctx.out_dir_env,
+                                            ))
+                                    {
+                                        preserve_out_dir_env_path = true;
+                                        out_dir_retry_done = true;
+                                        apply_direct_layout_and_env(
+                                            &mut req,
+                                            mapping,
+                                            config,
+                                            manifest_env_ctx,
+                                            manifest_dir,
+                                            cwd,
+                                            client_env,
+                                            preserve_manifest_env_paths,
+                                            true,
+                                            caps.has_workspace_layout_worker,
+                                        );
+                                        continue 'reactive;
+                                    }
                                     tracing::warn!(
                                         "remote output embeds canonical OUT_DIR path; falling back locally"
                                     );
@@ -2123,6 +2221,11 @@ pub(crate) async fn try_remote_execute(
                                     if can_mount_real_manifest_any_crate
                                         && !preserve_manifest_env_paths
                                         && !manifest_retry_done
+                                        && !(preserve_out_dir_env_path
+                                            && real_manifest_and_out_dir_mounts_overlap(
+                                                manifest_dir,
+                                                manifest_env_ctx.out_dir_env,
+                                            ))
                                     {
                                         preserve_manifest_env_paths = true;
                                         manifest_retry_done = true;
@@ -2135,6 +2238,7 @@ pub(crate) async fn try_remote_execute(
                                             cwd,
                                             client_env,
                                             true,
+                                            preserve_out_dir_env_path,
                                             caps.has_workspace_layout_worker,
                                         );
                                         continue 'reactive;
@@ -2162,7 +2266,8 @@ pub(crate) async fn try_remote_execute(
                                     "remote compile error matched local fallback heuristic; falling back"
                                 );
                                 return Ok(RemoteExecuteOutcome::Fallback {
-                                    disable_shardable_fallback: preserve_manifest_env_paths,
+                                    disable_shardable_fallback: preserve_manifest_env_paths
+                                        || preserve_out_dir_env_path,
                                     reason: Some("compile_error_local_fallback".to_string()),
                                 });
                             } else if has_shadow_tainted_inputs
@@ -2187,14 +2292,16 @@ pub(crate) async fn try_remote_execute(
                     Some(execute_event::Event::TryLocalReason(reason)) => {
                         tracing::warn!(%reason, "coordinator advised TryLocal");
                         return Ok(RemoteExecuteOutcome::Fallback {
-                            disable_shardable_fallback: preserve_manifest_env_paths,
+                            disable_shardable_fallback: preserve_manifest_env_paths
+                                || preserve_out_dir_env_path,
                             reason: Some(reason),
                         });
                     }
                     Some(execute_event::Event::UnavailableReason(reason)) => {
                         tracing::warn!(%reason, "coordinator unavailable for job");
                         return Ok(RemoteExecuteOutcome::Fallback {
-                            disable_shardable_fallback: preserve_manifest_env_paths,
+                            disable_shardable_fallback: preserve_manifest_env_paths
+                                || preserve_out_dir_env_path,
                             reason: Some(reason),
                         });
                     }
@@ -2275,7 +2382,8 @@ pub(crate) async fn try_remote_execute(
                             "remote link fallback"
                         );
                         return Ok(RemoteExecuteOutcome::Fallback {
-                            disable_shardable_fallback: preserve_manifest_env_paths,
+                            disable_shardable_fallback: preserve_manifest_env_paths
+                                || preserve_out_dir_env_path,
                             reason: Some(fb.reason),
                         });
                     }
@@ -2291,13 +2399,15 @@ pub(crate) async fn try_remote_execute(
             }
 
             return Ok(RemoteExecuteOutcome::Fallback {
-                disable_shardable_fallback: preserve_manifest_env_paths,
+                disable_shardable_fallback: preserve_manifest_env_paths
+                    || preserve_out_dir_env_path,
                 reason: Some("direct_remote_fallback".to_string()),
             });
         }
 
         return Ok(RemoteExecuteOutcome::Fallback {
-            disable_shardable_fallback: preserve_manifest_env_paths,
+            disable_shardable_fallback: preserve_manifest_env_paths
+                || preserve_out_dir_env_path,
             reason: Some("direct_remote_fallback".to_string()),
         });
     }

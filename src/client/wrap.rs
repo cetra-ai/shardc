@@ -37,9 +37,10 @@ use crate::client::shadow::{
 };
 use crate::client::env::{
     ClippyEnvOptions, EnvDiscoveryOptions, can_use_real_manifest_dir_mount,
-    can_use_real_manifest_dir_mount_any_crate, collect_normalized_env_with_clippy_options,
-    collect_normalized_env_with_options, detect_direct_manifest_env_macro_key,
-    is_auto_forward_allowed_env, is_hard_denied_env, is_secret_env,
+    can_use_real_manifest_dir_mount_any_crate, can_use_real_out_dir_mount,
+    collect_normalized_env_with_clippy_options, collect_normalized_env_with_options,
+    detect_direct_manifest_env_macro_key, is_auto_forward_allowed_env, is_hard_denied_env,
+    is_secret_env, real_manifest_and_out_dir_mounts_overlap,
 };
 use crate::client::hydrate::{
     HYDRATION_RUN_ID_ENV, HydrationEventRecord, LocalInvocationHydration, LocalInvocationKind,
@@ -1423,6 +1424,7 @@ async fn run_wrap_traced(
         can_use_real_manifest_dir_mount(manifest_dir, client_env);
     let real_manifest_mount_any_crate_eligible =
         can_use_real_manifest_dir_mount_any_crate(manifest_dir, client_env);
+    let real_out_dir_mount_eligible = can_use_real_out_dir_mount(out_dir_env, client_env);
     let is_test_crate = classified.crate_time_kind == CrateTimeKind::Test;
     let proactive_manifest_env_key = if is_workspace_crate || is_test_crate {
         detect_direct_manifest_env_macro_key(manifest_dir, &classified.input_rs_abs)
@@ -2010,6 +2012,8 @@ async fn run_wrap_traced(
         .is_some_and(|c| real_manifest_mount_eligible && c.has_manifest_dir_mount_worker);
     let daemon_can_mount_real_manifest_any_crate = daemon_caps
         .is_some_and(|c| real_manifest_mount_any_crate_eligible && c.has_manifest_dir_mount_worker);
+    let daemon_can_mount_real_out_dir =
+        daemon_caps.is_some_and(|c| real_out_dir_mount_eligible && c.has_out_dir_mount_worker);
     if daemon.is_some()
         && let Some(key) = proactive_manifest_env_key
         && is_test_crate
@@ -2150,9 +2154,15 @@ async fn run_wrap_traced(
     let learned_manifest_env = learned_keys
         .iter()
         .any(|k| k == "CARGO_MANIFEST_DIR" || k == "CARGO_MANIFEST_PATH");
+    let learned_out_dir_env = learned_keys.iter().any(|k| k == "OUT_DIR");
     let mut preserve_manifest_env_paths = daemon.is_some()
         && ((daemon_can_mount_real_manifest && proactive_manifest_env_key.is_some())
             || (daemon_can_mount_real_manifest_any_crate && learned_manifest_env));
+    let mut preserve_out_dir_env_path = daemon.is_some()
+        && daemon_can_mount_real_out_dir
+        && learned_out_dir_env
+        && !(preserve_manifest_env_paths
+            && real_manifest_and_out_dir_mounts_overlap(manifest_dir, out_dir_env));
     let daemon_has_ws_layout_worker =
         daemon_caps.is_some_and(|c| c.has_workspace_layout_worker);
     let active_ws_rel_for = |client_src_root: &Path,
@@ -2252,6 +2262,7 @@ async fn run_wrap_traced(
             learned_keys: &learned_keys,
             auto_discovery: config.client.auto_env_discovery,
             preserve_manifest_env_paths,
+            preserve_out_dir_env_path,
             canonical_manifest_dir: initial_canon_mdir.as_deref(),
             ..Default::default()
         },
@@ -2352,6 +2363,7 @@ async fn run_wrap_traced(
                 manifest_env_key: Option<&'static str>,
                 disable_shardable_fallback: bool,
                 canonical_src_path_leak: bool,
+                canonical_out_path_leak: bool,
                 reason: Option<String>,
                 user_notice: Option<String>,
             },
@@ -2472,6 +2484,7 @@ async fn run_wrap_traced(
                         learned_keys: &learned_keys,
                         auto_discovery: config.client.auto_env_discovery,
                         preserve_manifest_env_paths,
+                        preserve_out_dir_env_path,
                         canonical_manifest_dir: canon_mdir.as_deref(),
                         ..Default::default()
                     },
@@ -2489,7 +2502,7 @@ async fn run_wrap_traced(
                 &collected.client_src_root,
                 cwd,
                 ws_rel.is_some(),
-                out_dir_env.is_some(),
+                out_dir_env.is_some() && !preserve_out_dir_env_path,
             );
             let normalized_args = finalize_remote_normalized_args(
                 base_normalized_args.clone(),
@@ -2558,6 +2571,7 @@ async fn run_wrap_traced(
             let mut reactive_retry_count: u8 = 0;
             let mut env_retry_count: u8 = 0;
             let mut manifest_retry_done = false;
+            let mut out_dir_retry_done = false;
             let mut effective_libs = proactive_libs.clone();
             let mut current_sysroot_digests =
                 base_sysroot_meta.as_ref().map(SysrootManifestDigests::from_cached_meta);
@@ -2566,8 +2580,9 @@ async fn run_wrap_traced(
             let attempt_outcome = 'reactive: loop {
                 let reject_manifest_path_env_dep = !preserve_manifest_env_paths
                     && (is_test_crate || daemon_can_mount_real_manifest);
-                let defer_pipelined_metadata =
-                    !preserve_manifest_env_paths && uses_canonical_path_env_macro;
+                let defer_pipelined_metadata = (!preserve_manifest_env_paths
+                    || (out_dir_env.is_some() && !preserve_out_dir_env_path))
+                    && uses_canonical_path_env_macro;
                 let (stream_tx, mut stream_rx) =
                     tokio::sync::mpsc::channel::<ExecuteRemoteStreamEvent>(8);
                 let mut stream_closed = false;
@@ -2700,6 +2715,7 @@ async fn run_wrap_traced(
                                     is_test_crate,
                                     reject_manifest_path_env_dep,
                                     !preserve_manifest_env_paths,
+                                    !preserve_out_dir_env_path,
                                     host_build_recipe.as_ref(),
                                     shadow_taint_record.as_ref(),
                                     resolved_deps.has_shadow_tainted_inputs,
@@ -2740,6 +2756,7 @@ async fn run_wrap_traced(
                                             manifest_env_key,
                                             outcome_disable_shardable_fallback,
                                             outcome_canonical_src_path_leak,
+                                            outcome_canonical_out_path_leak,
                                             outcome_reason,
                                             mut outcome_user_notice,
                                         ) = match outcome {
@@ -2755,6 +2772,7 @@ async fn run_wrap_traced(
                                                     None,
                                                     false,
                                                     false,
+                                                    false,
                                                     Some(
                                                         "retry_without_tree_bundles_exhausted"
                                                             .to_string(),
@@ -2768,6 +2786,7 @@ async fn run_wrap_traced(
                                                 manifest_env_key,
                                                 disable_shardable_fallback,
                                                 canonical_src_path_leak,
+                                                canonical_out_path_leak,
                                                 reason,
                                                 user_notice,
                                             } => (
@@ -2776,6 +2795,7 @@ async fn run_wrap_traced(
                                                 manifest_env_key,
                                                 disable_shardable_fallback,
                                                 canonical_src_path_leak,
+                                                canonical_out_path_leak,
                                                 reason,
                                                 user_notice,
                                             ),
@@ -2848,6 +2868,16 @@ async fn run_wrap_traced(
                                                                     )
                                                                     .await;
                                                             }
+                                                            if daemon_can_mount_real_out_dir
+                                                                && outcome_canonical_out_path_leak
+                                                            {
+                                                                let _ = dc
+                                                                    .record_learned_env(
+                                                                        &learned_env_key,
+                                                                        &["OUT_DIR".to_string()],
+                                                                    )
+                                                                    .await;
+                                                            }
                                                             if let Some(notice) =
                                                                 outcome_user_notice.take()
                                                             {
@@ -2873,6 +2903,7 @@ async fn run_wrap_traced(
                                                                 manifest_env_key: None,
                                                                 disable_shardable_fallback: outcome_disable_shardable_fallback,
                                                                 canonical_src_path_leak: false,
+                                                                canonical_out_path_leak: false,
                                                                 reason: Some("speculative_promote_failed".to_string()),
                                                                 user_notice: outcome_user_notice,
                                                             };
@@ -2890,6 +2921,7 @@ async fn run_wrap_traced(
                                                         manifest_env_key,
                                                         disable_shardable_fallback: outcome_disable_shardable_fallback,
                                                         canonical_src_path_leak: outcome_canonical_src_path_leak,
+                                                        canonical_out_path_leak: outcome_canonical_out_path_leak,
                                                         reason: outcome_reason,
                                                         user_notice: outcome_user_notice,
                                                     };
@@ -2908,6 +2940,7 @@ async fn run_wrap_traced(
                                                 manifest_env_key,
                                                 disable_shardable_fallback: outcome_disable_shardable_fallback,
                                                 canonical_src_path_leak: outcome_canonical_src_path_leak,
+                                                canonical_out_path_leak: outcome_canonical_out_path_leak,
                                                 reason: outcome_reason,
                                                 user_notice: outcome_user_notice,
                                             };
@@ -2959,6 +2992,7 @@ async fn run_wrap_traced(
                                                     manifest_env_key: None,
                                                     disable_shardable_fallback: false,
                                                     canonical_src_path_leak: false,
+                                                    canonical_out_path_leak: false,
                                                     reason: Some("speculative_promote_failed".to_string()),
                                                     user_notice: None,
                                                 };
@@ -3034,6 +3068,7 @@ async fn run_wrap_traced(
                                     is_test_crate,
                                     reject_manifest_path_env_dep,
                                     !preserve_manifest_env_paths,
+                                    !preserve_out_dir_env_path,
                                     host_build_recipe.as_ref(),
                                     shadow_taint_record.as_ref(),
                                     resolved_deps.has_shadow_tainted_inputs,
@@ -3063,6 +3098,7 @@ async fn run_wrap_traced(
                                             manifest_env_key: None,
                                             disable_shardable_fallback: false,
                                             canonical_src_path_leak: false,
+                                            canonical_out_path_leak: false,
                                             reason: Some(
                                                 "retry_without_tree_bundles_exhausted".to_string(),
                                             ),
@@ -3075,6 +3111,7 @@ async fn run_wrap_traced(
                                         manifest_env_key,
                                         disable_shardable_fallback,
                                         canonical_src_path_leak,
+                                        canonical_out_path_leak,
                                         reason,
                                         user_notice,
                                     } => {
@@ -3084,6 +3121,7 @@ async fn run_wrap_traced(
                                             manifest_env_key,
                                             disable_shardable_fallback,
                                             canonical_src_path_leak,
+                                            canonical_out_path_leak,
                                             reason,
                                             user_notice,
                                         };
@@ -3118,6 +3156,11 @@ async fn run_wrap_traced(
                             && !preserve_manifest_env_paths
                             && !manifest_retry_done
                             && pipelined_emitted.is_none()
+                            && !(preserve_out_dir_env_path
+                                && real_manifest_and_out_dir_mounts_overlap(
+                                    manifest_dir,
+                                    out_dir_env,
+                                ))
                         {
                             preserve_manifest_env_paths = true;
                             manifest_retry_done = true;
@@ -3134,6 +3177,7 @@ async fn run_wrap_traced(
                                     learned_keys: &learned_keys,
                                     auto_discovery: config.client.auto_env_discovery,
                                     preserve_manifest_env_paths: true,
+                                    preserve_out_dir_env_path,
                                     canonical_manifest_dir: None,
                                     ..Default::default()
                                 },
@@ -3149,7 +3193,7 @@ async fn run_wrap_traced(
                                 &mapping.src_root,
                                 cwd,
                                 false,
-                                out_dir_env.is_some(),
+                                out_dir_env.is_some() && !preserve_out_dir_env_path,
                             );
                             req.normalized_args = finalize_remote_normalized_args(
                                 base_normalized_args.clone(),
@@ -3170,7 +3214,84 @@ async fn run_wrap_traced(
                             manifest_env_key: Some(key),
                             disable_shardable_fallback: true,
                             canonical_src_path_leak: false,
+                            canonical_out_path_leak: false,
                             reason,
+                            user_notice,
+                        };
+                    }
+                    AttemptOutcome::Fallback {
+                        missing_native_libs,
+                        missing_env_keys,
+                        manifest_env_key: None,
+                        canonical_out_path_leak: true,
+                        user_notice,
+                        ..
+                    } => {
+                        if daemon_can_mount_real_out_dir {
+                            let _ = dc
+                                .record_learned_env(&learned_env_key, &["OUT_DIR".to_string()])
+                                .await;
+                        }
+                        if daemon_can_mount_real_out_dir
+                            && !preserve_out_dir_env_path
+                            && !out_dir_retry_done
+                            && !(preserve_manifest_env_paths
+                                && real_manifest_and_out_dir_mounts_overlap(
+                                    manifest_dir,
+                                    out_dir_env,
+                                ))
+                        {
+                            preserve_out_dir_env_path = true;
+                            out_dir_retry_done = true;
+                            let canon_mdir = canonical_manifest_dir_for_ws_rel(ws_rel.as_deref());
+                            let updated = collect_normalized_env_with_clippy_options(
+                                client_env,
+                                manifest_dir,
+                                out_dir_env,
+                                &config.client.forward_env,
+                                &EnvDiscoveryOptions {
+                                    input_rs: Some(&classified.input_rs_abs),
+                                    direct_extern_crates: &direct_extern_crates,
+                                    learned_keys: &learned_keys,
+                                    auto_discovery: config.client.auto_env_discovery,
+                                    preserve_manifest_env_paths,
+                                    preserve_out_dir_env_path: true,
+                                    canonical_manifest_dir: canon_mdir.as_deref(),
+                                    ..Default::default()
+                                },
+                                clippy_env_options,
+                            );
+                            normalized_env = updated.env_vars;
+                            uses_canonical_path_env_macro = updated.uses_canonical_path_env_macro;
+                            req.normalized_env = normalized_env.clone();
+                            let remap_args = portable_canonical_remap_args(
+                                manifest_dir,
+                                classified.input_rs_is_relative,
+                                is_workspace_crate,
+                                &mapping.src_root,
+                                cwd,
+                                ws_rel.is_some(),
+                                out_dir_env.is_some() && !preserve_out_dir_env_path,
+                            );
+                            req.normalized_args = finalize_remote_normalized_args(
+                                base_normalized_args.clone(),
+                                classified.input_rs_arg_idx,
+                                &collected.rel_rs_canonical,
+                                ws_rel.as_deref(),
+                                &remap_args,
+                                &extra_dep_args,
+                                force_darwin_packed_split_debuginfo,
+                            );
+                            continue 'reactive;
+                        }
+                        break 'reactive AttemptOutcome::Fallback {
+                            missing_native_libs,
+                            missing_env_keys,
+                            manifest_env_key: None,
+                            disable_shardable_fallback: true,
+                            canonical_src_path_leak: false,
+                            canonical_out_path_leak: false,
+                            reason: Some("out_dir_path_baked_in_output".to_string()),
                             user_notice,
                         };
                     }
@@ -3191,6 +3312,11 @@ async fn run_wrap_traced(
                         if daemon_can_mount_real_manifest_any_crate
                             && !preserve_manifest_env_paths
                             && !manifest_retry_done
+                            && !(preserve_out_dir_env_path
+                                && real_manifest_and_out_dir_mounts_overlap(
+                                    manifest_dir,
+                                    out_dir_env,
+                                ))
                         {
                             preserve_manifest_env_paths = true;
                             manifest_retry_done = true;
@@ -3207,6 +3333,7 @@ async fn run_wrap_traced(
                                     learned_keys: &learned_keys,
                                     auto_discovery: config.client.auto_env_discovery,
                                     preserve_manifest_env_paths: true,
+                                    preserve_out_dir_env_path,
                                     canonical_manifest_dir: None,
                                     ..Default::default()
                                 },
@@ -3222,7 +3349,7 @@ async fn run_wrap_traced(
                                 &mapping.src_root,
                                 cwd,
                                 false,
-                                out_dir_env.is_some(),
+                                out_dir_env.is_some() && !preserve_out_dir_env_path,
                             );
                             req.normalized_args = finalize_remote_normalized_args(
                                 base_normalized_args.clone(),
@@ -3243,6 +3370,7 @@ async fn run_wrap_traced(
                             manifest_env_key: None,
                             disable_shardable_fallback: true,
                             canonical_src_path_leak: false,
+                            canonical_out_path_leak: false,
                             reason: Some("src_dir_path_baked_in_output".to_string()),
                             user_notice,
                         };
@@ -3253,6 +3381,7 @@ async fn run_wrap_traced(
                         manifest_env_key: None,
                         disable_shardable_fallback: true,
                         canonical_src_path_leak: false,
+                        canonical_out_path_leak: false,
                         reason,
                         user_notice,
                     } => {
@@ -3262,6 +3391,7 @@ async fn run_wrap_traced(
                             manifest_env_key: None,
                             disable_shardable_fallback: true,
                             canonical_src_path_leak: false,
+                            canonical_out_path_leak: false,
                             reason,
                             user_notice,
                         };
@@ -3272,6 +3402,7 @@ async fn run_wrap_traced(
                         manifest_env_key: None,
                         disable_shardable_fallback: false,
                         canonical_src_path_leak: false,
+                        canonical_out_path_leak: false,
                         reason,
                         user_notice,
                     } => {
@@ -3302,6 +3433,7 @@ async fn run_wrap_traced(
                                         learned_keys: &learned_keys,
                                         auto_discovery: config.client.auto_env_discovery,
                                         preserve_manifest_env_paths,
+                                        preserve_out_dir_env_path,
                                         canonical_manifest_dir: canon_mdir.as_deref(),
                                         ..Default::default()
                                     },
@@ -3356,6 +3488,7 @@ async fn run_wrap_traced(
                             manifest_env_key: None,
                             disable_shardable_fallback: false,
                             canonical_src_path_leak: false,
+                            canonical_out_path_leak: false,
                             reason,
                             user_notice,
                         };
@@ -3380,8 +3513,12 @@ async fn run_wrap_traced(
                     if let Some(notice) = user_notice {
                         eprintln!("shardc: {notice}");
                     }
-                    disable_shardable_fallback = no_shard || preserve_manifest_env_paths;
-                    if (preserve_manifest_env_paths || ws_rel.is_some() || is_clippy)
+                    disable_shardable_fallback =
+                        no_shard || preserve_manifest_env_paths || preserve_out_dir_env_path;
+                    if (preserve_manifest_env_paths
+                        || preserve_out_dir_env_path
+                        || ws_rel.is_some()
+                        || is_clippy)
                         && reason
                             .as_deref()
                             .is_some_and(|r| r.to_ascii_lowercase().contains("no eligible"))
@@ -3567,6 +3704,7 @@ async fn run_wrap_traced(
     let direct_manifest_env_ctx = DirectManifestEnvCtx {
         real_manifest_mount_eligible,
         real_manifest_mount_any_crate_eligible,
+        real_out_dir_mount_eligible,
         proactive_manifest_env_key,
         out_dir_env,
         input_rs_abs: &classified.input_rs_abs,
@@ -7519,6 +7657,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             &[],
             None,
             None,
@@ -9285,6 +9424,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             &[],
             None,
             None,
@@ -9308,6 +9448,7 @@ mod tests {
             None,
             false,
             true,
+            false,
             false,
             false,
             false,
@@ -9614,6 +9755,7 @@ mod tests {
             true,
             false,
             false,
+            false,
             &[],
             None,
             None,
@@ -9656,6 +9798,7 @@ mod tests {
             false,
             false,
             true,
+            false,
             false,
             false,
             &[],
@@ -9736,6 +9879,7 @@ mod tests {
             &dag_store,
             &[],
             None,
+            false,
             false,
             false,
             false,
@@ -10704,6 +10848,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             &[],
             None,
             None,
@@ -10931,6 +11076,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             None,
             None,
             false,
@@ -10945,6 +11091,7 @@ mod tests {
                 manifest_env_key,
                 disable_shardable_fallback,
                 canonical_src_path_leak: _,
+                canonical_out_path_leak: _,
                 reason,
                 user_notice: _,
             } => {
@@ -10993,6 +11140,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             None,
             None,
             false,
@@ -11007,6 +11155,7 @@ mod tests {
                 manifest_env_key,
                 disable_shardable_fallback,
                 canonical_src_path_leak: _,
+                canonical_out_path_leak: _,
                 reason,
                 user_notice: _,
             } => {
@@ -11076,6 +11225,7 @@ mod tests {
             false,
             true,
             false,
+            false,
             &[],
             None,
             None,
@@ -11111,6 +11261,7 @@ mod tests {
             true,
             true,
             false,
+            false,
             None,
             None,
             false,
@@ -11125,6 +11276,7 @@ mod tests {
                 manifest_env_key,
                 disable_shardable_fallback,
                 canonical_src_path_leak: _,
+                canonical_out_path_leak: _,
                 reason,
                 user_notice: _,
             } => {
@@ -11165,6 +11317,7 @@ mod tests {
             false,
             true,
             false,
+            false,
             None,
             None,
             false,
@@ -11179,6 +11332,7 @@ mod tests {
                 manifest_env_key,
                 disable_shardable_fallback,
                 canonical_src_path_leak: _,
+                canonical_out_path_leak: _,
                 reason,
                 user_notice: _,
             } => {
@@ -11268,6 +11422,7 @@ mod tests {
             false,
             true,
             false,
+            false,
             &[],
             None,
             None,
@@ -11319,6 +11474,7 @@ mod tests {
             &dag_store,
             &[],
             None,
+            false,
             false,
             false,
             false,
@@ -11423,6 +11579,7 @@ mod tests {
             false,
             true,
             true,
+            true,
             &[],
             None,
             None,
@@ -11450,6 +11607,7 @@ mod tests {
             false,
             false,
             true,
+            true,
             &[],
             None,
             None,
@@ -11472,6 +11630,7 @@ mod tests {
             false,
             false,
             false,
+            true,
             true,
             &[],
             None,
@@ -11505,6 +11664,7 @@ mod tests {
             false,
             false,
             true,
+            true,
             None,
             None,
             false,
@@ -11517,12 +11677,14 @@ mod tests {
                 manifest_env_key,
                 disable_shardable_fallback,
                 canonical_src_path_leak,
+                canonical_out_path_leak,
                 reason,
                 ..
             } => {
                 assert_eq!(manifest_env_key, None);
                 assert!(disable_shardable_fallback);
                 assert!(!canonical_src_path_leak);
+                assert!(canonical_out_path_leak);
                 assert_eq!(reason.as_deref(), Some("out_dir_path_baked_in_output"));
             }
             _ => panic!("expected Fallback for CanonicalOutPathLeak"),
@@ -11552,6 +11714,7 @@ mod tests {
             false,
             false,
             true,
+            true,
             None,
             None,
             false,
@@ -11564,19 +11727,22 @@ mod tests {
                 manifest_env_key,
                 disable_shardable_fallback,
                 canonical_src_path_leak,
+                canonical_out_path_leak,
                 reason,
                 ..
             } => {
                 assert_eq!(manifest_env_key, None);
                 assert!(disable_shardable_fallback);
                 assert!(canonical_src_path_leak);
+                assert!(!canonical_out_path_leak);
                 assert_eq!(reason.as_deref(), Some("src_dir_path_baked_in_output"));
             }
             _ => panic!("expected Fallback for CanonicalSrcPathLeak"),
         }
 
-        // 3. reject_canonical_src_path_leak = false STILL rejects embeds_canonical_out_path = true,
-        //    while allowing embeds_canonical_src_path = true to materialize.
+        // 3. reject_canonical_src_path_leak = false with reject_canonical_out_path_leak = true
+        //    STILL rejects embeds_canonical_out_path = true, while allowing
+        //    embeds_canonical_src_path = true to materialize.
         let out_still_rejected = materialize_remote_outputs(
             &both_leaks,
             &blobs,
@@ -11591,6 +11757,7 @@ mod tests {
             false,
             false,
             false,
+            true,
             &[],
             None,
             None,
@@ -11614,6 +11781,7 @@ mod tests {
             false,
             false,
             false,
+            true,
             &[],
             None,
             None,
@@ -11622,6 +11790,34 @@ mod tests {
             panic!("embeds_canonical_src_path should materialize when reject_canonical_src_path_leak=false")
         });
         assert_eq!(src_allowed.exit_code, 0);
+        assert!(emit_root.join("libleak.rlib").is_file());
+
+        // 4. reject_canonical_out_path_leak = false allows embeds_canonical_out_path = true
+        //    to materialize (used when real OUT_DIR bind-mount is active).
+        let out_only = make_result(&dep_plain_digest, dep_plain.len(), false, true);
+        let out_allowed = materialize_remote_outputs(
+            &out_only,
+            &blobs,
+            &HashMap::new(),
+            &mapping,
+            &client_env,
+            &dag_store,
+            &[],
+            None,
+            false,
+            false,
+            false,
+            false,
+            true,
+            false,
+            &[],
+            None,
+            None,
+        )
+        .unwrap_or_else(|_| {
+            panic!("embeds_canonical_out_path should materialize when reject_canonical_out_path_leak=false")
+        });
+        assert_eq!(out_allowed.exit_code, 0);
         assert!(emit_root.join("libleak.rlib").is_file());
     }
 
@@ -12402,6 +12598,7 @@ mod tests {
             &[],
             &[],
             None,
+            false,
             false,
             false,
             false,
@@ -13418,6 +13615,7 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
                 None,
                 None,
                 true,
@@ -13465,6 +13663,7 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
                 None,
                 None,
                 false,
@@ -13503,6 +13702,7 @@ mod tests {
                 &[],
                 &[],
                 None,
+                false,
                 false,
                 false,
                 false,
@@ -13632,6 +13832,7 @@ mod tests {
             &dag_store,
             &[],
             Some(&pipelined_emitted),
+            false,
             false,
             false,
             false,
@@ -14509,5 +14710,76 @@ mod tests {
             crate::client::shadow::check_recipe_shadow_eligibility(&pm_recipe),
             Ok(())
         );
+    }
+
+    #[test]
+    fn materialize_remote_outputs_writes_108_byte_stub_for_rcgu_o() {
+        let tmp = TempDir::new().unwrap();
+        let src_root = tmp.path().join("src");
+        let emit_root = tmp.path().join("emit");
+        fs::create_dir_all(&src_root).unwrap();
+        fs::create_dir_all(&emit_root).unwrap();
+        let dag_store = DagStore::new(tmp.path().join("dag"));
+
+        let rcgu_bytes = b"macho-cgu0-object-bytes";
+        let rcgu_digest = blake3::hash(rcgu_bytes).to_hex().to_string();
+        let result = ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: vec![OutputFile {
+                rel_path: "foo-hash.cgu0.rcgu.o".to_string(),
+                digest: rcgu_digest.clone(),
+                size_bytes: rcgu_bytes.len() as u64,
+                is_executable: false,
+            }],
+            linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
+        };
+        let mapping = PathMapping {
+            src_root,
+            out_dir_root: None,
+            emit_root: emit_root.clone(),
+            dep_dirs: Vec::new(),
+            native_dirs: Vec::new(),
+            canonical_manifest_dir: None,
+            canonical_ws_root: None,
+            clippy_conf_root: None,
+            synthetic_clippy_conf_dir: None,
+        };
+        let out = materialize_remote_outputs(
+            &result,
+            &HashMap::new(),
+            &HashMap::new(),
+            &mapping,
+            &HashMap::new(),
+            &dag_store,
+            &[],
+            None,
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            &[],
+            None,
+            None,
+        )
+        .unwrap_or_else(|_| panic!("emit_stubs=true should stub .rcgu.o"));
+        assert_eq!(out.exit_code, 0);
+
+        let rcgu_path = emit_root.join("foo-hash.cgu0.rcgu.o");
+        assert_eq!(fs::metadata(&rcgu_path).unwrap().len(), 108);
+        let stub = read_stub_file(&rcgu_path)
+            .unwrap()
+            .expect(".rcgu.o must be an MRSTUB01 stub");
+        assert_eq!(stub.digest, rcgu_digest);
+        assert_eq!(stub.size_bytes, rcgu_bytes.len() as u64);
+        assert_eq!(stub.artifact_kind, StubArtifactKind::Other);
+        assert!(!stub.is_executable);
     }
 }

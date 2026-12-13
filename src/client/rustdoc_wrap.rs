@@ -24,11 +24,14 @@ use crate::client::daemon::{DaemonClient, RemoteDaemonOutcome};
 use crate::client::dag::DagStore;
 use crate::client::env::{
     EnvDiscoveryOptions, can_use_real_manifest_dir_mount,
-    can_use_real_manifest_dir_mount_any_crate, collect_normalized_env_with_options,
-    detect_direct_manifest_env_macro_key_with_doc_comments,
+    can_use_real_manifest_dir_mount_any_crate, can_use_real_out_dir_mount,
+    collect_normalized_env_with_options, detect_direct_manifest_env_macro_key_with_doc_comments,
+    real_manifest_and_out_dir_mounts_overlap,
 };
 use crate::client::hydrate::{resolve_real_rustdoc, run_local_rustdoc_with_hydration};
-use crate::client::remote_exec::{canonical_manifest_dir_for_ws_rel, workspace_relative_subdir};
+use crate::client::remote_exec::{
+    canonical_manifest_dir_for_ws_rel, portable_canonical_remap_args, workspace_relative_subdir,
+};
 use crate::client::remote_link::{
     DaemonSysrootRequest, SysrootManifestDigests, build_extra_dep_args,
     build_proactive_external_lib_requests, collect_crates_io_hints, collect_mapping_dep_dirs,
@@ -1014,6 +1017,7 @@ fn build_rustdoc_normalized_args(
     input_rs_arg_idx: usize,
     rel_rs_canonical: &str,
     ws_rel: Option<&str>,
+    remap_args: &[String],
     extra_dep_args: &[String],
 ) -> Vec<String> {
     let mut out = base_normalized_args.to_vec();
@@ -1021,6 +1025,9 @@ fn build_rustdoc_normalized_args(
         None | Some("") => rel_rs_canonical.to_string(),
         Some(rel) => format!("{rel}/{rel_rs_canonical}"),
     };
+    if !remap_args.is_empty() {
+        out.splice(0..0, remap_args.iter().cloned());
+    }
     if !extra_dep_args.is_empty() {
         let insert_at = out.iter().position(|a| a == "--").unwrap_or(0);
         out.splice(insert_at..insert_at, extra_dep_args.iter().cloned());
@@ -1936,6 +1943,9 @@ pub(crate) async fn run_rustdoc_test_wrapper(
         can_use_real_manifest_dir_mount_any_crate(manifest_dir, &client_env)
             && c.has_manifest_dir_mount_worker
     });
+    let daemon_can_mount_real_out_dir = caps.is_some_and(|c| {
+        can_use_real_out_dir_mount(out_dir_env, &client_env) && c.has_out_dir_mount_worker
+    });
     if proactive_manifest_env_key.is_some() && !daemon_can_mount_real_manifest {
         return finish_rustdoc_local_fallback(
             trace,
@@ -1951,9 +1961,14 @@ pub(crate) async fn run_rustdoc_test_wrapper(
     let learned_manifest_env = learned_keys
         .iter()
         .any(|k| k == "CARGO_MANIFEST_DIR" || k == "CARGO_MANIFEST_PATH");
+    let learned_out_dir_env = learned_keys.iter().any(|k| k == "OUT_DIR");
     let mut preserve_manifest_env_paths = (daemon_can_mount_real_manifest
         && proactive_manifest_env_key.is_some())
         || (daemon_can_mount_real_manifest_any_crate && learned_manifest_env);
+    let mut preserve_out_dir_env_path = daemon_can_mount_real_out_dir
+        && learned_out_dir_env
+        && !(preserve_manifest_env_paths
+            && real_manifest_and_out_dir_mounts_overlap(manifest_dir, out_dir_env));
     let daemon_has_ws_layout_worker = caps.is_some_and(|c| c.has_workspace_layout_worker);
 
     let temp_root = tempfile::Builder::new()
@@ -2059,6 +2074,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
                 learned_keys: &learned_keys,
                 auto_discovery: config.client.auto_env_discovery,
                 preserve_manifest_env_paths,
+                preserve_out_dir_env_path,
                 canonical_manifest_dir: canon_mdir.as_deref(),
                 scan_doc_comments: true,
                 strip_rustc_bootstrap: true,
@@ -2072,11 +2088,27 @@ pub(crate) async fn run_rustdoc_test_wrapper(
         }
 
         let rel_rs_canonical = collected.rel_rs_canonical;
+        let rustdoc_supports_remap =
+            crate::action_key::rustdoc_supports_remap_path_prefix(&toolchain.release);
+        let remap_args = if rustdoc_supports_remap {
+            portable_canonical_remap_args(
+                manifest_dir,
+                remote.input_rs_is_relative,
+                is_workspace_crate,
+                &collected.client_src_root,
+                cwd,
+                ws_rel.is_some(),
+                out_dir_env.is_some() && !preserve_out_dir_env_path,
+            )
+        } else {
+            Vec::new()
+        };
         let normalized_args = build_rustdoc_normalized_args(
             &base_normalized_args,
             remote.input_rs_arg_idx,
             &rel_rs_canonical,
             ws_rel.as_deref(),
+            &remap_args,
             &extra_dep_args,
         );
 
@@ -2128,6 +2160,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
         let mut reactive_retry_count: u8 = 0;
         let mut env_retry_count: u8 = 0;
         let mut manifest_retry_done = false;
+        let mut out_dir_retry_done = false;
         let mut effective_libs = proactive_libs.clone();
         let mut current_sysroot_digests = base_sysroot_meta
             .as_ref()
@@ -2279,6 +2312,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
                                         learned_keys: &learned_keys,
                                         auto_discovery: config.client.auto_env_discovery,
                                         preserve_manifest_env_paths,
+                                        preserve_out_dir_env_path,
                                         canonical_manifest_dir: canon_mdir.as_deref(),
                                         scan_doc_comments: true,
                                         strip_rustc_bootstrap: true,
@@ -2353,8 +2387,65 @@ pub(crate) async fn run_rustdoc_test_wrapper(
                         return Ok(result.exit_code);
                     }
 
-                    if result.embeds_canonical_out_path {
+                    if result.embeds_canonical_out_path && !preserve_out_dir_env_path {
                         drop(uds_claim_guard);
+                        if daemon_can_mount_real_out_dir {
+                            let _ = dc
+                                .record_learned_env(&learned_env_key, &["OUT_DIR".to_string()])
+                                .await;
+                        }
+                        if daemon_can_mount_real_out_dir
+                            && !out_dir_retry_done
+                            && !(preserve_manifest_env_paths
+                                && real_manifest_and_out_dir_mounts_overlap(
+                                    manifest_dir,
+                                    out_dir_env,
+                                ))
+                        {
+                            out_dir_retry_done = true;
+                            preserve_out_dir_env_path = true;
+                            let canon_mdir = canonical_manifest_dir_for_ws_rel(ws_rel.as_deref());
+                            let updated = collect_normalized_env_with_options(
+                                &client_env,
+                                manifest_dir,
+                                out_dir_env,
+                                &config.client.forward_env,
+                                &EnvDiscoveryOptions {
+                                    input_rs: Some(&remote.input_rs_abs),
+                                    direct_extern_crates: &direct_extern_crates,
+                                    learned_keys: &learned_keys,
+                                    auto_discovery: config.client.auto_env_discovery,
+                                    preserve_manifest_env_paths,
+                                    preserve_out_dir_env_path: true,
+                                    canonical_manifest_dir: canon_mdir.as_deref(),
+                                    scan_doc_comments: true,
+                                    strip_rustc_bootstrap: true,
+                                },
+                            );
+                            let remap_args = if rustdoc_supports_remap {
+                                portable_canonical_remap_args(
+                                    manifest_dir,
+                                    remote.input_rs_is_relative,
+                                    is_workspace_crate,
+                                    &mapping.src_root,
+                                    cwd,
+                                    ws_rel.is_some(),
+                                    out_dir_env.is_some() && !preserve_out_dir_env_path,
+                                )
+                            } else {
+                                Vec::new()
+                            };
+                            req.normalized_args = build_rustdoc_normalized_args(
+                                &base_normalized_args,
+                                remote.input_rs_arg_idx,
+                                &rel_rs_canonical,
+                                ws_rel.as_deref(),
+                                &remap_args,
+                                &extra_dep_args,
+                            );
+                            req.normalized_env = updated.env_vars;
+                            continue 'reactive;
+                        }
                         fallback_reason = "out_dir_path_baked_in_output".to_string();
                         break 'bundle;
                     }
@@ -2367,7 +2458,14 @@ pub(crate) async fn run_rustdoc_test_wrapper(
                                 &["CARGO_MANIFEST_DIR".to_string()],
                             )
                             .await;
-                        if daemon_can_mount_real_manifest_any_crate && !manifest_retry_done {
+                        if daemon_can_mount_real_manifest_any_crate
+                            && !manifest_retry_done
+                            && !(preserve_out_dir_env_path
+                                && real_manifest_and_out_dir_mounts_overlap(
+                                    manifest_dir,
+                                    out_dir_env,
+                                ))
+                        {
                             manifest_retry_done = true;
                             preserve_manifest_env_paths = true;
                             ws_rel = None;
@@ -2382,16 +2480,31 @@ pub(crate) async fn run_rustdoc_test_wrapper(
                                     learned_keys: &learned_keys,
                                     auto_discovery: config.client.auto_env_discovery,
                                     preserve_manifest_env_paths: true,
+                                    preserve_out_dir_env_path,
                                     canonical_manifest_dir: None,
                                     scan_doc_comments: true,
                                     strip_rustc_bootstrap: true,
                                 },
                             );
+                            let remap_args = if rustdoc_supports_remap {
+                                portable_canonical_remap_args(
+                                    manifest_dir,
+                                    remote.input_rs_is_relative,
+                                    is_workspace_crate,
+                                    &mapping.src_root,
+                                    cwd,
+                                    false,
+                                    out_dir_env.is_some() && !preserve_out_dir_env_path,
+                                )
+                            } else {
+                                Vec::new()
+                            };
                             req.normalized_args = build_rustdoc_normalized_args(
                                 &base_normalized_args,
                                 remote.input_rs_arg_idx,
                                 &rel_rs_canonical,
                                 None,
+                                &remap_args,
                                 &extra_dep_args,
                             );
                             mapping.canonical_manifest_dir = None;
@@ -3240,5 +3353,48 @@ mod tests {
         assert!(fail_out_s.contains("test result: FAILED. 1 passed; 1 failed"));
         assert!(fail_err_s.contains("worker stderr"));
         assert!(fail_err_s.contains("boom stderr"));
+    }
+
+    #[test]
+    fn build_rustdoc_normalized_args_prepends_remap_args_before_user_args() {
+        let base_args = vec![
+            "--crate-name".to_string(),
+            "demo".to_string(),
+            "--remap-path-prefix".to_string(),
+            "/user/custom=.".to_string(),
+            "/__shardc__/src/src/lib.rs".to_string(),
+        ];
+        let remap_args = vec![
+            "--remap-path-prefix".to_string(),
+            "/__shardc__/ws=".to_string(),
+            "--remap-path-prefix".to_string(),
+            format!("{}/out=out", crate::proto::CANONICAL_PREFIX),
+        ];
+        let extra_dep_args = vec!["-L".to_string(), "dependency=/__shardc__/deps/0".to_string()];
+
+        let out = build_rustdoc_normalized_args(
+            &base_args,
+            4,
+            "src/lib.rs",
+            Some("crates/demo"),
+            &remap_args,
+            &extra_dep_args,
+        );
+        assert_eq!(
+            out,
+            vec![
+                "-L",
+                "dependency=/__shardc__/deps/0",
+                "--remap-path-prefix",
+                "/__shardc__/ws=",
+                "--remap-path-prefix",
+                "/__shardc__/out=out",
+                "--crate-name",
+                "demo",
+                "--remap-path-prefix",
+                "/user/custom=.",
+                "crates/demo/src/lib.rs",
+            ]
+        );
     }
 }

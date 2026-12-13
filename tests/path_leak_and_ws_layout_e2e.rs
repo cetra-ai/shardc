@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use shardc::client::daemon::{DaemonClient, DaemonRequest};
 use shardc::client::hydrate::HYDRATION_LOG_FILENAME;
 use shardc::client::trace::TraceRecord;
-use shardc::config::{Config, SANDBOX_MODE_LINUX_NS};
+use shardc::config::{Config, SANDBOX_MODE_LINUX_NS, SANDBOX_MODE_NONE};
 use shardc::coordinator::{CoordinatorState, serve_coordinator_on_listener};
 use shardc::proto::execution_service_client::ExecutionServiceClient;
 use shardc::proto::{ClusterStatus, GetClusterStatusRequest, MAX_GRPC_MESSAGE_BYTES, WorkerSummary};
@@ -160,6 +160,34 @@ impl TestCoordinator {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }
+
+    async fn wait_for_non_ns_worker_ready(&mut self, worker_id: &str) -> WorkerSummary {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let st = self.status().await;
+            if let Some(w) = st.workers.iter().find(|w| w.worker_id == worker_id)
+                && w.supports_tree_bundles
+                && w.toolchains
+                    .iter()
+                    .any(|tc| tc.supports_sysroot_lld_linking)
+            {
+                assert!(
+                    !w.supports_manifest_dir_mount,
+                    "expected non-ns worker {worker_id} to advertise supports_manifest_dir_mount=false, got {w:?}"
+                );
+                assert!(
+                    !w.supports_out_dir_mount,
+                    "expected non-ns worker {worker_id} to advertise supports_out_dir_mount=false, got {w:?}"
+                );
+                return w.clone();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for non-ns worker {worker_id} readiness; last status: {st:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
 }
 
 struct RealWorkerHandle {
@@ -180,7 +208,7 @@ impl Drop for RealWorkerHandle {
 }
 
 impl RealWorkerHandle {
-    fn spawn_linux_ns(coord_url: &str, worker_id: &str) -> Self {
+    fn spawn_with_sandbox_mode(coord_url: &str, worker_id: &str, sandbox_mode: &str) -> Self {
         let owned = TempDir::new().unwrap();
         let mut worker_cfg = Config {
             data_dir: Some(owned.path().to_path_buf()),
@@ -190,7 +218,7 @@ impl RealWorkerHandle {
         worker_cfg.worker.worker_id = Some(worker_id.to_string());
         worker_cfg.worker.max_concurrent_jobs = 4;
         worker_cfg.worker.allow_root = true;
-        worker_cfg.worker.sandbox_mode = SANDBOX_MODE_LINUX_NS.to_string();
+        worker_cfg.worker.sandbox_mode = sandbox_mode.to_string();
         worker_cfg.worker.auto_install_toolchains = false;
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
@@ -208,6 +236,14 @@ impl RealWorkerHandle {
             shutdown_tx: Some(shutdown_tx),
             task: Some(task),
         }
+    }
+
+    fn spawn_linux_ns(coord_url: &str, worker_id: &str) -> Self {
+        Self::spawn_with_sandbox_mode(coord_url, worker_id, SANDBOX_MODE_LINUX_NS)
+    }
+
+    fn spawn_non_ns(coord_url: &str, worker_id: &str) -> Self {
+        Self::spawn_with_sandbox_mode(coord_url, worker_id, SANDBOX_MODE_NONE)
     }
 
     async fn shutdown(mut self) {
@@ -1011,8 +1047,8 @@ fn registry_crate_returns_real_manifest_dir_without_svh_race() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_rodata_out_dir_path_leak_falls_back_locally_with_reason() {
     let mut coord = TestCoordinator::start().await;
-    let worker = RealWorkerHandle::spawn_linux_ns(&coord.coord_url, "w-m2-rodata-out");
-    coord.wait_for_linux_ns_worker_ready("w-m2-rodata-out").await;
+    let worker = RealWorkerHandle::spawn_non_ns(&coord.coord_url, "w-m2-rodata-out");
+    coord.wait_for_non_ns_worker_ready("w-m2-rodata-out").await;
 
     let env = ClientTestEnv::new();
     let ws = TempDir::new().unwrap();
