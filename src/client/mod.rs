@@ -8,6 +8,7 @@ pub mod daemon;
 pub mod env;
 pub mod hydrate;
 pub mod linker_script;
+pub mod mcp;
 pub mod onboard;
 pub(crate) mod remote_exec;
 pub(crate) mod remote_link;

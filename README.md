@@ -2,19 +2,19 @@
 
 A Fair Source ([FSL-1.1-ALv2](LICENSE.md)), self-hostable distributed compilation system for Cargo/Rust projects.
 
-Run `shardc cargo build` (or plain `cargo build` when installed via `install.sh`'s passive `cargo` shim) on your workstation, and eligible `rustc` and C/C++ invocations are transparently distributed across a pool of Linux worker machines — backed by a BLAKE3 Content-Addressed Storage (CAS) layer and SQLite Action Cache.
+Run `shardc cargo build` (or plain `cargo build` when installed via `install.sh`'s `cargo` shim) on your workstation, and eligible `rustc` and C/C++ invocations are transparently distributed across a pool of Linux worker machines, backed by a BLAKE3 Content-Addressed Storage (CAS) layer and SQLite Action Cache.
 
 ---
 
 ## Architecture
 
-A single `shardc` binary implements all three roles (**Client**, **Coordinator**, and **Worker**). All network connections are **outbound toward the Coordinator's single plaintext HTTP/2 gRPC port** — workers and clients require zero inbound firewall ports.
+A single `shardc` binary implements all three roles (**Client**, **Coordinator**, and **Worker**). All network connections are **outbound toward the Coordinator's single plaintext HTTP/2 gRPC port**, so workers and clients require zero inbound firewall ports.
 
 ```text
 ┌──────────────────────────────────────────────────────────┐
-│ Developer Machine (Linux) — Client Role                  │
+│ Developer Machine (Linux) - Client Role                  │
 │                                                          │
-│  shardc cargo <args...>  (or passive cargo shim)         │
+│  shardc cargo <args...>  (or cargo shim)                 │
 │        │                                                 │
 │        ▼                                                 │
 │  Wrapper Shim (per rustc call; local fallback runs here) │
@@ -100,14 +100,14 @@ shardc status --coordinator http://192.168.1.10:9876
 
 ### 5. Build a Rust project using the cluster
 
-Using `shardc cargo` (recommended — automatically configures `RUSTC_WRAPPER`, scales `CARGO_BUILD_JOBS` to `cluster_cores + local_cores`, injects C/C++ caching wrappers, wraps `rustdoc` hydration, and records build waterfalls):
+Using `shardc cargo` (recommended: automatically configures `RUSTC_WRAPPER`, scales `CARGO_BUILD_JOBS` to `cluster_cores + local_cores`, injects C/C++ caching wrappers, wraps `rustdoc` hydration, and records build waterfalls):
 
 ```bash
 export SHARDC_COORDINATOR=http://192.168.1.10:9876
 shardc cargo build --release
 ```
 
-*(If installed via `install.sh`'s passive `~/.shardc/shims/cargo` shim, running plain `cargo build --release` invokes the exact same `shardc cargo` path automatically. Advanced/low-level usage can still pass `RUSTC_WRAPPER=shardc` directly, though it skips automatic `-j` scaling, C/C++ caching, and `rustdoc` hydration.)*
+*(If installed via `install.sh`'s `~/.shardc/shims/cargo` shim, running plain `cargo build --release` invokes the exact same `shardc cargo` path automatically. Advanced/low-level usage can still pass `RUSTC_WRAPPER=shardc` directly, though it skips automatic `-j` scaling, C/C++ caching, and `rustdoc` hydration.)*
 
 ---
 
@@ -130,6 +130,34 @@ Subcommands:
   - Prints online workers, speed scores, glibc versions, auto-install state, heartbeat ages, installed toolchains, CAS usage, and Action Cache hit rate.
 - `shardc daemon [--socket <PATH>] [--idle-timeout <SECS>]`
   - Starts the local client daemon explicitly (normally auto-spawned on demand with a 600s idle timeout).
+- `shardc mcp [--default-cwd <DIR>] [--default-timeout-secs <SECS>]`
+  - Starts a local `stdio` JSON-RPC 2.0 MCP server (`2024-11-05`) for AI coding agents.
+
+---
+
+## AI Coding Agents (Skill & MCP Server)
+
+`shardc` includes a built-in `stdio` MCP server (`shardc mcp`) with zero extra runtime dependencies and a portable Agent Skill at [`skills/shardc/SKILL.md`](skills/shardc/SKILL.md) for **Claude Code**, **Codex**, **Cursor**, and **Antigravity**.
+
+Add `shardc` to your agent's MCP configuration:
+
+```json
+{
+  "mcpServers": {
+    "shardc": {
+      "command": "shardc",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Global flags such as `--config <PATH>` must appear before `mcp` (for example `["--config", "/path/to/config.toml", "mcp"]`).
+
+Exposed MCP tools:
+- `shardc_status`: returns structured JSON with coordinator reachability, online workers, cluster/burst cores, auth/trial status, config load state, `cargo` PATH shim status, and `RUSTC_WRAPPER` warnings.
+- `shardc_cargo`: runs allowlisted non-interactive Cargo subcommands (`build`, `b`, `test`, `t`, `check`, `c`, `clippy`, `bench`, `doc`, with optional leading `+toolchain`) via `shardc cargo` with configurable timeouts (`1..=1800s`, Unix process-group cleanup) and 64 KiB bounded `stdout`/`stderr` capture.
+- `shardc_doctor`: runs all `shardc doctor` checks plus `cargo_shim` and `rustc_wrapper` agent environment checks.
 
 ---
 
@@ -238,6 +266,6 @@ This spins up an isolated Coordinator + 2 Workers (`4` cores each) + Client daem
 
 ## License
 
-`shardc` is licensed under the **Functional Source License, Version 1.1, Apache 2.0 Future License (`FSL-1.1-ALv2`)** — see [LICENSE.md](LICENSE.md).
+`shardc` is licensed under the **Functional Source License, Version 1.1, Apache 2.0 Future License (`FSL-1.1-ALv2`)**. See [LICENSE.md](LICENSE.md).
 
 You are free to read, modify, and self-host `shardc` for your own personal or company builds forever, and every release automatically converts to **Apache-2.0** two years after its release date. The only restriction is offering `shardc` as a competing commercial hosted service.
