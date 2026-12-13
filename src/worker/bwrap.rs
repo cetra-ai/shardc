@@ -76,6 +76,7 @@ mod imp {
         spawn_bounded_pipe_reader,
     };
     use crate::worker::safe_fs;
+    use crate::worker::seccomp::{SeccompFdGuard, SeccompMode};
 
     use super::{BwrapMountSpec, ClangCompileOutcome};
 
@@ -219,7 +220,10 @@ mod imp {
         Ok(())
     }
 
-    pub fn probe_bwrap_sandbox(bwrap_path: Option<&Path>) -> anyhow::Result<PathBuf> {
+    pub fn probe_bwrap_sandbox_with_seccomp(
+        bwrap_path: Option<&Path>,
+        seccomp_mode: SeccompMode,
+    ) -> anyhow::Result<PathBuf> {
         let bwrap_bin = resolve_bwrap_bin(bwrap_path)?;
         let true_bin = if Path::new("/usr/bin/true").exists() {
             "/usr/bin/true"
@@ -247,20 +251,36 @@ mod imp {
             OsString::from("/proc"),
             OsString::from("--dev"),
             OsString::from("/dev"),
-            OsString::from("--"),
-            OsString::from(true_bin),
         ]);
+        let seccomp_guard = if seccomp_mode.is_enforced() {
+            let guard = SeccompFdGuard::new_default()?;
+            args.push(OsString::from("--seccomp"));
+            args.push(OsString::from(guard.raw_fd().to_string()));
+            Some(guard)
+        } else {
+            None
+        };
+        args.extend([OsString::from("--"), OsString::from(true_bin)]);
 
-        let out = std::process::Command::new(&bwrap_bin)
-            .args(&args)
-            .env_clear()
-            .output()
-            .with_context(|| {
-                format!(
-                    "failed executing bwrap probe via {}",
-                    bwrap_bin.display()
-                )
-            })?;
+        let mut cmd = std::process::Command::new(&bwrap_bin);
+        cmd.args(&args).env_clear();
+        if let Some(guard) = seccomp_guard.as_ref() {
+            let raw_fd = guard.raw_fd();
+            // SAFETY: clears FD_CLOEXEC on `raw_fd` strictly inside the forked child before exec.
+            unsafe {
+                std::os::unix::process::CommandExt::pre_exec(&mut cmd, move || {
+                    SeccompFdGuard::clear_cloexec_in_pre_exec(raw_fd)
+                });
+            }
+        }
+
+        let out = cmd.output().with_context(|| {
+            format!(
+                "failed executing bwrap probe via {}",
+                bwrap_bin.display()
+            )
+        })?;
+        drop(seccomp_guard);
 
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1223,7 +1243,10 @@ mod imp {
 
     use super::{BwrapMountSpec, ClangCompileOutcome};
 
-    pub fn probe_bwrap_sandbox(_bwrap_path: Option<&Path>) -> anyhow::Result<PathBuf> {
+    pub fn probe_bwrap_sandbox_with_seccomp(
+        _bwrap_path: Option<&Path>,
+        _seccomp_mode: crate::worker::seccomp::SeccompMode,
+    ) -> anyhow::Result<PathBuf> {
         anyhow::bail!("linux-ns bwrap worker sandbox is only supported on Linux")
     }
 
@@ -1265,9 +1288,19 @@ mod imp {
 
 /// Resolves `bwrap` binary (explicit `bwrap_path` or `"bwrap"` on `PATH`) and runs a fail-closed
 /// self-test using the shared RO base-system mount helper + `--unshare-all --die-with-parent`
-/// executing `/usr/bin/true` (or `/bin/true` fallback).
+/// (and `--seccomp <fd>` when `seccomp_mode` is `Enforce`) executing `/usr/bin/true` (or
+/// `/bin/true` fallback).
+pub fn probe_bwrap_sandbox_with_seccomp(
+    bwrap_path: Option<&Path>,
+    seccomp_mode: crate::worker::seccomp::SeccompMode,
+) -> anyhow::Result<PathBuf> {
+    imp::probe_bwrap_sandbox_with_seccomp(bwrap_path, seccomp_mode)
+}
+
+/// Resolves `bwrap` binary (explicit `bwrap_path` or `"bwrap"` on `PATH`) and runs a fail-closed
+/// self-test with seccomp enforcement enabled.
 pub fn probe_bwrap_sandbox(bwrap_path: Option<&Path>) -> anyhow::Result<PathBuf> {
-    imp::probe_bwrap_sandbox(bwrap_path)
+    probe_bwrap_sandbox_with_seccomp(bwrap_path, crate::worker::seccomp::SeccompMode::Enforce)
 }
 
 /// Constructs a `tokio::process::Command` running `rustc` inside `bwrap` aligned to `/__shardc__`.
@@ -2617,5 +2650,24 @@ fn main() {
         assert_ne!(err_out.exit_code, 0);
         assert!(err_out.object_bytes.is_none());
         assert!(!err_out.stderr.is_empty());
+    }
+
+    #[test]
+    fn probe_bwrap_sandbox_with_seccomp_succeeds_in_enforce_and_off_modes() {
+        let enforce_bin = probe_bwrap_sandbox_with_seccomp(
+            None,
+            crate::worker::seccomp::SeccompMode::Enforce,
+        )
+        .expect(
+            "probe_bwrap_sandbox_with_seccomp(Enforce) must succeed on Linux with bwrap installed",
+        );
+        let off_bin = probe_bwrap_sandbox_with_seccomp(
+            None,
+            crate::worker::seccomp::SeccompMode::Off,
+        )
+        .expect(
+            "probe_bwrap_sandbox_with_seccomp(Off) must succeed on Linux with bwrap installed",
+        );
+        assert_eq!(enforce_bin, off_bin);
     }
 }

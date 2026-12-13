@@ -9,6 +9,7 @@ pub mod lld_driver;
 pub mod runner;
 pub mod safe_fs;
 pub mod sandbox;
+pub mod seccomp;
 pub mod toolchain;
 pub mod tree_cache;
 

@@ -325,6 +325,7 @@ fn run() -> anyhow::Result<i32> {
                     tenant_pool,
                     sandbox_mode,
                     bwrap_path,
+                    seccomp_mode,
                     cgroup_cpu_mode,
                     cgroup_root,
                     drain_timeout_secs,
@@ -381,6 +382,10 @@ fn run() -> anyhow::Result<i32> {
                         } else {
                             Some(path)
                         };
+                    }
+                    if let Some(mode) = seccomp_mode {
+                        config.worker.seccomp_mode =
+                            shardc::config::normalize_and_validate_seccomp_mode(&mode)?;
                     }
                     if let Some(mode) = cgroup_cpu_mode {
                         config.worker.cgroup_cpu_mode =

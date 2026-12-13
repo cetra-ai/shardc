@@ -114,6 +114,8 @@ pub enum Command {
         #[arg(long)]
         bwrap_path: Option<PathBuf>,
         #[arg(long)]
+        seccomp_mode: Option<String>,
+        #[arg(long)]
         cgroup_cpu_mode: Option<String>,
         #[arg(long)]
         cgroup_root: Option<PathBuf>,
@@ -800,6 +802,7 @@ mod tests {
                     tenant_pool,
                     sandbox_mode,
                     bwrap_path,
+                    seccomp_mode,
                     cgroup_cpu_mode,
                     cgroup_root,
                     drain_timeout_secs,
@@ -819,6 +822,7 @@ mod tests {
                     assert!(tenant_pool.is_none());
                     assert!(sandbox_mode.is_none());
                     assert!(bwrap_path.is_none());
+                    assert!(seccomp_mode.is_none());
                     assert!(cgroup_cpu_mode.is_none());
                     assert!(cgroup_root.is_none());
                     assert!(drain_timeout_secs.is_none());
@@ -2235,6 +2239,36 @@ mod tests {
                 } => {
                     assert_eq!(drain_timeout_secs, Some(90));
                     assert!(imds_spot_monitor);
+                }
+                other => panic!("expected Command::Worker, got {other:?}"),
+            },
+            other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_worker_seccomp_mode_flag() {
+        let off_inv =
+            parse_invocation(&args(&["shardc", "worker", "--seccomp-mode", "off"]), false).unwrap();
+        match off_inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Worker { seccomp_mode, .. } => {
+                    assert_eq!(seccomp_mode.as_deref(), Some("off"));
+                }
+                other => panic!("expected Command::Worker, got {other:?}"),
+            },
+            other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+
+        let enforce_inv = parse_invocation(
+            &args(&["shardc", "worker", "--seccomp-mode", "enforce"]),
+            false,
+        )
+        .unwrap();
+        match enforce_inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Worker { seccomp_mode, .. } => {
+                    assert_eq!(seccomp_mode.as_deref(), Some("enforce"));
                 }
                 other => panic!("expected Command::Worker, got {other:?}"),
             },

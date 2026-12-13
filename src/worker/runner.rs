@@ -43,7 +43,7 @@ use crate::proto::{
 use crate::s3_cas::MAX_PRESIGNED_RPC_ITEMS;
 use crate::transport::{CoordinatorChannel, CoordinatorClientTransport};
 use crate::tree_bundle::MAX_TREE_BUNDLE_EXTRACT_BYTES;
-use crate::worker::bwrap::{WorkerSandboxMode, probe_bwrap_sandbox};
+use crate::worker::bwrap::{WorkerSandboxMode, probe_bwrap_sandbox_with_seccomp};
 use crate::worker::clang::{DiscoveredClang, discover_clang, run_direct_clang_compile};
 use crate::worker::codegen_plugin::{
     AssembleIpcBarrier, BarrierDecision, IMPORTED_MANIFEST_FILENAME, ShardManifestModule,
@@ -2592,8 +2592,12 @@ async fn run_worker_inner(
                 p.is_file()
             }
         });
+    let seccomp_mode = crate::worker::seccomp::SeccompMode::parse(&config.worker.seccomp_mode)?;
     let resolved_sandbox_mode = if sandbox_mode == SANDBOX_MODE_LINUX_NS {
-        let bwrap_bin = probe_bwrap_sandbox(config.worker.bwrap_path.as_deref())?;
+        let bwrap_bin = probe_bwrap_sandbox_with_seccomp(
+            config.worker.bwrap_path.as_deref(),
+            seccomp_mode,
+        )?;
         let cgroup_policy =
             crate::worker::cgroup::CgroupResourcePolicy::from_worker_config(&config.worker);
         let cgroup_cpu = crate::worker::cgroup::CgroupCpuController::probe_with_policy(
@@ -2604,6 +2608,7 @@ async fn run_worker_inner(
         tracing::info!(
             backend = cgroup_cpu.backend_name(),
             mode = %config.worker.cgroup_cpu_mode,
+            seccomp_mode = seccomp_mode.as_str(),
             jobs_memory_max_bytes = ?cgroup_cpu.jobs_memory_max_bytes(),
             max_job_memory_bytes = config.worker.max_job_memory_bytes,
             max_job_pids = config.worker.max_job_pids,

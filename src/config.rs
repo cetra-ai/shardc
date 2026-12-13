@@ -23,6 +23,8 @@ pub const MAX_PARALLEL_FRONTEND_THREADS: u32 = 8;
 pub const DEFAULT_TENANT_POOL: &str = "default";
 pub const SANDBOX_MODE_NONE: &str = "none";
 pub const SANDBOX_MODE_LINUX_NS: &str = "linux-ns";
+pub const SECCOMP_MODE_ENFORCE: &str = "enforce";
+pub const SECCOMP_MODE_OFF: &str = "off";
 pub const DEFAULT_MAX_JOB_FSIZE_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 pub const DEFAULT_JOB_MEMORY_BASE_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 pub const DEFAULT_JOB_MEMORY_PER_SLOT_BYTES: u64 = 1536 * 1024 * 1024; // 1.5 GiB
@@ -319,6 +321,7 @@ pub struct WorkerConfig {
     pub allow_insecure_http_token: bool,
     pub tenant_pool: String,
     pub sandbox_mode: String,
+    pub seccomp_mode: String,
     pub bwrap_path: Option<PathBuf>,
     pub clang_path: Option<PathBuf>,
     pub max_job_fsize_bytes: u64,
@@ -357,6 +360,7 @@ impl Default for WorkerConfig {
             allow_insecure_http_token: false,
             tenant_pool: String::new(),
             sandbox_mode: SANDBOX_MODE_NONE.to_string(),
+            seccomp_mode: SECCOMP_MODE_ENFORCE.to_string(),
             bwrap_path: None,
             clang_path: None,
             max_job_fsize_bytes: DEFAULT_MAX_JOB_FSIZE_BYTES,
@@ -751,6 +755,9 @@ impl Config {
         if let Some(val) = env("SHARDC_WORKER_SANDBOX_MODE") {
             config.worker.sandbox_mode = val;
         }
+        if let Some(val) = env("SHARDC_WORKER_SECCOMP_MODE") {
+            config.worker.seccomp_mode = val;
+        }
         if let Some(val) = env("SHARDC_WORKER_BWRAP_PATH")
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
@@ -927,6 +934,8 @@ impl Config {
         config.worker.tenant_pool = config.worker.tenant_pool.trim().to_string();
         config.worker.sandbox_mode =
             normalize_and_validate_sandbox_mode(&config.worker.sandbox_mode)?;
+        config.worker.seccomp_mode =
+            normalize_and_validate_seccomp_mode(&config.worker.seccomp_mode)?;
         if config
             .worker
             .bwrap_path
@@ -1522,6 +1531,17 @@ pub fn normalize_and_validate_sandbox_mode(mode: &str) -> anyhow::Result<String>
         SANDBOX_MODE_LINUX_NS => Ok(SANDBOX_MODE_LINUX_NS.to_string()),
         _ => anyhow::bail!(
             "invalid worker.sandbox_mode {mode:?}: expected \"none\" or \"linux-ns\""
+        ),
+    }
+}
+
+pub fn normalize_and_validate_seccomp_mode(mode: &str) -> anyhow::Result<String> {
+    let normalized = mode.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "" | SECCOMP_MODE_ENFORCE => Ok(SECCOMP_MODE_ENFORCE.to_string()),
+        SECCOMP_MODE_OFF => Ok(SECCOMP_MODE_OFF.to_string()),
+        _ => anyhow::bail!(
+            "invalid worker.seccomp_mode {mode:?}: expected \"enforce\" or \"off\""
         ),
     }
 }
@@ -3329,6 +3349,49 @@ async_c_cache_puts = false
         assert!(
             Config::load_with_env(None, &|k| {
                 (k == "SHARDC_WORKER_SANDBOX_MODE").then(|| "invalid".to_string())
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn worker_seccomp_mode_defaults_to_enforce_and_validates_env_and_toml() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert_eq!(default_cfg.worker.seccomp_mode, SECCOMP_MODE_ENFORCE);
+
+        assert_eq!(normalize_and_validate_seccomp_mode("").unwrap(), "enforce");
+        assert_eq!(normalize_and_validate_seccomp_mode("  ").unwrap(), "enforce");
+        assert_eq!(
+            normalize_and_validate_seccomp_mode(" ENFORCE ").unwrap(),
+            "enforce"
+        );
+        assert_eq!(normalize_and_validate_seccomp_mode("OFF").unwrap(), "off");
+        assert!(normalize_and_validate_seccomp_mode("permissive").is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(&cfg_path, "[worker]\nseccomp_mode = \" OFF \"\n").unwrap();
+        let toml_cfg = Config::load_with_env(Some(&cfg_path), &|_| None).unwrap();
+        assert_eq!(toml_cfg.worker.seccomp_mode, "off");
+
+        let env_cfg = Config::load_with_env(Some(&cfg_path), &|k| {
+            (k == "SHARDC_WORKER_SECCOMP_MODE").then(|| "  ENFORCE ".to_string())
+        })
+        .unwrap();
+        assert_eq!(env_cfg.worker.seccomp_mode, "enforce");
+
+        let env_empty_cfg = Config::load_with_env(Some(&cfg_path), &|k| {
+            (k == "SHARDC_WORKER_SECCOMP_MODE").then(|| "".to_string())
+        })
+        .unwrap();
+        assert_eq!(env_empty_cfg.worker.seccomp_mode, "enforce");
+
+        let bad_toml_path = dir.path().join("bad_seccomp.toml");
+        std::fs::write(&bad_toml_path, "[worker]\nseccomp_mode = \"audit\"\n").unwrap();
+        assert!(Config::load_with_env(Some(&bad_toml_path), &|_| None).is_err());
+        assert!(
+            Config::load_with_env(None, &|k| {
+                (k == "SHARDC_WORKER_SECCOMP_MODE").then(|| "permissive".to_string())
             })
             .is_err()
         );
