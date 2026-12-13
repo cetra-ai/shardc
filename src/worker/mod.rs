@@ -4,6 +4,7 @@ pub mod cgroup;
 pub mod clang;
 pub mod codegen_plugin;
 pub mod discovery_cache;
+pub mod erofs_store;
 pub mod executor;
 pub mod imds;
 pub mod lld_driver;
