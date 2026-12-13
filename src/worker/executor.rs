@@ -2476,6 +2476,8 @@ impl Executor for LocalProcessExecutor {
 
         let real_manifest_dir_mount =
             crate::action_key::requested_manifest_dir_mount_from_env(&ctx.normalized_env);
+        let real_out_dir_mount =
+            crate::action_key::requested_out_dir_mount_from_env(&ctx.normalized_env);
         let canonical_ws_rel_dir =
             crate::action_key::canonical_ws_rel_dir_from_env(&ctx.normalized_env);
         if real_manifest_dir_mount.is_some() && canonical_ws_rel_dir.is_some() {
@@ -2488,6 +2490,11 @@ impl Executor for LocalProcessExecutor {
             if real_manifest_dir_mount.is_some() {
                 return ExecutionOutcome::ExecutionError(
                     "real manifest dir mount requires linux-ns sandbox mode".to_string(),
+                );
+            }
+            if real_out_dir_mount.is_some() {
+                return ExecutionOutcome::ExecutionError(
+                    "real out dir mount requires linux-ns sandbox mode".to_string(),
                 );
             }
             if let Some(ws_rel) = canonical_ws_rel_dir {
@@ -2800,6 +2807,7 @@ impl Executor for LocalProcessExecutor {
                     in_sandbox_args: &spawn_args,
                     max_job_fsize_bytes,
                     real_manifest_dir_mount,
+                    real_out_dir_mount,
                     canonical_ws_rel_dir,
                     cpu_slots: current_held_slots,
                     cgroup_cpu,
@@ -8689,6 +8697,57 @@ rust-lld: error: unable to find library -l\"quoted\n\
             ExecutionOutcome::ExecutionError(msg) => {
                 assert!(
                     msg.contains("real manifest dir mount requires linux-ns sandbox mode"),
+                    "unexpected error message: {msg}"
+                );
+            }
+            other => panic!("expected ExecutionError, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn non_ns_executor_rejects_real_out_dir_mount() {
+        let dir = TempDir::new().unwrap();
+        let mgr = SandboxManager::new(
+            dir.path().join("cas"),
+            dir.path().join("work"),
+            10 * 1024 * 1024,
+            true,
+        )
+        .unwrap();
+        let sb = mgr.materialize("non_ns_out_mount_reject", &[]).unwrap();
+        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let outcome = LocalProcessExecutor::new()
+            .execute(
+                ExecutionContext {
+                    job_id: "non_ns_out_mount_reject".to_string(),
+                    rustc_bin: PathBuf::from("/usr/bin/false"),
+                    sandbox: sb,
+                    normalized_args: Vec::new(),
+                    normalized_env: vec![EnvVar {
+                        key: "OUT_DIR".to_string(),
+                        value: "/scratch/target/debug/build/foo/out".to_string(),
+                    }],
+                    timeout: Duration::from_secs(5),
+                    jobserver_fifo: None,
+                    pipelined_tx: None,
+                    shard_execution: None,
+                    link_mode: LinkMode::None,
+                    worker_glibc: None,
+                    sysroot_lld: None,
+                    bitcode_shard: None,
+                    parallel_frontend_threads: 0,
+                    cpu_slots: 1,
+                    slot_control_tx: None,
+                    rustdoc_test: None,
+                },
+                cancel_rx,
+                Arc::new(MockUploader::default()),
+            )
+            .await;
+        match outcome {
+            ExecutionOutcome::ExecutionError(msg) => {
+                assert!(
+                    msg.contains("real out dir mount requires linux-ns sandbox mode"),
                     "unexpected error message: {msg}"
                 );
             }

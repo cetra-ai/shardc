@@ -62,14 +62,22 @@ pub struct PathLeakNeedles {
     pub out_needles: Vec<Vec<u8>>,
 }
 
+fn canonical_needle(suffix: &[u8]) -> Vec<u8> {
+    let prefix = crate::proto::CANONICAL_PREFIX.as_bytes();
+    let mut out = Vec::with_capacity(prefix.len() + suffix.len());
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(suffix);
+    out
+}
+
 impl PathLeakNeedles {
     /// Needles for `linux-ns` (`bwrap`) workers:
     /// `src_needles = ["/__shardc__/src", "/__shardc__/ws"]`,
     /// `out_needles = ["/__shardc__/out"]`.
     pub fn canonical_bwrap() -> Self {
         Self {
-            src_needles: vec![b"/__shardc__/src".to_vec(), b"/__shardc__/ws".to_vec()],
-            out_needles: vec![b"/__shardc__/out".to_vec()],
+            src_needles: vec![canonical_needle(b"/src"), canonical_needle(b"/ws")],
+            out_needles: vec![canonical_needle(b"/out")],
         }
     }
 
@@ -1728,5 +1736,15 @@ mod tests {
                 embeds_out: false,
             }
         );
+    }
+
+    #[test]
+    fn canonical_bwrap_needles_match_expected_bytes() {
+        let needles = PathLeakNeedles::canonical_bwrap();
+        assert_eq!(
+            needles.src_needles,
+            vec![b"/__shardc__/src".to_vec(), b"/__shardc__/ws".to_vec()]
+        );
+        assert_eq!(needles.out_needles, vec![b"/__shardc__/out".to_vec()]);
     }
 }

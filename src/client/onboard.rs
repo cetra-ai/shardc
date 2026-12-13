@@ -2860,6 +2860,7 @@ k = 1";
             supports_tree_bundles: tree_bundles,
             supports_native_linking: true,
             supports_manifest_dir_mount: true,
+            supports_out_dir_mount: true,
             supports_workspace_layout: true,
             clang: if clang_targets.is_empty() {
                 None
@@ -3012,6 +3013,7 @@ k = 1";
                 supports_tree_bundles: true,
                 supports_native_linking: true,
                 supports_manifest_dir_mount: true,
+            supports_out_dir_mount: true,
                 supports_workspace_layout: true,
                 clang: None,
                 supports_darwin_dsymutil: false,

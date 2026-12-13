@@ -1257,6 +1257,7 @@ mod tests {
             supports_tree_bundles,
             supports_native_linking,
             supports_manifest_dir_mount: false,
+            supports_out_dir_mount: false,
             supports_workspace_layout: false,
             clang: None,
             supports_darwin_dsymutil: false,

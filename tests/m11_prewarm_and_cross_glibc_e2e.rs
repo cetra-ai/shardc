@@ -402,6 +402,7 @@ async fn register_mock_worker(
             tenant_pool: "default".to_string(),
             sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
             supports_manifest_dir_mount: false,
+            supports_out_dir_mount: false,
             supports_workspace_layout: false,
             clang: None,
             supports_darwin_dsymutil: false,

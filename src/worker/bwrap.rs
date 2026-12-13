@@ -37,6 +37,7 @@ pub struct BwrapMountSpec<'a> {
     pub in_sandbox_args: &'a [String],
     pub max_job_fsize_bytes: u64,
     pub real_manifest_dir_mount: Option<&'a str>,
+    pub real_out_dir_mount: Option<&'a str>,
     /// Optional workspace-relative subdirectory (`""` for `/__shardc__/ws`,
     /// or `"crates/foo"` for `/__shardc__/ws/crates/foo`). When `Some(rel)`,
     /// bwrap mounts `<job_dir>/src` RO at `/__shardc__/ws[/<rel>]` (in addition
@@ -1281,6 +1282,24 @@ mod imp {
             args.push(OsString::from("--ro-bind"));
             args.push(spec.job_dir.join("src").into_os_string());
             args.push(OsString::from(mount_path_str));
+            mounted_ro.push(PathBuf::from(mount_path_str));
+        }
+
+        if let Some(out_mount_str) = spec.real_out_dir_mount {
+            crate::coordinator::validate::validate_real_manifest_dir_mount_path(out_mount_str)
+                .map_err(|e| anyhow::anyhow!("invalid real_out_dir_mount: {e}"))?;
+            let out_mount_path = Path::new(out_mount_str);
+            if let Some(conflict) = path_overlaps_any(out_mount_path, &mounted_ro) {
+                anyhow::bail!(
+                    "real out dir mount {} overlaps mount {}",
+                    out_mount_path.display(),
+                    conflict.display()
+                );
+            }
+            args.push(OsString::from("--ro-bind"));
+            args.push(spec.job_dir.join("out").into_os_string());
+            args.push(OsString::from(out_mount_str));
+            mounted_ro.push(PathBuf::from(out_mount_str));
         }
 
         args.push(OsString::from("--chdir"));
@@ -2350,6 +2369,7 @@ exit 0
                 in_sandbox_args: &args,
                 max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
                 real_manifest_dir_mount: mount,
+                real_out_dir_mount: None,
                 canonical_ws_rel_dir: None,
                 cpu_slots: 1,
                 cgroup_cpu: &CgroupCpuController::Disabled,
@@ -2630,6 +2650,7 @@ fn main() {
                 in_sandbox_args: &args,
                 max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
                 real_manifest_dir_mount: None,
+                real_out_dir_mount: None,
                 canonical_ws_rel_dir: ws_rel,
                 cpu_slots: 1,
                 cgroup_cpu: &CgroupCpuController::Disabled,
@@ -2953,6 +2974,7 @@ fn main() {{
                 in_sandbox_args: &args,
                 max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
                 real_manifest_dir_mount: None,
+                real_out_dir_mount: None,
                 canonical_ws_rel_dir: None,
                 cpu_slots: 1,
                 cgroup_cpu,
@@ -3009,6 +3031,7 @@ fn main() {{
             in_sandbox_args: &args,
             max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
             real_manifest_dir_mount: None,
+            real_out_dir_mount: None,
             canonical_ws_rel_dir: None,
             cpu_slots: 1,
             cgroup_cpu: &CgroupCpuController::Disabled,
@@ -3098,6 +3121,7 @@ fn main() {{
             in_sandbox_args: &args,
             max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
             real_manifest_dir_mount: None,
+            real_out_dir_mount: None,
             canonical_ws_rel_dir: None,
             cpu_slots: 1,
             cgroup_cpu: &CgroupCpuController::Disabled,
@@ -3186,6 +3210,7 @@ fn main() {{
             in_sandbox_args: &args,
             max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
             real_manifest_dir_mount: None,
+            real_out_dir_mount: None,
             canonical_ws_rel_dir: None,
             cpu_slots: 1,
             cgroup_cpu: &CgroupCpuController::Disabled,
@@ -3253,6 +3278,7 @@ fn main() {{
             in_sandbox_args: &args,
             max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
             real_manifest_dir_mount: None,
+            real_out_dir_mount: None,
             canonical_ws_rel_dir: None,
             cpu_slots: 1,
             cgroup_cpu: &CgroupCpuController::Disabled,
@@ -3289,5 +3315,216 @@ fn main() {{
                 .any(|w| w == ["--bind", cap_dir_str.as_str(), "/__shardc__/capture"]),
             "expected --bind <cap_dir> /__shardc__/capture in {argv:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn bwrap_real_out_dir_mount_compiles_env_and_include_str_and_rejects_manifest_overlap() {
+        let bwrap_bin = probe_bwrap_sandbox(None)
+            .expect("probe_bwrap_sandbox(None) must succeed on Linux with bwrap installed");
+        let tc = discover_toolchains()
+            .into_iter()
+            .next()
+            .expect("at least one local rustc toolchain required");
+
+        let dir = TempDir::new().unwrap();
+        let mgr = SandboxManager::new(
+            dir.path().join("cas"),
+            dir.path().join("work"),
+            10 * 1024 * 1024,
+            true,
+        )
+        .unwrap();
+        let executor = LocalProcessExecutor::with_sandbox_mode(WorkerSandboxMode::LinuxNs {
+            bwrap_bin: bwrap_bin.clone(),
+            max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+            helper_exe: None,
+            cgroup_cpu: CgroupCpuController::Disabled,
+            seccomp_mode: crate::worker::seccomp::SeccompMode::Enforce,
+        });
+
+        let lib_src = br#"pub const OUT: &str = env!("OUT_DIR");
+pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
+"#;
+        let gen_bytes = b"generated_out_payload\n";
+        let lib_digest = mgr
+            .cas
+            .put_bytes(None, false, lib_src, Duration::from_secs(30))
+            .unwrap();
+        let gen_digest = mgr
+            .cas
+            .put_bytes(None, false, gen_bytes, Duration::from_secs(30))
+            .unwrap();
+
+        let real_out_path = "/tmp/shardc-fake-target/debug/build/demo-123/out";
+        let sb = mgr
+            .materialize(
+                "bwrap_out_mount_0",
+                &[
+                    InputFile {
+                        canonical_path: "src/lib.rs".to_string(),
+                        kind: InputKind::Regular as i32,
+                        is_executable: false,
+                        digest: lib_digest,
+                        symlink_target: String::new(),
+                    },
+                    InputFile {
+                        canonical_path: "out/gen.txt".to_string(),
+                        kind: InputKind::Regular as i32,
+                        is_executable: false,
+                        digest: gen_digest,
+                        symlink_target: String::new(),
+                    },
+                ],
+            )
+            .unwrap();
+
+        let uploader = Arc::new(MockUploader::default());
+        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let outcome = executor
+            .execute(
+                ExecutionContext {
+                    job_id: "bwrap_out_mount_0".to_string(),
+                    rustc_bin: tc.rustc_bin.clone(),
+                    sandbox: sb,
+                    normalized_args: vec![
+                        "--crate-name".to_string(),
+                        "out_mount_demo".to_string(),
+                        "--crate-type".to_string(),
+                        "rlib".to_string(),
+                        "--emit=dep-info,link".to_string(),
+                        "--out-dir".to_string(),
+                        format!("{CANONICAL_PREFIX}/emit"),
+                        format!("{CANONICAL_PREFIX}/src/lib.rs"),
+                    ],
+                    normalized_env: vec![crate::proto::EnvVar {
+                        key: "OUT_DIR".to_string(),
+                        value: real_out_path.to_string(),
+                    }],
+                    timeout: Duration::from_secs(30),
+                    jobserver_fifo: None,
+                    pipelined_tx: None,
+                    shard_execution: None,
+                    link_mode: LinkMode::None,
+                    worker_glibc: None,
+                    sysroot_lld: None,
+                    bitcode_shard: None,
+                    parallel_frontend_threads: 0,
+                    cpu_slots: 1,
+                    slot_control_tx: None,
+                    rustdoc_test: None,
+                },
+                cancel_rx,
+                uploader.clone(),
+            )
+            .await;
+
+        let (res, inline_outputs) = match outcome {
+            ExecutionOutcome::Completed {
+                result,
+                inline_outputs,
+            } => (result, inline_outputs),
+            other => panic!("expected Completed for {real_out_path}, got {other:?}"),
+        };
+        assert_eq!(
+            res.exit_code,
+            0,
+            "bwrap rustc failed for {real_out_path}: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        let d_out = res
+            .outputs
+            .iter()
+            .find(|o| o.rel_path.ends_with(".d"))
+            .expect("expected .d output");
+        let d_bytes = inline_outputs
+            .iter()
+            .find(|b| b.digest == d_out.digest)
+            .map(|b| {
+                crate::cas::decode_inline_blob(
+                    b.clone(),
+                    crate::proto::MAX_INLINE_OUTPUT_TOTAL_BYTES,
+                )
+                .unwrap()
+                .1
+            })
+            .or_else(|| uploader.blobs.lock().unwrap().get(&d_out.digest).cloned())
+            .expect(".d bytes");
+        let d_text = String::from_utf8(d_bytes).unwrap();
+        assert!(
+            d_text.contains(&format!("# env-dep:OUT_DIR={real_out_path}")),
+            "missing env-dep for {real_out_path} in .d: {d_text}"
+        );
+        assert!(
+            d_text.contains(&format!("{real_out_path}/gen.txt")),
+            "missing include_str path {real_out_path}/gen.txt in .d: {d_text}"
+        );
+
+        // Verify build_bwrap_rustc_command rejects overlapping real_manifest_dir_mount + real_out_dir_mount
+        // and accepts disjoint ones.
+        let fake_tc = dir.path().join("fake-tc");
+        let rustc_sysroot = fake_tc.join("sysroot");
+        let rustc_bin_dir = fake_tc.join("bin");
+        let rustc_bin = rustc_bin_dir.join("rustc");
+        std::fs::create_dir_all(&rustc_sysroot).unwrap();
+        std::fs::create_dir_all(&rustc_bin_dir).unwrap();
+        std::fs::write(&rustc_bin, b"#!/bin/sh\n").unwrap();
+        let job_dir = dir.path().join("job");
+        let ctl_dir = dir.path().join("ctl");
+        let args: Vec<String> = Vec::new();
+        let env: Vec<(String, String)> = Vec::new();
+
+        let build_with_both = |manifest: Option<&str>, out: Option<&str>| {
+            let spec = BwrapMountSpec {
+                bwrap_bin: &bwrap_bin,
+                job_dir: &job_dir,
+                ctl_dir: &ctl_dir,
+                rustc_bin: &rustc_bin,
+                rustc_sysroot: &rustc_sysroot,
+                lld_driver_host_exe: None,
+                lld_bin_host: None,
+                dsymutil_bin_host: None,
+                bc_objs_host_dir: None,
+                bc_lld_sock_host_path: None,
+                lld_boost_sock_host_path: None,
+                mount_emit_dir: true,
+                doctest_capture_host_exe: None,
+                doctest_capture_host_dir: None,
+                env_vars: &env,
+                jobserver_fifo_in_sandbox: None,
+                in_sandbox_cwd: "/__shardc__/src",
+                in_sandbox_args: &args,
+                max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+                real_manifest_dir_mount: manifest,
+                real_out_dir_mount: out,
+                canonical_ws_rel_dir: None,
+                cpu_slots: 1,
+                cgroup_cpu: &CgroupCpuController::Disabled,
+                seccomp_mode: crate::worker::seccomp::SeccompMode::Enforce,
+            };
+            build_bwrap_rustc_command(&spec)
+        };
+
+        let overlap_err = build_with_both(
+            Some("/tmp/ws/crate"),
+            Some("/tmp/ws/crate/target/debug/build/foo/out"),
+        )
+        .unwrap_err();
+        assert!(
+            overlap_err.to_string().contains("real out dir mount")
+                && overlap_err.to_string().contains("overlaps mount"),
+            "unexpected overlap error: {overlap_err:#}"
+        );
+
+        let reserved_err = build_with_both(None, Some("/etc/out")).unwrap_err();
+        assert!(
+            reserved_err.to_string().contains("invalid real_out_dir_mount"),
+            "unexpected reserved error: {reserved_err:#}"
+        );
+
+        assert!(build_with_both(
+            Some("/tmp/ws/crate"),
+            Some("/tmp/scratch-target/debug/build/foo/out"),
+        )
+        .is_ok());
     }
 }
