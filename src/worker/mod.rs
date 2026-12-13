@@ -7,6 +7,8 @@ pub mod discovery_cache;
 pub mod doctest_capture;
 pub mod erofs_store;
 pub mod executor;
+pub mod guest_client;
+pub mod guest_verify;
 pub mod imds;
 pub mod lld_driver;
 pub mod runner;

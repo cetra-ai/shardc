@@ -24,6 +24,11 @@ pub const PRO_MAX_CONCURRENT_JOBS: u32 = 128;
 pub const PRO_MAX_PRIVATE_CAS_BYTES: u64 = 100 * 1024 * 1024 * 1024;
 pub const PRO_MAX_SESSION_PIN_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
+pub const SCALE_FAIR_SHARE_WEIGHT: u32 = 16;
+pub const SCALE_MAX_CONCURRENT_JOBS: u32 = 512;
+pub const SCALE_MAX_PRIVATE_CAS_BYTES: u64 = 500 * 1024 * 1024 * 1024;
+pub const SCALE_MAX_SESSION_PIN_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
 pub const LAST_USED_DEBOUNCE_SECS: u64 = 60;
 
 const MAX_TENANT_ID_BYTES: usize = 64;
@@ -143,6 +148,18 @@ impl TenantQuotas {
             max_concurrent_jobs: PRO_MAX_CONCURRENT_JOBS,
             max_private_cas_bytes: PRO_MAX_PRIVATE_CAS_BYTES,
             max_session_pin_bytes: PRO_MAX_SESSION_PIN_BYTES,
+            max_active_compile_ms: None,
+            trial_expires_at_unix_secs: None,
+        }
+    }
+
+    /// Returns the default Scale plan quotas.
+    pub const fn scale() -> Self {
+        Self {
+            fair_share_weight: SCALE_FAIR_SHARE_WEIGHT,
+            max_concurrent_jobs: SCALE_MAX_CONCURRENT_JOBS,
+            max_private_cas_bytes: SCALE_MAX_PRIVATE_CAS_BYTES,
+            max_session_pin_bytes: SCALE_MAX_SESSION_PIN_BYTES,
             max_active_compile_ms: None,
             trial_expires_at_unix_secs: None,
         }
@@ -3017,5 +3034,21 @@ mod tests {
                 "expected {invalid:?} to be invalid"
             );
         }
+    }
+
+    #[test]
+    fn tenant_quotas_scale_defaults_and_validate() {
+        let q = TenantQuotas::scale();
+        assert_eq!(q.fair_share_weight, 16);
+        assert_eq!(q.max_concurrent_jobs, 512);
+        assert_eq!(q.max_private_cas_bytes, 500 * 1024 * 1024 * 1024);
+        assert_eq!(q.max_session_pin_bytes, 16 * 1024 * 1024 * 1024);
+        assert_eq!(q.max_active_compile_ms, None);
+        assert_eq!(q.trial_expires_at_unix_secs, None);
+        assert!(q.validate().is_ok());
+
+        let proto = q.to_proto();
+        let roundtrip = TenantQuotas::from_proto(&proto).unwrap();
+        assert_eq!(roundtrip, q);
     }
 }

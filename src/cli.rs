@@ -23,6 +23,12 @@ pub enum Invocation {
     InternalBitcodeCompile {
         args: Vec<String>,
     },
+    GuestInit {
+        args: Vec<String>,
+    },
+    InternalGuestWorker {
+        args: Vec<String>,
+    },
     CcWrapper {
         is_cxx: bool,
         args: Vec<String>,
@@ -525,6 +531,11 @@ pub fn parse_invocation(
             args: raw_args[1..].to_vec(),
         });
     }
+    if argv0_name == Some(crate::guest::GUEST_INIT_BIN_NAME) {
+        return Ok(Invocation::GuestInit {
+            args: raw_args[1..].to_vec(),
+        });
+    }
     if argv0_name == Some("shardc-cc") {
         return Ok(Invocation::CcWrapper {
             is_cxx: false,
@@ -547,6 +558,18 @@ pub fn parse_invocation(
         == Some(crate::worker::bitcode::INTERNAL_BITCODE_COMPILE_SUBCOMMAND)
     {
         return Ok(Invocation::InternalBitcodeCompile {
+            args: raw_args[2..].to_vec(),
+        });
+    }
+    if raw_args.get(1).map(String::as_str) == Some(crate::guest::INTERNAL_GUEST_INIT_SUBCOMMAND) {
+        return Ok(Invocation::GuestInit {
+            args: raw_args[2..].to_vec(),
+        });
+    }
+    if raw_args.get(1).map(String::as_str)
+        == Some(crate::guest::INTERNAL_GUEST_WORKER_SUBCOMMAND)
+    {
+        return Ok(Invocation::InternalGuestWorker {
             args: raw_args[2..].to_vec(),
         });
     }
@@ -605,6 +628,8 @@ mod tests {
             | Invocation::LldDriver { .. }
             | Invocation::DoctestCapture { .. }
             | Invocation::InternalBitcodeCompile { .. }
+            | Invocation::GuestInit { .. }
+            | Invocation::InternalGuestWorker { .. }
             | Invocation::CcWrapper { .. }
             | Invocation::CargoShim { .. } => {
                 panic!("expected wrapper invocation")
@@ -626,6 +651,8 @@ mod tests {
             | Invocation::LldDriver { .. }
             | Invocation::DoctestCapture { .. }
             | Invocation::InternalBitcodeCompile { .. }
+            | Invocation::GuestInit { .. }
+            | Invocation::InternalGuestWorker { .. }
             | Invocation::CcWrapper { .. }
             | Invocation::CargoShim { .. } => {
                 panic!("expected wrapper invocation")
@@ -659,6 +686,8 @@ mod tests {
             | Invocation::LldDriver { .. }
             | Invocation::DoctestCapture { .. }
             | Invocation::InternalBitcodeCompile { .. }
+            | Invocation::GuestInit { .. }
+            | Invocation::InternalGuestWorker { .. }
             | Invocation::CcWrapper { .. }
             | Invocation::CargoShim { .. } => {
                 panic!("expected wrapper invocation")
@@ -703,6 +732,8 @@ mod tests {
             | Invocation::LldDriver { .. }
             | Invocation::DoctestCapture { .. }
             | Invocation::InternalBitcodeCompile { .. }
+            | Invocation::GuestInit { .. }
+            | Invocation::InternalGuestWorker { .. }
             | Invocation::CcWrapper { .. }
             | Invocation::CargoShim { .. } => {
                 panic!("expected Command invocation")
@@ -724,6 +755,8 @@ mod tests {
             | Invocation::LldDriver { .. }
             | Invocation::DoctestCapture { .. }
             | Invocation::InternalBitcodeCompile { .. }
+            | Invocation::GuestInit { .. }
+            | Invocation::InternalGuestWorker { .. }
             | Invocation::CcWrapper { .. }
             | Invocation::CargoShim { .. } => panic!("expected Command"),
         }
@@ -740,6 +773,8 @@ mod tests {
             | Invocation::LldDriver { .. }
             | Invocation::DoctestCapture { .. }
             | Invocation::InternalBitcodeCompile { .. }
+            | Invocation::GuestInit { .. }
+            | Invocation::InternalGuestWorker { .. }
             | Invocation::CcWrapper { .. }
             | Invocation::CargoShim { .. } => panic!("expected Command"),
         }
@@ -758,6 +793,8 @@ mod tests {
             | Invocation::LldDriver { .. }
             | Invocation::DoctestCapture { .. }
             | Invocation::InternalBitcodeCompile { .. }
+            | Invocation::GuestInit { .. }
+            | Invocation::InternalGuestWorker { .. }
             | Invocation::CcWrapper { .. }
             | Invocation::CargoShim { .. } => {
                 panic!("expected wrapper invocation")
@@ -795,6 +832,8 @@ mod tests {
             | Invocation::LldDriver { .. }
             | Invocation::DoctestCapture { .. }
             | Invocation::InternalBitcodeCompile { .. }
+            | Invocation::GuestInit { .. }
+            | Invocation::InternalGuestWorker { .. }
             | Invocation::CcWrapper { .. }
             | Invocation::CargoShim { .. } => panic!("expected Command"),
         }
@@ -885,6 +924,8 @@ mod tests {
             | Invocation::LldDriver { .. }
             | Invocation::DoctestCapture { .. }
             | Invocation::InternalBitcodeCompile { .. }
+            | Invocation::GuestInit { .. }
+            | Invocation::InternalGuestWorker { .. }
             | Invocation::CcWrapper { .. }
             | Invocation::CargoShim { .. } => panic!("expected Command"),
         }
@@ -912,6 +953,8 @@ mod tests {
             | Invocation::LldDriver { .. }
             | Invocation::DoctestCapture { .. }
             | Invocation::InternalBitcodeCompile { .. }
+            | Invocation::GuestInit { .. }
+            | Invocation::InternalGuestWorker { .. }
             | Invocation::CcWrapper { .. }
             | Invocation::CargoShim { .. } => panic!("expected Command"),
         }
@@ -2569,6 +2612,56 @@ mod tests {
                 other => panic!("expected Command::Worker, got {other:?}"),
             },
             other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_guest_init_and_internal_guest_worker_invocations() {
+        let inv_bin = parse_invocation(
+            &args(&["/usr/local/bin/shardc-guest-init", "--no-sys-setup"]),
+            false,
+        )
+        .unwrap();
+        match inv_bin {
+            Invocation::GuestInit { args } => {
+                assert_eq!(args, vec!["--no-sys-setup"]);
+            }
+            other => panic!("expected Invocation::GuestInit, got {other:?}"),
+        }
+
+        for wrapper_mode in [false, true] {
+            let inv_init = parse_invocation(
+                &args(&["shardc", "__internal-guest-init", "--sandbox-mode", "none"]),
+                wrapper_mode,
+            )
+            .unwrap();
+            match inv_init {
+                Invocation::GuestInit { args } => {
+                    assert_eq!(args, vec!["--sandbox-mode", "none"]);
+                }
+                other => panic!(
+                    "expected Invocation::GuestInit (wrapper_mode={wrapper_mode}), got {other:?}"
+                ),
+            }
+
+            let inv_worker = parse_invocation(
+                &args(&[
+                    "shardc",
+                    "__internal-guest-worker",
+                    "--listen-uds",
+                    "/tmp/worker.sock",
+                ]),
+                wrapper_mode,
+            )
+            .unwrap();
+            match inv_worker {
+                Invocation::InternalGuestWorker { args } => {
+                    assert_eq!(args, vec!["--listen-uds", "/tmp/worker.sock"]);
+                }
+                other => panic!(
+                    "expected Invocation::InternalGuestWorker (wrapper_mode={wrapper_mode}), got {other:?}"
+                ),
+            }
         }
     }
 }

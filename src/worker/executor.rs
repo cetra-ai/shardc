@@ -25,8 +25,8 @@ use crate::worker::safe_fs;
 use crate::worker::sandbox::MaterializedSandbox;
 
 const RSP_ARG_THRESHOLD_BYTES: usize = 128 * 1024;
-const MAX_MISSING_NATIVE_LIBS: usize = 64;
-const MAX_MISSING_NATIVE_LIB_NAME_BYTES: usize = 128;
+pub(crate) const MAX_MISSING_NATIVE_LIBS: usize = 64;
+pub(crate) const MAX_MISSING_NATIVE_LIB_NAME_BYTES: usize = 128;
 const MAX_DEPFILE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PIPELINED_RMETA_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PIPELINED_METADATA_EVENTS: usize = 32;
@@ -489,7 +489,7 @@ fn collect_diagnostic_texts_from_json(val: &serde_json::Value, out: &mut Vec<Str
     }
 }
 
-fn is_valid_missing_native_lib_component(name: &str) -> bool {
+pub(crate) fn is_valid_missing_native_lib_component(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_MISSING_NATIVE_LIB_NAME_BYTES
         && name != "."
@@ -2155,7 +2155,7 @@ fn should_filter_worker_env_key(key: &str, is_rustdoc_test: bool) -> bool {
 }
 
 #[allow(clippy::result_large_err)]
-fn inspect_opened_elf(
+pub(crate) fn inspect_opened_elf(
     file: &std::fs::File,
     rel_path: &str,
     full_path: &Path,
