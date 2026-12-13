@@ -1110,6 +1110,13 @@ async fn scan_dirs_for_stubs_non_recursive(dirs: &[PathBuf]) -> Vec<HydrateTarge
                 .collect();
             paths.sort();
             for path in paths {
+                if path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(crate::stub::is_rcgu_object_output)
+                {
+                    continue;
+                }
                 if let Ok(Some(stub)) = read_stub_file(&path) {
                     found.push(HydrateTarget {
                         path: lexical_normalize(&path),
@@ -3151,6 +3158,47 @@ pub fn cleanup_stale_stubs(
         }
     }
 
+    let mut rcgu_prefixes: BTreeSet<(PathBuf, String)> = BTreeSet::new();
+    for entry in &to_delete {
+        if matches!(
+            entry.extension().and_then(|e| e.to_str()),
+            Some("rlib" | "rmeta" | "dylib")
+        ) && let Some(stem) = entry.file_stem().and_then(|s| s.to_str())
+            && let Some(stem_no_lib) = stem.strip_prefix("lib")
+            && !stem_no_lib.is_empty()
+            && let Some(parent_dir) = entry.parent()
+        {
+            rcgu_prefixes.insert((parent_dir.to_path_buf(), format!("{stem_no_lib}.")));
+        }
+    }
+
+    for (parent_dir, prefix) in rcgu_prefixes {
+        let read_target = if parent_dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent_dir.as_path()
+        };
+        let Ok(entries) = std::fs::read_dir(read_target) else {
+            continue;
+        };
+        for dir_entry in entries.filter_map(Result::ok) {
+            let file_name = dir_entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            if name.starts_with(&prefix) && crate::stub::is_rcgu_object_output(name) {
+                let entry_path = if parent_dir.as_os_str().is_empty() {
+                    PathBuf::from(name)
+                } else {
+                    dir_entry.path()
+                };
+                if let Ok(Some(_)) = read_stub_file(&entry_path) {
+                    to_delete.push(entry_path);
+                }
+            }
+        }
+    }
+
     to_delete.sort();
     to_delete.dedup();
 
@@ -4529,6 +4577,63 @@ mod tests {
         let compat_diag = format_missing_stubs_error(&missing);
         assert!(compat_diag.contains("missing CAS stub"));
         assert!(!compat_diag.contains("removed "));
+    }
+
+    #[tokio::test]
+    async fn scan_dirs_for_stubs_non_recursive_skips_rcgu_o_stubs() {
+        let dir = tempfile::tempdir().unwrap();
+        let deps = dir.path().join("deps");
+        fs::create_dir_all(&deps).unwrap();
+
+        let rlib = deps.join("libfoo-abc.rlib");
+        let rmeta = deps.join("libfoo-abc.rmeta");
+        let rcgu = deps.join("foo-abc.cgu0.rcgu.o");
+        write_stub_with_mtime(&rlib, b"foo-rlib-bytes", false, None);
+        write_stub_with_mtime(&rmeta, b"foo-rmeta-bytes", false, None);
+        write_stub_with_mtime(&rcgu, b"foo-rcgu-o-bytes", false, None);
+
+        let scanned = scan_dirs_for_stubs_non_recursive(std::slice::from_ref(&deps)).await;
+        let paths: Vec<PathBuf> = scanned.into_iter().map(|t| t.path).collect();
+        assert_eq!(paths, vec![rlib, rmeta]);
+    }
+
+    #[test]
+    fn cleanup_stale_stubs_removes_sibling_rcgu_o_stubs_but_preserves_other_crates() {
+        let dir = tempfile::tempdir().unwrap();
+        let deps = dir.path().join("deps");
+        fs::create_dir_all(&deps).unwrap();
+        let dag = DagStore::new(dir.path().join("dag"));
+
+        let foo_rlib = deps.join("libfoo-abc.rlib");
+        let foo_rmeta = deps.join("libfoo-abc.rmeta");
+        let foo_cgu0 = deps.join("foo-abc.cgu0.rcgu.o");
+        let foo_cgu1 = deps.join("foo-abc.cgu1.rcgu.o");
+        let foo_cgu2_real = deps.join("foo-abc.cgu2.rcgu.o");
+        let bar_cgu0 = deps.join("bar-def.cgu0.rcgu.o");
+
+        let foo_rlib_stub = write_stub_with_mtime(&foo_rlib, b"foo-rlib-v1", false, None);
+        let _foo_rmeta_stub = write_stub_with_mtime(&foo_rmeta, b"foo-rmeta-v1", false, None);
+        let _foo_cgu0_stub = write_stub_with_mtime(&foo_cgu0, b"foo-cgu0-v1", false, None);
+        let _foo_cgu1_stub = write_stub_with_mtime(&foo_cgu1, b"foo-cgu1-v1", false, None);
+        write_real_file(&foo_cgu2_real, b"real-non-stub-cgu2-object-bytes");
+        let _bar_cgu0_stub = write_stub_with_mtime(&bar_cgu0, b"bar-cgu0-v1", false, None);
+
+        let report = cleanup_stale_stubs(&[(foo_rlib_stub.digest, foo_rlib.clone())], &dag);
+        let mut expected_deleted = vec![
+            foo_cgu0.clone(),
+            foo_cgu1.clone(),
+            foo_rlib.clone(),
+            foo_rmeta.clone(),
+        ];
+        expected_deleted.sort();
+        assert_eq!(report.deleted_paths, expected_deleted);
+
+        assert!(!foo_rlib.exists());
+        assert!(!foo_rmeta.exists());
+        assert!(!foo_cgu0.exists());
+        assert!(!foo_cgu1.exists());
+        assert!(foo_cgu2_real.exists());
+        assert!(read_stub_file(&bar_cgu0).unwrap().is_some());
     }
 
     #[test]

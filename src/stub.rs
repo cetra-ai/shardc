@@ -65,14 +65,25 @@ pub struct StubMetadata {
     pub linked_glibc: Option<(u32, u32)>,
 }
 
+/// Returns `true` when `rel_path`'s file name ends with `.rcgu.o` (split-debuginfo
+/// CGU object emitted alongside `.rlib` on Darwin `-C split-debuginfo=unpacked`).
+/// Generic `.o` files (e.g. `foo.o`) and bare `.rcgu.o` return `false`.
+pub fn is_rcgu_object_output(rel_path: &str) -> bool {
+    Path::new(rel_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.len() > ".rcgu.o".len() && name.ends_with(".rcgu.o"))
+}
+
 /// Returns `true` when `rel_path` has a stub-eligible intermediate extension
-/// (`.rlib`, `.rmeta`, `.so`, `.dylib`). Never returns `true` for `.d` dep-info files,
-/// `.a` staticlibs, or extensionless binaries.
+/// (`.rlib`, `.rmeta`, `.so`, `.dylib`) or is a `*.rcgu.o` split-debuginfo CGU object.
+/// Never returns `true` for `.d` dep-info files, `.a` staticlibs, generic `.o` files,
+/// or extensionless binaries.
 pub fn is_stub_eligible_output(rel_path: &str) -> bool {
     matches!(
         Path::new(rel_path).extension().and_then(|e| e.to_str()),
         Some("rlib" | "rmeta" | "so" | "dylib")
-    )
+    ) || is_rcgu_object_output(rel_path)
 }
 
 fn normalized_parent(path: &Path) -> &Path {
@@ -520,11 +531,28 @@ mod tests {
         assert!(is_stub_eligible_output("deps/libfoo-1234.rmeta"));
         assert!(is_stub_eligible_output("deps/libmy_macro-1234.so"));
         assert!(is_stub_eligible_output("deps/libmy_macro-1234.dylib"));
+        assert!(is_stub_eligible_output(
+            "deps/foo-0123456789abcdef.cgu0.rcgu.o"
+        ));
 
         assert!(!is_stub_eligible_output("deps/foo.d"));
         assert!(!is_stub_eligible_output("deps/libfoo.a"));
         assert!(!is_stub_eligible_output("my_binary"));
         assert!(!is_stub_eligible_output("deps/foo.o"));
+        assert!(!is_stub_eligible_output(".rcgu.o"));
+        assert!(!is_stub_eligible_output("deps/.rcgu.o"));
+    }
+
+    #[test]
+    fn is_rcgu_object_output_rejects_generic_o_and_bare_suffix() {
+        assert!(is_rcgu_object_output("deps/foo-0123456789abcdef.cgu0.rcgu.o"));
+        assert!(is_rcgu_object_output("a.rcgu.o"));
+        assert!(!is_rcgu_object_output("deps/foo.o"));
+        assert!(!is_rcgu_object_output("foo.o"));
+        assert!(!is_rcgu_object_output(".rcgu.o"));
+        assert!(!is_rcgu_object_output("deps/.rcgu.o"));
+        assert!(!is_rcgu_object_output("deps/libfoo-1234.rlib"));
+        assert!(!is_rcgu_object_output(""));
     }
 
     #[test]
