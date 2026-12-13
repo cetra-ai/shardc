@@ -52,6 +52,26 @@ fn run() -> anyhow::Result<i32> {
         };
     }
 
+    if let Invocation::GuestInit { args } = invocation {
+        return match shardc::guest::run_guest_init_cli(&args) {
+            Ok(()) => Ok(0),
+            Err(err) => {
+                eprintln!("shardc-guest-init failed: {err:#}");
+                Ok(1)
+            }
+        };
+    }
+
+    if let Invocation::InternalGuestWorker { args } = invocation {
+        return match shardc::guest::run_internal_guest_worker_cli(&args) {
+            Ok(()) => Ok(0),
+            Err(err) => {
+                eprintln!("shardc __internal-guest-worker failed: {err:#}");
+                Ok(1)
+            }
+        };
+    }
+
     if let Invocation::CargoShim { ref args } = invocation {
         let decision = shardc::client::cargo_cmd::decide_cargo_shim_with_env(
             args,
@@ -115,6 +135,12 @@ fn run() -> anyhow::Result<i32> {
             unreachable!("handled synchronously before Tokio runtime")
         }
         Invocation::InternalBitcodeCompile { .. } => {
+            unreachable!("handled synchronously before Tokio runtime")
+        }
+        Invocation::GuestInit { .. } => {
+            unreachable!("handled synchronously before Tokio runtime")
+        }
+        Invocation::InternalGuestWorker { .. } => {
             unreachable!("handled synchronously before Tokio runtime")
         }
         Invocation::CargoShim { args } => {
