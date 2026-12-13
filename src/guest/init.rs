@@ -603,6 +603,14 @@ mod linux_ops {
             }
             fs::write("/proc/sys/vm/drop_caches", b"3\n")
                 .context("failed writing /proc/sys/vm/drop_caches")?;
+            // Coalesce fragmented buddy pages into 2 MiB (pageblock_order) blocks so
+            // Linux page_reporting / virtio_balloon can immediately reclaim host RSS
+            // via MADV_DONTNEED. Best-effort in case a kernel disables CONFIG_COMPACTION.
+            if let Err(err) = fs::write("/proc/sys/vm/compact_memory", b"1\n")
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::debug!(error = %err, "best-effort /proc/sys/vm/compact_memory failed");
+            }
             Ok(())
         }
 

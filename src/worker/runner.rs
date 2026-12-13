@@ -3340,30 +3340,54 @@ async fn run_worker_inner(
     let toolchains = Arc::new(RwLock::new(discovered));
     let toolchain_gen = Arc::new(AtomicU64::new(0));
     let discovered_clang = Arc::new(discovery.clang);
-    if let Some(ref clang) = *discovered_clang {
+    let dsymutil_bin = discovery.dsymutil_bin;
+    let llvm_ar_bin = discovery.llvm_ar_bin;
+    if let Some(ref kvm) = kvm_ctx {
+        if let Some(ref clang) = kvm.guest_caps.clang {
+            tracing::info!(
+                clang_version = %clang.clang_version,
+                targets = ?clang.supported_targets,
+                languages = ?clang.supported_languages,
+                "discovered guest remote clang toolchain (kvm-microvm)"
+            );
+        } else {
+            tracing::debug!(
+                "no LLVM 19+ clang toolchain in guest rootfs; remote C execution disabled"
+            );
+        }
         tracing::info!(
-            clang_bin = %clang.clang_bin.display(),
-            clang_version = %clang.info.clang_version,
-            targets = ?clang.info.supported_targets,
-            languages = ?clang.info.supported_languages,
-            "discovered remote clang toolchain"
+            supports_darwin_dsymutil = kvm.guest_caps.supports_darwin_dsymutil,
+            supports_darwin_llvm_ar = kvm.guest_caps.supports_darwin_llvm_ar,
+            "discovered guest darwin tools (kvm-microvm)"
         );
     } else {
-        tracing::debug!("no LLVM 19+ clang toolchain discovered; remote C execution disabled");
-    }
+        if let Some(ref clang) = *discovered_clang {
+            tracing::info!(
+                clang_bin = %clang.clang_bin.display(),
+                clang_version = %clang.info.clang_version,
+                targets = ?clang.info.supported_targets,
+                languages = ?clang.info.supported_languages,
+                "discovered remote clang toolchain"
+            );
+        } else {
+            tracing::debug!("no LLVM 19+ clang toolchain discovered; remote C execution disabled");
+        }
 
-    let dsymutil_bin = discovery.dsymutil_bin;
-    if let Some(ref bin) = dsymutil_bin {
-        tracing::info!(dsymutil_bin = %bin.display(), "discovered darwin dsymutil");
-    } else {
-        tracing::debug!("no darwin dsymutil discovered; Darwin packed debuginfo links will fall back");
-    }
+        if let Some(ref bin) = dsymutil_bin {
+            tracing::info!(dsymutil_bin = %bin.display(), "discovered darwin dsymutil");
+        } else {
+            tracing::debug!(
+                "no darwin dsymutil discovered; Darwin packed debuginfo links will fall back"
+            );
+        }
 
-    let llvm_ar_bin = discovery.llvm_ar_bin;
-    if let Some(ref bin) = llvm_ar_bin {
-        tracing::info!(llvm_ar_bin = %bin.display(), "discovered darwin llvm-ar");
-    } else {
-        tracing::debug!("no darwin llvm-ar discovered; Darwin .rlib bitcode sharding disabled");
+        if let Some(ref bin) = llvm_ar_bin {
+            tracing::info!(llvm_ar_bin = %bin.display(), "discovered darwin llvm-ar");
+        } else {
+            tracing::debug!(
+                "no darwin llvm-ar discovered; Darwin .rlib bitcode sharding disabled"
+            );
+        }
     }
 
     let base_score = tokio::task::spawn_blocking(measure_cpu_speed_score)
