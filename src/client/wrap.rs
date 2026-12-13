@@ -481,6 +481,183 @@ fn dag_context_from_classified(classified: &ClassifiedRemote) -> DagLocalContext
 }
 
 #[allow(clippy::too_many_arguments)]
+fn build_host_recipe_from_classified(
+    classified: &ClassifiedRemote,
+    toolchain: &ProbedToolchain,
+    target_triple: &str,
+    has_untracked_externs: bool,
+    cwd: &Path,
+    manifest_dir: Option<&Path>,
+    out_dir_env: Option<&Path>,
+    client_env: &HashMap<String, String>,
+    config: &Config,
+) -> Option<BuildRecipe> {
+    let shadow_recipes_enabled = !toolchain.host_triple.contains("linux")
+        || client_env.contains_key("SHARDC_ENABLE_SHADOW_RECIPES")
+        || std::env::var_os("SHARDC_ENABLE_SHADOW_RECIPES").is_some();
+    if target_triple != toolchain.host_triple
+        || classified.crate_time_kind == CrateTimeKind::Test
+        || !shadow_recipes_enabled
+    {
+        return None;
+    }
+
+    let direct_extern_crates: Vec<&str> = classified
+        .direct_externs
+        .iter()
+        .map(|e| e.crate_name.as_str())
+        .collect();
+    let env_res = collect_normalized_env_with_options(
+        client_env,
+        manifest_dir,
+        out_dir_env,
+        &config.client.forward_env,
+        &EnvDiscoveryOptions {
+            input_rs: Some(&classified.input_rs_abs),
+            direct_extern_crates: &direct_extern_crates,
+            learned_keys: &[],
+            auto_discovery: config.client.auto_env_discovery,
+            preserve_manifest_env_paths: false,
+            canonical_manifest_dir: None,
+            ..Default::default()
+        },
+    );
+    let normalized_env: Vec<(String, String)> = env_res
+        .env_vars
+        .into_iter()
+        .map(|ev| (ev.key, ev.value))
+        .collect();
+    let mut direct_externs = Vec::with_capacity(classified.direct_externs.len());
+    for ext in &classified.direct_externs {
+        let filename = ext.path.file_name().and_then(|n| n.to_str())?;
+        let info = crate::client::cache::inspect_dep_file_uncached(&ext.path).ok()?;
+        direct_externs.push(RecipeExtern {
+            arg_idx: ext.arg_idx,
+            attached_eq: ext.attached_eq,
+            prefix_with_eq: ext.prefix_with_eq.clone(),
+            filename: filename.to_string(),
+            digest: info.digest,
+            artifact_kind: ArtifactKind::from_path(&ext.path),
+        });
+    }
+    Some(BuildRecipe {
+        version: BUILD_RECIPE_VERSION,
+        crate_name: classified.crate_name.clone().unwrap_or_default(),
+        is_proc_macro: classified.is_proc_macro_crate,
+        host_triple: toolchain.host_triple.clone(),
+        target_triple: target_triple.to_string(),
+        rustc_release: toolchain.release.clone(),
+        rustc_commit_hash: toolchain.commit_hash.clone(),
+        rustc_commit_date: toolchain.commit_date.clone(),
+        llvm_version: toolchain.llvm_version.clone(),
+        normalized_args: classified.normalized_args.clone(),
+        input_rs_abs: classified.input_rs_abs.clone(),
+        input_rs_arg_idx: classified.input_rs_arg_idx,
+        input_rs_is_relative: classified.input_rs_is_relative,
+        manifest_dir: manifest_dir.map(Path::to_path_buf),
+        cwd: cwd.to_path_buf(),
+        out_dir_env: out_dir_env.map(Path::to_path_buf),
+        normalized_env,
+        direct_externs,
+        cli_native_libs: classified.cli_native_libs.clone(),
+        has_untracked_externs,
+        has_native_search_dirs: !classified.native_search_dirs.is_empty()
+            || !classified.external_native_search_dirs.is_empty()
+            || !classified.external_framework_search_dirs.is_empty(),
+    })
+}
+
+fn strip_clippy_lint_flags_from_recipe(recipe: &mut BuildRecipe) {
+    let args = &recipe.normalized_args;
+    let mut remove = vec![false; args.len()];
+    let mut any_removed = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if matches!(
+            arg,
+            "-W" | "-A"
+                | "-D"
+                | "-F"
+                | "--warn"
+                | "--allow"
+                | "--deny"
+                | "--forbid"
+                | "--force-warn"
+        ) {
+            if args.get(i + 1).is_some_and(|next| next.starts_with("clippy::")) {
+                remove[i] = true;
+                remove[i + 1] = true;
+                any_removed = true;
+            }
+            i += 2;
+            continue;
+        }
+        if (arg.starts_with("-W")
+            || arg.starts_with("-A")
+            || arg.starts_with("-D")
+            || arg.starts_with("-F"))
+            && arg.len() > 2
+        {
+            let rest = &arg[2..];
+            let val = rest.strip_prefix('=').unwrap_or(rest);
+            if val.starts_with("clippy::") {
+                remove[i] = true;
+                any_removed = true;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg
+            .strip_prefix("--warn=")
+            .or_else(|| arg.strip_prefix("--allow="))
+            .or_else(|| arg.strip_prefix("--deny="))
+            .or_else(|| arg.strip_prefix("--forbid="))
+            .or_else(|| arg.strip_prefix("--force-warn="))
+        {
+            if val.starts_with("clippy::") {
+                remove[i] = true;
+                any_removed = true;
+            }
+            i += 1;
+            continue;
+        }
+        if is_known_two_arg_flag(arg) {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+
+    if !any_removed {
+        return;
+    }
+
+    let mut new_args = Vec::with_capacity(args.len());
+    let mut old_to_new: Vec<Option<usize>> = Vec::with_capacity(args.len());
+    for (old_idx, arg) in args.iter().enumerate() {
+        if remove[old_idx] {
+            old_to_new.push(None);
+        } else {
+            old_to_new.push(Some(new_args.len()));
+            new_args.push(arg.clone());
+        }
+    }
+    recipe.normalized_args = new_args;
+    if let Some(Some(new_idx)) = old_to_new.get(recipe.input_rs_arg_idx).copied() {
+        recipe.input_rs_arg_idx = new_idx;
+    }
+    for ext in &mut recipe.direct_externs {
+        if let Some(Some(new_idx)) = old_to_new.get(ext.arg_idx).copied() {
+            ext.arg_idx = new_idx;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_local_fallback_traced(
     config: &Config,
     rustc_path: &Path,
@@ -1012,6 +1189,77 @@ async fn run_wrap_traced(
         }
         Classification::LocalOnly { reason, dag_ctx } => {
             tracing::debug!(reason, "rustc invocation classified as local-only");
+            let clippy_host_recipe: Option<BuildRecipe> = if is_clippy
+                && reason == "clippy linking invocation"
+                && !config.client.disable
+                && let Ok(mut expanded) = expand_response_files(args, cwd)
+            {
+                if expanded.first().is_some_and(|a| {
+                    !a.is_empty()
+                        && !a.starts_with('-')
+                        && !a.starts_with('@')
+                        && !a.ends_with(".rs")
+                }) {
+                    expanded.remove(0);
+                }
+                let default_target = cfg!(all(target_os = "macos", target_arch = "aarch64"))
+                    .then_some("aarch64-apple-darwin");
+                let reclass = classify_driver_args_for_host(
+                    &expanded,
+                    cwd,
+                    manifest_dir,
+                    out_dir_env,
+                    cargo_target_dir_env,
+                    &config.client.exclude_crates,
+                    default_target,
+                    false,
+                );
+                let classified_candidate = match reclass {
+                    Classification::RemoteEligible(c) if !c.is_metadata_only => Some(c),
+                    Classification::RemoteLinkable { remote: c, .. }
+                        if c.remote_link_kind == RemoteLinkKind::ProcMacro =>
+                    {
+                        Some(c)
+                    }
+                    _ => None,
+                };
+                if let Some(c) = classified_candidate {
+                    match probe_driver_with_daemon_or_local(
+                        daemon,
+                        rustc_path,
+                        cwd,
+                        client_env,
+                        inherit_os_env,
+                    )
+                    .await
+                    {
+                        Ok((toolchain, _)) => {
+                            let target_triple =
+                                c.target_triple.as_deref().unwrap_or(&toolchain.host_triple);
+                            let mut recipe = build_host_recipe_from_classified(
+                                &c,
+                                &toolchain,
+                                target_triple,
+                                dag_ctx.has_untracked_externs,
+                                cwd,
+                                manifest_dir,
+                                out_dir_env,
+                                client_env,
+                                config,
+                            );
+                            if let Some(ref mut r) = recipe {
+                                strip_clippy_lint_flags_from_recipe(r);
+                            }
+                            recipe
+                        }
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             if let Some(t) = trace.as_mut() {
                 t.set_outcome("local_only", Some(reason.to_string()));
             }
@@ -1033,7 +1281,7 @@ async fn run_wrap_traced(
                 false,
                 None,
                 Some(reason),
-                None,
+                clippy_host_recipe.as_ref(),
                 trace.as_mut(),
             )
             .await;
@@ -1228,86 +1476,18 @@ async fn run_wrap_traced(
         .clone()
         .unwrap_or_else(|| toolchain.host_triple.clone());
 
-    let host_build_recipe: Option<BuildRecipe> = if target_triple == toolchain.host_triple
-        && !is_test_crate
-        && !is_clippy
-        && (!toolchain.host_triple.contains("linux")
-            || std::env::var_os("SHARDC_ENABLE_SHADOW_RECIPES").is_some())
-    {
-        let direct_extern_crates: Vec<&str> = classified
-            .direct_externs
-            .iter()
-            .map(|e| e.crate_name.as_str())
-            .collect();
-        let env_res = collect_normalized_env_with_options(
-            client_env,
+    let host_build_recipe: Option<BuildRecipe> = if !is_clippy {
+        build_host_recipe_from_classified(
+            &classified,
+            &toolchain,
+            &target_triple,
+            fallback_dag_ctx.has_untracked_externs,
+            cwd,
             manifest_dir,
             out_dir_env,
-            &config.client.forward_env,
-            &EnvDiscoveryOptions {
-                input_rs: Some(&classified.input_rs_abs),
-                direct_extern_crates: &direct_extern_crates,
-                learned_keys: &[],
-                auto_discovery: config.client.auto_env_discovery,
-                preserve_manifest_env_paths: false,
-                canonical_manifest_dir: None,
-                ..Default::default()
-            },
-        );
-        let normalized_env: Vec<(String, String)> = env_res
-            .env_vars
-            .into_iter()
-            .map(|ev| (ev.key, ev.value))
-            .collect();
-        let mut direct_externs = Vec::with_capacity(classified.direct_externs.len());
-        let mut all_externs_ok = true;
-        for ext in &classified.direct_externs {
-            let Some(filename) = ext.path.file_name().and_then(|n| n.to_str()) else {
-                all_externs_ok = false;
-                break;
-            };
-            let Ok(info) = crate::client::cache::inspect_dep_file_uncached(&ext.path) else {
-                all_externs_ok = false;
-                break;
-            };
-            direct_externs.push(RecipeExtern {
-                arg_idx: ext.arg_idx,
-                attached_eq: ext.attached_eq,
-                prefix_with_eq: ext.prefix_with_eq.clone(),
-                filename: filename.to_string(),
-                digest: info.digest,
-                artifact_kind: ArtifactKind::from_path(&ext.path),
-            });
-        }
-        if all_externs_ok {
-            Some(BuildRecipe {
-                version: BUILD_RECIPE_VERSION,
-                crate_name: classified.crate_name.clone().unwrap_or_default(),
-                is_proc_macro: classified.is_proc_macro_crate,
-                host_triple: toolchain.host_triple.clone(),
-                target_triple: target_triple.clone(),
-                rustc_release: toolchain.release.clone(),
-                rustc_commit_hash: toolchain.commit_hash.clone(),
-                rustc_commit_date: toolchain.commit_date.clone(),
-                llvm_version: toolchain.llvm_version.clone(),
-                normalized_args: classified.normalized_args.clone(),
-                input_rs_abs: classified.input_rs_abs.clone(),
-                input_rs_arg_idx: classified.input_rs_arg_idx,
-                input_rs_is_relative: classified.input_rs_is_relative,
-                manifest_dir: manifest_dir.map(Path::to_path_buf),
-                cwd: cwd.to_path_buf(),
-                out_dir_env: out_dir_env.map(Path::to_path_buf),
-                normalized_env,
-                direct_externs,
-                cli_native_libs: classified.cli_native_libs.clone(),
-                has_untracked_externs: fallback_dag_ctx.has_untracked_externs,
-                has_native_search_dirs: !classified.native_search_dirs.is_empty()
-                    || !classified.external_native_search_dirs.is_empty()
-                    || !classified.external_framework_search_dirs.is_empty(),
-            })
-        } else {
-            None
-        }
+            client_env,
+            config,
+        )
     } else {
         None
     };
@@ -5244,7 +5424,10 @@ async fn run_local_with_dag(
             for (_, kind, digest) in &emitted {
                 if matches!(
                     kind,
-                    ArtifactKind::Rlib | ArtifactKind::Rmeta | ArtifactKind::Dylib
+                    ArtifactKind::Rlib
+                        | ArtifactKind::Rmeta
+                        | ArtifactKind::Dylib
+                        | ArtifactKind::So
                 ) && let Err(err) = dag_store.record_build_recipe(digest, recipe)
                 {
                     tracing::warn!(
@@ -13637,6 +13820,361 @@ mod tests {
         );
         assert!(
             !String::from_utf8_lossy(&captured_telemetry).contains(".shardc-pipelined-fallback-")
+        );
+    }
+
+    #[test]
+    fn strip_clippy_lint_flags_from_recipe_removes_all_clippy_lint_forms_and_remaps_indices() {
+        let mut recipe = BuildRecipe {
+            version: BUILD_RECIPE_VERSION,
+            crate_name: "my_macros".to_string(),
+            is_proc_macro: true,
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            rustc_release: "1.99.0".to_string(),
+            rustc_commit_hash: "abc123".to_string(),
+            rustc_commit_date: "2026-10-01".to_string(),
+            llvm_version: "22.1".to_string(),
+            normalized_args: vec_args(&[
+                "--crate-name",
+                "my_macros",
+                "-Wclippy::all",
+                "-W=clippy::pedantic",
+                "-Aclippy::style",
+                "-A=clippy::complexity",
+                "-Dclippy::perf",
+                "-D=clippy::correctness",
+                "-Fclippy::unwrap_used",
+                "-F=clippy::expect_used",
+                "-W",
+                "clippy::nursery",
+                "-A",
+                "clippy::cargo",
+                "-D",
+                "clippy::suspicious",
+                "-F",
+                "clippy::restriction",
+                "--warn=clippy::enum_glob_use",
+                "--allow=clippy::module_name_repetitions",
+                "--deny=clippy::dbg_macro",
+                "--forbid=clippy::todo",
+                "--force-warn=clippy::unimplemented",
+                "--warn",
+                "clippy::clone_on_copy",
+                "--allow",
+                "clippy::missing_errors_doc",
+                "--deny",
+                "clippy::panic",
+                "--forbid",
+                "clippy::print_stdout",
+                "--force-warn",
+                "clippy::exit",
+                "-D",
+                "warnings",
+                "-A",
+                "dead_code",
+                "--extern",
+                "pm_helper=/__shardc__/deps/libpm_helper.rlib",
+                "--cfg",
+                "feature=\"clippy::ignored\"",
+                "/__shardc__/src/lib.rs",
+                "--",
+                "-W",
+                "clippy::after_dashdash",
+            ]),
+            input_rs_abs: PathBuf::from("/tmp/src/lib.rs"),
+            input_rs_arg_idx: 41,
+            input_rs_is_relative: false,
+            manifest_dir: None,
+            cwd: PathBuf::from("/tmp"),
+            out_dir_env: None,
+            normalized_env: Vec::new(),
+            direct_externs: vec![RecipeExtern {
+                arg_idx: 38,
+                attached_eq: false,
+                prefix_with_eq: "pm_helper=".to_string(),
+                filename: "libpm_helper.rlib".to_string(),
+                digest: "0".repeat(64),
+                artifact_kind: ArtifactKind::Rlib,
+            }],
+            cli_native_libs: Vec::new(),
+            has_untracked_externs: false,
+            has_native_search_dirs: false,
+        };
+
+        assert_eq!(
+            recipe.normalized_args[recipe.input_rs_arg_idx],
+            "/__shardc__/src/lib.rs"
+        );
+        assert_eq!(
+            recipe.normalized_args[recipe.direct_externs[0].arg_idx],
+            "pm_helper=/__shardc__/deps/libpm_helper.rlib"
+        );
+
+        strip_clippy_lint_flags_from_recipe(&mut recipe);
+
+        assert_eq!(
+            recipe.normalized_args,
+            vec_args(&[
+                "--crate-name",
+                "my_macros",
+                "-D",
+                "warnings",
+                "-A",
+                "dead_code",
+                "--extern",
+                "pm_helper=/__shardc__/deps/libpm_helper.rlib",
+                "--cfg",
+                "feature=\"clippy::ignored\"",
+                "/__shardc__/src/lib.rs",
+                "--",
+                "-W",
+                "clippy::after_dashdash",
+            ])
+        );
+        assert_eq!(recipe.input_rs_arg_idx, 10);
+        assert_eq!(
+            recipe.normalized_args[recipe.input_rs_arg_idx],
+            "/__shardc__/src/lib.rs"
+        );
+        assert_eq!(recipe.direct_externs[0].arg_idx, 7);
+        assert_eq!(
+            recipe.normalized_args[recipe.direct_externs[0].arg_idx],
+            "pm_helper=/__shardc__/deps/libpm_helper.rlib"
+        );
+    }
+
+    #[tokio::test]
+    async fn clippy_linking_proc_macro_and_helper_lib_records_host_build_recipe() {
+        let Some(tc) = crate::worker::toolchain::discover_toolchains()
+            .into_iter()
+            .find(|tc| {
+                tc.info.clippy_supported && tc.clippy_bin.as_ref().is_some_and(|p| p.is_file())
+            })
+        else {
+            return;
+        };
+        let clippy_bin = tc.clippy_bin.expect("checked above");
+        let rustc_str = tc.rustc_bin.to_string_lossy().into_owned();
+
+        let tmp = TempDir::new().unwrap();
+        let data_dir = tmp.path().join("data");
+        let emit_dir = tmp.path().join("target/debug/deps");
+        let helper_dir = tmp.path().join("pm_helper");
+        let pm_dir = tmp.path().join("my_macros");
+        fs::create_dir_all(&emit_dir).unwrap();
+        fs::create_dir_all(helper_dir.join("src")).unwrap();
+        fs::create_dir_all(pm_dir.join("src")).unwrap();
+
+        let helper_rs = helper_dir.join("src/lib.rs");
+        fs::write(&helper_rs, "pub fn suffix() -> &'static str { \"_ok\" }\n").unwrap();
+
+        let pm_rs = pm_dir.join("src/lib.rs");
+        fs::write(
+            &pm_rs,
+            "extern crate proc_macro;\nuse proc_macro::TokenStream;\n#[proc_macro]\npub fn gen(_input: TokenStream) -> TokenStream {\n    let _ = pm_helper::suffix();\n    TokenStream::new()\n}\n",
+        )
+        .unwrap();
+
+        let mut cfg = Config {
+            data_dir: Some(data_dir),
+            ..Config::default()
+        };
+        cfg.client.disable = false;
+        let dag_store = DagStore::new(cfg.client_dag_dir());
+
+        let mut helper_env = base_test_env();
+        helper_env.insert("SHARDC_ENABLE_SHADOW_RECIPES".to_string(), "1".to_string());
+        helper_env.insert(
+            "CARGO_MANIFEST_DIR".to_string(),
+            helper_dir.to_string_lossy().into_owned(),
+        );
+        helper_env.insert(
+            "CLIPPY_ARGS".to_string(),
+            "__CLIPPY_HACKERY__-W__CLIPPY_HACKERY__clippy::all__CLIPPY_HACKERY__".to_string(),
+        );
+
+        let emit_str = emit_dir.to_string_lossy().into_owned();
+        let helper_args = vec![
+            rustc_str.clone(),
+            "--crate-name".to_string(),
+            "pm_helper".to_string(),
+            "--crate-type".to_string(),
+            "lib".to_string(),
+            "--edition".to_string(),
+            "2021".to_string(),
+            "--emit=dep-info,metadata,link".to_string(),
+            "--error-format=json".to_string(),
+            "--json=artifacts".to_string(),
+            "-W".to_string(),
+            "clippy::all".to_string(),
+            "--out-dir".to_string(),
+            emit_str.clone(),
+            helper_rs.to_string_lossy().into_owned(),
+        ];
+
+        let helper_out = run_wrap_with_env(&cfg, &clippy_bin, &helper_args, tmp.path(), &helper_env)
+            .await
+            .expect("clippy helper lib invocation failed");
+        assert_eq!(
+            helper_out.exit_code,
+            0,
+            "helper stderr: {}",
+            String::from_utf8_lossy(&helper_out.stderr)
+        );
+
+        let helper_rlib = emit_dir.join("libpm_helper.rlib");
+        assert!(helper_rlib.is_file());
+        let helper_digest = DagStore::hash_file(&helper_rlib).unwrap();
+        let helper_recipe = dag_store
+            .load_build_recipe(&helper_digest)
+            .unwrap()
+            .expect("BuildRecipe should be recorded for clippy-linked helper lib");
+        assert!(!helper_recipe.is_proc_macro);
+        assert!(
+            !helper_recipe
+                .normalized_env
+                .iter()
+                .any(|(k, _)| k.to_ascii_uppercase().starts_with("CLIPPY_")),
+            "CLIPPY_* env leaked into helper recipe: {:?}",
+            helper_recipe.normalized_env
+        );
+        assert!(
+            !helper_recipe
+                .normalized_args
+                .iter()
+                .any(|a| a.contains("clippy::")),
+            "clippy::* arg leaked into helper recipe: {:?}",
+            helper_recipe.normalized_args
+        );
+        assert!(
+            helper_recipe
+                .normalized_args
+                .windows(2)
+                .any(|w| w == ["--out-dir", "/__shardc__/emit"]),
+            "expected canonical --out-dir in helper recipe: {:?}",
+            helper_recipe.normalized_args
+        );
+        assert_eq!(
+            crate::client::shadow::check_recipe_shadow_eligibility(&helper_recipe),
+            Ok(())
+        );
+
+        // Metadata-only clippy invocation must NOT record a BuildRecipe.
+        let meta_emit_dir = tmp.path().join("target/debug/meta_only");
+        fs::create_dir_all(&meta_emit_dir).unwrap();
+        let meta_args = vec![
+            rustc_str.clone(),
+            "--crate-name".to_string(),
+            "pm_helper".to_string(),
+            "--crate-type".to_string(),
+            "lib".to_string(),
+            "--edition".to_string(),
+            "2021".to_string(),
+            "--emit=dep-info,metadata".to_string(),
+            "--error-format=json".to_string(),
+            "--json=artifacts".to_string(),
+            "--out-dir".to_string(),
+            meta_emit_dir.to_string_lossy().into_owned(),
+            helper_rs.to_string_lossy().into_owned(),
+        ];
+        let meta_out = run_wrap_with_env(&cfg, &clippy_bin, &meta_args, tmp.path(), &helper_env)
+            .await
+            .expect("clippy metadata-only invocation failed");
+        assert_eq!(meta_out.exit_code, 0);
+        let meta_rmeta = meta_emit_dir.join("libpm_helper.rmeta");
+        assert!(meta_rmeta.is_file());
+        let meta_digest = DagStore::hash_file(&meta_rmeta).unwrap();
+        assert_eq!(
+            dag_store.load_build_recipe(&meta_digest).unwrap(),
+            None,
+            "metadata-only clippy invocation must not record a BuildRecipe"
+        );
+
+        // Proc-macro linking under clippy-driver records BuildRecipe referencing helper rlib.
+        let mut pm_env = base_test_env();
+        pm_env.insert("SHARDC_ENABLE_SHADOW_RECIPES".to_string(), "1".to_string());
+        pm_env.insert(
+            "CARGO_MANIFEST_DIR".to_string(),
+            pm_dir.to_string_lossy().into_owned(),
+        );
+        pm_env.insert(
+            "CLIPPY_ARGS".to_string(),
+            "__CLIPPY_HACKERY__-W__CLIPPY_HACKERY__clippy::all__CLIPPY_HACKERY__".to_string(),
+        );
+        let pm_args = vec![
+            rustc_str,
+            "--crate-name".to_string(),
+            "my_macros".to_string(),
+            "--crate-type".to_string(),
+            "proc-macro".to_string(),
+            "--edition".to_string(),
+            "2021".to_string(),
+            "--emit=dep-info,link".to_string(),
+            "--error-format=json".to_string(),
+            "--json=artifacts".to_string(),
+            "-W".to_string(),
+            "clippy::all".to_string(),
+            "-L".to_string(),
+            format!("dependency={emit_str}"),
+            "--extern".to_string(),
+            format!("pm_helper={}", helper_rlib.display()),
+            "--out-dir".to_string(),
+            emit_str,
+            pm_rs.to_string_lossy().into_owned(),
+        ];
+        let pm_out = run_wrap_with_env(&cfg, &clippy_bin, &pm_args, tmp.path(), &pm_env)
+            .await
+            .expect("clippy proc-macro invocation failed");
+        assert_eq!(
+            pm_out.exit_code,
+            0,
+            "proc-macro stderr: {}",
+            String::from_utf8_lossy(&pm_out.stderr)
+        );
+
+        let pm_filename = if cfg!(target_os = "macos") {
+            "libmy_macros.dylib"
+        } else {
+            "libmy_macros.so"
+        };
+        let pm_artifact = emit_dir.join(pm_filename);
+        assert!(pm_artifact.is_file(), "missing {}", pm_artifact.display());
+        let pm_digest = DagStore::hash_file(&pm_artifact).unwrap();
+        let pm_recipe = dag_store
+            .load_build_recipe(&pm_digest)
+            .unwrap()
+            .expect("BuildRecipe should be recorded for clippy-linked proc-macro");
+        assert!(pm_recipe.is_proc_macro);
+        assert!(
+            pm_recipe
+                .direct_externs
+                .iter()
+                .any(|e| e.digest == helper_digest),
+            "expected proc-macro recipe to reference helper digest {helper_digest}, got {:?}",
+            pm_recipe.direct_externs
+        );
+        assert!(
+            !pm_recipe
+                .normalized_env
+                .iter()
+                .any(|(k, _)| k.to_ascii_uppercase().starts_with("CLIPPY_"))
+        );
+        assert!(
+            !pm_recipe
+                .normalized_args
+                .iter()
+                .any(|a| a.contains("clippy::"))
+        );
+        assert!(
+            pm_recipe
+                .normalized_args
+                .windows(2)
+                .any(|w| w == ["--out-dir", "/__shardc__/emit"])
+        );
+        assert_eq!(
+            crate::client::shadow::check_recipe_shadow_eligibility(&pm_recipe),
+            Ok(())
         );
     }
 }
