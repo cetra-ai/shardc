@@ -11,6 +11,7 @@ pub const INTERNAL_BITCODE_COMPILE_SUBCOMMAND: &str = "__internal-bitcode-compil
 pub const MAX_BITCODE_INPUT_BYTES: usize = 512 * 1024 * 1024;
 pub const MAX_BITCODE_SPEC_BYTES: usize = 64 * 1024;
 pub const MAX_BITCODE_OBJECT_BYTES: usize = 512 * 1024 * 1024;
+pub const MAX_WATCHED_BITCODE_CGUS: usize = 512;
 const MAX_AR_STDERR_BYTES: usize = 16 * 1024;
 
 pub const BITCODE_INLINE_MAX_COMPRESSED_BYTES: usize = 512 * 1024;
@@ -1226,11 +1227,19 @@ mod linux_impl {
             let Ok(name) = entry.file_name().into_string() else {
                 continue;
             };
-            if name.ends_with(".rcgu.bc")
-                && seen.insert(name.clone())
-                && tx.send(dir.join(name)).is_err()
-            {
-                return false;
+            if name.ends_with(".rcgu.bc") && !seen.contains(&name) {
+                if seen.len() >= MAX_WATCHED_BITCODE_CGUS {
+                    tracing::warn!(
+                        limit = MAX_WATCHED_BITCODE_CGUS,
+                        dir = %dir.display(),
+                        "bitcode CGU watcher reached maximum watched files; stopping watch"
+                    );
+                    return false;
+                }
+                seen.insert(name.clone());
+                if tx.send(dir.join(name)).is_err() {
+                    return false;
+                }
             }
         }
         true
@@ -1291,10 +1300,20 @@ mod linux_impl {
                         && !raw_name.is_empty()
                         && let Ok(name) = std::str::from_utf8(raw_name)
                         && name.ends_with(".rcgu.bc")
-                        && seen.insert(name.to_string())
-                        && tx.send(dir.join(name)).is_err()
+                        && !seen.contains(name)
                     {
-                        return false;
+                        if seen.len() >= MAX_WATCHED_BITCODE_CGUS {
+                            tracing::warn!(
+                                limit = MAX_WATCHED_BITCODE_CGUS,
+                                dir = %dir.display(),
+                                "bitcode CGU watcher reached maximum watched files; stopping watch"
+                            );
+                            return false;
+                        }
+                        seen.insert(name.to_string());
+                        if tx.send(dir.join(name)).is_err() {
+                            return false;
+                        }
                     }
                 }
                 off = next_off;
@@ -1329,7 +1348,9 @@ mod linux_impl {
         let mut seen = HashSet::new();
         let initial_entries = std::fs::read_dir(&dir)
             .with_context(|| format!("failed to scan initial directory {}", dir.display()))?;
-        let _ = scan_rcgu_bc_entries(&dir, initial_entries, &mut seen, &tx);
+        if !scan_rcgu_bc_entries(&dir, initial_entries, &mut seen, &tx) {
+            return Ok(tokio::spawn(async {}));
+        }
 
         Ok(tokio::task::spawn_blocking(move || {
             let mut buf = vec![0u8; 8192];
@@ -1359,7 +1380,7 @@ mod linux_impl {
                     break;
                 }
             }
-            if !tx.is_closed() {
+            if !tx.is_closed() && seen.len() < MAX_WATCHED_BITCODE_CGUS {
                 let _ = drain_inotify_fd(&fd, &dir, &mut buf, &mut seen, &tx);
             }
         }))
@@ -2430,5 +2451,75 @@ fn main() {
             let obj_bytes = std::fs::read(&real_out).unwrap();
             assert!(crate::elf::is_elf_bytes(&obj_bytes));
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn rcgu_bc_watcher_stops_at_max_watched_bitcode_cgus() {
+        // Case 1: pre-existing + live inotify writes exceeding MAX_WATCHED_BITCODE_CGUS.
+        let dir_live = TempDir::new().unwrap();
+        let pre_count = MAX_WATCHED_BITCODE_CGUS - 10;
+        for idx in 0..pre_count {
+            std::fs::write(
+                dir_live.path().join(format!("cgu_{idx:04}.rcgu.bc")),
+                b"BC\xc0\xde",
+            )
+            .unwrap();
+        }
+        // Non-.rcgu.bc files must not count toward MAX_WATCHED_BITCODE_CGUS.
+        for idx in 0..10 {
+            std::fs::write(
+                dir_live.path().join(format!("ignored_{idx:02}.o")),
+                b"obj",
+            )
+            .unwrap();
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let handle = spawn_rcgu_bc_watcher(dir_live.path().to_path_buf(), Arc::clone(&stop), tx)
+            .expect("spawn_rcgu_bc_watcher should succeed");
+
+        for idx in pre_count..(MAX_WATCHED_BITCODE_CGUS + 20) {
+            std::fs::write(
+                dir_live.path().join(format!("cgu_{idx:04}.rcgu.bc")),
+                b"BC\xc0\xde",
+            )
+            .unwrap();
+        }
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("watcher should exit cleanly upon hitting MAX_WATCHED_BITCODE_CGUS")
+            .expect("watcher task panicked");
+
+        let mut emitted = HashSet::new();
+        while let Some(path) = rx.recv().await {
+            emitted.insert(path);
+        }
+        assert_eq!(emitted.len(), MAX_WATCHED_BITCODE_CGUS);
+
+        // Case 2: initial scan alone already exceeds MAX_WATCHED_BITCODE_CGUS.
+        let dir_pre = TempDir::new().unwrap();
+        for idx in 0..(MAX_WATCHED_BITCODE_CGUS + 20) {
+            std::fs::write(
+                dir_pre.path().join(format!("pre_{idx:04}.rcgu.bc")),
+                b"BC\xc0\xde",
+            )
+            .unwrap();
+        }
+        let stop2 = Arc::new(AtomicBool::new(false));
+        let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel();
+        let handle2 = spawn_rcgu_bc_watcher(dir_pre.path().to_path_buf(), stop2, tx2)
+            .expect("spawn_rcgu_bc_watcher should succeed");
+        tokio::time::timeout(std::time::Duration::from_secs(2), handle2)
+            .await
+            .expect("initial-cap watcher should exit immediately")
+            .expect("watcher task panicked");
+        let mut emitted2 = HashSet::new();
+        while let Some(path) = rx2.recv().await {
+            emitted2.insert(path);
+        }
+        assert_eq!(emitted2.len(), MAX_WATCHED_BITCODE_CGUS);
     }
 }

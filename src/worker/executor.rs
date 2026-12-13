@@ -31,6 +31,16 @@ const MAX_DEPFILE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PIPELINED_RMETA_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PIPELINED_METADATA_EVENTS: usize = 32;
 const MAX_SENTINEL_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_RUSTC_STDIO_BYTES: usize = 16 * 1024 * 1024; // 16 MiB per stream
+pub(crate) const MAX_STDERR_LINE_BYTES: usize = 1024 * 1024; // 1 MiB max buffered line for JSON artifact scanning
+pub(crate) const MAX_BITCODE_SWAP_OBJECTS: usize = 512;
+pub(crate) const MAX_BITCODE_SWAP_SHIM_COMPILES: usize = 64;
+pub(crate) const BITCODE_IPC_READ_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const BITCODE_IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const MAX_CONCURRENT_BITCODE_CGU_READS: usize = 8;
+pub(crate) const MAX_EMIT_DIR_FILES: usize = 4096;
+pub(crate) const MAX_EMIT_DIR_DIRS: usize = 1024;
+pub(crate) const MAX_EMIT_DIR_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
 
 #[derive(Debug)]
 pub enum OutputUploadPayload {
@@ -820,23 +830,131 @@ async fn kill_child_pg_and_wait(
     pg_guard.disarm_process();
 }
 
-async fn send_bitcode_swap_response(
+async fn read_pipe_bounded<R: tokio::io::AsyncRead + Unpin>(
+    mut pipe: R,
+    max_bytes: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut kept = Vec::new();
+    let mut scratch = [0u8; 8192];
+    loop {
+        let n = pipe.read(&mut scratch).await?;
+        if n == 0 {
+            break;
+        }
+        let rem = max_bytes.saturating_sub(kept.len());
+        if rem > 0 {
+            kept.extend_from_slice(&scratch[..n.min(rem)]);
+        }
+    }
+    Ok(kept)
+}
+
+struct BoundedStderrLineReader<R> {
+    reader: BufReader<R>,
+    captured: Vec<u8>,
+    max_stderr_bytes: usize,
+    max_line_bytes: usize,
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> BoundedStderrLineReader<R> {
+    fn new(pipe: R, max_stderr_bytes: usize, max_line_bytes: usize) -> Self {
+        Self {
+            reader: BufReader::new(pipe),
+            captured: Vec::new(),
+            max_stderr_bytes,
+            max_line_bytes,
+        }
+    }
+
+    /// Reads the next complete line whose byte length is `<= max_line_bytes` when
+    /// `scan_lines` is true. Lines exceeding `max_line_bytes` are discarded from the
+    /// line buffer (without OOM) while still being drained to EOF and captured up to
+    /// `max_stderr_bytes`. When `scan_lines` is false, drains the remaining stream
+    /// to EOF (capturing up to `max_stderr_bytes`) and returns `Ok(None)`.
+    async fn next_line(&mut self, scan_lines: bool) -> std::io::Result<Option<Vec<u8>>> {
+        let mut line_buf = Vec::new();
+        let mut line_overflowed = false;
+        loop {
+            let buf = self.reader.fill_buf().await?;
+            if buf.is_empty() {
+                if scan_lines && !line_overflowed && !line_buf.is_empty() {
+                    return Ok(Some(line_buf));
+                }
+                return Ok(None);
+            }
+            if !scan_lines {
+                let n = buf.len();
+                let rem = self.max_stderr_bytes.saturating_sub(self.captured.len());
+                if rem > 0 {
+                    self.captured.extend_from_slice(&buf[..n.min(rem)]);
+                }
+                self.reader.consume(n);
+                continue;
+            }
+            let newline_pos = buf.iter().position(|&b| b == b'\n');
+            let take = newline_pos.map_or(buf.len(), |idx| idx + 1);
+            let seg = &buf[..take];
+            let rem = self.max_stderr_bytes.saturating_sub(self.captured.len());
+            if rem > 0 {
+                self.captured.extend_from_slice(&seg[..seg.len().min(rem)]);
+            }
+            if !line_overflowed {
+                if line_buf.len().saturating_add(seg.len()) <= self.max_line_bytes {
+                    line_buf.extend_from_slice(seg);
+                } else {
+                    line_overflowed = true;
+                    line_buf.clear();
+                    line_buf.shrink_to(0);
+                }
+            }
+            self.reader.consume(take);
+            if newline_pos.is_some() {
+                if !line_overflowed {
+                    return Ok(Some(line_buf));
+                }
+                line_buf.clear();
+                line_overflowed = false;
+            }
+        }
+    }
+
+    fn into_captured(self) -> Vec<u8> {
+        self.captured
+    }
+}
+
+async fn send_bitcode_swap_response_with_timeout(
     stream: &mut tokio::net::UnixStream,
     resp: &crate::worker::lld_driver::LldBitcodeSwapResponse,
+    timeout: Duration,
 ) -> Result<(), String> {
     let mut payload = serde_json::to_string(resp)
         .map_err(|e| format!("failed serializing bitcode lld IPC response: {e}"))?;
     payload.push('\n');
-    stream
-        .write_all(payload.as_bytes())
-        .await
-        .map_err(|e| format!("bitcode lld IPC write failed: {e}"))?;
-    stream
-        .flush()
-        .await
-        .map_err(|e| format!("bitcode lld IPC flush failed: {e}"))?;
-    let _ = stream.shutdown().await;
-    Ok(())
+    match tokio::time::timeout(timeout, async {
+        stream
+            .write_all(payload.as_bytes())
+            .await
+            .map_err(|e| format!("bitcode lld IPC write failed: {e}"))?;
+        stream
+            .flush()
+            .await
+            .map_err(|e| format!("bitcode lld IPC flush failed: {e}"))?;
+        let _ = stream.shutdown().await;
+        Ok::<(), String>(())
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(_elapsed) => Err(format!("bitcode lld IPC write timed out after {timeout:?}")),
+    }
+}
+
+async fn send_bitcode_swap_response(
+    stream: &mut tokio::net::UnixStream,
+    resp: &crate::worker::lld_driver::LldBitcodeSwapResponse,
+) -> Result<(), String> {
+    send_bitcode_swap_response_with_timeout(stream, resp, BITCODE_IPC_WRITE_TIMEOUT).await
 }
 
 async fn handle_lld_boost_connection(
@@ -1000,6 +1118,43 @@ async fn build_bitcode_lld_swap_replacements(
     sandbox_mode: &WorkerSandboxMode,
     timeout: Duration,
 ) -> anyhow::Result<HashMap<String, String>> {
+    build_bitcode_lld_swap_replacements_with_limits(
+        bitcode_objects,
+        compiled_objs,
+        emit_dir,
+        tmp_dir,
+        bc_obj_dir,
+        llvm_lib_path,
+        codegen_spec,
+        is_linux_ns,
+        sandbox_mode,
+        timeout,
+        MAX_BITCODE_SWAP_OBJECTS,
+        MAX_BITCODE_SWAP_SHIM_COMPILES,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn build_bitcode_lld_swap_replacements_with_limits(
+    bitcode_objects: Vec<String>,
+    compiled_objs: &HashMap<String, PathBuf>,
+    emit_dir: &Path,
+    tmp_dir: &Path,
+    bc_obj_dir: &Path,
+    llvm_lib_path: &Path,
+    codegen_spec: &crate::worker::bitcode::BitcodeCodeGenSpec,
+    is_linux_ns: bool,
+    sandbox_mode: &WorkerSandboxMode,
+    timeout: Duration,
+    max_objects: usize,
+    max_shims: usize,
+) -> anyhow::Result<HashMap<String, String>> {
+    anyhow::ensure!(
+        bitcode_objects.len() <= max_objects,
+        "bitcode swap request has {} objects, exceeding limit of {max_objects}",
+        bitcode_objects.len()
+    );
     let mut replacements = HashMap::with_capacity(bitcode_objects.len());
     let mut shim_idx = 0usize;
     for obj_path_str in bitcode_objects {
@@ -1034,6 +1189,10 @@ async fn build_bitcode_lld_swap_replacements(
             };
             replacements.insert(obj_path_str, replacement);
         } else {
+            anyhow::ensure!(
+                shim_idx < max_shims,
+                "bitcode swap exceeded maximum of {max_shims} on-demand shim compiles"
+            );
             let root_c = root.to_path_buf();
             let rel_c = rel.clone();
             let obj_path_err = obj_path_str.clone();
@@ -1247,6 +1406,7 @@ struct BitcodeDriverState {
     bc_rx_closed: bool,
     result_rx_closed: bool,
     emitted_any: Arc<AtomicBool>,
+    cgu_read_sem: Arc<tokio::sync::Semaphore>,
 }
 
 fn atomic_write_file(dir: &Path, dest: &Path, bytes: &[u8]) -> anyhow::Result<()> {
@@ -1270,8 +1430,15 @@ fn spawn_local_compile(
     bc_obj_dir: PathBuf,
     sandbox_mode: WorkerSandboxMode,
     timeout: Duration,
+    cgu_read_sem: Arc<tokio::sync::Semaphore>,
 ) {
     bg_tasks.spawn(async move {
+        let Ok(_permit) = cgu_read_sem.acquire_owned().await else {
+            return CguBgOutcome::LocalFailed {
+                cgu_id,
+                err: "bitcode CGU read semaphore closed".to_string(),
+            };
+        };
         let read_res = tokio::task::spawn_blocking(move || {
             read_confined_bitcode_file(&emit_dir, &bc_path)
         })
@@ -1342,6 +1509,7 @@ fn spawn_emit_cgu(
     emit_tx: tokio::sync::mpsc::UnboundedSender<crate::proto::BitcodeCguEmit>,
     cas_uploader: Arc<dyn OutputUploader>,
     emitted_any: Arc<AtomicBool>,
+    cgu_read_sem: Arc<tokio::sync::Semaphore>,
 ) {
     enum EmitPrepOutcome {
         Ready(String, u64, Vec<u8>, Option<Vec<u8>>),
@@ -1351,6 +1519,9 @@ fn spawn_emit_cgu(
     }
 
     bg_tasks.spawn(async move {
+        let Ok(_permit) = cgu_read_sem.acquire_owned().await else {
+            return CguBgOutcome::EmitFailed(cgu_id);
+        };
         let bc_path_c = bc_path.clone();
         let prep_res = tokio::task::spawn_blocking(move || -> EmitPrepOutcome {
             let raw = match read_confined_bitcode_file(&emit_dir, &bc_path_c) {
@@ -1527,6 +1698,14 @@ fn handle_bc_path(
     if drv.bc_paths_by_cgu.contains_key(&cgu_id) {
         return;
     }
+    if drv.bc_paths_by_cgu.len() >= crate::worker::bitcode::MAX_WATCHED_BITCODE_CGUS {
+        tracing::warn!(
+            limit = crate::worker::bitcode::MAX_WATCHED_BITCODE_CGUS,
+            cgu_id = %cgu_id,
+            "ignoring bitcode CGU beyond per-job watched limit"
+        );
+        return;
+    }
     drv.bc_paths_by_cgu.insert(cgu_id.clone(), bc_path.clone());
     if drv.result_rx_closed {
         spawn_local_compile(
@@ -1539,6 +1718,7 @@ fn handle_bc_path(
             drv.bc_obj_dir.clone(),
             drv.sandbox_mode.clone(),
             drv.timeout,
+            Arc::clone(&drv.cgu_read_sem),
         );
     } else {
         drv.pending_remote.insert(cgu_id.clone());
@@ -1551,6 +1731,7 @@ fn handle_bc_path(
             drv.bc_cfg.emit_tx.clone(),
             Arc::clone(cas_uploader),
             Arc::clone(&drv.emitted_any),
+            Arc::clone(&drv.cgu_read_sem),
         );
     }
 }
@@ -1568,6 +1749,7 @@ fn drain_pending_remote_locally(drv: &mut BitcodeDriverState) {
                 drv.bc_obj_dir.clone(),
                 drv.sandbox_mode.clone(),
                 drv.timeout,
+                Arc::clone(&drv.cgu_read_sem),
             );
         }
     }
@@ -1593,6 +1775,7 @@ fn handle_bitcode_cgu_result(
                 drv.bc_obj_dir.clone(),
                 drv.sandbox_mode.clone(),
                 drv.timeout,
+                Arc::clone(&drv.cgu_read_sem),
             );
         }
     } else {
@@ -1632,6 +1815,7 @@ fn handle_cgu_bg_outcome(
                     drv.bc_obj_dir.clone(),
                     drv.sandbox_mode.clone(),
                     drv.timeout,
+                    Arc::clone(&drv.cgu_read_sem),
                 );
             }
             Ok(())
@@ -1653,6 +1837,7 @@ fn handle_cgu_bg_outcome(
                     drv.bc_obj_dir.clone(),
                     drv.sandbox_mode.clone(),
                     drv.timeout,
+                    Arc::clone(&drv.cgu_read_sem),
                 );
             }
             Ok(())
@@ -1828,6 +2013,63 @@ fn setup_non_ns_workspace_layout(job_dir: &Path, rel: &str) -> anyhow::Result<Pa
             .with_context(|| format!("failed symlinking {} -> {target}", link_path.display()))?;
     }
     Ok(ws_dir)
+}
+
+fn collect_emit_dir_entries(
+    emit_dir: &Path,
+    max_files: usize,
+    max_dirs: usize,
+) -> Result<Vec<(String, PathBuf, PathBuf)>, String> {
+    let mut emitted: Vec<(String, PathBuf, PathBuf)> = Vec::new();
+    let mut dir_count: usize = 0;
+    for entry in WalkDir::new(emit_dir).follow_links(false) {
+        let entry = entry.map_err(|e| format!("failed walking emit_dir: {e}"))?;
+        if entry.file_type().is_dir() {
+            if entry.depth() > 0 {
+                if dir_count >= max_dirs {
+                    return Err(format!(
+                        "emit_dir exceeded maximum of {max_dirs} directories"
+                    ));
+                }
+                dir_count += 1;
+            }
+            continue;
+        }
+        let rel = entry
+            .path()
+            .strip_prefix(emit_dir)
+            .map_err(|e| format!("failed computing output rel_path: {e}"))?;
+        let Some(rel_str) = rel.to_str() else {
+            return Err("non-UTF8 output path in emit_dir".to_string());
+        };
+        if !entry.file_type().is_file() {
+            return Err(format!(
+                "non-regular output entry rejected in emit_dir: {rel_str}"
+            ));
+        }
+        if emitted.len() >= max_files {
+            return Err(format!(
+                "emit_dir exceeded maximum of {max_files} output files"
+            ));
+        }
+        emitted.push((
+            rel_str.to_string(),
+            rel.to_path_buf(),
+            entry.path().to_path_buf(),
+        ));
+    }
+    emitted.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(emitted)
+}
+
+fn check_emit_total_bytes(acc: &mut u64, next_bytes: u64, limit: u64) -> Result<(), String> {
+    *acc = acc.saturating_add(next_bytes);
+    if *acc > limit {
+        return Err(format!(
+            "emit_dir total output size exceeded limit of {limit} bytes"
+        ));
+    }
+    Ok(())
 }
 
 enum CollectedEmitFile {
@@ -2483,6 +2725,9 @@ impl Executor for LocalProcessExecutor {
                 bc_rx_closed: false,
                 result_rx_closed: false,
                 emitted_any: Arc::new(AtomicBool::new(false)),
+                cgu_read_sem: Arc::new(tokio::sync::Semaphore::new(
+                    MAX_CONCURRENT_BITCODE_CGU_READS,
+                )),
             })
         } else {
             None
@@ -2499,13 +2744,11 @@ impl Executor for LocalProcessExecutor {
         };
 
         let pid = child.id();
-        let mut stdout_pipe = child.stdout.take().expect("stdout piped");
-        let mut stderr_pipe = child.stderr.take().expect("stderr piped");
+        let stdout_pipe = child.stdout.take().expect("stdout piped");
+        let stderr_pipe = child.stderr.take().expect("stderr piped");
 
-        let stdout_task = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            stdout_pipe.read_to_end(&mut buf).await.map(|_| buf)
-        });
+        let stdout_task =
+            tokio::spawn(async move { read_pipe_bounded(stdout_pipe, MAX_RUSTC_STDIO_BYTES).await });
         let pipelined_tx = if ctx.link_mode == LinkMode::None
             && ctx.shard_execution.is_none()
             && !is_bitcode_shard
@@ -2524,21 +2767,17 @@ impl Executor for LocalProcessExecutor {
             let uploader_c = Arc::clone(&cas_uploader);
             let uploaded_digests_c = Arc::clone(&pipelined_uploaded_digests);
             tokio::spawn(async move {
-                let mut reader = BufReader::new(stderr_pipe);
-                let mut stderr_raw = Vec::new();
-                let mut line_buf = Vec::new();
+                let mut reader = BoundedStderrLineReader::new(
+                    stderr_pipe,
+                    MAX_RUSTC_STDIO_BYTES,
+                    MAX_STDERR_LINE_BYTES,
+                );
                 let mut seen_rel_paths: HashSet<PathBuf> = HashSet::new();
                 let mut pipelined_events: usize = 0;
-                loop {
-                    line_buf.clear();
-                    let n = reader.read_until(b'\n', &mut line_buf).await?;
-                    if n == 0 {
-                        break;
-                    }
-                    stderr_raw.extend_from_slice(&line_buf);
-                    if pipelined_events >= MAX_PIPELINED_METADATA_EVENTS {
-                        continue;
-                    }
+                while let Some(line_buf) = reader
+                    .next_line(pipelined_events < MAX_PIPELINED_METADATA_EVENTS)
+                    .await?
+                {
                     let trimmed = line_buf.trim_ascii();
                     if !trimmed.starts_with(b"{") {
                         continue;
@@ -2641,13 +2880,10 @@ impl Executor for LocalProcessExecutor {
                         tracing::debug!(error = %e, "failed sending pipelined metadata event");
                     }
                 }
-                Ok::<Vec<u8>, std::io::Error>(stderr_raw)
+                Ok::<Vec<u8>, std::io::Error>(reader.into_captured())
             })
         } else {
-            tokio::spawn(async move {
-                let mut buf = Vec::new();
-                stderr_pipe.read_to_end(&mut buf).await.map(|_| buf)
-            })
+            tokio::spawn(async move { read_pipe_bounded(stderr_pipe, MAX_RUSTC_STDIO_BYTES).await })
         };
         let mut pg_guard = ProcessGroupGuard::new(
             pid,
@@ -2815,7 +3051,10 @@ impl Executor for LocalProcessExecutor {
                                                 }
                                             }
                                         }
-                                        res = reader.read_line(&mut req_line) => res,
+                                        res = tokio::time::timeout(
+                                            BITCODE_IPC_READ_TIMEOUT,
+                                            reader.read_line(&mut req_line),
+                                        ) => res,
                                     }
                                 };
 
@@ -2823,15 +3062,18 @@ impl Executor for LocalProcessExecutor {
                                     crate::worker::lld_driver::LldBitcodeSwapRequest,
                                     String,
                                 > = match read_res {
-                                    Ok(0) => Err("bitcode lld IPC stream closed before request".to_string()),
-                                    Ok(_) if req_line.len() > MAX_BITCODE_IPC_BYTES as usize => {
+                                    Ok(Ok(0)) => Err("bitcode lld IPC stream closed before request".to_string()),
+                                    Ok(Ok(_)) if req_line.len() > MAX_BITCODE_IPC_BYTES as usize => {
                                         Err("bitcode lld IPC request exceeded 4 MiB limit".to_string())
                                     }
-                                    Ok(_) => serde_json::from_str(
+                                    Ok(Ok(_)) => serde_json::from_str(
                                         req_line.trim_end_matches(['\r', '\n']),
                                     )
                                     .map_err(|e| format!("invalid bitcode lld IPC request JSON: {e}")),
-                                    Err(e) => Err(format!("bitcode lld IPC read failed: {e}")),
+                                    Ok(Err(e)) => Err(format!("bitcode lld IPC read failed: {e}")),
+                                    Err(_elapsed) => Err(format!(
+                                        "bitcode lld IPC read timed out after {BITCODE_IPC_READ_TIMEOUT:?}"
+                                    )),
                                 };
 
                                 let swap_req = match parsed_req {
@@ -3829,44 +4071,14 @@ impl Executor for LocalProcessExecutor {
             };
         }
 
-        let mut emitted: Vec<(String, PathBuf, PathBuf)> = Vec::new();
-        for entry in WalkDir::new(&ctx.sandbox.emit_dir).follow_links(false) {
-            let entry = match entry {
-                Ok(e) => e,
-                Err(e) => {
-                    return ExecutionOutcome::ExecutionError(format!(
-                        "failed walking emit_dir: {e}"
-                    ));
-                }
-            };
-            if entry.file_type().is_dir() {
-                continue;
-            }
-            let rel = match entry.path().strip_prefix(&ctx.sandbox.emit_dir) {
-                Ok(r) => r,
-                Err(e) => {
-                    return ExecutionOutcome::ExecutionError(format!(
-                        "failed computing output rel_path: {e}"
-                    ));
-                }
-            };
-            let Some(rel_str) = rel.to_str() else {
-                return ExecutionOutcome::ExecutionError(
-                    "non-UTF8 output path in emit_dir".to_string(),
-                );
-            };
-            if !entry.file_type().is_file() {
-                return ExecutionOutcome::ExecutionError(format!(
-                    "non-regular output entry rejected in emit_dir: {rel_str}"
-                ));
-            }
-            emitted.push((
-                rel_str.to_string(),
-                rel.to_path_buf(),
-                entry.path().to_path_buf(),
-            ));
-        }
-        emitted.sort_by(|a, b| a.0.cmp(&b.0));
+        let emitted = match collect_emit_dir_entries(
+            &ctx.sandbox.emit_dir,
+            MAX_EMIT_DIR_FILES,
+            MAX_EMIT_DIR_DIRS,
+        ) {
+            Ok(v) => v,
+            Err(msg) => return ExecutionOutcome::ExecutionError(msg),
+        };
 
         let already_uploaded = pipelined_uploaded_digests
             .lock()
@@ -3889,6 +4101,7 @@ impl Executor for LocalProcessExecutor {
         let mut saw_valid_macho_exe = false;
         let mut to_upload: Vec<OutputUploadEntry> = Vec::with_capacity(emitted.len());
         let mut outputs = Vec::with_capacity(emitted.len());
+        let mut emit_total_bytes: u64 = 0;
         for (rel_path, rel_buf, full_path) in emitted {
             let emit_dir_c = ctx.sandbox.emit_dir.clone();
             let rel_buf_c = rel_buf;
@@ -3904,6 +4117,7 @@ impl Executor for LocalProcessExecutor {
             let should_scan_leak =
                 !is_depfile && !rel_path.ends_with(".rmeta") && !path_leaks.both();
             let needles_c = Arc::clone(&leak_needles);
+            let remaining_emit_bytes = MAX_EMIT_DIR_TOTAL_BYTES.saturating_sub(emit_total_bytes);
 
             #[allow(clippy::result_large_err)]
             let collected_res = tokio::task::spawn_blocking(
@@ -3924,6 +4138,11 @@ impl Executor for LocalProcessExecutor {
                         ))
                     })?;
                     let size_bytes = meta.len();
+                    if size_bytes > remaining_emit_bytes {
+                        return Err(ExecutionOutcome::ExecutionError(format!(
+                            "emit_dir total output size exceeded limit of {MAX_EMIT_DIR_TOTAL_BYTES} bytes"
+                        )));
+                    }
                     let is_executable = (meta.permissions().mode() & 0o111) != 0;
 
                     if is_depfile || size_bytes <= MAX_INLINE_OUTPUT_FILE_BYTES as u64 {
@@ -4031,6 +4250,16 @@ impl Executor for LocalProcessExecutor {
                     ));
                 }
             };
+
+            let file_size = match &collected {
+                CollectedEmitFile::Small { data, .. } => data.len() as u64,
+                CollectedEmitFile::Large { size_bytes, .. } => *size_bytes,
+            };
+            if let Err(msg) =
+                check_emit_total_bytes(&mut emit_total_bytes, file_size, MAX_EMIT_DIR_TOTAL_BYTES)
+            {
+                return ExecutionOutcome::ExecutionError(msg);
+            }
 
             match collected {
                 CollectedEmitFile::Small {
@@ -7507,6 +7736,9 @@ rust-lld: error: unable to find library -l\"quoted\n\
             bc_rx_closed: false,
             result_rx_closed: false,
             emitted_any: Arc::new(AtomicBool::new(false)),
+            cgu_read_sem: Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_BITCODE_CGU_READS,
+            )),
         };
 
         let cgu_emit = "bin.allocator_shim.rcgu".to_string();
@@ -7523,6 +7755,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
             drv.bc_cfg.emit_tx.clone(),
             Arc::clone(&uploader),
             Arc::clone(&drv.emitted_any),
+            Arc::clone(&drv.cgu_read_sem),
         );
         let outcome = drv
             .bg_tasks
@@ -7552,6 +7785,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
             drv.bc_obj_dir.clone(),
             drv.sandbox_mode.clone(),
             drv.timeout,
+            Arc::clone(&drv.cgu_read_sem),
         );
         let outcome = drv
             .bg_tasks
@@ -9506,5 +9740,260 @@ rust-lld: error: framework not found for -framework ../Evil\n\
                 other => panic!("expected LinkFallback for {job_id}, got {other:?}"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn read_pipe_bounded_caps_output_and_drains_writer_without_sigpipe() {
+        let (mut writer, reader) = tokio::io::duplex(4096);
+        let cap = 16 * 1024;
+        let total_write = 256 * 1024;
+        let payload: Vec<u8> = (0..total_write).map(|i| (i % 251) as u8).collect();
+        let expected_prefix = payload[..cap].to_vec();
+
+        let writer_task = tokio::spawn(async move {
+            writer.write_all(&payload).await?;
+            writer.shutdown().await?;
+            Ok::<(), std::io::Error>(())
+        });
+
+        let captured = read_pipe_bounded(reader, cap)
+            .await
+            .expect("read_pipe_bounded should succeed");
+        writer_task
+            .await
+            .expect("writer task panicked")
+            .expect("writer should complete without BrokenPipe");
+
+        assert_eq!(captured.len(), cap);
+        assert_eq!(captured, expected_prefix);
+    }
+
+    #[tokio::test]
+    async fn bounded_stderr_line_reader_caps_long_line_and_total_bytes_while_parsing_valid_lines() {
+        let max_line_bytes = 256;
+        let max_stderr_bytes = 512;
+        let json1 = b"{\"$message_type\":\"artifact\",\"emit\":\"metadata\",\"artifact\":\"a.rmeta\"}\n";
+        let mut spam_line = vec![b'x'; max_line_bytes * 2];
+        spam_line.push(b'\n');
+        let json2 = b"{\"$message_type\":\"artifact\",\"emit\":\"metadata\",\"artifact\":\"b.rmeta\"}\n";
+        let mut trailing_spam = vec![b'z'; max_stderr_bytes * 2];
+        trailing_spam.push(b'\n');
+
+        let mut raw_stream = Vec::new();
+        raw_stream.extend_from_slice(json1);
+        raw_stream.extend_from_slice(&spam_line);
+        raw_stream.extend_from_slice(json2);
+        raw_stream.extend_from_slice(&trailing_spam);
+
+        let (mut writer, reader) = tokio::io::duplex(1024);
+        let writer_task = tokio::spawn(async move {
+            writer.write_all(&raw_stream).await?;
+            writer.shutdown().await?;
+            Ok::<(), std::io::Error>(())
+        });
+
+        let mut line_reader = BoundedStderrLineReader::new(reader, max_stderr_bytes, max_line_bytes);
+        let first = line_reader
+            .next_line(true)
+            .await
+            .expect("first line ok")
+            .expect("expected json1");
+        assert_eq!(first, json1);
+
+        let second = line_reader
+            .next_line(true)
+            .await
+            .expect("second line ok")
+            .expect("expected json2 after skipping oversized line");
+        assert_eq!(second, json2);
+
+        assert!(
+            line_reader
+                .next_line(false)
+                .await
+                .expect("drain ok")
+                .is_none()
+        );
+
+        writer_task
+            .await
+            .expect("writer task panicked")
+            .expect("writer should drain cleanly to EOF");
+
+        let captured = line_reader.into_captured();
+        assert_eq!(captured.len(), max_stderr_bytes);
+        assert!(captured.starts_with(json1));
+    }
+
+    #[tokio::test]
+    async fn build_bitcode_lld_swap_replacements_rejects_excess_objects_and_excess_shims() {
+        let dir = TempDir::new().unwrap();
+        let emit_dir = dir.path().join("emit");
+        let tmp_dir = dir.path().join("tmp");
+        let bc_obj_dir = dir.path().join("bc_objs");
+        std::fs::create_dir_all(&emit_dir).unwrap();
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::fs::create_dir_all(&bc_obj_dir).unwrap();
+        let llvm_lib_path = dir.path().join("libLLVM.so");
+        let spec = crate::worker::bitcode::BitcodeCodeGenSpec {
+            embed_bitcode: false,
+            ..Default::default()
+        };
+
+        let too_many_objs: Vec<String> = (0..=MAX_BITCODE_SWAP_OBJECTS)
+            .map(|i| format!("{CANONICAL_PREFIX}/emit/obj_{i}.rcgu.o"))
+            .collect();
+        let err_objs = build_bitcode_lld_swap_replacements(
+            too_many_objs,
+            &HashMap::new(),
+            &emit_dir,
+            &tmp_dir,
+            &bc_obj_dir,
+            &llvm_lib_path,
+            &spec,
+            true,
+            &WorkerSandboxMode::None,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_objs.to_string().contains("exceeding limit"),
+            "expected object cap error, got {err_objs:#}"
+        );
+
+        let err_shims = build_bitcode_lld_swap_replacements_with_limits(
+            vec![format!("{CANONICAL_PREFIX}/tmp/unmatched_shim.rcgu.o")],
+            &HashMap::new(),
+            &emit_dir,
+            &tmp_dir,
+            &bc_obj_dir,
+            &llvm_lib_path,
+            &spec,
+            true,
+            &WorkerSandboxMode::None,
+            Duration::from_secs(5),
+            10,
+            0,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_shims.to_string().contains("on-demand shim compiles"),
+            "expected shim cap error, got {err_shims:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_bitcode_swap_response_respects_write_timeout() {
+        let (mut writer, _reader) = tokio::net::UnixStream::pair().unwrap();
+        let big_chunk = [0u8; 4096];
+        loop {
+            match writer.try_write(&big_chunk) {
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("unexpected try_write error: {e}"),
+            }
+        }
+        let one_byte = [0u8; 1];
+        loop {
+            match writer.try_write(&one_byte) {
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("unexpected 1-byte try_write error: {e}"),
+            }
+        }
+
+        let resp = crate::worker::lld_driver::LldBitcodeSwapResponse {
+            ok: true,
+            replacements: HashMap::new(),
+            error: None,
+        };
+        let err = send_bitcode_swap_response_with_timeout(
+            &mut writer,
+            &resp,
+            Duration::from_millis(50),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("timed out"),
+            "expected write timeout error, got {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bitcode_cgu_read_semaphore_bounds_concurrency() {
+        use std::sync::atomic::AtomicUsize;
+
+        let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_BITCODE_CGU_READS));
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let mut join_set = tokio::task::JoinSet::new();
+
+        for _ in 0..32 {
+            let sem_c = Arc::clone(&sem);
+            let active_c = Arc::clone(&active);
+            let max_active_c = Arc::clone(&max_active);
+            join_set.spawn(async move {
+                let _permit = sem_c.acquire_owned().await.unwrap();
+                let cur = active_c.fetch_add(1, Ordering::SeqCst) + 1;
+                max_active_c.fetch_max(cur, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                active_c.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+
+        while let Some(res) = join_set.join_next().await {
+            res.expect("task should not panic");
+        }
+        let observed_max = max_active.load(Ordering::SeqCst);
+        assert!(observed_max <= MAX_CONCURRENT_BITCODE_CGU_READS);
+        assert!(observed_max > 1);
+    }
+
+    #[test]
+    fn collect_emit_dir_entries_enforces_file_and_dir_limits_and_total_bytes_check() {
+        let dir = TempDir::new().unwrap();
+        let sub_a = dir.path().join("sub_a");
+        let sub_b = dir.path().join("sub_b");
+        std::fs::create_dir_all(&sub_a).unwrap();
+        std::fs::create_dir_all(&sub_b).unwrap();
+        std::fs::write(dir.path().join("root.rmeta"), b"1").unwrap();
+        std::fs::write(sub_a.join("a.o"), b"2").unwrap();
+        std::fs::write(sub_b.join("b.o"), b"3").unwrap();
+
+        let ok = collect_emit_dir_entries(dir.path(), 3, 2).expect("within limits");
+        assert_eq!(ok.len(), 3);
+        assert_eq!(ok[0].0, "root.rmeta");
+        assert_eq!(ok[1].0, "sub_a/a.o");
+        assert_eq!(ok[2].0, "sub_b/b.o");
+
+        let file_err = collect_emit_dir_entries(dir.path(), 2, 2).unwrap_err();
+        assert!(
+            file_err.contains("output files"),
+            "expected file limit error, got {file_err}"
+        );
+
+        let dir_err = collect_emit_dir_entries(dir.path(), 3, 1).unwrap_err();
+        assert!(
+            dir_err.contains("directories"),
+            "expected dir limit error, got {dir_err}"
+        );
+
+        let mut acc = 0u64;
+        assert!(check_emit_total_bytes(&mut acc, 100, 150).is_ok());
+        assert_eq!(acc, 100);
+        assert!(check_emit_total_bytes(&mut acc, 50, 150).is_ok());
+        assert_eq!(acc, 150);
+        let bytes_err = check_emit_total_bytes(&mut acc, 1, 150).unwrap_err();
+        assert!(bytes_err.contains("total output size exceeded limit"));
+
+        let mut overflow_acc = u64::MAX - 10;
+        let overflow_err =
+            check_emit_total_bytes(&mut overflow_acc, 20, MAX_EMIT_DIR_TOTAL_BYTES).unwrap_err();
+        assert!(overflow_err.contains("total output size exceeded limit"));
     }
 }
