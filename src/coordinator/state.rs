@@ -12,7 +12,8 @@ use uuid::Uuid;
 use crate::action_cache::{ActionCache, LEGACY_NAMESPACE, PUBLIC_NAMESPACE};
 use crate::action_key::{
     canonical_ws_rel_dir, request_has_tree_bundles, request_needs_glibc,
-    request_requires_cranelift, request_requires_host_abi, requested_manifest_dir_mount,
+    request_requires_clippy, request_requires_cranelift, request_requires_host_abi,
+    requested_manifest_dir_mount,
 };
 use crate::cas::{CasBlobKey, CasError, CasKeyMode, CasStore, HotChunkCache, PinGuard};
 use crate::config::{
@@ -652,6 +653,9 @@ pub(crate) fn should_try_bitcode_sharding(
     config: &CoordinatorConfig,
     req: &ExecuteRequest,
 ) -> bool {
+    if req.driver_kind != crate::proto::DriverKind::Rustc as i32 {
+        return false;
+    }
     if config.cgu_shard_min_duration_ms == 0 {
         return true;
     }
@@ -670,6 +674,9 @@ pub(crate) fn effective_requested_parallel_frontend_threads(
     config: &CoordinatorConfig,
     req: &ExecuteRequest,
 ) -> u32 {
+    if req.driver_kind != crate::proto::DriverKind::Rustc as i32 {
+        return 0;
+    }
     let coord = if (2..=crate::config::MAX_PARALLEL_FRONTEND_THREADS)
         .contains(&config.parallel_frontend_threads)
     {
@@ -866,6 +873,7 @@ struct RustWaiterSpec {
     requires_workspace_layout: bool,
     require_cranelift: bool,
     require_darwin_dsymutil: bool,
+    require_clippy: bool,
 }
 
 #[derive(Debug)]
@@ -918,7 +926,8 @@ impl Drop for QueueWaiterGuard {
     }
 }
 
-type TenantAutoInstallTuple = (String, String, bool);
+type TenantAutoInstallTuple = (String, String, bool, bool);
+type AutoInstallHistoryKey = (String, String, String, bool, bool);
 type TenantAutoInstallQuotaMap = HashMap<String, Vec<(Instant, TenantAutoInstallTuple)>>;
 
 #[derive(Debug, Default)]
@@ -930,7 +939,7 @@ struct RegistryInner {
     tenant_active_jobs: HashMap<String, usize>,
     tenant_active_since: HashMap<String, Instant>,
     tenant_queued_waiters: HashMap<String, usize>,
-    auto_install_history: HashMap<(String, String, String, bool), Instant>,
+    auto_install_history: HashMap<AutoInstallHistoryKey, Instant>,
     tenant_auto_install_quota: TenantAutoInstallQuotaMap,
     wait_queue: BTreeMap<u64, QueuedWaiter>,
     next_waiter_seq: u64,
@@ -1688,6 +1697,7 @@ impl CoordinatorState {
         let requires_workspace_layout = canonical_ws_rel_dir(req).is_some();
         let require_cranelift = request_requires_cranelift(req);
         let require_darwin_dsymutil = crate::action_key::request_requires_darwin_dsymutil(req);
+        let require_clippy = request_requires_clippy(req);
         let clamped_est_ms = req
             .estimated_duration_ms
             .min(self.config.max_estimated_duration_ms);
@@ -1707,6 +1717,7 @@ impl CoordinatorState {
             requires_workspace_layout,
             require_cranelift,
             require_darwin_dsymutil,
+            require_clippy,
         }));
         self.insert_waiter_entry_locked(inner, kind, exclude_worker_id, clamped_est_ms, access)
     }
@@ -1893,7 +1904,7 @@ impl CoordinatorState {
             }
             inner
                 .auto_install_history
-                .retain(|(wid, _, _, _), _| wid != &reg.worker_id);
+                .retain(|(wid, _, _, _, _), _| wid != &reg.worker_id);
             let connected_at_unix_secs = current_unix_secs();
             let new_entry = WorkerSessionEntry {
                 worker_id: reg.worker_id.clone(),
@@ -2178,7 +2189,7 @@ impl CoordinatorState {
             let old = inner.workers.remove(worker_id).expect("checked above");
             inner
                 .auto_install_history
-                .retain(|(wid, _, _, _), _| wid != worker_id);
+                .retain(|(wid, _, _, _, _), _| wid != worker_id);
             let mut senders = Vec::new();
             let mut bitcode_orphans = Vec::new();
             let mut credits = Vec::new();
@@ -2268,7 +2279,7 @@ impl CoordinatorState {
                     );
                     inner
                         .auto_install_history
-                        .retain(|(wid, _, _, _), _| wid != worker_id);
+                        .retain(|(wid, _, _, _, _), _| wid != worker_id);
                 }
             }
             for (ns, ms) in credits {
@@ -2334,6 +2345,7 @@ impl CoordinatorState {
         let requires_manifest_dir_mount = requested_manifest_dir_mount(req).is_some();
         let requires_workspace_layout = canonical_ws_rel_dir(req).is_some();
         let require_cranelift = request_requires_cranelift(req);
+        let require_clippy = request_requires_clippy(req);
 
         let clamped_est_ms = req
             .estimated_duration_ms
@@ -2453,6 +2465,7 @@ impl CoordinatorState {
                         req.rustc_commit_hash.clone(),
                         req.target_triple.clone(),
                         require_cranelift,
+                        require_clippy,
                     );
                     if !auto_install_history.contains_key(&key) {
                         candidate_workers.push((w.worker_id.clone(), w.tx.clone()));
@@ -2468,6 +2481,7 @@ impl CoordinatorState {
                                     req.rustc_commit_hash.clone(),
                                     req.target_triple.clone(),
                                     require_cranelift,
+                                    require_clippy,
                                 ),
                                 limit,
                                 now,
@@ -2492,6 +2506,7 @@ impl CoordinatorState {
                                 req.rustc_commit_hash.clone(),
                                 req.target_triple.clone(),
                                 require_cranelift,
+                                require_clippy,
                             );
                             if let Entry::Vacant(e) = auto_install_history.entry(key) {
                                 e.insert(now);
@@ -2876,6 +2891,9 @@ impl CoordinatorState {
         explicit_codegen_units: Option<u32>,
         access: &DispatchAccess,
     ) -> Option<ShardedAssignment> {
+        if req.driver_kind != crate::proto::DriverKind::Rustc as i32 {
+            return None;
+        }
         if req.rustc_commit_hash == "unknown" || req.rustc_commit_hash.is_empty() {
             return None;
         }
@@ -3013,6 +3031,9 @@ impl CoordinatorState {
         explicit_codegen_units: Option<u32>,
         access: &DispatchAccess,
     ) -> Option<ClientShardsAssignment> {
+        if req.driver_kind != crate::proto::DriverKind::Rustc as i32 {
+            return None;
+        }
         if req.rustc_commit_hash == "unknown"
             || req.rustc_commit_hash.is_empty()
             || max_remote_shards == 0
@@ -3138,6 +3159,9 @@ impl CoordinatorState {
         req: &ExecuteRequest,
         access: &DispatchAccess,
     ) -> Option<AssignedJob> {
+        if req.driver_kind != crate::proto::DriverKind::Rustc as i32 {
+            return None;
+        }
         if req.rustc_commit_hash.is_empty()
             || req.rustc_commit_hash == "unknown"
             || req.llvm_version.is_empty()
@@ -3201,6 +3225,7 @@ impl CoordinatorState {
                         Some(target_arch),
                         require_darwin_dsymutil,
                         require_darwin_llvm_ar,
+                        false,
                     ) && w.cpu_cores > 0
                     && w.max_concurrent_jobs > 0
                     && worker_active_load(w) < w.max_concurrent_jobs as usize
@@ -3783,6 +3808,7 @@ impl CoordinatorState {
             (workers, cluster_cores, total_active_jobs)
         };
 
+        let supports_auto_install = workers.iter().any(|w| w.auto_install_toolchains);
         let cas_stats = self.cas.stats();
         let action_cache_entries = self.action_cache.entry_count()?;
 
@@ -3801,7 +3827,7 @@ impl CoordinatorState {
                 cluster_cores,
                 None,
             ),
-            supports_auto_install: false,
+            supports_auto_install,
         })
     }
 
@@ -3841,6 +3867,7 @@ impl CoordinatorState {
                     llvm_targets: Vec<String>,
                     parallel_frontend_supported: bool,
                     cranelift_supported: bool,
+                    clippy_supported: bool,
                 }
 
                 impl CanonicalToolchainKey {
@@ -3863,6 +3890,7 @@ impl CoordinatorState {
                             llvm_targets,
                             parallel_frontend_supported: tc.parallel_frontend_supported,
                             cranelift_supported: tc.cranelift_supported,
+                            clippy_supported: tc.clippy_supported,
                         }
                     }
 
@@ -3881,7 +3909,7 @@ impl CoordinatorState {
                             llvm_targets: self.llvm_targets.clone(),
                             parallel_frontend_supported: self.parallel_frontend_supported,
                             cranelift_supported: self.cranelift_supported,
-                            clippy_supported: false,
+                            clippy_supported: self.clippy_supported,
                         }
                     }
                 }
@@ -3937,13 +3965,15 @@ impl CoordinatorState {
                     Option<CanonicalClangKey>,
                 );
 
-                let grouped: BTreeMap<GroupKey, GroupAcc> = {
+                let (grouped, any_worker_auto_install): (BTreeMap<GroupKey, GroupAcc>, bool) = {
                     let inner = self.inner.lock().expect("coordinator state mutex poisoned");
                     let mut map: BTreeMap<GroupKey, GroupAcc> = BTreeMap::new();
+                    let mut any_auto_install = false;
                     for w in inner.workers.values() {
                         if w.draining || !worker_matches_access(w, &access) {
                             continue;
                         }
+                        any_auto_install |= w.auto_install_toolchains;
                         let mut canonical_toolchains: Vec<CanonicalToolchainKey> = w
                             .toolchains
                             .iter()
@@ -3972,8 +4002,9 @@ impl CoordinatorState {
                             acc.speed_score = w.last_speed_score;
                         }
                     }
-                    map
+                    (map, any_auto_install)
                 };
+                let supports_auto_install = access.allow_auto_install && any_worker_auto_install;
 
                 let mut raw_slots_per_group = Vec::with_capacity(grouped.len());
                 let mut raw_cores_per_group = Vec::with_capacity(grouped.len());
@@ -4138,7 +4169,7 @@ impl CoordinatorState {
                         cluster_cores,
                         slot_cap,
                     ),
-                    supports_auto_install: false,
+                    supports_auto_install,
                 })
             }
         }
@@ -5416,6 +5447,7 @@ fn toolchain_matches_spec(
     require_cgu_sharding: bool,
     require_cranelift: bool,
     require_bitcode_target_arch: Option<&str>,
+    require_clippy: bool,
 ) -> bool {
     tc.commit_hash != "unknown"
         && tc.rustc_release == rustc_release
@@ -5433,6 +5465,7 @@ fn toolchain_matches_spec(
         && tc.target_triples.iter().any(|t| t == target_triple)
         && (!require_cgu_sharding || tc.cgu_sharding_supported)
         && (!require_cranelift || tc.cranelift_supported)
+        && (!require_clippy || tc.clippy_supported)
         && require_bitcode_target_arch.is_none_or(|arch| {
             tc.bitcode_sharding_supported && tc.llvm_targets.iter().any(|t| t == arch)
         })
@@ -5461,6 +5494,7 @@ fn worker_supports_parallel_frontend(
             false,
             require_cranelift,
             require_bitcode_target_arch,
+            false,
         )
     };
     // Prefer exact host_triple match when present; fall back to cross-host match when
@@ -5500,6 +5534,7 @@ fn worker_matches_spec(
     require_bitcode_target_arch: Option<&str>,
     require_darwin_dsymutil: bool,
     require_darwin_llvm_ar: bool,
+    require_clippy: bool,
 ) -> bool {
     if worker.max_concurrent_jobs == 0 {
         return false;
@@ -5562,6 +5597,7 @@ fn worker_matches_spec(
             require_cgu_sharding,
             require_cranelift,
             require_bitcode_target_arch,
+            require_clippy,
         )
     })
 }
@@ -5658,6 +5694,7 @@ fn matches_requirements(
     let requires_manifest_dir_mount = requested_manifest_dir_mount(req).is_some();
     let requires_workspace_layout = canonical_ws_rel_dir(req).is_some();
     let require_darwin_dsymutil = crate::action_key::request_requires_darwin_dsymutil(req);
+    let require_clippy = request_requires_clippy(req);
     worker_matches_spec(
         worker,
         &req.rustc_release,
@@ -5678,6 +5715,7 @@ fn matches_requirements(
         None,
         require_darwin_dsymutil,
         false,
+        require_clippy,
     )
 }
 
@@ -5751,6 +5789,7 @@ fn waiter_matches_worker(waiter: &QueuedWaiter, worker: &WorkerSessionEntry) -> 
             None,
             spec.require_darwin_dsymutil,
             false,
+            spec.require_clippy,
         ),
         WaiterKind::C {
             target_triple,
@@ -10914,6 +10953,7 @@ mod tests {
             false,
             false,
             None,
+            false,
         ));
         assert!(toolchain_matches_spec(
             &darwin_capable_tc,
@@ -10927,6 +10967,7 @@ mod tests {
             false,
             false,
             None,
+            false,
         ));
 
         // Linux ClientVirtualSysroot accepts GNU-only lld as well as Darwin-capable lld.
@@ -10942,6 +10983,7 @@ mod tests {
             false,
             false,
             None,
+            false,
         ));
 
         // LinkMode::None does not require supports_darwin_lld_linking.
@@ -10957,6 +10999,7 @@ mod tests {
             false,
             false,
             None,
+            false,
         ));
 
         // 2. CanonicalToolchainKey preserves supports_darwin_lld_linking in multi-tenant GetClusterStatus.
@@ -12730,7 +12773,12 @@ mod tests {
             assert!(allow_tenant_auto_install_locked(
                 &mut quota_map,
                 "acme",
-                (format!("c{i}"), "x86_64-unknown-linux-gnu".to_string(), false),
+                (
+                    format!("c{i}"),
+                    "x86_64-unknown-linux-gnu".to_string(),
+                    false,
+                    false,
+                ),
                 5,
                 t0,
             ));
@@ -12739,14 +12787,24 @@ mod tests {
         assert!(allow_tenant_auto_install_locked(
             &mut quota_map,
             "acme",
-            ("c1".to_string(), "x86_64-unknown-linux-gnu".to_string(), false),
+            (
+                "c1".to_string(),
+                "x86_64-unknown-linux-gnu".to_string(),
+                false,
+                false,
+            ),
             5,
             t0 + Duration::from_secs(60),
         ));
         assert!(!allow_tenant_auto_install_locked(
             &mut quota_map,
             "acme",
-            ("c6".to_string(), "x86_64-unknown-linux-gnu".to_string(), false),
+            (
+                "c6".to_string(),
+                "x86_64-unknown-linux-gnu".to_string(),
+                false,
+                false,
+            ),
             5,
             t0 + TENANT_AUTO_INSTALL_WINDOW - Duration::from_secs(1),
         ));
@@ -12754,7 +12812,12 @@ mod tests {
         assert!(allow_tenant_auto_install_locked(
             &mut quota_map,
             "acme",
-            ("c6".to_string(), "x86_64-unknown-linux-gnu".to_string(), false),
+            (
+                "c6".to_string(),
+                "x86_64-unknown-linux-gnu".to_string(),
+                false,
+                false,
+            ),
             5,
             t0 + TENANT_AUTO_INSTALL_WINDOW,
         ));
@@ -12762,9 +12825,260 @@ mod tests {
         assert!(!allow_tenant_auto_install_locked(
             &mut quota_map,
             "zero",
-            ("c1".to_string(), "x86_64-unknown-linux-gnu".to_string(), false),
+            (
+                "c1".to_string(),
+                "x86_64-unknown-linux-gnu".to_string(),
+                false,
+                false,
+            ),
             0,
             t0,
         ));
+    }
+
+    #[tokio::test]
+    async fn worker_matching_waiters_auto_install_and_anonymized_status_preserve_clippy_supported() {
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                require_sandboxed_workers: Some(false),
+                parallel_frontend_threads: 4,
+                cgu_shard_min_duration_ms: 0,
+                tenant_auto_install_max_per_day: 5,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+
+        let worker_tok = AuthPrincipal::Worker {
+            token_id: "tok_w".to_string(),
+            allowed_pools: vec![crate::config::DEFAULT_TENANT_POOL.to_string()],
+            worker_id_prefix: None,
+        };
+
+        let make_tc = |target: &str, clippy_supported: bool| ToolchainInfo {
+            rustc_release: "1.99.0-nightly".to_string(),
+            commit_hash: "deadbeefcafebabe".to_string(),
+            commit_date: "2026-11-03".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "21.1".to_string(),
+            target_triples: vec![target.to_string()],
+            cgu_sharding_supported: true,
+            supports_sysroot_lld_linking: true,
+            bitcode_sharding_supported: true,
+            llvm_targets: vec!["x86_64".to_string()],
+            parallel_frontend_supported: true,
+            cranelift_supported: false,
+            supports_darwin_lld_linking: false,
+            clippy_supported,
+        };
+
+        let register_w =
+            |st: &CoordinatorState, worker_id: &str, speed: f64, auto_install: bool, tc: ToolchainInfo| {
+                let sid = st.alloc_session_id();
+                let (tx, rx) = mpsc::channel(16);
+                let (sd_tx, _sd_rx) = oneshot::channel();
+                st.register_worker_for_principal(
+                    &worker_tok,
+                    sid,
+                    WorkerRegister {
+                        worker_id: worker_id.to_string(),
+                        cpu_cores: 8,
+                        max_concurrent_jobs: 1,
+                        toolchains: vec![tc],
+                        glibc_version: None,
+                        auto_install_toolchains: auto_install,
+                        speed_score: speed,
+                        rtt_ms: 0.0,
+                        supports_tree_bundles: true,
+                        supports_native_linking: false,
+                        cas_advertise_url: String::new(),
+                        supports_conditional_overlapped_upload: false,
+                        tenant_pool: crate::config::DEFAULT_TENANT_POOL.to_string(),
+                        ..Default::default()
+                    },
+                    tx,
+                    sd_tx,
+                )
+                .unwrap();
+                (sid, rx)
+            };
+
+        let mut rustc_req = sharding_request();
+        rustc_req.rustc_release = "1.99.0-nightly".to_string();
+        rustc_req.rustc_commit_hash = "deadbeefcafebabe".to_string();
+        rustc_req.host_triple = "x86_64-unknown-linux-gnu".to_string();
+        rustc_req.target_triple = "x86_64-unknown-linux-gnu".to_string();
+        rustc_req.llvm_version = "21.1".to_string();
+        rustc_req.parallel_frontend_threads = 4;
+
+        let mut clippy_req = rustc_req.clone();
+        clippy_req.driver_kind = crate::proto::DriverKind::Clippy as i32;
+
+        // 1. Register an auto-installable worker with clippy_supported = false and missing target
+        //    first to test auto_install_history separation between Rustc and Clippy.
+        let (sid_no_clippy, _rx_no_clippy) = register_w(
+            &state,
+            "w-no-clippy",
+            50.0,
+            true,
+            make_tc("aarch64-unknown-linux-gnu", false),
+        );
+
+        let mut rustc_x86 = rustc_req.clone();
+        rustc_x86.target_triple = "x86_64-unknown-linux-gnu".to_string();
+        // Rustc triggers auto-install for (w-no-clippy, commit, x86_64, false, false).
+        match state.try_assign_job(&rustc_x86, None) {
+            AssignDecision::NoEligibleWorker {
+                auto_install_targets,
+            } => assert_eq!(auto_install_targets.len(), 1),
+            other => panic!("expected NoEligibleWorker for rustc, got {other:?}"),
+        }
+        // Second Rustc request hits cooldown.
+        match state.try_assign_job(&rustc_x86, None) {
+            AssignDecision::NoEligibleWorker {
+                auto_install_targets,
+            } => assert!(auto_install_targets.is_empty()),
+            other => panic!("expected cooldown empty auto_install_targets, got {other:?}"),
+        }
+        // Clippy request on the SAME (worker, commit, target, require_cranelift=false)
+        // must NOT be blocked by the Rustc cooldown!
+        match state.try_assign_job(&clippy_req, None) {
+            AssignDecision::NoEligibleWorker {
+                auto_install_targets,
+            } => assert_eq!(
+                auto_install_targets.len(),
+                1,
+                "Clippy auto-install must use separate cooldown key from Rustc"
+            ),
+            other => panic!("expected NoEligibleWorker for clippy, got {other:?}"),
+        }
+
+        // Update w-no-clippy to have x86_64 target WITHOUT clippy_supported.
+        state.update_toolchains(
+            "w-no-clippy",
+            sid_no_clippy,
+            vec![make_tc("x86_64-unknown-linux-gnu", false)],
+        );
+
+        // Register slower clippy-capable worker w-clippy (auto_install = false).
+        let (sid_clippy, _rx_clippy) = register_w(
+            &state,
+            "w-clippy",
+            5.0,
+            false,
+            make_tc("x86_64-unknown-linux-gnu", true),
+        );
+
+        // 2. Sharding & -Z threads suppression for DriverKind::Clippy.
+        assert!(state.try_assign_sharded_job(&clippy_req, None).is_none());
+        assert!(
+            state
+                .try_assign_client_shards(&clippy_req, None, 2, None)
+                .is_none()
+        );
+        assert!(state.try_assign_bitcode_shard0(&clippy_req).is_none());
+        assert_eq!(
+            effective_requested_parallel_frontend_threads(&cfg.coordinator, &clippy_req),
+            0
+        );
+        assert!(!should_try_bitcode_sharding(&cfg.coordinator, &clippy_req));
+
+        // 3. Clippy request skips faster w-no-clippy and matches w-clippy with 0 -Z threads and 1 slot.
+        let clippy_job = match state.try_assign_job(&clippy_req, None) {
+            AssignDecision::Assigned(job) => job,
+            other => panic!("expected Assigned for clippy_req, got {other:?}"),
+        };
+        assert_eq!(clippy_job.worker_id, "w-clippy");
+        assert_eq!(clippy_job.parallel_frontend_threads, 0);
+        assert_eq!(clippy_job.cpu_slots, 1);
+
+        // 4. RustWaiterSpec wakes ONLY on clippy_supported worker.
+        let waiter = state.register_queue_waiter(&clippy_req, None);
+        let mut notified = Box::pin(waiter.notified_owned());
+        notified.as_mut().enable();
+
+        // Busy and free a non-clippy worker: must NOT wake clippy waiter.
+        let rustc_job = match state.try_assign_job(&rustc_req, None) {
+            AssignDecision::Assigned(job) => job,
+            other => panic!("expected Assigned for rustc_req on w-no-clippy, got {other:?}"),
+        };
+        assert_eq!(rustc_job.worker_id, "w-no-clippy");
+        state.finish_job(
+            sid_no_clippy,
+            &rustc_job.job_id,
+            JobEvent::Failed("done".to_string()),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), &mut notified)
+                .await
+                .is_err(),
+            "freeing non-clippy worker must not wake Clippy waiter"
+        );
+
+        // Freeing w-clippy MUST wake Clippy waiter.
+        state.finish_job(
+            sid_clippy,
+            &clippy_job.job_id,
+            JobEvent::Failed("done".to_string()),
+        );
+        tokio::time::timeout(Duration::from_secs(1), &mut notified)
+            .await
+            .expect("freeing clippy-capable worker must wake Clippy waiter");
+        drop(waiter);
+
+        // 5. CanonicalToolchainKey preserves clippy_supported, and ClusterStatus.supports_auto_install
+        //    reflects accessible auto_install workers & tenant allow_auto_install without leaking per-worker flags.
+        let tenant = AuthPrincipal::Tenant {
+            token_id: "tok_t1".to_string(),
+            tenant_id: "acme".to_string(),
+            allowed_pools: vec![crate::config::DEFAULT_TENANT_POOL.to_string()],
+            quotas: Default::default(),
+            suspended: false,
+        };
+        let status_auto = state.cluster_status_for_principal(&tenant, None).unwrap();
+        assert!(status_auto.supports_auto_install);
+        assert_eq!(status_auto.workers.len(), 2);
+        assert!(status_auto.workers.iter().all(|w| !w.auto_install_toolchains));
+        let clippy_flags: Vec<bool> = status_auto
+            .workers
+            .iter()
+            .flat_map(|w| w.toolchains.iter().map(|tc| tc.clippy_supported))
+            .collect();
+        assert!(clippy_flags.contains(&true));
+        assert!(clippy_flags.contains(&false));
+
+        let legacy_status = state.cluster_status(None).unwrap();
+        assert!(legacy_status.supports_auto_install);
+
+        // When tenant_auto_install_max_per_day == 0, tenant sees supports_auto_install == false
+        // even when a non-draining accessible worker has auto_install_toolchains == true.
+        let dir2 = TempDir::new().unwrap();
+        let cfg_no_auto = Config {
+            data_dir: Some(dir2.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                require_sandboxed_workers: Some(false),
+                tenant_auto_install_max_per_day: 0,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state_no_auto = CoordinatorState::open(&cfg_no_auto).unwrap();
+        let _r_no_auto = register_w(
+            &state_no_auto,
+            "w-auto",
+            10.0,
+            true,
+            make_tc("x86_64-unknown-linux-gnu", true),
+        );
+        let status_tenant_no_auto = state_no_auto
+            .cluster_status_for_principal(&tenant, None)
+            .unwrap();
+        assert!(!status_tenant_no_auto.supports_auto_install);
+        assert!(state_no_auto.cluster_status(None).unwrap().supports_auto_install);
     }
 }

@@ -1,5 +1,6 @@
 use crate::proto::{
-    CANONICAL_PREFIX, EnvVar, ExecuteRequest, ExecuteShardsRequest, LinkMode, RemapOverride,
+    CANONICAL_PREFIX, DriverKind, EnvVar, ExecuteRequest, ExecuteShardsRequest, InputFile,
+    InputKind, LinkMode, RemapOverride, RustdocMergeMode,
 };
 
 const CANONICAL_EMIT_DIR: &str = "/__shardc__/emit";
@@ -176,10 +177,25 @@ const FORBIDDEN_CODEGEN_KEYS: &[&str] = &[
 ];
 
 /// Validates untrusted `ExecuteRequest` fields before Coordinator queuing/dispatch
-/// or Worker execution (`target_triple`, `link_mode`, `normalized_args`, `normalized_env`).
+/// or Worker execution (`driver_kind`, `target_triple`, `link_mode`, `input_manifest`,
+/// `normalized_args`, `normalized_env`).
 pub fn validate_execute_request_args_and_env(req: &ExecuteRequest) -> Result<(), String> {
+    let driver_kind = DriverKind::try_from(req.driver_kind)
+        .map_err(|_| format!("unsupported driver_kind: {}", req.driver_kind))?;
+    let merge_mode = RustdocMergeMode::try_from(req.rustdoc_merge_mode)
+        .map_err(|_| format!("unsupported rustdoc_merge_mode: {}", req.rustdoc_merge_mode))?;
+    if driver_kind == DriverKind::RustdocTest {
+        return Err("driver_kind DRIVER_KIND_RUSTDOC_TEST is not yet supported".to_string());
+    }
+    if merge_mode != RustdocMergeMode::RustdocMergeDefault {
+        return Err("rustdoc_merge_mode is only allowed for DRIVER_KIND_RUSTDOC_TEST".to_string());
+    }
+
     let link_mode = LinkMode::try_from(req.link_mode)
         .map_err(|_| format!("invalid link_mode: {}", req.link_mode))?;
+    if driver_kind == DriverKind::Clippy && link_mode != LinkMode::None {
+        return Err("DRIVER_KIND_CLIPPY requires LINK_MODE_NONE".to_string());
+    }
 
     if !crate::worker::toolchain::validate_toolchain_spec(&req.target_triple)
         || req.target_triple.to_ascii_lowercase().ends_with(".json")
@@ -187,8 +203,52 @@ pub fn validate_execute_request_args_and_env(req: &ExecuteRequest) -> Result<(),
         return Err(format!("invalid target_triple: {:?}", req.target_triple));
     }
 
+    validate_clippy_conf_manifest(&req.input_manifest, driver_kind)?;
     validate_normalized_args(&req.normalized_args, link_mode, &req.target_triple)?;
-    validate_normalized_env(&req.normalized_env)?;
+    validate_normalized_env(&req.normalized_env, driver_kind)?;
+    Ok(())
+}
+
+/// Validates `clippy_conf/` entries in `manifest` for driver gating, regular file kind,
+/// safe canonical path, non-executable/non-symlink attributes, and at-most-one cardinality.
+pub fn validate_clippy_conf_manifest(
+    manifest: &[InputFile],
+    driver_kind: DriverKind,
+) -> Result<(), String> {
+    let mut seen_clippy_conf = false;
+    for entry in manifest {
+        if entry.canonical_path == "clippy_conf" || entry.canonical_path.starts_with("clippy_conf/")
+        {
+            if driver_kind != DriverKind::Clippy {
+                return Err(format!(
+                    "clippy_conf manifest entry {:?} is only allowed for DRIVER_KIND_CLIPPY",
+                    entry.canonical_path
+                ));
+            }
+            if entry.kind != InputKind::Regular as i32 {
+                return Err(format!(
+                    "clippy_conf manifest entry {:?} must be INPUT_KIND_REGULAR",
+                    entry.canonical_path
+                ));
+            }
+            if !crate::action_key::is_valid_clippy_conf_canonical_path(&entry.canonical_path) {
+                return Err(format!(
+                    "invalid clippy_conf canonical_path: {:?}",
+                    entry.canonical_path
+                ));
+            }
+            if entry.is_executable || !entry.symlink_target.is_empty() {
+                return Err(format!(
+                    "clippy_conf manifest entry {:?} must not be executable or have symlink_target",
+                    entry.canonical_path
+                ));
+            }
+            if seen_clippy_conf {
+                return Err("duplicate clippy_conf manifest entry".to_string());
+            }
+            seen_clippy_conf = true;
+        }
+    }
     Ok(())
 }
 
@@ -198,6 +258,9 @@ pub fn validate_execute_shards_request(req: &ExecuteShardsRequest) -> Result<(),
         .base_request
         .as_ref()
         .ok_or_else(|| "ExecuteShardsRequest missing base_request".to_string())?;
+    if base.driver_kind != DriverKind::Rustc as i32 {
+        return Err("ExecuteShards only supports DRIVER_KIND_RUSTC".to_string());
+    }
     validate_execute_request_args_and_env(base)?;
     validate_remap_overrides(&req.remap_overrides)?;
     Ok(())
@@ -1094,9 +1157,10 @@ fn validate_normalized_args(
     Ok(())
 }
 
-fn validate_normalized_env(env: &[EnvVar]) -> Result<(), String> {
+fn validate_normalized_env(env: &[EnvVar], driver_kind: DriverKind) -> Result<(), String> {
     let mut seen_manifest_dir = false;
-    for EnvVar { key, value } in env {
+    let mut seen_clippy_conf_dir = false;
+    for ev @ EnvVar { key, value } in env {
         if key.is_empty() || key.len() > MAX_ENV_KEY_LEN {
             return Err(format!("invalid env key length: {:?}", key));
         }
@@ -1116,6 +1180,27 @@ fn validate_normalized_env(env: &[EnvVar]) -> Result<(), String> {
                 .any(|p| upper.starts_with(p))
         {
             return Err(format!("forbidden environment variable: {key:?}"));
+        }
+        if upper.starts_with("CLIPPY_") {
+            if driver_kind != DriverKind::Clippy {
+                return Err(format!(
+                    "CLIPPY_* env var {key:?} is only allowed for DRIVER_KIND_CLIPPY"
+                ));
+            }
+            match key.as_str() {
+                "CLIPPY_ARGS" => crate::action_key::validate_clippy_args(&ev.value)?,
+                "CLIPPY_CONF_DIR" => {
+                    if seen_clippy_conf_dir {
+                        return Err("duplicate CLIPPY_CONF_DIR env var".to_string());
+                    }
+                    crate::action_key::validate_clippy_conf_dir_canonical(&ev.value)?;
+                    seen_clippy_conf_dir = true;
+                }
+                "CLIPPY_DISABLE_DOCS_LINKS" => {
+                    crate::action_key::validate_clippy_disable_docs_links(&ev.value)?
+                }
+                _ => return Err(format!("unsupported CLIPPY_* env var: {key:?}")),
+            }
         }
         if key == "CARGO_MANIFEST_DIR" {
             if seen_manifest_dir {
@@ -2425,5 +2510,185 @@ mod tests {
         let mut del_out = base_valid_execute_c_request();
         del_out.output_rel_path = "bad\x7f.o".to_string();
         assert!(validate_execute_c_request(&del_out).is_err());
+    }
+
+    #[test]
+    fn validate_execute_request_clippy_rules_and_security_guards() {
+        let valid_digest = "a".repeat(64);
+        let clippy_conf_entry = InputFile {
+            canonical_path: "clippy_conf/clippy.toml".to_string(),
+            kind: InputKind::Regular as i32,
+            is_executable: false,
+            digest: valid_digest.clone(),
+            symlink_target: String::new(),
+        };
+
+        // 1. Valid Clippy request with CLIPPY_ARGS, CLIPPY_CONF_DIR, CLIPPY_DISABLE_DOCS_LINKS,
+        //    and clippy_conf/clippy.toml.
+        let mut valid_clippy = base_valid_request();
+        valid_clippy.driver_kind = DriverKind::Clippy as i32;
+        valid_clippy.link_mode = LinkMode::None as i32;
+        valid_clippy.normalized_env = vec![
+            EnvVar {
+                key: "CLIPPY_ARGS".to_string(),
+                value: "__CLIPPY_HACKERY__--no-deps__CLIPPY_HACKERY__-D__CLIPPY_HACKERY__warnings__CLIPPY_HACKERY__".to_string(),
+            },
+            EnvVar {
+                key: "CLIPPY_CONF_DIR".to_string(),
+                value: "/__shardc__/clippy_conf".to_string(),
+            },
+            EnvVar {
+                key: "CLIPPY_DISABLE_DOCS_LINKS".to_string(),
+                value: "1".to_string(),
+            },
+        ];
+        valid_clippy.input_manifest = vec![clippy_conf_entry.clone()];
+        assert_eq!(validate_execute_request_args_and_env(&valid_clippy), Ok(()));
+
+        // 2. Reject CLIPPY_* env vars on Rustc.
+        for key in [
+            "CLIPPY_ARGS",
+            "CLIPPY_CONF_DIR",
+            "CLIPPY_DISABLE_DOCS_LINKS",
+            "clippy_args",
+        ] {
+            let mut rustc_req = base_valid_request();
+            rustc_req.normalized_env.push(EnvVar {
+                key: key.to_string(),
+                value: String::new(),
+            });
+            assert!(
+                validate_execute_request_args_and_env(&rustc_req).is_err(),
+                "expected Rustc to reject {key}"
+            );
+        }
+
+        // 3. Reject arbitrary CLIPPY_CONF_DIR, duplicate CLIPPY_CONF_DIR, and unsupported CLIPPY_*.
+        for bad_conf_dir in ["/etc", "/__shardc__/ws", "/__shardc__/clippy_conf/sub", ""] {
+            let mut req = valid_clippy.clone();
+            req.normalized_env = vec![EnvVar {
+                key: "CLIPPY_CONF_DIR".to_string(),
+                value: bad_conf_dir.to_string(),
+            }];
+            assert!(
+                validate_execute_request_args_and_env(&req).is_err(),
+                "expected rejection for CLIPPY_CONF_DIR={bad_conf_dir:?}"
+            );
+        }
+
+        let mut dup_conf_dir = valid_clippy.clone();
+        dup_conf_dir.normalized_env.push(EnvVar {
+            key: "CLIPPY_CONF_DIR".to_string(),
+            value: "/__shardc__/src".to_string(),
+        });
+        assert!(validate_execute_request_args_and_env(&dup_conf_dir).is_err());
+
+        let mut bad_clippy_key = valid_clippy.clone();
+        bad_clippy_key.normalized_env.push(EnvVar {
+            key: "CLIPPY_EVIL".to_string(),
+            value: "1".to_string(),
+        });
+        assert!(validate_execute_request_args_and_env(&bad_clippy_key).is_err());
+
+        // 4. Reject unsafe CLIPPY_ARGS and bad CLIPPY_DISABLE_DOCS_LINKS.
+        for bad_args in [
+            "-C__CLIPPY_HACKERY__linker=sh",
+            "-Z__CLIPPY_HACKERY__unstable-options",
+            "--fix",
+            "-W__CLIPPY_HACKERY__help",
+        ] {
+            let mut req = valid_clippy.clone();
+            req.normalized_env = vec![EnvVar {
+                key: "CLIPPY_ARGS".to_string(),
+                value: bad_args.to_string(),
+            }];
+            assert!(
+                validate_execute_request_args_and_env(&req).is_err(),
+                "expected rejection for CLIPPY_ARGS={bad_args:?}"
+            );
+        }
+
+        let mut bad_docs_links = valid_clippy.clone();
+        bad_docs_links.normalized_env = vec![EnvVar {
+            key: "CLIPPY_DISABLE_DOCS_LINKS".to_string(),
+            value: "yes".to_string(),
+        }];
+        assert!(validate_execute_request_args_and_env(&bad_docs_links).is_err());
+
+        // 5. Reject clippy_conf/ symlink, traversal, wrong filename, executable, duplicate, and non-Clippy.
+        let mut symlink_conf = valid_clippy.clone();
+        symlink_conf.input_manifest = vec![InputFile {
+            canonical_path: "clippy_conf/clippy.toml".to_string(),
+            kind: InputKind::Symlink as i32,
+            is_executable: false,
+            digest: String::new(),
+            symlink_target: "/etc/passwd".to_string(),
+        }];
+        assert!(validate_execute_request_args_and_env(&symlink_conf).is_err());
+
+        for bad_path in [
+            "clippy_conf",
+            "clippy_conf/other.toml",
+            "clippy_conf/../etc/passwd",
+            "clippy_conf/sub/clippy.toml",
+        ] {
+            let mut req = valid_clippy.clone();
+            req.input_manifest = vec![InputFile {
+                canonical_path: bad_path.to_string(),
+                ..clippy_conf_entry.clone()
+            }];
+            assert!(
+                validate_execute_request_args_and_env(&req).is_err(),
+                "expected rejection for clippy_conf path {bad_path:?}"
+            );
+        }
+
+        let mut exec_conf = valid_clippy.clone();
+        exec_conf.input_manifest = vec![InputFile {
+            is_executable: true,
+            ..clippy_conf_entry.clone()
+        }];
+        assert!(validate_execute_request_args_and_env(&exec_conf).is_err());
+
+        let mut dup_conf = valid_clippy.clone();
+        dup_conf.input_manifest = vec![
+            clippy_conf_entry.clone(),
+            InputFile {
+                canonical_path: "clippy_conf/.clippy.toml".to_string(),
+                ..clippy_conf_entry.clone()
+            },
+        ];
+        assert!(validate_execute_request_args_and_env(&dup_conf).is_err());
+
+        let mut rustc_with_conf = base_valid_request();
+        rustc_with_conf.input_manifest = vec![clippy_conf_entry];
+        assert!(validate_execute_request_args_and_env(&rustc_with_conf).is_err());
+
+        // 6. Reject Clippy with link_mode != LINK_MODE_NONE.
+        for bad_mode in [LinkMode::WorkerNativeLibc, LinkMode::ClientVirtualSysroot] {
+            let mut req = valid_clippy.clone();
+            req.link_mode = bad_mode as i32;
+            assert!(validate_execute_request_args_and_env(&req).is_err());
+        }
+
+        // 7. Reject DriverKind::RustdocTest, non-default RustdocMergeMode, and unknown driver_kind.
+        let mut rustdoc_req = base_valid_request();
+        rustdoc_req.driver_kind = DriverKind::RustdocTest as i32;
+        assert!(validate_execute_request_args_and_env(&rustdoc_req).is_err());
+
+        let mut bad_merge = base_valid_request();
+        bad_merge.rustdoc_merge_mode = RustdocMergeMode::RustdocMergeForceMerged as i32;
+        assert!(validate_execute_request_args_and_env(&bad_merge).is_err());
+
+        let mut unknown_driver = base_valid_request();
+        unknown_driver.driver_kind = 99;
+        assert!(validate_execute_request_args_and_env(&unknown_driver).is_err());
+
+        // 8. Reject ExecuteShards with DriverKind::Clippy.
+        let shards_clippy = ExecuteShardsRequest {
+            base_request: Some(valid_clippy),
+            ..Default::default()
+        };
+        assert!(validate_execute_shards_request(&shards_clippy).is_err());
     }
 }
