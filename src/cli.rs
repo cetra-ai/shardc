@@ -102,6 +102,8 @@ pub enum Command {
         #[arg(long)]
         auto_install_toolchains: bool,
         #[arg(long)]
+        max_auto_installed_toolchains: Option<usize>,
+        #[arg(long)]
         cas_listen: Option<String>,
         #[arg(long)]
         cas_advertise: Option<String>,
@@ -795,6 +797,7 @@ mod tests {
                     worker_id,
                     allow_root,
                     auto_install_toolchains,
+                    max_auto_installed_toolchains,
                     cas_listen,
                     cas_advertise,
                     tls_ca_cert,
@@ -814,6 +817,7 @@ mod tests {
                     assert_eq!(worker_id.as_deref(), Some("rig-01"));
                     assert!(!allow_root);
                     assert!(auto_install_toolchains);
+                    assert!(max_auto_installed_toolchains.is_none());
                     assert_eq!(cas_listen.as_deref(), Some("0.0.0.0:9900"));
                     assert_eq!(cas_advertise.as_deref(), Some("http://10.0.0.5:9900"));
                     assert!(tls_ca_cert.is_none());
@@ -2267,6 +2271,29 @@ mod tests {
                     assert_eq!(tenant_auto_install_max_per_day, Some(7));
                 }
                 other => panic!("expected Command::Coordinator, got {other:?}"),
+            },
+            other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+
+        let worker_inv = parse_invocation(
+            &args(&[
+                "shardc",
+                "worker",
+                "--max-auto-installed-toolchains",
+                "12",
+            ]),
+            false,
+        )
+        .unwrap();
+        match worker_inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Worker {
+                    max_auto_installed_toolchains,
+                    ..
+                } => {
+                    assert_eq!(max_auto_installed_toolchains, Some(12));
+                }
+                other => panic!("expected Command::Worker, got {other:?}"),
             },
             other => panic!("expected Invocation::Command, got {other:?}"),
         }

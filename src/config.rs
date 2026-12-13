@@ -45,6 +45,7 @@ pub const CGROUP_CPU_MODE_OFF: &str = "off";
 pub const DEFAULT_WORKER_DRAIN_TIMEOUT_SECS: u64 = 110;
 pub const MIN_WORKER_DRAIN_TIMEOUT_SECS: u64 = 1;
 pub const MAX_WORKER_DRAIN_TIMEOUT_SECS: u64 = 3600;
+pub const DEFAULT_MAX_AUTO_INSTALLED_TOOLCHAINS: usize = 12;
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
@@ -312,6 +313,7 @@ pub struct WorkerConfig {
     pub job_timeout_secs: u64,
     pub allow_root: bool,
     pub auto_install_toolchains: bool,
+    pub max_auto_installed_toolchains: usize,
     pub enable_cgu_sharding: bool,
     pub cas_listen: Option<String>,
     pub cas_advertise: Option<String>,
@@ -351,6 +353,7 @@ impl Default for WorkerConfig {
             job_timeout_secs: 600,
             allow_root: false,
             auto_install_toolchains: false,
+            max_auto_installed_toolchains: DEFAULT_MAX_AUTO_INSTALLED_TOOLCHAINS,
             enable_cgu_sharding: true,
             cas_listen: None,
             cas_advertise: None,
@@ -538,6 +541,12 @@ impl Config {
         if let Some(val) = env("SHARDC_WORKER_AUTO_INSTALL") {
             config.worker.auto_install_toolchains =
                 parse_env_bool("SHARDC_WORKER_AUTO_INSTALL", &val)?;
+        }
+        if let Some(val) = env("SHARDC_WORKER_MAX_AUTO_INSTALLED_TOOLCHAINS") {
+            config.worker.max_auto_installed_toolchains = parse_env_int(
+                "SHARDC_WORKER_MAX_AUTO_INSTALLED_TOOLCHAINS",
+                &val,
+            )?;
         }
         if let Some(val) = env("SHARDC_CGU_SHARDING") {
             config.client.cgu_sharding = parse_env_bool("SHARDC_CGU_SHARDING", &val)?;
@@ -4299,6 +4308,44 @@ async_c_cache_puts = false
         assert!(
             err.to_string()
                 .contains("SHARDC_COORDINATOR_TENANT_AUTO_INSTALL_MAX_PER_DAY"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn config_m11d_worker_max_auto_installed_toolchains_default_and_env() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert_eq!(
+            default_cfg.worker.max_auto_installed_toolchains,
+            DEFAULT_MAX_AUTO_INSTALLED_TOOLCHAINS
+        );
+        assert_eq!(default_cfg.worker.max_auto_installed_toolchains, 12);
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("m11d_worker.toml");
+        std::fs::write(
+            &cfg_path,
+            "[worker]\n\
+             max_auto_installed_toolchains = 20\n",
+        )
+        .unwrap();
+        let toml_cfg = Config::load_with_env(Some(&cfg_path), &|_| None).unwrap();
+        assert_eq!(toml_cfg.worker.max_auto_installed_toolchains, 20);
+
+        let env_cfg = Config::load_with_env(Some(&cfg_path), &|k| {
+            (k == "SHARDC_WORKER_MAX_AUTO_INSTALLED_TOOLCHAINS").then(|| "0".to_string())
+        })
+        .unwrap();
+        assert_eq!(env_cfg.worker.max_auto_installed_toolchains, 0);
+
+        let err = Config::load_with_env(None, &|k| {
+            (k == "SHARDC_WORKER_MAX_AUTO_INSTALLED_TOOLCHAINS")
+                .then(|| "not-a-num".to_string())
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("SHARDC_WORKER_MAX_AUTO_INSTALLED_TOOLCHAINS"),
             "unexpected error: {err}"
         );
     }

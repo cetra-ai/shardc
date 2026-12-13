@@ -322,6 +322,7 @@ fn run() -> anyhow::Result<i32> {
                     worker_id,
                     allow_root,
                     auto_install_toolchains,
+                    max_auto_installed_toolchains,
                     cas_listen,
                     cas_advertise,
                     tls_ca_cert,
@@ -354,6 +355,9 @@ fn run() -> anyhow::Result<i32> {
                     }
                     if auto_install_toolchains {
                         config.worker.auto_install_toolchains = true;
+                    }
+                    if let Some(limit) = max_auto_installed_toolchains {
+                        config.worker.max_auto_installed_toolchains = limit;
                     }
                     if let Some(listen) = cas_listen {
                         config.worker.cas_listen = Some(listen);
