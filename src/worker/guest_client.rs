@@ -1024,6 +1024,29 @@ impl GuestDataClient {
         };
         self.send_request_at(header_req, deadline, timeout).await?;
 
+        struct StageCancelOnDrop {
+            inner: Arc<GuestDataClientInner>,
+            stream_id: u64,
+            armed: bool,
+        }
+
+        impl Drop for StageCancelOnDrop {
+            fn drop(&mut self) {
+                if self.armed && !self.inner.shared.is_tainted() {
+                    self.inner.send_cancel_nonblocking(
+                        self.stream_id,
+                        "host cancelled input staging".to_string(),
+                    );
+                }
+            }
+        }
+
+        let mut cancel_guard = StageCancelOnDrop {
+            inner: Arc::clone(&self.inner),
+            stream_id,
+            armed: true,
+        };
+
         if total_size_bytes > 0 {
             let mut sent_bytes: u64 = 0;
             let mut buf = vec![0u8; DEFAULT_GUEST_BLOB_CHUNK_BYTES];
@@ -1036,6 +1059,7 @@ impl GuestDataClient {
                     tokio::time::timeout_at(deadline, reader.read(&mut buf[..max_read])).await;
                 let n = match read_res {
                     Ok(Ok(0)) => {
+                        cancel_guard.armed = false;
                         self.inner.send_cancel_nonblocking(
                             stream_id,
                             "host reader hit premature EOF".to_string(),
@@ -1046,6 +1070,7 @@ impl GuestDataClient {
                     }
                     Ok(Ok(n)) => n,
                     Ok(Err(e)) => {
+                        cancel_guard.armed = false;
                         self.inner.send_cancel_nonblocking(
                             stream_id,
                             format!("host reader I/O error: {e}"),
@@ -1055,6 +1080,7 @@ impl GuestDataClient {
                         ));
                     }
                     Err(_) => {
+                        cancel_guard.armed = false;
                         self.inner.shared.taint();
                         return Err(StageInputsError::Guest(GuestProtocolViolation::Timeout(
                             timeout,
@@ -1078,6 +1104,7 @@ impl GuestDataClient {
                 tokio::select! {
                     biased;
                     maybe_msg = rx.recv() => {
+                        cancel_guard.armed = false;
                         self.inner.shared.taint();
                         let violation = match maybe_msg {
                             None => GuestProtocolViolation::Framing(FrameError::UnexpectedEof),
@@ -1098,6 +1125,7 @@ impl GuestDataClient {
                         return Err(StageInputsError::Guest(violation));
                     }
                     _ = &mut sleep => {
+                        cancel_guard.armed = false;
                         self.inner.shared.taint();
                         return Err(StageInputsError::Guest(GuestProtocolViolation::Timeout(
                             timeout,
@@ -1105,6 +1133,7 @@ impl GuestDataClient {
                     }
                     send_res = self.inner.writer_tx.send(chunk_req) => {
                         if send_res.is_err() {
+                            cancel_guard.armed = false;
                             self.inner.shared.taint();
                             return Err(StageInputsError::Guest(GuestProtocolViolation::Framing(
                                 FrameError::UnexpectedEof,
@@ -1116,6 +1145,7 @@ impl GuestDataClient {
         }
 
         let resp = self.recv_response_at(&mut rx, deadline, timeout).await?;
+        cancel_guard.armed = false;
         match resp.payload {
             Some(data_response::Payload::StageBlobAck(ack)) => {
                 if !ack.ok {
@@ -3210,5 +3240,53 @@ mod tests {
         }
         assert!(!data_client.is_tainted());
         server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stage_blob_from_reader_sends_cancel_on_drop_without_tainting() {
+        let (client_end, server_end) = tokio::net::UnixStream::pair().unwrap();
+        let (hdr_tx, hdr_rx) = oneshot::channel();
+        let server_task = tokio::spawn(async move {
+            let mut s = GuestStream::Unix(server_end);
+            let header_req: DataRequest = read_frame(&mut s).await.unwrap().unwrap();
+            let sid = header_req.stream_id;
+            let _ = hdr_tx.send(());
+            loop {
+                let frame: DataRequest = read_frame(&mut s).await.unwrap().unwrap();
+                if let Some(data_request::Payload::CancelStream(cancel)) = frame.payload {
+                    assert_eq!(cancel.target_stream_id, sid);
+                    break;
+                }
+            }
+        });
+
+        let data_client = GuestDataClient::from_stream(GuestStream::Unix(client_end), None);
+        {
+            let mut reader = tokio::io::repeat(b'x');
+            let stage_fut = data_client.stage_blob_from_reader(
+                BlobKeySpec {
+                    digest: "a".repeat(64),
+                    is_executable: false,
+                    is_tree_bundle: false,
+                },
+                16 * 1024 * 1024,
+                &mut reader,
+                Duration::from_secs(10),
+            );
+            tokio::pin!(stage_fut);
+
+            tokio::select! {
+                _ = &mut stage_fut => panic!("stage_blob_from_reader unexpectedly completed"),
+                _ = hdr_rx => {}
+            }
+        }
+        // `stage_fut` dropped at end of block after StageBlobHeader was received by server.
+        // Drop of StageCancelOnDrop must send CancelStream without tainting data_client.
+
+        assert!(!data_client.is_tainted());
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("server must receive CancelStream")
+            .unwrap();
     }
 }

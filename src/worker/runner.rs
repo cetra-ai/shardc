@@ -25,6 +25,7 @@ use crate::direct_fetch::{
     DIRECT_FETCH_SECRET_LEN, DIRECT_FETCH_WORKER_CAS_GRACE_SECS, DirectFetchSecret,
     current_unix_secs, validate_worker_direct_cas_config, verify_direct_fetch_token,
 };
+use crate::guest_proto::{GuestCapabilities, GuestRustDriver};
 use crate::jobserver::{EpochJobserver, JobserverLease};
 use crate::proto::cas_service_client::CasServiceClient;
 use crate::proto::worker_service_client::WorkerServiceClient;
@@ -62,7 +63,9 @@ use crate::worker::executor::{
 use crate::worker::imds::{DEFAULT_IMDS_BASE_URL, DEFAULT_IMDS_POLL_INTERVAL};
 use crate::worker::erofs_store::{
     ErofsGcAction, ErofsPackOutcome, ErofsReconcileReport, ErofsToolchainStore,
+    canonical_toolchain_key,
 };
+use crate::worker::kvm_probe::KvmHostProbeConfig;
 use crate::worker::sandbox::SandboxManager;
 use crate::worker::toolchain::{
     DiscoveredToolchain, detect_glibc_version, install_toolchain_blocking,
@@ -70,6 +73,9 @@ use crate::worker::toolchain::{
     uninstall_toolchain_blocking, validate_install_toolchain_request,
 };
 use crate::worker::tree_cache::{TreePinGuard, WorkerTreeCache};
+use crate::worker::vm_driver::{MicroVmDriverConfig, SingleVmFirecrackerDriver};
+use crate::worker::vm_exec::{KvmBitcodeJobParams, KvmClangJobParams, KvmRustcJobParams};
+use crate::worker::vm_pool::{FirecrackerVmBackend, MicroVmPool, MicroVmPoolConfig, VmBackend};
 
 struct ActiveJobGuard {
     counter: Arc<AtomicU32>,
@@ -2626,6 +2632,7 @@ pub async fn run_worker(config: &Config) -> anyhow::Result<()> {
         std::env::current_exe().ok(),
         None,
         None,
+        None,
     )
     .await
 }
@@ -2665,6 +2672,7 @@ pub struct WarmTenantsTracker {
     warm_tenants: Mutex<std::collections::BTreeSet<String>>,
     dirty_tx: tokio::sync::watch::Sender<u64>,
     other_tenants_queued: std::sync::atomic::AtomicBool,
+    pressure_notify: Arc<tokio::sync::Notify>,
 }
 
 impl Default for WarmTenantsTracker {
@@ -2680,6 +2688,7 @@ impl WarmTenantsTracker {
             warm_tenants: Mutex::new(std::collections::BTreeSet::new()),
             dirty_tx,
             other_tenants_queued: std::sync::atomic::AtomicBool::new(false),
+            pressure_notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -2759,12 +2768,18 @@ impl WarmTenantsTracker {
     }
 
     pub fn set_other_tenants_queued(&self, queued: bool) {
-        self.other_tenants_queued
-            .store(queued, Ordering::Release);
+        let prev = self.other_tenants_queued.swap(queued, Ordering::AcqRel);
+        if queued && !prev {
+            self.pressure_notify.notify_waiters();
+        }
     }
 
     pub fn other_tenants_queued(&self) -> bool {
         self.other_tenants_queued.load(Ordering::Acquire)
+    }
+
+    pub fn pressure_notify(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.pressure_notify)
     }
 }
 
@@ -2774,6 +2789,27 @@ pub fn validate_assigned_tenant_id(sandbox_mode: &str, tenant_id: &str) -> Resul
         return Err("missing tenant_id in kvm-microvm sandbox mode".to_string());
     }
     Ok(())
+}
+
+struct KvmRuntimeContext {
+    pool: Arc<MicroVmPool>,
+    erofs_store: Arc<ErofsToolchainStore>,
+    guest_caps: GuestCapabilities,
+}
+
+fn apply_guest_capabilities_to_toolchain(
+    tc: &mut DiscoveredToolchain,
+    caps: &GuestCapabilities,
+) {
+    let sysroot_dir = tc.sysroot();
+    let has_bundled_gnu_lld =
+        sysroot_dir.is_some_and(|s| tc.lld_bin.as_ref().is_some_and(|p| p.starts_with(s)));
+    let has_bundled_darwin_lld = sysroot_dir
+        .is_some_and(|s| tc.darwin_lld_bin.as_ref().is_some_and(|p| p.starts_with(s)));
+    tc.info.supports_sysroot_lld_linking = has_bundled_gnu_lld || caps.supports_gnu_lld;
+    tc.info.supports_darwin_lld_linking = has_bundled_darwin_lld || caps.supports_darwin_lld;
+    tc.info.rustdoc_supported = false;
+    tc.rustdoc_bin = None;
 }
 
 pub async fn run_worker_with_shutdown(
@@ -2788,7 +2824,7 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
     shutdown: oneshot::Receiver<()>,
     driver_target_exe: Option<PathBuf>,
 ) -> anyhow::Result<()> {
-    run_worker_inner(config, shutdown, None, driver_target_exe, None, None).await
+    run_worker_inner(config, shutdown, None, driver_target_exe, None, None, None).await
 }
 
 pub async fn run_worker_with_drain(
@@ -2796,7 +2832,7 @@ pub async fn run_worker_with_drain(
     shutdown: oneshot::Receiver<()>,
     drain_rx: mpsc::UnboundedReceiver<&'static str>,
 ) -> anyhow::Result<()> {
-    run_worker_inner(config, shutdown, Some(drain_rx), None, None, None).await
+    run_worker_inner(config, shutdown, Some(drain_rx), None, None, None, None).await
 }
 
 pub async fn run_worker_with_warm_tenants(
@@ -2804,7 +2840,16 @@ pub async fn run_worker_with_warm_tenants(
     shutdown: oneshot::Receiver<()>,
     warm_tenants: Arc<WarmTenantsTracker>,
 ) -> anyhow::Result<()> {
-    run_worker_inner(config, shutdown, None, None, Some(warm_tenants), None).await
+    run_worker_inner(
+        config,
+        shutdown,
+        None,
+        None,
+        Some(warm_tenants),
+        None,
+        None,
+    )
+    .await
 }
 
 pub async fn run_worker_with_erofs_store(
@@ -2812,7 +2857,27 @@ pub async fn run_worker_with_erofs_store(
     shutdown: oneshot::Receiver<()>,
     erofs_store: Arc<ErofsToolchainStore>,
 ) -> anyhow::Result<()> {
-    run_worker_inner(config, shutdown, None, None, None, Some(erofs_store)).await
+    run_worker_inner(config, shutdown, None, None, None, Some(erofs_store), None).await
+}
+
+pub async fn run_worker_with_vm_pool(
+    config: &Config,
+    shutdown: oneshot::Receiver<()>,
+    drain_rx: Option<mpsc::UnboundedReceiver<&'static str>>,
+    warm_tenants: Option<Arc<WarmTenantsTracker>>,
+    erofs_store: Option<Arc<ErofsToolchainStore>>,
+    vm_pool: Arc<MicroVmPool>,
+) -> anyhow::Result<()> {
+    run_worker_inner(
+        config,
+        shutdown,
+        drain_rx,
+        None,
+        warm_tenants,
+        erofs_store,
+        Some(vm_pool),
+    )
+    .await
 }
 
 async fn reconcile_erofs_store_at_startup(
@@ -2932,6 +2997,7 @@ async fn pack_installed_toolchain_candidate(
     Ok(outcome)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_worker_inner(
     config: &Config,
     mut shutdown: oneshot::Receiver<()>,
@@ -2939,15 +3005,48 @@ async fn run_worker_inner(
     driver_target_exe: Option<PathBuf>,
     warm_tenants: Option<Arc<WarmTenantsTracker>>,
     erofs_store: Option<Arc<ErofsToolchainStore>>,
+    vm_pool: Option<Arc<MicroVmPool>>,
 ) -> anyhow::Result<()> {
+    use anyhow::Context as _;
     let sandbox_mode = normalize_and_validate_sandbox_mode(&config.worker.sandbox_mode)?;
-    if is_microvm_mode(&sandbox_mode) {
-        anyhow::bail!(
-            "worker sandbox_mode {:?} is not yet available in this build (Firecracker microVM runtime lands in Milestones B4a/B4b)",
-            sandbox_mode
-        );
+    let is_microvm = is_microvm_mode(&sandbox_mode);
+    let warm_tenants_tracker = warm_tenants
+        .or_else(|| vm_pool.as_ref().map(|p| p.warm_tenants()))
+        .unwrap_or_else(|| Arc::new(WarmTenantsTracker::new()));
+    let mut erofs_store = erofs_store.or_else(|| vm_pool.as_ref().map(|p| p.erofs_store()));
+    if is_microvm {
+        crate::config::validate_worker_kvm_config(&config.worker)
+            .context("invalid kvm-microvm worker configuration")?;
+        if vm_pool.is_none() {
+            let toolchains_dir = config.worker_erofs_toolchains_dir();
+            let base_dir = config.worker_kvm_base_dir();
+            let chroot_base_dir = config.worker_kvm_chroot_base_dir();
+            let kernel_path = config.worker_kvm_kernel_path();
+            let rootfs_path = config.worker_kvm_rootfs_path();
+            crate::worker::kvm_probe::probe_kvm_host_prerequisites(&KvmHostProbeConfig {
+                toolchains_dir: &toolchains_dir,
+                base_dir: &base_dir,
+                chroot_base_dir: &chroot_base_dir,
+                kernel_path: &kernel_path,
+                rootfs_path: &rootfs_path,
+                explicit_firecracker: config.worker.firecracker_path.as_deref(),
+                explicit_jailer: config.worker.jailer_path.as_deref(),
+                explicit_mkfs_erofs: config.worker.mkfs_erofs_path.as_deref(),
+                explicit_mkfs_ext4: None,
+                check_kvm_device: true,
+            })
+            .context("failed initializing kvm-microvm host prerequisites")?;
+            if erofs_store.is_none() {
+                erofs_store = Some(Arc::new(
+                    ErofsToolchainStore::open(
+                        toolchains_dir,
+                        config.worker.mkfs_erofs_path.as_deref(),
+                    )
+                    .context("failed opening worker EROFS toolchain store for kvm-microvm mode")?,
+                ));
+            }
+        }
     }
-    let warm_tenants_tracker = warm_tenants.unwrap_or_else(|| Arc::new(WarmTenantsTracker::new()));
     let direct_cas_config = validate_worker_direct_cas_config(
         &config.worker.cas_listen,
         &config.worker.cas_advertise,
@@ -3039,11 +3138,15 @@ async fn run_worker_inner(
         WorkerSandboxMode::None
     };
     let is_sandboxed = is_sandboxed_mode(&sandbox_mode);
+    let cpu_cores = std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(1);
+    let max_concurrent_jobs = config.worker.max_concurrent_jobs.max(1);
 
     let plugins_dir = config.worker_codegen_plugins_dir();
     let enable_cgu_sharding = config.worker.enable_cgu_sharding && !is_sandboxed;
     let enable_bitcode_sharding =
-        config.worker.enable_cgu_sharding && (!is_sandboxed || helper_exe.is_some());
+        config.worker.enable_cgu_sharding && (!is_sandboxed || is_microvm || helper_exe.is_some());
 
     let driver_bin = match driver_target_exe.as_deref() {
         Some(exe) => match crate::worker::lld_driver::ensure_lld_driver_symlink(
@@ -3062,7 +3165,7 @@ async fn run_worker_inner(
         },
         None => None,
     };
-    let allow_sysroot_lld = driver_bin.is_some();
+    let allow_sysroot_lld = is_microvm || driver_bin.is_some();
     let doctest_capture_bin = match driver_target_exe.as_deref() {
         Some(exe) => match crate::worker::doctest_capture::ensure_doctest_capture_symlink(
             &config.worker_bin_dir(),
@@ -3080,9 +3183,8 @@ async fn run_worker_inner(
         },
         None => None,
     };
-    let allow_rustdoc = doctest_capture_bin.is_some();
+    let allow_rustdoc = !is_microvm && doctest_capture_bin.is_some();
 
-    use anyhow::Context as _;
     let discovery_cache_path = config.worker_discovery_cache_path();
     let discovery_cache_path_bg = discovery_cache_path.clone();
     let clang_path_cfg = config.worker.clang_path.clone();
@@ -3104,8 +3206,8 @@ async fn run_worker_inner(
         tokio::task::spawn_blocking(probe_native_linker_available),
     );
     let discovery = discovery_res.context("worker capability discovery task panicked")??;
-    let glibc_version = glibc_res.context("glibc detection task panicked")?;
-    let supports_native_linking =
+    let mut glibc_version = glibc_res.context("glibc detection task panicked")?;
+    let mut supports_native_linking =
         native_link_res.context("native linker probe task panicked")?;
     let discovery_elapsed_ms = discovery_start.elapsed().as_millis() as u64;
     tracing::info!(
@@ -3148,6 +3250,89 @@ async fn run_worker_inner(
     if let Some(ref store) = erofs_store {
         reconcile_erofs_store_at_startup(store, &discovered).await?;
     }
+    let (kvm_ctx, vm_pool_bg_guard) = if is_microvm {
+        let store = erofs_store
+            .clone()
+            .expect("erofs_store must be initialized in kvm-microvm mode");
+        let pool = match vm_pool {
+            Some(p) => p,
+            None => {
+                let vm_vcpus = cpu_cores.min(config.worker.vm_max_vcpus).clamp(1, 32);
+                let host_total_bytes = std::fs::read_to_string("/proc/meminfo")
+                    .ok()
+                    .and_then(|s| crate::worker::cgroup::parse_meminfo_total_bytes(&s))
+                    .unwrap_or(16 * 1024 * 1024 * 1024);
+                let mem_size_mib = crate::config::resolve_vm_mem_mib(
+                    config.worker.vm_max_mem_mib,
+                    host_total_bytes,
+                );
+                let vm_staging_dir = config.resolved_data_dir().join("worker").join("vm-staging");
+                match std::fs::remove_dir_all(&vm_staging_dir) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(e).with_context(|| {
+                            format!(
+                                "failed cleaning stale KVM staging dir {}",
+                                vm_staging_dir.display()
+                            )
+                        });
+                    }
+                }
+                std::fs::create_dir_all(&vm_staging_dir).with_context(|| {
+                    format!(
+                        "failed creating KVM staging dir {}",
+                        vm_staging_dir.display()
+                    )
+                })?;
+                let driver = SingleVmFirecrackerDriver::new(MicroVmDriverConfig {
+                    launcher_socket: config.worker_kvm_launcher_socket(),
+                    vcpu_count: vm_vcpus,
+                    mem_size_mib,
+                    scratch_size_mib: config.worker.vm_scratch_size_mib,
+                    scratch_cas_max_bytes: config.worker.vm_scratch_cas_max_bytes,
+                    staging_dir: Some(vm_staging_dir),
+                    rpc_timeout: Duration::from_secs(30),
+                    boot_timeout: Duration::from_secs(30),
+                });
+                let backend: Arc<dyn VmBackend> = Arc::new(FirecrackerVmBackend::new(driver));
+                MicroVmPool::new(
+                    MicroVmPoolConfig::from_worker_config(
+                        &config.worker,
+                        vm_vcpus,
+                        max_concurrent_jobs,
+                    ),
+                    backend,
+                    Arc::clone(&store),
+                    Arc::clone(&warm_tenants_tracker),
+                )
+            }
+        };
+        let base_info = pool
+            .initialize_base_snapshot()
+            .await
+            .context("failed initializing kvm-microvm base snapshot")?;
+        let bg_guard = pool.spawn_background_tasks();
+        let caps = base_info.capabilities;
+        glibc_version = caps.has_glibc.then_some(GlibcVersion {
+            major: caps.glibc_major,
+            minor: caps.glibc_minor,
+        });
+        supports_native_linking = caps.supports_native_linking;
+        for tc in &mut discovered {
+            apply_guest_capabilities_to_toolchain(tc, &caps);
+        }
+        (
+            Some(Arc::new(KvmRuntimeContext {
+                pool,
+                erofs_store: store,
+                guest_caps: caps,
+            })),
+            Some(bg_guard),
+        )
+    } else {
+        (None, None)
+    };
     let dynamic_tracker = Arc::new(Mutex::new(DynamicToolchainTracker::new(
         config.worker.max_auto_installed_toolchains,
         &discovered,
@@ -3155,30 +3340,54 @@ async fn run_worker_inner(
     let toolchains = Arc::new(RwLock::new(discovered));
     let toolchain_gen = Arc::new(AtomicU64::new(0));
     let discovered_clang = Arc::new(discovery.clang);
-    if let Some(ref clang) = *discovered_clang {
+    let dsymutil_bin = discovery.dsymutil_bin;
+    let llvm_ar_bin = discovery.llvm_ar_bin;
+    if let Some(ref kvm) = kvm_ctx {
+        if let Some(ref clang) = kvm.guest_caps.clang {
+            tracing::info!(
+                clang_version = %clang.clang_version,
+                targets = ?clang.supported_targets,
+                languages = ?clang.supported_languages,
+                "discovered guest remote clang toolchain (kvm-microvm)"
+            );
+        } else {
+            tracing::debug!(
+                "no LLVM 19+ clang toolchain in guest rootfs; remote C execution disabled"
+            );
+        }
         tracing::info!(
-            clang_bin = %clang.clang_bin.display(),
-            clang_version = %clang.info.clang_version,
-            targets = ?clang.info.supported_targets,
-            languages = ?clang.info.supported_languages,
-            "discovered remote clang toolchain"
+            supports_darwin_dsymutil = kvm.guest_caps.supports_darwin_dsymutil,
+            supports_darwin_llvm_ar = kvm.guest_caps.supports_darwin_llvm_ar,
+            "discovered guest darwin tools (kvm-microvm)"
         );
     } else {
-        tracing::debug!("no LLVM 19+ clang toolchain discovered; remote C execution disabled");
-    }
+        if let Some(ref clang) = *discovered_clang {
+            tracing::info!(
+                clang_bin = %clang.clang_bin.display(),
+                clang_version = %clang.info.clang_version,
+                targets = ?clang.info.supported_targets,
+                languages = ?clang.info.supported_languages,
+                "discovered remote clang toolchain"
+            );
+        } else {
+            tracing::debug!("no LLVM 19+ clang toolchain discovered; remote C execution disabled");
+        }
 
-    let dsymutil_bin = discovery.dsymutil_bin;
-    if let Some(ref bin) = dsymutil_bin {
-        tracing::info!(dsymutil_bin = %bin.display(), "discovered darwin dsymutil");
-    } else {
-        tracing::debug!("no darwin dsymutil discovered; Darwin packed debuginfo links will fall back");
-    }
+        if let Some(ref bin) = dsymutil_bin {
+            tracing::info!(dsymutil_bin = %bin.display(), "discovered darwin dsymutil");
+        } else {
+            tracing::debug!(
+                "no darwin dsymutil discovered; Darwin packed debuginfo links will fall back"
+            );
+        }
 
-    let llvm_ar_bin = discovery.llvm_ar_bin;
-    if let Some(ref bin) = llvm_ar_bin {
-        tracing::info!(llvm_ar_bin = %bin.display(), "discovered darwin llvm-ar");
-    } else {
-        tracing::debug!("no darwin llvm-ar discovered; Darwin .rlib bitcode sharding disabled");
+        if let Some(ref bin) = llvm_ar_bin {
+            tracing::info!(llvm_ar_bin = %bin.display(), "discovered darwin llvm-ar");
+        } else {
+            tracing::debug!(
+                "no darwin llvm-ar discovered; Darwin .rlib bitcode sharding disabled"
+            );
+        }
     }
 
     let base_score = tokio::task::spawn_blocking(measure_cpu_speed_score)
@@ -3193,10 +3402,6 @@ async fn run_worker_inner(
         config.worker.allow_root,
     )?);
 
-    let cpu_cores = std::thread::available_parallelism()
-        .map(|n| n.get() as u32)
-        .unwrap_or(1);
-    let max_concurrent_jobs = config.worker.max_concurrent_jobs.max(1);
     let jobserver_budget = (max_concurrent_jobs.min(cpu_cores)).max(1) as usize;
     let jobserver_dir = config.resolved_data_dir().join("worker").join("jobserver");
     cleanup_stale_jobserver_fifos(&jobserver_dir);
@@ -3308,7 +3513,8 @@ async fn run_worker_inner(
     let mut backoff = Duration::from_millis(500);
     let max_backoff = Duration::from_secs(5);
 
-    loop {
+    let session_res: anyhow::Result<()> = async {
+        loop {
         match shutdown.try_recv() {
             Ok(()) | Err(oneshot::error::TryRecvError::Closed) => return Ok(()),
             Err(oneshot::error::TryRecvError::Empty) => {}
@@ -3446,6 +3652,19 @@ async fn run_worker_inner(
         };
         let toolchain_count = toolchain_infos.len();
 
+        let advertised_clang = kvm_ctx
+            .as_ref()
+            .map(|k| k.guest_caps.clang.clone())
+            .unwrap_or_else(|| discovered_clang.as_ref().as_ref().map(|c| c.info.clone()));
+        let advertised_darwin_dsymutil = kvm_ctx
+            .as_ref()
+            .map_or(allow_sysroot_lld && dsymutil_bin.is_some(), |k| {
+                k.guest_caps.supports_darwin_dsymutil
+            });
+        let advertised_darwin_llvm_ar = kvm_ctx
+            .as_ref()
+            .map_or(llvm_ar_bin.is_some(), |k| k.guest_caps.supports_darwin_llvm_ar);
+
         let (out_tx, out_rx) = mpsc::channel::<WorkerToCoordinator>(256);
         let reg_msg = WorkerToCoordinator {
             msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
@@ -3465,9 +3684,9 @@ async fn run_worker_inner(
                 sandbox_mode: sandbox_mode.clone(),
                 supports_manifest_dir_mount: is_sandboxed,
                 supports_workspace_layout: true,
-                clang: discovered_clang.as_ref().as_ref().map(|c| c.info.clone()),
-                supports_darwin_dsymutil: allow_sysroot_lld && dsymutil_bin.is_some(),
-                supports_darwin_llvm_ar: llvm_ar_bin.is_some(),
+                clang: advertised_clang,
+                supports_darwin_dsymutil: advertised_darwin_dsymutil,
+                supports_darwin_llvm_ar: advertised_darwin_llvm_ar,
             })),
         };
         if out_tx.send(reg_msg).await.is_err() {
@@ -3705,6 +3924,9 @@ async fn run_worker_inner(
                         &out_tx,
                     )
                     .await;
+                    if let Some(ref kvm) = kvm_ctx {
+                        kvm.pool.begin_drain().await;
+                    }
                 }
                 Some(_) = job_tasks.join_next(), if !job_tasks.is_empty() => {}
                 _ = async {
@@ -3795,6 +4017,9 @@ async fn run_worker_inner(
                                     &out_tx,
                                 )
                                 .await;
+                                if let Some(ref kvm) = kvm_ctx {
+                                    kvm.pool.begin_drain().await;
+                                }
                             }
                             Some(coordinator_to_worker::Msg::AssignJob(assign)) => {
                                 if draining {
@@ -3826,6 +4051,7 @@ async fn run_worker_inner(
                                     continue;
                                 }
                                 let job_id = assign.job_id;
+                                let tenant_id = assign.tenant_id;
                                 let disable_pipelining = assign.disable_pipelining;
                                 let shard_spec = assign.shard_spec;
                                 let bitcode_shard_spec = assign.bitcode_shard_spec;
@@ -3908,6 +4134,7 @@ async fn run_worker_inner(
                                 let local_cas_c =
                                     direct_cas_auth.as_ref().map(|_| Arc::clone(&sandbox_mgr.cas));
                                 let slot_grant_mailboxes_c = Arc::clone(&slot_grant_mailboxes);
+                                let kvm_ctx_c = kvm_ctx.clone();
 
                                 job_tasks.spawn(async move {
                                     run_assigned_job(
@@ -3947,6 +4174,8 @@ async fn run_worker_inner(
                                         cpu_cores,
                                         max_concurrent_jobs,
                                         slot_grant_mailboxes_c,
+                                        tenant_id,
+                                        kvm_ctx_c,
                                     )
                                     .await;
                                 });
@@ -4042,6 +4271,7 @@ async fn run_worker_inner(
                                 let active_out_tx_c = Arc::clone(&active_out_tx);
                                 let plugins_dir_c = plugins_dir.clone();
                                 let erofs_store_c = erofs_store.clone();
+                                let kvm_ctx_c = kvm_ctx.clone();
 
                                 tokio::spawn(async move {
                                     let _guard = InFlightInstallGuard {
@@ -4253,6 +4483,12 @@ async fn run_worker_inner(
                                                 tc.info.llvm_targets.clear();
                                                 tc.llvm_lib_path = None;
                                             }
+                                            if let Some(ref kvm) = kvm_ctx_c {
+                                                apply_guest_capabilities_to_toolchain(
+                                                    &mut tc,
+                                                    &kvm.guest_caps,
+                                                );
+                                            }
                                             if let Some(ref store) = erofs_store_c
                                                 && let Err(err) =
                                                     pack_installed_toolchain_candidate(
@@ -4401,6 +4637,7 @@ async fn run_worker_inner(
                                     let active_jobs_c = Arc::clone(&active_jobs);
                                     let out_tx_c = out_tx.clone();
                                     let sandbox_mode_c = resolved_sandbox_mode.clone();
+                                    let kvm_ctx_c = kvm_ctx.clone();
                                     job_tasks.spawn(async move {
                                         run_bitcode_cgu_task(
                                             task,
@@ -4415,6 +4652,7 @@ async fn run_worker_inner(
                                             job_timeout,
                                             cancel_rx,
                                             cancel_guard,
+                                            kvm_ctx_c,
                                         )
                                         .await;
                                     });
@@ -4485,6 +4723,7 @@ async fn run_worker_inner(
                                     continue;
                                 }
                                 let job_id = assign.job_id;
+                                let tenant_id = assign.tenant_id;
                                 let Some(req) = assign.request else {
                                     let _ = out_tx
                                         .send(WorkerToCoordinator {
@@ -4517,6 +4756,7 @@ async fn run_worker_inner(
                                 let active_jobs_c = Arc::clone(&active_jobs);
                                 let out_tx_c = out_tx.clone();
                                 let sandbox_mode_c = resolved_sandbox_mode.clone();
+                                let kvm_ctx_c = kvm_ctx.clone();
 
                                 job_tasks.spawn(async move {
                                     run_assigned_c_job(
@@ -4532,6 +4772,8 @@ async fn run_worker_inner(
                                         job_timeout,
                                         cancel_rx,
                                         cancel_guard,
+                                        tenant_id,
+                                        kvm_ctx_c,
                                     )
                                     .await;
                                 });
@@ -4712,6 +4954,14 @@ async fn run_worker_inner(
         }
         backoff = (backoff * 2).min(max_backoff);
     }
+    }
+    .await;
+
+    drop(vm_pool_bg_guard);
+    if let Some(ref kvm) = kvm_ctx {
+        kvm.pool.shutdown_all().await;
+    }
+    session_res
 }
 
 async fn recv_cancel(rx: &mut oneshot::Receiver<()>) {
@@ -5279,6 +5529,7 @@ async fn run_bitcode_cgu_task(
     job_timeout: Duration,
     mut cancel_rx: oneshot::Receiver<()>,
     _cancel_guard: CancelKeyGuard,
+    kvm_ctx: Option<Arc<KvmRuntimeContext>>,
 ) {
     let start = Instant::now();
 
@@ -5302,9 +5553,9 @@ async fn run_bitcode_cgu_task(
     let _active_guard = ActiveJobGuard::new(active_jobs);
 
     let target_arch = crate::worker::bitcode::target_arch_from_triple(&task.target_triple);
-    let (llvm_lib_path, _tc_use_guard) = {
+    let (llvm_lib_path, canonical_tc_key, _tc_use_guard) = {
         let guard = toolchains.read().expect("toolchains rwlock poisoned");
-        let found = find_llvm_lib_for_bitcode_task(
+        let found = find_llvm_lib_and_key_for_bitcode_task(
             &guard,
             &task.rustc_commit_hash,
             &task.llvm_version,
@@ -5312,9 +5563,12 @@ async fn run_bitcode_cgu_task(
         );
         let use_guard = ActiveToolchainUseGuard::acquire(
             dynamic_tracker.as_ref(),
-            found.as_ref().and_then(|(_, name)| name.as_deref()),
+            found.as_ref().and_then(|(_, name, _)| name.as_deref()),
         );
-        (found.map(|(path, _)| path), use_guard)
+        match found {
+            Some((path, _, key)) => (Some(path), Some(key), use_guard),
+            None => (None, None, use_guard),
+        }
     };
     let Some(llvm_lib_path) = llvm_lib_path else {
         send_bitcode_cgu_done_err(
@@ -5491,17 +5745,63 @@ async fn run_bitcode_cgu_task(
         return;
     }
 
-    let compile_res = tokio::select! {
-        biased;
-        _ = recv_cancel(&mut cancel_rx) => return,
-        res = crate::worker::bitcode::compile_bc_to_obj_in_sandbox(
-            &sandbox_mode,
-            llvm_lib_path,
-            bc_bytes,
-            spec,
-            job_timeout,
-            (!task.target_triple.is_empty()).then_some(task.target_triple.as_str()),
-        ) => res,
+    let compile_res = if let Some(ref kvm) = kvm_ctx {
+        let tc_key = canonical_tc_key
+            .as_deref()
+            .expect("canonical_tc_key must be present when llvm_lib_path matched");
+        let Some(img) = kvm.erofs_store.image_for_toolchain(tc_key) else {
+            send_bitcode_cgu_done_err(
+                &out_tx,
+                &task,
+                format!("no EROFS image available for bitcode toolchain {tc_key}"),
+                start,
+            )
+            .await;
+            return;
+        };
+        let (exec_cancel_tx, exec_cancel_rx) = oneshot::channel();
+        let vm_fut = crate::worker::vm_exec::execute_bitcode_cgu_in_vm(
+            &kvm.pool,
+            KvmBitcodeJobParams {
+                task_id: task.task_id.clone(),
+                parent_job_id: task.parent_job_id.clone(),
+                tenant_id: task.tenant_id.clone(),
+                erofs_toolchain_hash: img.hash,
+                cgu_id: task.cgu_id.clone(),
+                bc_digest: task.bc_digest.clone(),
+                bc_bytes,
+                target_triple: task.target_triple.clone(),
+                codegen_spec: proto_spec.clone(),
+                timeout: job_timeout,
+            },
+            exec_cancel_rx,
+        );
+        tokio::pin!(vm_fut);
+        let vm_res = tokio::select! {
+            biased;
+            _ = recv_cancel(&mut cancel_rx) => {
+                let _ = exec_cancel_tx.send(());
+                let _ = vm_fut.await;
+                return;
+            }
+            res = &mut vm_fut => res,
+        };
+        vm_res
+            .map(|verified_obj| verified_obj.obj_bytes)
+            .map_err(|e| anyhow::anyhow!("{e}"))
+    } else {
+        tokio::select! {
+            biased;
+            _ = recv_cancel(&mut cancel_rx) => return,
+            res = crate::worker::bitcode::compile_bc_to_obj_in_sandbox(
+                &sandbox_mode,
+                llvm_lib_path,
+                bc_bytes,
+                spec,
+                job_timeout,
+                (!task.target_triple.is_empty()).then_some(task.target_triple.as_str()),
+            ) => res,
+        }
     };
     let obj_bytes = match compile_res {
         Ok(b) => b,
@@ -5616,6 +5916,8 @@ async fn run_assigned_c_job(
     job_timeout: Duration,
     mut cancel_rx: oneshot::Receiver<()>,
     _cancel_guard: CancelKeyGuard,
+    tenant_id: String,
+    kvm_ctx: Option<Arc<KvmRuntimeContext>>,
 ) {
     let _permit = tokio::select! {
         biased;
@@ -5630,14 +5932,28 @@ async fn run_assigned_c_job(
     };
     let _active_guard = ActiveJobGuard::new(active_jobs);
 
-    let Some(clang) = discovered_clang.as_ref().as_ref() else {
-        send_job_error(
-            &out_tx,
-            job_id,
-            "worker has no capable LLVM 19+ clang toolchain".to_string(),
-        )
-        .await;
-        return;
+    let clang_info = if let Some(ref kvm) = kvm_ctx {
+        let Some(ref info) = kvm.guest_caps.clang else {
+            send_job_error(
+                &out_tx,
+                job_id,
+                "microVM guest has no capable LLVM 19+ clang toolchain".to_string(),
+            )
+            .await;
+            return;
+        };
+        info
+    } else {
+        let Some(clang) = discovered_clang.as_ref().as_ref() else {
+            send_job_error(
+                &out_tx,
+                job_id,
+                "worker has no capable LLVM 19+ clang toolchain".to_string(),
+            )
+            .await;
+            return;
+        };
+        &clang.info
     };
 
     if let Err(reason) = crate::coordinator::validate::validate_execute_c_request(&req) {
@@ -5645,13 +5961,11 @@ async fn run_assigned_c_job(
         return;
     }
 
-    if !clang
-        .info
+    if !clang_info
         .supported_targets
         .iter()
         .any(|t| t == &req.target_triple)
-        || !clang
-            .info
+        || !clang_info
             .supported_languages
             .iter()
             .any(|l| l == &req.language)
@@ -5661,7 +5975,7 @@ async fn run_assigned_c_job(
             job_id,
             format!(
                 "worker clang {} does not support target={} language={}",
-                clang.info.clang_version, req.target_triple, req.language
+                clang_info.clang_version, req.target_triple, req.language
             ),
         )
         .await;
@@ -5791,38 +6105,60 @@ async fn run_assigned_c_job(
     let (exec_cancel_tx, exec_cancel_rx) = oneshot::channel();
     let compile_res = {
         let compile_fut = async {
-            match &sandbox_mode {
-                WorkerSandboxMode::LinuxNs {
-                    bwrap_bin,
-                    max_job_fsize_bytes,
-                    cgroup_cpu,
-                    seccomp_mode,
-                    ..
-                } => {
-                    crate::worker::bwrap::run_bwrap_clang_compile_with_cgroup(
+            if let Some(ref kvm) = kvm_ctx {
+                crate::worker::vm_exec::execute_clang_job_in_vm(
+                    &kvm.pool,
+                    KvmClangJobParams {
+                        job_id: job_id.clone(),
+                        tenant_id,
+                        request: req.clone(),
+                        preprocessed_bytes,
+                        max_object_bytes:
+                            crate::coordinator::validate::MAX_REMOTE_C_OBJECT_BYTES,
+                        timeout: job_timeout,
+                    },
+                    exec_cancel_rx,
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))
+            } else {
+                let clang = discovered_clang
+                    .as_ref()
+                    .as_ref()
+                    .expect("validated discovered_clang in non-KVM mode");
+                match &sandbox_mode {
+                    WorkerSandboxMode::LinuxNs {
                         bwrap_bin,
-                        &clang.clang_bin,
-                        &req,
-                        &preprocessed_bytes,
-                        job_timeout,
-                        *max_job_fsize_bytes,
-                        crate::coordinator::validate::MAX_REMOTE_C_OBJECT_BYTES,
+                        max_job_fsize_bytes,
                         cgroup_cpu,
-                        *seccomp_mode,
-                        exec_cancel_rx,
-                    )
-                    .await
-                }
-                WorkerSandboxMode::None => {
-                    run_direct_clang_compile(
-                        &clang.clang_bin,
-                        &req,
-                        &preprocessed_bytes,
-                        job_timeout,
-                        crate::coordinator::validate::MAX_REMOTE_C_OBJECT_BYTES,
-                        exec_cancel_rx,
-                    )
-                    .await
+                        seccomp_mode,
+                        ..
+                    } => {
+                        crate::worker::bwrap::run_bwrap_clang_compile_with_cgroup(
+                            bwrap_bin,
+                            &clang.clang_bin,
+                            &req,
+                            &preprocessed_bytes,
+                            job_timeout,
+                            *max_job_fsize_bytes,
+                            crate::coordinator::validate::MAX_REMOTE_C_OBJECT_BYTES,
+                            cgroup_cpu,
+                            *seccomp_mode,
+                            exec_cancel_rx,
+                        )
+                        .await
+                    }
+                    WorkerSandboxMode::None => {
+                        run_direct_clang_compile(
+                            &clang.clang_bin,
+                            &req,
+                            &preprocessed_bytes,
+                            job_timeout,
+                            crate::coordinator::validate::MAX_REMOTE_C_OBJECT_BYTES,
+                            exec_cancel_rx,
+                        )
+                        .await
+                    }
                 }
             }
         };
@@ -5983,14 +6319,29 @@ async fn run_assigned_job(
     cpu_cores: u32,
     max_concurrent_jobs: u32,
     slot_grant_mailboxes: SlotGrantMailboxMap,
+    tenant_id: String,
+    kvm_ctx: Option<Arc<KvmRuntimeContext>>,
 ) {
     if let Err(reason) = crate::coordinator::validate::validate_execute_request_args_and_env(&req) {
         remove_cancel(&active_cancels, &job_id);
         send_job_error(&out_tx, job_id, reason).await;
         return;
     }
+    if kvm_ctx.is_some() && crate::action_key::request_requires_rustdoc(&req) {
+        remove_cancel(&active_cancels, &job_id);
+        send_job_error(
+            &out_tx,
+            job_id,
+            "rustdoc execution is not supported in kvm-microvm mode".to_string(),
+        )
+        .await;
+        return;
+    }
     let requires_darwin_dsymutil = crate::action_key::request_requires_darwin_dsymutil(&req);
-    if requires_darwin_dsymutil && dsymutil_bin.is_none() {
+    let has_dsymutil = kvm_ctx
+        .as_ref()
+        .map_or(dsymutil_bin.is_some(), |k| k.guest_caps.supports_darwin_dsymutil);
+    if requires_darwin_dsymutil && !has_dsymutil {
         remove_cancel(&active_cancels, &job_id);
         let _ = out_tx
             .send(WorkerToCoordinator {
@@ -6099,6 +6450,7 @@ async fn run_assigned_job(
         },
         None => None,
     };
+    let raw_bitcode_shard_spec = bitcode_shard_spec.clone();
     let validated_bitcode = match bitcode_shard_spec {
         Some(spec) => match validate_bitcode_shard_spec(&job_id, spec, bitcode_mailbox.is_some()) {
             Ok(v) => Some(v),
@@ -6135,21 +6487,30 @@ async fn run_assigned_job(
 
     let require_cgu_plugin = validated_shard.is_some();
     let is_bitcode_shard0 = validated_bitcode.is_some();
-    let (matched, _tc_use_guard) = {
+    let is_microvm = kvm_ctx.is_some();
+    let (matched, canonical_tc_key, _tc_use_guard) = {
         let guard = toolchains.read().expect("toolchains rwlock poisoned");
-        let matched = if is_bitcode_shard0 {
+        let found = if is_bitcode_shard0 {
             let target_arch = crate::worker::bitcode::target_arch_from_triple(&req.target_triple);
-            find_matching_toolchain_for_bitcode_shard0(&guard, &req, target_arch)
+            find_matching_toolchain_for_bitcode_shard0_with_mode(
+                &guard,
+                &req,
+                target_arch,
+                is_microvm,
+            )
         } else {
-            find_matching_toolchain(&guard, &req, require_cgu_plugin)
+            find_matching_toolchain_with_mode(&guard, &req, require_cgu_plugin, is_microvm)
         };
         let use_guard = ActiveToolchainUseGuard::acquire(
             dynamic_tracker.as_ref(),
-            matched
+            found
                 .as_ref()
-                .and_then(|m| m.rustup_toolchain_name.as_deref()),
+                .and_then(|(m, _)| m.rustup_toolchain_name.as_deref()),
         );
-        (matched, use_guard)
+        match found {
+            Some((m, key)) => (Some(m), Some(key), use_guard),
+            None => (None, None, use_guard),
+        }
     };
     let Some(matched) = matched else {
         remove_cancel(&active_cancels, &job_id);
@@ -6170,6 +6531,26 @@ async fn run_assigned_job(
         )
         .await;
         return;
+    };
+    let erofs_toolchain_hash = if let Some(ref kvm) = kvm_ctx {
+        let tc_key = canonical_tc_key
+            .as_deref()
+            .expect("canonical_tc_key must be present when matched");
+        match kvm.erofs_store.image_for_toolchain(tc_key) {
+            Some(img) => Some(img.hash),
+            None => {
+                remove_cancel(&active_cancels, &job_id);
+                send_job_error(
+                    &out_tx,
+                    job_id,
+                    format!("no EROFS image available for matched toolchain {tc_key}"),
+                )
+                .await;
+                return;
+            }
+        }
+    } else {
+        None
     };
     let is_rustc_driver = req.driver_kind == crate::proto::DriverKind::Rustc as i32;
     let requires_clippy = crate::action_key::request_requires_clippy(&req);
@@ -6253,12 +6634,13 @@ async fn run_assigned_job(
     let pull_res = tokio::select! {
         biased;
         _ = recv_cancel(&mut cancel_rx) => None,
-        res = pull_missing_inputs_with_pool(
+        res = pull_missing_inputs_with_pool_opts(
             &cas_pool,
             &sandbox_mgr.cas,
             &sandbox_mgr.tree_cache,
             &req.input_manifest,
             &req.inline_inputs,
+            kvm_ctx.is_some(),
         ) => Some(res),
     };
     let input_pins = match pull_res {
@@ -6303,38 +6685,44 @@ async fn run_assigned_job(
     } else {
         None
     };
-    let job_id_clone = job_id.clone();
-    let manifest = req.input_manifest;
-    let sandbox_mgr_c = Arc::clone(&sandbox_mgr);
-    let materialize_res = tokio::task::spawn_blocking(move || {
-        sandbox_mgr_c.materialize(&job_id_clone, &manifest)
-    })
-    .await;
+    let (sandbox, kvm_input_pins, input_manifest) = if kvm_ctx.is_some() {
+        let (reg_pins, _tree_pins) = input_pins;
+        (None, reg_pins, req.input_manifest)
+    } else {
+        let job_id_clone = job_id.clone();
+        let manifest = req.input_manifest;
+        let sandbox_mgr_c = Arc::clone(&sandbox_mgr);
+        let materialize_res = tokio::task::spawn_blocking(move || {
+            sandbox_mgr_c.materialize(&job_id_clone, &manifest)
+        })
+        .await;
 
-    drop(input_pins);
+        drop(input_pins);
 
-    let sandbox = match materialize_res {
-        Ok(Ok(sb)) => sb,
-        Ok(Err(err)) => {
-            remove_cancel(&active_cancels, &job_id);
-            send_job_error(
-                &out_tx,
-                job_id,
-                format!("failed materializing sandbox: {err:#}"),
-            )
-            .await;
-            return;
-        }
-        Err(err) => {
-            remove_cancel(&active_cancels, &job_id);
-            send_job_error(
-                &out_tx,
-                job_id,
-                format!("sandbox materialization task failed: {err}"),
-            )
-            .await;
-            return;
-        }
+        let sandbox = match materialize_res {
+            Ok(Ok(sb)) => sb,
+            Ok(Err(err)) => {
+                remove_cancel(&active_cancels, &job_id);
+                send_job_error(
+                    &out_tx,
+                    job_id,
+                    format!("failed materializing sandbox: {err:#}"),
+                )
+                .await;
+                return;
+            }
+            Err(err) => {
+                remove_cancel(&active_cancels, &job_id);
+                send_job_error(
+                    &out_tx,
+                    job_id,
+                    format!("sandbox materialization task failed: {err}"),
+                )
+                .await;
+                return;
+            }
+        };
+        (Some(sandbox), Vec::new(), Vec::new())
     };
 
     let lease: Option<JobserverLease> = if is_sandboxed {
@@ -6462,7 +6850,11 @@ async fn run_assigned_job(
         };
         let shard_dir_path = dir.path().to_path_buf();
         shard_dir_guard = Some(Arc::clone(&dir));
-        let sentinel_path = sandbox.job_dir.join("cgu_plugin.sentinel");
+        let sentinel_path = sandbox
+            .as_ref()
+            .expect("shard sandbox must be materialized")
+            .job_dir
+            .join("cgu_plugin.sentinel");
         let plugin = plugin_path.expect("validated plugin_path when sharded");
 
         match spec.role {
@@ -6774,46 +7166,87 @@ async fn run_assigned_job(
     let normalized_args =
         ensure_worker_target_arg(req.normalized_args, &tc_host_triple, &req.target_triple);
     let start = Instant::now();
-    let outcome = executor
-        .execute(
-            ExecutionContext {
-                job_id: job_id.clone(),
-                rustc_bin: driver_exec_bin,
-                sandbox,
-                normalized_args,
-                normalized_env: req.normalized_env,
-                timeout: job_timeout,
-                jobserver_fifo: lease.as_ref().map(|l| l.fifo_path().to_path_buf()),
-                pipelined_tx,
-                shard_execution,
-                link_mode,
-                worker_glibc: glibc_version,
-                sysroot_lld: if link_mode == LinkMode::ClientVirtualSysroot {
-                    matched_lld_bin.zip(driver_bin).map(|(lld_bin, driver_bin)| {
-                        crate::worker::executor::SysrootLldConfig {
-                            lld_bin,
-                            driver_bin,
-                            target_triple: req.target_triple.clone(),
-                            dsymutil_bin: if requires_darwin_dsymutil {
-                                dsymutil_bin.clone()
-                            } else {
-                                None
-                            },
-                        }
-                    })
-                } else {
-                    None
-                },
-                bitcode_shard,
-                parallel_frontend_threads: effective_parallel_frontend_threads,
-                cpu_slots: effective_cpu_slots,
-                slot_control_tx,
-                rustdoc_test,
-            },
-            exec_cancel_rx,
+    let outcome = if let Some(ref kvm) = kvm_ctx {
+        let (bitcode_emit_tx, bitcode_result_rx) = match bitcode_shard {
+            Some(bc) => (Some(bc.emit_tx), Some(bc.result_rx)),
+            None => (None, None),
+        };
+        let driver = if requires_clippy {
+            GuestRustDriver::ClippyDriver
+        } else {
+            GuestRustDriver::Rustc
+        };
+        let params = KvmRustcJobParams {
+            job_id: job_id.clone(),
+            tenant_id,
+            erofs_toolchain_hash: erofs_toolchain_hash
+                .expect("erofs_toolchain_hash must be present in kvm-microvm mode"),
+            driver,
+            normalized_args,
+            normalized_env: req.normalized_env,
+            input_manifest,
+            link_mode,
+            target_triple: req.target_triple,
+            host_triple: tc_host_triple,
+            rustc_release: req.rustc_release,
+            parallel_frontend_threads: effective_parallel_frontend_threads,
+            effective_cpu_slots,
+            can_pipeline_rmeta,
+            bitcode_shard_spec: raw_bitcode_shard_spec,
+            guest_glibc: glibc_version,
+            host_cas: Arc::clone(&sandbox_mgr.cas),
+            input_pins: kvm_input_pins,
             uploader,
-        )
-        .await;
+            pipelined_tx,
+            bitcode_emit_tx,
+            bitcode_result_rx,
+            slot_control_tx,
+            timeout: job_timeout,
+        };
+        crate::worker::vm_exec::execute_rustc_job_in_vm(&kvm.pool, params, exec_cancel_rx).await
+    } else {
+        let sandbox = sandbox.expect("sandbox must be materialized in non-KVM mode");
+        executor
+            .execute(
+                ExecutionContext {
+                    job_id: job_id.clone(),
+                    rustc_bin: driver_exec_bin,
+                    sandbox,
+                    normalized_args,
+                    normalized_env: req.normalized_env,
+                    timeout: job_timeout,
+                    jobserver_fifo: lease.as_ref().map(|l| l.fifo_path().to_path_buf()),
+                    pipelined_tx,
+                    shard_execution,
+                    link_mode,
+                    worker_glibc: glibc_version,
+                    sysroot_lld: if link_mode == LinkMode::ClientVirtualSysroot {
+                        matched_lld_bin.zip(driver_bin).map(|(lld_bin, driver_bin)| {
+                            crate::worker::executor::SysrootLldConfig {
+                                lld_bin,
+                                driver_bin,
+                                target_triple: req.target_triple.clone(),
+                                dsymutil_bin: if requires_darwin_dsymutil {
+                                    dsymutil_bin.clone()
+                                } else {
+                                    None
+                                },
+                            }
+                        })
+                    } else {
+                        None
+                    },
+                    bitcode_shard,
+                    parallel_frontend_threads: effective_parallel_frontend_threads,
+                    cpu_slots: effective_cpu_slots,
+                    slot_control_tx,
+                    rustdoc_test,
+                },
+                exec_cancel_rx,
+                uploader,
+            )
+            .await
+    };
     let duration_ms = start.elapsed().as_millis() as u64;
 
     if let Some(handle) = slot_control_task {
@@ -7017,19 +7450,41 @@ struct MatchedToolchain {
     rustup_toolchain_name: Option<String>,
 }
 
+#[cfg(test)]
 fn find_matching_toolchain(
     toolchains: &[DiscoveredToolchain],
     req: &ExecuteRequest,
     require_cgu_plugin: bool,
 ) -> Option<MatchedToolchain> {
-    find_matching_toolchain_inner(toolchains, req, require_cgu_plugin, None)
+    find_matching_toolchain_with_mode(toolchains, req, require_cgu_plugin, false)
+        .map(|(matched, _)| matched)
 }
 
+fn find_matching_toolchain_with_mode(
+    toolchains: &[DiscoveredToolchain],
+    req: &ExecuteRequest,
+    require_cgu_plugin: bool,
+    is_microvm: bool,
+) -> Option<(MatchedToolchain, String)> {
+    find_matching_toolchain_inner(toolchains, req, require_cgu_plugin, None, is_microvm)
+}
+
+#[cfg(test)]
 fn find_matching_toolchain_for_bitcode_shard0(
     toolchains: &[DiscoveredToolchain],
     req: &ExecuteRequest,
     target_arch: &str,
 ) -> Option<MatchedToolchain> {
+    find_matching_toolchain_for_bitcode_shard0_with_mode(toolchains, req, target_arch, false)
+        .map(|(matched, _)| matched)
+}
+
+fn find_matching_toolchain_for_bitcode_shard0_with_mode(
+    toolchains: &[DiscoveredToolchain],
+    req: &ExecuteRequest,
+    target_arch: &str,
+    is_microvm: bool,
+) -> Option<(MatchedToolchain, String)> {
     if target_arch.is_empty()
         || req.rustc_commit_hash.is_empty()
         || req.rustc_commit_hash == "unknown"
@@ -7038,7 +7493,7 @@ fn find_matching_toolchain_for_bitcode_shard0(
     {
         return None;
     }
-    find_matching_toolchain_inner(toolchains, req, false, Some(target_arch))
+    find_matching_toolchain_inner(toolchains, req, false, Some(target_arch), is_microvm)
 }
 
 fn find_matching_toolchain_inner(
@@ -7046,7 +7501,8 @@ fn find_matching_toolchain_inner(
     req: &ExecuteRequest,
     require_cgu_plugin: bool,
     require_bitcode_target_arch: Option<&str>,
-) -> Option<MatchedToolchain> {
+    is_microvm: bool,
+) -> Option<(MatchedToolchain, String)> {
     if req.rustc_commit_hash == "unknown" {
         return None;
     }
@@ -7091,10 +7547,11 @@ fn find_matching_toolchain_inner(
             && (!require_lld
                 || if require_darwin_lld {
                     tc.info.supports_darwin_lld_linking
-                        && tc.darwin_lld_bin.as_ref().is_some_and(|p| p.is_file())
+                        && (is_microvm
+                            || tc.darwin_lld_bin.as_ref().is_some_and(|p| p.is_file()))
                 } else {
                     tc.info.supports_sysroot_lld_linking
-                        && tc.lld_bin.as_ref().is_some_and(|p| p.is_file())
+                        && (is_microvm || tc.lld_bin.as_ref().is_some_and(|p| p.is_file()))
                 })
             && match require_bitcode_target_arch {
                 Some(arch) => {
@@ -7116,29 +7573,45 @@ fn find_matching_toolchain_inner(
                 toolchains.iter().find(|tc| matches(tc, false))
             }
         })
-        .map(|tc| MatchedToolchain {
-            rustc_bin: tc.rustc_bin.clone(),
-            clippy_bin: tc.clippy_bin.clone(),
-            rustdoc_bin: tc.rustdoc_bin.clone(),
-            host_triple: tc.info.host_triple.clone(),
-            cgu_plugin_path: tc.cgu_plugin_path.clone(),
-            lld_bin: if require_lld && require_darwin_lld {
-                tc.darwin_lld_bin.clone()
-            } else {
-                tc.lld_bin.clone()
-            },
-            llvm_lib_path: tc.llvm_lib_path.clone(),
-            parallel_frontend_supported: tc.info.parallel_frontend_supported,
-            rustup_toolchain_name: tc.rustup_toolchain_name.clone(),
+        .map(|tc| {
+            (
+                MatchedToolchain {
+                    rustc_bin: tc.rustc_bin.clone(),
+                    clippy_bin: tc.clippy_bin.clone(),
+                    rustdoc_bin: tc.rustdoc_bin.clone(),
+                    host_triple: tc.info.host_triple.clone(),
+                    cgu_plugin_path: tc.cgu_plugin_path.clone(),
+                    lld_bin: if require_lld && require_darwin_lld {
+                        tc.darwin_lld_bin.clone()
+                    } else {
+                        tc.lld_bin.clone()
+                    },
+                    llvm_lib_path: tc.llvm_lib_path.clone(),
+                    parallel_frontend_supported: tc.info.parallel_frontend_supported,
+                    rustup_toolchain_name: tc.rustup_toolchain_name.clone(),
+                },
+                canonical_toolchain_key(tc),
+            )
         })
 }
 
+#[cfg(test)]
 fn find_llvm_lib_for_bitcode_task(
     toolchains: &[DiscoveredToolchain],
     commit_hash: &str,
     llvm_version: &str,
     target_arch: &str,
 ) -> Option<(PathBuf, Option<String>)> {
+    find_llvm_lib_and_key_for_bitcode_task(toolchains, commit_hash, llvm_version, target_arch)
+        .map(|(path, rustup_name, _)| (path, rustup_name))
+}
+
+fn find_llvm_lib_and_key_for_bitcode_task(
+    toolchains: &[DiscoveredToolchain],
+    commit_hash: &str,
+    llvm_version: &str,
+    target_arch: &str,
+) -> Option<(PathBuf, Option<String>, String)> {
     if commit_hash.is_empty()
         || commit_hash == "unknown"
         || llvm_version.is_empty()
@@ -7157,7 +7630,13 @@ fn find_llvm_lib_for_bitcode_task(
                 .as_ref()
                 .filter(|p| p.is_file())
                 .cloned()
-                .map(|p| (p, tc.rustup_toolchain_name.clone()))
+                .map(|p| {
+                    (
+                        p,
+                        tc.rustup_toolchain_name.clone(),
+                        canonical_toolchain_key(tc),
+                    )
+                })
         } else {
             None
         }
@@ -7391,12 +7870,25 @@ async fn pull_missing_inputs(
     pull_missing_inputs_with_pool(&pool, cas, tree_cache, manifest, inline_inputs).await
 }
 
+#[cfg(test)]
 async fn pull_missing_inputs_with_pool(
     cas_pool: &Arc<WorkerCasPool>,
     cas: &Arc<CasStore>,
     tree_cache: &Arc<WorkerTreeCache>,
     manifest: &[InputFile],
     inline_inputs: &[InlineBlob],
+) -> anyhow::Result<(Vec<PinGuard>, Vec<TreePinGuard>)> {
+    pull_missing_inputs_with_pool_opts(cas_pool, cas, tree_cache, manifest, inline_inputs, false)
+        .await
+}
+
+async fn pull_missing_inputs_with_pool_opts(
+    cas_pool: &Arc<WorkerCasPool>,
+    cas: &Arc<CasStore>,
+    tree_cache: &Arc<WorkerTreeCache>,
+    manifest: &[InputFile],
+    inline_inputs: &[InlineBlob],
+    store_tree_bundles_as_raw_cas: bool,
 ) -> anyhow::Result<(Vec<PinGuard>, Vec<TreePinGuard>)> {
     let mut seen_regular = HashSet::new();
     let mut keys = Vec::new();
@@ -7415,7 +7907,12 @@ async fn pull_missing_inputs_with_pool(
             }
             InputKind::TreeBundle => {
                 CasStore::validate_digest(&entry.digest)?;
-                if seen_trees.insert(entry.digest.clone()) {
+                if store_tree_bundles_as_raw_cas {
+                    let key = CasBlobKey::new(&entry.digest, false);
+                    if seen_regular.insert(key.clone()) {
+                        keys.push(key);
+                    }
+                } else if seen_trees.insert(entry.digest.clone()) {
                     tree_digests.push(entry.digest.clone());
                 }
             }
@@ -11171,6 +11668,8 @@ mod tests {
             1,
             1,
             Arc::new(Mutex::new(HashMap::new())),
+            String::new(),
+            None,
         )
         .await;
 
@@ -11361,6 +11860,8 @@ mod tests {
             2,
             2,
             Arc::new(Mutex::new(HashMap::new())),
+            String::new(),
+            None,
         )
         .await;
 
@@ -11440,6 +11941,8 @@ mod tests {
             2,
             2,
             Arc::new(Mutex::new(HashMap::new())),
+            String::new(),
+            None,
         )
         .await;
         let msg = out_rx.recv().await.expect("expected JobCompleted");
@@ -12441,6 +12944,7 @@ mod tests {
             Duration::from_secs(30),
             c_rx,
             guard,
+            None,
         )
         .await;
         match out_rx.recv().await.and_then(|m| m.msg) {
@@ -12494,6 +12998,7 @@ mod tests {
             Duration::from_secs(30),
             c_rx2,
             guard2,
+            None,
         )
         .await;
         match out_rx.recv().await.and_then(|m| m.msg) {
@@ -12537,6 +13042,7 @@ mod tests {
             Duration::from_secs(30),
             c_rx3,
             guard3,
+            None,
         )
         .await;
         match out_rx.recv().await.and_then(|m| m.msg) {
@@ -12583,6 +13089,7 @@ mod tests {
             Duration::from_secs(30),
             c_rx4,
             guard4,
+            None,
         )
         .await;
         assert!(active_cancels.lock().unwrap().is_empty());
@@ -12659,6 +13166,8 @@ mod tests {
             Duration::from_secs(30),
             c_rx1,
             guard1,
+            String::new(),
+            None,
         )
         .await;
         match out_rx.recv().await.and_then(|m| m.msg) {
@@ -12707,6 +13216,8 @@ mod tests {
             Duration::from_secs(30),
             c_rx2,
             guard2,
+            String::new(),
+            None,
         )
         .await;
         match out_rx.recv().await.and_then(|m| m.msg) {
@@ -12742,6 +13253,8 @@ mod tests {
             Duration::from_secs(30),
             c_rx3,
             guard3,
+            String::new(),
+            None,
         )
         .await;
         assert!(active_cancels.lock().unwrap().is_empty());

@@ -226,6 +226,45 @@ mod imp {
         Ok(())
     }
 
+    fn bwrap_supports_size_flag(bwrap_bin: &Path) -> bool {
+        use std::sync::{Mutex, OnceLock};
+        static CACHE: OnceLock<Mutex<std::collections::HashMap<PathBuf, bool>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+        if let Some(&supported) = cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(bwrap_bin)
+        {
+            return supported;
+        }
+        let supported = std::process::Command::new(bwrap_bin)
+            .arg("--help")
+            .env_clear()
+            .output()
+            .map(|out| {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                stdout.contains("--size") || stderr.contains("--size")
+            })
+            .unwrap_or(false);
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(bwrap_bin.to_path_buf(), supported);
+        supported
+    }
+
+    fn push_tmpfs_tmp_mount(args: &mut Vec<OsString>, bwrap_bin: &Path, tmpfs_cap: u64) {
+        // bubblewrap < 0.7.0 (e.g. 0.6.1 in Ubuntu 22.04 guest rootfs) does not support `--size`;
+        // inside microVMs / cgroup v2, tmpfs memory is still strictly bounded by `memory.max`.
+        if bwrap_supports_size_flag(bwrap_bin) {
+            args.push(OsString::from("--size"));
+            args.push(OsString::from(tmpfs_cap.to_string()));
+        }
+        args.push(OsString::from("--tmpfs"));
+        args.push(OsString::from("/tmp"));
+    }
+
     pub fn probe_bwrap_sandbox_with_seccomp(
         bwrap_path: Option<&Path>,
         seccomp_mode: SeccompMode,
@@ -248,11 +287,8 @@ mod imp {
             OsString::from("--clearenv"),
         ];
         append_base_system_ro_mounts(&mut args)?;
+        push_tmpfs_tmp_mount(&mut args, &bwrap_bin, 67_108_864);
         args.extend([
-            OsString::from("--size"),
-            OsString::from("67108864"),
-            OsString::from("--tmpfs"),
-            OsString::from("/tmp"),
             OsString::from("--proc"),
             OsString::from("/proc"),
             OsString::from("--dev"),
@@ -575,11 +611,8 @@ mod imp {
         } else {
             512 * 1024 * 1024
         };
+        push_tmpfs_tmp_mount(&mut args, bwrap_bin, tmpfs_cap);
         args.extend([
-            OsString::from("--size"),
-            OsString::from(tmpfs_cap.to_string()),
-            OsString::from("--tmpfs"),
-            OsString::from("/tmp"),
             OsString::from("--proc"),
             OsString::from("/proc"),
             OsString::from("--dev"),
@@ -876,11 +909,8 @@ mod imp {
         } else {
             512 * 1024 * 1024
         };
+        push_tmpfs_tmp_mount(&mut args, bwrap_bin, tmpfs_cap);
         args.extend([
-            OsString::from("--size"),
-            OsString::from(tmpfs_cap.to_string()),
-            OsString::from("--tmpfs"),
-            OsString::from("/tmp"),
             OsString::from("--proc"),
             OsString::from("/proc"),
             OsString::from("--dev"),
@@ -1107,11 +1137,8 @@ mod imp {
         } else {
             512 * 1024 * 1024
         };
+        push_tmpfs_tmp_mount(&mut args, spec.bwrap_bin, tmpfs_cap);
         args.extend([
-            OsString::from("--size"),
-            OsString::from(tmpfs_cap.to_string()),
-            OsString::from("--tmpfs"),
-            OsString::from("/tmp"),
             OsString::from("--proc"),
             OsString::from("/proc"),
             OsString::from("--dev"),

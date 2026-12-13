@@ -20,10 +20,12 @@ pub mod seccomp;
 pub mod toolchain;
 pub mod tree_cache;
 pub mod vm_driver;
+pub mod vm_exec;
+pub mod vm_pool;
 pub mod vmm_launcher_proto;
 
 pub use runner::{
     WarmTenantsTracker, run_worker, run_worker_with_drain, run_worker_with_erofs_store,
-    run_worker_with_shutdown, run_worker_with_shutdown_with_driver_exe,
+    run_worker_with_shutdown, run_worker_with_shutdown_with_driver_exe, run_worker_with_vm_pool,
     run_worker_with_warm_tenants,
 };

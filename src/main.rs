@@ -441,6 +441,13 @@ fn run() -> anyhow::Result<i32> {
                     vm_max_vcpus,
                     vm_max_mem_mib,
                     vm_scratch_size_mib,
+                    max_warm_vms,
+                    vm_idle_ttl_secs,
+                    vm_drop_caches_grace_secs,
+                    vm_pressure_evict_grace_secs,
+                    vm_free_ram_watermark_fraction,
+                    vm_max_lifetime_secs,
+                    vm_max_jobs,
                 } => {
                     if let Some(c) = coordinator {
                         config.worker.coordinator_url = c;
@@ -585,6 +592,27 @@ fn run() -> anyhow::Result<i32> {
                     }
                     if let Some(scratch) = vm_scratch_size_mib {
                         config.worker.vm_scratch_size_mib = scratch;
+                    }
+                    if let Some(max_warm) = max_warm_vms {
+                        config.worker.max_warm_vms = max_warm;
+                    }
+                    if let Some(ttl) = vm_idle_ttl_secs {
+                        config.worker.vm_idle_ttl_secs = ttl;
+                    }
+                    if let Some(grace) = vm_drop_caches_grace_secs {
+                        config.worker.vm_drop_caches_grace_secs = grace;
+                    }
+                    if let Some(grace) = vm_pressure_evict_grace_secs {
+                        config.worker.vm_pressure_evict_grace_secs = grace;
+                    }
+                    if let Some(frac) = vm_free_ram_watermark_fraction {
+                        config.worker.vm_free_ram_watermark_fraction = frac;
+                    }
+                    if let Some(lifetime) = vm_max_lifetime_secs {
+                        config.worker.vm_max_lifetime_secs = lifetime;
+                    }
+                    if let Some(jobs) = vm_max_jobs {
+                        config.worker.vm_max_jobs = jobs;
                     }
                     shardc::config::validate_worker_kvm_config(&config.worker)?;
                     if warm_discovery_cache || prepack_erofs_toolchains {

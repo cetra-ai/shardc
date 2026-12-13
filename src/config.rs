@@ -73,6 +73,14 @@ pub const DEFAULT_VMM_MEMORY_MAX_FRACTION: f64 = 0.85;
 pub const DEFAULT_VMM_OVERHEAD_MIB: u64 = 256;
 pub const DEFAULT_VM_UID_BASE: u32 = 300_000;
 pub const DEFAULT_VM_UID_COUNT: u32 = 1024;
+pub const DEFAULT_MAX_WARM_VMS: usize = 16;
+pub const MAX_ALLOWED_WARM_VMS: usize = MAX_WARM_TENANTS_PER_HEARTBEAT; // 256
+pub const DEFAULT_VM_IDLE_TTL_SECS: u64 = 240;
+pub const DEFAULT_VM_DROP_CACHES_GRACE_SECS: u64 = 10;
+pub const DEFAULT_VM_PRESSURE_EVICT_GRACE_SECS: u64 = 5;
+pub const DEFAULT_VM_FREE_RAM_WATERMARK_FRACTION: f64 = 0.20;
+pub const DEFAULT_VM_MAX_LIFETIME_SECS: u64 = 86_400;
+pub const DEFAULT_VM_MAX_JOBS: u64 = 5_000;
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
@@ -393,6 +401,13 @@ pub struct WorkerConfig {
     pub vm_max_mem_mib: u32,
     pub vm_scratch_size_mib: u64,
     pub vm_scratch_cas_max_bytes: u64,
+    pub max_warm_vms: usize,
+    pub vm_idle_ttl_secs: u64,
+    pub vm_drop_caches_grace_secs: u64,
+    pub vm_pressure_evict_grace_secs: u64,
+    pub vm_free_ram_watermark_fraction: f64,
+    pub vm_max_lifetime_secs: u64,
+    pub vm_max_jobs: u64,
     pub drain_timeout_secs: u64,
     pub imds_spot_monitor: bool,
 }
@@ -448,6 +463,13 @@ impl Default for WorkerConfig {
             vm_max_mem_mib: 0,
             vm_scratch_size_mib: DEFAULT_VM_SCRATCH_SIZE_MIB,
             vm_scratch_cas_max_bytes: crate::guest_proto::DEFAULT_GUEST_SCRATCH_CAS_MAX_BYTES,
+            max_warm_vms: DEFAULT_MAX_WARM_VMS,
+            vm_idle_ttl_secs: DEFAULT_VM_IDLE_TTL_SECS,
+            vm_drop_caches_grace_secs: DEFAULT_VM_DROP_CACHES_GRACE_SECS,
+            vm_pressure_evict_grace_secs: DEFAULT_VM_PRESSURE_EVICT_GRACE_SECS,
+            vm_free_ram_watermark_fraction: DEFAULT_VM_FREE_RAM_WATERMARK_FRACTION,
+            vm_max_lifetime_secs: DEFAULT_VM_MAX_LIFETIME_SECS,
+            vm_max_jobs: DEFAULT_VM_MAX_JOBS,
             drain_timeout_secs: DEFAULT_WORKER_DRAIN_TIMEOUT_SECS,
             imds_spot_monitor: false,
         }
@@ -1066,6 +1088,32 @@ impl Config {
         if let Some(val) = env("SHARDC_WORKER_VM_SCRATCH_CAS_MAX_BYTES") {
             config.worker.vm_scratch_cas_max_bytes =
                 parse_env_int("SHARDC_WORKER_VM_SCRATCH_CAS_MAX_BYTES", &val)?;
+        }
+        if let Some(val) = env("SHARDC_WORKER_MAX_WARM_VMS") {
+            config.worker.max_warm_vms = parse_env_int("SHARDC_WORKER_MAX_WARM_VMS", &val)?;
+        }
+        if let Some(val) = env("SHARDC_WORKER_VM_IDLE_TTL_SECS") {
+            config.worker.vm_idle_ttl_secs =
+                parse_env_int("SHARDC_WORKER_VM_IDLE_TTL_SECS", &val)?;
+        }
+        if let Some(val) = env("SHARDC_WORKER_VM_DROP_CACHES_GRACE_SECS") {
+            config.worker.vm_drop_caches_grace_secs =
+                parse_env_int("SHARDC_WORKER_VM_DROP_CACHES_GRACE_SECS", &val)?;
+        }
+        if let Some(val) = env("SHARDC_WORKER_VM_PRESSURE_EVICT_GRACE_SECS") {
+            config.worker.vm_pressure_evict_grace_secs =
+                parse_env_int("SHARDC_WORKER_VM_PRESSURE_EVICT_GRACE_SECS", &val)?;
+        }
+        if let Some(val) = env("SHARDC_WORKER_VM_FREE_RAM_WATERMARK_FRACTION") {
+            config.worker.vm_free_ram_watermark_fraction =
+                parse_env_f64("SHARDC_WORKER_VM_FREE_RAM_WATERMARK_FRACTION", &val)?;
+        }
+        if let Some(val) = env("SHARDC_WORKER_VM_MAX_LIFETIME_SECS") {
+            config.worker.vm_max_lifetime_secs =
+                parse_env_int("SHARDC_WORKER_VM_MAX_LIFETIME_SECS", &val)?;
+        }
+        if let Some(val) = env("SHARDC_WORKER_VM_MAX_JOBS") {
+            config.worker.vm_max_jobs = parse_env_int("SHARDC_WORKER_VM_MAX_JOBS", &val)?;
         }
         if let Some(val) = env("SHARDC_TLS_CA_CERT").filter(|s| !s.is_empty()) {
             let path = PathBuf::from(val);
@@ -1849,6 +1897,40 @@ pub fn validate_worker_kvm_config(worker: &WorkerConfig) -> anyhow::Result<()> {
         "worker.vm_scratch_size_mib must be in {MIN_VM_SCRATCH_SIZE_MIB}..={MAX_VM_SCRATCH_SIZE_MIB}, got {}",
         worker.vm_scratch_size_mib
     );
+    anyhow::ensure!(
+        (1..=MAX_ALLOWED_WARM_VMS).contains(&worker.max_warm_vms),
+        "worker.max_warm_vms must be in 1..={MAX_ALLOWED_WARM_VMS}, got {}",
+        worker.max_warm_vms
+    );
+    anyhow::ensure!(
+        (1..=86_400).contains(&worker.vm_idle_ttl_secs),
+        "worker.vm_idle_ttl_secs must be in 1..=86400, got {}",
+        worker.vm_idle_ttl_secs
+    );
+    anyhow::ensure!(
+        worker.vm_drop_caches_grace_secs <= 3_600,
+        "worker.vm_drop_caches_grace_secs must be in 0..=3600, got {}",
+        worker.vm_drop_caches_grace_secs
+    );
+    anyhow::ensure!(
+        worker.vm_pressure_evict_grace_secs <= 300,
+        "worker.vm_pressure_evict_grace_secs must be in 0..=300, got {}",
+        worker.vm_pressure_evict_grace_secs
+    );
+    anyhow::ensure!(
+        worker.vm_free_ram_watermark_fraction.is_finite()
+            && (worker.vm_free_ram_watermark_fraction == 0.0
+                || (0.05..=0.80).contains(&worker.vm_free_ram_watermark_fraction)),
+        "worker.vm_free_ram_watermark_fraction must be 0.0 (disabled) or in 0.05..=0.80, got {}",
+        worker.vm_free_ram_watermark_fraction
+    );
+    anyhow::ensure!(
+        worker.vm_max_lifetime_secs == 0
+            || (60..=604_800).contains(&worker.vm_max_lifetime_secs),
+        "worker.vm_max_lifetime_secs must be 0 (disabled) or in 60..=604800, got {}",
+        worker.vm_max_lifetime_secs
+    );
+    // worker.vm_max_jobs is u64: 0 disables job-count rotation, any >= 1 is valid.
     Ok(())
 }
 
@@ -5267,5 +5349,81 @@ async_c_cache_puts = false
         assert_eq!(env_cfg.worker.vm_max_mem_mib, 8192);
         assert_eq!(env_cfg.worker.vm_scratch_size_mib, 4096);
         assert_eq!(env_cfg.worker.vm_scratch_cas_max_bytes, 0);
+
+        // B4b pool config defaults, validation, and env overrides.
+        assert_eq!(cfg.worker.max_warm_vms, DEFAULT_MAX_WARM_VMS);
+        assert_eq!(cfg.worker.vm_idle_ttl_secs, DEFAULT_VM_IDLE_TTL_SECS);
+        assert_eq!(
+            cfg.worker.vm_drop_caches_grace_secs,
+            DEFAULT_VM_DROP_CACHES_GRACE_SECS
+        );
+        assert_eq!(
+            cfg.worker.vm_pressure_evict_grace_secs,
+            DEFAULT_VM_PRESSURE_EVICT_GRACE_SECS
+        );
+        assert!(
+            (cfg.worker.vm_free_ram_watermark_fraction - DEFAULT_VM_FREE_RAM_WATERMARK_FRACTION)
+                .abs()
+                < f64::EPSILON
+        );
+        assert_eq!(cfg.worker.vm_max_lifetime_secs, DEFAULT_VM_MAX_LIFETIME_SECS);
+        assert_eq!(cfg.worker.vm_max_jobs, DEFAULT_VM_MAX_JOBS);
+
+        let mut bad_pool = cfg.worker.clone();
+        bad_pool.max_warm_vms = 0;
+        assert!(validate_worker_kvm_config(&bad_pool).is_err());
+        bad_pool.max_warm_vms = MAX_ALLOWED_WARM_VMS + 1;
+        assert!(validate_worker_kvm_config(&bad_pool).is_err());
+
+        let mut bad_ttl = cfg.worker.clone();
+        bad_ttl.vm_idle_ttl_secs = 0;
+        assert!(validate_worker_kvm_config(&bad_ttl).is_err());
+        bad_ttl.vm_idle_ttl_secs = 86_401;
+        assert!(validate_worker_kvm_config(&bad_ttl).is_err());
+
+        let mut bad_drop = cfg.worker.clone();
+        bad_drop.vm_drop_caches_grace_secs = 3_601;
+        assert!(validate_worker_kvm_config(&bad_drop).is_err());
+
+        let mut bad_pressure = cfg.worker.clone();
+        bad_pressure.vm_pressure_evict_grace_secs = 301;
+        assert!(validate_worker_kvm_config(&bad_pressure).is_err());
+
+        let mut bad_ram = cfg.worker.clone();
+        bad_ram.vm_free_ram_watermark_fraction = f64::NAN;
+        assert!(validate_worker_kvm_config(&bad_ram).is_err());
+        bad_ram.vm_free_ram_watermark_fraction = 0.04;
+        assert!(validate_worker_kvm_config(&bad_ram).is_err());
+        bad_ram.vm_free_ram_watermark_fraction = 0.81;
+        assert!(validate_worker_kvm_config(&bad_ram).is_err());
+        bad_ram.vm_free_ram_watermark_fraction = 0.0;
+        assert!(validate_worker_kvm_config(&bad_ram).is_ok());
+
+        let mut bad_life = cfg.worker.clone();
+        bad_life.vm_max_lifetime_secs = 59;
+        assert!(validate_worker_kvm_config(&bad_life).is_err());
+        bad_life.vm_max_lifetime_secs = 604_801;
+        assert!(validate_worker_kvm_config(&bad_life).is_err());
+        bad_life.vm_max_lifetime_secs = 0;
+        assert!(validate_worker_kvm_config(&bad_life).is_ok());
+
+        let env_pool_cfg = Config::load_with_env(None, &|k| match k {
+            "SHARDC_WORKER_MAX_WARM_VMS" => Some("32".to_string()),
+            "SHARDC_WORKER_VM_IDLE_TTL_SECS" => Some("120".to_string()),
+            "SHARDC_WORKER_VM_DROP_CACHES_GRACE_SECS" => Some("0".to_string()),
+            "SHARDC_WORKER_VM_PRESSURE_EVICT_GRACE_SECS" => Some("15".to_string()),
+            "SHARDC_WORKER_VM_FREE_RAM_WATERMARK_FRACTION" => Some("0.25".to_string()),
+            "SHARDC_WORKER_VM_MAX_LIFETIME_SECS" => Some("3600".to_string()),
+            "SHARDC_WORKER_VM_MAX_JOBS" => Some("1000".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(env_pool_cfg.worker.max_warm_vms, 32);
+        assert_eq!(env_pool_cfg.worker.vm_idle_ttl_secs, 120);
+        assert_eq!(env_pool_cfg.worker.vm_drop_caches_grace_secs, 0);
+        assert_eq!(env_pool_cfg.worker.vm_pressure_evict_grace_secs, 15);
+        assert!((env_pool_cfg.worker.vm_free_ram_watermark_fraction - 0.25).abs() < f64::EPSILON);
+        assert_eq!(env_pool_cfg.worker.vm_max_lifetime_secs, 3600);
+        assert_eq!(env_pool_cfg.worker.vm_max_jobs, 1000);
     }
 }
