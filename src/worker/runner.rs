@@ -124,6 +124,10 @@ impl WorkerCasPool {
         }
     }
 
+    fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
     fn cancel_all_downloads(&self) {
         let _ = self.shutdown_tx.send(true);
     }
@@ -3305,7 +3309,7 @@ async fn run_worker_inner(
                             tracing::info!(all_uploaded, "worker background upload drain finished");
                             break;
                         }
-                        _ = hb_interval.tick(), if !stream_closed => {
+                        _ = hb_interval.tick() => {
                             let hb = WorkerToCoordinator {
                                 msg: Some(worker_to_coordinator::Msg::Heartbeat(WorkerHeartbeat {
                                     active_jobs: active_jobs.load(Ordering::Relaxed),
@@ -3319,7 +3323,7 @@ async fn run_worker_inner(
                                 break;
                             }
                         }
-                        inbound_res = inbound.message(), if !stream_closed => {
+                        inbound_res = inbound.message() => {
                             match inbound_res {
                                 Ok(Some(msg)) => match msg.msg {
                                     Some(coordinator_to_worker::Msg::AssignJob(assign)) => {
@@ -3414,6 +3418,7 @@ async fn run_worker_inner(
         for tx in pending_cancels {
             let _ = tx.send(());
         }
+        cas_pool.cancel_all_downloads();
         assemble_mailboxes
             .lock()
             .expect("assemble_mailboxes mutex poisoned")
@@ -3428,7 +3433,6 @@ async fn run_worker_inner(
             .clear();
         while job_tasks.join_next().await.is_some() {}
         bg_uploads.shutdown().await;
-        cas_pool.cancel_all_downloads();
 
         if should_shutdown {
             return Ok(());
@@ -5932,25 +5936,37 @@ async fn ensure_blob_in_cas_singleflight(
         let pool_clone = Arc::clone(cas_pool);
         let cas_clone = Arc::clone(cas);
         let key_clone = key.clone();
+        let mut pool_shutdown_rx = pool_clone.subscribe_shutdown();
+        let guard = InFlightDownloadGuard {
+            map: Arc::clone(&pool_clone.in_flight_downloads),
+            key: key_clone.clone(),
+            tx: Some(tx),
+        };
+        if *pool_shutdown_rx.borrow() {
+            guard.complete(Err("worker CAS pool shutting down".to_string()));
+            return Err(anyhow::anyhow!("worker CAS pool shutting down"));
+        }
         tokio::spawn(async move {
-            let guard = InFlightDownloadGuard {
-                map: Arc::clone(&pool_clone.in_flight_downloads),
-                key: key_clone.clone(),
-                tx: Some(tx),
+            let run_fut = async move {
+                let Ok(_permit) = pool_clone.download_sem.clone().acquire_owned().await else {
+                    guard.complete(Err("worker CAS download semaphore closed".to_string()));
+                    return;
+                };
+                if let Ok(_pin) = cas_clone.pin(&key_clone, CAS_PIN_GRACE) {
+                    guard.complete(Ok(()));
+                    return;
+                }
+                let client = pool_clone.next_client();
+                let res = download_blob_into_cas(client, &cas_clone, &key_clone)
+                    .await
+                    .map_err(|e| format!("{e:#}"));
+                guard.complete(res);
             };
-            let Ok(_permit) = pool_clone.download_sem.clone().acquire_owned().await else {
-                guard.complete(Err("worker CAS download semaphore closed".to_string()));
-                return;
-            };
-            if let Ok(_pin) = cas_clone.pin(&key_clone, CAS_PIN_GRACE) {
-                guard.complete(Ok(()));
-                return;
+            tokio::select! {
+                biased;
+                _ = pool_shutdown_rx.wait_for(|v| *v) => {}
+                _ = run_fut => {}
             }
-            let client = pool_clone.next_client();
-            let res = download_blob_into_cas(client, &cas_clone, &key_clone)
-                .await
-                .map_err(|e| format!("{e:#}"));
-            guard.complete(res);
         });
     }
 
@@ -6221,7 +6237,7 @@ async fn pull_missing_inputs_with_pool(
             let pool_clone = Arc::clone(cas_pool);
             let cas_clone = Arc::clone(cas);
             let tree_cache_clone = Arc::clone(tree_cache);
-            let mut pool_shutdown_rx = pool_clone.shutdown_tx.subscribe();
+            let mut pool_shutdown_rx = pool_clone.subscribe_shutdown();
             if *pool_shutdown_rx.borrow() {
                 for target in batch {
                     target.complete_all(Err("worker CAS pool shutting down".to_string()));
