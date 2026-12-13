@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{Read as _, Write as _};
+use std::io::{Read as _, SeekFrom, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -8,8 +8,9 @@ use crate::cas::{CasStore, encode_inline_blob};
 use crate::coordinator::validate::MAX_REMOTE_C_OBJECT_BYTES;
 use crate::elf::{check_native_elf_dt_needed, is_elf_bytes, parse_dt_needed};
 use crate::guest_proto::{
-    ClangJobDone, DEFAULT_GUEST_BLOB_CHUNK_BYTES, MAX_GUEST_ERROR_REASON_BYTES, RustcJobDone,
-    RustcOutcomeKind,
+    BitcodeCguJobDone, ClangJobDone, DEFAULT_GUEST_BLOB_CHUNK_BYTES, MAX_BITCODE_EMITS_TOTAL_BYTES,
+    MAX_BITCODE_IN_MEMORY_BYTES, MAX_GUEST_ERROR_REASON_BYTES, RustcBitcodeCguEmitHeader,
+    RustcJobDone, RustcOutcomeKind, RustcPipelinedMetadataHeader,
 };
 use crate::path_leak::{
     CanonicalPathLeaks, PathLeakNeedles, scan_bytes_for_canonical_path_leaks,
@@ -17,13 +18,19 @@ use crate::path_leak::{
 };
 use crate::proto::{
     ActionResult, CANONICAL_PREFIX, EMPTY_BLAKE3_HEX, GlibcVersion, LinkMode,
-    MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES,
+    MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile,
+};
+use crate::worker::bitcode::{
+    MAX_BITCODE_INPUT_BYTES, MAX_BITCODE_OBJECT_BYTES, MAX_WATCHED_BITCODE_CGUS,
+    is_llvm_bitcode_bytes, is_llvm_bitcode_reader, is_valid_bitcode_object_bytes,
+    validate_bitcode_cgu_id,
 };
 use crate::worker::bwrap::ClangCompileOutcome;
 use crate::worker::clang::{MAX_C_OBJECT_STDIO_BYTES, is_valid_object_for_target};
 use crate::worker::executor::{
     ExecutionOutcome, MAX_EMIT_DIR_DIRS, MAX_EMIT_DIR_FILES, MAX_EMIT_DIR_TOTAL_BYTES,
-    MAX_MISSING_NATIVE_LIBS, MAX_RUSTC_STDIO_BYTES, OutputUploadEntry, OutputUploadPayload,
+    MAX_MISSING_NATIVE_LIBS, MAX_PIPELINED_METADATA_EVENTS, MAX_PIPELINED_RMETA_BYTES,
+    MAX_RUSTC_STDIO_BYTES, MAX_STDERR_LINE_BYTES, OutputUploadEntry, OutputUploadPayload,
     inspect_opened_elf, is_valid_missing_native_lib_component,
     validate_macho_arm64_executable_header,
 };
@@ -31,6 +38,8 @@ use crate::worker::toolchain::is_darwin_target;
 
 const MAX_OUTPUT_REL_PATH_BYTES: usize = 4096;
 const MACHO_HEADER_64_BYTES: usize = 32;
+const MAX_RLIB_AR_MEMBERS: usize = 65_536;
+const MAX_GNU_LONG_NAMES_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Fatal violation across the untrusted-guest boundary; callers MUST hard-teardown the microVM.
 #[derive(Debug, thiserror::Error)]
@@ -91,6 +100,64 @@ impl ReceivedBlob {
     }
 }
 
+#[derive(Debug)]
+pub struct VerifiedPipelinedMetadata {
+    pub metadata: OutputFile,
+    pub json_artifact_line: Vec<u8>,
+    pub raw_bytes: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub enum VerifiedBitcodePayload {
+    Bytes(Vec<u8>),
+    /// Owned temp file (created in `staging_dir` when set) moved into the upload task so it
+    /// auto-unlinks immediately after upload and never suffers TempDir use-after-delete!
+    TempFile {
+        file: tempfile::NamedTempFile,
+        size_bytes: u64,
+    },
+}
+
+#[derive(Debug)]
+pub struct VerifiedBitcodeEmit {
+    pub cgu_id: String,
+    pub bc_digest: String,
+    pub bc_raw_size: u64,
+    pub payload: VerifiedBitcodePayload,
+}
+
+#[derive(Debug, Clone)]
+pub struct VerifiedBitcodeObject {
+    pub obj_digest: String,
+    pub obj_raw_size: u64,
+    pub obj_bytes: Vec<u8>,
+    pub duration_ms: u64,
+}
+
+struct ActivePipelinedRmeta {
+    rel_path: String,
+    digest: String,
+    json_artifact_line: Vec<u8>,
+    declared_size: u64,
+    written_bytes: u64,
+    hasher: blake3::Hasher,
+    buf: Vec<u8>,
+}
+
+enum ActiveBitcodeTarget {
+    Memory(Vec<u8>),
+    Spilled(tempfile::NamedTempFile),
+}
+
+struct ActiveBitcodeEmit {
+    cgu_id: String,
+    bc_digest: String,
+    declared_size: u64,
+    written_bytes: u64,
+    hasher: blake3::Hasher,
+    target: ActiveBitcodeTarget,
+}
+
 /// Host-side streaming receiver for raw guest output blobs and chunked stdio:
 /// - Bounds `stdout` and `stderr` independently at `MAX_RUSTC_STDIO_BYTES` (16 MiB each).
 /// - Bounds blob count at `MAX_EMIT_DIR_FILES` (4096) and cumulative bytes at
@@ -111,6 +178,15 @@ pub struct HostOutputBlobReceiver {
     cumulative_bytes: u64,
     active_blob: Option<ActiveBlobState>,
     received_blobs: HashMap<String, ReceivedBlob>,
+    is_bitcode_shard: bool,
+    pipelined_events_count: usize,
+    pipelined_rel_paths: HashSet<String>,
+    pipelined_uploaded_confirmed: HashMap<String, u64>,
+    active_pipelined: Option<ActivePipelinedRmeta>,
+    bitcode_emits_count: usize,
+    bitcode_emits_total_bytes: u64,
+    bitcode_emitted_cgus: HashSet<String>,
+    active_bitcode_emit: Option<ActiveBitcodeEmit>,
 }
 
 pub struct VerifiedRustcOutputs {
@@ -133,7 +209,34 @@ impl HostOutputBlobReceiver {
             cumulative_bytes: 0,
             active_blob: None,
             received_blobs: HashMap::new(),
+            is_bitcode_shard: false,
+            pipelined_events_count: 0,
+            pipelined_rel_paths: HashSet::new(),
+            pipelined_uploaded_confirmed: HashMap::new(),
+            active_pipelined: None,
+            bitcode_emits_count: 0,
+            bitcode_emits_total_bytes: 0,
+            bitcode_emitted_cgus: HashSet::new(),
+            active_bitcode_emit: None,
         }
+    }
+
+    pub fn set_bitcode_shard(&mut self, enabled: bool) {
+        self.is_bitcode_shard = enabled;
+    }
+
+    pub fn has_received_blob(&self, digest: &str) -> bool {
+        self.received_blobs.contains_key(digest)
+    }
+
+    pub fn confirm_pipelined_upload(&mut self, digest: String, size_bytes: u64) {
+        self.pipelined_uploaded_confirmed.insert(digest, size_bytes);
+    }
+
+    fn has_active_transfer(&self) -> bool {
+        self.active_blob.is_some()
+            || self.active_pipelined.is_some()
+            || self.active_bitcode_emit.is_some()
     }
 
     pub fn push_stdio_chunk(
@@ -177,9 +280,9 @@ impl HostOutputBlobReceiver {
         is_executable: bool,
         declared_size: u64,
     ) -> Result<(), GuestProtocolViolation> {
-        if self.active_blob.is_some() {
+        if self.has_active_transfer() {
             return Err(GuestProtocolViolation::Policy(
-                "received RustcOutputHeader before previous output blob finished".to_string(),
+                "received RustcOutputHeader before previous transfer finished".to_string(),
             ));
         }
         if self.received_blobs.len() >= MAX_EMIT_DIR_FILES {
@@ -384,6 +487,368 @@ impl HostOutputBlobReceiver {
         Ok(())
     }
 
+    pub fn begin_pipelined_metadata(
+        &mut self,
+        hdr: RustcPipelinedMetadataHeader,
+    ) -> Result<Option<VerifiedPipelinedMetadata>, GuestProtocolViolation> {
+        if self.has_active_transfer() {
+            return Err(GuestProtocolViolation::Policy(
+                "received RustcPipelinedMetadataHeader before previous transfer finished"
+                    .to_string(),
+            ));
+        }
+        if self.pipelined_events_count >= MAX_PIPELINED_METADATA_EVENTS {
+            return Err(GuestProtocolViolation::Policy(format!(
+                "pipelined metadata event count exceeded max {MAX_PIPELINED_METADATA_EVENTS}"
+            )));
+        }
+        if hdr.json_artifact_line.len() > MAX_STDERR_LINE_BYTES {
+            return Err(GuestProtocolViolation::Policy(format!(
+                "pipelined json_artifact_line length {} exceeds max {MAX_STDERR_LINE_BYTES}",
+                hdr.json_artifact_line.len()
+            )));
+        }
+        if hdr.total_size_bytes > MAX_PIPELINED_RMETA_BYTES as u64 {
+            return Err(GuestProtocolViolation::Policy(format!(
+                "pipelined .rmeta size {} exceeds max {MAX_PIPELINED_RMETA_BYTES}",
+                hdr.total_size_bytes
+            )));
+        }
+        CasStore::validate_digest(&hdr.digest).map_err(|e| {
+            GuestProtocolViolation::Policy(format!("invalid pipelined .rmeta digest: {e}"))
+        })?;
+        validate_output_rel_path(&hdr.rel_path)?;
+        if !hdr.rel_path.ends_with(".rmeta") {
+            return Err(GuestProtocolViolation::Policy(format!(
+                "pipelined metadata rel_path {:?} must end with .rmeta",
+                hdr.rel_path
+            )));
+        }
+        if !self.pipelined_rel_paths.insert(hdr.rel_path.clone()) {
+            return Err(GuestProtocolViolation::Policy(format!(
+                "duplicate pipelined .rmeta rel_path {:?}",
+                hdr.rel_path
+            )));
+        }
+
+        if hdr.total_size_bytes == 0 {
+            if hdr.digest != EMPTY_BLAKE3_HEX {
+                return Err(GuestProtocolViolation::IntegrityMismatch {
+                    digest: hdr.digest,
+                    detail: format!(
+                        "0-byte pipelined .rmeta must have empty BLAKE3 digest {EMPTY_BLAKE3_HEX}"
+                    ),
+                });
+            }
+            self.pipelined_events_count += 1;
+            return Ok(Some(VerifiedPipelinedMetadata {
+                metadata: OutputFile {
+                    rel_path: hdr.rel_path,
+                    digest: hdr.digest,
+                    size_bytes: 0,
+                    is_executable: false,
+                },
+                json_artifact_line: hdr.json_artifact_line,
+                raw_bytes: Vec::new(),
+            }));
+        }
+
+        let prealloc = hdr
+            .total_size_bytes
+            .min(MAX_BITCODE_IN_MEMORY_BYTES as u64) as usize;
+        self.active_pipelined = Some(ActivePipelinedRmeta {
+            rel_path: hdr.rel_path,
+            digest: hdr.digest,
+            json_artifact_line: hdr.json_artifact_line,
+            declared_size: hdr.total_size_bytes,
+            written_bytes: 0,
+            hasher: blake3::Hasher::new(),
+            buf: Vec::with_capacity(prealloc),
+        });
+        Ok(None)
+    }
+
+    pub fn push_pipelined_chunk(
+        &mut self,
+        data: &[u8],
+        is_last: bool,
+    ) -> Result<Option<VerifiedPipelinedMetadata>, GuestProtocolViolation> {
+        if self.active_pipelined.is_none() {
+            return Err(GuestProtocolViolation::Policy(
+                "received RustcPipelinedMetadataChunk without active header".to_string(),
+            ));
+        }
+        if data.is_empty() {
+            self.active_pipelined = None;
+            return Err(GuestProtocolViolation::Policy(
+                "guest sent empty RustcPipelinedMetadataChunk".to_string(),
+            ));
+        }
+        if data.len() > DEFAULT_GUEST_BLOB_CHUNK_BYTES {
+            self.active_pipelined = None;
+            return Err(GuestProtocolViolation::Policy(format!(
+                "guest RustcPipelinedMetadataChunk length {} exceeds max chunk size {DEFAULT_GUEST_BLOB_CHUNK_BYTES}",
+                data.len()
+            )));
+        }
+
+        let active = self.active_pipelined.as_mut().expect("checked Some above");
+        let next_written = active
+            .written_bytes
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| {
+                GuestProtocolViolation::Policy("pipelined .rmeta byte count overflow".to_string())
+            })?;
+        if next_written > active.declared_size {
+            let declared = active.declared_size;
+            self.active_pipelined = None;
+            return Err(GuestProtocolViolation::Policy(format!(
+                "pipelined .rmeta bytes ({next_written}) exceeded declared size ({declared})"
+            )));
+        }
+        if is_last && next_written != active.declared_size {
+            let declared = active.declared_size;
+            self.active_pipelined = None;
+            return Err(GuestProtocolViolation::Policy(format!(
+                "pipelined .rmeta sent is_last=true at {next_written} bytes (declared {declared})"
+            )));
+        }
+
+        active.buf.extend_from_slice(data);
+        active.hasher.update(data);
+        active.written_bytes = next_written;
+
+        if is_last {
+            let active = self.active_pipelined.take().expect("checked Some above");
+            let actual_digest = active.hasher.finalize().to_hex().to_string();
+            if actual_digest != active.digest {
+                return Err(GuestProtocolViolation::IntegrityMismatch {
+                    digest: active.digest,
+                    detail: format!(
+                        "host-computed BLAKE3 {actual_digest} does not match pipelined .rmeta header"
+                    ),
+                });
+            }
+            self.pipelined_events_count += 1;
+            return Ok(Some(VerifiedPipelinedMetadata {
+                metadata: OutputFile {
+                    rel_path: active.rel_path,
+                    digest: active.digest,
+                    size_bytes: active.declared_size,
+                    is_executable: false,
+                },
+                json_artifact_line: active.json_artifact_line,
+                raw_bytes: active.buf,
+            }));
+        }
+
+        Ok(None)
+    }
+
+    pub fn begin_bitcode_emit(
+        &mut self,
+        hdr: RustcBitcodeCguEmitHeader,
+    ) -> Result<(), GuestProtocolViolation> {
+        if self.has_active_transfer() {
+            return Err(GuestProtocolViolation::Policy(
+                "received RustcBitcodeCguEmitHeader before previous transfer finished".to_string(),
+            ));
+        }
+        if self.bitcode_emits_count >= MAX_WATCHED_BITCODE_CGUS {
+            return Err(GuestProtocolViolation::Policy(format!(
+                "bitcode emit count exceeded max {MAX_WATCHED_BITCODE_CGUS}"
+            )));
+        }
+        if !validate_bitcode_cgu_id(&hdr.cgu_id) {
+            return Err(GuestProtocolViolation::Policy(format!(
+                "invalid bitcode emit cgu_id {:?}",
+                hdr.cgu_id
+            )));
+        }
+        if self.bitcode_emitted_cgus.contains(&hdr.cgu_id) {
+            return Err(GuestProtocolViolation::Policy(format!(
+                "duplicate bitcode emit cgu_id {:?}",
+                hdr.cgu_id
+            )));
+        }
+        CasStore::validate_digest(&hdr.bc_digest).map_err(|e| {
+            GuestProtocolViolation::Policy(format!("invalid bitcode emit digest: {e}"))
+        })?;
+        if hdr.bc_raw_size == 0 || hdr.bc_raw_size > MAX_BITCODE_INPUT_BYTES as u64 {
+            return Err(GuestProtocolViolation::Policy(format!(
+                "bitcode emit size {} outside 1..={MAX_BITCODE_INPUT_BYTES}",
+                hdr.bc_raw_size
+            )));
+        }
+        let next_total = self
+            .bitcode_emits_total_bytes
+            .checked_add(hdr.bc_raw_size)
+            .ok_or_else(|| {
+                GuestProtocolViolation::Policy("bitcode emits cumulative byte overflow".to_string())
+            })?;
+        if next_total > MAX_BITCODE_EMITS_TOTAL_BYTES {
+            return Err(GuestProtocolViolation::Policy(format!(
+                "bitcode emits cumulative size {next_total} exceeds max {MAX_BITCODE_EMITS_TOTAL_BYTES} bytes"
+            )));
+        }
+
+        let target = if hdr.bc_raw_size > MAX_BITCODE_IN_MEMORY_BYTES as u64 {
+            let file = match &self.staging_dir {
+                Some(dir) => tempfile::NamedTempFile::new_in(dir),
+                None => tempfile::NamedTempFile::new(),
+            }
+            .map_err(|e| {
+                GuestProtocolViolation::Policy(format!(
+                    "failed creating host bitcode spill file: {e}"
+                ))
+            })?;
+            ActiveBitcodeTarget::Spilled(file)
+        } else {
+            ActiveBitcodeTarget::Memory(Vec::with_capacity(hdr.bc_raw_size as usize))
+        };
+
+        self.bitcode_emitted_cgus.insert(hdr.cgu_id.clone());
+        self.active_bitcode_emit = Some(ActiveBitcodeEmit {
+            cgu_id: hdr.cgu_id,
+            bc_digest: hdr.bc_digest,
+            declared_size: hdr.bc_raw_size,
+            written_bytes: 0,
+            hasher: blake3::Hasher::new(),
+            target,
+        });
+        Ok(())
+    }
+
+    pub fn push_bitcode_emit_chunk(
+        &mut self,
+        data: &[u8],
+        is_last: bool,
+    ) -> Result<Option<VerifiedBitcodeEmit>, GuestProtocolViolation> {
+        if self.active_bitcode_emit.is_none() {
+            return Err(GuestProtocolViolation::Policy(
+                "received RustcBitcodeCguEmitChunk without active header".to_string(),
+            ));
+        }
+        if data.is_empty() {
+            self.active_bitcode_emit = None;
+            return Err(GuestProtocolViolation::Policy(
+                "guest sent empty RustcBitcodeCguEmitChunk".to_string(),
+            ));
+        }
+        if data.len() > DEFAULT_GUEST_BLOB_CHUNK_BYTES {
+            self.active_bitcode_emit = None;
+            return Err(GuestProtocolViolation::Policy(format!(
+                "guest RustcBitcodeCguEmitChunk length {} exceeds max chunk size {DEFAULT_GUEST_BLOB_CHUNK_BYTES}",
+                data.len()
+            )));
+        }
+
+        let active = self
+            .active_bitcode_emit
+            .as_mut()
+            .expect("checked Some above");
+        let next_written = active
+            .written_bytes
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| {
+                GuestProtocolViolation::Policy("bitcode emit byte count overflow".to_string())
+            })?;
+        if next_written > active.declared_size {
+            let declared = active.declared_size;
+            self.active_bitcode_emit = None;
+            return Err(GuestProtocolViolation::Policy(format!(
+                "bitcode emit bytes ({next_written}) exceeded declared size ({declared})"
+            )));
+        }
+        if is_last && next_written != active.declared_size {
+            let declared = active.declared_size;
+            self.active_bitcode_emit = None;
+            return Err(GuestProtocolViolation::Policy(format!(
+                "bitcode emit sent is_last=true at {next_written} bytes (declared {declared})"
+            )));
+        }
+
+        match &mut active.target {
+            ActiveBitcodeTarget::Memory(buf) => buf.extend_from_slice(data),
+            ActiveBitcodeTarget::Spilled(file) => {
+                if let Err(e) = file.write_all(data) {
+                    self.active_bitcode_emit = None;
+                    return Err(GuestProtocolViolation::Policy(format!(
+                        "failed writing host bitcode spill file: {e}"
+                    )));
+                }
+            }
+        }
+        active.hasher.update(data);
+        active.written_bytes = next_written;
+
+        if is_last {
+            let active = self.active_bitcode_emit.take().expect("checked Some above");
+            let actual_digest = active.hasher.finalize().to_hex().to_string();
+            if actual_digest != active.bc_digest {
+                return Err(GuestProtocolViolation::IntegrityMismatch {
+                    digest: active.bc_digest,
+                    detail: format!(
+                        "host-computed BLAKE3 {actual_digest} does not match bitcode emit header"
+                    ),
+                });
+            }
+            let payload = match active.target {
+                ActiveBitcodeTarget::Memory(buf) => {
+                    if !is_llvm_bitcode_bytes(&buf) {
+                        return Err(GuestProtocolViolation::Policy(format!(
+                            "bitcode emit for CGU {:?} is not valid LLVM bitcode",
+                            active.cgu_id
+                        )));
+                    }
+                    VerifiedBitcodePayload::Bytes(buf)
+                }
+                ActiveBitcodeTarget::Spilled(mut file) => {
+                    file.flush().map_err(|e| {
+                        GuestProtocolViolation::Policy(format!(
+                            "failed flushing host bitcode spill file: {e}"
+                        ))
+                    })?;
+                    let valid_magic =
+                        is_llvm_bitcode_reader(file.as_file_mut(), 0, active.declared_size)
+                            .map_err(|e| {
+                                GuestProtocolViolation::Policy(format!(
+                                    "failed checking spilled bitcode magic for CGU {:?}: {e}",
+                                    active.cgu_id
+                                ))
+                            })?;
+                    if !valid_magic {
+                        return Err(GuestProtocolViolation::Policy(format!(
+                            "spilled bitcode emit for CGU {:?} is not valid LLVM bitcode",
+                            active.cgu_id
+                        )));
+                    }
+                    VerifiedBitcodePayload::TempFile {
+                        file,
+                        size_bytes: active.declared_size,
+                    }
+                }
+            };
+            self.bitcode_emits_count += 1;
+            self.bitcode_emits_total_bytes = self
+                .bitcode_emits_total_bytes
+                .checked_add(active.declared_size)
+                .ok_or_else(|| {
+                    GuestProtocolViolation::Policy(
+                        "bitcode emits cumulative byte overflow".to_string(),
+                    )
+                })?;
+            return Ok(Some(VerifiedBitcodeEmit {
+                cgu_id: active.cgu_id,
+                bc_digest: active.bc_digest,
+                bc_raw_size: active.declared_size,
+                payload,
+            }));
+        }
+
+        Ok(None)
+    }
+
     pub fn finish_and_verify_rustc(
         mut self,
         done: RustcJobDone,
@@ -411,7 +876,7 @@ impl HostOutputBlobReceiver {
                 _staging_guard: None,
             }),
             RustcOutcomeKind::LinkFallback => {
-                if self.active_blob.is_some()
+                if self.has_active_transfer()
                     || !self.received_blobs.is_empty()
                     || !done.outputs.is_empty()
                 {
@@ -448,9 +913,9 @@ impl HostOutputBlobReceiver {
                 })
             }
             RustcOutcomeKind::Completed => {
-                if self.active_blob.is_some() {
+                if self.has_active_transfer() {
                     return Err(GuestProtocolViolation::Policy(
-                        "incomplete output blob stream at RustcJobDone".to_string(),
+                        "incomplete output/pipelined/bitcode stream at RustcJobDone".to_string(),
                     ));
                 }
                 if done.exit_code != 0 {
@@ -480,7 +945,11 @@ impl HostOutputBlobReceiver {
                     });
                 }
 
-                validate_output_manifest_and_blobs(&done.outputs, &self.received_blobs)?;
+                validate_output_manifest_and_blobs(
+                    &done.outputs,
+                    &self.received_blobs,
+                    &self.pipelined_uploaded_confirmed,
+                )?;
 
                 if spec.link_mode == LinkMode::WorkerNativeLibc && spec.guest_glibc.is_none() {
                     return Ok(VerifiedRustcOutputs {
@@ -518,10 +987,31 @@ impl HostOutputBlobReceiver {
                         && !(is_darwin_sysroot && rel_path.contains(".dSYM/"))
                         && !path_leaks.both();
 
-                    let blob = self
-                        .received_blobs
-                        .get(&output.digest)
-                        .expect("verified present in validate_output_manifest_and_blobs");
+                    let Some(blob) = self.received_blobs.get(&output.digest) else {
+                        continue;
+                    };
+
+                    if self.is_bitcode_shard && rel_path.ends_with(".rlib") {
+                        match &blob.payload {
+                            ReceivedBlobPayload::Bytes(data) => {
+                                let mut cursor = std::io::Cursor::new(data);
+                                verify_rlib_has_no_bitcode_members(
+                                    &mut cursor,
+                                    data.len() as u64,
+                                    rel_path,
+                                )?;
+                            }
+                            ReceivedBlobPayload::File { path, size_bytes } => {
+                                let mut file = File::open(path).map_err(|e| {
+                                    GuestProtocolViolation::Policy(format!(
+                                        "failed reopening host staged .rlib {}: {e}",
+                                        path.display()
+                                    ))
+                                })?;
+                                verify_rlib_has_no_bitcode_members(&mut file, *size_bytes, rel_path)?;
+                            }
+                        }
+                    }
 
                     if let Some(early_outcome) = inspect_output_binary_and_leaks(
                         rel_path,
@@ -576,10 +1066,9 @@ impl HostOutputBlobReceiver {
                     if !seen_digests.insert(output.digest.clone()) {
                         continue;
                     }
-                    let blob = self
-                        .received_blobs
-                        .remove(&output.digest)
-                        .expect("verified present in validate_output_manifest_and_blobs");
+                    let Some(blob) = self.received_blobs.remove(&output.digest) else {
+                        continue;
+                    };
                     match blob.payload {
                         ReceivedBlobPayload::Bytes(data) => {
                             if data.len() <= MAX_INLINE_OUTPUT_FILE_BYTES
@@ -672,6 +1161,7 @@ fn validate_output_rel_path(rel_path: &str) -> Result<(), GuestProtocolViolation
 fn validate_output_manifest_and_blobs(
     outputs: &[crate::proto::OutputFile],
     received_blobs: &HashMap<String, ReceivedBlob>,
+    pipelined_uploaded_confirmed: &HashMap<String, u64>,
 ) -> Result<(), GuestProtocolViolation> {
     if outputs.len() > MAX_EMIT_DIR_FILES {
         return Err(GuestProtocolViolation::Policy(format!(
@@ -721,9 +1211,35 @@ fn validate_output_manifest_and_blobs(
         }
     }
 
-    let mut referenced_digests: HashSet<&str> = HashSet::new();
+    let mut referenced_from_received: HashSet<&str> = HashSet::new();
     for output in outputs {
-        let Some(blob) = received_blobs.get(&output.digest) else {
+        if let Some(blob) = received_blobs.get(&output.digest) {
+            let actual_size = blob.size_bytes();
+            if actual_size != output.size_bytes {
+                return Err(GuestProtocolViolation::IntegrityMismatch {
+                    digest: output.digest.clone(),
+                    detail: format!(
+                        "output {:?} declares size {} bytes, but streamed blob is {} bytes",
+                        output.rel_path, output.size_bytes, actual_size
+                    ),
+                });
+            }
+            if blob.is_executable != output.is_executable {
+                return Err(GuestProtocolViolation::IntegrityMismatch {
+                    digest: output.digest.clone(),
+                    detail: format!(
+                        "output {:?} declares is_executable={}, but streamed blob header had is_executable={}",
+                        output.rel_path, output.is_executable, blob.is_executable
+                    ),
+                });
+            }
+            referenced_from_received.insert(output.digest.as_str());
+        } else if !output.is_executable
+            && output.rel_path.ends_with(".rmeta")
+            && pipelined_uploaded_confirmed.get(&output.digest) == Some(&output.size_bytes)
+        {
+            // Satisfied via verified host pipelined .rmeta upload to CAS.
+        } else {
             return Err(GuestProtocolViolation::IntegrityMismatch {
                 digest: output.digest.clone(),
                 detail: format!(
@@ -731,34 +1247,14 @@ fn validate_output_manifest_and_blobs(
                     output.rel_path
                 ),
             });
-        };
-        let actual_size = blob.size_bytes();
-        if actual_size != output.size_bytes {
-            return Err(GuestProtocolViolation::IntegrityMismatch {
-                digest: output.digest.clone(),
-                detail: format!(
-                    "output {:?} declares size {} bytes, but streamed blob is {} bytes",
-                    output.rel_path, output.size_bytes, actual_size
-                ),
-            });
         }
-        if blob.is_executable != output.is_executable {
-            return Err(GuestProtocolViolation::IntegrityMismatch {
-                digest: output.digest.clone(),
-                detail: format!(
-                    "output {:?} declares is_executable={}, but streamed blob header had is_executable={}",
-                    output.rel_path, output.is_executable, blob.is_executable
-                ),
-            });
-        }
-        referenced_digests.insert(output.digest.as_str());
     }
 
-    if referenced_digests.len() != received_blobs.len() {
+    if referenced_from_received.len() != received_blobs.len() {
         return Err(GuestProtocolViolation::Policy(format!(
             "guest streamed {} output blob(s), but manifest referenced only {}",
             received_blobs.len(),
-            referenced_digests.len()
+            referenced_from_received.len()
         )));
     }
 
@@ -992,6 +1488,304 @@ pub fn verify_guest_clang_outcome(
         stderr: done.stderr,
         object_bytes: Some(bytes),
         embeds_canonical_path,
+        duration_ms: done.duration_ms,
+    }))
+}
+
+/// Streaming O(1)-RAM pure-Rust `!<arch>\n` member scanner ensuring no `.rcgu.o` member in a
+/// bitcode Shard 0 `.rlib` still contains raw LLVM bitcode (or a Darwin bitcode wrapper).
+pub fn verify_rlib_has_no_bitcode_members<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    total_len: u64,
+    rel_path: &str,
+) -> Result<(), GuestProtocolViolation> {
+    if total_len < 8 {
+        return Err(GuestProtocolViolation::Policy(format!(
+            "bitcode shard .rlib {rel_path:?} truncated ({total_len} < 8 bytes)"
+        )));
+    }
+    reader.seek(SeekFrom::Start(0)).map_err(|e| {
+        GuestProtocolViolation::Policy(format!("failed seeking .rlib {rel_path:?}: {e}"))
+    })?;
+    let mut magic = [0u8; 8];
+    reader.read_exact(&mut magic).map_err(|e| {
+        GuestProtocolViolation::Policy(format!("failed reading .rlib magic in {rel_path:?}: {e}"))
+    })?;
+    if &magic == b"!<thin>\n" {
+        return Err(GuestProtocolViolation::Policy(format!(
+            "thin archive not allowed for bitcode shard .rlib {rel_path:?}"
+        )));
+    }
+    if &magic != b"!<arch>\n" {
+        return Err(GuestProtocolViolation::Policy(format!(
+            "invalid ar archive magic in bitcode shard .rlib {rel_path:?}"
+        )));
+    }
+
+    let mut offset: u64 = 8;
+    let mut member_count: usize = 0;
+    let mut gnu_long_names: Vec<u8> = Vec::new();
+    let mut saw_gnu_long_names = false;
+
+    while offset < total_len {
+        if member_count >= MAX_RLIB_AR_MEMBERS {
+            return Err(GuestProtocolViolation::Policy(format!(
+                "bitcode shard .rlib {rel_path:?} exceeded max {MAX_RLIB_AR_MEMBERS} members"
+            )));
+        }
+        member_count += 1;
+
+        let Some(body_start) = offset.checked_add(60).filter(|&end| end <= total_len) else {
+            return Err(GuestProtocolViolation::Policy(format!(
+                "truncated ar member header in .rlib {rel_path:?} at offset {offset}"
+            )));
+        };
+        reader.seek(SeekFrom::Start(offset)).map_err(|e| {
+            GuestProtocolViolation::Policy(format!("failed seeking .rlib {rel_path:?}: {e}"))
+        })?;
+        let mut header = [0u8; 60];
+        reader.read_exact(&mut header).map_err(|e| {
+            GuestProtocolViolation::Policy(format!(
+                "failed reading ar member header in .rlib {rel_path:?}: {e}"
+            ))
+        })?;
+        if &header[58..60] != b"`\n" {
+            return Err(GuestProtocolViolation::Policy(format!(
+                "invalid ar member trailer in .rlib {rel_path:?} at offset {offset}"
+            )));
+        }
+
+        let size_str = std::str::from_utf8(&header[48..58])
+            .map_err(|e| {
+                GuestProtocolViolation::Policy(format!(
+                    "non-UTF8 ar member size in .rlib {rel_path:?}: {e}"
+                ))
+            })?
+            .trim();
+        let member_size: u64 = size_str.parse().map_err(|e| {
+            GuestProtocolViolation::Policy(format!(
+                "invalid ar member size {size_str:?} in .rlib {rel_path:?}: {e}"
+            ))
+        })?;
+        let Some(body_end) = body_start
+            .checked_add(member_size)
+            .filter(|&end| end <= total_len)
+        else {
+            return Err(GuestProtocolViolation::Policy(format!(
+                "ar member size {member_size} exceeds .rlib {rel_path:?} total length {total_len}"
+            )));
+        };
+        let next_offset = if (member_size & 1) == 1 && body_end < total_len {
+            body_end.checked_add(1).ok_or_else(|| {
+                GuestProtocolViolation::Policy("ar member offset overflow".to_string())
+            })?
+        } else {
+            body_end
+        };
+
+        let raw_name = std::str::from_utf8(&header[0..16])
+            .map_err(|e| {
+                GuestProtocolViolation::Policy(format!(
+                    "non-UTF8 ar member name in .rlib {rel_path:?}: {e}"
+                ))
+            })?
+            .trim_end_matches(' ');
+
+        let (name, payload_start, payload_len) = if raw_name == "/" || raw_name == "/SYM64/" {
+            offset = next_offset;
+            continue;
+        } else if raw_name == "//" {
+            if saw_gnu_long_names {
+                return Err(GuestProtocolViolation::Policy(format!(
+                    "duplicate GNU long-name table in .rlib {rel_path:?}"
+                )));
+            }
+            if member_size > MAX_GNU_LONG_NAMES_BYTES {
+                return Err(GuestProtocolViolation::Policy(format!(
+                    "GNU long-name table size {member_size} exceeds max {MAX_GNU_LONG_NAMES_BYTES} in .rlib {rel_path:?}"
+                )));
+            }
+            gnu_long_names = vec![0u8; member_size as usize];
+            reader.seek(SeekFrom::Start(body_start)).map_err(|e| {
+                GuestProtocolViolation::Policy(format!("failed seeking .rlib {rel_path:?}: {e}"))
+            })?;
+            reader.read_exact(&mut gnu_long_names).map_err(|e| {
+                GuestProtocolViolation::Policy(format!(
+                    "failed reading GNU long-name table in .rlib {rel_path:?}: {e}"
+                ))
+            })?;
+            saw_gnu_long_names = true;
+            offset = next_offset;
+            continue;
+        } else if let Some(off_str) = raw_name.strip_prefix('/') {
+            let name_off: usize = off_str.parse().map_err(|e| {
+                GuestProtocolViolation::Policy(format!(
+                    "invalid GNU long-name offset {off_str:?} in .rlib {rel_path:?}: {e}"
+                ))
+            })?;
+            let slice = gnu_long_names.get(name_off..).ok_or_else(|| {
+                GuestProtocolViolation::Policy(format!(
+                    "GNU long-name offset {name_off} out of bounds in .rlib {rel_path:?}"
+                ))
+            })?;
+            let nl_pos = slice.iter().position(|&b| b == b'\n').ok_or_else(|| {
+                GuestProtocolViolation::Policy(format!(
+                    "unterminated GNU long member name at offset {name_off} in .rlib {rel_path:?}"
+                ))
+            })?;
+            let mut name_bytes = &slice[..nl_pos];
+            if let Some(stripped) = name_bytes.strip_suffix(b"/") {
+                name_bytes = stripped;
+            }
+            if name_bytes.contains(&0) {
+                return Err(GuestProtocolViolation::Policy(format!(
+                    "embedded NUL byte in GNU long member name in .rlib {rel_path:?}"
+                )));
+            }
+            let name = std::str::from_utf8(name_bytes)
+                .map_err(|e| {
+                    GuestProtocolViolation::Policy(format!(
+                        "non-UTF8 GNU long member name in .rlib {rel_path:?}: {e}"
+                    ))
+                })?
+                .to_string();
+            (name, body_start, member_size)
+        } else if let Some(len_str) = raw_name.strip_prefix("#1/") {
+            let name_len: u64 = len_str.parse().map_err(|e| {
+                GuestProtocolViolation::Policy(format!(
+                    "invalid BSD long-name length {len_str:?} in .rlib {rel_path:?}: {e}"
+                ))
+            })?;
+            let max_name_len = (MAX_OUTPUT_REL_PATH_BYTES as u64).min(member_size);
+            if name_len > max_name_len {
+                return Err(GuestProtocolViolation::Policy(format!(
+                    "BSD long-name length {name_len} exceeds max {max_name_len} in .rlib {rel_path:?}"
+                )));
+            }
+            let mut name_buf = vec![0u8; name_len as usize];
+            reader.seek(SeekFrom::Start(body_start)).map_err(|e| {
+                GuestProtocolViolation::Policy(format!("failed seeking .rlib {rel_path:?}: {e}"))
+            })?;
+            reader.read_exact(&mut name_buf).map_err(|e| {
+                GuestProtocolViolation::Policy(format!(
+                    "failed reading BSD long member name in .rlib {rel_path:?}: {e}"
+                ))
+            })?;
+            let name_raw = std::str::from_utf8(&name_buf).map_err(|e| {
+                GuestProtocolViolation::Policy(format!(
+                    "non-UTF8 BSD long member name in .rlib {rel_path:?}: {e}"
+                ))
+            })?;
+            let trimmed = name_raw.trim_end_matches('\0');
+            if trimmed.contains('\0') {
+                return Err(GuestProtocolViolation::Policy(format!(
+                    "interior NUL byte in BSD long member name in .rlib {rel_path:?}"
+                )));
+            }
+            let payload_start = body_start.checked_add(name_len).ok_or_else(|| {
+                GuestProtocolViolation::Policy("BSD ar payload offset overflow".to_string())
+            })?;
+            (trimmed.to_string(), payload_start, member_size - name_len)
+        } else {
+            if raw_name.contains('\0') {
+                return Err(GuestProtocolViolation::Policy(format!(
+                    "NUL byte in ar member name {raw_name:?} in .rlib {rel_path:?}"
+                )));
+            }
+            (
+                raw_name.trim_end_matches('/').to_string(),
+                body_start,
+                member_size,
+            )
+        };
+
+        if name.ends_with(".rcgu.o") {
+            let is_bc = is_llvm_bitcode_reader(reader, payload_start, payload_len).map_err(|e| {
+                GuestProtocolViolation::Policy(format!(
+                    "failed reading .rlib {rel_path:?} member {name:?}: {e}"
+                ))
+            })?;
+            if is_bc {
+                return Err(GuestProtocolViolation::Policy(format!(
+                    "bitcode shard .rlib {rel_path:?} contains uncompiled LLVM bitcode member {name:?}"
+                )));
+            }
+        }
+
+        offset = next_offset;
+    }
+
+    if offset != total_len {
+        return Err(GuestProtocolViolation::Policy(format!(
+            "bitcode shard .rlib {rel_path:?} has trailing bytes ({offset} != {total_len})"
+        )));
+    }
+    Ok(())
+}
+
+/// Host-side verifier for an untrusted guest's `RunBitcodeCguJob` response.
+pub fn verify_guest_bitcode_outcome(
+    target_triple: &str,
+    done: BitcodeCguJobDone,
+    object_bytes: Option<Vec<u8>>,
+) -> Result<Result<VerifiedBitcodeObject, String>, GuestProtocolViolation> {
+    if done.error.len() > MAX_GUEST_ERROR_REASON_BYTES {
+        return Err(GuestProtocolViolation::Policy(format!(
+            "bitcode error length {} exceeds max {MAX_GUEST_ERROR_REASON_BYTES}",
+            done.error.len()
+        )));
+    }
+
+    if !done.ok {
+        if done.obj_raw_size > 0 || !done.obj_digest.is_empty() || object_bytes.is_some() {
+            return Err(GuestProtocolViolation::Policy(
+                "failed BitcodeCguJobDone (ok=false) must not carry an object payload".to_string(),
+            ));
+        }
+        return Ok(Err(done.error));
+    }
+
+    let Some(bytes) = object_bytes else {
+        return Err(GuestProtocolViolation::Policy(
+            "ok BitcodeCguJobDone missing object bytes".to_string(),
+        ));
+    };
+    let actual_len = bytes.len() as u64;
+    if actual_len == 0 || actual_len > MAX_BITCODE_OBJECT_BYTES as u64 {
+        return Err(GuestProtocolViolation::Policy(format!(
+            "bitcode object size {actual_len} outside 1..={MAX_BITCODE_OBJECT_BYTES}"
+        )));
+    }
+    if actual_len != done.obj_raw_size {
+        return Err(GuestProtocolViolation::IntegrityMismatch {
+            digest: done.obj_digest,
+            detail: format!(
+                "object byte length {actual_len} does not match declared {}",
+                done.obj_raw_size
+            ),
+        });
+    }
+    CasStore::validate_digest(&done.obj_digest).map_err(|e| {
+        GuestProtocolViolation::Policy(format!("invalid bitcode object digest: {e}"))
+    })?;
+    let actual_digest = blake3::hash(&bytes).to_hex().to_string();
+    if actual_digest != done.obj_digest {
+        return Err(GuestProtocolViolation::IntegrityMismatch {
+            digest: done.obj_digest,
+            detail: format!("host-computed BLAKE3 {actual_digest} does not match header"),
+        });
+    }
+    let target_opt = (!target_triple.is_empty()).then_some(target_triple);
+    if !is_valid_bitcode_object_bytes(&bytes, target_opt) {
+        return Err(GuestProtocolViolation::Policy(format!(
+            "guest bitcode output is not a valid object file for target {target_triple:?}"
+        )));
+    }
+
+    Ok(Ok(VerifiedBitcodeObject {
+        obj_digest: done.obj_digest,
+        obj_raw_size: done.obj_raw_size,
+        obj_bytes: bytes,
         duration_ms: done.duration_ms,
     }))
 }
@@ -1524,5 +2318,492 @@ mod tests {
             r.finish_and_verify_rustc(done, &spec),
             Err(GuestProtocolViolation::IntegrityMismatch { .. })
         ));
+    }
+
+    fn push_ar_member(archive: &mut Vec<u8>, name_field: &str, payload: &[u8]) {
+        let mut hdr = [b' '; 60];
+        let name_bytes = name_field.as_bytes();
+        let copy_len = name_bytes.len().min(16);
+        hdr[..copy_len].copy_from_slice(&name_bytes[..copy_len]);
+        let size_str = format!("{}", payload.len());
+        hdr[48..48 + size_str.len()].copy_from_slice(size_str.as_bytes());
+        hdr[58..60].copy_from_slice(b"`\n");
+        archive.extend_from_slice(&hdr);
+        archive.extend_from_slice(payload);
+        if (payload.len() & 1) == 1 {
+            archive.push(b'\n');
+        }
+    }
+
+    fn make_darwin_bitcode_wrapper(offset: u32) -> Vec<u8> {
+        let off = offset as usize;
+        let mut buf = vec![0u8; off + 16];
+        buf[0..4].copy_from_slice(&crate::worker::bitcode::LLVM_BITCODE_WRAPPER_MAGIC);
+        buf[8..12].copy_from_slice(&offset.to_le_bytes());
+        buf[off..off + 4].copy_from_slice(&crate::worker::bitcode::LLVM_BITCODE_MAGIC);
+        buf
+    }
+
+    #[test]
+    fn pipelined_metadata_verifier_enforces_rmeta_extension_size_cap_confirmation_and_non_zero_exit()
+    {
+        // 1. > 64 MiB -> Policy
+        let mut r = HostOutputBlobReceiver::new(None);
+        let err = r
+            .begin_pipelined_metadata(RustcPipelinedMetadataHeader {
+                rel_path: "libfoo.rmeta".to_string(),
+                digest: EMPTY_BLAKE3_HEX.to_string(),
+                total_size_bytes: MAX_PIPELINED_RMETA_BYTES as u64 + 1,
+                json_artifact_line: Vec::new(),
+            })
+            .unwrap_err();
+        assert!(matches!(err, GuestProtocolViolation::Policy(_)));
+
+        // 2. Non-.rmeta -> Policy
+        let mut r = HostOutputBlobReceiver::new(None);
+        let err = r
+            .begin_pipelined_metadata(RustcPipelinedMetadataHeader {
+                rel_path: "libfoo.rlib".to_string(),
+                digest: EMPTY_BLAKE3_HEX.to_string(),
+                total_size_bytes: 0,
+                json_artifact_line: Vec::new(),
+            })
+            .unwrap_err();
+        assert!(matches!(err, GuestProtocolViolation::Policy(_)));
+
+        // 3. Duplicate path -> Policy
+        let mut r = HostOutputBlobReceiver::new(None);
+        assert!(
+            r.begin_pipelined_metadata(RustcPipelinedMetadataHeader {
+                rel_path: "libfoo.rmeta".to_string(),
+                digest: EMPTY_BLAKE3_HEX.to_string(),
+                total_size_bytes: 0,
+                json_artifact_line: Vec::new(),
+            })
+            .unwrap()
+            .is_some()
+        );
+        let err = r
+            .begin_pipelined_metadata(RustcPipelinedMetadataHeader {
+                rel_path: "libfoo.rmeta".to_string(),
+                digest: EMPTY_BLAKE3_HEX.to_string(),
+                total_size_bytes: 0,
+                json_artifact_line: Vec::new(),
+            })
+            .unwrap_err();
+        assert!(matches!(err, GuestProtocolViolation::Policy(_)));
+
+        // 4. > 32 events -> Policy
+        let mut r = HostOutputBlobReceiver::new(None);
+        for i in 0..MAX_PIPELINED_METADATA_EVENTS {
+            assert!(
+                r.begin_pipelined_metadata(RustcPipelinedMetadataHeader {
+                    rel_path: format!("f_{i}.rmeta"),
+                    digest: EMPTY_BLAKE3_HEX.to_string(),
+                    total_size_bytes: 0,
+                    json_artifact_line: Vec::new(),
+                })
+                .unwrap()
+                .is_some()
+            );
+        }
+        let err = r
+            .begin_pipelined_metadata(RustcPipelinedMetadataHeader {
+                rel_path: "overflow.rmeta".to_string(),
+                digest: EMPTY_BLAKE3_HEX.to_string(),
+                total_size_bytes: 0,
+                json_artifact_line: Vec::new(),
+            })
+            .unwrap_err();
+        assert!(matches!(err, GuestProtocolViolation::Policy(_)));
+
+        // 5. BLAKE3 mismatch -> IntegrityMismatch
+        let mut r = HostOutputBlobReceiver::new(None);
+        r.begin_pipelined_metadata(RustcPipelinedMetadataHeader {
+            rel_path: "bad.rmeta".to_string(),
+            digest: "a".repeat(64),
+            total_size_bytes: 5,
+            json_artifact_line: Vec::new(),
+        })
+        .unwrap();
+        let err = r.push_pipelined_chunk(b"hello", true).unwrap_err();
+        assert!(matches!(
+            err,
+            GuestProtocolViolation::IntegrityMismatch { .. }
+        ));
+
+        // 6. Confirmed large pipelined .rmeta passes finish_and_verify_rustc without panicking
+        let large_rmeta = vec![b'R'; MAX_INLINE_OUTPUT_FILE_BYTES + 4096];
+        let large_digest = blake3::hash(&large_rmeta).to_hex().to_string();
+        let large_len = large_rmeta.len() as u64;
+        let mut r = HostOutputBlobReceiver::new(None);
+        r.begin_pipelined_metadata(RustcPipelinedMetadataHeader {
+            rel_path: "libcrate.rmeta".to_string(),
+            digest: large_digest.clone(),
+            total_size_bytes: large_len,
+            json_artifact_line: br#"{"artifact":"libcrate.rmeta"}"#.to_vec(),
+        })
+        .unwrap();
+        let verified_rmeta = r
+            .push_pipelined_chunk(&large_rmeta, true)
+            .unwrap()
+            .expect("is_last should yield VerifiedPipelinedMetadata");
+        assert_eq!(verified_rmeta.raw_bytes.len(), large_rmeta.len());
+        r.confirm_pipelined_upload(large_digest.clone(), large_len);
+
+        let rlib_bytes = b"not-empty-rlib".to_vec();
+        let rlib_digest = blake3::hash(&rlib_bytes).to_hex().to_string();
+        r.begin_blob(rlib_digest.clone(), false, rlib_bytes.len() as u64)
+            .unwrap();
+        r.push_chunk(&rlib_bytes, true).unwrap();
+
+        let done = RustcJobDone {
+            outcome_kind: RustcOutcomeKind::Completed as i32,
+            exit_code: 0,
+            outputs: vec![
+                OutputFile {
+                    rel_path: "libcrate.rmeta".to_string(),
+                    digest: large_digest.clone(),
+                    size_bytes: large_len,
+                    is_executable: false,
+                },
+                OutputFile {
+                    rel_path: "libcrate.rlib".to_string(),
+                    digest: rlib_digest,
+                    size_bytes: rlib_bytes.len() as u64,
+                    is_executable: false,
+                },
+            ],
+            error_or_fallback_reason: String::new(),
+            missing_native_libs: Vec::new(),
+            duration_ms: 10,
+        };
+        let verified = r
+            .finish_and_verify_rustc(done.clone(), &default_rustc_spec())
+            .unwrap();
+        match verified.outcome {
+            ExecutionOutcome::Completed { result, .. } => {
+                assert_eq!(result.outputs.len(), 2);
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+
+        // 7. Unconfirmed large .rmeta fails integrity
+        let mut r = HostOutputBlobReceiver::new(None);
+        r.begin_pipelined_metadata(RustcPipelinedMetadataHeader {
+            rel_path: "libcrate.rmeta".to_string(),
+            digest: large_digest.clone(),
+            total_size_bytes: large_len,
+            json_artifact_line: Vec::new(),
+        })
+        .unwrap();
+        r.push_pipelined_chunk(&large_rmeta, true).unwrap();
+        let err = r
+            .finish_and_verify_rustc(
+                RustcJobDone {
+                    outcome_kind: RustcOutcomeKind::Completed as i32,
+                    exit_code: 0,
+                    outputs: vec![OutputFile {
+                        rel_path: "libcrate.rmeta".to_string(),
+                        digest: large_digest,
+                        size_bytes: large_len,
+                        is_executable: false,
+                    }],
+                    error_or_fallback_reason: String::new(),
+                    missing_native_libs: Vec::new(),
+                    duration_ms: 1,
+                },
+                &default_rustc_spec(),
+            )
+            .err()
+            .expect("unconfirmed pipelined upload must fail");
+        assert!(matches!(
+            err,
+            GuestProtocolViolation::IntegrityMismatch { .. }
+        ));
+
+        // 8. Pipelined .rmeta tolerated on exit_code != 0
+        let mut r = HostOutputBlobReceiver::new(None);
+        let small = b"rmeta-ok".to_vec();
+        let small_digest = blake3::hash(&small).to_hex().to_string();
+        r.begin_pipelined_metadata(RustcPipelinedMetadataHeader {
+            rel_path: "liberr.rmeta".to_string(),
+            digest: small_digest.clone(),
+            total_size_bytes: small.len() as u64,
+            json_artifact_line: Vec::new(),
+        })
+        .unwrap();
+        r.push_pipelined_chunk(&small, true).unwrap();
+        r.confirm_pipelined_upload(small_digest, small.len() as u64);
+        let verified = r
+            .finish_and_verify_rustc(
+                RustcJobDone {
+                    outcome_kind: RustcOutcomeKind::Completed as i32,
+                    exit_code: 1,
+                    outputs: Vec::new(),
+                    error_or_fallback_reason: String::new(),
+                    missing_native_libs: Vec::new(),
+                    duration_ms: 2,
+                },
+                &default_rustc_spec(),
+            )
+            .unwrap();
+        assert!(matches!(
+            verified.outcome,
+            ExecutionOutcome::Completed {
+                result: ActionResult { exit_code: 1, .. },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn bitcode_emit_and_rlib_verifier_rejects_forged_non_bitcode_darwin_wrapper_and_unrepacked_rlib()
+    {
+        // 1. Non-LLVM-bitcode .bc -> Policy
+        let mut r = HostOutputBlobReceiver::new(None);
+        let not_bc = b"not llvm bitcode payload".to_vec();
+        let not_bc_digest = blake3::hash(&not_bc).to_hex().to_string();
+        r.begin_bitcode_emit(RustcBitcodeCguEmitHeader {
+            cgu_id: "cgu0".to_string(),
+            bc_digest: not_bc_digest,
+            bc_raw_size: not_bc.len() as u64,
+        })
+        .unwrap();
+        let err = r.push_bitcode_emit_chunk(&not_bc, true).unwrap_err();
+        assert!(matches!(err, GuestProtocolViolation::Policy(_)));
+
+        // 2. Valid Darwin bitcode wrapper accepted (both in-memory and spilled > 4 MiB TempFile)
+        let mut r = HostOutputBlobReceiver::new(None);
+        let darwin_small = make_darwin_bitcode_wrapper(20);
+        let darwin_small_digest = blake3::hash(&darwin_small).to_hex().to_string();
+        r.begin_bitcode_emit(RustcBitcodeCguEmitHeader {
+            cgu_id: "darwin_small".to_string(),
+            bc_digest: darwin_small_digest,
+            bc_raw_size: darwin_small.len() as u64,
+        })
+        .unwrap();
+        let emit_small = r
+            .push_bitcode_emit_chunk(&darwin_small, true)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            emit_small.payload,
+            VerifiedBitcodePayload::Bytes(_)
+        ));
+
+        let mut darwin_big = make_darwin_bitcode_wrapper(24);
+        darwin_big.resize(MAX_BITCODE_IN_MEMORY_BYTES + 128, 0x55);
+        let darwin_big_digest = blake3::hash(&darwin_big).to_hex().to_string();
+        r.begin_bitcode_emit(RustcBitcodeCguEmitHeader {
+            cgu_id: "darwin_big".to_string(),
+            bc_digest: darwin_big_digest,
+            bc_raw_size: darwin_big.len() as u64,
+        })
+        .unwrap();
+        for chunk in darwin_big.chunks(DEFAULT_GUEST_BLOB_CHUNK_BYTES) {
+            let is_last = std::ptr::eq(
+                chunk.as_ptr().wrapping_add(chunk.len()),
+                darwin_big.as_ptr().wrapping_add(darwin_big.len()),
+            );
+            if let Some(verified) = r.push_bitcode_emit_chunk(chunk, is_last).unwrap() {
+                assert!(matches!(
+                    verified.payload,
+                    VerifiedBitcodePayload::TempFile { size_bytes, .. }
+                        if size_bytes == darwin_big.len() as u64
+                ));
+            }
+        }
+
+        // 3. > 512 emits -> Policy
+        let mut r = HostOutputBlobReceiver::new(None);
+        let tiny_bc = crate::worker::bitcode::LLVM_BITCODE_MAGIC.to_vec();
+        let tiny_digest = blake3::hash(&tiny_bc).to_hex().to_string();
+        for i in 0..MAX_WATCHED_BITCODE_CGUS {
+            r.begin_bitcode_emit(RustcBitcodeCguEmitHeader {
+                cgu_id: format!("cgu_{i}"),
+                bc_digest: tiny_digest.clone(),
+                bc_raw_size: tiny_bc.len() as u64,
+            })
+            .unwrap();
+            assert!(r.push_bitcode_emit_chunk(&tiny_bc, true).unwrap().is_some());
+        }
+        let err = r
+            .begin_bitcode_emit(RustcBitcodeCguEmitHeader {
+                cgu_id: "cgu_overflow".to_string(),
+                bc_digest: tiny_digest,
+                bc_raw_size: tiny_bc.len() as u64,
+            })
+            .unwrap_err();
+        assert!(matches!(err, GuestProtocolViolation::Policy(_)));
+
+        // 4. Thin archive !<thin>\n -> Policy
+        let thin = b"!<thin>\n".to_vec();
+        let mut cur = std::io::Cursor::new(&thin);
+        assert!(matches!(
+            verify_rlib_has_no_bitcode_members(&mut cur, thin.len() as u64, "libbad.rlib"),
+            Err(GuestProtocolViolation::Policy(_))
+        ));
+
+        // 5. GNU long-name .rlib containing raw LLVM bitcode .rcgu.o -> Policy
+        let mut gnu_rlib = b"!<arch>\n".to_vec();
+        push_ar_member(&mut gnu_rlib, "/", b"\0\0\0\0");
+        push_ar_member(&mut gnu_rlib, "//", b"very_long_crate_name.rcgu.o/\n");
+        push_ar_member(&mut gnu_rlib, "/0", &tiny_bc);
+        let mut cur = std::io::Cursor::new(&gnu_rlib);
+        assert!(matches!(
+            verify_rlib_has_no_bitcode_members(&mut cur, gnu_rlib.len() as u64, "libgnu.rlib"),
+            Err(GuestProtocolViolation::Policy(_))
+        ));
+
+        // 6. BSD #1/<len> .rlib containing Darwin bitcode wrapper .rcgu.o -> Policy
+        let mut bsd_rlib = b"!<arch>\n".to_vec();
+        let bsd_name = b"bsd_long_member_name.rcgu.o\0";
+        let mut bsd_payload = bsd_name.to_vec();
+        bsd_payload.extend_from_slice(&darwin_small);
+        push_ar_member(
+            &mut bsd_rlib,
+            &format!("#1/{}", bsd_name.len()),
+            &bsd_payload,
+        );
+        let mut cur = std::io::Cursor::new(&bsd_rlib);
+        assert!(matches!(
+            verify_rlib_has_no_bitcode_members(&mut cur, bsd_rlib.len() as u64, "libbsd.rlib"),
+            Err(GuestProtocolViolation::Policy(_))
+        ));
+
+        // 7. Clean repacked .rlib (with odd-sized final ELF .rcgu.o without trailing EOF pad) -> Ok
+        let elf_obj = make_minimal_elf64_le_rel(62, b"clean");
+        let mut odd_elf_obj = elf_obj.clone();
+        odd_elf_obj.push(0); // make length odd
+        let mut clean_rlib = b"!<arch>\n".to_vec();
+        push_ar_member(&mut clean_rlib, "/", b"\0\0\0\0");
+        // Manually append odd-sized final member WITHOUT trailing pad byte
+        let mut hdr = [b' '; 60];
+        hdr[..11].copy_from_slice(b"mod0.rcgu.o");
+        let sz = format!("{}", odd_elf_obj.len());
+        hdr[48..48 + sz.len()].copy_from_slice(sz.as_bytes());
+        hdr[58..60].copy_from_slice(b"`\n");
+        clean_rlib.extend_from_slice(&hdr);
+        clean_rlib.extend_from_slice(&odd_elf_obj);
+        let mut cur = std::io::Cursor::new(&clean_rlib);
+        verify_rlib_has_no_bitcode_members(&mut cur, clean_rlib.len() as u64, "libclean.rlib")
+            .unwrap();
+
+        // Also verify finish_and_verify_rustc with set_bitcode_shard(true) rejects gnu_rlib and accepts clean_rlib
+        let mut r_bad_rlib = HostOutputBlobReceiver::new(None);
+        r_bad_rlib.set_bitcode_shard(true);
+        let gnu_digest = blake3::hash(&gnu_rlib).to_hex().to_string();
+        r_bad_rlib
+            .begin_blob(gnu_digest.clone(), false, gnu_rlib.len() as u64)
+            .unwrap();
+        r_bad_rlib.push_chunk(&gnu_rlib, true).unwrap();
+        let err = r_bad_rlib
+            .finish_and_verify_rustc(
+                RustcJobDone {
+                    outcome_kind: RustcOutcomeKind::Completed as i32,
+                    exit_code: 0,
+                    outputs: vec![OutputFile {
+                        rel_path: "libgnu.rlib".to_string(),
+                        digest: gnu_digest,
+                        size_bytes: gnu_rlib.len() as u64,
+                        is_executable: false,
+                    }],
+                    error_or_fallback_reason: String::new(),
+                    missing_native_libs: Vec::new(),
+                    duration_ms: 1,
+                },
+                &default_rustc_spec(),
+            )
+            .err()
+            .expect("unrepacked .rlib must fail finish_and_verify_rustc");
+        assert!(matches!(err, GuestProtocolViolation::Policy(_)));
+
+        let mut r_clean_rlib = HostOutputBlobReceiver::new(None);
+        r_clean_rlib.set_bitcode_shard(true);
+        let clean_digest = blake3::hash(&clean_rlib).to_hex().to_string();
+        r_clean_rlib
+            .begin_blob(clean_digest.clone(), false, clean_rlib.len() as u64)
+            .unwrap();
+        r_clean_rlib.push_chunk(&clean_rlib, true).unwrap();
+        let ok_rlib = r_clean_rlib
+            .finish_and_verify_rustc(
+                RustcJobDone {
+                    outcome_kind: RustcOutcomeKind::Completed as i32,
+                    exit_code: 0,
+                    outputs: vec![OutputFile {
+                        rel_path: "libclean.rlib".to_string(),
+                        digest: clean_digest,
+                        size_bytes: clean_rlib.len() as u64,
+                        is_executable: false,
+                    }],
+                    error_or_fallback_reason: String::new(),
+                    missing_native_libs: Vec::new(),
+                    duration_ms: 1,
+                },
+                &default_rustc_spec(),
+            )
+            .unwrap();
+        assert!(matches!(ok_rlib.outcome, ExecutionOutcome::Completed { .. }));
+
+        // 8. verify_guest_bitcode_outcome checks BLAKE3, object validity, and !done.ok non-tainting
+        let err_done = BitcodeCguJobDone {
+            ok: false,
+            error: "llvm failed".to_string(),
+            obj_digest: String::new(),
+            obj_raw_size: 0,
+            duration_ms: 5,
+        };
+        assert_eq!(
+            verify_guest_bitcode_outcome("x86_64-unknown-linux-gnu", err_done, None)
+                .unwrap()
+                .unwrap_err(),
+            "llvm failed"
+        );
+
+        let elf_digest = blake3::hash(&elf_obj).to_hex().to_string();
+        let bad_digest_done = BitcodeCguJobDone {
+            ok: true,
+            error: String::new(),
+            obj_digest: "b".repeat(64),
+            obj_raw_size: elf_obj.len() as u64,
+            duration_ms: 5,
+        };
+        assert!(matches!(
+            verify_guest_bitcode_outcome(
+                "x86_64-unknown-linux-gnu",
+                bad_digest_done,
+                Some(elf_obj.clone())
+            ),
+            Err(GuestProtocolViolation::IntegrityMismatch { .. })
+        ));
+
+        let bad_obj = b"not-an-elf-object".to_vec();
+        let bad_obj_digest = blake3::hash(&bad_obj).to_hex().to_string();
+        let bad_obj_done = BitcodeCguJobDone {
+            ok: true,
+            error: String::new(),
+            obj_digest: bad_obj_digest,
+            obj_raw_size: bad_obj.len() as u64,
+            duration_ms: 5,
+        };
+        assert!(matches!(
+            verify_guest_bitcode_outcome("x86_64-unknown-linux-gnu", bad_obj_done, Some(bad_obj)),
+            Err(GuestProtocolViolation::Policy(_))
+        ));
+
+        let ok_done = BitcodeCguJobDone {
+            ok: true,
+            error: String::new(),
+            obj_digest: elf_digest.clone(),
+            obj_raw_size: elf_obj.len() as u64,
+            duration_ms: 7,
+        };
+        let verified_obj =
+            verify_guest_bitcode_outcome("x86_64-unknown-linux-gnu", ok_done, Some(elf_obj))
+                .unwrap()
+                .unwrap();
+        assert_eq!(verified_obj.obj_digest, elf_digest);
+        assert_eq!(verified_obj.duration_ms, 7);
     }
 }
