@@ -127,6 +127,10 @@ pub enum Command {
         drain_timeout_secs: Option<u64>,
         #[arg(long)]
         imds_spot_monitor: bool,
+        #[arg(long)]
+        discovery_cache_file: Option<PathBuf>,
+        #[arg(long)]
+        warm_discovery_cache: bool,
     },
     #[command(disable_help_flag = true, disable_version_flag = true)]
     Wrap {
@@ -814,6 +818,8 @@ mod tests {
                     cgroup_root,
                     drain_timeout_secs,
                     imds_spot_monitor,
+                    discovery_cache_file,
+                    warm_discovery_cache,
                 } => {
                     assert_eq!(coordinator.as_deref(), Some("http://10.0.0.1:9876"));
                     assert!(data_dir.is_none());
@@ -835,6 +841,8 @@ mod tests {
                     assert!(cgroup_root.is_none());
                     assert!(drain_timeout_secs.is_none());
                     assert!(!imds_spot_monitor);
+                    assert!(discovery_cache_file.is_none());
+                    assert!(!warm_discovery_cache);
                 }
                 other => panic!("expected Worker, got {other:?}"),
             },
@@ -2371,6 +2379,38 @@ mod tests {
                     ..
                 } => {
                     assert_eq!(max_auto_installed_toolchains, Some(12));
+                }
+                other => panic!("expected Command::Worker, got {other:?}"),
+            },
+            other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_worker_discovery_cache_flags() {
+        let inv = parse_invocation(
+            &args(&[
+                "shardc",
+                "worker",
+                "--discovery-cache-file",
+                "/opt/rustup/.shardc-discovery-cache.json",
+                "--warm-discovery-cache",
+            ]),
+            false,
+        )
+        .unwrap();
+        match inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Worker {
+                    discovery_cache_file,
+                    warm_discovery_cache,
+                    ..
+                } => {
+                    assert_eq!(
+                        discovery_cache_file,
+                        Some(PathBuf::from("/opt/rustup/.shardc-discovery-cache.json"))
+                    );
+                    assert!(warm_discovery_cache);
                 }
                 other => panic!("expected Command::Worker, got {other:?}"),
             },

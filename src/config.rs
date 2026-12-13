@@ -343,6 +343,7 @@ pub struct WorkerConfig {
     pub bitcode_job_pids: u32,
     pub cgroup_cpu_mode: String,
     pub cgroup_root: Option<PathBuf>,
+    pub discovery_cache_file: Option<PathBuf>,
     pub drain_timeout_secs: u64,
     pub imds_spot_monitor: bool,
 }
@@ -385,6 +386,7 @@ impl Default for WorkerConfig {
             bitcode_job_pids: DEFAULT_BITCODE_JOB_PIDS,
             cgroup_cpu_mode: CGROUP_CPU_MODE_AUTO.to_string(),
             cgroup_root: None,
+            discovery_cache_file: None,
             drain_timeout_secs: DEFAULT_WORKER_DRAIN_TIMEOUT_SECS,
             imds_spot_monitor: false,
         }
@@ -917,6 +919,13 @@ impl Config {
                 Some(PathBuf::from(val))
             };
         }
+        if let Some(val) = env("SHARDC_WORKER_DISCOVERY_CACHE_FILE") {
+            config.worker.discovery_cache_file = if val.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(val))
+            };
+        }
         if let Some(val) = env("SHARDC_TLS_CA_CERT").filter(|s| !s.is_empty()) {
             let path = PathBuf::from(val);
             config.client.tls_ca_cert = Some(path.clone());
@@ -1011,6 +1020,14 @@ impl Config {
             .is_some_and(|p| p.as_os_str().is_empty())
         {
             config.worker.cgroup_root = None;
+        }
+        if config
+            .worker
+            .discovery_cache_file
+            .as_ref()
+            .is_some_and(|p| p.as_os_str().is_empty())
+        {
+            config.worker.discovery_cache_file = None;
         }
 
         anyhow::ensure!(
@@ -1256,6 +1273,13 @@ impl Config {
             .work_dir
             .clone()
             .unwrap_or_else(|| self.resolved_data_dir().join("worker").join("work"))
+    }
+
+    pub fn worker_discovery_cache_path(&self) -> PathBuf {
+        self.worker
+            .discovery_cache_file
+            .clone()
+            .unwrap_or_else(|| self.resolved_data_dir().join("worker").join("discovery-cache.json"))
     }
 
     pub fn client_dag_dir(&self) -> PathBuf {
@@ -4503,6 +4527,60 @@ async_c_cache_puts = false
             err.to_string()
                 .contains("SHARDC_WORKER_MAX_AUTO_INSTALLED_TOOLCHAINS"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn config_loads_worker_discovery_cache_file_from_toml_and_env() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert!(default_cfg.worker.discovery_cache_file.is_none());
+        let expected_default = default_cfg
+            .resolved_data_dir()
+            .join("worker")
+            .join("discovery-cache.json");
+        assert_eq!(default_cfg.worker_discovery_cache_path(), expected_default);
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("discovery_cache.toml");
+        std::fs::write(
+            &cfg_path,
+            "[worker]\ndiscovery_cache_file = \"/opt/rustup/.shardc-discovery-cache.json\"\n",
+        )
+        .unwrap();
+        let toml_cfg = Config::load_with_env(Some(&cfg_path), &|_| None).unwrap();
+        assert_eq!(
+            toml_cfg.worker.discovery_cache_file.as_deref(),
+            Some(Path::new("/opt/rustup/.shardc-discovery-cache.json"))
+        );
+        assert_eq!(
+            toml_cfg.worker_discovery_cache_path(),
+            Path::new("/opt/rustup/.shardc-discovery-cache.json")
+        );
+
+        let empty_toml = dir.path().join("empty_discovery_cache.toml");
+        std::fs::write(&empty_toml, "[worker]\ndiscovery_cache_file = \"\"\n").unwrap();
+        let empty_cfg = Config::load_with_env(Some(&empty_toml), &|_| None).unwrap();
+        assert!(empty_cfg.worker.discovery_cache_file.is_none());
+
+        // Empty SHARDC_WORKER_DISCOVERY_CACHE_FILE clears TOML value -> None.
+        let cleared_cfg = Config::load_with_env(Some(&cfg_path), &|k| {
+            (k == "SHARDC_WORKER_DISCOVERY_CACHE_FILE").then(|| "".to_string())
+        })
+        .unwrap();
+        assert!(cleared_cfg.worker.discovery_cache_file.is_none());
+
+        let env_cfg = Config::load_with_env(Some(&cfg_path), &|k| {
+            (k == "SHARDC_WORKER_DISCOVERY_CACHE_FILE")
+                .then(|| "/var/cache/shardc/worker-cache.json".to_string())
+        })
+        .unwrap();
+        assert_eq!(
+            env_cfg.worker.discovery_cache_file.as_deref(),
+            Some(Path::new("/var/cache/shardc/worker-cache.json"))
+        );
+        assert_eq!(
+            env_cfg.worker_discovery_cache_path(),
+            Path::new("/var/cache/shardc/worker-cache.json")
         );
     }
 }

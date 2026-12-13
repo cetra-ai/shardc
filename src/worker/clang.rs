@@ -19,8 +19,8 @@ pub const MIN_REMOTE_CLANG_MAJOR: u32 = 19;
 pub const MAX_C_OBJECT_STDIO_BYTES: usize = 64 * 1024;
 
 const PROBE_C_SOURCE: &[u8] = b"int shardc_probe(void) { return 0; }\n";
-const DEFAULT_CLANG_NAMES: &[&str] = &["clang-21", "clang-20", "clang-19", "clang"];
-const DEFAULT_CLANG_DIRS: &[&str] = &["/usr/bin", "/usr/local/bin"];
+pub(crate) const DEFAULT_CLANG_NAMES: &[&str] = &["clang-21", "clang-20", "clang-19", "clang"];
+pub(crate) const DEFAULT_CLANG_DIRS: &[&str] = &["/usr/bin", "/usr/local/bin"];
 
 #[derive(Debug, Clone)]
 pub struct DiscoveredClang {
@@ -92,7 +92,7 @@ fn is_valid_elf64_le_rel(bytes: &[u8], expected_machine: u16) -> bool {
     e_type == 1 && e_machine == expected_machine
 }
 
-fn is_executable_file(path: &Path) -> bool {
+pub(crate) fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };

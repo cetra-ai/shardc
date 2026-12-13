@@ -3,6 +3,7 @@ pub mod bwrap;
 pub mod cgroup;
 pub mod clang;
 pub mod codegen_plugin;
+pub mod discovery_cache;
 pub mod executor;
 pub mod imds;
 pub mod lld_driver;
