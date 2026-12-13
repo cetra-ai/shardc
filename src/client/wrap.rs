@@ -178,12 +178,78 @@ pub fn is_fast_probe(args: &[String]) -> bool {
     false
 }
 
+/// Returns `true` when `args` specifies `--out-dir` equal to or nested under
+/// `client_env["OUT_DIR"]` (a `build.rs` compiler capability probe such as
+/// `anyhow`/`thiserror`/`proc-macro2` probing `#![feature(...)]` into `$OUT_DIR/probe`,
+/// or `autocfg` probing into `$OUT_DIR`). Normal Cargo crate builds pass
+/// `--out-dir <target>/<profile>/deps`, which is disjoint from `$OUT_DIR`.
+pub fn is_build_script_probe(
+    args: &[String],
+    cwd: &Path,
+    client_env: &HashMap<String, String>,
+) -> bool {
+    let Some(env_out_dir) = client_env.get("OUT_DIR").filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let env_out_norm = lexical_normalize(&cwd.join(env_out_dir));
+
+    let mut last_out_dir: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg == "--out-dir" {
+            if let Some(val) = args.get(i + 1) {
+                last_out_dir = Some(val.as_str());
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--out-dir=") {
+            last_out_dir = Some(val);
+            i += 1;
+            continue;
+        }
+        if is_known_two_arg_flag(arg) {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+
+    let Some(arg_out_dir) = last_out_dir.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let arg_out_norm = lexical_normalize(&cwd.join(arg_out_dir));
+    arg_out_norm.starts_with(&env_out_norm)
+}
+
+/// Returns `true` when `args` + `client_env` represent a fast compiler probe
+/// (version/help/print/stdin OR build-script capability probe) that should bypass
+/// the local daemon, jobserver permit, remote coordinator, and build telemetry.
+pub fn is_fast_probe_with_env(
+    args: &[String],
+    cwd: &Path,
+    client_env: &HashMap<String, String>,
+) -> bool {
+    is_fast_probe(args) || is_build_script_probe(args, cwd, client_env)
+}
+
 fn start_trace_session(
     config: &Config,
     args: &[String],
+    cwd: &Path,
+    client_env: &HashMap<String, String>,
     daemon: Option<&DaemonClient>,
 ) -> Option<TraceSession> {
-    start_trace_session_for_invocation(config, args, daemon, is_fast_probe(args))
+    start_trace_session_for_invocation(
+        config,
+        args,
+        daemon,
+        is_fast_probe_with_env(args, cwd, client_env),
+    )
 }
 
 fn args_specify_explicit_color(args: &[String]) -> bool {
@@ -244,7 +310,7 @@ async fn run_local_early_traced(
     outcome: &str,
     reason: &str,
 ) -> anyhow::Result<WrapOutput> {
-    let mut trace = start_trace_session(config, args, None);
+    let mut trace = start_trace_session(config, args, cwd, client_env, None);
     let dag_store = DagStore::new(config.client_dag_dir());
     let is_clippy = rustc_path.file_name().and_then(|n| n.to_str()) == Some("clippy-driver");
     if let Some(t) = trace.as_mut() {
@@ -307,7 +373,7 @@ pub async fn run_wrap(
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
         .filter(|(k, _)| k != "SHARDC_AUTH_TOKEN")
         .collect();
-    let out = if config.client.disable || is_fast_probe(args) {
+    let out = if config.client.disable || is_fast_probe_with_env(args, cwd, &client_env) {
         let (outcome, reason) = if config.client.disable {
             ("disabled", "disabled")
         } else {
@@ -938,7 +1004,7 @@ async fn run_wrap_inner(
     stream_stdio: bool,
     daemon: Option<&DaemonClient>,
 ) -> anyhow::Result<WrapOutput> {
-    let mut trace = start_trace_session(config, args, daemon);
+    let mut trace = start_trace_session(config, args, cwd, client_env, daemon);
     let res = run_wrap_traced(
         config,
         rustc_path,
@@ -960,7 +1026,7 @@ async fn run_wrap_inner(
                 cwd,
                 client_env,
                 daemon,
-                is_fast_probe(args),
+                is_fast_probe_with_env(args, cwd, client_env),
             )
             .await;
             Ok(out)
@@ -993,7 +1059,7 @@ async fn run_wrap_traced(
         t.set_is_clippy(is_clippy);
     }
 
-    if config.client.disable || is_fast_probe(args) {
+    if config.client.disable || is_fast_probe_with_env(args, cwd, client_env) {
         let local_reason = if config.client.disable {
             "disabled"
         } else {
@@ -4781,7 +4847,7 @@ async fn run_local_with_dag(
         LocalInvocationKind::Rustc
     };
     let mut overlay_guard: Option<LocalInvocationOverlay> = None;
-    if !config.client.disable && !is_fast_probe(args) {
+    if !config.client.disable && !is_fast_probe_with_env(args, cwd, client_env) {
         match hydrate_for_local_invocation_isolated(config, kind, args, cwd, dag_store, daemon)
             .await
         {
@@ -4929,7 +4995,7 @@ async fn run_local_with_dag(
         None
     };
 
-    let permit = if !config.client.disable && !is_fast_probe(args) {
+    let permit = if !config.client.disable && !is_fast_probe_with_env(args, cwd, client_env) {
         match daemon {
             Some(dc) => dc.acquire_local_permit().await.ok(),
             None => None,
@@ -7498,6 +7564,176 @@ mod tests {
         assert!(!is_fast_probe(&vec_args(&["--crate-type=rlib", "-o", "-", "lib.rs"])));
         assert!(!is_fast_probe(&vec_args(&["-o", "-"])));
         assert!(!is_fast_probe(&vec_args(&["--", "-V"])));
+    }
+
+    #[test]
+    fn is_build_script_probe_detects_out_dir_and_subpath_probes() {
+        let cwd = Path::new("/ws");
+        let mut env = HashMap::new();
+        env.insert(
+            "OUT_DIR".to_string(),
+            "/ws/target/debug/build/anyhow-abc/out".to_string(),
+        );
+
+        // Subpath of OUT_DIR (e.g. anyhow/thiserror/proc-macro2 probing into $OUT_DIR/probe)
+        assert!(is_build_script_probe(
+            &vec_args(&[
+                "--crate-name",
+                "probe",
+                "--out-dir",
+                "/ws/target/debug/build/anyhow-abc/out/probe",
+                "probe.rs",
+            ]),
+            cwd,
+            &env,
+        ));
+
+        // Exact OUT_DIR via --out-dir=... (e.g. autocfg)
+        let mut autocfg_env = HashMap::new();
+        autocfg_env.insert(
+            "OUT_DIR".to_string(),
+            "/ws/target/debug/build/autocfg-abc/out".to_string(),
+        );
+        assert!(is_build_script_probe(
+            &vec_args(&[
+                "--out-dir=/ws/target/debug/build/autocfg-abc/out",
+                "-",
+            ]),
+            cwd,
+            &autocfg_env,
+        ));
+
+        // Relative --out-dir and unnormalized .. path resolving inside OUT_DIR
+        assert!(is_build_script_probe(
+            &vec_args(&[
+                "--out-dir",
+                "target/debug/build/anyhow-abc/other/../out/probe",
+                "probe.rs",
+            ]),
+            cwd,
+            &env,
+        ));
+
+        // Normal Cargo compile (--out-dir disjoint from OUT_DIR)
+        let mut normal_env = HashMap::new();
+        normal_env.insert(
+            "OUT_DIR".to_string(),
+            "/ws/target/debug/build/foo-abc/out".to_string(),
+        );
+        assert!(!is_build_script_probe(
+            &vec_args(&["--out-dir", "/ws/target/debug/deps", "src/lib.rs"]),
+            cwd,
+            &normal_env,
+        ));
+
+        // Sibling prefix trap: .../out2 is NOT inside .../out
+        let mut prefix_env = HashMap::new();
+        prefix_env.insert(
+            "OUT_DIR".to_string(),
+            "/ws/target/debug/build/foo/out".to_string(),
+        );
+        assert!(!is_build_script_probe(
+            &vec_args(&["--out-dir", "/ws/target/debug/build/foo/out2", "lib.rs"]),
+            cwd,
+            &prefix_env,
+        ));
+
+        // Missing or empty OUT_DIR
+        assert!(!is_build_script_probe(
+            &vec_args(&["--out-dir", "/ws/target/debug/build/anyhow-abc/out/probe"]),
+            cwd,
+            &HashMap::new(),
+        ));
+        let mut empty_env = HashMap::new();
+        empty_env.insert("OUT_DIR".to_string(), String::new());
+        assert!(!is_build_script_probe(
+            &vec_args(&["--out-dir", "/ws/target/debug/build/anyhow-abc/out/probe"]),
+            cwd,
+            &empty_env,
+        ));
+
+        // --out-dir appearing only after "--"
+        assert!(!is_build_script_probe(
+            &vec_args(&[
+                "lib.rs",
+                "--",
+                "--out-dir",
+                "/ws/target/debug/build/anyhow-abc/out/probe",
+            ]),
+            cwd,
+            &env,
+        ));
+
+        // --cfg --out-dir value skipped without false-matching
+        assert!(!is_build_script_probe(
+            &vec_args(&[
+                "--cfg",
+                "--out-dir",
+                "/ws/target/debug/build/anyhow-abc/out/probe",
+                "lib.rs",
+            ]),
+            cwd,
+            &env,
+        ));
+
+        // Last --out-dir wins
+        assert!(!is_build_script_probe(
+            &vec_args(&[
+                "--out-dir",
+                "/ws/target/debug/build/anyhow-abc/out/probe",
+                "--out-dir",
+                "/ws/target/debug/deps",
+                "lib.rs",
+            ]),
+            cwd,
+            &env,
+        ));
+        assert!(is_build_script_probe(
+            &vec_args(&[
+                "--out-dir",
+                "/ws/target/debug/deps",
+                "--out-dir=/ws/target/debug/build/anyhow-abc/out/probe",
+                "lib.rs",
+            ]),
+            cwd,
+            &env,
+        ));
+    }
+
+    #[test]
+    fn is_fast_probe_with_env_combines_cli_and_build_script_probes() {
+        let cwd = Path::new("/ws");
+        let empty_env = HashMap::new();
+        let mut out_env = HashMap::new();
+        out_env.insert(
+            "OUT_DIR".to_string(),
+            "/ws/target/debug/build/anyhow-abc/out".to_string(),
+        );
+
+        // CLI fast probe works even without OUT_DIR
+        assert!(is_fast_probe_with_env(
+            &vec_args(&["-vV"]),
+            cwd,
+            &empty_env,
+        ));
+
+        // Build-script probe works when OUT_DIR matches --out-dir
+        assert!(is_fast_probe_with_env(
+            &vec_args(&[
+                "--out-dir",
+                "/ws/target/debug/build/anyhow-abc/out/probe",
+                "probe.rs",
+            ]),
+            cwd,
+            &out_env,
+        ));
+
+        // Normal build with OUT_DIR set is NOT a fast probe
+        assert!(!is_fast_probe_with_env(
+            &vec_args(&["--out-dir", "/ws/target/debug/deps", "src/lib.rs"]),
+            cwd,
+            &out_env,
+        ));
     }
 
     #[test]
@@ -12138,7 +12374,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let mut trace = start_trace_session(&cfg, &["lib.rs".to_string()], None);
+        let mut trace = start_trace_session(&cfg, &["lib.rs".to_string()], tmp.path(), &HashMap::new(), None);
         let outcome = try_finalize_remote(
             Ok(RemoteDaemonOutcome::MissingStubs {
                 missing_stubs: vec![(shadow_so_digest, tmp.path().join("libpm.dylib"))],
