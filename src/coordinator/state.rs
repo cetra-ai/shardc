@@ -16,8 +16,8 @@ use crate::action_key::{
 };
 use crate::cas::{CasBlobKey, CasError, CasKeyMode, CasStore, HotChunkCache, PinGuard};
 use crate::config::{
-    Config, CoordinatorConfig, SANDBOX_MODE_LINUX_NS, normalize_and_validate_sandbox_mode,
-    normalize_tenant_pool, validate_pool_name,
+    Config, CoordinatorConfig, MAX_WARM_TENANTS_PER_HEARTBEAT, is_microvm_mode, is_sandboxed_mode,
+    normalize_and_validate_sandbox_mode, normalize_tenant_pool, validate_pool_name,
 };
 use crate::coordinator::auth::{AuthPrincipal, LiveTrialStatus, TokenStore, TrialLimitViolation};
 use crate::coordinator::builds::BuildStore;
@@ -590,6 +590,7 @@ pub enum AssignCJobOutcome {
 pub struct DispatchAccess {
     pub allowed_pools: Option<Vec<String>>,
     pub require_sandboxed: bool,
+    pub require_microvm: bool,
     pub allow_auto_install: bool,
     pub auto_install_daily_limit: Option<u32>,
     pub namespace: String,
@@ -614,6 +615,7 @@ struct WorkerSessionEntry {
     reserved_extra_slots: HashMap<String, usize>,
     last_speed_score: f64,
     last_rtt_ms: f64,
+    warm_tenants: HashSet<String>,
     auto_install_toolchains: bool,
     supports_tree_bundles: bool,
     supports_native_linking: bool,
@@ -987,6 +989,7 @@ impl Drop for WorkerDigestLease {
 pub struct AdminWorkerSnapshot {
     pub worker_id: String,
     pub pool: String,
+    pub sandbox_mode: String,
     pub cpu_cores: u32,
     pub max_concurrent_jobs: u32,
     pub active_jobs: u32,
@@ -1578,10 +1581,12 @@ impl CoordinatorState {
 
     pub fn dispatch_access_for_principal(&self, principal: &AuthPrincipal) -> DispatchAccess {
         let require_sandboxed = self.config.resolved_require_sandboxed_workers();
+        let require_microvm = self.config.require_microvm_workers;
         match principal {
             AuthPrincipal::Legacy => DispatchAccess {
                 allowed_pools: None,
                 require_sandboxed,
+                require_microvm,
                 allow_auto_install: true,
                 auto_install_daily_limit: None,
                 namespace: LEGACY_NAMESPACE.to_string(),
@@ -1596,6 +1601,7 @@ impl CoordinatorState {
             } => DispatchAccess {
                 allowed_pools: Some(allowed_pools.clone()),
                 require_sandboxed,
+                require_microvm,
                 allow_auto_install: self.config.tenant_auto_install_max_per_day > 0,
                 auto_install_daily_limit: Some(self.config.tenant_auto_install_max_per_day),
                 namespace: tenant_id.clone(),
@@ -1605,6 +1611,7 @@ impl CoordinatorState {
             AuthPrincipal::Prewarmer { allowed_pools, .. } => DispatchAccess {
                 allowed_pools: Some(allowed_pools.clone()),
                 require_sandboxed,
+                require_microvm,
                 allow_auto_install: true,
                 auto_install_daily_limit: None,
                 namespace: PUBLIC_NAMESPACE.to_string(),
@@ -1614,6 +1621,7 @@ impl CoordinatorState {
             AuthPrincipal::Worker { .. } | AuthPrincipal::Admin { .. } => DispatchAccess {
                 allowed_pools: Some(Vec::new()),
                 require_sandboxed: true,
+                require_microvm: true,
                 allow_auto_install: false,
                 auto_install_daily_limit: None,
                 namespace: String::new(),
@@ -1627,6 +1635,7 @@ impl CoordinatorState {
         DispatchAccess {
             allowed_pools: None,
             require_sandboxed: self.config.resolved_require_sandboxed_workers(),
+            require_microvm: self.config.require_microvm_workers,
             allow_auto_install: true,
             auto_install_daily_limit: None,
             namespace: LEGACY_NAMESPACE.to_string(),
@@ -1808,7 +1817,7 @@ impl CoordinatorState {
         let sandbox_mode = normalize_and_validate_sandbox_mode(&reg.sandbox_mode)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
         let supports_manifest_dir_mount =
-            reg.supports_manifest_dir_mount && sandbox_mode == SANDBOX_MODE_LINUX_NS;
+            reg.supports_manifest_dir_mount && is_sandboxed_mode(&sandbox_mode);
 
         let (owner_token_id, tenant_pool) = match principal {
             AuthPrincipal::Legacy => {
@@ -1911,6 +1920,7 @@ impl CoordinatorState {
                 reserved_extra_slots: HashMap::new(),
                 last_speed_score: initial_speed,
                 last_rtt_ms,
+                warm_tenants: HashSet::new(),
                 auto_install_toolchains: reg.auto_install_toolchains,
                 supports_tree_bundles: reg.supports_tree_bundles,
                 supports_native_linking: reg.supports_native_linking,
@@ -2199,11 +2209,19 @@ impl CoordinatorState {
         notify_worker_orphans(orphaned_senders, orphaned_bitcode, "worker disconnected");
     }
 
-    pub fn update_heartbeat(&self, worker_id: &str, session_id: u64, hb: WorkerHeartbeat) {
+    /// Updates worker liveness, metrics, and bounded `warm_tenants`.
+    /// When `hb.ping_seq > 0`, returns whether at least one dispatchable queued waiter for a
+    /// non-warm tenant matches this worker's pool, sandbox policy, and capabilities.
+    pub fn update_heartbeat(&self, worker_id: &str, session_id: u64, hb: WorkerHeartbeat) -> bool {
         let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
-        if let Some(worker) = inner.workers.get_mut(worker_id)
-            && worker.session_id == session_id
+        let ping_seq = hb.ping_seq;
         {
+            let Some(worker) = inner.workers.get_mut(worker_id) else {
+                return false;
+            };
+            if worker.session_id != session_id {
+                return false;
+            }
             worker.last_heartbeat = Instant::now();
             if hb.speed_score.is_finite() && hb.speed_score > 0.0 {
                 worker.last_speed_score = hb.speed_score;
@@ -2211,7 +2229,49 @@ impl CoordinatorState {
             if hb.rtt_ms.is_finite() && hb.rtt_ms > 0.0 {
                 worker.last_rtt_ms = hb.rtt_ms;
             }
+            let mut warm_tenants = HashSet::with_capacity(
+                hb.warm_tenants.len().min(MAX_WARM_TENANTS_PER_HEARTBEAT),
+            );
+            for ns in hb
+                .warm_tenants
+                .into_iter()
+                .take(MAX_WARM_TENANTS_PER_HEARTBEAT)
+            {
+                if crate::coordinator::auth::is_valid_warm_tenant_namespace(&ns) {
+                    warm_tenants.insert(ns);
+                }
+            }
+            worker.warm_tenants = warm_tenants;
         }
+        if ping_seq == 0 {
+            return false;
+        }
+        let Some(worker) = inner.workers.get(worker_id) else {
+            return false;
+        };
+        if worker.draining {
+            return false;
+        }
+        inner.wait_queue.values().any(|waiter| {
+            let ns = waiter.access.namespace.as_str();
+            if ns.is_empty() || worker.warm_tenants.contains(ns) {
+                return false;
+            }
+            let cap_ok = waiter.access.max_concurrent_jobs.is_none_or(|cap| {
+                inner.tenant_active_jobs.get(ns).copied().unwrap_or(0) < cap as usize
+            });
+            cap_ok && waiter_matches_worker(waiter, worker)
+        })
+    }
+
+    /// Returns a sorted snapshot of the warm tenant namespaces currently reported by `worker_id`,
+    /// or `None` if no worker with that ID is connected.
+    pub fn worker_warm_tenants(&self, worker_id: &str) -> Option<Vec<String>> {
+        let inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        let worker = inner.workers.get(worker_id)?;
+        let mut tenants: Vec<String> = worker.warm_tenants.iter().cloned().collect();
+        tenants.sort();
+        Some(tenants)
     }
 
     pub fn touch_worker_liveness(&self, worker_id: &str, session_id: u64) {
@@ -2570,7 +2630,14 @@ impl CoordinatorState {
                             (w.max_concurrent_jobs as usize).saturating_sub(worker_active_load(w))
                         })
                 };
-                cmp_single_job_worker(a, free_for(a), b, free_for(b), unit_work_ms)
+                cmp_single_job_worker(
+                    a,
+                    free_for(a),
+                    b,
+                    free_for(b),
+                    unit_work_ms,
+                    Some(access.namespace.as_str()),
+                )
             })
             .map(|w| w.worker_id.clone())
             .expect("free_candidates non-empty");
@@ -2814,7 +2881,14 @@ impl CoordinatorState {
                             (w.max_concurrent_jobs as usize).saturating_sub(worker_active_load(w))
                         })
                 };
-                cmp_single_job_worker(a, free_for(a), b, free_for(b), unit_work_ms)
+                cmp_single_job_worker(
+                    a,
+                    free_for(a),
+                    b,
+                    free_for(b),
+                    unit_work_ms,
+                    Some(access.namespace.as_str()),
+                )
             })
             .map(|w| w.worker_id.clone())
             .expect("free_candidates non-empty");
@@ -2921,7 +2995,7 @@ impl CoordinatorState {
             .collect();
 
         let unit_work_ms = request_unit_work_ms(clamped_est_ms, &candidates);
-        candidates.sort_by(|a, b| cmp_shard_worker(a, b, unit_work_ms));
+        candidates.sort_by(|a, b| cmp_shard_worker(a, b, unit_work_ms, Some(access.namespace.as_str())));
 
         let mut best_k = candidates
             .len()
@@ -3062,7 +3136,7 @@ impl CoordinatorState {
             .collect();
 
         let unit_work_ms = request_unit_work_ms(clamped_est_ms, &candidates);
-        candidates.sort_by(|a, b| cmp_shard_worker(a, b, unit_work_ms));
+        candidates.sort_by(|a, b| cmp_shard_worker(a, b, unit_work_ms, Some(access.namespace.as_str())));
 
         let cgu_cap = self.config.cgu_max_shards.clamp(2, 8).saturating_sub(1) as usize;
         let mut best_m = candidates
@@ -3230,7 +3304,14 @@ impl CoordinatorState {
             .min_by(|a, b| {
                 let a_free = (a.max_concurrent_jobs as usize).saturating_sub(worker_active_load(a));
                 let b_free = (b.max_concurrent_jobs as usize).saturating_sub(worker_active_load(b));
-                cmp_single_job_worker(a, a_free, b, b_free, unit_work_ms)
+                cmp_single_job_worker(
+                    a,
+                    a_free,
+                    b,
+                    b_free,
+                    unit_work_ms,
+                    Some(access.namespace.as_str()),
+                )
             })
             .map(|w| w.worker_id.clone())?;
 
@@ -3458,7 +3539,7 @@ impl CoordinatorState {
                     && w.max_concurrent_jobs > 0
                     && worker_active_load(w) < w.max_concurrent_jobs.min(w.cpu_cores) as usize
             })
-            .min_by(|a, b| cmp_shard_worker(a, b, 500.0))
+            .min_by(|a, b| cmp_shard_worker(a, b, 500.0, Some(access.namespace.as_str())))
             .map(|w| w.worker_id.clone())?;
 
         let task_id = format!("bc-{}-{}", parent_job_id, Uuid::new_v4());
@@ -3726,13 +3807,14 @@ impl CoordinatorState {
     }
 
     pub fn cluster_status(&self, host_triple: Option<&str>) -> anyhow::Result<ClusterStatus> {
-        self.cluster_status_filtered(host_triple, false)
+        self.cluster_status_filtered(host_triple, false, false)
     }
 
     fn cluster_status_filtered(
         &self,
         host_triple: Option<&str>,
         require_sandboxed: bool,
+        require_microvm: bool,
     ) -> anyhow::Result<ClusterStatus> {
         let (workers, cluster_cores, total_active_jobs) = {
             let inner = self.inner.lock().expect("coordinator state mutex poisoned");
@@ -3744,7 +3826,9 @@ impl CoordinatorState {
                 if w.draining {
                     continue;
                 }
-                if require_sandboxed && w.sandbox_mode != SANDBOX_MODE_LINUX_NS {
+                if (require_sandboxed && !is_sandboxed_mode(&w.sandbox_mode))
+                    || (require_microvm && !is_microvm_mode(&w.sandbox_mode))
+                {
                     continue;
                 }
                 let active = u32::try_from(worker_active_load(w)).unwrap_or(u32::MAX);
@@ -3777,7 +3861,7 @@ impl CoordinatorState {
                     clang: w.clang.clone(),
                     supports_darwin_dsymutil: w.supports_darwin_dsymutil,
                     supports_darwin_llvm_ar: w.supports_darwin_llvm_ar,
-                    sandbox_mode: String::new(),
+                    sandbox_mode: w.sandbox_mode.clone(),
                 });
             }
             workers.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
@@ -3817,6 +3901,7 @@ impl CoordinatorState {
             AuthPrincipal::Legacy => self.cluster_status_filtered(
                 host_triple,
                 self.config.resolved_require_sandboxed_workers(),
+                self.config.require_microvm_workers,
             ),
             AuthPrincipal::Worker { .. } => {
                 anyhow::bail!("worker principals are not permitted to query cluster status")
@@ -4155,6 +4240,7 @@ impl CoordinatorState {
             workers.push(AdminWorkerSnapshot {
                 worker_id: w.worker_id.clone(),
                 pool: w.tenant_pool.clone(),
+                sandbox_mode: w.sandbox_mode.clone(),
                 cpu_cores: w.cpu_cores,
                 max_concurrent_jobs: w.max_concurrent_jobs,
                 active_jobs: u32::try_from(w.active_jobs.len()).unwrap_or(u32::MAX),
@@ -5262,6 +5348,7 @@ fn glibc_at_most(worker: Option<&GlibcVersion>, max_glibc: Option<&GlibcVersion>
 const WORKER_RANK_DEFAULT_WALL_MS: f64 = 400.0;
 const WORKER_RANK_LOAD_PENALTY: f64 = 0.5;
 const WORKER_RANK_RTT_MULTIPLIER: f64 = 6.0;
+pub(crate) const WARM_VM_AFFINITY_BONUS_MS: f64 = 50.0;
 
 fn effective_worker_speed(speed_score: f64) -> f64 {
     if speed_score.is_finite() && speed_score > 0.0 {
@@ -5297,11 +5384,16 @@ fn request_unit_work_ms(estimated_duration_ms: u64, candidates: &[&WorkerSession
 }
 
 /// Predicted completion time in milliseconds (lower is better).
+/// When `tenant_ns` is non-empty and the worker does NOT have that tenant warm,
+/// adds `WARM_VM_AFFINITY_BONUS_MS` (50 ms cold-restore credit) so warm workers
+/// beat otherwise-equal cold workers while preserving speed/RTT ranking between
+/// two warm workers even for `< 50ms` crates.
 fn predicted_worker_completion_ms(
     w: &WorkerSessionEntry,
     unit_work_ms: f64,
     active_jobs: usize,
     slot_cap: usize,
+    tenant_ns: Option<&str>,
 ) -> f64 {
     let cap = slot_cap.max(1) as f64;
     let utilization = ((active_jobs as f64) / cap).clamp(0.0, 1.0);
@@ -5309,7 +5401,16 @@ fn predicted_worker_completion_ms(
     let speed = effective_worker_speed(w.last_speed_score);
     let rtt = effective_worker_rtt_ms(w.last_rtt_ms);
     let network_overhead_ms = rtt * WORKER_RANK_RTT_MULTIPLIER * (1.0 + utilization);
-    network_overhead_ms + (unit_work_ms / speed) * load_factor
+    let base_ms = network_overhead_ms + (unit_work_ms / speed) * load_factor;
+    let cold_penalty = if tenant_ns
+        .filter(|ns| !ns.is_empty())
+        .is_some_and(|ns| !w.warm_tenants.contains(ns))
+    {
+        WARM_VM_AFFINITY_BONUS_MS
+    } else {
+        0.0
+    };
+    base_ms + cold_penalty
 }
 
 /// Orders `a` before `b` when `a` is a better candidate (lower predicted completion time,
@@ -5320,13 +5421,14 @@ fn cmp_single_job_worker(
     b: &WorkerSessionEntry,
     b_free: usize,
     unit_work_ms: f64,
+    tenant_ns: Option<&str>,
 ) -> std::cmp::Ordering {
     let a_cap = a.max_concurrent_jobs.max(1) as usize;
     let b_cap = b.max_concurrent_jobs.max(1) as usize;
     let a_active = a_cap.saturating_sub(a_free);
     let b_active = b_cap.saturating_sub(b_free);
-    let pa = predicted_worker_completion_ms(a, unit_work_ms, a_active, a_cap);
-    let pb = predicted_worker_completion_ms(b, unit_work_ms, b_active, b_cap);
+    let pa = predicted_worker_completion_ms(a, unit_work_ms, a_active, a_cap, tenant_ns);
+    let pb = predicted_worker_completion_ms(b, unit_work_ms, b_active, b_cap, tenant_ns);
     pa.total_cmp(&pb)
         .then_with(|| b_free.cmp(&a_free))
         .then_with(|| a.worker_id.cmp(&b.worker_id))
@@ -5336,6 +5438,7 @@ fn cmp_shard_worker(
     a: &WorkerSessionEntry,
     b: &WorkerSessionEntry,
     unit_work_ms: f64,
+    tenant_ns: Option<&str>,
 ) -> std::cmp::Ordering {
     let a_cap = a.max_concurrent_jobs.min(a.cpu_cores).max(1) as usize;
     let b_cap = b.max_concurrent_jobs.min(b.cpu_cores).max(1) as usize;
@@ -5343,8 +5446,8 @@ fn cmp_shard_worker(
     let b_load = worker_active_load(b);
     let a_free = a_cap.saturating_sub(a_load);
     let b_free = b_cap.saturating_sub(b_load);
-    let pa = predicted_worker_completion_ms(a, unit_work_ms, a_load, a_cap);
-    let pb = predicted_worker_completion_ms(b, unit_work_ms, b_load, b_cap);
+    let pa = predicted_worker_completion_ms(a, unit_work_ms, a_load, a_cap, tenant_ns);
+    let pb = predicted_worker_completion_ms(b, unit_work_ms, b_load, b_cap, tenant_ns);
     pa.total_cmp(&pb)
         .then_with(|| b_free.cmp(&a_free))
         .then_with(|| b.cpu_cores.cmp(&a.cpu_cores))
@@ -5393,6 +5496,7 @@ fn reserve_waiter_slot(
                 b,
                 free_counts[&b.worker_id],
                 unit_work_ms,
+                Some(waiter.access.namespace.as_str()),
             )
         })
         .map(|w| w.worker_id.clone())?;
@@ -5711,7 +5815,8 @@ fn allow_tenant_auto_install_locked(
 }
 
 fn worker_matches_access(w: &WorkerSessionEntry, access: &DispatchAccess) -> bool {
-    (!access.require_sandboxed || w.sandbox_mode == SANDBOX_MODE_LINUX_NS)
+    (!access.require_sandboxed || is_sandboxed_mode(&w.sandbox_mode))
+        && (!access.require_microvm || is_microvm_mode(&w.sandbox_mode))
         && access
             .allowed_pools
             .as_ref()
@@ -6187,6 +6292,7 @@ fn remove_waiter_and_maybe_wake(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::SANDBOX_MODE_LINUX_NS;
     use crate::proto::PROTOCOL_VERSION;
     use tempfile::TempDir;
 
@@ -7928,6 +8034,7 @@ mod tests {
                 auto_install_toolchains: false,
                 last_speed_score: 1.0,
                 last_rtt_ms: 0.0,
+                warm_tenants: HashSet::new(),
                 supports_tree_bundles: false,
                 supports_native_linking: false,
                 supports_manifest_dir_mount: false,
@@ -9254,6 +9361,7 @@ mod tests {
         let filler_access = DispatchAccess {
             allowed_pools: Some(vec!["default".to_string()]),
             require_sandboxed: true,
+            require_microvm: false,
             allow_auto_install: false,
             auto_install_daily_limit: None,
             namespace: "filler".to_string(),
@@ -9466,6 +9574,7 @@ mod tests {
         let cap2_access = DispatchAccess {
             allowed_pools: Some(vec!["default".to_string()]),
             require_sandboxed: true,
+            require_microvm: false,
             allow_auto_install: false,
             auto_install_daily_limit: None,
             namespace: "cap2-tenant".to_string(),
@@ -10305,6 +10414,7 @@ mod tests {
         let access_a = DispatchAccess {
             allowed_pools: Some(vec!["default".to_string()]),
             require_sandboxed: true,
+            require_microvm: false,
             allow_auto_install: false,
             auto_install_daily_limit: None,
             namespace: "tenant-a".to_string(),
@@ -10314,6 +10424,7 @@ mod tests {
         let access_b_capped = DispatchAccess {
             allowed_pools: Some(vec!["default".to_string()]),
             require_sandboxed: true,
+            require_microvm: false,
             allow_auto_install: false,
             auto_install_daily_limit: None,
             namespace: "tenant-b".to_string(),
@@ -10458,6 +10569,7 @@ mod tests {
         let access = DispatchAccess {
             allowed_pools: Some(vec!["default".to_string()]),
             require_sandboxed: true,
+            require_microvm: false,
             allow_auto_install: false,
             auto_install_daily_limit: None,
             namespace: "rg-tenant".to_string(),
@@ -10595,6 +10707,7 @@ mod tests {
         let access = DispatchAccess {
             allowed_pools: Some(vec!["default".to_string()]),
             require_sandboxed: true,
+            require_microvm: false,
             allow_auto_install: false,
             auto_install_daily_limit: None,
             namespace: "sym-tenant".to_string(),
@@ -12442,6 +12555,7 @@ mod tests {
         let access = DispatchAccess {
             allowed_pools: Some(vec!["default".to_string()]),
             require_sandboxed: true,
+            require_microvm: false,
             allow_auto_install: false,
             auto_install_daily_limit: None,
             namespace: "acme".to_string(),
@@ -12757,5 +12871,768 @@ mod tests {
             0,
             t0,
         ));
+    }
+
+    #[test]
+    fn kvm_microvm_satisfies_require_sandboxed_and_supports_manifest_dir_mount() {
+        use crate::config::SANDBOX_MODE_KVM_MICROVM;
+        use crate::coordinator::auth::TenantQuotas;
+        use crate::proto::EnvVar;
+
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                require_sandboxed_workers: Some(true),
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+
+        let w_tok = AuthPrincipal::Worker {
+            token_id: "tok_w".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            worker_id_prefix: None,
+        };
+        let mut tc = sharding_toolchain(false);
+        tc.host_triple = "x86_64-unknown-linux-gnu".to_string();
+        tc.target_triples = vec!["x86_64-unknown-linux-gnu".to_string()];
+
+        let (tx, _rx) = mpsc::channel(8);
+        let (sd_tx, _sd_rx) = oneshot::channel();
+        state
+            .register_worker_for_principal(
+                &w_tok,
+                state.alloc_session_id(),
+                WorkerRegister {
+                    worker_id: "w-kvm".to_string(),
+                    cpu_cores: 4,
+                    max_concurrent_jobs: 4,
+                    toolchains: vec![tc],
+                    tenant_pool: "default".to_string(),
+                    sandbox_mode: SANDBOX_MODE_KVM_MICROVM.to_string(),
+                    supports_manifest_dir_mount: true,
+                    ..Default::default()
+                },
+                tx,
+                sd_tx,
+            )
+            .unwrap();
+
+        // Admin status exposes sandbox_mode and preserves supports_manifest_dir_mount.
+        let admin_st = state.cluster_status(None).unwrap();
+        assert_eq!(admin_st.workers.len(), 1);
+        assert_eq!(admin_st.workers[0].sandbox_mode, SANDBOX_MODE_KVM_MICROVM);
+        assert!(admin_st.workers[0].supports_manifest_dir_mount);
+
+        // Legacy and Tenant ClusterStatus both include kvm-microvm under require_sandboxed_workers=true.
+        let legacy_st = state
+            .cluster_status_for_principal(&AuthPrincipal::Legacy, None)
+            .unwrap();
+        assert_eq!(legacy_st.workers.len(), 1);
+        assert_eq!(legacy_st.workers[0].sandbox_mode, SANDBOX_MODE_KVM_MICROVM);
+
+        let tenant = AuthPrincipal::Tenant {
+            tenant_id: "acme".to_string(),
+            token_id: "tok_acme".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            quotas: TenantQuotas::starter(),
+            suspended: false,
+        };
+        let tenant_st = state.cluster_status_for_principal(&tenant, None).unwrap();
+        assert_eq!(tenant_st.workers.len(), 1);
+        assert!(tenant_st.workers[0].supports_manifest_dir_mount);
+        assert_eq!(tenant_st.workers[0].sandbox_mode, "");
+
+        let access = state.dispatch_access_for_principal(&tenant);
+        let mut req = sharding_request();
+        req.host_triple = "x86_64-unknown-linux-gnu".to_string();
+        req.target_triple = "x86_64-unknown-linux-gnu".to_string();
+        req.normalized_env = vec![EnvVar {
+            key: "CARGO_MANIFEST_DIR".to_string(),
+            value: "/home/alice/project".to_string(),
+        }];
+        match state.try_assign_job_for_waiter_with_access(&req, None, None, true, &access) {
+            AssignDecision::Assigned(job) => {
+                assert_eq!(job.worker_id, "w-kvm");
+                state.cancel_job_sync(&job.job_id, "test cleanup");
+            }
+            other => panic!("expected Assigned to w-kvm, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn require_microvm_workers_filters_dispatch_and_status_without_blocking_register() {
+        use crate::config::{SANDBOX_MODE_KVM_MICROVM, SANDBOX_MODE_NONE};
+        use crate::coordinator::auth::TenantQuotas;
+
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                cgu_max_shards: 4,
+                require_microvm_workers: true,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+
+        let w_tok = AuthPrincipal::Worker {
+            token_id: "tok_w".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            worker_id_prefix: None,
+        };
+        let mut tc = sharding_toolchain(true);
+        tc.host_triple = "x86_64-unknown-linux-gnu".to_string();
+        tc.target_triples = vec!["x86_64-unknown-linux-gnu".to_string()];
+        tc.bitcode_sharding_supported = true;
+        tc.llvm_targets = vec!["x86_64".to_string()];
+        let clang = ClangToolchainInfo {
+            clang_version: "19.1.7".to_string(),
+            version_banner: "clang 19.1.7".to_string(),
+            supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+            supported_languages: vec!["c".to_string()],
+        };
+
+        let reg = |id: &str, mode: &str| {
+            let (tx, _rx) = mpsc::channel(16);
+            let (sd_tx, _sd_rx) = oneshot::channel();
+            state
+                .register_worker_for_principal(
+                    &w_tok,
+                    state.alloc_session_id(),
+                    WorkerRegister {
+                        worker_id: id.to_string(),
+                        cpu_cores: 4,
+                        max_concurrent_jobs: 4,
+                        toolchains: vec![tc.clone()],
+                        clang: Some(clang.clone()),
+                        tenant_pool: "default".to_string(),
+                        sandbox_mode: mode.to_string(),
+                        ..Default::default()
+                    },
+                    tx,
+                    sd_tx,
+                )
+                .unwrap();
+        };
+
+        reg("w-none", SANDBOX_MODE_NONE);
+        reg("w-ns", SANDBOX_MODE_LINUX_NS);
+        reg("w-kvm-1", SANDBOX_MODE_KVM_MICROVM);
+
+        // Admin views keep all 3 registered workers with accurate sandbox_mode.
+        let admin_list = state.list_workers_admin();
+        assert_eq!(admin_list.workers.len(), 3);
+        let admin_modes: HashMap<String, String> = admin_list
+            .workers
+            .into_iter()
+            .map(|w| (w.worker_id, w.sandbox_mode))
+            .collect();
+        assert_eq!(admin_modes.get("w-none").map(String::as_str), Some(SANDBOX_MODE_NONE));
+        assert_eq!(admin_modes.get("w-ns").map(String::as_str), Some(SANDBOX_MODE_LINUX_NS));
+        assert_eq!(
+            admin_modes.get("w-kvm-1").map(String::as_str),
+            Some(SANDBOX_MODE_KVM_MICROVM)
+        );
+
+        let admin_st = state.cluster_status(None).unwrap();
+        assert_eq!(admin_st.workers.len(), 3);
+
+        // Legacy and Tenant ClusterStatus filter to kvm-microvm only.
+        let legacy_st = state
+            .cluster_status_for_principal(&AuthPrincipal::Legacy, None)
+            .unwrap();
+        assert_eq!(legacy_st.workers.len(), 1);
+        assert_eq!(legacy_st.workers[0].worker_id, "w-kvm-1");
+        assert_eq!(legacy_st.workers[0].sandbox_mode, SANDBOX_MODE_KVM_MICROVM);
+
+        let tenant = AuthPrincipal::Tenant {
+            tenant_id: "acme".to_string(),
+            token_id: "tok_acme".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            quotas: TenantQuotas::starter(),
+            suspended: false,
+        };
+        let tenant_st = state.cluster_status_for_principal(&tenant, None).unwrap();
+        assert_eq!(tenant_st.workers.len(), 1);
+        assert_eq!(tenant_st.workers[0].max_concurrent_jobs, 4);
+        assert_eq!(tenant_st.workers[0].sandbox_mode, "");
+
+        let access = state.dispatch_access_for_principal(&tenant);
+        assert!(access.require_microvm);
+        let mut req = sharding_request();
+        req.host_triple = "x86_64-unknown-linux-gnu".to_string();
+        req.target_triple = "x86_64-unknown-linux-gnu".to_string();
+
+        // Single-job Rust + C dispatch pick only w-kvm-1.
+        match state.try_assign_job_for_waiter_with_access(&req, None, None, true, &access) {
+            AssignDecision::Assigned(j) => {
+                assert_eq!(j.worker_id, "w-kvm-1");
+                state.cancel_job_sync(&j.job_id, "cleanup");
+            }
+            other => panic!("expected Assigned, got {other:?}"),
+        }
+        match state.try_assign_c_job(&access, "x86_64-unknown-linux-gnu", "c", None, None) {
+            AssignCJobOutcome::Assigned(j) => {
+                assert_eq!(j.worker_id, "w-kvm-1");
+                state.cancel_job_sync(&j.job_id, "cleanup");
+            }
+            other => panic!("expected Assigned C job, got {other:?}"),
+        }
+
+        // Sharded, client-shard, and bitcode shard0 require >=2 matching workers; w-none/w-ns do not qualify.
+        assert!(
+            state
+                .try_assign_sharded_job_with_access(&req, None, &access)
+                .is_none()
+        );
+        assert!(
+            state
+                .try_assign_client_shards_with_access(&req, Some("w-kvm-1"), 4, None, &access)
+                .is_none()
+        );
+        assert!(
+            state
+                .try_assign_bitcode_shard0_with_access(&req, &access)
+                .is_none()
+        );
+
+        // Register second kvm-microvm worker -> sharded & bitcode paths now use only kvm-microvm workers.
+        reg("w-kvm-2", SANDBOX_MODE_KVM_MICROVM);
+        let sharded = state
+            .try_assign_sharded_job_with_access(&req, None, &access)
+            .expect("2 kvm-microvm workers enable sharding");
+        let shard_ids: HashSet<String> = sharded.shards.iter().map(|s| s.worker_id.clone()).collect();
+        assert_eq!(
+            shard_ids,
+            HashSet::from(["w-kvm-1".to_string(), "w-kvm-2".to_string()])
+        );
+        for s in sharded.shards {
+            state.cancel_job_sync(&s.job_id, "cleanup");
+        }
+
+        let shard0 = state
+            .try_assign_bitcode_shard0_with_access(&req, &access)
+            .expect("2 kvm-microvm workers enable bitcode shard0");
+        assert!(shard0.worker_id == "w-kvm-1" || shard0.worker_id == "w-kvm-2");
+        let peer = if shard0.worker_id == "w-kvm-1" {
+            "w-kvm-2"
+        } else {
+            "w-kvm-1"
+        };
+        let _emit_rx = state.register_bitcode_parent(shard0.job_id.clone());
+        assert!(
+            state
+                .try_assign_bitcode_cgu_task_with_access(
+                    &shard0.job_id,
+                    "cgu.0",
+                    &shard0.worker_id,
+                    Some(peer),
+                    &req.rustc_commit_hash,
+                    &req.llvm_version,
+                    "x86_64",
+                    &access,
+                )
+                .is_none()
+        );
+        let cgu = state
+            .try_assign_bitcode_cgu_task_with_access(
+                &shard0.job_id,
+                "cgu.0",
+                &shard0.worker_id,
+                None,
+                &req.rustc_commit_hash,
+                &req.llvm_version,
+                "x86_64",
+                &access,
+            )
+            .expect("peer kvm-microvm worker accepts CGU task");
+        assert_eq!(cgu.worker_id, peer);
+        state.cleanup_bitcode_parent_and_tasks(&shard0.job_id, "cleanup");
+
+        // When require_microvm_workers = false, anonymized Tenant ClusterStatus merges
+        // identical linux-ns and kvm-microvm workers into one group with empty sandbox_mode.
+        let dir2 = TempDir::new().unwrap();
+        let cfg2 = Config {
+            data_dir: Some(dir2.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                require_microvm_workers: false,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state2 = CoordinatorState::open(&cfg2).unwrap();
+        for (id, mode) in [
+            ("w-ns", SANDBOX_MODE_LINUX_NS),
+            ("w-kvm", SANDBOX_MODE_KVM_MICROVM),
+        ] {
+            let (tx, _rx) = mpsc::channel(8);
+            let (sd_tx, _sd_rx) = oneshot::channel();
+            state2
+                .register_worker_for_principal(
+                    &w_tok,
+                    state2.alloc_session_id(),
+                    WorkerRegister {
+                        worker_id: id.to_string(),
+                        cpu_cores: 4,
+                        max_concurrent_jobs: 4,
+                        toolchains: vec![tc.clone()],
+                        tenant_pool: "default".to_string(),
+                        sandbox_mode: mode.to_string(),
+                        ..Default::default()
+                    },
+                    tx,
+                    sd_tx,
+                )
+                .unwrap();
+        }
+        let merged_st = state2.cluster_status_for_principal(&tenant, None).unwrap();
+        assert_eq!(merged_st.workers.len(), 1);
+        assert_eq!(merged_st.workers[0].max_concurrent_jobs, 8);
+        assert_eq!(merged_st.workers[0].sandbox_mode, "");
+    }
+
+    #[test]
+    fn update_heartbeat_caps_validates_warm_tenants_and_computes_scoped_pressure_hint() {
+        use crate::config::SANDBOX_MODE_KVM_MICROVM;
+        use crate::coordinator::auth::TenantQuotas;
+
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+
+        let w_def_tok = AuthPrincipal::Worker {
+            token_id: "tok_w_def".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            worker_id_prefix: None,
+        };
+        let w_ent_tok = AuthPrincipal::Worker {
+            token_id: "tok_w_ent".to_string(),
+            allowed_pools: vec!["enterprise".to_string()],
+            worker_id_prefix: None,
+        };
+        let mut tc = sharding_toolchain(false);
+        tc.host_triple = "x86_64-unknown-linux-gnu".to_string();
+        tc.target_triples = vec!["x86_64-unknown-linux-gnu".to_string()];
+        let clang = ClangToolchainInfo {
+            clang_version: "19.1.7".to_string(),
+            version_banner: "clang 19.1.7".to_string(),
+            supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+            supported_languages: vec!["c".to_string()],
+        };
+
+        let sid1 = state.alloc_session_id();
+        let (tx1, _rx1) = mpsc::channel(8);
+        let (sd1, _sdr1) = oneshot::channel();
+        state
+            .register_worker_for_principal(
+                &w_def_tok,
+                sid1,
+                WorkerRegister {
+                    worker_id: "w-1".to_string(),
+                    cpu_cores: 4,
+                    max_concurrent_jobs: 4,
+                    toolchains: vec![tc.clone()],
+                    clang: Some(clang.clone()),
+                    tenant_pool: "default".to_string(),
+                    sandbox_mode: SANDBOX_MODE_KVM_MICROVM.to_string(),
+                    ..Default::default()
+                },
+                tx1,
+                sd1,
+            )
+            .unwrap();
+
+        // Drops invalid namespaces and caps at MAX_WARM_TENANTS_PER_HEARTBEAT.
+        let mut mixed_warm = vec![
+            "".to_string(),
+            "PUBLIC".to_string(),
+            "Legacy".to_string(),
+            "bad/slash".to_string(),
+            "bad space".to_string(),
+            "a".repeat(65),
+            "legacy".to_string(),
+            "public".to_string(),
+            "acme".to_string(),
+        ];
+        let hint_init = state.update_heartbeat(
+            "w-1",
+            sid1,
+            WorkerHeartbeat {
+                active_jobs: 0,
+                speed_score: 5.0,
+                rtt_ms: 1.0,
+                ping_seq: 0,
+                warm_tenants: mixed_warm.clone(),
+            },
+        );
+        assert!(!hint_init);
+        assert_eq!(
+            state.worker_warm_tenants("w-1"),
+            Some(vec![
+                "acme".to_string(),
+                "legacy".to_string(),
+                "public".to_string()
+            ])
+        );
+
+        let many_warm: Vec<String> = (0..(MAX_WARM_TENANTS_PER_HEARTBEAT + 25))
+            .map(|i| format!("tenant-{i:04}"))
+            .collect();
+        state.update_heartbeat(
+            "w-1",
+            sid1,
+            WorkerHeartbeat {
+                active_jobs: 0,
+                speed_score: 5.0,
+                rtt_ms: 1.0,
+                ping_seq: 0,
+                warm_tenants: many_warm,
+            },
+        );
+        assert_eq!(
+            state.worker_warm_tenants("w-1").unwrap().len(),
+            MAX_WARM_TENANTS_PER_HEARTBEAT
+        );
+
+        // Restore small warm set containing only "acme".
+        mixed_warm = vec!["acme".to_string()];
+        state.update_heartbeat(
+            "w-1",
+            sid1,
+            WorkerHeartbeat {
+                active_jobs: 0,
+                speed_score: 5.0,
+                rtt_ms: 1.0,
+                ping_seq: 0,
+                warm_tenants: mixed_warm,
+            },
+        );
+
+        let hb_ping = |seq: u64| {
+            state.update_heartbeat(
+                "w-1",
+                sid1,
+                WorkerHeartbeat {
+                    active_jobs: 0,
+                    speed_score: 5.0,
+                    rtt_ms: 1.0,
+                    ping_seq: seq,
+                    warm_tenants: vec!["acme".to_string()],
+                },
+            )
+        };
+
+        let access_for = |ns: &str, pool: &str, cap: u32| {
+            let principal = AuthPrincipal::Tenant {
+                tenant_id: ns.to_string(),
+                token_id: format!("tok_{ns}"),
+                allowed_pools: vec![pool.to_string()],
+                quotas: TenantQuotas {
+                    max_concurrent_jobs: cap,
+                    ..TenantQuotas::starter()
+                },
+                suspended: false,
+            };
+            state.dispatch_access_for_principal(&principal)
+        };
+
+        let mut req = sharding_request();
+        req.host_triple = "x86_64-unknown-linux-gnu".to_string();
+        req.target_triple = "x86_64-unknown-linux-gnu".to_string();
+
+        // 1. Waiter for already-warm tenant "acme" -> false.
+        let acme_waiter = state.register_queue_waiter_with_access(
+            &req,
+            None,
+            access_for("acme", "default", 4),
+        );
+        assert!(!hb_ping(1));
+        drop(acme_waiter);
+
+        // 2. Waiter in a different pool -> false.
+        let ent_waiter = state.register_queue_waiter_with_access(
+            &req,
+            None,
+            access_for("beta", "enterprise", 4),
+        );
+        assert!(!hb_ping(2));
+        drop(ent_waiter);
+
+        // 3. Waiter with incompatible capability (different target_triple) -> false.
+        let mut incompatible_req = req.clone();
+        incompatible_req.target_triple = "x86_64-pc-windows-msvc".to_string();
+        let incompat_waiter = state.register_queue_waiter_with_access(
+            &incompatible_req,
+            None,
+            access_for("beta", "default", 4),
+        );
+        assert!(!hb_ping(3));
+        drop(incompat_waiter);
+
+        // 4. Waiter for "beta" while "beta" is already at its max_concurrent_jobs cap (1) -> false.
+        let sid2 = state.alloc_session_id();
+        let (tx2, _rx2) = mpsc::channel(8);
+        let (sd2, _sdr2) = oneshot::channel();
+        state
+            .register_worker_for_principal(
+                &w_ent_tok,
+                sid2,
+                WorkerRegister {
+                    worker_id: "w-ent".to_string(),
+                    cpu_cores: 4,
+                    max_concurrent_jobs: 4,
+                    toolchains: vec![tc],
+                    tenant_pool: "enterprise".to_string(),
+                    sandbox_mode: SANDBOX_MODE_KVM_MICROVM.to_string(),
+                    ..Default::default()
+                },
+                tx2,
+                sd2,
+            )
+            .unwrap();
+        let beta_ent_access = access_for("beta", "enterprise", 1);
+        let beta_active = match state.try_assign_job_for_waiter_with_access(
+            &req,
+            None,
+            None,
+            true,
+            &beta_ent_access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned on w-ent, got {other:?}"),
+        };
+        let beta_cap_waiter = state.register_queue_waiter_with_access(
+            &req,
+            None,
+            access_for("beta", "default", 1),
+        );
+        assert!(!hb_ping(4));
+        state.cancel_job_sync(&beta_active.job_id, "cleanup");
+        // Now beta has 0 active jobs -> same waiter IS dispatchable -> true!
+        assert!(hb_ping(5));
+        // ping_seq == 0 still returns false even with dispatchable waiter queued.
+        assert!(!state.update_heartbeat(
+            "w-1",
+            sid1,
+            WorkerHeartbeat {
+                active_jobs: 0,
+                speed_score: 5.0,
+                rtt_ms: 1.0,
+                ping_seq: 0,
+                warm_tenants: vec!["acme".to_string()],
+            },
+        ));
+        drop(beta_cap_waiter);
+
+        // 5. Dispatchable C waiter for "beta" -> true.
+        let c_waiter = state
+            .enqueue_c_waiter(
+                access_for("beta", "default", 4),
+                "x86_64-unknown-linux-gnu",
+                "c",
+                None,
+            )
+            .unwrap();
+        assert!(hb_ping(6));
+
+        // 6. Draining worker always receives false.
+        let _ = state.drain_worker("w-1");
+        assert!(!hb_ping(7));
+        drop(c_waiter);
+    }
+
+    #[test]
+    fn warm_vm_affinity_prefers_warm_worker_but_preserves_speed_and_parallel_fanout() {
+        use crate::config::SANDBOX_MODE_KVM_MICROVM;
+        use crate::coordinator::auth::TenantQuotas;
+
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                require_microvm_workers: true,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+
+        let w_tok = AuthPrincipal::Worker {
+            token_id: "tok_w".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            worker_id_prefix: None,
+        };
+        let mut tc = sharding_toolchain(true);
+        tc.host_triple = "x86_64-unknown-linux-gnu".to_string();
+        tc.target_triples = vec!["x86_64-unknown-linux-gnu".to_string()];
+        tc.bitcode_sharding_supported = true;
+        tc.llvm_targets = vec!["x86_64".to_string()];
+        let clang = ClangToolchainInfo {
+            clang_version: "19.1.7".to_string(),
+            version_banner: "clang 19.1.7".to_string(),
+            supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+            supported_languages: vec!["c".to_string()],
+        };
+
+        let reg = |id: &str, speed: f64| {
+            let sid = state.alloc_session_id();
+            let (tx, _rx) = mpsc::channel(16);
+            let (sd_tx, _sd_rx) = oneshot::channel();
+            state
+                .register_worker_for_principal(
+                    &w_tok,
+                    sid,
+                    WorkerRegister {
+                        worker_id: id.to_string(),
+                        cpu_cores: 4,
+                        max_concurrent_jobs: 4,
+                        toolchains: vec![tc.clone()],
+                        clang: Some(clang.clone()),
+                        speed_score: speed,
+                        rtt_ms: 1.0,
+                        tenant_pool: "default".to_string(),
+                        sandbox_mode: SANDBOX_MODE_KVM_MICROVM.to_string(),
+                        ..Default::default()
+                    },
+                    tx,
+                    sd_tx,
+                )
+                .unwrap();
+            sid
+        };
+
+        let sid_a = reg("w-a", 5.0);
+        let sid_b = reg("w-b", 5.0);
+        state.update_heartbeat(
+            "w-b",
+            sid_b,
+            WorkerHeartbeat {
+                active_jobs: 0,
+                speed_score: 5.0,
+                rtt_ms: 1.0,
+                ping_seq: 0,
+                warm_tenants: vec!["tenant-alpha".to_string()],
+            },
+        );
+
+        let tenant = AuthPrincipal::Tenant {
+            tenant_id: "tenant-alpha".to_string(),
+            token_id: "tok_alpha".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            quotas: TenantQuotas::starter(),
+            suspended: false,
+        };
+        let access = state.dispatch_access_for_principal(&tenant);
+
+        let mut req = sharding_request();
+        req.host_triple = "x86_64-unknown-linux-gnu".to_string();
+        req.target_triple = "x86_64-unknown-linux-gnu".to_string();
+        req.estimated_duration_ms = 5_000;
+
+        // 1. Single-job AssignJob prefers warm w-b over lexicographically earlier cold w-a.
+        let j1 = match state.try_assign_job_for_waiter_with_access(&req, None, None, true, &access) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned, got {other:?}"),
+        };
+        assert_eq!(j1.worker_id, "w-b");
+        state.cancel_job_sync(&j1.job_id, "cleanup");
+
+        // 2. AssignCJob prefers warm w-b over cold w-a.
+        let c1 = match state.try_assign_c_job(&access, "x86_64-unknown-linux-gnu", "c", None, None)
+        {
+            AssignCJobOutcome::Assigned(j) => j,
+            other => panic!("expected Assigned C job, got {other:?}"),
+        };
+        assert_eq!(c1.worker_id, "w-b");
+        state.cancel_job_sync(&c1.job_id, "cleanup");
+
+        // 3. Bitcode Shard 0 prefers warm w-b over cold w-a.
+        let shard0 = state
+            .try_assign_bitcode_shard0_with_access(&req, &access)
+            .expect("bitcode shard0 assigned");
+        assert_eq!(shard0.worker_id, "w-b");
+        state.cancel_job_sync(&shard0.job_id, "cleanup");
+
+        // 4. BitcodeCguTask prefers warm peer w-b over cold peer w-a (with w-0 holding Shard 0).
+        let _sid_0 = reg("w-0", 1.0);
+        let _emit_rx = state.register_bitcode_parent("bc-warm-parent".to_string());
+        let cgu_task = state
+            .try_assign_bitcode_cgu_task_with_access(
+                "bc-warm-parent",
+                "cgu.0",
+                "w-0",
+                None,
+                &req.rustc_commit_hash,
+                &req.llvm_version,
+                "x86_64",
+                &access,
+            )
+            .expect("bitcode CGU task assigned");
+        assert_eq!(cgu_task.worker_id, "w-b");
+        state.cleanup_bitcode_parent_and_tasks("bc-warm-parent", "cleanup");
+        state.unregister_worker_session("w-0", _sid_0);
+
+        // 5. Parallel fan-out: once warm w-b takes load on a large crate, the next job fans out
+        // to idle cold w-a instead of queuing/piling onto w-b.
+        let first_heavy =
+            match state.try_assign_job_for_waiter_with_access(&req, None, None, true, &access) {
+                AssignDecision::Assigned(j) => j,
+                other => panic!("expected Assigned heavy job 1, got {other:?}"),
+            };
+        assert_eq!(first_heavy.worker_id, "w-b");
+        let second_heavy =
+            match state.try_assign_job_for_waiter_with_access(&req, None, None, true, &access) {
+                AssignDecision::Assigned(j) => j,
+                other => panic!("expected Assigned heavy job 2, got {other:?}"),
+            };
+        assert_eq!(second_heavy.worker_id, "w-a");
+        state.cancel_job_sync(&first_heavy.job_id, "cleanup");
+        state.cancel_job_sync(&second_heavy.job_id, "cleanup");
+
+        // 6. Much faster cold worker still beats a slow warm worker.
+        state.update_heartbeat(
+            "w-a",
+            sid_a,
+            WorkerHeartbeat {
+                active_jobs: 0,
+                speed_score: 50.0,
+                rtt_ms: 1.0,
+                ping_seq: 0,
+                warm_tenants: Vec::new(),
+            },
+        );
+        state.update_heartbeat(
+            "w-b",
+            sid_b,
+            WorkerHeartbeat {
+                active_jobs: 0,
+                speed_score: 1.0,
+                rtt_ms: 1.0,
+                ping_seq: 0,
+                warm_tenants: vec!["tenant-alpha".to_string()],
+            },
+        );
+        let fast_cold =
+            match state.try_assign_job_for_waiter_with_access(&req, None, None, true, &access) {
+                AssignDecision::Assigned(j) => j,
+                other => panic!("expected Assigned to fast cold w-a, got {other:?}"),
+            };
+        assert_eq!(fast_cold.worker_id, "w-a");
+        state.cancel_job_sync(&fast_cold.job_id, "cleanup");
     }
 }

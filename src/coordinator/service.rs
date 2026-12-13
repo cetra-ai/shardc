@@ -3881,7 +3881,7 @@ impl ExecutionService for ExecutionServiceImpl {
                 msg: Some(coordinator_to_worker::Msg::AssignCJob(AssignCJob {
                     job_id: assigned.job_id.clone(),
                     request: Some(req.clone()),
-                    tenant_id: String::new(),
+                    tenant_id: ns.to_string(),
                 })),
             };
             let send_res = assigned.worker_tx.try_send(Ok(assign_msg));
@@ -4444,7 +4444,7 @@ async fn run_execute_shards_task(
                 max_cached_binary_bytes: None,
                 parallel_frontend_threads: 0,
                 cpu_slots: 1,
-                tenant_id: String::new(),
+                tenant_id: caller_namespace.clone(),
             })),
         };
         let send_res = tokio::select! {
@@ -5264,7 +5264,7 @@ async fn run_bitcode_sharded_attempt(
             ),
             parallel_frontend_threads: shard0_parallel_frontend_threads,
             cpu_slots: shard0_cpu_slots,
-            tenant_id: String::new(),
+            tenant_id: caller_namespace.to_string(),
         })),
     };
     let send_res = tokio::select! {
@@ -5441,7 +5441,7 @@ async fn run_bitcode_sharded_attempt(
                                     bc_digest: emit.bc_digest.clone(),
                                     bc_raw_size: emit.bc_raw_size,
                                     bc_zstd_inline: emit.bc_zstd_inline.clone(),
-                                    tenant_id: String::new(),
+                                    tenant_id: task_caller_namespace.clone(),
                                 },
                             )),
                         };
@@ -5923,7 +5923,7 @@ async fn run_sharded_attempt(
                 max_cached_binary_bytes: None,
                 parallel_frontend_threads: 0,
                 cpu_slots: 1,
-                tenant_id: String::new(),
+                tenant_id: caller_namespace.to_string(),
             })),
         };
         let send_res = tokio::select! {
@@ -6860,7 +6860,7 @@ async fn run_execute_task(
                 ),
                 parallel_frontend_threads: assigned_parallel_frontend_threads,
                 cpu_slots: assigned_cpu_slots,
-                tenant_id: String::new(),
+                tenant_id: caller_namespace.clone(),
             })),
         };
         let send_res = worker_tx.try_send(Ok(assign_msg));
@@ -7554,13 +7554,14 @@ impl WorkerService for WorkerServiceImpl {
                             Ok(Some(msg)) => match msg.msg {
                                 Some(worker_to_coordinator::Msg::Heartbeat(hb)) => {
                                     let ping_seq = hb.ping_seq;
-                                    state.update_heartbeat(&worker_id, session_id, hb);
+                                    let other_tenants_queued =
+                                        state.update_heartbeat(&worker_id, session_id, hb);
                                     if ping_seq > 0 {
                                         let ack_msg = CoordinatorToWorker {
                                             msg: Some(coordinator_to_worker::Msg::HeartbeatAck(
                                                 HeartbeatAck {
                                                     ping_seq,
-                                                    other_tenants_queued: false,
+                                                    other_tenants_queued,
                                                 },
                                             )),
                                         };
@@ -7954,7 +7955,7 @@ impl AdminService for AdminServiceImpl {
                 draining: w.draining,
                 connected_at_unix_secs: w.connected_at_unix_secs,
                 idle_since_unix_secs: w.idle_since_unix_secs,
-                sandbox_mode: String::new(),
+                sandbox_mode: w.sandbox_mode,
             })
             .collect();
         Ok(Response::new(ListWorkersResponse {
@@ -10830,7 +10831,10 @@ mod tests {
             .unwrap();
         assert!(matches!(
             ack1.msg,
-            Some(coordinator_to_worker::Msg::HeartbeatAck(HeartbeatAck { ping_seq: 42, .. }))
+            Some(coordinator_to_worker::Msg::HeartbeatAck(HeartbeatAck {
+                ping_seq: 42,
+                other_tenants_queued: false,
+            }))
         ));
 
         w_tx.send(WorkerToCoordinator {
@@ -10852,7 +10856,10 @@ mod tests {
             .unwrap();
         assert!(matches!(
             ack2.msg,
-            Some(coordinator_to_worker::Msg::HeartbeatAck(HeartbeatAck { ping_seq: 99, .. }))
+            Some(coordinator_to_worker::Msg::HeartbeatAck(HeartbeatAck {
+                ping_seq: 99,
+                other_tenants_queued: false,
+            }))
         ));
     }
 
@@ -22690,5 +22697,58 @@ mod tests {
             "expected persisted usage active_compile_ms >= 20, got {}",
             totals.active_compile_ms
         );
+    }
+
+    #[tokio::test]
+    async fn list_workers_reports_worker_sandbox_mode() {
+        use crate::proto::admin_service_client::AdminServiceClient;
+
+        let coord = spawn_test_coordinator().await;
+        let mut sessions = Vec::new();
+        for (worker_id, sandbox_mode) in [
+            ("w-none", crate::config::SANDBOX_MODE_NONE),
+            ("w-ns", crate::config::SANDBOX_MODE_LINUX_NS),
+            ("w-kvm", crate::config::SANDBOX_MODE_KVM_MICROVM),
+        ] {
+            let mut client = worker_client(coord.channel.clone());
+            let (tx, rx) = mpsc::channel(8);
+            tx.send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                    worker_id: worker_id.to_string(),
+                    cpu_cores: 2,
+                    max_concurrent_jobs: 2,
+                    toolchains: vec![sample_toolchain()],
+                    sandbox_mode: sandbox_mode.to_string(),
+                    ..Default::default()
+                })),
+            })
+            .await
+            .unwrap();
+            let mut stream = client
+                .worker_session(ReceiverStream::new(rx))
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(matches!(
+                stream.message().await.unwrap().unwrap().msg,
+                Some(coordinator_to_worker::Msg::Registered(_))
+            ));
+            sessions.push((tx, stream));
+        }
+
+        let mut admin = AdminServiceClient::new(coord.channel.clone());
+        let resp = admin
+            .list_workers(ListWorkersRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        let modes: HashMap<String, String> = resp
+            .workers
+            .into_iter()
+            .map(|w| (w.worker_id, w.sandbox_mode))
+            .collect();
+        assert_eq!(modes.get("w-none").map(String::as_str), Some("none"));
+        assert_eq!(modes.get("w-ns").map(String::as_str), Some("linux-ns"));
+        assert_eq!(modes.get("w-kvm").map(String::as_str), Some("kvm-microvm"));
     }
 }
