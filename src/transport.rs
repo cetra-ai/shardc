@@ -22,8 +22,13 @@ use crate::direct_fetch::constant_time_eq_32;
 /// Prevents wedged TCP sockets (e.g. Tailscale/VPN/NAT rebinds entering multi-minute
 /// TCP retransmission backoff) from stalling multiplexed RPCs indefinitely.
 pub const GRPC_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
-pub const GRPC_HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
-pub const GRPC_HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+pub const GRPC_HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(45);
+pub const GRPC_HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Smaller HTTP/2 flow-control windows for WAN links (EWMA RTT >= wan_rtt_threshold_ms)
+/// so large uploads do not queue multi-second bursts of DATA frames ahead of HTTP/2 PING ACKs.
+pub const WAN_HTTP2_STREAM_WINDOW_BYTES: u32 = 512 * 1024; // 512 KiB
+pub const WAN_HTTP2_CONN_WINDOW_BYTES: u32 = 2 * 1024 * 1024; // 2 MiB
 
 /// Redacted secret wrapper so `Config` / `Debug` formatting never leaks cluster tokens.
 #[derive(Clone, Eq)]
@@ -946,5 +951,15 @@ mod tests {
             .build_endpoint("http://127.0.0.1:50051", Duration::from_secs(2), None)
             .unwrap();
         assert_eq!(endpoint.uri().to_string(), "http://127.0.0.1:50051/");
+    }
+
+    #[test]
+    fn wan_transport_constants_and_keepalives_match_bounds() {
+        assert_eq!(GRPC_HTTP2_KEEPALIVE_INTERVAL, Duration::from_secs(45));
+        assert_eq!(GRPC_HTTP2_KEEPALIVE_TIMEOUT, Duration::from_secs(30));
+        const {
+            assert!(WAN_HTTP2_STREAM_WINDOW_BYTES < crate::proto::HTTP2_STREAM_WINDOW_BYTES);
+            assert!(WAN_HTTP2_CONN_WINDOW_BYTES < crate::proto::HTTP2_CONN_WINDOW_BYTES);
+        }
     }
 }

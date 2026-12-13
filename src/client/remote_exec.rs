@@ -57,7 +57,7 @@ use crate::transport::{CoordinatorChannel, CoordinatorClientTransport};
 /// Preserves exact timeout behavior from `wrap.rs:4347-4359` & `8036-8048`:
 /// HTTPS URLs (`crate::transport::is_https_url(&config.client.coordinator_url)`) always use
 /// `Duration::from_secs(10)`, while HTTP URLs use `http_connect_timeout`
-/// (`5s` in `run_status`, `2s` in `try_remote_execute`).
+/// (`5s` in `run_status` and `try_remote_execute`).
 pub(crate) async fn connect_coordinator_channel(
     config: &Config,
     http_connect_timeout: Duration,
@@ -1578,7 +1578,7 @@ pub(crate) async fn try_remote_execute(
     shadow_taint_record: Option<&ShadowTaintRecord>,
     has_shadow_tainted_inputs: bool,
 ) -> anyhow::Result<RemoteExecuteOutcome> {
-    let channel = connect_coordinator_channel(config, Duration::from_secs(2)).await?;
+    let channel = connect_coordinator_channel(config, Duration::from_secs(5)).await?;
 
     let mut cas_client = CasServiceClient::new(channel.clone())
         .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
@@ -1606,7 +1606,7 @@ pub(crate) async fn try_remote_execute(
             && manifest_env_ctx.input_rs_is_relative)
     {
         match tokio::time::timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(5),
             exec_client.get_cluster_status(GetClusterStatusRequest { host_triple: None }),
         )
         .await
