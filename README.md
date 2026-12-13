@@ -2,19 +2,19 @@
 
 A Fair Source ([FSL-1.1-ALv2](LICENSE.md)), self-hostable distributed compilation system for Cargo/Rust projects.
 
-Run `shardc cargo build` (or plain `cargo build` when installed via `install.sh`'s passive `cargo` shim) on your workstation, and eligible `rustc` and C/C++ invocations are transparently distributed across a pool of Linux worker machines — backed by a BLAKE3 Content-Addressed Storage (CAS) layer and SQLite Action Cache.
+Run `shardc cargo build` (or plain `cargo build` when installed via `install.sh`'s `cargo` shim) on your workstation, and eligible `rustc` and C/C++ invocations are transparently distributed across a pool of Linux worker machines, backed by a BLAKE3 Content-Addressed Storage (CAS) layer and SQLite Action Cache.
 
 ---
 
 ## Architecture
 
-A single `shardc` binary implements all three roles (**Client**, **Coordinator**, and **Worker**). All network connections are **outbound toward the Coordinator's single plaintext HTTP/2 gRPC port** — workers and clients require zero inbound firewall ports.
+A single `shardc` binary implements all three roles (**Client**, **Coordinator**, and **Worker**). All network connections are **outbound toward the Coordinator's single plaintext HTTP/2 gRPC port**, so workers and clients require zero inbound firewall ports.
 
 ```text
 ┌──────────────────────────────────────────────────────────┐
-│ Developer Machine (Linux) — Client Role                  │
+│ Developer Machine (Linux) - Client Role                  │
 │                                                          │
-│  shardc cargo <args...>  (or passive cargo shim)         │
+│  shardc cargo <args...>  (or cargo shim)                 │
 │        │                                                 │
 │        ▼                                                 │
 │  Wrapper Shim (per rustc call; local fallback runs here) │
@@ -100,14 +100,14 @@ shardc status --coordinator http://192.168.1.10:9876
 
 ### 5. Build a Rust project using the cluster
 
-Using `shardc cargo` (recommended — automatically configures `RUSTC_WRAPPER`, scales `CARGO_BUILD_JOBS` to `cluster_cores + local_cores`, injects C/C++ caching wrappers, wraps `rustdoc` hydration, and records build waterfalls):
+Using `shardc cargo` (recommended: automatically configures `RUSTC_WRAPPER`, scales `CARGO_BUILD_JOBS` to `cluster_cores + local_cores`, injects C/C++ caching wrappers, wraps `rustdoc` hydration, and records build waterfalls):
 
 ```bash
 export SHARDC_COORDINATOR=http://192.168.1.10:9876
 shardc cargo build --release
 ```
 
-*(If installed via `install.sh`'s passive `~/.shardc/shims/cargo` shim, running plain `cargo build --release` invokes the exact same `shardc cargo` path automatically. Advanced/low-level usage can still pass `RUSTC_WRAPPER=shardc` directly, though it skips automatic `-j` scaling, C/C++ caching, and `rustdoc` hydration.)*
+*(If installed via `install.sh`'s `~/.shardc/shims/cargo` shim, running plain `cargo build --release` invokes the exact same `shardc cargo` path automatically. Advanced/low-level usage can still pass `RUSTC_WRAPPER=shardc` directly, though it skips automatic `-j` scaling, C/C++ caching, and `rustdoc` hydration.)*
 
 ---
 
@@ -266,6 +266,6 @@ This spins up an isolated Coordinator + 2 Workers (`4` cores each) + Client daem
 
 ## License
 
-`shardc` is licensed under the **Functional Source License, Version 1.1, Apache 2.0 Future License (`FSL-1.1-ALv2`)** — see [LICENSE.md](LICENSE.md).
+`shardc` is licensed under the **Functional Source License, Version 1.1, Apache 2.0 Future License (`FSL-1.1-ALv2`)**. See [LICENSE.md](LICENSE.md).
 
 You are free to read, modify, and self-host `shardc` for your own personal or company builds forever, and every release automatically converts to **Apache-2.0** two years after its release date. The only restriction is offering `shardc` as a competing commercial hosted service.

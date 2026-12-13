@@ -3,7 +3,7 @@ name: shardc
 description: Build, test, check, and clippy Rust workspaces faster using shardc distributed compilation and shared action caching, or inspect cluster status and diagnostics via the shardc CLI or native `shardc mcp` server.
 ---
 
-# shardc — Distributed Rust Compilation for AI Coding Agents
+# shardc: Distributed Rust Compilation for AI Coding Agents
 
 Use `shardc` to accelerate `cargo build`, `cargo test`, `cargo check`, `cargo clippy`, `cargo bench`, and `cargo doc` across remote worker pools and shared BLAKE3 Content-Addressed Storage / Action Cache.
 
