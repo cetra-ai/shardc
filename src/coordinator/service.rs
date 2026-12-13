@@ -1614,6 +1614,27 @@ impl CasService for CasServiceImpl {
         }
         Ok(Response::new(ReleaseSessionLeaseResponse {}))
     }
+
+    async fn get_presigned_download_urls(
+        &self,
+        _request: Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+    ) -> Result<Response<crate::proto::GetPresignedDownloadUrlsResponse>, Status> {
+        Err(Status::unimplemented("presigned S3 CAS RPC not implemented"))
+    }
+
+    async fn request_presigned_upload_urls(
+        &self,
+        _request: Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+    ) -> Result<Response<crate::proto::RequestPresignedUploadUrlsResponse>, Status> {
+        Err(Status::unimplemented("presigned S3 CAS RPC not implemented"))
+    }
+
+    async fn confirm_presigned_uploads(
+        &self,
+        _request: Request<crate::proto::ConfirmPresignedUploadsRequest>,
+    ) -> Result<Response<crate::proto::ConfirmPresignedUploadsResponse>, Status> {
+        Err(Status::unimplemented("presigned S3 CAS RPC not implemented"))
+    }
 }
 
 struct LiveAbortOnDrop {

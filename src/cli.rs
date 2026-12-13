@@ -71,6 +71,18 @@ pub enum Command {
         metrics_listen: Option<String>,
         #[arg(long)]
         advertised_burst_cores: Option<u32>,
+        #[arg(long)]
+        s3_bucket: Option<String>,
+        #[arg(long)]
+        s3_region: Option<String>,
+        #[arg(long)]
+        s3_endpoint_url: Option<String>,
+        #[arg(long)]
+        s3_prefix: Option<String>,
+        #[arg(long)]
+        s3_tier_threshold_bytes: Option<u64>,
+        #[arg(long)]
+        s3_presign_ttl_secs: Option<u64>,
     },
     Worker {
         #[arg(long)]
@@ -1044,6 +1056,12 @@ mod tests {
                     require_sandboxed_workers,
                     metrics_listen,
                     advertised_burst_cores,
+                    s3_bucket,
+                    s3_region,
+                    s3_endpoint_url,
+                    s3_prefix,
+                    s3_tier_threshold_bytes,
+                    s3_presign_ttl_secs,
                 } => {
                     assert_eq!(listen.as_deref(), Some("0.0.0.0:9443"));
                     assert!(data_dir.is_none());
@@ -1055,6 +1073,12 @@ mod tests {
                     assert!(require_sandboxed_workers.is_none());
                     assert!(metrics_listen.is_none());
                     assert!(advertised_burst_cores.is_none());
+                    assert!(s3_bucket.is_none());
+                    assert!(s3_region.is_none());
+                    assert!(s3_endpoint_url.is_none());
+                    assert!(s3_prefix.is_none());
+                    assert!(s3_tier_threshold_bytes.is_none());
+                    assert!(s3_presign_ttl_secs.is_none());
                 }
                 other => panic!("expected Coordinator, got {other:?}"),
             },

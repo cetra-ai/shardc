@@ -159,6 +159,10 @@ pub const DEFAULT_MAX_ESTIMATED_DURATION_MS: u64 = 600_000;
 pub const DEFAULT_MAX_PRIVATE_AC_ENTRIES_PER_TENANT: u64 = 50_000;
 pub const DEFAULT_CRATES_IO_MAX_CONCURRENT_PER_TENANT: usize = 4;
 pub const DEFAULT_CRATES_IO_MAX_FETCHES_PER_MIN_PER_TENANT: u32 = 120;
+pub const DEFAULT_S3_TIER_THRESHOLD_BYTES: u64 = 128 * 1024; // 128 KiB
+pub const DEFAULT_S3_PRESIGN_TTL_SECS: u64 = 300;
+pub const MIN_S3_PRESIGN_TTL_SECS: u64 = 30;
+pub const MAX_S3_PRESIGN_TTL_SECS: u64 = 3600;
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
@@ -208,6 +212,17 @@ pub struct CoordinatorConfig {
     pub prewarm_max_attempts: u32,
     pub max_cpu_slots_per_job: u32,
     pub advertised_burst_cores: u32,
+    pub s3_bucket: Option<String>,
+    pub s3_region: String,
+    pub s3_endpoint_url: Option<String>,
+    pub s3_prefix: String,
+    pub s3_tier_threshold_bytes: u64,
+    pub s3_presign_ttl_secs: u64,
+    pub s3_access_key_id: Option<String>,
+    #[serde(skip)]
+    pub s3_secret_access_key: Option<crate::transport::AuthTokenSecret>,
+    #[serde(skip)]
+    pub s3_session_token: Option<crate::transport::AuthTokenSecret>,
 }
 
 impl Default for CoordinatorConfig {
@@ -257,6 +272,15 @@ impl Default for CoordinatorConfig {
             prewarm_max_attempts: 3,
             max_cpu_slots_per_job: DEFAULT_MAX_CPU_SLOTS_PER_JOB,
             advertised_burst_cores: 0,
+            s3_bucket: None,
+            s3_region: "us-east-1".to_string(),
+            s3_endpoint_url: None,
+            s3_prefix: "cas/".to_string(),
+            s3_tier_threshold_bytes: DEFAULT_S3_TIER_THRESHOLD_BYTES,
+            s3_presign_ttl_secs: DEFAULT_S3_PRESIGN_TTL_SECS,
+            s3_access_key_id: None,
+            s3_secret_access_key: None,
+            s3_session_token: None,
         }
     }
 }
@@ -787,6 +811,51 @@ impl Config {
             config.coordinator.advertised_burst_cores =
                 parse_env_int("SHARDC_COORDINATOR_ADVERTISED_BURST_CORES", &val)?;
         }
+        if let Some(val) = env("SHARDC_COORDINATOR_S3_BUCKET") {
+            config.coordinator.s3_bucket = Some(val);
+        }
+        if let Some(val) = env("SHARDC_COORDINATOR_S3_REGION") {
+            config.coordinator.s3_region = val;
+        }
+        if let Some(val) = env("SHARDC_COORDINATOR_S3_ENDPOINT_URL") {
+            config.coordinator.s3_endpoint_url = Some(val);
+        }
+        if let Some(val) = env("SHARDC_COORDINATOR_S3_PREFIX") {
+            config.coordinator.s3_prefix = val;
+        }
+        if let Some(val) = env("SHARDC_COORDINATOR_S3_TIER_THRESHOLD_BYTES") {
+            config.coordinator.s3_tier_threshold_bytes =
+                parse_env_int("SHARDC_COORDINATOR_S3_TIER_THRESHOLD_BYTES", &val)?;
+        }
+        if let Some(val) = env("SHARDC_COORDINATOR_S3_PRESIGN_TTL_SECS") {
+            config.coordinator.s3_presign_ttl_secs =
+                parse_env_int("SHARDC_COORDINATOR_S3_PRESIGN_TTL_SECS", &val)?;
+        }
+        if let Some(val) = env("SHARDC_COORDINATOR_S3_ACCESS_KEY_ID") {
+            config.coordinator.s3_access_key_id = Some(val);
+        } else if let Some(val) = env("AWS_ACCESS_KEY_ID").filter(|s| !s.trim().is_empty()) {
+            config.coordinator.s3_access_key_id = Some(val);
+        }
+        if let Some(val) = env("SHARDC_COORDINATOR_S3_SECRET_ACCESS_KEY")
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| env("AWS_SECRET_ACCESS_KEY").filter(|s| !s.trim().is_empty()))
+        {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                config.coordinator.s3_secret_access_key =
+                    Some(crate::transport::AuthTokenSecret::new(trimmed.to_string())?);
+            }
+        }
+        if let Some(val) = env("SHARDC_COORDINATOR_S3_SESSION_TOKEN")
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| env("AWS_SESSION_TOKEN").filter(|s| !s.trim().is_empty()))
+        {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                config.coordinator.s3_session_token =
+                    Some(crate::transport::AuthTokenSecret::new(trimmed.to_string())?);
+            }
+        }
         if let Some(val) = env("SHARDC_WORKER_DRAIN_TIMEOUT_SECS") {
             config.worker.drain_timeout_secs =
                 parse_env_int("SHARDC_WORKER_DRAIN_TIMEOUT_SECS", &val)?;
@@ -956,6 +1025,7 @@ impl Config {
                 format!("invalid coordinator.metrics_listen_addr socket address {addr:?}")
             })?;
         }
+        validate_and_normalize_coordinator_s3_config(&mut config.coordinator)?;
         anyhow::ensure!(
             config.coordinator.max_queued_jobs_per_tenant >= 1,
             "coordinator.max_queued_jobs_per_tenant must be >= 1"
@@ -1108,6 +1178,12 @@ impl Config {
         self.resolved_data_dir()
             .join("coordinator")
             .join("prewarm_queue.db")
+    }
+
+    pub fn coordinator_s3_index_path(&self) -> PathBuf {
+        self.resolved_data_dir()
+            .join("coordinator")
+            .join("s3_cas_index.db")
     }
 
     pub fn worker_cas_dir(&self) -> PathBuf {
@@ -1298,6 +1374,81 @@ impl Config {
         }
         Ok(sock_path)
     }
+}
+
+pub fn validate_s3_identifier(label: &str, value: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(!value.is_empty(), "{label} must not be empty");
+    anyhow::ensure!(
+        !value.chars().any(|c| {
+            matches!(c, '/' | '?' | '#' | '@') || c.is_whitespace() || c.is_control()
+        }),
+        "{label} ({value:?}) must not contain '/', '?', '#', '@', whitespace, or control characters"
+    );
+    Ok(())
+}
+
+pub fn validate_s3_endpoint_url(raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim();
+    let url = reqwest::Url::parse(trimmed)
+        .with_context(|| format!("invalid coordinator.s3_endpoint_url {trimmed:?}"))?;
+    anyhow::ensure!(
+        matches!(url.scheme(), "http" | "https"),
+        "coordinator.s3_endpoint_url scheme must be http or https, got {:?}",
+        url.scheme()
+    );
+    anyhow::ensure!(
+        url.has_host(),
+        "coordinator.s3_endpoint_url {trimmed:?} must include a host"
+    );
+    anyhow::ensure!(
+        url.username().is_empty() && url.password().is_none(),
+        "coordinator.s3_endpoint_url must not contain userinfo"
+    );
+    anyhow::ensure!(
+        url.query().is_none(),
+        "coordinator.s3_endpoint_url must not contain a query string"
+    );
+    anyhow::ensure!(
+        url.fragment().is_none(),
+        "coordinator.s3_endpoint_url must not contain a fragment"
+    );
+    Ok(trimmed.trim_end_matches('/').to_string())
+}
+
+pub fn validate_and_normalize_coordinator_s3_config(
+    cfg: &mut CoordinatorConfig,
+) -> anyhow::Result<()> {
+    cfg.s3_bucket = cfg
+        .s3_bucket
+        .take()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    cfg.s3_region = cfg.s3_region.trim().to_string();
+    cfg.s3_endpoint_url = cfg
+        .s3_endpoint_url
+        .take()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    cfg.s3_access_key_id = cfg
+        .s3_access_key_id
+        .take()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    anyhow::ensure!(
+        (MIN_S3_PRESIGN_TTL_SECS..=MAX_S3_PRESIGN_TTL_SECS).contains(&cfg.s3_presign_ttl_secs),
+        "coordinator.s3_presign_ttl_secs must be in {MIN_S3_PRESIGN_TTL_SECS}..={MAX_S3_PRESIGN_TTL_SECS}, got {}",
+        cfg.s3_presign_ttl_secs
+    );
+
+    if let Some(ref bucket) = cfg.s3_bucket {
+        validate_s3_identifier("coordinator.s3_bucket", bucket)?;
+        validate_s3_identifier("coordinator.s3_region", cfg.s3_region.trim())?;
+        if let Some(ref ep) = cfg.s3_endpoint_url {
+            let _ = validate_s3_endpoint_url(ep)?;
+        }
+    }
+    Ok(())
 }
 
 fn validate_private_dir_0700(
@@ -3926,6 +4077,179 @@ async_c_cache_puts = false
                 err.to_string()
                     .contains("worker.drain_timeout_secs must be in 1..=3600"),
                 "unexpected error for drain_timeout_secs={bad_timeout}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn config_m11c_s3_defaults_env_validation_and_redacted_secret() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert!(default_cfg.coordinator.s3_bucket.is_none());
+        assert_eq!(default_cfg.coordinator.s3_region, "us-east-1");
+        assert!(default_cfg.coordinator.s3_endpoint_url.is_none());
+        assert_eq!(default_cfg.coordinator.s3_prefix, "cas/");
+        assert_eq!(
+            default_cfg.coordinator.s3_tier_threshold_bytes,
+            DEFAULT_S3_TIER_THRESHOLD_BYTES
+        );
+        assert_eq!(
+            default_cfg.coordinator.s3_presign_ttl_secs,
+            DEFAULT_S3_PRESIGN_TTL_SECS
+        );
+        assert!(default_cfg.coordinator.s3_access_key_id.is_none());
+        assert!(default_cfg.coordinator.s3_secret_access_key.is_none());
+        assert!(default_cfg.coordinator.s3_session_token.is_none());
+        assert!(
+            default_cfg
+                .coordinator_s3_index_path()
+                .ends_with("coordinator/s3_cas_index.db")
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("m11c.toml");
+        std::fs::write(
+            &cfg_path,
+            "[coordinator]\n\
+             s3_bucket = \"  my-cas-bucket  \"\n\
+             s3_region = \"eu-west-1\"\n\
+             s3_endpoint_url = \"  http://127.0.0.1:9000/  \"\n\
+             s3_prefix = \"team-a/\"\n\
+             s3_tier_threshold_bytes = 262144\n\
+             s3_presign_ttl_secs = 120\n\
+             s3_access_key_id = \"  AKIA_FROM_TOML  \"\n\
+             s3_secret_access_key = \"ignored-in-toml\"\n",
+        )
+        .unwrap();
+
+        let toml_cfg = Config::load_with_env(Some(&cfg_path), &|_| None).unwrap();
+        assert_eq!(
+            toml_cfg.coordinator.s3_bucket.as_deref(),
+            Some("my-cas-bucket")
+        );
+        assert_eq!(toml_cfg.coordinator.s3_region, "eu-west-1");
+        assert_eq!(
+            toml_cfg.coordinator.s3_endpoint_url.as_deref(),
+            Some("http://127.0.0.1:9000/")
+        );
+        assert_eq!(toml_cfg.coordinator.s3_prefix, "team-a/");
+        assert_eq!(toml_cfg.coordinator.s3_tier_threshold_bytes, 262_144);
+        assert_eq!(toml_cfg.coordinator.s3_presign_ttl_secs, 120);
+        assert_eq!(
+            toml_cfg.coordinator.s3_access_key_id.as_deref(),
+            Some("AKIA_FROM_TOML")
+        );
+        // Secret access key is #[serde(skip)] so TOML must not populate it.
+        assert!(toml_cfg.coordinator.s3_secret_access_key.is_none());
+
+        // AWS_* fallback + SHARDC_* override + redacted Debug.
+        let mut aws_vars = HashMap::new();
+        aws_vars.insert("AWS_ACCESS_KEY_ID", "AKIA_AWS_FALLBACK");
+        aws_vars.insert("AWS_SECRET_ACCESS_KEY", "super-secret-aws-key");
+        aws_vars.insert("AWS_SESSION_TOKEN", "aws-session-tok-123");
+        let aws_cfg = Config::load_with_env(Some(&cfg_path), &|k| {
+            aws_vars.get(k).map(|v| (*v).to_string())
+        })
+        .unwrap();
+        assert_eq!(
+            aws_cfg.coordinator.s3_access_key_id.as_deref(),
+            Some("AKIA_AWS_FALLBACK")
+        );
+        assert_eq!(
+            aws_cfg
+                .coordinator
+                .s3_secret_access_key
+                .as_ref()
+                .map(|s| s.as_str()),
+            Some("super-secret-aws-key")
+        );
+        assert_eq!(
+            aws_cfg
+                .coordinator
+                .s3_session_token
+                .as_ref()
+                .map(|s| s.as_str()),
+            Some("aws-session-tok-123")
+        );
+        let dbg = format!("{:?}", aws_cfg.coordinator);
+        assert!(!dbg.contains("super-secret-aws-key"));
+        assert!(!dbg.contains("aws-session-tok-123"));
+        assert!(dbg.contains("AuthTokenSecret(<redacted>)"));
+
+        // SHARDC_COORDINATOR_S3_* overrides AWS_* and empty/whitespace values normalize to None.
+        let mut override_vars = HashMap::new();
+        override_vars.insert("SHARDC_COORDINATOR_S3_BUCKET", "   ");
+        override_vars.insert("SHARDC_COORDINATOR_S3_ENDPOINT_URL", " ");
+        override_vars.insert("SHARDC_COORDINATOR_S3_ACCESS_KEY_ID", "AKIA_SHARDC");
+        override_vars.insert("AWS_ACCESS_KEY_ID", "AKIA_AWS_FALLBACK");
+        override_vars.insert("SHARDC_COORDINATOR_S3_SECRET_ACCESS_KEY", "   ");
+        override_vars.insert("AWS_SECRET_ACCESS_KEY", "fallback-secret");
+        let ov_cfg = Config::load_with_env(Some(&cfg_path), &|k| {
+            override_vars.get(k).map(|v| (*v).to_string())
+        })
+        .unwrap();
+        assert!(ov_cfg.coordinator.s3_bucket.is_none());
+        assert!(ov_cfg.coordinator.s3_endpoint_url.is_none());
+        assert_eq!(
+            ov_cfg.coordinator.s3_access_key_id.as_deref(),
+            Some("AKIA_SHARDC")
+        );
+        assert_eq!(
+            ov_cfg
+                .coordinator
+                .s3_secret_access_key
+                .as_ref()
+                .map(|s| s.as_str()),
+            Some("fallback-secret")
+        );
+
+        // TTL bounds always validated.
+        for bad_ttl in ["29", "3601"] {
+            let err = Config::load_with_env(None, &|k| {
+                (k == "SHARDC_COORDINATOR_S3_PRESIGN_TTL_SECS").then(|| bad_ttl.to_string())
+            })
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("s3_presign_ttl_secs"),
+                "unexpected error for ttl={bad_ttl}: {err}"
+            );
+        }
+
+        // Invalid bucket/region/endpoint rejected when s3_bucket is set.
+        for bad_bucket in ["bad/bucket", "bad?bucket", "bad@bucket", "bad bucket"] {
+            let err = Config::load_with_env(None, &|k| {
+                (k == "SHARDC_COORDINATOR_S3_BUCKET").then(|| bad_bucket.to_string())
+            })
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("s3_bucket"),
+                "unexpected error for bucket={bad_bucket:?}: {err}"
+            );
+        }
+
+        let bad_region_err = Config::load_with_env(None, &|k| match k {
+            "SHARDC_COORDINATOR_S3_BUCKET" => Some("valid-bucket".to_string()),
+            "SHARDC_COORDINATOR_S3_REGION" => Some("   ".to_string()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(bad_region_err.to_string().contains("s3_region"));
+
+        for bad_ep in [
+            "ftp://s3.local:9000",
+            "http://user:pass@s3.local:9000",
+            "http://s3.local:9000?foo=bar",
+            "http://s3.local:9000#frag",
+            "not-a-url",
+        ] {
+            let err = Config::load_with_env(None, &|k| match k {
+                "SHARDC_COORDINATOR_S3_BUCKET" => Some("valid-bucket".to_string()),
+                "SHARDC_COORDINATOR_S3_ENDPOINT_URL" => Some(bad_ep.to_string()),
+                _ => None,
+            })
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("s3_endpoint_url"),
+                "unexpected error for endpoint={bad_ep:?}: {err}"
             );
         }
     }

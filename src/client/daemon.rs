@@ -12995,6 +12995,38 @@ esac
         ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status> {
             Err(tonic::Status::unimplemented("session lease not implemented in mock"))
         }
+
+        async fn get_presigned_download_urls(
+            &self,
+            _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+        ) -> Result<tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented(
+                "presigned S3 CAS RPC not implemented",
+            ))
+        }
+
+        async fn request_presigned_upload_urls(
+            &self,
+            _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+        ) -> Result<
+            tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+            tonic::Status,
+        > {
+            Err(tonic::Status::unimplemented(
+                "presigned S3 CAS RPC not implemented",
+            ))
+        }
+
+        async fn confirm_presigned_uploads(
+            &self,
+            _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+        ) -> Result<tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented(
+                "presigned S3 CAS RPC not implemented",
+            ))
+        }
     }
 
     async fn spawn_mock_coordinator(
@@ -13614,6 +13646,42 @@ esac
             {
                 Err(tonic::Status::unimplemented("session lease not implemented in mock"))
             }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
         }
 
         let dir = tempfile::tempdir().unwrap();
@@ -13854,6 +13922,42 @@ esac
             ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status>
             {
                 Err(tonic::Status::unimplemented("session lease not implemented in mock"))
+            }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
             }
         }
 
@@ -14319,6 +14423,42 @@ esac
             {
                 Err(tonic::Status::unimplemented("session lease not implemented in mock"))
             }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
         }
 
         let dir = tempfile::tempdir().unwrap();
@@ -14671,6 +14811,42 @@ esac
             ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status>
             {
                 Err(tonic::Status::unimplemented("session lease not implemented in mock"))
+            }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
             }
         }
 
@@ -15172,6 +15348,42 @@ esac
             {
                 Err(tonic::Status::unimplemented("session lease not implemented in mock"))
             }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
         }
 
         #[derive(Clone)]
@@ -15550,6 +15762,42 @@ esac
             ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status>
             {
                 Err(tonic::Status::unimplemented("session lease not implemented in mock"))
+            }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
             }
         }
 
@@ -16008,6 +16256,42 @@ esac
             {
                 Err(tonic::Status::unimplemented("session lease not implemented in mock"))
             }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
         }
 
         let small1_bytes = b"small-rlib-artifact-1".to_vec();
@@ -16432,6 +16716,42 @@ esac
                     .push(request.into_inner().session_id);
                 Ok(tonic::Response::new(ReleaseSessionLeaseResponse {}))
             }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
         }
 
         #[derive(Clone)]
@@ -16807,6 +17127,42 @@ esac
             ) -> Result<tonic::Response<ReleaseSessionLeaseResponse>, tonic::Status> {
                 Err(tonic::Status::unimplemented(
                     "legacy coordinator has no session leases",
+                ))
+            }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
                 ))
             }
         }
@@ -18328,6 +18684,42 @@ esac
             {
                 Err(tonic::Status::unimplemented("not used"))
             }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
         }
 
         #[derive(Clone)]
@@ -18785,6 +19177,42 @@ esac
             {
                 Err(tonic::Status::unimplemented("unused"))
             }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
         }
 
         struct UnusedExec;
@@ -19097,6 +19525,42 @@ esac
             ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status>
             {
                 Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
             }
         }
 
@@ -20540,6 +21004,42 @@ esac
             {
                 Err(tonic::Status::unimplemented("unused"))
             }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
         }
 
         #[derive(Clone, Copy)]
@@ -20912,6 +21412,42 @@ esac
                     crate::proto::ReleaseSessionLeaseResponse {},
                 ))
             }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
         }
 
         let dir = tempfile::tempdir().unwrap();
@@ -21144,6 +21680,42 @@ esac
             {
                 Err(tonic::Status::unimplemented("unused"))
             }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
         }
 
         let dir = tempfile::tempdir().unwrap();
@@ -21367,6 +21939,42 @@ esac
             ) -> Result<tonic::Response<ReleaseSessionLeaseResponse>, tonic::Status> {
                 Err(tonic::Status::unimplemented("unused"))
             }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
         }
 
         let valid_payload: Vec<u8> = (0..(CHUNK_SIZE_BYTES + 256 * 1024))
@@ -21581,6 +22189,42 @@ esac
                 _request: tonic::Request<ReleaseSessionLeaseRequest>,
             ) -> Result<tonic::Response<ReleaseSessionLeaseResponse>, tonic::Status> {
                 Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
             }
         }
 
@@ -21950,6 +22594,42 @@ esac
             ) -> Result<tonic::Response<ReleaseSessionLeaseResponse>, tonic::Status> {
                 Err(tonic::Status::unimplemented("unused"))
             }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
         }
 
         let big_len = CHUNK_SIZE_BYTES + 256 * 1024;
@@ -22303,6 +22983,42 @@ esac
                 _request: tonic::Request<ReleaseSessionLeaseRequest>,
             ) -> Result<tonic::Response<ReleaseSessionLeaseResponse>, tonic::Status> {
                 Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
             }
         }
 
@@ -23225,6 +23941,42 @@ esac
             {
                 Err(tonic::Status::unimplemented("unused"))
             }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
         }
 
         struct MockExec {
@@ -23924,6 +24676,42 @@ esac
             ) -> Result<tonic::Response<ReleaseSessionLeaseResponse>, tonic::Status> {
                 Ok(tonic::Response::new(ReleaseSessionLeaseResponse {}))
             }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
         }
 
         #[tonic::async_trait]
@@ -24403,6 +25191,42 @@ esac
                 _request: tonic::Request<ReleaseSessionLeaseRequest>,
             ) -> Result<tonic::Response<ReleaseSessionLeaseResponse>, tonic::Status> {
                 Ok(tonic::Response::new(ReleaseSessionLeaseResponse {}))
+            }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
             }
         }
 
@@ -25019,6 +25843,42 @@ esac
             ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status>
             {
                 Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
             }
         }
 

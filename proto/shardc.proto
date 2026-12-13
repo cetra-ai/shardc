@@ -161,6 +161,45 @@ message ReleaseSessionLeaseRequest {
 
 message ReleaseSessionLeaseResponse {}
 
+message PresignedBlobUrl {
+  string digest = 1;
+  string url = 2;
+  uint64 raw_size_bytes = 3;
+  uint64 expires_at_unix_secs = 4;
+}
+
+message GetPresignedDownloadUrlsRequest {
+  repeated string digests = 1;
+}
+
+message GetPresignedDownloadUrlsResponse {
+  repeated PresignedBlobUrl urls = 1;
+}
+
+message PresignedUploadItem {
+  string digest = 1;
+  uint64 raw_size_bytes = 2;
+}
+
+message RequestPresignedUploadUrlsRequest {
+  repeated PresignedUploadItem items = 1;
+}
+
+message RequestPresignedUploadUrlsResponse {
+  repeated PresignedBlobUrl upload_urls = 1;
+  repeated string already_present_digests = 2;
+  uint64 tier_threshold_bytes = 3;
+}
+
+message ConfirmPresignedUploadsRequest {
+  repeated PresignedUploadItem items = 1;
+}
+
+message ConfirmPresignedUploadsResponse {
+  repeated string confirmed_digests = 1;
+  repeated string missing_digests = 2;
+}
+
 service CasService {
   rpc FindMissingBlobs(FindMissingBlobsRequest) returns (FindMissingBlobsResponse);
   rpc UploadBlob(stream BlobChunk) returns (UploadBlobResponse);
@@ -170,6 +209,9 @@ service CasService {
   rpc BatchDownloadBlobs(BatchDownloadBlobsRequest) returns (stream BatchDownloadBlobEvent);
   rpc RenewSessionLease(RenewSessionLeaseRequest) returns (RenewSessionLeaseResponse);
   rpc ReleaseSessionLease(ReleaseSessionLeaseRequest) returns (ReleaseSessionLeaseResponse);
+  rpc GetPresignedDownloadUrls(GetPresignedDownloadUrlsRequest) returns (GetPresignedDownloadUrlsResponse);
+  rpc RequestPresignedUploadUrls(RequestPresignedUploadUrlsRequest) returns (RequestPresignedUploadUrlsResponse);
+  rpc ConfirmPresignedUploads(ConfirmPresignedUploadsRequest) returns (ConfirmPresignedUploadsResponse);
 }
 
 // --- Execution Service (Client -> Coordinator) ---

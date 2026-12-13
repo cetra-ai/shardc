@@ -232,6 +232,12 @@ fn run() -> anyhow::Result<i32> {
                     require_sandboxed_workers,
                     metrics_listen,
                     advertised_burst_cores,
+                    s3_bucket,
+                    s3_region,
+                    s3_endpoint_url,
+                    s3_prefix,
+                    s3_tier_threshold_bytes,
+                    s3_presign_ttl_secs,
                 } => {
                     if let Some(l) = listen {
                         config.coordinator.listen_addr = l;
@@ -275,6 +281,27 @@ fn run() -> anyhow::Result<i32> {
                     if let Some(cores) = advertised_burst_cores {
                         config.coordinator.advertised_burst_cores = cores;
                     }
+                    if let Some(bucket) = s3_bucket {
+                        config.coordinator.s3_bucket = Some(bucket);
+                    }
+                    if let Some(region) = s3_region {
+                        config.coordinator.s3_region = region;
+                    }
+                    if let Some(ep) = s3_endpoint_url {
+                        config.coordinator.s3_endpoint_url = Some(ep);
+                    }
+                    if let Some(prefix) = s3_prefix {
+                        config.coordinator.s3_prefix = prefix;
+                    }
+                    if let Some(threshold) = s3_tier_threshold_bytes {
+                        config.coordinator.s3_tier_threshold_bytes = threshold;
+                    }
+                    if let Some(ttl) = s3_presign_ttl_secs {
+                        config.coordinator.s3_presign_ttl_secs = ttl;
+                    }
+                    shardc::config::validate_and_normalize_coordinator_s3_config(
+                        &mut config.coordinator,
+                    )?;
                     anyhow::ensure!(
                         !(config.coordinator.multi_tenant
                             && config.coordinator.auth_token_file.is_some()),

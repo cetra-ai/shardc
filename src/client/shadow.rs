@@ -1853,6 +1853,42 @@ mod tests {
             ) -> Result<tonic::Response<ReleaseSessionLeaseResponse>, tonic::Status> {
                 Err(tonic::Status::unimplemented("unused"))
             }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented(
+                    "presigned S3 CAS RPC not implemented",
+                ))
+            }
         }
 
         #[derive(Clone)]
