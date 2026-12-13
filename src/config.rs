@@ -362,6 +362,11 @@ pub struct WorkerConfig {
     pub cgroup_cpu_mode: String,
     pub cgroup_root: Option<PathBuf>,
     pub discovery_cache_file: Option<PathBuf>,
+    /// Root directory for single-filesystem KVM artifacts (EROFS toolchain store, base snapshot,
+    /// scratch disks, jailer chroots). Defaults to `<data_dir>/worker/kvm`.
+    pub kvm_data_dir: Option<PathBuf>,
+    /// Optional explicit path to `mkfs.erofs` (defaults to `PATH` lookup).
+    pub mkfs_erofs_path: Option<PathBuf>,
     pub drain_timeout_secs: u64,
     pub imds_spot_monitor: bool,
 }
@@ -406,6 +411,8 @@ impl Default for WorkerConfig {
             cgroup_cpu_mode: CGROUP_CPU_MODE_AUTO.to_string(),
             cgroup_root: None,
             discovery_cache_file: None,
+            kvm_data_dir: None,
+            mkfs_erofs_path: None,
             drain_timeout_secs: DEFAULT_WORKER_DRAIN_TIMEOUT_SECS,
             imds_spot_monitor: false,
         }
@@ -954,6 +961,20 @@ impl Config {
                 Some(PathBuf::from(val))
             };
         }
+        if let Some(val) = env("SHARDC_WORKER_KVM_DATA_DIR") {
+            config.worker.kvm_data_dir = if val.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(val))
+            };
+        }
+        if let Some(val) = env("SHARDC_WORKER_MKFS_EROFS_PATH") {
+            config.worker.mkfs_erofs_path = if val.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(val))
+            };
+        }
         if let Some(val) = env("SHARDC_TLS_CA_CERT").filter(|s| !s.is_empty()) {
             let path = PathBuf::from(val);
             config.client.tls_ca_cert = Some(path.clone());
@@ -1064,6 +1085,22 @@ impl Config {
             .is_some_and(|p| p.as_os_str().is_empty())
         {
             config.worker.discovery_cache_file = None;
+        }
+        if config
+            .worker
+            .kvm_data_dir
+            .as_ref()
+            .is_some_and(|p| p.as_os_str().is_empty())
+        {
+            config.worker.kvm_data_dir = None;
+        }
+        if config
+            .worker
+            .mkfs_erofs_path
+            .as_ref()
+            .is_some_and(|p| p.as_os_str().is_empty())
+        {
+            config.worker.mkfs_erofs_path = None;
         }
         config.worker.auth_token_ssm_param = config
             .worker
@@ -1329,6 +1366,17 @@ impl Config {
             .discovery_cache_file
             .clone()
             .unwrap_or_else(|| self.resolved_data_dir().join("worker").join("discovery-cache.json"))
+    }
+
+    pub fn worker_kvm_data_dir(&self) -> PathBuf {
+        self.worker
+            .kvm_data_dir
+            .clone()
+            .unwrap_or_else(|| self.resolved_data_dir().join("worker").join("kvm"))
+    }
+
+    pub fn worker_erofs_toolchains_dir(&self) -> PathBuf {
+        self.worker_kvm_data_dir().join("toolchains")
     }
 
     pub fn client_dag_dir(&self) -> PathBuf {
@@ -4776,6 +4824,85 @@ async_c_cache_puts = false
                 .to_string()
                 .contains("auth_token_ssm_param cannot be combined"),
             "unexpected error: {conflict_env_err}"
+        );
+    }
+
+    #[test]
+    fn kvm_erofs_config_defaults_toml_and_env() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert!(default_cfg.worker.kvm_data_dir.is_none());
+        assert!(default_cfg.worker.mkfs_erofs_path.is_none());
+        let expected_kvm = default_cfg.resolved_data_dir().join("worker").join("kvm");
+        assert_eq!(default_cfg.worker_kvm_data_dir(), expected_kvm);
+        assert_eq!(
+            default_cfg.worker_erofs_toolchains_dir(),
+            expected_kvm.join("toolchains")
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("kvm_erofs.toml");
+        std::fs::write(
+            &cfg_path,
+            "[worker]\nkvm_data_dir = \"/var/lib/shardc-kvm\"\nmkfs_erofs_path = \"/usr/sbin/mkfs.erofs\"\n",
+        )
+        .unwrap();
+        let toml_cfg = Config::load_with_env(Some(&cfg_path), &|_| None).unwrap();
+        assert_eq!(
+            toml_cfg.worker.kvm_data_dir.as_deref(),
+            Some(Path::new("/var/lib/shardc-kvm"))
+        );
+        assert_eq!(
+            toml_cfg.worker.mkfs_erofs_path.as_deref(),
+            Some(Path::new("/usr/sbin/mkfs.erofs"))
+        );
+        assert_eq!(
+            toml_cfg.worker_kvm_data_dir(),
+            Path::new("/var/lib/shardc-kvm")
+        );
+        assert_eq!(
+            toml_cfg.worker_erofs_toolchains_dir(),
+            Path::new("/var/lib/shardc-kvm/toolchains")
+        );
+
+        let empty_toml = dir.path().join("empty_kvm_erofs.toml");
+        std::fs::write(
+            &empty_toml,
+            "[worker]\nkvm_data_dir = \"\"\nmkfs_erofs_path = \"\"\n",
+        )
+        .unwrap();
+        let empty_cfg = Config::load_with_env(Some(&empty_toml), &|_| None).unwrap();
+        assert!(empty_cfg.worker.kvm_data_dir.is_none());
+        assert!(empty_cfg.worker.mkfs_erofs_path.is_none());
+
+        // Empty SHARDC_WORKER_KVM_DATA_DIR & SHARDC_WORKER_MKFS_EROFS_PATH clear TOML values -> None.
+        let cleared_cfg = Config::load_with_env(Some(&cfg_path), &|k| match k {
+            "SHARDC_WORKER_KVM_DATA_DIR" | "SHARDC_WORKER_MKFS_EROFS_PATH" => {
+                Some("".to_string())
+            }
+            _ => None,
+        })
+        .unwrap();
+        assert!(cleared_cfg.worker.kvm_data_dir.is_none());
+        assert!(cleared_cfg.worker.mkfs_erofs_path.is_none());
+
+        let env_cfg = Config::load_with_env(Some(&cfg_path), &|k| match k {
+            "SHARDC_WORKER_KVM_DATA_DIR" => Some("/nvme/shardc-kvm".to_string()),
+            "SHARDC_WORKER_MKFS_EROFS_PATH" => Some("/opt/erofs/bin/mkfs.erofs".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            env_cfg.worker.kvm_data_dir.as_deref(),
+            Some(Path::new("/nvme/shardc-kvm"))
+        );
+        assert_eq!(
+            env_cfg.worker.mkfs_erofs_path.as_deref(),
+            Some(Path::new("/opt/erofs/bin/mkfs.erofs"))
+        );
+        assert_eq!(env_cfg.worker_kvm_data_dir(), Path::new("/nvme/shardc-kvm"));
+        assert_eq!(
+            env_cfg.worker_erofs_toolchains_dir(),
+            Path::new("/nvme/shardc-kvm/toolchains")
         );
     }
 }

@@ -135,6 +135,12 @@ pub enum Command {
         discovery_cache_file: Option<PathBuf>,
         #[arg(long)]
         warm_discovery_cache: bool,
+        #[arg(long)]
+        kvm_data_dir: Option<PathBuf>,
+        #[arg(long)]
+        mkfs_erofs_path: Option<PathBuf>,
+        #[arg(long)]
+        prepack_erofs_toolchains: bool,
     },
     #[command(disable_help_flag = true, disable_version_flag = true)]
     Wrap {
@@ -825,6 +831,9 @@ mod tests {
                     imds_spot_monitor,
                     discovery_cache_file,
                     warm_discovery_cache,
+                    kvm_data_dir,
+                    mkfs_erofs_path,
+                    prepack_erofs_toolchains,
                 } => {
                     assert_eq!(coordinator.as_deref(), Some("http://10.0.0.1:9876"));
                     assert!(data_dir.is_none());
@@ -849,6 +858,9 @@ mod tests {
                     assert!(!imds_spot_monitor);
                     assert!(discovery_cache_file.is_none());
                     assert!(!warm_discovery_cache);
+                    assert!(kvm_data_dir.is_none());
+                    assert!(mkfs_erofs_path.is_none());
+                    assert!(!prepack_erofs_toolchains);
                 }
                 other => panic!("expected Worker, got {other:?}"),
             },
@@ -2502,6 +2514,39 @@ mod tests {
                         auth_token_ssm_param.as_deref(),
                         Some("/shardc/prod/worker-token")
                     );
+                }
+                other => panic!("expected Command::Worker, got {other:?}"),
+            },
+            other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_kvm_erofs_worker_flags() {
+        let inv = parse_invocation(
+            &args(&[
+                "shardc",
+                "worker",
+                "--kvm-data-dir",
+                "/var/lib/shardc-kvm",
+                "--mkfs-erofs-path",
+                "/usr/sbin/mkfs.erofs",
+                "--prepack-erofs-toolchains",
+            ]),
+            false,
+        )
+        .unwrap();
+        match inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Worker {
+                    kvm_data_dir,
+                    mkfs_erofs_path,
+                    prepack_erofs_toolchains,
+                    ..
+                } => {
+                    assert_eq!(kvm_data_dir, Some(PathBuf::from("/var/lib/shardc-kvm")));
+                    assert_eq!(mkfs_erofs_path, Some(PathBuf::from("/usr/sbin/mkfs.erofs")));
+                    assert!(prepack_erofs_toolchains);
                 }
                 other => panic!("expected Command::Worker, got {other:?}"),
             },
