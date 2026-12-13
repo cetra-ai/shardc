@@ -799,6 +799,8 @@ pub enum DaemonResponse {
         #[serde(default)]
         has_manifest_dir_mount_worker: bool,
         #[serde(default)]
+        has_out_dir_mount_worker: bool,
+        #[serde(default)]
         has_workspace_layout_worker: bool,
         #[serde(default)]
         has_clippy_worker: bool,
@@ -1188,6 +1190,7 @@ pub struct ClusterCapabilities {
     pub has_darwin_dsymutil_worker: bool,
     pub min_native_linking_glibc: Option<(u32, u32)>,
     pub has_manifest_dir_mount_worker: bool,
+    pub has_out_dir_mount_worker: bool,
     pub has_workspace_layout_worker: bool,
     pub has_clippy_worker: bool,
     pub has_rustdoc_worker: bool,
@@ -1227,6 +1230,10 @@ impl ClusterCapabilities {
             .workers
             .iter()
             .any(|w| w.supports_manifest_dir_mount);
+        let has_out_dir_mount_worker = status
+            .workers
+            .iter()
+            .any(|w| w.supports_out_dir_mount);
         let has_workspace_layout_worker = status
             .workers
             .iter()
@@ -1250,6 +1257,7 @@ impl ClusterCapabilities {
             has_darwin_dsymutil_worker,
             min_native_linking_glibc,
             has_manifest_dir_mount_worker,
+            has_out_dir_mount_worker,
             has_workspace_layout_worker,
             has_clippy_worker,
             has_rustdoc_worker,
@@ -1342,6 +1350,8 @@ impl ClusterHostSnapshot {
         let requires_tree_bundles = crate::action_key::request_has_tree_bundles(req);
         let requires_manifest_dir_mount =
             crate::action_key::requested_manifest_dir_mount(req).is_some();
+        let requires_out_dir_mount =
+            crate::action_key::requested_out_dir_mount(req).is_some();
         let requires_workspace_layout =
             crate::action_key::canonical_ws_rel_dir(req).is_some();
         let require_cranelift = crate::action_key::request_requires_cranelift(req);
@@ -1365,6 +1375,9 @@ impl ClusterHostSnapshot {
                     return false;
                 }
                 if requires_manifest_dir_mount && !w.supports_manifest_dir_mount {
+                    return false;
+                }
+                if requires_out_dir_mount && !w.supports_out_dir_mount {
                     return false;
                 }
                 if requires_workspace_layout && !w.supports_workspace_layout {
@@ -5123,6 +5136,7 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                     has_darwin_dsymutil_worker: caps.has_darwin_dsymutil_worker,
                     min_native_linking_glibc: caps.min_native_linking_glibc,
                     has_manifest_dir_mount_worker: caps.has_manifest_dir_mount_worker,
+                    has_out_dir_mount_worker: caps.has_out_dir_mount_worker,
                     has_workspace_layout_worker: caps.has_workspace_layout_worker,
                     has_clippy_worker: caps.has_clippy_worker,
                     has_rustdoc_worker: caps.has_rustdoc_worker,
@@ -7940,6 +7954,7 @@ async fn execute_remote_pipeline(
                     let retry_without_tree_bundles = has_tree_bundles
                         && req.link_mode == crate::proto::LinkMode::None as i32
                         && crate::action_key::requested_manifest_dir_mount(&req).is_none()
+                        && crate::action_key::requested_out_dir_mount(&req).is_none()
                         && crate::action_key::canonical_ws_rel_dir(&req).is_none()
                         && reason.to_ascii_lowercase().contains("no eligible");
                     return RemotePipelineOutcome::Fallback {
@@ -11849,6 +11864,7 @@ impl DaemonClient {
                 has_darwin_dsymutil_worker,
                 min_native_linking_glibc,
                 has_manifest_dir_mount_worker,
+                has_out_dir_mount_worker,
                 has_workspace_layout_worker,
                 has_clippy_worker,
                 has_rustdoc_worker,
@@ -11866,6 +11882,7 @@ impl DaemonClient {
                     has_darwin_dsymutil_worker,
                     min_native_linking_glibc,
                     has_manifest_dir_mount_worker,
+                    has_out_dir_mount_worker,
                     has_workspace_layout_worker,
                     has_clippy_worker,
                     has_rustdoc_worker,
@@ -13838,6 +13855,7 @@ esac
                 supports_tree_bundles: false,
                 supports_native_linking: false,
                 supports_manifest_dir_mount: false,
+            supports_out_dir_mount: false,
                 supports_workspace_layout: false,
                 clang: None,
                 supports_darwin_dsymutil: false,
@@ -13877,6 +13895,7 @@ esac
             supports_tree_bundles: false,
             supports_native_linking: false,
             supports_manifest_dir_mount: false,
+            supports_out_dir_mount: false,
             supports_workspace_layout: false,
             clang: None,
             supports_darwin_dsymutil: false,
@@ -13971,6 +13990,7 @@ esac
                     supports_tree_bundles: false,
                     supports_native_linking: false,
                     supports_manifest_dir_mount: false,
+            supports_out_dir_mount: false,
                     supports_workspace_layout: false,
                     clang: None,
                     supports_darwin_dsymutil: false,
@@ -13994,6 +14014,7 @@ esac
                     supports_tree_bundles: false,
                     supports_native_linking: false,
                     supports_manifest_dir_mount: false,
+            supports_out_dir_mount: false,
                     supports_workspace_layout: false,
                     clang: None,
                     supports_darwin_dsymutil: false,
@@ -14115,6 +14136,7 @@ esac
             supports_tree_bundles: false,
             supports_native_linking: false,
             supports_manifest_dir_mount: false,
+            supports_out_dir_mount: false,
             supports_workspace_layout: false,
             clang: None,
             supports_darwin_dsymutil: false,
@@ -16483,6 +16505,7 @@ esac
                         supports_tree_bundles: self.supports_tree_bundles.load(Ordering::Acquire),
                         supports_native_linking: false,
                         supports_manifest_dir_mount: false,
+            supports_out_dir_mount: false,
                         supports_workspace_layout: false,
                         clang: None,
                         supports_darwin_dsymutil: false,
@@ -16614,6 +16637,7 @@ esac
                 has_darwin_dsymutil_worker: false,
                 min_native_linking_glibc: None,
                 has_manifest_dir_mount_worker: false,
+                has_out_dir_mount_worker: false,
                 has_workspace_layout_worker: false,
                 has_clippy_worker: false,
                 has_rustdoc_worker: false,
@@ -16642,6 +16666,7 @@ esac
                 has_darwin_dsymutil_worker: false,
                 min_native_linking_glibc: None,
                 has_manifest_dir_mount_worker: false,
+                has_out_dir_mount_worker: false,
                 has_workspace_layout_worker: false,
                 has_clippy_worker: false,
                 has_rustdoc_worker: false,
@@ -19082,6 +19107,7 @@ esac
                             .supports_native_linking
                             .load(Ordering::Acquire),
                         supports_manifest_dir_mount: false,
+            supports_out_dir_mount: false,
                         supports_workspace_layout: false,
                         clang: None,
                         supports_darwin_dsymutil: false,
@@ -19564,6 +19590,7 @@ esac
                 supports_tree_bundles: false,
                 supports_native_linking: false,
                 supports_manifest_dir_mount: false,
+            supports_out_dir_mount: false,
                 supports_workspace_layout: false,
                 clang: None,
                 supports_darwin_dsymutil: false,
@@ -19592,6 +19619,7 @@ esac
                 has_darwin_dsymutil_worker: false,
                 min_native_linking_glibc: None,
                 has_manifest_dir_mount_worker: false,
+                has_out_dir_mount_worker: false,
                 has_workspace_layout_worker: false,
                 has_clippy_worker: false,
                 has_rustdoc_worker: false,
@@ -19618,6 +19646,7 @@ esac
                     supports_tree_bundles: false,
                     supports_native_linking: false,
                     supports_manifest_dir_mount: false,
+            supports_out_dir_mount: false,
                     supports_workspace_layout: false,
                     clang: None,
                     supports_darwin_dsymutil: false,
@@ -19641,6 +19670,7 @@ esac
                     supports_tree_bundles: true,
                     supports_native_linking: true,
                     supports_manifest_dir_mount: false,
+            supports_out_dir_mount: false,
                     supports_workspace_layout: false,
                     clang: None,
                     supports_darwin_dsymutil: false,
@@ -19664,6 +19694,7 @@ esac
                     supports_tree_bundles: true,
                     supports_native_linking: true,
                     supports_manifest_dir_mount: false,
+            supports_out_dir_mount: false,
                     supports_workspace_layout: false,
                     clang: None,
                     supports_darwin_dsymutil: false,
@@ -19693,6 +19724,7 @@ esac
                 has_darwin_dsymutil_worker: false,
                 min_native_linking_glibc: Some((2, 35)),
                 has_manifest_dir_mount_worker: false,
+                has_out_dir_mount_worker: false,
                 has_workspace_layout_worker: false,
                 has_clippy_worker: false,
                 has_rustdoc_worker: false,
@@ -19824,6 +19856,7 @@ esac
                 has_darwin_dsymutil_worker: false,
                 min_native_linking_glibc: Some((2, 35)),
                 has_manifest_dir_mount_worker: false,
+                has_out_dir_mount_worker: false,
                 has_workspace_layout_worker: false,
                 has_clippy_worker: false,
                 has_rustdoc_worker: false,
@@ -19849,6 +19882,7 @@ esac
                 has_darwin_dsymutil_worker: false,
                 min_native_linking_glibc: None,
                 has_manifest_dir_mount_worker: false,
+                has_out_dir_mount_worker: false,
                 has_workspace_layout_worker: false,
                 has_clippy_worker: false,
                 has_rustdoc_worker: false,
@@ -19896,6 +19930,7 @@ esac
             supports_tree_bundles: true,
             supports_native_linking: true,
             supports_manifest_dir_mount: false,
+            supports_out_dir_mount: false,
             supports_workspace_layout: false,
             clang: None,
             supports_darwin_dsymutil: false,
@@ -20020,6 +20055,7 @@ esac
                 supports_tree_bundles: true,
                 supports_native_linking: true,
                 supports_manifest_dir_mount: false,
+            supports_out_dir_mount: false,
                 supports_workspace_layout: false,
                 clang: None,
                 supports_darwin_dsymutil: false,
@@ -21703,6 +21739,7 @@ esac
                         supports_tree_bundles: true,
                         supports_native_linking: true,
                         supports_manifest_dir_mount: false,
+            supports_out_dir_mount: false,
                         supports_workspace_layout: false,
                         clang: None,
                         supports_darwin_dsymutil: false,
@@ -21975,6 +22012,7 @@ esac
                         supports_tree_bundles: true,
                         supports_native_linking: true,
                         supports_manifest_dir_mount: false,
+            supports_out_dir_mount: false,
                         supports_workspace_layout: false,
                         clang: None,
                         supports_darwin_dsymutil: false,
@@ -22264,6 +22302,7 @@ esac
                     supports_tree_bundles: true,
                     supports_native_linking: true,
                     supports_manifest_dir_mount: false,
+            supports_out_dir_mount: false,
                     supports_workspace_layout: false,
                     clang: None,
                     supports_darwin_dsymutil: false,
@@ -28354,6 +28393,7 @@ esac
             supports_tree_bundles: true,
             supports_native_linking: false,
             supports_manifest_dir_mount,
+            supports_out_dir_mount: false,
             supports_workspace_layout: false,
             clang: None,
             supports_darwin_dsymutil: false,
@@ -28405,6 +28445,93 @@ esac
     }
 
     #[test]
+    fn cluster_capabilities_and_best_speed_respect_supports_out_dir_mount() {
+        use crate::proto::{EnvVar, ToolchainInfo, WorkerSummary};
+
+        let base_req = make_client_test_request("1.101.0-nightly", false);
+        let tc = ToolchainInfo {
+            rustc_release: base_req.rustc_release.clone(),
+            commit_hash: base_req.rustc_commit_hash.clone(),
+            commit_date: base_req.rustc_commit_date.clone(),
+            host_triple: base_req.host_triple.clone(),
+            llvm_version: base_req.llvm_version.clone(),
+            target_triples: vec![base_req.target_triple.clone()],
+            cgu_sharding_supported: false,
+            supports_sysroot_lld_linking: false,
+            bitcode_sharding_supported: false,
+            llvm_targets: Vec::new(),
+            parallel_frontend_supported: false,
+            cranelift_supported: false,
+            supports_darwin_lld_linking: false,
+            clippy_supported: false,
+            rustdoc_supported: false,
+        };
+        let make_worker = |id: &str, speed: f64, supports_out_dir_mount: bool| WorkerSummary {
+            worker_id: id.to_string(),
+            cpu_cores: 8,
+            max_concurrent_jobs: 8,
+            active_jobs: 0,
+            toolchains: vec![tc.clone()],
+            glibc_version: None,
+            speed_score: speed,
+            auto_install_toolchains: false,
+            last_heartbeat_ms_ago: 0,
+            rtt_ms: 1.0,
+            supports_tree_bundles: true,
+            supports_native_linking: false,
+            supports_manifest_dir_mount: false,
+            supports_out_dir_mount,
+            supports_workspace_layout: false,
+            clang: None,
+            supports_darwin_dsymutil: false,
+            supports_darwin_llvm_ar: false,
+            sandbox_mode: String::new(),
+        };
+
+        let no_mount_status = ClusterStatus {
+            workers: vec![make_worker("w-fast-no-out-mount", 12.0, false)],
+            ..Default::default()
+        };
+        assert!(!ClusterCapabilities::from_status(&no_mount_status).has_out_dir_mount_worker);
+
+        let mixed_status = ClusterStatus {
+            workers: vec![
+                make_worker("w-fast-no-out-mount", 12.0, false),
+                make_worker("w-slow-out-mount", 2.5, true),
+            ],
+            ..Default::default()
+        };
+        assert!(ClusterCapabilities::from_status(&mixed_status).has_out_dir_mount_worker);
+
+        let snap_no_mount = ClusterHostSnapshot::from_status(&no_mount_status);
+        let snap_mixed = ClusterHostSnapshot::from_status(&mixed_status);
+
+        let mut canonical_req = base_req.clone();
+        canonical_req.normalized_env = vec![EnvVar {
+            key: "OUT_DIR".to_string(),
+            value: "/__shardc__/out".to_string(),
+        }];
+        assert_eq!(
+            snap_mixed.best_eligible_worker_speed(&canonical_req, None, false),
+            Some(12.0)
+        );
+
+        let mut real_req = base_req;
+        real_req.normalized_env = vec![EnvVar {
+            key: "OUT_DIR".to_string(),
+            value: "/scratch/target/debug/build/foo/out".to_string(),
+        }];
+        assert_eq!(
+            snap_no_mount.best_eligible_worker_speed(&real_req, None, false),
+            None
+        );
+        assert_eq!(
+            snap_mixed.best_eligible_worker_speed(&real_req, None, false),
+            Some(2.5)
+        );
+    }
+
+    #[test]
     fn cluster_capabilities_and_best_speed_respect_supports_workspace_layout() {
         use crate::proto::{EnvVar, ToolchainInfo, WorkerSummary};
 
@@ -28440,6 +28567,7 @@ esac
             supports_tree_bundles: true,
             supports_native_linking: false,
             supports_manifest_dir_mount: false,
+            supports_out_dir_mount: false,
             supports_workspace_layout,
             clang: None,
             supports_darwin_dsymutil: false,
@@ -28539,6 +28667,7 @@ esac
                     supports_tree_bundles: tree_bundles,
                     supports_native_linking: false,
                     supports_manifest_dir_mount: false,
+            supports_out_dir_mount: false,
                     supports_workspace_layout: false,
                     clang: None,
                     supports_darwin_dsymutil: false,
@@ -28987,6 +29116,7 @@ esac
                     supports_tree_bundles: true,
                     supports_native_linking: true,
                     supports_manifest_dir_mount: false,
+            supports_out_dir_mount: false,
                     supports_workspace_layout: false,
                     clang: None,
                     supports_darwin_dsymutil: false,

@@ -359,6 +359,26 @@ pub fn requested_manifest_dir_mount(req: &ExecuteRequest) -> Option<&str> {
     requested_manifest_dir_mount_from_env(&req.normalized_env)
 }
 
+/// Returns `true` when `value` equals `<CANONICAL_PREFIX>/out` without embedding
+/// the contiguous literal in `libshardc`'s `.rodata`.
+pub fn is_canonical_out_dir(value: &str) -> bool {
+    value.strip_prefix(crate::proto::CANONICAL_PREFIX) == Some("/out")
+}
+
+/// Returns the requested real `OUT_DIR` bind-mount path when `normalized_env`
+/// specifies a non-empty `OUT_DIR` other than `<CANONICAL_PREFIX>/out`.
+pub fn requested_out_dir_mount_from_env(env: &[crate::proto::EnvVar]) -> Option<&str> {
+    env.iter()
+        .find(|e| e.key == "OUT_DIR")
+        .map(|e| e.value.as_str())
+        .filter(|v| !v.is_empty() && !is_canonical_out_dir(v))
+}
+
+/// Convenience wrapper over `ExecuteRequest.normalized_env`.
+pub fn requested_out_dir_mount(req: &ExecuteRequest) -> Option<&str> {
+    requested_out_dir_mount_from_env(&req.normalized_env)
+}
+
 /// Returns `true` when any manifest entry is a `TreeBundle` archive.
 pub fn request_has_tree_bundles(req: &ExecuteRequest) -> bool {
     req.input_manifest
@@ -3214,5 +3234,40 @@ mod tests {
                 "expected rustdoc_supports_merge_doctests({accepted:?}) == true"
             );
         }
+    }
+
+    #[test]
+    fn requested_out_dir_mount_matrix() {
+        use crate::proto::EnvVar;
+
+        assert!(!is_canonical_out_dir(""));
+        assert!(is_canonical_out_dir("/__shardc__/out"));
+        assert!(!is_canonical_out_dir("/__shardc__/out/sub"));
+        assert!(!is_canonical_out_dir("/Users/dev/proj/target/debug/build/foo/out"));
+
+        let empty_req = ExecuteRequest::default();
+        assert_eq!(requested_out_dir_mount(&empty_req), None);
+
+        let empty_val = vec![EnvVar {
+            key: "OUT_DIR".to_string(),
+            value: String::new(),
+        }];
+        assert_eq!(requested_out_dir_mount_from_env(&empty_val), None);
+
+        let canonical_val = vec![EnvVar {
+            key: "OUT_DIR".to_string(),
+            value: "/__shardc__/out".to_string(),
+        }];
+        assert_eq!(requested_out_dir_mount_from_env(&canonical_val), None);
+
+        let real_path = "/Users/dev/proj/target/debug/build/foo/out";
+        let real_req = ExecuteRequest {
+            normalized_env: vec![EnvVar {
+                key: "OUT_DIR".to_string(),
+                value: real_path.to_string(),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(requested_out_dir_mount(&real_req), Some(real_path));
     }
 }

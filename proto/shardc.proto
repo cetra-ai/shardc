@@ -259,6 +259,7 @@ message WorkerSummary {
   bool supports_darwin_dsymutil = 16;
   bool supports_darwin_llvm_ar = 17;
   string sandbox_mode = 18;
+  bool supports_out_dir_mount = 19;
 }
 
 message ClusterStatus {
@@ -517,6 +518,7 @@ message WorkerRegister {
   optional ClangToolchainInfo clang = 17;
   bool supports_darwin_dsymutil = 18;
   bool supports_darwin_llvm_ar = 19;
+  bool supports_out_dir_mount = 20;
 }
 
 message WorkerHeartbeat {

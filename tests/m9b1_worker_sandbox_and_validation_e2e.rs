@@ -805,6 +805,7 @@ async fn connect_mock_worker(
             tenant_pool: tenant_pool.to_string(),
             sandbox_mode: sandbox_mode.to_string(),
             supports_manifest_dir_mount: false,
+            supports_out_dir_mount: false,
             supports_workspace_layout: false,
             clang: None,
             supports_darwin_dsymutil: false,

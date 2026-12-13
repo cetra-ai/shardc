@@ -13,7 +13,7 @@ use crate::action_cache::{ActionCache, LEGACY_NAMESPACE, PUBLIC_NAMESPACE};
 use crate::action_key::{
     canonical_ws_rel_dir, request_has_tree_bundles, request_needs_glibc,
     request_requires_clippy, request_requires_cranelift, request_requires_host_abi,
-    request_requires_rustdoc, requested_manifest_dir_mount,
+    request_requires_rustdoc, requested_manifest_dir_mount, requested_out_dir_mount,
 };
 use crate::cas::{CasBlobKey, CasError, CasKeyMode, CasStore, HotChunkCache, PinGuard};
 use crate::config::{
@@ -636,6 +636,7 @@ struct WorkerSessionEntry {
     supports_tree_bundles: bool,
     supports_native_linking: bool,
     supports_manifest_dir_mount: bool,
+    supports_out_dir_mount: bool,
     supports_workspace_layout: bool,
     supports_conditional_overlapped_upload: bool,
     supports_darwin_dsymutil: bool,
@@ -891,6 +892,7 @@ struct RustWaiterSpec {
     requires_host_abi: bool,
     requires_tree_bundles: bool,
     requires_manifest_dir_mount: bool,
+    requires_out_dir_mount: bool,
     requires_workspace_layout: bool,
     require_cranelift: bool,
     require_darwin_dsymutil: bool,
@@ -1786,6 +1788,7 @@ impl CoordinatorState {
         let requires_host_abi = request_requires_host_abi(req);
         let requires_tree_bundles = request_has_tree_bundles(req);
         let requires_manifest_dir_mount = requested_manifest_dir_mount(req).is_some();
+        let requires_out_dir_mount = requested_out_dir_mount(req).is_some();
         let requires_workspace_layout = canonical_ws_rel_dir(req).is_some();
         let require_cranelift = request_requires_cranelift(req);
         let require_darwin_dsymutil = crate::action_key::request_requires_darwin_dsymutil(req);
@@ -1807,6 +1810,7 @@ impl CoordinatorState {
             requires_host_abi,
             requires_tree_bundles,
             requires_manifest_dir_mount,
+            requires_out_dir_mount,
             requires_workspace_layout,
             require_cranelift,
             require_darwin_dsymutil,
@@ -1914,6 +1918,8 @@ impl CoordinatorState {
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
         let supports_manifest_dir_mount =
             reg.supports_manifest_dir_mount && is_sandboxed_mode(&sandbox_mode);
+        let supports_out_dir_mount =
+            reg.supports_out_dir_mount && is_sandboxed_mode(&sandbox_mode);
 
         let (owner_token_id, tenant_pool) = match principal {
             AuthPrincipal::Legacy => {
@@ -2022,6 +2028,7 @@ impl CoordinatorState {
                 supports_tree_bundles: reg.supports_tree_bundles,
                 supports_native_linking: reg.supports_native_linking,
                 supports_manifest_dir_mount,
+                supports_out_dir_mount,
                 supports_workspace_layout: reg.supports_workspace_layout,
                 supports_conditional_overlapped_upload: reg.supports_conditional_overlapped_upload,
                 supports_darwin_dsymutil: reg.supports_darwin_dsymutil,
@@ -2583,6 +2590,7 @@ impl CoordinatorState {
         let requires_host_abi = request_requires_host_abi(req);
         let requires_tree_bundles = request_has_tree_bundles(req);
         let requires_manifest_dir_mount = requested_manifest_dir_mount(req).is_some();
+        let requires_out_dir_mount = requested_out_dir_mount(req).is_some();
         let requires_workspace_layout = canonical_ws_rel_dir(req).is_some();
         let require_cranelift = request_requires_cranelift(req);
         let require_clippy = request_requires_clippy(req);
@@ -2642,6 +2650,9 @@ impl CoordinatorState {
                         continue;
                     }
                     if requires_manifest_dir_mount && !w.supports_manifest_dir_mount {
+                        continue;
+                    }
+                    if requires_out_dir_mount && !w.supports_out_dir_mount {
                         continue;
                     }
                     if requires_workspace_layout && !w.supports_workspace_layout {
@@ -3473,6 +3484,7 @@ impl CoordinatorState {
         let requires_host_abi = request_requires_host_abi(req);
         let requires_tree_bundles = request_has_tree_bundles(req);
         let requires_manifest_dir_mount = requested_manifest_dir_mount(req).is_some();
+        let requires_out_dir_mount = requested_out_dir_mount(req).is_some();
         let requires_workspace_layout = canonical_ws_rel_dir(req).is_some();
         let require_cranelift = request_requires_cranelift(req);
         let require_darwin_dsymutil = crate::action_key::request_requires_darwin_dsymutil(req);
@@ -3515,6 +3527,7 @@ impl CoordinatorState {
                         requires_host_abi,
                         requires_tree_bundles,
                         requires_manifest_dir_mount,
+                        requires_out_dir_mount,
                         requires_workspace_layout,
                         false,
                         require_cranelift,
@@ -4127,6 +4140,7 @@ impl CoordinatorState {
                     supports_tree_bundles: w.supports_tree_bundles,
                     supports_native_linking: w.supports_native_linking,
                     supports_manifest_dir_mount: w.supports_manifest_dir_mount,
+                    supports_out_dir_mount: w.supports_out_dir_mount,
                     supports_workspace_layout: w.supports_workspace_layout,
                     clang: w.clang.clone(),
                     supports_darwin_dsymutil: w.supports_darwin_dsymutil,
@@ -4296,6 +4310,7 @@ impl CoordinatorState {
                     bool,
                     bool,
                     bool,
+                    bool,
                     Option<CanonicalClangKey>,
                 );
 
@@ -4322,6 +4337,7 @@ impl CoordinatorState {
                             w.supports_tree_bundles,
                             w.supports_native_linking,
                             w.supports_manifest_dir_mount,
+                            w.supports_out_dir_mount,
                             w.supports_workspace_layout,
                             w.supports_darwin_dsymutil,
                             w.supports_darwin_llvm_ar,
@@ -4352,6 +4368,7 @@ impl CoordinatorState {
                             supports_tree_bundles,
                             supports_native_linking,
                             supports_manifest_dir_mount,
+                            supports_out_dir_mount,
                             supports_workspace_layout,
                             supports_darwin_dsymutil,
                             supports_darwin_llvm_ar,
@@ -4383,6 +4400,7 @@ impl CoordinatorState {
                         supports_tree_bundles,
                         supports_native_linking,
                         supports_manifest_dir_mount,
+                        supports_out_dir_mount,
                         supports_workspace_layout,
                         clang: clang_key.as_ref().map(CanonicalClangKey::to_proto),
                         supports_darwin_dsymutil,
@@ -6124,6 +6142,7 @@ fn worker_matches_spec(
     requires_host_abi: bool,
     requires_tree_bundles: bool,
     requires_manifest_dir_mount: bool,
+    requires_out_dir_mount: bool,
     requires_workspace_layout: bool,
     require_cgu_sharding: bool,
     require_cranelift: bool,
@@ -6140,6 +6159,9 @@ fn worker_matches_spec(
         return false;
     }
     if requires_manifest_dir_mount && !worker.supports_manifest_dir_mount {
+        return false;
+    }
+    if requires_out_dir_mount && !worker.supports_out_dir_mount {
         return false;
     }
     if requires_workspace_layout && !worker.supports_workspace_layout {
@@ -6290,6 +6312,7 @@ fn matches_requirements(
 ) -> bool {
     let effective_min_glibc = req.min_worker_glibc.as_ref().or(req.client_glibc.as_ref());
     let requires_manifest_dir_mount = requested_manifest_dir_mount(req).is_some();
+    let requires_out_dir_mount = requested_out_dir_mount(req).is_some();
     let requires_workspace_layout = canonical_ws_rel_dir(req).is_some();
     let require_darwin_dsymutil = crate::action_key::request_requires_darwin_dsymutil(req);
     let require_clippy = request_requires_clippy(req);
@@ -6308,6 +6331,7 @@ fn matches_requirements(
         requires_host_abi,
         requires_tree_bundles,
         requires_manifest_dir_mount,
+        requires_out_dir_mount,
         requires_workspace_layout,
         require_cgu_sharding,
         require_cranelift,
@@ -6384,6 +6408,7 @@ fn waiter_matches_worker(waiter: &QueuedWaiter, worker: &WorkerSessionEntry) -> 
             spec.requires_host_abi,
             spec.requires_tree_bundles,
             spec.requires_manifest_dir_mount,
+            spec.requires_out_dir_mount,
             spec.requires_workspace_layout,
             false,
             spec.require_cranelift,
@@ -8585,6 +8610,7 @@ mod tests {
                 supports_tree_bundles: false,
                 supports_native_linking: false,
                 supports_manifest_dir_mount: false,
+                supports_out_dir_mount: false,
                 supports_workspace_layout: false,
                 cas_advertise_url: None,
                 direct_fetch_hmac_secret: None,
@@ -8888,6 +8914,7 @@ mod tests {
                 clang: None,
                 supports_darwin_dsymutil: false,
                 supports_darwin_llvm_ar: false,
+                supports_out_dir_mount: false,
             }
         };
 
@@ -10607,6 +10634,7 @@ mod tests {
                 clang: None,
                 supports_darwin_dsymutil: false,
                 supports_darwin_llvm_ar: false,
+                supports_out_dir_mount: false,
             }
         };
 
@@ -10891,6 +10919,126 @@ mod tests {
             .collect();
         assert!(flags.contains(&true));
         assert!(flags.contains(&false));
+    }
+
+    #[tokio::test]
+    async fn register_worker_clamps_supports_out_dir_mount_to_sandboxed_and_preserves_grouping_and_scheduling() {
+        use crate::config::SANDBOX_MODE_KVM_MICROVM;
+        use crate::coordinator::auth::TenantQuotas;
+        use crate::proto::EnvVar;
+
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                require_sandboxed_workers: Some(false),
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+
+        let worker_token = AuthPrincipal::Worker {
+            token_id: "tok_w".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            worker_id_prefix: None,
+        };
+        let tenant = AuthPrincipal::Tenant {
+            tenant_id: "acme".to_string(),
+            token_id: "tok_acme".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            quotas: TenantQuotas {
+                fair_share_weight: 1,
+                max_concurrent_jobs: 16,
+                max_private_cas_bytes: 1024,
+                max_session_pin_bytes: 512,
+                max_active_compile_ms: None,
+                trial_expires_at_unix_secs: None,
+            },
+            suspended: false,
+        };
+        let access = state.dispatch_access_for_principal(&tenant);
+
+        let reg_worker = |id: &str, sandbox_mode: &str, supports_out_dir_mount: bool, speed: f64| {
+            let (tx, _rx) = mpsc::channel(8);
+            let (sd_tx, _sd_rx) = oneshot::channel();
+            let sid = state.alloc_session_id();
+            state
+                .register_worker_for_principal(
+                    &worker_token,
+                    sid,
+                    WorkerRegister {
+                        worker_id: id.to_string(),
+                        cpu_cores: 4,
+                        max_concurrent_jobs: 1,
+                        toolchains: vec![sharding_toolchain(false)],
+                        auto_install_toolchains: true,
+                        speed_score: speed,
+                        tenant_pool: "default".to_string(),
+                        sandbox_mode: sandbox_mode.to_string(),
+                        supports_out_dir_mount,
+                        ..Default::default()
+                    },
+                    tx,
+                    sd_tx,
+                )
+                .unwrap();
+            sid
+        };
+
+        // Non-sandboxed worker must clamp supports_out_dir_mount to false.
+        let _sid_none = reg_worker("w-none", crate::config::SANDBOX_MODE_NONE, true, 100.0);
+        // Fast linux-ns worker without supports_out_dir_mount.
+        let _sid_ns_no = reg_worker("w-ns-no", SANDBOX_MODE_LINUX_NS, false, 50.0);
+        // kvm-microvm worker preserves supports_out_dir_mount=true.
+        let sid_kvm = reg_worker("w-kvm-yes", SANDBOX_MODE_KVM_MICROVM, true, 10.0);
+
+        let admin_st = state.cluster_status(None).unwrap();
+        assert!(!admin_st.workers.iter().find(|w| w.worker_id == "w-none").unwrap().supports_out_dir_mount);
+        assert!(!admin_st.workers.iter().find(|w| w.worker_id == "w-ns-no").unwrap().supports_out_dir_mount);
+        assert!(admin_st.workers.iter().find(|w| w.worker_id == "w-kvm-yes").unwrap().supports_out_dir_mount);
+
+        // Tenant grouped status must NOT merge workers differing only by supports_out_dir_mount.
+        let tenant_st = state.cluster_status_for_principal(&tenant, None).unwrap();
+        assert_eq!(tenant_st.workers.len(), 2);
+        let flags: Vec<bool> = tenant_st.workers.iter().map(|w| w.supports_out_dir_mount).collect();
+        assert!(flags.contains(&true));
+        assert!(flags.contains(&false));
+
+        // Request needing real OUT_DIR mount routes ONLY to w-kvm-yes, skipping faster w-none and w-ns-no.
+        let mut real_req = sharding_request();
+        real_req.normalized_env = vec![EnvVar {
+            key: "OUT_DIR".to_string(),
+            value: "/scratch/target/debug/build/foo/out".to_string(),
+        }];
+        let assigned = match state.try_assign_job_for_waiter_with_access(&real_req, None, None, false, &access) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned, got {other:?}"),
+        };
+        assert_eq!(assigned.worker_id, "w-kvm-yes");
+
+        // Also verify linux-ns worker preserves supports_out_dir_mount=true and wakes queued waiters.
+        let sid_ns_yes = reg_worker("w-ns-yes", SANDBOX_MODE_LINUX_NS, true, 20.0);
+        let admin_st2 = state.cluster_status(None).unwrap();
+        assert!(admin_st2.workers.iter().find(|w| w.worker_id == "w-ns-yes").unwrap().supports_out_dir_mount);
+
+        // Occupy w-ns-yes too, then enqueue waiter and verify only w-kvm-yes/w-ns-yes wake it.
+        let assigned2 = match state.try_assign_job_for_waiter_with_access(&real_req, None, None, false, &access) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned to w-ns-yes, got {other:?}"),
+        };
+        assert_eq!(assigned2.worker_id, "w-ns-yes");
+
+        let waiter = state.register_queue_waiter_with_access(&real_req, None, access.clone());
+        let notified = waiter.notified_owned();
+        tokio::pin!(notified);
+        state.finish_job(sid_kvm, &assigned.job_id, JobEvent::Failed("done".to_string()));
+        tokio::time::timeout(Duration::from_secs(1), &mut notified)
+            .await
+            .expect("freeing out-dir-mount-capable worker must wake waiter");
+        drop(waiter);
+        state.finish_job(sid_ns_yes, &assigned2.job_id, JobEvent::Failed("done".to_string()));
     }
 
     #[test]
@@ -11796,6 +11944,7 @@ mod tests {
                         clang,
                         supports_darwin_dsymutil: false,
                         supports_darwin_llvm_ar: false,
+                        supports_out_dir_mount: false,
                     },
                     tx,
                     sd_tx,
@@ -12026,6 +12175,7 @@ mod tests {
                         clang: None,
                         supports_darwin_dsymutil: dsymutil,
                         supports_darwin_llvm_ar: llvm_ar,
+                        supports_out_dir_mount: false,
                     },
                     tx,
                     sd_tx,

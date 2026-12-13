@@ -3464,6 +3464,7 @@ async fn run_worker_inner(
                 tenant_pool: config.worker.tenant_pool.clone(),
                 sandbox_mode: sandbox_mode.clone(),
                 supports_manifest_dir_mount: is_sandboxed,
+                supports_out_dir_mount: is_sandboxed,
                 supports_workspace_layout: true,
                 clang: discovered_clang.as_ref().as_ref().map(|c| c.info.clone()),
                 supports_darwin_dsymutil: allow_sysroot_lld && dsymutil_bin.is_some(),
@@ -6011,6 +6012,16 @@ async fn run_assigned_job(
             &out_tx,
             job_id,
             "real manifest dir mount requires a sandboxed worker".to_string(),
+        )
+        .await;
+        return;
+    }
+    if !is_sandboxed && crate::action_key::requested_out_dir_mount(&req).is_some() {
+        remove_cancel(&active_cancels, &job_id);
+        send_job_error(
+            &out_tx,
+            job_id,
+            "real out dir mount requires a sandboxed worker".to_string(),
         )
         .await;
         return;

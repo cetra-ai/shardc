@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use crate::proto::{
     CANONICAL_PREFIX, DriverKind, EnvVar, ExecuteRequest, ExecuteShardsRequest, InputFile,
     InputKind, LinkMode, RemapOverride, RustdocMergeMode,
@@ -71,6 +73,11 @@ pub fn validate_real_manifest_dir_mount_path(path: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Returns `true` when `a` and `b` are equal or one is an ancestor directory of the other.
+pub fn mount_paths_overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
 }
 
 /// Validates a canonical workspace manifest dir (`/__shardc__/ws` or `/__shardc__/ws/<rel>`).
@@ -1358,6 +1365,9 @@ pub fn validate_rustdoc_normalized_args(
 
 fn validate_normalized_env(env: &[EnvVar], driver_kind: DriverKind) -> Result<(), String> {
     let mut seen_manifest_dir = false;
+    let mut seen_out_dir = false;
+    let mut real_manifest_mount: Option<&str> = None;
+    let mut real_out_mount: Option<&str> = None;
     let mut seen_clippy_args = false;
     let mut seen_clippy_conf_dir = false;
     let mut seen_clippy_disable_docs_links = false;
@@ -1431,9 +1441,27 @@ fn validate_normalized_env(env: &[EnvVar], driver_kind: DriverKind) -> Result<()
                     validate_canonical_ws_manifest_dir(value)?;
                 } else {
                     validate_real_manifest_dir_mount_path(value)?;
+                    real_manifest_mount = Some(value.as_str());
                 }
             }
         }
+        if key == "OUT_DIR" {
+            if seen_out_dir {
+                return Err("duplicate OUT_DIR env var".to_string());
+            }
+            seen_out_dir = true;
+            if !value.is_empty() && !crate::action_key::is_canonical_out_dir(value) {
+                validate_real_manifest_dir_mount_path(value)?;
+                real_out_mount = Some(value.as_str());
+            }
+        }
+    }
+    if let (Some(m), Some(o)) = (real_manifest_mount, real_out_mount)
+        && mount_paths_overlap(Path::new(m), Path::new(o))
+    {
+        return Err(format!(
+            "real OUT_DIR mount {o:?} overlaps real CARGO_MANIFEST_DIR mount {m:?}"
+        ));
     }
     Ok(())
 }
@@ -3076,5 +3104,106 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_execute_shards_request(&shards_rustdoc).is_err());
+    }
+
+    #[test]
+    fn validate_normalized_env_out_dir_accepts_canonical_and_valid_real_mount_and_rejects_overlap_and_reserved() {
+        // Canonical OUT_DIR accepted.
+        let mut req_canonical = base_valid_request();
+        req_canonical.normalized_env = vec![EnvVar {
+            key: "OUT_DIR".to_string(),
+            value: "/__shardc__/out".to_string(),
+        }];
+        assert_eq!(validate_execute_request_args_and_env(&req_canonical), Ok(()));
+
+        // Valid real OUT_DIR accepted.
+        let mut req_real = base_valid_request();
+        req_real.normalized_env = vec![EnvVar {
+            key: "OUT_DIR".to_string(),
+            value: "/Users/dev/target/debug/build/foo/out".to_string(),
+        }];
+        assert_eq!(validate_execute_request_args_and_env(&req_real), Ok(()));
+
+        // Duplicate OUT_DIR rejected.
+        let mut req_dup = base_valid_request();
+        req_dup.normalized_env = vec![
+            EnvVar {
+                key: "OUT_DIR".to_string(),
+                value: "/__shardc__/out".to_string(),
+            },
+            EnvVar {
+                key: "OUT_DIR".to_string(),
+                value: "/Users/dev/target/debug/build/foo/out".to_string(),
+            },
+        ];
+        let dup_err = validate_execute_request_args_and_env(&req_dup).unwrap_err();
+        assert!(dup_err.contains("duplicate OUT_DIR env var"), "{dup_err}");
+
+        // Reserved prefix rejected.
+        let mut req_reserved = base_valid_request();
+        req_reserved.normalized_env = vec![EnvVar {
+            key: "OUT_DIR".to_string(),
+            value: "/usr/out".to_string(),
+        }];
+        assert!(validate_execute_request_args_and_env(&req_reserved).is_err());
+
+        // Disjoint real CARGO_MANIFEST_DIR + real OUT_DIR accepted.
+        let mut req_disjoint = base_valid_request();
+        req_disjoint.normalized_env = vec![
+            EnvVar {
+                key: "CARGO_MANIFEST_DIR".to_string(),
+                value: "/ws/crates/foo".to_string(),
+            },
+            EnvVar {
+                key: "OUT_DIR".to_string(),
+                value: "/scratch/target/debug/build/foo/out".to_string(),
+            },
+        ];
+        assert_eq!(validate_execute_request_args_and_env(&req_disjoint), Ok(()));
+
+        // Overlapping ancestor/descendant (CARGO_MANIFEST_DIR=/ws, OUT_DIR=/ws/target/out) rejected.
+        let mut req_overlap_desc = base_valid_request();
+        req_overlap_desc.normalized_env = vec![
+            EnvVar {
+                key: "CARGO_MANIFEST_DIR".to_string(),
+                value: "/ws".to_string(),
+            },
+            EnvVar {
+                key: "OUT_DIR".to_string(),
+                value: "/ws/target/out".to_string(),
+            },
+        ];
+        let err_desc = validate_execute_request_args_and_env(&req_overlap_desc).unwrap_err();
+        assert!(err_desc.contains("overlaps real CARGO_MANIFEST_DIR mount"), "{err_desc}");
+
+        // Overlapping equal and reverse ancestor/descendant also rejected.
+        let mut req_overlap_eq = base_valid_request();
+        req_overlap_eq.normalized_env = vec![
+            EnvVar {
+                key: "CARGO_MANIFEST_DIR".to_string(),
+                value: "/ws/crate".to_string(),
+            },
+            EnvVar {
+                key: "OUT_DIR".to_string(),
+                value: "/ws/crate".to_string(),
+            },
+        ];
+        assert!(validate_execute_request_args_and_env(&req_overlap_eq).is_err());
+
+        let mut req_overlap_anc = base_valid_request();
+        req_overlap_anc.normalized_env = vec![
+            EnvVar {
+                key: "CARGO_MANIFEST_DIR".to_string(),
+                value: "/ws/crate/sub".to_string(),
+            },
+            EnvVar {
+                key: "OUT_DIR".to_string(),
+                value: "/ws/crate".to_string(),
+            },
+        ];
+        assert!(validate_execute_request_args_and_env(&req_overlap_anc).is_err());
+
+        // Non-overlapping sibling prefix (/ws/out vs /ws/out2) accepted.
+        assert!(!mount_paths_overlap(Path::new("/ws/out"), Path::new("/ws/out2")));
     }
 }
