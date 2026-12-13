@@ -3541,6 +3541,12 @@ impl Executor for LocalProcessExecutor {
                     .any(|line| line.contains("linking with ") && line.contains("failed"))
                 {
                     let missing_native_libs = parse_lld_missing_native_libs(&stderr);
+                    tracing::debug!(
+                        job_id = %ctx.job_id,
+                        missing_native_libs = ?missing_native_libs,
+                        stderr = %stderr_lossy.trim(),
+                        "virtual sysroot lld linking failed; advising local fallback"
+                    );
                     return ExecutionOutcome::LinkFallback {
                         reason: "virtual sysroot lld linking failed".to_string(),
                         missing_native_libs,

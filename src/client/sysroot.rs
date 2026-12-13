@@ -2259,6 +2259,141 @@ pub mod darwin {
         out
     }
 
+    fn is_dotted_tapi_arch_target(raw_tok: &str) -> bool {
+        let tok = raw_tok.trim().trim_matches(|c| c == '\'' || c == '"');
+        let Some((arch, platform)) = tok.split_once('-') else {
+            return false;
+        };
+        !arch.is_empty() && !platform.is_empty() && arch.contains('.')
+    }
+
+    /// Sanitizes `.tbd` v4 YAML files for upstream LLVM `rust-lld` (`TextAPI`) compatibility:
+    /// Apple Xcode 27 / macOS 27+ SDKs emit dotted pointer-auth sub-arch targets such as
+    /// `arm64e.x1-macos` and `arm64e.x1-maccatalyst` that LLVM 23's `TextAPI` parser rejects
+    /// with `unknown target`, aborting parsing of the entire `.tbd` file.
+    ///
+    /// - Strips any target token whose `<arch>` contains `.` from `targets: [ ... ]` lists
+    ///   (including multi-line lists).
+    /// - Drops any `- target: <dotted>, value: ...` line in `uuids:` blocks.
+    /// - If a `- targets: [ ... ]` list item becomes empty after stripping, drops that entire
+    ///   YAML sequence item (until the next sibling `- ` or dedented line) so `targets: []` is
+    ///   never emitted.
+    /// - Leaves `.tbd` v5 JSON (`{...}`) and non-UTF-8 inputs untouched; zero-copy fast path
+    ///   when no dotted target token is present.
+    pub fn sanitize_tbd_v4_targets(tbd_bytes: Vec<u8>) -> Vec<u8> {
+        let Ok(text) = std::str::from_utf8(&tbd_bytes) else {
+            return tbd_bytes;
+        };
+        if text.trim_start().starts_with('{') || !text.contains('.') {
+            return tbd_bytes;
+        }
+        // Fast check: only allocate/rewrite if a target line actually contains a dotted arch token.
+        let has_dotted_target = text.contains("targets:") || text.contains("target:");
+        if !has_dotted_target {
+            return tbd_bytes;
+        }
+
+        let lines: Vec<&str> = text.split_inclusive('\n').collect();
+        let mut out = String::with_capacity(text.len());
+        let mut modified = false;
+        let mut i = 0usize;
+
+        while i < lines.len() {
+            let line = lines[i];
+            let no_nl = line.trim_end_matches(['\r', '\n']);
+            let trimmed = no_nl.trim_start();
+            let indent = no_nl.len() - trimmed.len();
+
+            // Case 1: `- target: arm64e.x1-macos, value: ...`
+            if let Some(after_dash) = trimmed.strip_prefix("- target:") {
+                let target_tok = after_dash
+                    .split(',')
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if is_dotted_tapi_arch_target(target_tok) {
+                    modified = true;
+                    i += 1;
+                    continue;
+                }
+            }
+
+            // Case 2: `targets: [ ... ]` or `- targets: [ ... ]` (single-line or multi-line)
+            let targets_prefix_len = if trimmed.starts_with("targets:") {
+                Some("targets:".len())
+            } else if trimmed.starts_with("- targets:") {
+                Some("- targets:".len())
+            } else {
+                None
+            };
+            if let Some(prefix_len) = targets_prefix_len {
+                let after_key = &trimmed[prefix_len..];
+                if let Some(open_rel) = after_key.find('[') {
+                    let prefix_end_in_line = indent + prefix_len + open_rel;
+                    let mut combined = String::new();
+                    combined.push_str(&no_nl[prefix_end_in_line + 1..]);
+                    let mut end_idx = i;
+                    let mut close_pos = combined.find(']');
+                    while close_pos.is_none() && end_idx + 1 < lines.len() {
+                        end_idx += 1;
+                        combined.push(' ');
+                        combined.push_str(lines[end_idx].trim_end_matches(['\r', '\n']));
+                        close_pos = combined.find(']');
+                    }
+                    if let Some(close_idx) = close_pos {
+                        let inside = &combined[..close_idx];
+                        let trailing = &combined[close_idx + 1..];
+                        let raw_tokens: Vec<&str> = inside
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        let had_dotted = raw_tokens.iter().any(|t| is_dotted_tapi_arch_target(t));
+                        if had_dotted {
+                            modified = true;
+                            let kept: Vec<&str> = raw_tokens
+                                .into_iter()
+                                .filter(|t| !is_dotted_tapi_arch_target(t))
+                                .collect();
+                            if kept.is_empty() && trimmed.starts_with("- targets:") {
+                                // Drop this entire `- targets:` YAML sequence item so no empty
+                                // `targets: []` block is emitted.
+                                i = end_idx + 1;
+                                while i < lines.len() {
+                                    let next_no_nl = lines[i].trim_end_matches(['\r', '\n']);
+                                    let next_trimmed = next_no_nl.trim_start();
+                                    let next_indent = next_no_nl.len() - next_trimmed.len();
+                                    if !next_trimmed.is_empty() && next_indent <= indent {
+                                        break;
+                                    }
+                                    i += 1;
+                                }
+                                continue;
+                            }
+                            out.push_str(&no_nl[..prefix_end_in_line]);
+                            out.push_str("[ ");
+                            out.push_str(&kept.join(", "));
+                            out.push_str(" ]");
+                            out.push_str(trailing);
+                            if lines[end_idx].ends_with("\r\n") {
+                                out.push_str("\r\n");
+                            } else if lines[end_idx].ends_with('\n') {
+                                out.push('\n');
+                            }
+                            i = end_idx + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            out.push_str(line);
+            i += 1;
+        }
+
+        if modified { out.into_bytes() } else { tbd_bytes }
+    }
+
     fn parse_private_framework_name(install_name: &str) -> Option<&str> {
         let after = install_name.strip_prefix(PRIVATE_FRAMEWORKS_PREFIX)?;
         let first_seg = after.split('/').next()?;
@@ -2340,6 +2475,7 @@ pub mod darwin {
             let data = fs::read(entry.path()).with_context(|| {
                 format!("failed to read SDK .tbd {}", entry.path().display())
             })?;
+            let data = sanitize_tbd_v4_targets(data);
             let actual_total = state
                 .total_regular_bytes
                 .checked_add(data.len() as u64)
@@ -5525,5 +5661,50 @@ reexported-libraries:
         );
         assert!(!cache.is_empty());
         assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn darwin_sanitize_tbd_v4_targets_strips_dotted_subarch_and_empty_blocks() {
+        let macos27_tbd = "\
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ x86_64-macos, x86_64-maccatalyst, arm64e-macos, arm64e-maccatalyst,
+                   arm64e.x1-macos, arm64e.x1-maccatalyst ]
+uuids:
+  - target: arm64e-macos, value: 11111111-1111-1111-1111-111111111111
+  - target: arm64e.x1-macos, value: 22222222-2222-2222-2222-222222222222
+install-name:    '/usr/lib/libSystem.B.dylib'
+exports:
+  - targets:         [ arm64e.x1-macos, arm64e.x1-maccatalyst ]
+    symbols:         [ _only_x1_sym ]
+  - targets:         [ x86_64-macos, arm64-macos, arm64e-macos, arm64e.x1-macos ]
+    symbols:         [ _printf, _exit ]
+...
+";
+        let sanitized = String::from_utf8(darwin::sanitize_tbd_v4_targets(
+            macos27_tbd.as_bytes().to_vec(),
+        ))
+        .unwrap();
+        assert!(
+            !sanitized.contains("arm64e.x1"),
+            "dotted sub-arch target must be stripped:\n{sanitized}"
+        );
+        assert!(
+            !sanitized.contains("_only_x1_sym"),
+            "sub-block whose targets became empty must be dropped:\n{sanitized}"
+        );
+        assert!(sanitized.contains("targets:         [ x86_64-macos, x86_64-maccatalyst, arm64e-macos, arm64e-maccatalyst ]"));
+        assert!(sanitized.contains("11111111-1111-1111-1111-111111111111"));
+        assert!(!sanitized.contains("22222222-2222-2222-2222-222222222222"));
+        assert!(sanitized.contains("targets:         [ x86_64-macos, arm64-macos, arm64e-macos ]"));
+        assert!(sanitized.contains("_printf, _exit"));
+
+        // Standard macOS 15 .tbd v4 without dotted sub-arch is returned verbatim.
+        let clean = b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ x86_64-macos, arm64-macos ]\n...\n";
+        assert_eq!(darwin::sanitize_tbd_v4_targets(clean.to_vec()), clean);
+
+        // JSON v5 .tbd is returned verbatim.
+        let json_v5 = b"{\"tapi_tbd_version\":5,\"main_library\":{\"target_info\":[{\"target\":\"arm64-macos\"}]}}";
+        assert_eq!(darwin::sanitize_tbd_v4_targets(json_v5.to_vec()), json_v5);
     }
 }
