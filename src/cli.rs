@@ -17,6 +17,9 @@ pub enum Invocation {
     LldDriver {
         args: Vec<String>,
     },
+    DoctestCapture {
+        args: Vec<String>,
+    },
     InternalBitcodeCompile {
         args: Vec<String>,
     },
@@ -511,6 +514,11 @@ pub fn parse_invocation(
             args: raw_args[1..].to_vec(),
         });
     }
+    if argv0_name == Some(crate::doctest::DOCTEST_CAPTURE_BIN_NAME) {
+        return Ok(Invocation::DoctestCapture {
+            args: raw_args[1..].to_vec(),
+        });
+    }
     if argv0_name == Some("shardc-cc") {
         return Ok(Invocation::CcWrapper {
             is_cxx: false,
@@ -589,6 +597,7 @@ mod tests {
             Invocation::Command(_)
             | Invocation::Rustdoc { .. }
             | Invocation::LldDriver { .. }
+            | Invocation::DoctestCapture { .. }
             | Invocation::InternalBitcodeCompile { .. }
             | Invocation::CcWrapper { .. }
             | Invocation::CargoShim { .. } => {
@@ -609,6 +618,7 @@ mod tests {
             Invocation::Command(_)
             | Invocation::Rustdoc { .. }
             | Invocation::LldDriver { .. }
+            | Invocation::DoctestCapture { .. }
             | Invocation::InternalBitcodeCompile { .. }
             | Invocation::CcWrapper { .. }
             | Invocation::CargoShim { .. } => {
@@ -641,6 +651,7 @@ mod tests {
             Invocation::Command(_)
             | Invocation::Rustdoc { .. }
             | Invocation::LldDriver { .. }
+            | Invocation::DoctestCapture { .. }
             | Invocation::InternalBitcodeCompile { .. }
             | Invocation::CcWrapper { .. }
             | Invocation::CargoShim { .. } => {
@@ -684,6 +695,7 @@ mod tests {
             Invocation::Wrapper { .. }
             | Invocation::Rustdoc { .. }
             | Invocation::LldDriver { .. }
+            | Invocation::DoctestCapture { .. }
             | Invocation::InternalBitcodeCompile { .. }
             | Invocation::CcWrapper { .. }
             | Invocation::CargoShim { .. } => {
@@ -704,6 +716,7 @@ mod tests {
             Invocation::Wrapper { .. }
             | Invocation::Rustdoc { .. }
             | Invocation::LldDriver { .. }
+            | Invocation::DoctestCapture { .. }
             | Invocation::InternalBitcodeCompile { .. }
             | Invocation::CcWrapper { .. }
             | Invocation::CargoShim { .. } => panic!("expected Command"),
@@ -719,6 +732,7 @@ mod tests {
             Invocation::Wrapper { .. }
             | Invocation::Rustdoc { .. }
             | Invocation::LldDriver { .. }
+            | Invocation::DoctestCapture { .. }
             | Invocation::InternalBitcodeCompile { .. }
             | Invocation::CcWrapper { .. }
             | Invocation::CargoShim { .. } => panic!("expected Command"),
@@ -736,6 +750,7 @@ mod tests {
             Invocation::Command(_)
             | Invocation::Rustdoc { .. }
             | Invocation::LldDriver { .. }
+            | Invocation::DoctestCapture { .. }
             | Invocation::InternalBitcodeCompile { .. }
             | Invocation::CcWrapper { .. }
             | Invocation::CargoShim { .. } => {
@@ -772,6 +787,7 @@ mod tests {
             Invocation::Wrapper { .. }
             | Invocation::Rustdoc { .. }
             | Invocation::LldDriver { .. }
+            | Invocation::DoctestCapture { .. }
             | Invocation::InternalBitcodeCompile { .. }
             | Invocation::CcWrapper { .. }
             | Invocation::CargoShim { .. } => panic!("expected Command"),
@@ -855,6 +871,7 @@ mod tests {
             Invocation::Wrapper { .. }
             | Invocation::Rustdoc { .. }
             | Invocation::LldDriver { .. }
+            | Invocation::DoctestCapture { .. }
             | Invocation::InternalBitcodeCompile { .. }
             | Invocation::CcWrapper { .. }
             | Invocation::CargoShim { .. } => panic!("expected Command"),
@@ -881,6 +898,7 @@ mod tests {
             Invocation::Wrapper { .. }
             | Invocation::Rustdoc { .. }
             | Invocation::LldDriver { .. }
+            | Invocation::DoctestCapture { .. }
             | Invocation::InternalBitcodeCompile { .. }
             | Invocation::CcWrapper { .. }
             | Invocation::CargoShim { .. } => panic!("expected Command"),

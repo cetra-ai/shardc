@@ -1487,6 +1487,7 @@ mod tests {
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
             clippy_supported: false,
+            rustdoc_supported: false,
         };
         let worker = |id: &str, max_jobs: u32, hosts: &[&str]| WorkerSummary {
             worker_id: id.to_string(),
@@ -1694,6 +1695,7 @@ mod tests {
                 cranelift_supported: false,
                 supports_darwin_lld_linking: false,
                 clippy_supported: false,
+                rustdoc_supported: false,
             }],
             glibc_version: None,
             speed_score: 1.0,
@@ -1729,6 +1731,7 @@ mod tests {
                 cranelift_supported: false,
                 supports_darwin_lld_linking: false,
                 clippy_supported: false,
+                rustdoc_supported: false,
             }],
             glibc_version: None,
             speed_score: 1.0,
