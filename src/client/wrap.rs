@@ -262,6 +262,7 @@ async fn run_local_early_traced(
         None,
         daemon,
         None,
+        false,
         None,
         None,
         Some(reason),
@@ -491,7 +492,8 @@ async fn run_local_fallback_traced(
     dag_store: &DagStore,
     dag_ctx: Option<&DagLocalContext>,
     daemon: Option<&DaemonClient>,
-    suppress_emitted_metadata_path: Option<&str>,
+    emitted_pipelined_metadata: Option<&EmittedPipelinedMetadata>,
+    suppress_metadata_artifact_line: bool,
     crate_time_key: Option<&str>,
     local_reason: Option<&str>,
     host_build_recipe: Option<&BuildRecipe>,
@@ -510,7 +512,8 @@ async fn run_local_fallback_traced(
         dag_store,
         dag_ctx,
         daemon,
-        suppress_emitted_metadata_path,
+        emitted_pipelined_metadata,
+        suppress_metadata_artifact_line,
         crate_time_key,
         trace.as_ref().map(|_| &mut captured_telemetry_stderr),
         local_reason,
@@ -550,7 +553,8 @@ async fn run_shardable_or_local_fallback(
     dag_store: &DagStore,
     manifest_dir: Option<&Path>,
     out_dir_env: Option<&Path>,
-    suppress_emitted_metadata_path: Option<&str>,
+    emitted_pipelined_metadata: Option<&EmittedPipelinedMetadata>,
+    suppress_metadata_artifact_line: bool,
     fallback_crate_time_key: Option<&str>,
     local_reason: Option<&str>,
     host_build_recipe: Option<&BuildRecipe>,
@@ -566,6 +570,7 @@ async fn run_shardable_or_local_fallback(
     };
 
     if let Some(local_link) = shardable_fallback
+        && emitted_pipelined_metadata.is_none()
         && let Some(dc) = daemon
         && matches!(
             rustc_path.file_name().and_then(|n| n.to_str()),
@@ -596,7 +601,8 @@ async fn run_shardable_or_local_fallback(
                     dag_store,
                     dag_ctx_opt,
                     daemon,
-                    suppress_emitted_metadata_path,
+                    emitted_pipelined_metadata,
+                    suppress_metadata_artifact_line,
                     fallback_crate_time_key,
                     local_reason,
                     host_build_recipe,
@@ -620,7 +626,8 @@ async fn run_shardable_or_local_fallback(
                     dag_store,
                     dag_ctx_opt,
                     daemon,
-                    suppress_emitted_metadata_path,
+                    emitted_pipelined_metadata,
+                    suppress_metadata_artifact_line,
                     fallback_crate_time_key,
                     local_reason,
                     host_build_recipe,
@@ -709,7 +716,8 @@ async fn run_shardable_or_local_fallback(
             dag_store,
             dag_ctx_opt,
             daemon,
-            suppress_emitted_metadata_path,
+            emitted_pipelined_metadata,
+            suppress_metadata_artifact_line,
             local_crate_time_key
                 .as_deref()
                 .or(fallback_crate_time_key),
@@ -731,7 +739,8 @@ async fn run_shardable_or_local_fallback(
         dag_store,
         dag_ctx_opt,
         daemon,
-        suppress_emitted_metadata_path,
+        emitted_pipelined_metadata,
+        suppress_metadata_artifact_line,
         fallback_crate_time_key,
         local_reason,
         host_build_recipe,
@@ -832,6 +841,7 @@ async fn run_wrap_traced(
             None,
             None,
             None,
+            false,
             None,
             None,
             Some(local_reason),
@@ -925,6 +935,7 @@ async fn run_wrap_traced(
                     manifest_dir,
                     out_dir_env,
                     None,
+                    false,
                     None,
                     Some(&reason),
                     None,
@@ -965,6 +976,7 @@ async fn run_wrap_traced(
                     manifest_dir,
                     out_dir_env,
                     None,
+                    false,
                     None,
                     Some(&reason),
                     None,
@@ -990,6 +1002,7 @@ async fn run_wrap_traced(
                 manifest_dir,
                 out_dir_env,
                 None,
+                false,
                 None,
                 Some("shardable_local_link"),
                 None,
@@ -1017,6 +1030,7 @@ async fn run_wrap_traced(
                 manifest_dir,
                 out_dir_env,
                 None,
+                false,
                 None,
                 Some(reason),
                 None,
@@ -1075,6 +1089,7 @@ async fn run_wrap_traced(
                 manifest_dir,
                 out_dir_env,
                 None,
+                false,
                 None,
                 Some(reason),
                 None,
@@ -1123,6 +1138,7 @@ async fn run_wrap_traced(
                 manifest_dir,
                 out_dir_env,
                 None,
+                false,
                 None,
                 Some(&reason),
                 None,
@@ -1155,6 +1171,7 @@ async fn run_wrap_traced(
             manifest_dir,
             out_dir_env,
             None,
+            false,
             None,
             Some(reason),
             None,
@@ -1192,6 +1209,7 @@ async fn run_wrap_traced(
                 manifest_dir,
                 out_dir_env,
                 None,
+                false,
                 None,
                 Some(reason),
                 None,
@@ -1323,6 +1341,7 @@ async fn run_wrap_traced(
             manifest_dir,
             out_dir_env,
             None,
+            false,
             None,
             Some("unsupported_split_debuginfo"),
             host_build_recipe.as_ref(),
@@ -1363,6 +1382,7 @@ async fn run_wrap_traced(
             manifest_dir,
             out_dir_env,
             None,
+            false,
             None,
             Some("no_clippy_worker"),
             host_build_recipe.as_ref(),
@@ -1414,6 +1434,7 @@ async fn run_wrap_traced(
             manifest_dir,
             out_dir_env,
             None,
+            false,
             None,
             Some(reason),
             host_build_recipe.as_ref(),
@@ -1461,6 +1482,7 @@ async fn run_wrap_traced(
             manifest_dir,
             out_dir_env,
             None,
+            false,
             None,
             Some("dag_closure_incomplete"),
             host_build_recipe.as_ref(),
@@ -1488,6 +1510,7 @@ async fn run_wrap_traced(
             manifest_dir,
             out_dir_env,
             None,
+            false,
             None,
             Some("non_portable_local_so_dep"),
             host_build_recipe.as_ref(),
@@ -1528,6 +1551,7 @@ async fn run_wrap_traced(
             manifest_dir,
             out_dir_env,
             None,
+            false,
             None,
             Some("proc_macro_external_dylib"),
             host_build_recipe.as_ref(),
@@ -1674,6 +1698,7 @@ async fn run_wrap_traced(
                 manifest_dir,
                 out_dir_env,
                 None,
+                false,
                 None,
                 Some("missing_client_glibc"),
                 host_build_recipe.as_ref(),
@@ -1719,6 +1744,7 @@ async fn run_wrap_traced(
             manifest_dir,
             out_dir_env,
             None,
+            false,
             None,
             Some(fallback_reason),
             host_build_recipe.as_ref(),
@@ -1763,6 +1789,7 @@ async fn run_wrap_traced(
             manifest_dir,
             out_dir_env,
             None,
+            false,
             None,
             Some(&reason),
             host_build_recipe.as_ref(),
@@ -1807,6 +1834,7 @@ async fn run_wrap_traced(
                 manifest_dir,
                 out_dir_env,
                 None,
+                false,
                 None,
                 Some("no_compatible_link_worker"),
                 host_build_recipe.as_ref(),
@@ -1843,6 +1871,7 @@ async fn run_wrap_traced(
             manifest_dir,
             out_dir_env,
             None,
+            false,
             None,
             Some("missing_direct_extern_canonical"),
             host_build_recipe.as_ref(),
@@ -1949,6 +1978,7 @@ async fn run_wrap_traced(
                     manifest_dir,
                     out_dir_env,
                     None,
+                    false,
                     None,
                     Some("clippy_conf_error"),
                     host_build_recipe.as_ref(),
@@ -3125,13 +3155,7 @@ async fn run_wrap_traced(
         {
             t.set_fallback(reason);
         }
-        let suppress_emitted_metadata_path = if stream_stdio {
-            final_pipelined_emitted
-                .as_ref()
-                .map(|p| p.rewritten_artifact_path.as_str())
-        } else {
-            None
-        };
+        let suppress_metadata_artifact_line = stream_stdio && final_pipelined_emitted.is_some();
         return run_shardable_or_local_fallback(
             if disable_shardable_fallback {
                 None
@@ -3150,7 +3174,8 @@ async fn run_wrap_traced(
             &dag_store,
             manifest_dir,
             out_dir_env,
-            suppress_emitted_metadata_path,
+            final_pipelined_emitted.as_ref(),
+            suppress_metadata_artifact_line,
             crate_time_key.as_deref(),
             fallback_reason.as_deref(),
             host_build_recipe.as_ref(),
@@ -3194,6 +3219,7 @@ async fn run_wrap_traced(
             manifest_dir,
             out_dir_env,
             None,
+            false,
             None,
             Some("input_collection_failed"),
             host_build_recipe.as_ref(),
@@ -3378,6 +3404,7 @@ async fn run_wrap_traced(
                 manifest_dir,
                 out_dir_env,
                 None,
+                false,
                 crate_time_key.as_deref(),
                 Some(&reason_str),
                 host_build_recipe.as_ref(),
@@ -3416,6 +3443,7 @@ async fn run_wrap_traced(
                 manifest_dir,
                 out_dir_env,
                 None,
+                false,
                 crate_time_key.as_deref(),
                 Some(&reason_str),
                 host_build_recipe.as_ref(),
@@ -4264,6 +4292,21 @@ fn is_matching_metadata_artifact_line(
     !artifact_str.is_empty() && lexical_normalize(&cwd.join(artifact_str)) == suppressed_norm
 }
 
+fn filter_emitted_metadata_artifact_lines(
+    stderr: &[u8],
+    cwd: &Path,
+    suppressed_norm: &Path,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(stderr.len());
+    for line in stderr.split_inclusive(|&b| b == b'\n') {
+        if is_matching_metadata_artifact_line(line, cwd, suppressed_norm) {
+            continue;
+        }
+        out.extend_from_slice(line);
+    }
+    out
+}
+
 pub(crate) fn crate_learned_env_key(
     manifest_dir: Option<&Path>,
     input_rs_abs: &Path,
@@ -4526,7 +4569,8 @@ async fn run_local_with_dag(
     dag_store: &DagStore,
     dag_ctx: Option<&DagLocalContext>,
     daemon: Option<&DaemonClient>,
-    suppress_emitted_metadata_path: Option<&str>,
+    emitted_pipelined_metadata: Option<&EmittedPipelinedMetadata>,
+    suppress_metadata_artifact_line: bool,
     crate_time_key: Option<&str>,
     telemetry_stderr_out: Option<&mut Vec<u8>>,
     local_reason: Option<&str>,
@@ -4577,12 +4621,91 @@ async fn run_local_with_dag(
         }
     }
 
+    let published_rmeta_norm = emitted_pipelined_metadata
+        .map(|em| lexical_normalize(&cwd.join(&em.rewritten_artifact_path)));
+    let suppressed_norm = if suppress_metadata_artifact_line {
+        published_rmeta_norm.clone()
+    } else {
+        None
+    };
     let intercept_json = (!config.client.disable
         && dag_ctx.is_some_and(|ctx| ctx.json_artifacts_requested))
-        || suppress_emitted_metadata_path.is_some();
-    let suppressed_norm = suppress_emitted_metadata_path.map(|p| lexical_normalize(&cwd.join(p)));
-    let dep_entries = if intercept_json {
+        || suppressed_norm.is_some();
+    let dep_entries = if intercept_json
+        || (!config.client.disable && emitted_pipelined_metadata.is_some())
+    {
         dag_ctx.and_then(pre_hash_direct_externs)
+    } else {
+        None
+    };
+
+    struct StagedFallbackSetup<'a> {
+        emitted_pm: &'a EmittedPipelinedMetadata,
+        emit_root: PathBuf,
+        staging_dir: tempfile::TempDir,
+        staged_args: Vec<String>,
+        published_rmeta_norm: PathBuf,
+        owned_pairs: Vec<(Vec<u8>, Vec<u8>)>,
+    }
+
+    let staged_fallback = if let Some(emitted_pm) = emitted_pipelined_metadata {
+        let emit_root_opt = dag_ctx
+            .map(|c| lexical_normalize(&cwd.join(&c.out_dir)))
+            .or_else(|| {
+                lexical_normalize(&cwd.join(&emitted_pm.rewritten_artifact_path))
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(Path::to_path_buf)
+            });
+        match emit_root_opt {
+            None => {
+                tracing::warn!(
+                    artifact = %emitted_pm.rewritten_artifact_path,
+                    "could not derive emit_root for pipelined fallback staging; falling back to non-staged local execution"
+                );
+                None
+            }
+            Some(emit_root) => {
+                fs::create_dir_all(&emit_root)?;
+                let staging_dir = tempfile::Builder::new()
+                    .prefix(".shardc-pipelined-fallback-")
+                    .tempdir_in(&emit_root)?;
+                if let Some(staged_args) =
+                    rewrite_args_for_staging_out_dir(args, cwd, staging_dir.path())
+                {
+                    let staging_path = staging_dir.path().to_path_buf();
+                    let emit_bytes = emit_root.as_os_str().as_encoded_bytes();
+                    let mut owned_pairs: Vec<(Vec<u8>, Vec<u8>)> = vec![(
+                        staging_path.as_os_str().as_encoded_bytes().to_vec(),
+                        emit_bytes.to_vec(),
+                    )];
+                    if let Ok(canon_staging) = fs::canonicalize(&staging_path)
+                        && canon_staging != staging_path
+                    {
+                        owned_pairs.push((
+                            canon_staging.as_os_str().as_encoded_bytes().to_vec(),
+                            emit_bytes.to_vec(),
+                        ));
+                    }
+                    let rmeta_norm = published_rmeta_norm.clone().unwrap_or_else(|| {
+                        lexical_normalize(&cwd.join(&emitted_pm.rewritten_artifact_path))
+                    });
+                    Some(StagedFallbackSetup {
+                        emitted_pm,
+                        emit_root,
+                        staging_dir,
+                        staged_args,
+                        published_rmeta_norm: rmeta_norm,
+                        owned_pairs,
+                    })
+                } else {
+                    tracing::warn!(
+                        "failed to rewrite args for pipelined fallback staging out-dir; falling back to non-staged local execution"
+                    );
+                    None
+                }
+            }
+        }
     } else {
         None
     };
@@ -4599,7 +4722,9 @@ async fn run_local_with_dag(
     let program = resolve_local_program(rustc_path, cwd, client_env, inherit_os_env);
 
     let mut cmd = tokio::process::Command::new(&program);
-    cmd.args(args).current_dir(cwd).kill_on_drop(true);
+    cmd.args(staged_fallback.as_ref().map_or(args, |s| s.staged_args.as_slice()))
+        .current_dir(cwd)
+        .kill_on_drop(true);
     if !inherit_os_env {
         cmd.env_clear().envs(client_env);
     }
@@ -4612,6 +4737,231 @@ async fn run_local_with_dag(
                 "CARGO_MAKEFLAGS",
                 format!("--jobserver-auth=fifo:{}", p.fifo_path().display()),
             );
+    }
+
+    if let Some(staged) = staged_fallback {
+        cmd.stdin(if stream_stdio {
+            Stdio::inherit()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+        let compile_started = Instant::now();
+        let child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(err) => {
+                if let Some(p) = permit {
+                    p.release(false).await;
+                }
+                return Err(err).with_context(|| {
+                    format!("failed to execute local rustc {}", program.display())
+                });
+            }
+        };
+        let output = match child.wait_with_output().await {
+            Ok(o) => {
+                if let Some(p) = permit {
+                    p.release(o.status.signal().is_some()).await;
+                }
+                o
+            }
+            Err(err) => {
+                if let Some(p) = permit {
+                    p.release(true).await;
+                }
+                return Err(err).with_context(|| {
+                    format!("failed to execute local rustc {}", program.display())
+                });
+            }
+        };
+        let compile_ms =
+            u64::try_from(compile_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let exit_code = exit_code_from_status(output.status);
+
+        let rules: Vec<(&[u8], &[u8])> = staged
+            .owned_pairs
+            .iter()
+            .map(|(from, to)| (from.as_slice(), to.as_slice()))
+            .collect();
+
+        if exit_code == 0 {
+            let native_libs_all = dag_ctx.map(|c| c.cli_native_libs.as_slice()).unwrap_or(&[]);
+            let is_pm = dag_ctx.is_some_and(|c| c.is_proc_macro_crate);
+            let host_glibc = detect_glibc_version().map(|g| (g.major, g.minor));
+            let mut emitted: Vec<(PathBuf, ArtifactKind, String)> = Vec::new();
+            let mut recipe_targets: Vec<(ArtifactKind, String)> = Vec::new();
+
+            for entry in walkdir::WalkDir::new(staged.staging_dir.path()).follow_links(false) {
+                let entry = entry?;
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                let rel = entry.path().strip_prefix(staged.staging_dir.path())?;
+                let dest = lexical_normalize(&staged.emit_root.join(rel));
+                if rel == staged.emitted_pm.rel_path || dest == staged.published_rmeta_norm {
+                    continue;
+                }
+                let dest_parent = dest.parent().ok_or_else(|| {
+                    anyhow::anyhow!("output path {} has no parent", dest.display())
+                })?;
+                fs::create_dir_all(dest_parent)?;
+
+                if dest.extension().and_then(|e| e.to_str()) == Some("d") {
+                    let raw = fs::read(entry.path())?;
+                    let rewritten = rewrite_dep_info_paths(&raw, &rules);
+                    let perms = fs::metadata(entry.path())?.permissions();
+                    let mut tmp = tempfile::NamedTempFile::new_in(dest_parent)?;
+                    tmp.write_all(&rewritten)?;
+                    tmp.as_file().flush()?;
+                    tmp.as_file().set_permissions(perms)?;
+                    tmp.persist(&dest).map_err(|e| e.error)?;
+                } else {
+                    let kind = ArtifactKind::from_path(&dest);
+                    let is_dag_artifact = matches!(
+                        kind,
+                        ArtifactKind::Rmeta
+                            | ArtifactKind::Rlib
+                            | ArtifactKind::So
+                            | ArtifactKind::Dylib
+                    );
+                    let info = if is_dag_artifact
+                        && (dep_entries.is_some() || host_build_recipe.is_some())
+                    {
+                        match crate::client::cache::inspect_dep_file_uncached(entry.path()) {
+                            Ok(i) => Some(i),
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    path = %entry.path().display(),
+                                    "failed to hash staged fallback artifact for DAG"
+                                );
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    fs::rename(entry.path(), &dest)?;
+                    if let Some(info) = info {
+                        if let Some(entries) = dep_entries.as_deref() {
+                            if let Err(err) = dag_store.record(&info.digest, entries) {
+                                tracing::warn!(
+                                    error = %err,
+                                    digest = %info.digest,
+                                    "failed to record staged fallback DAG entry"
+                                );
+                            }
+                            let filtered_native = filter_native_libs_for_dag_record(
+                                native_libs_all,
+                                is_pm || matches!(kind, ArtifactKind::So | ArtifactKind::Dylib),
+                            );
+                            if let Err(err) =
+                                dag_store.record_native_libs(&info.digest, &filtered_native)
+                            {
+                                tracing::warn!(
+                                    error = %err,
+                                    digest = %info.digest,
+                                    "failed to record staged fallback native_libs"
+                                );
+                            }
+                            if kind == ArtifactKind::So
+                                && let Some((maj, min)) = host_glibc
+                                && let Err(err) =
+                                    dag_store.record_linked_glibc(&info.digest, (maj, min))
+                            {
+                                tracing::warn!(
+                                    error = %err,
+                                    digest = %info.digest,
+                                    "failed to record staged fallback linked_glibc"
+                                );
+                            }
+                        }
+                        emitted.push((dest, kind, info.digest.clone()));
+                        if matches!(
+                            kind,
+                            ArtifactKind::Rlib | ArtifactKind::Dylib | ArtifactKind::So
+                        ) {
+                            recipe_targets.push((kind, info.digest));
+                        }
+                    }
+                }
+            }
+
+            emitted.push((
+                staged.published_rmeta_norm.clone(),
+                ArtifactKind::Rmeta,
+                staged.emitted_pm.digest.clone(),
+            ));
+            record_emitted_rmeta_pairs(dag_store, &emitted);
+            if let Some(recipe) = host_build_recipe {
+                for (_, digest) in &recipe_targets {
+                    if let Err(err) = dag_store.record_build_recipe(digest, recipe) {
+                        tracing::warn!(
+                            error = %err,
+                            %digest,
+                            "failed to record staged fallback host BuildRecipe"
+                        );
+                    }
+                }
+            }
+            if let (Some(dc), Some(key)) = (daemon, crate_time_key) {
+                let _ = dc.record_crate_time(key, compile_ms).await;
+            }
+        }
+
+        let rewritten_stderr = rewrite_stderr_with_rules(&output.stderr, &rules);
+        let final_stderr = if suppress_metadata_artifact_line {
+            filter_emitted_metadata_artifact_lines(
+                &rewritten_stderr,
+                cwd,
+                &staged.published_rmeta_norm,
+            )
+        } else {
+            rewritten_stderr
+        };
+
+        if exit_code != 0
+            && let Some(out_buf) = telemetry_stderr_out
+        {
+            let mut captured_telemetry = Vec::new();
+            for line in final_stderr.split_inclusive(|&b| b == b'\n') {
+                if !is_artifact_json_line(line) {
+                    let remaining =
+                        MAX_LOCAL_TELEMETRY_STDERR_BYTES.saturating_sub(captured_telemetry.len());
+                    if remaining > 0 && !(line.len() > remaining && line.starts_with(b"{")) {
+                        captured_telemetry.extend_from_slice(&line[..line.len().min(remaining)]);
+                    }
+                }
+            }
+            *out_buf = captured_telemetry;
+        }
+
+        drop(staged.staging_dir);
+
+        if stream_stdio {
+            if !output.stdout.is_empty() {
+                let mut stdout = std::io::stdout().lock();
+                stdout.write_all(&output.stdout)?;
+                stdout.flush()?;
+            }
+            if !final_stderr.is_empty() {
+                let mut stderr = std::io::stderr().lock();
+                stderr.write_all(&final_stderr)?;
+                stderr.flush()?;
+            }
+            return Ok(WrapOutput {
+                exit_code,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            });
+        }
+        return Ok(WrapOutput {
+            exit_code,
+            stdout: output.stdout,
+            stderr: final_stderr,
+        });
     }
 
     let capture_streamed_stderr = stream_stdio
@@ -4842,12 +5192,12 @@ async fn run_local_with_dag(
         {
             emitted.push(item);
         }
+        if let Some(ref suppressed) = suppressed_norm
+            && is_matching_metadata_artifact_line(&line_buf, cwd, suppressed)
+        {
+            continue;
+        }
         if stream_stdio {
-            if let Some(ref suppressed) = suppressed_norm
-                && is_matching_metadata_artifact_line(&line_buf, cwd, suppressed)
-            {
-                continue;
-            }
             {
                 let mut stderr = std::io::stderr().lock();
                 stderr.write_all(&line_buf)?;
@@ -6561,6 +6911,7 @@ mod tests {
             Some(&dag_ctx),
             None,
             None,
+            false,
             None,
             None,
             None,
@@ -10819,6 +11170,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             None,
             Some(&mut captured_err),
             None,
@@ -10861,6 +11213,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             None,
             Some(&mut captured_ok),
             None,
@@ -10905,6 +11258,7 @@ mod tests {
             Some(&dag_ctx),
             None,
             None,
+            false,
             None,
             Some(&mut captured_json),
             None,
@@ -10939,6 +11293,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             None,
             Some(&mut captured_big),
             None,
@@ -12923,5 +13278,365 @@ mod tests {
 
         let _ = shutdown_tx.send(());
         let _ = daemon_task.await;
+    }
+
+    #[tokio::test]
+    async fn pipelined_fallback_stages_out_dir_preserves_published_rmeta_and_promotes_rlib_and_depfile() {
+        use std::os::unix::fs::MetadataExt;
+
+        let tmp = TempDir::new().unwrap();
+        let data_dir = tmp.path().join("data");
+        let emit_root = tmp.path().join("emit");
+        fs::create_dir_all(&emit_root).unwrap();
+
+        let lib_rs = tmp.path().join("lib.rs");
+        fs::write(&lib_rs, "pub fn hello() -> i32 { 7 }\n").unwrap();
+
+        let published_rmeta = emit_root.join("libfoo-abc.rmeta");
+        let sentinel = b"REMOTE_PIPELINED_RMETA_SENTINEL_BYTES_12345";
+        fs::write(&published_rmeta, sentinel).unwrap();
+        let meta_before = fs::metadata(&published_rmeta).unwrap();
+        let ino_before = meta_before.ino();
+        let mtime_before = meta_before.modified().unwrap();
+
+        let emitted_pm = EmittedPipelinedMetadata {
+            rel_path: PathBuf::from("libfoo-abc.rmeta"),
+            digest: blake3::hash(sentinel).to_hex().to_string(),
+            rewritten_artifact_path: published_rmeta.to_string_lossy().into_owned(),
+        };
+
+        let mut cfg = Config {
+            data_dir: Some(data_dir),
+            ..Config::default()
+        };
+        cfg.client.disable = false;
+        let dag_store = DagStore::new(cfg.client_dag_dir());
+        let client_env = base_test_env();
+
+        let args = vec![
+            "--crate-name".to_string(),
+            "foo".to_string(),
+            "--crate-type".to_string(),
+            "lib".to_string(),
+            "--edition".to_string(),
+            "2021".to_string(),
+            "--emit=dep-info,metadata,link".to_string(),
+            "-C".to_string(),
+            "extra-filename=-abc".to_string(),
+            "--error-format=json".to_string(),
+            "--json=artifacts".to_string(),
+            "--out-dir".to_string(),
+            emit_root.to_string_lossy().into_owned(),
+            "lib.rs".to_string(),
+        ];
+
+        let Classification::RemoteEligible(classified) =
+            classify_rustc_args(&args, tmp.path(), None, None, None, &[])
+        else {
+            panic!("expected RemoteEligible classification");
+        };
+        let dag_ctx = dag_context_from_classified(&classified);
+
+        let out = run_local_with_dag(
+            &cfg,
+            Path::new("rustc"),
+            &args,
+            tmp.path(),
+            &client_env,
+            false,
+            false,
+            &dag_store,
+            Some(&dag_ctx),
+            None,
+            Some(&emitted_pm),
+            true,
+            None,
+            None,
+            Some("pipelined_fallback_test"),
+            None,
+        )
+        .await
+        .expect("run_local_with_dag should succeed");
+        assert_eq!(
+            out.exit_code,
+            0,
+            "staged local fallback failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let meta_after = fs::metadata(&published_rmeta).unwrap();
+        assert_eq!(fs::read(&published_rmeta).unwrap(), sentinel);
+        assert_eq!(meta_after.ino(), ino_before);
+        assert_eq!(meta_after.modified().unwrap(), mtime_before);
+
+        let rlib_path = emit_root.join("libfoo-abc.rlib");
+        let depfile_path = emit_root.join("foo-abc.d");
+        assert!(rlib_path.is_file());
+        assert!(depfile_path.is_file());
+
+        let dep_mode = fs::metadata(&depfile_path).unwrap().permissions().mode();
+        assert_ne!(
+            dep_mode & 0o777,
+            0o600,
+            "depfile mode should preserve umask permissions, got {dep_mode:#o}"
+        );
+        assert_eq!(
+            dep_mode & 0o444,
+            0o444,
+            "depfile mode should remain readable, got {dep_mode:#o}"
+        );
+        let depfile_str = fs::read_to_string(&depfile_path).unwrap();
+        let emit_root_str = emit_root.to_string_lossy();
+        assert!(
+            depfile_str.contains(emit_root_str.as_ref()),
+            "expected emit_root path in depfile, got: {depfile_str}"
+        );
+        assert!(
+            !depfile_str.contains(".shardc-pipelined-fallback-"),
+            "staging path leaked into depfile: {depfile_str}"
+        );
+
+        let stderr_str = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr_str.contains(".shardc-pipelined-fallback-"),
+            "staging path leaked into stderr: {stderr_str}"
+        );
+        let mut saw_link = false;
+        let mut saw_dep_info = false;
+        let mut saw_metadata = false;
+        for line in stderr_str.lines() {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(line.trim())
+                && val.get("$message_type").and_then(|v| v.as_str()) == Some("artifact")
+            {
+                let emit_kind = val.get("emit").and_then(|v| v.as_str()).unwrap_or("");
+                let artifact = val.get("artifact").and_then(|v| v.as_str()).unwrap_or("");
+                assert!(artifact.contains(emit_root_str.as_ref()), "got {line}");
+                assert!(!artifact.contains(".shardc-pipelined-fallback-"), "got {line}");
+                match emit_kind {
+                    "link" => saw_link = true,
+                    "dep-info" => saw_dep_info = true,
+                    "metadata" => saw_metadata = true,
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_link, "missing link artifact JSON line in: {stderr_str}");
+        assert!(
+            saw_dep_info,
+            "missing dep-info artifact JSON line in: {stderr_str}"
+        );
+        assert!(
+            !saw_metadata,
+            "metadata artifact JSON line should be suppressed when suppress_metadata_artifact_line=true: {stderr_str}"
+        );
+
+        let rlib_digest = DagStore::hash_file(&rlib_path).unwrap();
+        let rmeta_pair = dag_store
+            .load_rmeta_pair(&rlib_digest)
+            .unwrap()
+            .expect("rmeta pair should be recorded for promoted rlib");
+        assert_eq!(rmeta_pair.digest, emitted_pm.digest);
+        assert_eq!(rmeta_pair.filename, "libfoo-abc.rmeta");
+        let rlib_pair = dag_store
+            .load_rlib_pair(&emitted_pm.digest)
+            .unwrap()
+            .expect("rlib pair should be recorded for pipelined rmeta");
+        assert_eq!(rlib_pair.digest, rlib_digest);
+        assert_eq!(rlib_pair.filename, "libfoo-abc.rlib");
+
+        for entry in fs::read_dir(&emit_root).unwrap() {
+            let name = entry.unwrap().file_name();
+            assert!(
+                !name
+                    .to_string_lossy()
+                    .starts_with(".shardc-pipelined-fallback-"),
+                "staging dir was not cleaned up: {:?}",
+                name
+            );
+        }
+
+        // Buffered parity: suppress_metadata_artifact_line = false retains the `emit: "metadata"` line.
+        let out_unsuppressed = run_local_with_dag(
+            &cfg,
+            Path::new("rustc"),
+            &args,
+            tmp.path(),
+            &client_env,
+            false,
+            false,
+            &dag_store,
+            Some(&dag_ctx),
+            None,
+            Some(&emitted_pm),
+            false,
+            None,
+            None,
+            Some("pipelined_fallback_test"),
+            None,
+        )
+        .await
+        .expect("run_local_with_dag (unsuppressed) should succeed");
+        assert_eq!(out_unsuppressed.exit_code, 0);
+        let unsuppressed_stderr = String::from_utf8_lossy(&out_unsuppressed.stderr);
+        let has_metadata_line = unsuppressed_stderr.lines().any(|line| {
+            serde_json::from_str::<serde_json::Value>(line.trim()).is_ok_and(|val| {
+                val.get("$message_type").and_then(|v| v.as_str()) == Some("artifact")
+                    && val.get("emit").and_then(|v| v.as_str()) == Some("metadata")
+                    && val
+                        .get("artifact")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|a| a.contains(emit_root_str.as_ref()))
+            })
+        });
+        assert!(
+            has_metadata_line,
+            "expected emit=metadata line when suppress_metadata_artifact_line=false, got: {unsuppressed_stderr}"
+        );
+        let meta_after_2 = fs::metadata(&published_rmeta).unwrap();
+        assert_eq!(fs::read(&published_rmeta).unwrap(), sentinel);
+        assert_eq!(meta_after_2.ino(), ino_before);
+        assert_eq!(meta_after_2.modified().unwrap(), mtime_before);
+
+        // stream_stdio = true leaves WrapOutput.{stdout, stderr} empty (no double-printing).
+        let out_streamed = run_local_with_dag(
+            &cfg,
+            Path::new("rustc"),
+            &args,
+            tmp.path(),
+            &client_env,
+            false,
+            true,
+            &dag_store,
+            Some(&dag_ctx),
+            None,
+            Some(&emitted_pm),
+            true,
+            None,
+            None,
+            Some("pipelined_fallback_test"),
+            None,
+        )
+        .await
+        .expect("run_local_with_dag (stream_stdio) should succeed");
+        assert_eq!(out_streamed.exit_code, 0);
+        assert!(out_streamed.stdout.is_empty());
+        assert!(out_streamed.stderr.is_empty());
+        let meta_after_3 = fs::metadata(&published_rmeta).unwrap();
+        assert_eq!(fs::read(&published_rmeta).unwrap(), sentinel);
+        assert_eq!(meta_after_3.ino(), ino_before);
+        assert_eq!(meta_after_3.modified().unwrap(), mtime_before);
+    }
+
+    #[tokio::test]
+    async fn pipelined_fallback_nonzero_exit_does_not_modify_emit_root_and_rewrites_diagnostics() {
+        use std::os::unix::fs::MetadataExt;
+
+        let tmp = TempDir::new().unwrap();
+        let data_dir = tmp.path().join("data");
+        let emit_root = tmp.path().join("emit");
+        fs::create_dir_all(&emit_root).unwrap();
+
+        let lib_rs = tmp.path().join("lib.rs");
+        fs::write(&lib_rs, "pub fn broken( { }\n").unwrap();
+
+        let published_rmeta = emit_root.join("libfoo-abc.rmeta");
+        let sentinel = b"REMOTE_PIPELINED_RMETA_SENTINEL_ERR";
+        fs::write(&published_rmeta, sentinel).unwrap();
+        let meta_before = fs::metadata(&published_rmeta).unwrap();
+        let ino_before = meta_before.ino();
+        let mtime_before = meta_before.modified().unwrap();
+
+        let emitted_pm = EmittedPipelinedMetadata {
+            rel_path: PathBuf::from("libfoo-abc.rmeta"),
+            digest: blake3::hash(sentinel).to_hex().to_string(),
+            rewritten_artifact_path: published_rmeta.to_string_lossy().into_owned(),
+        };
+
+        let mut cfg = Config {
+            data_dir: Some(data_dir),
+            ..Config::default()
+        };
+        cfg.client.disable = false;
+        let dag_store = DagStore::new(cfg.client_dag_dir());
+        let client_env = base_test_env();
+
+        let args = vec![
+            "--crate-name".to_string(),
+            "foo".to_string(),
+            "--crate-type".to_string(),
+            "lib".to_string(),
+            "--edition".to_string(),
+            "2021".to_string(),
+            "--emit=dep-info,metadata,link".to_string(),
+            "-C".to_string(),
+            "extra-filename=-abc".to_string(),
+            "--error-format=json".to_string(),
+            "--json=artifacts".to_string(),
+            "--out-dir".to_string(),
+            emit_root.to_string_lossy().into_owned(),
+            "lib.rs".to_string(),
+        ];
+
+        let Classification::RemoteEligible(classified) =
+            classify_rustc_args(&args, tmp.path(), None, None, None, &[])
+        else {
+            panic!("expected RemoteEligible classification");
+        };
+        let dag_ctx = dag_context_from_classified(&classified);
+
+        let mut captured_telemetry = Vec::new();
+        let out = run_local_with_dag(
+            &cfg,
+            Path::new("rustc"),
+            &args,
+            tmp.path(),
+            &client_env,
+            false,
+            false,
+            &dag_store,
+            Some(&dag_ctx),
+            None,
+            Some(&emitted_pm),
+            true,
+            None,
+            Some(&mut captured_telemetry),
+            Some("pipelined_fallback_err_test"),
+            None,
+        )
+        .await
+        .expect("run_local_with_dag should return WrapOutput on compiler error");
+        assert_ne!(out.exit_code, 0);
+
+        let meta_after = fs::metadata(&published_rmeta).unwrap();
+        assert_eq!(fs::read(&published_rmeta).unwrap(), sentinel);
+        assert_eq!(meta_after.ino(), ino_before);
+        assert_eq!(meta_after.modified().unwrap(), mtime_before);
+
+        assert!(!emit_root.join("libfoo-abc.rlib").exists());
+        assert!(!emit_root.join("foo-abc.d").exists());
+
+        for entry in fs::read_dir(&emit_root).unwrap() {
+            let name = entry.unwrap().file_name();
+            assert!(
+                !name
+                    .to_string_lossy()
+                    .starts_with(".shardc-pipelined-fallback-"),
+                "staging dir was not cleaned up: {:?}",
+                name
+            );
+        }
+
+        let stderr_str = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr_str.contains(".shardc-pipelined-fallback-"),
+            "staging path leaked into error stderr: {stderr_str}"
+        );
+        assert!(
+            !captured_telemetry.is_empty(),
+            "telemetry_stderr_out should be populated on nonzero exit"
+        );
+        assert!(
+            !String::from_utf8_lossy(&captured_telemetry).contains(".shardc-pipelined-fallback-")
+        );
     }
 }
