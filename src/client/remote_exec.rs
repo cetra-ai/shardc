@@ -1522,6 +1522,7 @@ fn apply_direct_layout_and_env(
             auto_discovery: config.client.auto_env_discovery,
             preserve_manifest_env_paths,
             canonical_manifest_dir: canon_mdir.as_deref(),
+            ..Default::default()
         },
         manifest_env_ctx.clippy_env_options,
     )

@@ -24,7 +24,12 @@ pub fn is_hard_denied_env(key: &str) -> bool {
             | "SHARDC_AUTH_TOKEN"
             | "SHARDC_BUILD_ID"
             | "SHARDC_HYDRATION_RUN_ID"
-    )
+    ) || key.eq_ignore_ascii_case("RUSTDOC")
+        || key.eq_ignore_ascii_case("RUSTDOCFLAGS")
+        || key
+            .as_bytes()
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"RUSTDOC_"))
 }
 
 /// Returns `true` if `key` looks like a secret, credential, or connection string
@@ -564,12 +569,58 @@ fn scan_balanced_macro_span(bytes: &[u8], delim_idx: usize) -> Option<usize> {
 /// char/byte-char literals, lifetimes, raw identifiers, and raw strings.
 fn scan_rs_bytes_for_env_macros(
     bytes: &[u8],
+    scan_doc_comments: bool,
     out_keys: &mut HashSet<String>,
     found_bin_exe_prefix: &mut bool,
     found_tmpdir: &mut bool,
 ) {
     let mut i = 0;
     while i < bytes.len() {
+        if scan_doc_comments {
+            // Line doc comments: outer `///` (not `////`) or inner `//!`
+            if bytes[i] == b'/'
+                && bytes.get(i + 1) == Some(&b'/')
+                && ((bytes.get(i + 2) == Some(&b'/') && bytes.get(i + 3) != Some(&b'/'))
+                    || bytes.get(i + 2) == Some(&b'!'))
+            {
+                let line_end = bytes[i + 3..]
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map_or(bytes.len(), |off| i + 3 + off);
+                scan_rs_bytes_for_env_macros(
+                    &bytes[i + 3..line_end],
+                    false,
+                    out_keys,
+                    found_bin_exe_prefix,
+                    found_tmpdir,
+                );
+                i = line_end;
+                continue;
+            }
+            // Block doc comments: outer `/**` (not `/***` or `/**/`) or inner `/*!`
+            if bytes[i] == b'/'
+                && bytes.get(i + 1) == Some(&b'*')
+                && ((bytes.get(i + 2) == Some(&b'*')
+                    && !matches!(bytes.get(i + 3), Some(b'*' | b'/')))
+                    || bytes.get(i + 2) == Some(&b'!'))
+            {
+                let end_i = try_skip_rust_non_code(bytes, i).unwrap_or(bytes.len());
+                if end_i >= i + 5 && &bytes[end_i - 2..end_i] == b"*/" {
+                    for line in bytes[i + 3..end_i - 2].split(|&b| b == b'\n') {
+                        scan_rs_bytes_for_env_macros(
+                            line,
+                            false,
+                            out_keys,
+                            found_bin_exe_prefix,
+                            found_tmpdir,
+                        );
+                    }
+                }
+                i = end_i;
+                continue;
+            }
+        }
+
         if let Some(next_i) = try_skip_rust_non_code(bytes, i) {
             i = next_i;
             continue;
@@ -631,6 +682,7 @@ struct RsEnvScanState {
     collect_general_keys: bool,
     need_bin_exe: bool,
     need_tmpdir: bool,
+    scan_doc_comments: bool,
     found_bin_exe: bool,
     found_tmpdir: bool,
     discovered_keys: HashSet<String>,
@@ -676,6 +728,7 @@ impl RsEnvScanState {
         self.bytes_scanned += buf.len();
         scan_rs_bytes_for_env_macros(
             &buf,
+            self.scan_doc_comments,
             &mut self.discovered_keys,
             &mut self.found_bin_exe,
             &mut self.found_tmpdir,
@@ -720,6 +773,7 @@ fn scan_crate_rs_for_env(
     has_bin_exe_env: bool,
     has_tmpdir_env: bool,
     collect_general_keys: bool,
+    scan_doc_comments: bool,
 ) -> RsScanOutcome {
     let Some(rs_path) = input_rs else {
         return RsScanOutcome {
@@ -741,6 +795,7 @@ fn scan_crate_rs_for_env(
         collect_general_keys,
         need_bin_exe: has_bin_exe_env,
         need_tmpdir: has_tmpdir_env,
+        scan_doc_comments,
         found_bin_exe: false,
         found_tmpdir: false,
         discovered_keys: HashSet::new(),
@@ -796,7 +851,25 @@ pub fn detect_direct_manifest_env_macro_key(
     manifest_dir: Option<&Path>,
     input_rs: &Path,
 ) -> Option<&'static str> {
-    let outcome = scan_crate_rs_for_env(manifest_dir, Some(input_rs), false, false, true);
+    detect_direct_manifest_env_macro_key_with_doc_comments(manifest_dir, input_rs, false)
+}
+
+/// Scans a crate's `.rs` source files (reusing `scan_crate_rs_for_env`) to detect whether
+/// the crate directly invokes `env!(...)` or `option_env!(...)` for `CARGO_MANIFEST_DIR`
+/// or `CARGO_MANIFEST_PATH`, optionally scanning doc comments when `scan_doc_comments` is `true`.
+pub fn detect_direct_manifest_env_macro_key_with_doc_comments(
+    manifest_dir: Option<&Path>,
+    input_rs: &Path,
+    scan_doc_comments: bool,
+) -> Option<&'static str> {
+    let outcome = scan_crate_rs_for_env(
+        manifest_dir,
+        Some(input_rs),
+        false,
+        false,
+        true,
+        scan_doc_comments,
+    );
     if outcome.discovered_keys.contains("CARGO_MANIFEST_DIR") {
         Some("CARGO_MANIFEST_DIR")
     } else if outcome.discovered_keys.contains("CARGO_MANIFEST_PATH") {
@@ -984,6 +1057,8 @@ pub struct EnvDiscoveryOptions<'a> {
     /// Canonical prefix for `CARGO_MANIFEST_DIR`/`CARGO_MANIFEST_PATH` when
     /// `!preserve_manifest_env_paths` (defaults to `"/__shardc__/src"` when `None`).
     pub canonical_manifest_dir: Option<&'a str>,
+    pub scan_doc_comments: bool,
+    pub strip_rustc_bootstrap: bool,
 }
 
 /// Path-safe real `CARGO_MANIFEST_DIR` bind-mount check for ANY crate (including
@@ -1156,6 +1231,7 @@ pub fn collect_normalized_env_with_clippy_options(
         has_bin_exe_env,
         has_tmpdir_env,
         options.auto_discovery,
+        options.scan_doc_comments,
     );
 
     let uses_canonical_path_env_macro = rs_scan.discovered_keys.contains("CARGO_MANIFEST_DIR")
@@ -1187,7 +1263,10 @@ pub fn collect_normalized_env_with_clippy_options(
     let mut blocked_secret_keys: BTreeSet<String> = BTreeSet::new();
 
     for (key, val) in client_env {
-        if is_hard_denied_env(key) || is_clippy_env_key(key) {
+        if is_hard_denied_env(key)
+            || is_clippy_env_key(key)
+            || (options.strip_rustc_bootstrap && key.eq_ignore_ascii_case("RUSTC_BOOTSTRAP"))
+        {
             continue;
         }
         let allowlisted = is_allowlisted_cargo_env(key);
@@ -1804,7 +1883,13 @@ fn main() {
         let mut keys = HashSet::new();
         let mut found_bin_exe = false;
         let mut found_tmpdir = false;
-        scan_rs_bytes_for_env_macros(src, &mut keys, &mut found_bin_exe, &mut found_tmpdir);
+        scan_rs_bytes_for_env_macros(
+            src,
+            false,
+            &mut keys,
+            &mut found_bin_exe,
+            &mut found_tmpdir,
+        );
 
         for expected in ["A", "B", "C", "D", "AFTER_TRAPS", "AFTER_NON_LITERAL_TRAPS"] {
             assert!(keys.contains(expected), "missing key {expected}");
@@ -1867,6 +1952,7 @@ fn main() {
                 auto_discovery: false,
                 preserve_manifest_env_paths: false,
                 canonical_manifest_dir: None,
+                ..Default::default()
             },
         );
         let disabled_map: HashMap<String, String> = disabled
@@ -1904,6 +1990,7 @@ fn main() {
                 auto_discovery: true,
                 preserve_manifest_env_paths: false,
                 canonical_manifest_dir: None,
+                ..Default::default()
             },
         );
         assert_eq!(
@@ -2691,5 +2778,231 @@ fn main() {
         let mut sorted = keys.clone();
         sorted.sort();
         assert_eq!(keys, sorted);
+    }
+
+    #[test]
+    fn doc_comment_env_scanning_and_rustdoc_hard_deny() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mdir = tmp.path();
+        fs::create_dir_all(mdir.join("src")).unwrap();
+        let lib_rs = mdir.join("src/lib.rs");
+        fs::write(
+            &lib_rs,
+            br#"
+/// ```
+/// let _ = env!("DOC_KEY");
+/// let _ = env!("CARGO_BIN_EXE_mybin");
+/// let _ = env!("CARGO_TARGET_TMPDIR");
+/// let _ = env!("CARGO_MANIFEST_DIR");
+/// ```
+//! ```
+//! let _ = option_env!("INNER_DOC_KEY");
+//! ```
+/**
+ * ```
+ * let _ = env!("BLOCK_DOC_KEY");
+ * ```
+ */
+/*!
+ * ```
+ * let _ = env!("INNER_BLOCK_KEY");
+ * ```
+ */
+/// See "quote
+/// let _ = env!("AFTER_LINE_QUOTE");
+/** See "quote
+ * let _ = env!("AFTER_BLOCK_QUOTE");
+ */
+// let _ = env!("IGNORED");
+//// let _ = env!("IGNORED_4SLASH");
+/* let _ = env!("IGNORED_BLOCK"); */
+/*** let _ = env!("IGNORED_3STAR"); */
+/**/
+pub fn dummy() {}
+"#,
+        )
+        .unwrap();
+
+        let mut client_env = HashMap::new();
+        client_env.insert("DOC_KEY".into(), "1".into());
+        client_env.insert("INNER_DOC_KEY".into(), "2".into());
+        client_env.insert("BLOCK_DOC_KEY".into(), "3".into());
+        client_env.insert("INNER_BLOCK_KEY".into(), "4".into());
+        client_env.insert("AFTER_LINE_QUOTE".into(), "5".into());
+        client_env.insert("AFTER_BLOCK_QUOTE".into(), "6".into());
+        client_env.insert("IGNORED".into(), "x".into());
+        client_env.insert("IGNORED_4SLASH".into(), "x".into());
+        client_env.insert("IGNORED_BLOCK".into(), "x".into());
+        client_env.insert("IGNORED_3STAR".into(), "x".into());
+        client_env.insert("CARGO_BIN_EXE_mybin".into(), "/tmp/mybin".into());
+        client_env.insert("CARGO_TARGET_TMPDIR".into(), "/tmp/tmpdir".into());
+        client_env.insert(
+            "CARGO_MANIFEST_DIR".into(),
+            mdir.to_string_lossy().into_owned(),
+        );
+        client_env.insert("RUSTC_BOOTSTRAP".into(), "1".into());
+        client_env.insert("RUSTDOC".into(), "/usr/bin/rustdoc".into());
+        client_env.insert("RUSTDOCFLAGS".into(), "-D warnings".into());
+        client_env.insert("RUSTDOC_DOCTEST_BIN_PATH".into(), "/tmp/bin".into());
+
+        // 1. scan_doc_comments: false ignores all doc-comment env macros and on-demand keys.
+        let res_off = collect_normalized_env_with_options(
+            &client_env,
+            Some(mdir),
+            None,
+            &[],
+            &EnvDiscoveryOptions {
+                input_rs: Some(&lib_rs),
+                auto_discovery: true,
+                scan_doc_comments: false,
+                ..Default::default()
+            },
+        );
+        assert!(!res_off.uses_canonical_path_env_macro);
+        assert_eq!(
+            detect_direct_manifest_env_macro_key_with_doc_comments(Some(mdir), &lib_rs, false),
+            None
+        );
+        let map_off: HashMap<String, String> = res_off
+            .env_vars
+            .iter()
+            .map(|e| (e.key.clone(), e.value.clone()))
+            .collect();
+        for k in [
+            "DOC_KEY",
+            "INNER_DOC_KEY",
+            "BLOCK_DOC_KEY",
+            "INNER_BLOCK_KEY",
+            "AFTER_LINE_QUOTE",
+            "AFTER_BLOCK_QUOTE",
+            "CARGO_BIN_EXE_mybin",
+            "CARGO_TARGET_TMPDIR",
+        ] {
+            assert!(
+                !map_off.contains_key(k),
+                "scan_doc_comments=false must ignore {k}"
+            );
+        }
+        assert_eq!(map_off.get("RUSTC_BOOTSTRAP").map(String::as_str), Some("1"));
+
+        // 2. scan_doc_comments: true discovers doc-comment keys (including across unclosed quotes)
+        //    and ignores non-doc comments; strip_rustc_bootstrap strips RUSTC_BOOTSTRAP even if
+        //    present in client_env and forward_env.
+        let forward = vec![
+            "RUSTC_BOOTSTRAP".to_string(),
+            "RUSTDOC".to_string(),
+            "RUSTDOCFLAGS".to_string(),
+            "RUSTDOC_DOCTEST_BIN_PATH".to_string(),
+        ];
+        let res_on = collect_normalized_env_with_options(
+            &client_env,
+            Some(mdir),
+            None,
+            &forward,
+            &EnvDiscoveryOptions {
+                input_rs: Some(&lib_rs),
+                auto_discovery: true,
+                scan_doc_comments: true,
+                strip_rustc_bootstrap: true,
+                ..Default::default()
+            },
+        );
+        assert!(res_on.uses_canonical_path_env_macro);
+        assert_eq!(
+            detect_direct_manifest_env_macro_key_with_doc_comments(Some(mdir), &lib_rs, true),
+            Some("CARGO_MANIFEST_DIR")
+        );
+        let map_on: HashMap<String, String> = res_on
+            .env_vars
+            .iter()
+            .map(|e| (e.key.clone(), e.value.clone()))
+            .collect();
+        for expected in [
+            "DOC_KEY",
+            "INNER_DOC_KEY",
+            "BLOCK_DOC_KEY",
+            "INNER_BLOCK_KEY",
+            "AFTER_LINE_QUOTE",
+            "AFTER_BLOCK_QUOTE",
+            "CARGO_BIN_EXE_mybin",
+            "CARGO_TARGET_TMPDIR",
+        ] {
+            assert!(
+                map_on.contains_key(expected),
+                "scan_doc_comments=true missing {expected}"
+            );
+        }
+        for ignored in [
+            "IGNORED",
+            "IGNORED_4SLASH",
+            "IGNORED_BLOCK",
+            "IGNORED_3STAR",
+            "RUSTC_BOOTSTRAP",
+            "RUSTDOC",
+            "RUSTDOCFLAGS",
+            "RUSTDOC_DOCTEST_BIN_PATH",
+        ] {
+            assert!(
+                !map_on.contains_key(ignored),
+                "must exclude {ignored}"
+            );
+        }
+
+        // 3. With auto_discovery: false, CARGO_BIN_EXE_* and CARGO_TARGET_TMPDIR in doc comments
+        //    are still discovered when scan_doc_comments == true and ignored when false.
+        let on_demand_on = collect_normalized_env_with_options(
+            &client_env,
+            Some(mdir),
+            None,
+            &[],
+            &EnvDiscoveryOptions {
+                input_rs: Some(&lib_rs),
+                auto_discovery: false,
+                scan_doc_comments: true,
+                ..Default::default()
+            },
+        );
+        let on_demand_on_map: HashMap<String, String> = on_demand_on
+            .env_vars
+            .iter()
+            .map(|e| (e.key.clone(), e.value.clone()))
+            .collect();
+        assert!(on_demand_on_map.contains_key("CARGO_BIN_EXE_mybin"));
+        assert!(on_demand_on_map.contains_key("CARGO_TARGET_TMPDIR"));
+        assert!(!on_demand_on_map.contains_key("DOC_KEY"));
+
+        let on_demand_off = collect_normalized_env_with_options(
+            &client_env,
+            Some(mdir),
+            None,
+            &[],
+            &EnvDiscoveryOptions {
+                input_rs: Some(&lib_rs),
+                auto_discovery: false,
+                scan_doc_comments: false,
+                ..Default::default()
+            },
+        );
+        let on_demand_off_map: HashMap<String, String> = on_demand_off
+            .env_vars
+            .iter()
+            .map(|e| (e.key.clone(), e.value.clone()))
+            .collect();
+        assert!(!on_demand_off_map.contains_key("CARGO_BIN_EXE_mybin"));
+        assert!(!on_demand_off_map.contains_key("CARGO_TARGET_TMPDIR"));
+
+        // 4. Case-insensitive RUSTDOC* hard-deny checks.
+        for denied in [
+            "RUSTDOC",
+            "rustdoc",
+            "RUSTDOCFLAGS",
+            "rustdocflags",
+            "RUSTDOC_DOCTEST_BIN_PATH",
+            "rustdoc_custom",
+        ] {
+            assert!(is_hard_denied_env(denied), "{denied} must be hard-denied");
+        }
+        assert!(!is_hard_denied_env("RUSTC_WRAPPER"));
+        assert!(!is_hard_denied_env("CARGO_PKG_NAME"));
     }
 }
