@@ -279,8 +279,15 @@ pub fn validate_mcp_cargo_args(args: &[String]) -> Result<(), String> {
         if arg == "--config" || arg.starts_with("--config=") {
             return Err("`--config` overrides are not allowed in shardc_cargo".to_string());
         }
-        if arg == "-Z" || arg.starts_with("-Z") {
-            return Err("`-Z` unstable flags are not allowed in shardc_cargo".to_string());
+        if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+            for ch in arg[1..].chars() {
+                if ch == 'Z' {
+                    return Err("`-Z` unstable flags are not allowed in shardc_cargo".to_string());
+                }
+                if matches!(ch, 'p' | 'F' | 'j' | 'm') {
+                    break;
+                }
+            }
         }
         if arg == "--unstable-options" {
             return Err("`--unstable-options` is not allowed in shardc_cargo".to_string());
@@ -594,29 +601,28 @@ async fn execute_mcp_cargo(
         }
     };
 
-    let mut cmd_args: Vec<String> = Vec::new();
+    let mut cmd = tokio::process::Command::new(&exe);
+    let mut recorded_command: Vec<String> = vec![exe.to_string_lossy().into_owned()];
     if let Some(ref cfg) = ctx.config_path {
-        cmd_args.push("--config".to_string());
-        cmd_args.push(cfg.to_string_lossy().into_owned());
+        cmd.arg("--config").arg(cfg);
+        recorded_command.push("--config".to_string());
+        recorded_command.push(cfg.to_string_lossy().into_owned());
     }
     if let Some(ref ca) = ctx.tls_ca_cert {
-        cmd_args.push("--tls-ca-cert".to_string());
-        cmd_args.push(ca.to_string_lossy().into_owned());
+        cmd.arg("--tls-ca-cert").arg(ca);
+        recorded_command.push("--tls-ca-cert".to_string());
+        recorded_command.push(ca.to_string_lossy().into_owned());
     }
     if let Some(ref tok) = ctx.auth_token_file {
-        cmd_args.push("--auth-token-file".to_string());
-        cmd_args.push(tok.to_string_lossy().into_owned());
+        cmd.arg("--auth-token-file").arg(tok);
+        recorded_command.push("--auth-token-file".to_string());
+        recorded_command.push(tok.to_string_lossy().into_owned());
     }
-    cmd_args.push("cargo".to_string());
-    cmd_args.extend(cargo_args.args.iter().cloned());
+    cmd.arg("cargo").args(&cargo_args.args);
+    recorded_command.push("cargo".to_string());
+    recorded_command.extend(cargo_args.args.iter().cloned());
 
-    let recorded_command: Vec<String> = std::iter::once(exe.to_string_lossy().into_owned())
-        .chain(cmd_args.iter().cloned())
-        .collect();
-
-    let mut cmd = tokio::process::Command::new(&exe);
-    cmd.args(&cmd_args)
-        .current_dir(&resolved_cwd)
+    cmd.current_dir(&resolved_cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -686,13 +692,27 @@ async fn execute_mcp_cargo(
         }
     }
 
-    let stdout_out = match tokio::time::timeout(Duration::from_secs(2), stdout_task).await {
+    let stdout_abort = stdout_task.abort_handle();
+    let stderr_abort = stderr_task.abort_handle();
+    let (stdout_res, stderr_res) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(2), stdout_task),
+        tokio::time::timeout(Duration::from_secs(2), stderr_task),
+    );
+    let stdout_out = match stdout_res {
         Ok(Ok(Ok(out))) => out,
-        _ => CappedStreamOutput::default(),
+        Ok(_) => CappedStreamOutput::default(),
+        Err(_) => {
+            stdout_abort.abort();
+            CappedStreamOutput::default()
+        }
     };
-    let stderr_out = match tokio::time::timeout(Duration::from_secs(2), stderr_task).await {
+    let stderr_out = match stderr_res {
         Ok(Ok(Ok(out))) => out,
-        _ => CappedStreamOutput::default(),
+        Ok(_) => CappedStreamOutput::default(),
+        Err(_) => {
+            stderr_abort.abort();
+            CappedStreamOutput::default()
+        }
     };
 
     let duration_ms = started.elapsed().as_millis() as u64;
@@ -751,6 +771,8 @@ mod tests {
             vec_args(&["+1.85.0", "bench"]),
             vec_args(&["doc", "--no-deps"]),
             vec_args(&["test", "--", "--nocapture", "-Zignored-after-dash"]),
+            vec_args(&["build", "-FZero"]),
+            vec_args(&["build", "-pZstd"]),
         ] {
             assert!(
                 validate_mcp_cargo_args(&case).is_ok(),
@@ -779,6 +801,10 @@ mod tests {
             vec_args(&["build", "--config=foo"]),
             vec_args(&["build", "-Z", "unstable-options"]),
             vec_args(&["build", "-Zunstable-options"]),
+            vec_args(&["build", "-vZ", "unstable-options"]),
+            vec_args(&["test", "-qZunstable-options"]),
+            vec_args(&["build", "-rZ", "help"]),
+            vec_args(&["build", "-rqZunstable-options"]),
             vec_args(&["build", "--unstable-options"]),
             vec_args(&["build", "--rustc-wrapper", "/tmp/evil"]),
             vec_args(&["build", "--rustc-wrapper=/tmp/evil"]),

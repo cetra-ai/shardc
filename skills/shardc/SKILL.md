@@ -75,7 +75,7 @@ Optional flags: `--default-cwd <DIR>` (default working directory for `shardc_car
 
 ## Troubleshooting
 
-- **Local fallback / coordinator unreachable**: `shardc` transparently falls back to local `rustc` execution if the coordinator is offline or unreachable (`--no-cache` or `SHARDC_DISABLE=1` also forces local execution). Run `shardc doctor` (or `shardc_doctor`) to inspect connectivity, auth token validity, and daemon status.
+- **Local fallback / coordinator unreachable**: `shardc` transparently falls back to local `rustc` execution if the coordinator is offline or unreachable (`SHARDC_DISABLE=1` or `client.disable = true` also forces local execution, whereas `shardc --no-cache cargo ...` or `SHARDC_NO_CACHE=1` bypasses remote Action Cache hits while still compiling remotely). Run `shardc doctor` (or `shardc_doctor`) to inspect connectivity, auth token validity, and daemon status.
 - **Build-Without-Bytes (BwoB) stubs**: With BwoB enabled, unreferenced `.rlib`/`.rmeta` artifacts in `target/` may remain lightweight stubs until needed by linking, `rustdoc`, or `test`. To inspect why stubs were or were not hydrated in a target directory, run:
   ```bash
   shardc hydrate --why
