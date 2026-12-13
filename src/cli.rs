@@ -69,6 +69,20 @@ pub enum Command {
         require_sandboxed_workers: Option<bool>,
         #[arg(long)]
         metrics_listen: Option<String>,
+        #[arg(long)]
+        advertised_burst_cores: Option<u32>,
+        #[arg(long)]
+        s3_bucket: Option<String>,
+        #[arg(long)]
+        s3_region: Option<String>,
+        #[arg(long)]
+        s3_endpoint_url: Option<String>,
+        #[arg(long)]
+        s3_prefix: Option<String>,
+        #[arg(long)]
+        s3_tier_threshold_bytes: Option<u64>,
+        #[arg(long)]
+        s3_presign_ttl_secs: Option<u64>,
     },
     Worker {
         #[arg(long)]
@@ -103,6 +117,10 @@ pub enum Command {
         cgroup_cpu_mode: Option<String>,
         #[arg(long)]
         cgroup_root: Option<PathBuf>,
+        #[arg(long)]
+        drain_timeout_secs: Option<u64>,
+        #[arg(long)]
+        imds_spot_monitor: bool,
     },
     #[command(disable_help_flag = true, disable_version_flag = true)]
     Wrap {
@@ -784,6 +802,8 @@ mod tests {
                     bwrap_path,
                     cgroup_cpu_mode,
                     cgroup_root,
+                    drain_timeout_secs,
+                    imds_spot_monitor,
                 } => {
                     assert_eq!(coordinator.as_deref(), Some("http://10.0.0.1:9876"));
                     assert!(data_dir.is_none());
@@ -801,6 +821,8 @@ mod tests {
                     assert!(bwrap_path.is_none());
                     assert!(cgroup_cpu_mode.is_none());
                     assert!(cgroup_root.is_none());
+                    assert!(drain_timeout_secs.is_none());
+                    assert!(!imds_spot_monitor);
                 }
                 other => panic!("expected Worker, got {other:?}"),
             },
@@ -1033,6 +1055,13 @@ mod tests {
                     auth_db,
                     require_sandboxed_workers,
                     metrics_listen,
+                    advertised_burst_cores,
+                    s3_bucket,
+                    s3_region,
+                    s3_endpoint_url,
+                    s3_prefix,
+                    s3_tier_threshold_bytes,
+                    s3_presign_ttl_secs,
                 } => {
                     assert_eq!(listen.as_deref(), Some("0.0.0.0:9443"));
                     assert!(data_dir.is_none());
@@ -1043,6 +1072,13 @@ mod tests {
                     assert!(auth_db.is_none());
                     assert!(require_sandboxed_workers.is_none());
                     assert!(metrics_listen.is_none());
+                    assert!(advertised_burst_cores.is_none());
+                    assert!(s3_bucket.is_none());
+                    assert!(s3_region.is_none());
+                    assert!(s3_endpoint_url.is_none());
+                    assert!(s3_prefix.is_none());
+                    assert!(s3_tier_threshold_bytes.is_none());
+                    assert!(s3_presign_ttl_secs.is_none());
                 }
                 other => panic!("expected Coordinator, got {other:?}"),
             },
@@ -2154,6 +2190,53 @@ mod tests {
             Invocation::Command(cli) => match cli.command {
                 Command::Disable { json } => assert!(json),
                 other => panic!("expected Command::Disable, got {other:?}"),
+            },
+            other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_m11a_coordinator_and_worker_flags() {
+        let coord_inv = parse_invocation(
+            &args(&["shardc", "coordinator", "--advertised-burst-cores", "128"]),
+            false,
+        )
+        .unwrap();
+        match coord_inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Coordinator {
+                    advertised_burst_cores,
+                    ..
+                } => {
+                    assert_eq!(advertised_burst_cores, Some(128));
+                }
+                other => panic!("expected Command::Coordinator, got {other:?}"),
+            },
+            other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+
+        let worker_inv = parse_invocation(
+            &args(&[
+                "shardc",
+                "worker",
+                "--drain-timeout-secs",
+                "90",
+                "--imds-spot-monitor",
+            ]),
+            false,
+        )
+        .unwrap();
+        match worker_inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Worker {
+                    drain_timeout_secs,
+                    imds_spot_monitor,
+                    ..
+                } => {
+                    assert_eq!(drain_timeout_secs, Some(90));
+                    assert!(imds_spot_monitor);
+                }
+                other => panic!("expected Command::Worker, got {other:?}"),
             },
             other => panic!("expected Invocation::Command, got {other:?}"),
         }

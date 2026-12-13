@@ -231,6 +231,13 @@ fn run() -> anyhow::Result<i32> {
                     auth_db,
                     require_sandboxed_workers,
                     metrics_listen,
+                    advertised_burst_cores,
+                    s3_bucket,
+                    s3_region,
+                    s3_endpoint_url,
+                    s3_prefix,
+                    s3_tier_threshold_bytes,
+                    s3_presign_ttl_secs,
                 } => {
                     if let Some(l) = listen {
                         config.coordinator.listen_addr = l;
@@ -271,6 +278,30 @@ fn run() -> anyhow::Result<i32> {
                             config.coordinator.metrics_listen_addr = Some(trimmed.to_string());
                         }
                     }
+                    if let Some(cores) = advertised_burst_cores {
+                        config.coordinator.advertised_burst_cores = cores;
+                    }
+                    if let Some(bucket) = s3_bucket {
+                        config.coordinator.s3_bucket = Some(bucket);
+                    }
+                    if let Some(region) = s3_region {
+                        config.coordinator.s3_region = region;
+                    }
+                    if let Some(ep) = s3_endpoint_url {
+                        config.coordinator.s3_endpoint_url = Some(ep);
+                    }
+                    if let Some(prefix) = s3_prefix {
+                        config.coordinator.s3_prefix = prefix;
+                    }
+                    if let Some(threshold) = s3_tier_threshold_bytes {
+                        config.coordinator.s3_tier_threshold_bytes = threshold;
+                    }
+                    if let Some(ttl) = s3_presign_ttl_secs {
+                        config.coordinator.s3_presign_ttl_secs = ttl;
+                    }
+                    shardc::config::validate_and_normalize_coordinator_s3_config(
+                        &mut config.coordinator,
+                    )?;
                     anyhow::ensure!(
                         !(config.coordinator.multi_tenant
                             && config.coordinator.auth_token_file.is_some()),
@@ -296,6 +327,8 @@ fn run() -> anyhow::Result<i32> {
                     bwrap_path,
                     cgroup_cpu_mode,
                     cgroup_root,
+                    drain_timeout_secs,
+                    imds_spot_monitor,
                 } => {
                     if let Some(c) = coordinator {
                         config.worker.coordinator_url = c;
@@ -359,6 +392,21 @@ fn run() -> anyhow::Result<i32> {
                         } else {
                             Some(root)
                         };
+                    }
+                    if let Some(secs) = drain_timeout_secs {
+                        anyhow::ensure!(
+                            (shardc::config::MIN_WORKER_DRAIN_TIMEOUT_SECS
+                                ..=shardc::config::MAX_WORKER_DRAIN_TIMEOUT_SECS)
+                                .contains(&secs),
+                            "worker.drain_timeout_secs must be in {}..={}, got {}",
+                            shardc::config::MIN_WORKER_DRAIN_TIMEOUT_SECS,
+                            shardc::config::MAX_WORKER_DRAIN_TIMEOUT_SECS,
+                            secs
+                        );
+                        config.worker.drain_timeout_secs = secs;
+                    }
+                    if imds_spot_monitor {
+                        config.worker.imds_spot_monitor = true;
                     }
                     shardc::direct_fetch::validate_worker_direct_cas_config(
                         &config.worker.cas_listen,

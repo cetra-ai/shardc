@@ -161,6 +161,45 @@ message ReleaseSessionLeaseRequest {
 
 message ReleaseSessionLeaseResponse {}
 
+message PresignedBlobUrl {
+  string digest = 1;
+  string url = 2;
+  uint64 raw_size_bytes = 3;
+  uint64 expires_at_unix_secs = 4;
+}
+
+message GetPresignedDownloadUrlsRequest {
+  repeated string digests = 1;
+}
+
+message GetPresignedDownloadUrlsResponse {
+  repeated PresignedBlobUrl urls = 1;
+}
+
+message PresignedUploadItem {
+  string digest = 1;
+  uint64 raw_size_bytes = 2;
+}
+
+message RequestPresignedUploadUrlsRequest {
+  repeated PresignedUploadItem items = 1;
+}
+
+message RequestPresignedUploadUrlsResponse {
+  repeated PresignedBlobUrl upload_urls = 1;
+  repeated string already_present_digests = 2;
+  uint64 tier_threshold_bytes = 3;
+}
+
+message ConfirmPresignedUploadsRequest {
+  repeated PresignedUploadItem items = 1;
+}
+
+message ConfirmPresignedUploadsResponse {
+  repeated string confirmed_digests = 1;
+  repeated string missing_digests = 2;
+}
+
 service CasService {
   rpc FindMissingBlobs(FindMissingBlobsRequest) returns (FindMissingBlobsResponse);
   rpc UploadBlob(stream BlobChunk) returns (UploadBlobResponse);
@@ -170,6 +209,9 @@ service CasService {
   rpc BatchDownloadBlobs(BatchDownloadBlobsRequest) returns (stream BatchDownloadBlobEvent);
   rpc RenewSessionLease(RenewSessionLeaseRequest) returns (RenewSessionLeaseResponse);
   rpc ReleaseSessionLease(ReleaseSessionLeaseRequest) returns (ReleaseSessionLeaseResponse);
+  rpc GetPresignedDownloadUrls(GetPresignedDownloadUrlsRequest) returns (GetPresignedDownloadUrlsResponse);
+  rpc RequestPresignedUploadUrls(RequestPresignedUploadUrlsRequest) returns (RequestPresignedUploadUrlsResponse);
+  rpc ConfirmPresignedUploads(ConfirmPresignedUploadsRequest) returns (ConfirmPresignedUploadsResponse);
 }
 
 // --- Execution Service (Client -> Coordinator) ---
@@ -213,6 +255,7 @@ message ClusterStatus {
   uint64 action_cache_hits = 7;
   uint64 action_cache_misses = 8;
   bool supports_crates_io_fetch = 9;
+  uint32 advertised_burst_cores = 10;
 }
 
 message GetActionResultRequest {
@@ -623,6 +666,10 @@ message CJobCompleted {
   bool embeds_canonical_path = 5;
 }
 
+message WorkerDraining {}
+
+message DrainWorkerSignal {}
+
 message WorkerToCoordinator {
   oneof msg {
     WorkerRegister register = 1;
@@ -639,6 +686,7 @@ message WorkerToCoordinator {
     JobSlotsReleased job_slots_released = 12;
     JobSlotsRequest job_slots_request = 13;
     CJobCompleted c_job_completed = 14;
+    WorkerDraining draining = 15;
   }
 }
 
@@ -701,6 +749,7 @@ message CoordinatorToWorker {
     BitcodeCguResult bitcode_cgu_result = 8;
     JobSlotsGrant job_slots_grant = 9;
     AssignCJob assign_c_job = 10;
+    DrainWorkerSignal drain = 11;
   }
 }
 
@@ -832,6 +881,39 @@ message SetTenantSuspendedResponse {
   uint64 released_session_leases = 4;
 }
 
+message WorkerAdminInfo {
+  string worker_id = 1;
+  string pool = 2;
+  uint32 cpu_cores = 3;
+  uint32 max_concurrent_jobs = 4;
+  uint32 active_jobs = 5;
+  uint32 active_bitcode_tasks = 6;
+  uint32 occupied_slots = 7;
+  bool draining = 8;
+  uint64 connected_at_unix_secs = 9;
+  uint64 idle_since_unix_secs = 10;
+}
+
+message ListWorkersRequest {}
+
+message ListWorkersResponse {
+  repeated WorkerAdminInfo workers = 1;
+  uint64 wait_queue_depth = 2;
+  uint64 dispatchable_wait_queue_depth = 3;
+  uint64 ready_occupied_slots = 4;
+}
+
+message DrainWorkerRequest {
+  string worker_id = 1;
+}
+
+message DrainWorkerResponse {
+  bool found = 1;
+  bool draining = 2;
+  uint32 active_jobs = 3;
+  uint32 active_bitcode_tasks = 4;
+}
+
 service AdminService {
   rpc CreateToken(CreateTokenRequest) returns (CreateTokenResponse);
   rpc ListTokens(ListTokensRequest) returns (ListTokensResponse);
@@ -839,6 +921,8 @@ service AdminService {
   rpc RotateToken(RotateTokenRequest) returns (RotateTokenResponse);
   rpc UpdateTenantQuotas(UpdateTenantQuotasRequest) returns (UpdateTenantQuotasResponse);
   rpc SetTenantSuspended(SetTenantSuspendedRequest) returns (SetTenantSuspendedResponse);
+  rpc ListWorkers(ListWorkersRequest) returns (ListWorkersResponse);
+  rpc DrainWorker(DrainWorkerRequest) returns (DrainWorkerResponse);
 }
 
 // --- Usage Service (M9d) ---

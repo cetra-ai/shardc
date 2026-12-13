@@ -13,7 +13,7 @@ flate2 = "1.1.11"
 glob = "0.3.4"
 libc = "0.2.191"
 prost = "0.14.6"
-reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls", "http2", "system-proxy"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls", "http2", "system-proxy", "stream"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"

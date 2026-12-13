@@ -555,6 +555,27 @@ impl CasService for ProxyCasService {
             .release_session_lease(request.into_inner())
             .await
     }
+
+    async fn get_presigned_download_urls(
+        &self,
+        _request: Request<shardc::proto::GetPresignedDownloadUrlsRequest>,
+    ) -> Result<Response<shardc::proto::GetPresignedDownloadUrlsResponse>, Status> {
+        Err(Status::unimplemented("presigned S3 CAS RPC not implemented"))
+    }
+
+    async fn request_presigned_upload_urls(
+        &self,
+        _request: Request<shardc::proto::RequestPresignedUploadUrlsRequest>,
+    ) -> Result<Response<shardc::proto::RequestPresignedUploadUrlsResponse>, Status> {
+        Err(Status::unimplemented("presigned S3 CAS RPC not implemented"))
+    }
+
+    async fn confirm_presigned_uploads(
+        &self,
+        _request: Request<shardc::proto::ConfirmPresignedUploadsRequest>,
+    ) -> Result<Response<shardc::proto::ConfirmPresignedUploadsResponse>, Status> {
+        Err(Status::unimplemented("presigned S3 CAS RPC not implemented"))
+    }
 }
 
 struct ProxyExecutionService {
@@ -893,6 +914,27 @@ impl CasService for WorkerCasStatusProxyImpl {
         _request: Request<ReleaseSessionLeaseRequest>,
     ) -> Result<Response<ReleaseSessionLeaseResponse>, Status> {
         Err(Status::permission_denied("read-only proxy"))
+    }
+
+    async fn get_presigned_download_urls(
+        &self,
+        _request: Request<shardc::proto::GetPresignedDownloadUrlsRequest>,
+    ) -> Result<Response<shardc::proto::GetPresignedDownloadUrlsResponse>, Status> {
+        Err(Status::unimplemented("presigned S3 CAS RPC not implemented"))
+    }
+
+    async fn request_presigned_upload_urls(
+        &self,
+        _request: Request<shardc::proto::RequestPresignedUploadUrlsRequest>,
+    ) -> Result<Response<shardc::proto::RequestPresignedUploadUrlsResponse>, Status> {
+        Err(Status::unimplemented("presigned S3 CAS RPC not implemented"))
+    }
+
+    async fn confirm_presigned_uploads(
+        &self,
+        _request: Request<shardc::proto::ConfirmPresignedUploadsRequest>,
+    ) -> Result<Response<shardc::proto::ConfirmPresignedUploadsResponse>, Status> {
+        Err(Status::unimplemented("presigned S3 CAS RPC not implemented"))
     }
 }
 

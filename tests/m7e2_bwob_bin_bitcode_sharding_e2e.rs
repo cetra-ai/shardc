@@ -621,6 +621,7 @@ impl MockWorkerHandle {
                                 | Some(coordinator_to_worker::Msg::BitcodeCguResult(_))
                                 | Some(coordinator_to_worker::Msg::JobSlotsGrant(_))
                                 | Some(coordinator_to_worker::Msg::AssignCJob(_))
+                                | Some(coordinator_to_worker::Msg::Drain(_))
                                 | None => {}
                             },
                             Ok(None) | Err(_) => break,
@@ -1102,6 +1103,27 @@ impl CasService for ProxyCasService {
         self.client()
             .release_session_lease(request.into_inner())
             .await
+    }
+
+    async fn get_presigned_download_urls(
+        &self,
+        _request: Request<shardc::proto::GetPresignedDownloadUrlsRequest>,
+    ) -> Result<Response<shardc::proto::GetPresignedDownloadUrlsResponse>, Status> {
+        Err(Status::unimplemented("presigned S3 CAS RPC not implemented"))
+    }
+
+    async fn request_presigned_upload_urls(
+        &self,
+        _request: Request<shardc::proto::RequestPresignedUploadUrlsRequest>,
+    ) -> Result<Response<shardc::proto::RequestPresignedUploadUrlsResponse>, Status> {
+        Err(Status::unimplemented("presigned S3 CAS RPC not implemented"))
+    }
+
+    async fn confirm_presigned_uploads(
+        &self,
+        _request: Request<shardc::proto::ConfirmPresignedUploadsRequest>,
+    ) -> Result<Response<shardc::proto::ConfirmPresignedUploadsResponse>, Status> {
+        Err(Status::unimplemented("presigned S3 CAS RPC not implemented"))
     }
 }
 

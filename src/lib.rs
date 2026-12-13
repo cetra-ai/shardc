@@ -12,6 +12,7 @@ pub mod jobserver;
 pub mod path_leak;
 pub mod prewarm;
 pub mod proto;
+pub mod s3_cas;
 pub mod stub;
 pub mod telemetry;
 pub mod transport;

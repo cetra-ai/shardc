@@ -886,6 +886,19 @@ pub fn matching_cluster_cores(status: &ClusterStatus, target_triple: &str) -> u3
         .fold(0u32, |acc, w| acc.saturating_add(w.max_concurrent_jobs))
 }
 
+/// Returns the effective cluster core count for `CARGO_BUILD_JOBS` amplification.
+///
+/// Only expands to `status.advertised_burst_cores` when at least one real online worker
+/// already matches `target_triple` (`live_cores > 0`) and `advertised_burst_cores > live_cores`.
+pub fn effective_cluster_cores_for_build(status: &ClusterStatus, target_triple: &str) -> u32 {
+    let live_cores = matching_cluster_cores(status, target_triple);
+    if live_cores > 0 && status.advertised_burst_cores > live_cores {
+        status.advertised_burst_cores
+    } else {
+        live_cores
+    }
+}
+
 fn should_inject_zero_ar_date(
     deterministic_build_scripts: bool,
     existing_zero_ar_date: Option<&std::ffi::OsStr>,
@@ -1232,7 +1245,7 @@ pub async fn run_cargo(
                 && let Some(effective_target) =
                     resolve_effective_target(cargo_args, &client_env, Some(ht.as_str()))
             {
-                let cluster_cores = matching_cluster_cores(&status, &effective_target);
+                let cluster_cores = effective_cluster_cores_for_build(&status, &effective_target);
                 let local_cores = u32::try_from(
                     std::thread::available_parallelism()
                         .map(|n| n.get())
@@ -1494,6 +1507,7 @@ mod tests {
             action_cache_hits: 0,
             action_cache_misses: 0,
             supports_crates_io_fetch: false,
+            advertised_burst_cores: 0,
         };
 
         assert_eq!(
@@ -1507,6 +1521,87 @@ mod tests {
         assert_eq!(
             matching_cluster_cores(&status, "x86_64-apple-darwin"),
             0
+        );
+    }
+
+    fn cluster_status_with_worker(
+        worker_cores_and_target: Option<(u32, &str)>,
+        advertised_burst_cores: u32,
+    ) -> ClusterStatus {
+        use crate::proto::{ToolchainInfo, WorkerSummary};
+
+        let (workers, cluster_cores) = match worker_cores_and_target {
+            Some((cores, target)) => (
+                vec![WorkerSummary {
+                    worker_id: "w-base".to_string(),
+                    cpu_cores: cores,
+                    max_concurrent_jobs: cores,
+                    toolchains: vec![ToolchainInfo {
+                        host_triple: target.to_string(),
+                        target_triples: vec![target.to_string()],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                cores,
+            ),
+            None => (Vec::new(), 0),
+        };
+        ClusterStatus {
+            workers,
+            cluster_cores,
+            advertised_burst_cores,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn effective_cluster_cores_amplifies_when_matching_base_worker_online() {
+        let target = "x86_64-unknown-linux-gnu";
+        let status_32 = cluster_status_with_worker(Some((4, target)), 32);
+        assert_eq!(effective_cluster_cores_for_build(&status_32, target), 32);
+
+        let status_128 = cluster_status_with_worker(Some((4, target)), 128);
+        let amplified = effective_cluster_cores_for_build(&status_128, target);
+        assert_eq!(amplified, 128);
+        assert_eq!(
+            compute_cargo_build_jobs(amplified, 8, 64, false, true),
+            Some(64)
+        );
+        assert_eq!(
+            compute_cargo_build_jobs(amplified, 8, 128, false, true),
+            Some(128)
+        );
+    }
+
+    #[test]
+    fn effective_cluster_cores_does_not_amplify_when_no_matching_worker() {
+        let status_empty = cluster_status_with_worker(None, 128);
+        assert_eq!(
+            effective_cluster_cores_for_build(&status_empty, "x86_64-unknown-linux-gnu"),
+            0
+        );
+
+        let status_mismatch = cluster_status_with_worker(Some((4, "aarch64-unknown-linux-gnu")), 128);
+        assert_eq!(
+            effective_cluster_cores_for_build(&status_mismatch, "x86_64-unknown-linux-gnu"),
+            0
+        );
+    }
+
+    #[test]
+    fn effective_cluster_cores_preserves_live_cores_when_higher_or_burst_disabled() {
+        let target = "x86_64-unknown-linux-gnu";
+        let status_higher_live = cluster_status_with_worker(Some((96, target)), 48);
+        assert_eq!(
+            effective_cluster_cores_for_build(&status_higher_live, target),
+            96
+        );
+
+        let status_disabled = cluster_status_with_worker(Some((4, target)), 0);
+        assert_eq!(
+            effective_cluster_cores_for_build(&status_disabled, target),
+            4
         );
     }
 
@@ -1630,6 +1725,7 @@ mod tests {
             action_cache_hits: 0,
             action_cache_misses: 0,
             supports_crates_io_fetch: false,
+            advertised_burst_cores: 0,
         };
 
         assert_eq!(
