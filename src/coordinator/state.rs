@@ -19,7 +19,7 @@ use crate::config::{
     Config, CoordinatorConfig, SANDBOX_MODE_LINUX_NS, normalize_and_validate_sandbox_mode,
     normalize_tenant_pool, validate_pool_name,
 };
-use crate::coordinator::auth::{AuthPrincipal, TokenStore};
+use crate::coordinator::auth::{AuthPrincipal, LiveTrialStatus, TokenStore, TrialLimitViolation};
 use crate::coordinator::builds::BuildStore;
 use crate::coordinator::cas_visibility::CasVisibilityStore;
 use crate::coordinator::crates_io::CratesIoFetcher;
@@ -920,6 +920,7 @@ struct RegistryInner {
     bitcode_emit_txs: HashMap<String, mpsc::UnboundedSender<BitcodeCguEmit>>,
     bitcode_tasks: HashMap<String, InFlightBitcodeTask>,
     tenant_active_jobs: HashMap<String, usize>,
+    tenant_active_since: HashMap<String, Instant>,
     tenant_queued_waiters: HashMap<String, usize>,
     auto_install_history: HashMap<(String, String, String, bool), Instant>,
     wait_queue: BTreeMap<u64, QueuedWaiter>,
@@ -1410,6 +1411,128 @@ impl CoordinatorState {
             .is_some_and(|store| store.is_tenant_suspended(tenant_id))
     }
 
+    fn credit_active_compile_ms(&self, tenant_id: &str, delta_ms: u64) {
+        if tenant_id.is_empty() || delta_ms == 0 {
+            return;
+        }
+        self.usage.record_active_compile_ms(tenant_id, delta_ms);
+        if let Some(store) = self.auth_store.as_ref() {
+            store.record_trial_active_compile_ms(tenant_id, delta_ms);
+        }
+    }
+
+    pub fn live_in_flight_active_compile_ms(&self, tenant_id: &str) -> u64 {
+        if tenant_id.is_empty() {
+            return 0;
+        }
+        let inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        inner
+            .tenant_active_since
+            .get(tenant_id)
+            .map_or(0, |t| u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX))
+    }
+
+    pub fn checkpoint_active_compile_ms(&self, only_tenant: Option<&str>) {
+        let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        let credits: Vec<(String, u64)> = inner
+            .tenant_active_since
+            .iter_mut()
+            .filter(|(ns, _)| only_tenant.is_none_or(|t| ns.as_str() == t))
+            .filter_map(|(ns, active_since)| {
+                let elapsed_ms = u64::try_from(active_since.elapsed().as_millis()).unwrap_or(u64::MAX);
+                if elapsed_ms > 0 {
+                    *active_since += Duration::from_millis(elapsed_ms);
+                    Some((ns.clone(), elapsed_ms))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (ns, elapsed_ms) in credits {
+            self.credit_active_compile_ms(&ns, elapsed_ms);
+        }
+    }
+
+    pub fn check_trial_limit(&self, tenant_id: &str) -> Result<(), TrialLimitViolation> {
+        let Some(store) = self.auth_store.as_ref() else {
+            return Ok(());
+        };
+        if tenant_id.is_empty() {
+            return Ok(());
+        }
+        let inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        let live_in_flight_ms = inner
+            .tenant_active_since
+            .get(tenant_id)
+            .map_or(0, |t| u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX));
+        store.check_trial_limit(
+            tenant_id,
+            live_in_flight_ms,
+            crate::coordinator::auth::now_unix_secs(),
+        )
+    }
+
+    pub fn live_trial_status(&self, tenant_id: &str) -> LiveTrialStatus {
+        let Some(store) = self.auth_store.as_ref() else {
+            return LiveTrialStatus::default();
+        };
+        if tenant_id.is_empty() {
+            return LiveTrialStatus::default();
+        }
+        let inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        let live_in_flight_ms = inner
+            .tenant_active_since
+            .get(tenant_id)
+            .map_or(0, |t| u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX));
+        store.live_trial_status(
+            tenant_id,
+            live_in_flight_ms,
+            crate::coordinator::auth::now_unix_secs(),
+        )
+    }
+
+    pub fn shutdown_all_workers(&self) {
+        let (shutdown_txs, orphaned_senders, orphaned_bitcode) = {
+            let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+            let workers = std::mem::take(&mut inner.workers);
+            let mut shutdown_txs = Vec::with_capacity(workers.len());
+            let mut senders = Vec::new();
+            let mut bitcode_orphans = Vec::new();
+            let mut credits = Vec::new();
+            for (_worker_id, mut entry) in workers {
+                if let Some(stx) = entry.shutdown_tx.take() {
+                    shutdown_txs.push(stx);
+                }
+                drain_worker_orphans_locked(
+                    &mut inner,
+                    entry,
+                    &mut senders,
+                    &mut bitcode_orphans,
+                    &mut credits,
+                );
+            }
+            for (ns, ms) in credits {
+                self.credit_active_compile_ms(&ns, ms);
+            }
+            let waiter_keys: Vec<u64> = inner.wait_queue.keys().copied().collect();
+            for key in waiter_keys {
+                if let Some(w) = remove_waiter_locked(&mut inner, key) {
+                    w.notify.notify_one();
+                }
+            }
+            (shutdown_txs, senders, bitcode_orphans)
+        };
+
+        for stx in shutdown_txs {
+            let _ = stx.send(());
+        }
+        notify_worker_orphans(
+            orphaned_senders,
+            orphaned_bitcode,
+            "coordinator shutting down",
+        );
+    }
+
     pub fn cancel_tenant_queued_waiters(&self, tenant_id: &str) -> usize {
         if tenant_id.is_empty() {
             return 0;
@@ -1790,10 +1913,20 @@ impl CoordinatorState {
             let old_entry = inner.workers.insert(reg.worker_id, new_entry);
             let mut senders = Vec::new();
             let mut bitcode_orphans = Vec::new();
+            let mut credits = Vec::new();
             let mut old_shutdown = None;
             if let Some(mut old) = old_entry {
                 old_shutdown = old.shutdown_tx.take();
-                drain_worker_orphans_locked(&mut inner, old, &mut senders, &mut bitcode_orphans);
+                drain_worker_orphans_locked(
+                    &mut inner,
+                    old,
+                    &mut senders,
+                    &mut bitcode_orphans,
+                    &mut credits,
+                );
+            }
+            for (ns, ms) in credits {
+                self.credit_active_compile_ms(&ns, ms);
             }
             wake_eligible_waiters_locked(&mut inner);
             (senders, bitcode_orphans, old_shutdown)
@@ -2030,7 +2163,17 @@ impl CoordinatorState {
                 .retain(|(wid, _, _, _), _| wid != worker_id);
             let mut senders = Vec::new();
             let mut bitcode_orphans = Vec::new();
-            drain_worker_orphans_locked(&mut inner, old, &mut senders, &mut bitcode_orphans);
+            let mut credits = Vec::new();
+            drain_worker_orphans_locked(
+                &mut inner,
+                old,
+                &mut senders,
+                &mut bitcode_orphans,
+                &mut credits,
+            );
+            for (ns, ms) in credits {
+                self.credit_active_compile_ms(&ns, ms);
+            }
             wake_eligible_waiters_locked(&mut inner);
             (senders, bitcode_orphans)
         };
@@ -2092,6 +2235,7 @@ impl CoordinatorState {
             let mut shutdown_txs = Vec::new();
             let mut senders = Vec::new();
             let mut bitcode_orphans = Vec::new();
+            let mut credits = Vec::new();
             for worker_id in &expired_ids {
                 if let Some(mut old) = inner.workers.remove(worker_id) {
                     if let Some(stx) = old.shutdown_tx.take() {
@@ -2102,11 +2246,15 @@ impl CoordinatorState {
                         old,
                         &mut senders,
                         &mut bitcode_orphans,
+                        &mut credits,
                     );
                     inner
                         .auto_install_history
                         .retain(|(wid, _, _, _), _| wid != worker_id);
                 }
+            }
+            for (ns, ms) in credits {
+                self.credit_active_compile_ms(&ns, ms);
             }
             if !expired_ids.is_empty() {
                 wake_eligible_waiters_locked(&mut inner);
@@ -3283,7 +3431,9 @@ impl CoordinatorState {
                 return;
             }
             let task = inner.bitcode_tasks.remove(&done.task_id).expect("checked above");
-            dec_tenant_active(&mut inner, &task.namespace, 1);
+            if let Some((ns, elapsed_ms)) = dec_tenant_active(&mut inner, &task.namespace, 1) {
+                self.credit_active_compile_ms(&ns, elapsed_ms);
+            }
             let now_secs = current_unix_secs();
             if let Some(worker) = inner.workers.get_mut(&task.worker_id)
                 && worker.session_id == task.session_id
@@ -3305,7 +3455,9 @@ impl CoordinatorState {
             let Some(task) = inner.bitcode_tasks.remove(task_id) else {
                 return;
             };
-            dec_tenant_active(&mut inner, &task.namespace, 1);
+            if let Some((ns, elapsed_ms)) = dec_tenant_active(&mut inner, &task.namespace, 1) {
+                self.credit_active_compile_ms(&ns, elapsed_ms);
+            }
             let now_secs = current_unix_secs();
             let tx = if let Some(worker) = inner.workers.get_mut(&task.worker_id)
                 && worker.session_id == task.session_id
@@ -3348,7 +3500,11 @@ impl CoordinatorState {
             let now_secs = current_unix_secs();
             for task_id in task_ids {
                 if let Some(task) = inner.bitcode_tasks.remove(&task_id) {
-                    dec_tenant_active(&mut inner, &task.namespace, 1);
+                    if let Some((ns, elapsed_ms)) =
+                        dec_tenant_active(&mut inner, &task.namespace, 1)
+                    {
+                        self.credit_active_compile_ms(&ns, elapsed_ms);
+                    }
                     if let Some(worker) = inner.workers.get_mut(&task.worker_id)
                         && worker.session_id == task.session_id
                     {
@@ -3429,7 +3585,11 @@ impl CoordinatorState {
                 return;
             }
             let job = inner.in_flight_jobs.remove(job_id).expect("checked above");
-            dec_tenant_active(&mut inner, &job.namespace, job.reserved_slots);
+            if let Some((ns, elapsed_ms)) =
+                dec_tenant_active(&mut inner, &job.namespace, job.reserved_slots)
+            {
+                self.credit_active_compile_ms(&ns, elapsed_ms);
+            }
             let now_secs = current_unix_secs();
             if let Some(worker) = inner.workers.get_mut(&job.worker_id)
                 && worker.session_id == job.session_id
@@ -3456,7 +3616,11 @@ impl CoordinatorState {
             let Some(job) = inner.in_flight_jobs.remove(job_id) else {
                 return;
             };
-            dec_tenant_active(&mut inner, &job.namespace, job.reserved_slots);
+            if let Some((ns, elapsed_ms)) =
+                dec_tenant_active(&mut inner, &job.namespace, job.reserved_slots)
+            {
+                self.credit_active_compile_ms(&ns, elapsed_ms);
+            }
             let now_secs = current_unix_secs();
             let tx = if let Some(worker) = inner.workers.get_mut(&job.worker_id)
                 && worker.session_id == job.session_id
@@ -5335,6 +5499,7 @@ fn drain_worker_orphans_locked(
     old: WorkerSessionEntry,
     job_senders: &mut Vec<mpsc::UnboundedSender<JobEvent>>,
     bitcode_orphans: &mut Vec<OrphanedBitcodeTask>,
+    credits: &mut Vec<(String, u64)>,
 ) {
     if !old.active_jobs.is_empty() || !old.active_bitcode_tasks.is_empty() {
         inner.last_cluster_activity_unix_secs = current_unix_secs();
@@ -5345,7 +5510,9 @@ fn drain_worker_orphans_locked(
             && existing.session_id == session_id
             && let Some(job) = inner.in_flight_jobs.remove(&job_id)
         {
-            dec_tenant_active(inner, &job.namespace, job.reserved_slots);
+            if let Some(credit) = dec_tenant_active(inner, &job.namespace, job.reserved_slots) {
+                credits.push(credit);
+            }
             job_senders.push(job.event_tx);
         }
     }
@@ -5354,7 +5521,9 @@ fn drain_worker_orphans_locked(
             && existing.session_id == session_id
             && let Some(task) = inner.bitcode_tasks.remove(&task_id)
         {
-            dec_tenant_active(inner, &task.namespace, 1);
+            if let Some(credit) = dec_tenant_active(inner, &task.namespace, 1) {
+                credits.push(credit);
+            }
             bitcode_orphans.push(OrphanedBitcodeTask {
                 task_id,
                 parent_job_id: task.parent_job_id,
@@ -5701,7 +5870,7 @@ fn release_job_slots_locked(
             }
         }
     }
-    dec_tenant_active(inner, &ns, actual);
+    let _ = dec_tenant_active(inner, &ns, actual);
     wake_eligible_waiters_locked(inner);
     actual
 }
@@ -5710,19 +5879,31 @@ fn inc_tenant_active(inner: &mut RegistryInner, ns: &str, delta: usize) {
     if ns.is_empty() || delta == 0 {
         return;
     }
-    *inner.tenant_active_jobs.entry(ns.to_string()).or_insert(0) += delta;
+    let entry = inner.tenant_active_jobs.entry(ns.to_string()).or_insert(0);
+    let prev = *entry;
+    *entry += delta;
+    if prev == 0 {
+        inner
+            .tenant_active_since
+            .insert(ns.to_string(), Instant::now());
+    }
 }
 
-fn dec_tenant_active(inner: &mut RegistryInner, ns: &str, delta: usize) {
+fn dec_tenant_active(inner: &mut RegistryInner, ns: &str, delta: usize) -> Option<(String, u64)> {
     if ns.is_empty() || delta == 0 {
-        return;
+        return None;
     }
     if let Some(count) = inner.tenant_active_jobs.get_mut(ns) {
         *count = count.saturating_sub(delta);
         if *count == 0 {
             inner.tenant_active_jobs.remove(ns);
+            if let Some(started) = inner.tenant_active_since.remove(ns) {
+                let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                return Some((ns.to_string(), elapsed_ms));
+            }
         }
     }
+    None
 }
 
 #[derive(Clone, Copy)]
@@ -7997,6 +8178,8 @@ mod tests {
                 max_concurrent_jobs: 16,
                 max_private_cas_bytes: 1024,
                 max_session_pin_bytes: 512,
+                max_active_compile_ms: None,
+                trial_expires_at_unix_secs: None,
             },
             suspended: false,
         };
@@ -8379,6 +8562,8 @@ mod tests {
                 max_concurrent_jobs: 4,
                 max_private_cas_bytes: 1024,
                 max_session_pin_bytes: 512,
+                max_active_compile_ms: None,
+                trial_expires_at_unix_secs: None,
             },
             suspended: false,
         };
@@ -9311,6 +9496,8 @@ mod tests {
                         max_concurrent_jobs: 16,
                         max_private_cas_bytes: 123_456,
                         max_session_pin_bytes: 32_768,
+                        max_active_compile_ms: None,
+                        trial_expires_at_unix_secs: None,
                     },
                 )
                 .unwrap();
@@ -9660,6 +9847,8 @@ mod tests {
                 max_concurrent_jobs: 16,
                 max_private_cas_bytes: 1024,
                 max_session_pin_bytes: 512,
+                max_active_compile_ms: None,
+                trial_expires_at_unix_secs: None,
             },
             suspended: false,
         };
@@ -9767,6 +9956,8 @@ mod tests {
                 max_concurrent_jobs: 16,
                 max_private_cas_bytes: 1024,
                 max_session_pin_bytes: 512,
+                max_active_compile_ms: None,
+                trial_expires_at_unix_secs: None,
             },
             suspended: false,
         };
@@ -10386,6 +10577,8 @@ mod tests {
                 max_concurrent_jobs: 16,
                 max_private_cas_bytes: 1024,
                 max_session_pin_bytes: 512,
+                max_active_compile_ms: None,
+                trial_expires_at_unix_secs: None,
             },
             suspended: false,
         };
@@ -10818,6 +11011,8 @@ mod tests {
                 max_concurrent_jobs: 2,
                 max_private_cas_bytes: 1024 * 1024,
                 max_session_pin_bytes: 1024 * 1024,
+                max_active_compile_ms: None,
+                trial_expires_at_unix_secs: None,
             },
             suspended: false,
         };
@@ -11878,5 +12073,121 @@ mod tests {
             Duration::from_secs(60),
         ));
         assert_eq!(state.take_pending_presigned_upload("w-cap", "k-0"), Some(777));
+    }
+
+    #[tokio::test]
+    async fn active_compile_ms_unions_overlapping_multi_slot_jobs_and_excludes_wait_queue() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        cfg.coordinator.multi_tenant = true;
+        cfg.coordinator.require_sandboxed_workers = Some(true);
+        cfg.coordinator.parallel_frontend_threads = 4;
+        let state = CoordinatorState::open(&cfg).unwrap();
+        let store = state.auth_store.as_ref().unwrap();
+        let trial_quotas = crate::coordinator::auth::TenantQuotas {
+            max_active_compile_ms: Some(60_000),
+            trial_expires_at_unix_secs: Some(u64::MAX / 4),
+            ..crate::coordinator::auth::TenantQuotas::starter()
+        };
+        store.update_tenant_quotas("acme", trial_quotas).unwrap();
+
+        let access = DispatchAccess {
+            allowed_pools: Some(vec!["default".to_string()]),
+            require_sandboxed: true,
+            allow_auto_install: false,
+            namespace: "acme".to_string(),
+            fair_share_weight: 1,
+            max_concurrent_jobs: Some(8),
+        };
+        let mut req = sharding_request();
+        req.estimated_duration_ms = 5_000;
+        req.is_workspace_crate = true;
+        req.source_bytes = 128 * 1024;
+        req.parallel_frontend_threads = 2;
+        req.normalized_args = vec!["-C".to_string(), "codegen-units=2".to_string()];
+
+        // Wait-queue dwell time must NOT accrue active_compile_ms.
+        let waiter = state
+            .try_register_queue_waiter_with_access(&req, None, access.clone())
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(state.live_in_flight_active_compile_ms("acme"), 0);
+        assert_eq!(state.live_trial_status("acme").active_compile_ms, 0);
+        drop(waiter);
+
+        // Register a sandboxed worker with 8 slots and dispatch two overlapping multi-slot jobs.
+        let mut tc = sharding_toolchain(true);
+        tc.parallel_frontend_supported = true;
+        let sid = state.alloc_session_id();
+        let (tx, _rx) = mpsc::channel(32);
+        let (sd_tx, _sd_rx) = oneshot::channel();
+        let worker_principal = AuthPrincipal::Worker {
+            token_id: "wtok".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            worker_id_prefix: None,
+        };
+        state
+            .register_worker_for_principal(
+                &worker_principal,
+                sid,
+                WorkerRegister {
+                    worker_id: "w-union".to_string(),
+                    cpu_cores: 8,
+                    max_concurrent_jobs: 8,
+                    toolchains: vec![tc],
+                    speed_score: 10.0,
+                    tenant_pool: "default".to_string(),
+                    sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
+                    ..Default::default()
+                },
+                tx,
+                sd_tx,
+            )
+            .unwrap();
+        let j1 = match state.try_assign_job_for_waiter_with_access(&req, None, None, true, &access) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned j1, got {other:?}"),
+        };
+        let j2 = match state.try_assign_job_for_waiter_with_access(&req, None, None, true, &access) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned j2, got {other:?}"),
+        };
+        assert_eq!(j1.cpu_slots, 2);
+        assert_eq!(j2.cpu_slots, 2);
+        assert_eq!(state.tenant_active_job_count("acme"), 4);
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let before_j1_finish = state.live_trial_status("acme").active_compile_ms;
+        assert!(before_j1_finish >= 20);
+
+        // Finishing j1 while j2 is still active must NOT credit or clear the union interval.
+        state.finish_job(sid, &j1.job_id, JobEvent::Failed("done".to_string()));
+        assert_eq!(state.tenant_active_job_count("acme"), 2);
+        assert!(state.live_in_flight_active_compile_ms("acme") >= 20);
+        assert_eq!(
+            store.get_tenant_policy("acme").unwrap().trial_active_compile_ms,
+            0
+        );
+
+        // Checkpointing advances the cursor without dipping live_trial_status.
+        state.checkpoint_active_compile_ms(Some("acme"));
+        let after_checkpoint = state.live_trial_status("acme").active_compile_ms;
+        assert!(after_checkpoint >= before_j1_finish);
+        assert!(store.get_tenant_policy("acme").unwrap().trial_active_compile_ms >= 20);
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        state.finish_job(sid, &j2.job_id, JobEvent::Failed("done".to_string()));
+        assert_eq!(state.tenant_active_job_count("acme"), 0);
+        assert_eq!(state.live_in_flight_active_compile_ms("acme"), 0);
+
+        let final_trial_ms = state.live_trial_status("acme").active_compile_ms;
+        assert!(final_trial_ms >= after_checkpoint);
+        let (totals, _) = state.usage.query_usage("acme", None, None, 24).unwrap();
+        assert_eq!(totals.active_compile_ms, final_trial_ms);
+
+        state.unregister_worker_session("w-union", sid);
     }
 }

@@ -10,5 +10,7 @@ pub mod state;
 pub mod usage;
 pub mod validate;
 
-pub use service::{run_coordinator, serve_coordinator_on_listener};
+pub use service::{
+    run_coordinator, serve_coordinator_on_listener, serve_coordinator_on_listener_with_shutdown,
+};
 pub use state::CoordinatorState;

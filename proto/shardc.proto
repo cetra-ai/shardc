@@ -773,6 +773,8 @@ message TenantQuotasProto {
   uint32 max_concurrent_jobs = 2;
   uint64 max_private_cas_bytes = 3;
   uint64 max_session_pin_bytes = 4;
+  optional uint64 max_active_compile_ms = 5;
+  optional uint64 trial_expires_at_unix_secs = 6;
 }
 
 message WhoAmIRequest {}
@@ -787,6 +789,10 @@ message WhoAmIResponse {
   uint32 action_key_version = 7;
   bool supports_crates_io_fetch = 8;
   bool suspended = 9;
+  uint64 trial_active_compile_ms = 10;
+  uint64 trial_max_active_compile_ms = 11;
+  uint64 trial_expires_at_unix_secs = 12;
+  bool trial_limit_reached = 13;
 }
 
 service IdentityService {
@@ -945,6 +951,7 @@ message UsageBucketProto {
   uint64 cas_download_bytes = 11;
   uint64 peak_private_cas_bytes = 12;
   uint64 c_ac_misses = 13;
+  uint64 active_compile_ms = 14;
 }
 
 message GetUsageResponse {
@@ -956,6 +963,10 @@ message GetUsageResponse {
   uint64 current_session_pinned_bytes = 6;
   uint32 current_active_jobs = 7;
   optional TenantQuotasProto quotas = 8;
+  uint64 trial_active_compile_ms = 9;
+  uint64 trial_max_active_compile_ms = 10;
+  uint64 trial_expires_at_unix_secs = 11;
+  bool trial_limit_reached = 12;
 }
 
 service UsageService {

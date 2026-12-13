@@ -903,6 +903,8 @@ async fn m10a_e2e_live_update_tenant_quotas_zero_tokens_downgrade_and_cli() {
         max_concurrent_jobs: 2,
         max_private_cas_bytes: 64 * 1024,
         max_session_pin_bytes: 32 * 1024,
+        max_active_compile_ms: None,
+        trial_expires_at_unix_secs: None,
     };
     let update_resp = admin_cli
         .update_tenant_quotas(UpdateTenantQuotasRequest {

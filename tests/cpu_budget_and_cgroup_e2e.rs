@@ -594,12 +594,16 @@ async fn cpu_budget_multi_tenant_cap_reclaim_and_boost_grants() {
         max_concurrent_jobs: 4,
         max_private_cas_bytes: 1024 * 1024,
         max_session_pin_bytes: 1024 * 1024,
+        max_active_compile_ms: None,
+        trial_expires_at_unix_secs: None,
     };
     let tenant_b_quotas = TenantQuotas {
         fair_share_weight: 1,
         max_concurrent_jobs: 1,
         max_private_cas_bytes: 1024 * 1024,
         max_session_pin_bytes: 1024 * 1024,
+        max_active_compile_ms: None,
+        trial_expires_at_unix_secs: None,
     };
 
     let tenant_a_secret = create_token(
