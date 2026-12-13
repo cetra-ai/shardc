@@ -1080,12 +1080,41 @@ pub fn collect_normalized_env_for_crate(
     .env_vars
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ClippyEnvOptions<'a> {
+    pub canonical_clippy_conf_dir: Option<&'a str>,
+}
+
+fn is_clippy_env_key(key: &str) -> bool {
+    key.as_bytes()
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"CLIPPY_"))
+}
+
 pub fn collect_normalized_env_with_options(
     client_env: &HashMap<String, String>,
     manifest_dir: Option<&Path>,
     out_dir: Option<&Path>,
     forward_env: &[String],
     options: &EnvDiscoveryOptions<'_>,
+) -> CollectedEnvResult {
+    collect_normalized_env_with_clippy_options(
+        client_env,
+        manifest_dir,
+        out_dir,
+        forward_env,
+        options,
+        None,
+    )
+}
+
+pub fn collect_normalized_env_with_clippy_options(
+    client_env: &HashMap<String, String>,
+    manifest_dir: Option<&Path>,
+    out_dir: Option<&Path>,
+    forward_env: &[String],
+    options: &EnvDiscoveryOptions<'_>,
+    clippy_options: Option<ClippyEnvOptions<'_>>,
 ) -> CollectedEnvResult {
     let out_dir_norm = out_dir
         .map(lexical_normalize)
@@ -1158,7 +1187,7 @@ pub fn collect_normalized_env_with_options(
     let mut blocked_secret_keys: BTreeSet<String> = BTreeSet::new();
 
     for (key, val) in client_env {
-        if is_hard_denied_env(key) {
+        if is_hard_denied_env(key) || is_clippy_env_key(key) {
             continue;
         }
         let allowlisted = is_allowlisted_cargo_env(key);
@@ -1199,6 +1228,23 @@ pub fn collect_normalized_env_with_options(
         };
 
         collected.insert(key.clone(), final_val);
+    }
+
+    collected.retain(|k, _| !is_clippy_env_key(k));
+    if let Some(clippy) = clippy_options {
+        if let Some(args) = client_env.get("CLIPPY_ARGS")
+            && crate::action_key::validate_clippy_args(args).is_ok()
+        {
+            collected.insert("CLIPPY_ARGS".to_string(), args.clone());
+        }
+        if let Some(val) = client_env.get("CLIPPY_DISABLE_DOCS_LINKS")
+            && crate::action_key::validate_clippy_disable_docs_links(val).is_ok()
+        {
+            collected.insert("CLIPPY_DISABLE_DOCS_LINKS".to_string(), val.clone());
+        }
+        if let Some(conf_dir) = clippy.canonical_clippy_conf_dir {
+            collected.insert("CLIPPY_CONF_DIR".to_string(), conf_dir.to_string());
+        }
     }
 
     CollectedEnvResult {
@@ -2570,5 +2616,80 @@ fn main() {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn collect_normalized_env_clippy_isolation_and_forwarding() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mdir = tmp.path();
+
+        let mut client_env = HashMap::new();
+        client_env.insert("CARGO_PKG_NAME".to_string(), "demo".to_string());
+        client_env.insert("CLIPPY_ARGS".to_string(), "".to_string());
+        client_env.insert(
+            "CLIPPY_CONF_DIR".to_string(),
+            "/host/secret/clippy".to_string(),
+        );
+        client_env.insert("CLIPPY_DISABLE_DOCS_LINKS".to_string(), "1".to_string());
+        client_env.insert("clippy_custom_extra".to_string(), "leak".to_string());
+
+        let forward = vec![
+            "CLIPPY_ARGS".to_string(),
+            "CLIPPY_CONF_DIR".to_string(),
+            "CLIPPY_DISABLE_DOCS_LINKS".to_string(),
+            "clippy_custom_extra".to_string(),
+        ];
+
+        // 1. rustc (`clippy_options = None`): strips ALL CLIPPY_* even if explicitly forwarded.
+        let rustc_res = collect_normalized_env_with_clippy_options(
+            &client_env,
+            Some(mdir),
+            None,
+            &forward,
+            &EnvDiscoveryOptions::default(),
+            None,
+        );
+        assert!(
+            !rustc_res
+                .env_vars
+                .iter()
+                .any(|e| e.key.to_ascii_uppercase().starts_with("CLIPPY_")),
+            "rustc env must not contain CLIPPY_*: {:?}",
+            rustc_res.env_vars
+        );
+
+        // 2. clippy (`clippy_options = Some(...)`): forwards validated CLIPPY_ARGS (including ""),
+        // validated CLIPPY_DISABLE_DOCS_LINKS, sets canonical CLIPPY_CONF_DIR, strips raw extras.
+        let clippy_res = collect_normalized_env_with_clippy_options(
+            &client_env,
+            Some(mdir),
+            None,
+            &forward,
+            &EnvDiscoveryOptions::default(),
+            Some(ClippyEnvOptions {
+                canonical_clippy_conf_dir: Some("/__shardc__/clippy_conf"),
+            }),
+        );
+        let map: HashMap<String, String> = clippy_res
+            .env_vars
+            .iter()
+            .map(|e| (e.key.clone(), e.value.clone()))
+            .collect();
+        assert_eq!(map.get("CLIPPY_ARGS").map(String::as_str), Some(""));
+        assert_eq!(
+            map.get("CLIPPY_DISABLE_DOCS_LINKS").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            map.get("CLIPPY_CONF_DIR").map(String::as_str),
+            Some("/__shardc__/clippy_conf")
+        );
+        assert!(!map.contains_key("clippy_custom_extra"));
+
+        // Verify deterministic sorted order.
+        let keys: Vec<&str> = clippy_res.env_vars.iter().map(|e| e.key.as_str()).collect();
+        let mut sorted = keys.clone();
+        sorted.sort();
+        assert_eq!(keys, sorted);
     }
 }
