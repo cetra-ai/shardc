@@ -1,15 +1,21 @@
+#[cfg(target_os = "linux")]
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
 use std::process::Command;
 
 use anyhow::Context;
 
+#[cfg(target_os = "linux")]
 use crate::worker::erofs_store::MkfsErofsPacker;
 
 pub const MIN_FIRECRACKER_VERSION: (u32, u32, u32) = (1, 16, 2);
 
+#[cfg(target_os = "linux")]
 const FIRECRACKER_FALLBACK_PATHS: &[&str] = &["/usr/local/bin/firecracker", "/usr/bin/firecracker"];
+#[cfg(target_os = "linux")]
 const JAILER_FALLBACK_PATHS: &[&str] = &["/usr/local/bin/jailer", "/usr/bin/jailer"];
+#[cfg(target_os = "linux")]
 const MKFS_EXT4_FALLBACK_PATHS: &[&str] =
     &["/usr/sbin/mkfs.ext4", "/sbin/mkfs.ext4", "/usr/bin/mkfs.ext4"];
 
@@ -98,6 +104,7 @@ pub fn verify_same_filesystem_dev_ids(entries: &[(&str, u64)]) -> anyhow::Result
     Ok(first_dev)
 }
 
+#[cfg(target_os = "linux")]
 fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
@@ -116,6 +123,7 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn find_executable_in_path_env(name: &Path, path_env: &OsStr) -> Option<PathBuf> {
     for dir in std::env::split_paths(path_env) {
         let candidate = dir.join(name);
@@ -126,11 +134,13 @@ fn find_executable_in_path_env(name: &Path, path_env: &OsStr) -> Option<PathBuf>
     None
 }
 
+#[cfg(target_os = "linux")]
 fn find_executable_in_path(name: &Path) -> Option<PathBuf> {
     let path_env = std::env::var_os("PATH")?;
     find_executable_in_path_env(name, &path_env)
 }
 
+#[cfg(target_os = "linux")]
 fn probe_executable(
     binary_name: &str,
     explicit_path: Option<&Path>,
@@ -172,6 +182,7 @@ fn probe_executable(
     Ok(canon)
 }
 
+#[cfg(target_os = "linux")]
 fn probe_firecracker_tool_version(binary_name: &str, bin_path: &Path) -> anyhow::Result<(u32, u32, u32)> {
     let output = Command::new(bin_path)
         .arg("--version")
@@ -317,7 +328,7 @@ pub fn probe_kvm_host_prerequisites(cfg: &KvmHostProbeConfig<'_>) -> anyhow::Res
             format!("failed to canonicalize {}", cfg.rootfs_path.display())
         })?;
 
-        let mut dev_entries = Vec::with_capacity(3);
+        let mut dev_entries = Vec::with_capacity(5);
         for (label, dir) in [
             ("toolchains_dir", cfg.toolchains_dir),
             ("base_dir", cfg.base_dir),
@@ -333,6 +344,8 @@ pub fn probe_kvm_host_prerequisites(cfg: &KvmHostProbeConfig<'_>) -> anyhow::Res
             );
             dev_entries.push((label, meta.dev()));
         }
+        dev_entries.push(("kernel_path", kernel_meta.dev()));
+        dev_entries.push(("rootfs_path", rootfs_meta.dev()));
         let fs_dev_id = verify_same_filesystem_dev_ids(&dev_entries)?;
 
         Ok(KvmHostProbeResult {

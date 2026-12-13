@@ -14,6 +14,7 @@ use crate::config::{
     MIN_VM_SCRATCH_SIZE_MIB,
 };
 use crate::guest_proto::GUEST_TOOLCHAIN_SLOT_COUNT;
+#[cfg(target_os = "linux")]
 use crate::worker::cgroup::{
     CgroupCpuController, compute_jobs_memory_max_bytes, parse_meminfo_total_bytes,
     parse_memory_events_oom_killed,
@@ -1714,10 +1715,10 @@ fn handle_destroy_vm(state: &LauncherState, vm_id: String) -> anyhow::Result<Lau
         .ops
         .kill_and_remove_vm_cgroup(&state.cfg, &vm_id, child_opt.as_mut())
     {
-        // Do NOT recycle vm_uid if cgroup teardown failed; keep entry retryable as Running { child: None }.
+        // Do NOT recycle vm_uid if cgroup teardown failed; keep entry retryable as Running.
         let mut registry = state.vms.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = registry.entries.get_mut(&vm_id) {
-            entry.state = VmEntryState::Running { mode, child: None };
+            entry.state = VmEntryState::Running { mode, child: child_opt };
         }
         return Err(err);
     }
@@ -2069,6 +2070,7 @@ pub fn run_vmm_launcher_cli(cfg: VmmLauncherConfig) -> anyhow::Result<()> {
 
 #[cfg(test)]
 pub mod tests {
+    #[cfg(target_os = "linux")]
     use std::fs::OpenOptions;
     use std::process::{Command, Stdio};
 

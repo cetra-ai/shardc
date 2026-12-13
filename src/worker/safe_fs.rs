@@ -448,8 +448,9 @@ mod imp {
         #[cfg(not(target_os = "linux"))]
         {
             use std::os::unix::fs::FileTypeExt as _;
+            let _ = leaf;
             drop(parent_fd);
-            let mut cur = PathBuf::from(root_dir);
+            let mut cur = root_dir.to_path_buf();
             for seg in parts {
                 cur.push(seg);
                 let meta = std::fs::symlink_metadata(&cur)?;
