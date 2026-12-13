@@ -172,10 +172,9 @@ pub fn compute_jobs_memory_max_bytes(ceiling_bytes: u64, bps: u16) -> Option<u64
     Some(aligned.max(floor_aligned).min(ceiling_bytes))
 }
 
-/// Parses `MemTotal: <N> <unit>` from `/proc/meminfo` into bytes.
-pub fn parse_meminfo_total_bytes(contents: &str) -> Option<u64> {
+fn parse_meminfo_field_bytes(contents: &str, prefix: &str) -> Option<u64> {
     for line in contents.lines() {
-        let Some(rest) = line.strip_prefix("MemTotal:") else {
+        let Some(rest) = line.strip_prefix(prefix) else {
             continue;
         };
         let mut parts = rest.split_whitespace();
@@ -191,6 +190,16 @@ pub fn parse_meminfo_total_bytes(contents: &str) -> Option<u64> {
         return val.checked_mul(mult);
     }
     None
+}
+
+/// Parses `MemTotal: <N> <unit>` from `/proc/meminfo` into bytes.
+pub fn parse_meminfo_total_bytes(contents: &str) -> Option<u64> {
+    parse_meminfo_field_bytes(contents, "MemTotal:")
+}
+
+/// Parses `MemAvailable: <N> <unit>` from `/proc/meminfo` into bytes.
+pub fn parse_meminfo_available_bytes(contents: &str) -> Option<u64> {
+    parse_meminfo_field_bytes(contents, "MemAvailable:")
 }
 
 /// Returns `true` if a Linux cgroup v2 `memory.events` payload reports `oom_kill > 0`
@@ -1541,6 +1550,36 @@ mod tests {
             "oom 1\noom_kill 0\noom_group_kill 0\n"
         ));
         assert!(!parse_memory_events_oom_killed("low 0\nhigh 0\n"));
+    }
+
+    #[test]
+    fn parse_meminfo_available_bytes_parses_units() {
+        let sample = "MemTotal:       32768000 kB\nMemFree:         1000000 kB\nMemAvailable:   16384000 kB\n";
+        assert_eq!(
+            parse_meminfo_available_bytes(sample),
+            Some(16_384_000 * 1024)
+        );
+        assert_eq!(
+            parse_meminfo_available_bytes("MemAvailable: 512 MB\n"),
+            Some(512 * MIB)
+        );
+        assert_eq!(
+            parse_meminfo_available_bytes("MemAvailable: 8 GB\n"),
+            Some(8 * GIB)
+        );
+        assert_eq!(
+            parse_meminfo_available_bytes("MemAvailable: 4096 B\n"),
+            Some(4096)
+        );
+        assert_eq!(
+            parse_meminfo_available_bytes("MemAvailable: 128\n"),
+            Some(128 * 1024)
+        );
+        assert_eq!(
+            parse_meminfo_available_bytes("MemAvailable: 128 XB\n"),
+            None
+        );
+        assert_eq!(parse_meminfo_available_bytes("MemTotal: 100 kB\n"), None);
     }
 
     #[test]

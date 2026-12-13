@@ -2665,6 +2665,7 @@ pub struct WarmTenantsTracker {
     warm_tenants: Mutex<std::collections::BTreeSet<String>>,
     dirty_tx: tokio::sync::watch::Sender<u64>,
     other_tenants_queued: std::sync::atomic::AtomicBool,
+    pressure_notify: Arc<tokio::sync::Notify>,
 }
 
 impl Default for WarmTenantsTracker {
@@ -2680,6 +2681,7 @@ impl WarmTenantsTracker {
             warm_tenants: Mutex::new(std::collections::BTreeSet::new()),
             dirty_tx,
             other_tenants_queued: std::sync::atomic::AtomicBool::new(false),
+            pressure_notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -2759,12 +2761,18 @@ impl WarmTenantsTracker {
     }
 
     pub fn set_other_tenants_queued(&self, queued: bool) {
-        self.other_tenants_queued
-            .store(queued, Ordering::Release);
+        let prev = self.other_tenants_queued.swap(queued, Ordering::AcqRel);
+        if queued && !prev {
+            self.pressure_notify.notify_waiters();
+        }
     }
 
     pub fn other_tenants_queued(&self) -> bool {
         self.other_tenants_queued.load(Ordering::Acquire)
+    }
+
+    pub fn pressure_notify(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.pressure_notify)
     }
 }
 

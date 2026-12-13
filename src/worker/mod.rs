@@ -20,6 +20,7 @@ pub mod seccomp;
 pub mod toolchain;
 pub mod tree_cache;
 pub mod vm_driver;
+pub mod vm_pool;
 pub mod vmm_launcher_proto;
 
 pub use runner::{

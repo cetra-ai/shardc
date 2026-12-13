@@ -479,6 +479,20 @@ fn validate_sysroot_metadata(meta: &SysrootMetadata) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Parses and strictly validates `SysrootMetadata` from raw `metadata.json` bytes.
+pub fn parse_sysroot_metadata_bytes(bytes: &[u8]) -> anyhow::Result<SysrootMetadata> {
+    anyhow::ensure!(
+        bytes.len() <= MAX_SYSROOT_METADATA_BYTES,
+        "sysroot metadata exceeds {} bytes ({} bytes)",
+        MAX_SYSROOT_METADATA_BYTES,
+        bytes.len()
+    );
+    let meta: SysrootMetadata = serde_json::from_slice(bytes)
+        .context("failed to parse sysroot metadata bytes")?;
+    validate_sysroot_metadata(&meta)?;
+    Ok(meta)
+}
+
 /// Parses and strictly validates `SysrootMetadata` from `<sandbox>/sysroot/metadata.json`.
 pub fn load_sysroot_metadata(sysroot_dir: &Path) -> anyhow::Result<SysrootMetadata> {
     let path = sysroot_dir.join(SYSROOT_METADATA_REL_PATH);
@@ -504,18 +518,8 @@ pub fn load_sysroot_metadata(sysroot_dir: &Path) -> anyhow::Result<SysrootMetada
 
     let bytes = fs::read(&path)
         .with_context(|| format!("failed to read sysroot metadata {}", path.display()))?;
-    anyhow::ensure!(
-        bytes.len() <= MAX_SYSROOT_METADATA_BYTES,
-        "sysroot metadata {} exceeds {} bytes ({} bytes)",
-        path.display(),
-        MAX_SYSROOT_METADATA_BYTES,
-        bytes.len()
-    );
-
-    let meta: SysrootMetadata = serde_json::from_slice(&bytes)
-        .with_context(|| format!("failed to parse sysroot metadata {}", path.display()))?;
-    validate_sysroot_metadata(&meta)?;
-    Ok(meta)
+    parse_sysroot_metadata_bytes(&bytes)
+        .with_context(|| format!("invalid sysroot metadata {}", path.display()))
 }
 
 fn validate_single_filename(name: &str, label: &str) -> anyhow::Result<()> {
@@ -5706,5 +5710,41 @@ exports:
         // JSON v5 .tbd is returned verbatim.
         let json_v5 = b"{\"tapi_tbd_version\":5,\"main_library\":{\"target_info\":[{\"target\":\"arm64-macos\"}]}}";
         assert_eq!(darwin::sanitize_tbd_v4_targets(json_v5.to_vec()), json_v5);
+    }
+
+    #[test]
+    fn parse_sysroot_metadata_bytes_validates_and_rejects_oversized() {
+        let valid_meta = SysrootMetadata {
+            version: SYSROOT_METADATA_VERSION,
+            flavor: SysrootFlavor::Linux,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            client_glibc: Some((2, 39)),
+            pt_interp: Some("/lib64/ld-linux-x86-64.so.2".to_string()),
+            has_pie_crt: true,
+            has_non_pie_crt: true,
+            sdk_version: None,
+            min_macos_version: None,
+            arch: None,
+            ext_dirs: vec!["ext/0".to_string()],
+            framework_dirs: Vec::new(),
+        };
+        let bytes = serde_json::to_vec(&valid_meta).unwrap();
+        let parsed = parse_sysroot_metadata_bytes(&bytes).unwrap();
+        assert_eq!(parsed, valid_meta);
+
+        let oversized = vec![b' '; MAX_SYSROOT_METADATA_BYTES + 1];
+        let err = parse_sysroot_metadata_bytes(&oversized).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds"),
+            "unexpected oversized error: {err:#}"
+        );
+
+        let bad_ext = SysrootMetadata {
+            ext_dirs: vec!["../escape".to_string()],
+            ..valid_meta
+        };
+        let bad_bytes = serde_json::to_vec(&bad_ext).unwrap();
+        assert!(parse_sysroot_metadata_bytes(&bad_bytes).is_err());
+        assert!(parse_sysroot_metadata_bytes(b"{not json").is_err());
     }
 }

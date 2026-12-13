@@ -167,6 +167,20 @@ pub enum Command {
         vm_max_mem_mib: Option<u32>,
         #[arg(long)]
         vm_scratch_size_mib: Option<u64>,
+        #[arg(long)]
+        max_warm_vms: Option<usize>,
+        #[arg(long)]
+        vm_idle_ttl_secs: Option<u64>,
+        #[arg(long)]
+        vm_drop_caches_grace_secs: Option<u64>,
+        #[arg(long)]
+        vm_pressure_evict_grace_secs: Option<u64>,
+        #[arg(long)]
+        vm_free_ram_watermark_fraction: Option<f64>,
+        #[arg(long)]
+        vm_max_lifetime_secs: Option<u64>,
+        #[arg(long)]
+        vm_max_jobs: Option<u64>,
     },
     /// Privileged host VMM launcher daemon managing jailed Firecracker microVMs.
     VmmLauncher {
@@ -947,6 +961,13 @@ mod tests {
                     vm_max_vcpus,
                     vm_max_mem_mib,
                     vm_scratch_size_mib,
+                    max_warm_vms,
+                    vm_idle_ttl_secs,
+                    vm_drop_caches_grace_secs,
+                    vm_pressure_evict_grace_secs,
+                    vm_free_ram_watermark_fraction,
+                    vm_max_lifetime_secs,
+                    vm_max_jobs,
                 } => {
                     assert_eq!(coordinator.as_deref(), Some("http://10.0.0.1:9876"));
                     assert!(data_dir.is_none());
@@ -982,6 +1003,13 @@ mod tests {
                     assert!(vm_max_vcpus.is_none());
                     assert!(vm_max_mem_mib.is_none());
                     assert!(vm_scratch_size_mib.is_none());
+                    assert!(max_warm_vms.is_none());
+                    assert!(vm_idle_ttl_secs.is_none());
+                    assert!(vm_drop_caches_grace_secs.is_none());
+                    assert!(vm_pressure_evict_grace_secs.is_none());
+                    assert!(vm_free_ram_watermark_fraction.is_none());
+                    assert!(vm_max_lifetime_secs.is_none());
+                    assert!(vm_max_jobs.is_none());
                 }
                 other => panic!("expected Worker, got {other:?}"),
             },
@@ -2882,6 +2910,20 @@ mod tests {
                 "4096",
                 "--vm-scratch-size-mib",
                 "8192",
+                "--max-warm-vms",
+                "24",
+                "--vm-idle-ttl-secs",
+                "180",
+                "--vm-drop-caches-grace-secs",
+                "12",
+                "--vm-pressure-evict-grace-secs",
+                "7",
+                "--vm-free-ram-watermark-fraction",
+                "0.25",
+                "--vm-max-lifetime-secs",
+                "7200",
+                "--vm-max-jobs",
+                "2500",
             ]),
             false,
         )
@@ -2897,6 +2939,13 @@ mod tests {
                     vm_max_vcpus,
                     vm_max_mem_mib,
                     vm_scratch_size_mib,
+                    max_warm_vms,
+                    vm_idle_ttl_secs,
+                    vm_drop_caches_grace_secs,
+                    vm_pressure_evict_grace_secs,
+                    vm_free_ram_watermark_fraction,
+                    vm_max_lifetime_secs,
+                    vm_max_jobs,
                     ..
                 } => {
                     assert_eq!(
@@ -2919,6 +2968,15 @@ mod tests {
                     assert_eq!(vm_max_vcpus, Some(16));
                     assert_eq!(vm_max_mem_mib, Some(4096));
                     assert_eq!(vm_scratch_size_mib, Some(8192));
+                    assert_eq!(max_warm_vms, Some(24));
+                    assert_eq!(vm_idle_ttl_secs, Some(180));
+                    assert_eq!(vm_drop_caches_grace_secs, Some(12));
+                    assert_eq!(vm_pressure_evict_grace_secs, Some(7));
+                    assert!(
+                        (vm_free_ram_watermark_fraction.unwrap() - 0.25).abs() < f64::EPSILON
+                    );
+                    assert_eq!(vm_max_lifetime_secs, Some(7200));
+                    assert_eq!(vm_max_jobs, Some(2500));
                 }
                 other => panic!("expected Command::Worker, got {other:?}"),
             },
