@@ -610,6 +610,7 @@ impl LegacyWorkerHandle {
                                                     parallel_frontend_threads: 0,
                                                     cpu_slots: 1,
                                                     slot_control_tx: None,
+                                                    rustdoc_test: None,
                                                 },
                                                 cancel_rx,
                                                 uploader,

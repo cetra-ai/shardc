@@ -206,6 +206,7 @@ fn make_opposite_arch_bitcode_toolchain(
         cranelift_supported: false,
         supports_darwin_lld_linking: false,
         clippy_supported: false,
+        rustdoc_supported: false,
     }
 }
 

@@ -330,6 +330,7 @@ fn sample_toolchain(bitcode_supported: bool) -> ToolchainInfo {
         cranelift_supported: false,
         supports_darwin_lld_linking: false,
         clippy_supported: false,
+        rustdoc_supported: false,
     }
 }
 

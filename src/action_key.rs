@@ -34,6 +34,40 @@ pub fn request_requires_clippy(req: &ExecuteRequest) -> bool {
     req.driver_kind == crate::proto::DriverKind::Clippy as i32
 }
 
+pub fn request_requires_rustdoc(req: &ExecuteRequest) -> bool {
+    req.driver_kind == crate::proto::DriverKind::RustdocTest as i32
+}
+
+pub fn request_rustdoc_merge_mode(req: &ExecuteRequest) -> crate::proto::RustdocMergeMode {
+    crate::proto::RustdocMergeMode::try_from(req.rustdoc_merge_mode)
+        .unwrap_or(crate::proto::RustdocMergeMode::RustdocMergeDefault)
+}
+
+/// Returns `true` when `rustc_release` supports stable `rustdoc --remap-path-prefix`
+/// (parsed `(major, minor) >= (1, 98)` — accepts `1.98.0`, `1.99.1`, `1.100.0-nightly`,
+/// while rejecting pre-1.98 stable AND pre-1.98 nightly where `-Z unstable-options` is required).
+pub fn rustdoc_supports_remap_path_prefix(rustc_release: &str) -> bool {
+    let core = rustc_release.split('-').next().unwrap_or("");
+    let mut parts = core.split('.');
+    let (Some(maj_s), Some(min_s)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    if maj_s.is_empty()
+        || !maj_s.bytes().all(|b| b.is_ascii_digit())
+        || min_s.is_empty()
+        || !min_s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    let Ok(major) = maj_s.parse::<u32>() else {
+        return false;
+    };
+    let Ok(minor) = min_s.parse::<u32>() else {
+        return false;
+    };
+    (major, minor) >= (1, 98)
+}
+
 fn is_valid_lint_ident(s: &str) -> bool {
     !s.is_empty()
         && !s.starts_with('-')
@@ -147,6 +181,139 @@ pub fn is_valid_clippy_conf_canonical_path(canonical_path: &str) -> bool {
         canonical_path,
         "clippy_conf/clippy.toml" | "clippy_conf/.clippy.toml"
     )
+}
+
+fn is_safe_rustdoc_filter_token(tok: &str) -> bool {
+    !tok.is_empty()
+        && !tok.starts_with('-')
+        && !tok.starts_with('@')
+        && !tok.contains('/')
+        && !tok.contains('\\')
+        && !tok.contains("..")
+}
+
+fn validate_rustdoc_test_threads(val: &str) -> Result<(), String> {
+    if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid --test-threads value: {val:?}"));
+    }
+    let n = val
+        .parse::<u32>()
+        .map_err(|_| format!("invalid --test-threads value: {val:?}"))?;
+    if !(1..=1024).contains(&n) {
+        return Err(format!("--test-threads out of range (1..=1024): {n}"));
+    }
+    Ok(())
+}
+
+/// Validates a single `--test-args` value string using a strict stateful `libtest` allowlist.
+/// - Empty or ASCII-space-only string: returns `Ok(())` (matches empty `--test-args ""` / no extra args).
+/// - Rejects any char `c` where `c.is_control()` OR `(c.is_whitespace() && c != ' ')` (blocks
+///   Unicode whitespace smuggling like `\u{3000}` / `\u{00A0}` that `rustdoc`'s `str::split_whitespace()`
+///   would split into extra flags!) OR `matches!(c, '\'' | '"' | '\\')`.
+/// - Splits on `' '`, ignoring empty segments, then parses sequentially:
+///   - 0-arg flags: `--nocapture`, `--show-output`, `--ignored`, `--include-ignored`, `--exact`, `--list`, `--quiet`
+///   - `--skip` (next token or `=<tok>`): non-empty safe filter token
+///   - `--format` (next token or `=<val>`): strictly `pretty | terse | json`
+///   - `--color` (next token or `=<val>`): strictly `auto | always | never`
+///   - `--test-threads` (next token or `=<n>`): non-empty ASCII digits ONLY (`n.bytes().all(|b| b.is_ascii_digit())`,
+///     rejecting `"+4"`), parsed `u32` in `1..=1024`
+///   - Safe filter token (positional): non-empty, does NOT start with `'-'` or `'@'`,
+///     contains NO `'/'`, `'\\'`, or `".."`
+/// - Any other flag/token is rejected.
+pub fn validate_rustdoc_test_args(val: &str) -> Result<(), String> {
+    for c in val.chars() {
+        if c.is_control() || (c.is_whitespace() && c != ' ') || matches!(c, '\'' | '"' | '\\') {
+            return Err(format!("forbidden character {c:?} in --test-args"));
+        }
+    }
+    let tokens: Vec<&str> = val.split(' ').filter(|s| !s.is_empty()).collect();
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if matches!(
+            tok,
+            "--nocapture"
+                | "--show-output"
+                | "--ignored"
+                | "--include-ignored"
+                | "--exact"
+                | "--list"
+                | "--quiet"
+        ) {
+            i += 1;
+            continue;
+        }
+        if tok == "--skip" {
+            let Some(&next) = tokens.get(i + 1) else {
+                return Err("missing filter token after \"--skip\"".to_string());
+            };
+            if !is_safe_rustdoc_filter_token(next) {
+                return Err(format!("invalid --skip filter token: {next:?}"));
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(v) = tok.strip_prefix("--skip=") {
+            if !is_safe_rustdoc_filter_token(v) {
+                return Err(format!("invalid --skip filter token: {v:?}"));
+            }
+            i += 1;
+            continue;
+        }
+        if tok == "--format" {
+            let Some(&next) = tokens.get(i + 1) else {
+                return Err("missing value after \"--format\"".to_string());
+            };
+            if !matches!(next, "pretty" | "terse" | "json") {
+                return Err(format!("invalid --format value: {next:?}"));
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(v) = tok.strip_prefix("--format=") {
+            if !matches!(v, "pretty" | "terse" | "json") {
+                return Err(format!("invalid --format value: {v:?}"));
+            }
+            i += 1;
+            continue;
+        }
+        if tok == "--color" {
+            let Some(&next) = tokens.get(i + 1) else {
+                return Err("missing value after \"--color\"".to_string());
+            };
+            if !matches!(next, "auto" | "always" | "never") {
+                return Err(format!("invalid --color value: {next:?}"));
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(v) = tok.strip_prefix("--color=") {
+            if !matches!(v, "auto" | "always" | "never") {
+                return Err(format!("invalid --color value: {v:?}"));
+            }
+            i += 1;
+            continue;
+        }
+        if tok == "--test-threads" {
+            let Some(&next) = tokens.get(i + 1) else {
+                return Err("missing value after \"--test-threads\"".to_string());
+            };
+            validate_rustdoc_test_threads(next)?;
+            i += 2;
+            continue;
+        }
+        if let Some(v) = tok.strip_prefix("--test-threads=") {
+            validate_rustdoc_test_threads(v)?;
+            i += 1;
+            continue;
+        }
+        if is_safe_rustdoc_filter_token(tok) {
+            i += 1;
+            continue;
+        }
+        return Err(format!("unsupported --test-args token: {tok:?}"));
+    }
+    Ok(())
 }
 
 /// Returns the canonical workspace-relative crate subdirectory (`""` for `/__shardc__/ws`,
@@ -2946,6 +3113,87 @@ mod tests {
             assert!(
                 validate_clippy_args(case).is_err(),
                 "expected invalid CLIPPY_ARGS {case:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_rustdoc_test_args_and_remap_version_checks() {
+        let valid_cases = [
+            "",
+            "   ",
+            "--nocapture",
+            "--show-output",
+            "--exact my_mod::test_fn",
+            "--skip slow",
+            "--skip=slow",
+            "--format=json",
+            "--format terse",
+            "--format pretty",
+            "--color always",
+            "--color=auto",
+            "--color=never",
+            "--test-threads 1",
+            "--test-threads=4",
+            "--test-threads=1024",
+            "--ignored",
+            "--include-ignored",
+            "--list",
+            "--quiet",
+            "  --nocapture  --skip=flaky  my_crate::doc  ",
+        ];
+        for case in valid_cases {
+            assert!(
+                validate_rustdoc_test_args(case).is_ok(),
+                "expected valid --test-args {case:?}, got {:?}",
+                validate_rustdoc_test_args(case)
+            );
+        }
+
+        let invalid_cases = [
+            "foo\u{3000}--logfile=evil.txt",
+            "foo\u{00A0}--nocapture",
+            "foo\t--nocapture",
+            "foo\n--nocapture",
+            "--test-threads=+4",
+            "--test-threads +4",
+            "--logfile=/tmp/x",
+            "-Z unstable-options",
+            "--report-time",
+            "--test-threads=0",
+            "--test-threads=9999",
+            "--test-threads",
+            "--format=junit",
+            "--color=bogus",
+            "--skip -x",
+            "--skip=",
+            "--skip",
+            "../escape",
+            "/etc/passwd",
+            "@rsp",
+            "foo'bar",
+            "foo\"bar",
+            "foo\\bar",
+            "foo\x1fbar",
+            "--",
+        ];
+        for case in invalid_cases {
+            assert!(
+                validate_rustdoc_test_args(case).is_err(),
+                "expected invalid --test-args {case:?} to be rejected"
+            );
+        }
+
+        for rejected in ["1.88.0", "1.95.0", "1.95.0-nightly", "1.97.9", "+1.98.0", "1.+98.0", "nightly"] {
+            assert!(
+                !rustdoc_supports_remap_path_prefix(rejected),
+                "expected rustdoc_supports_remap_path_prefix({rejected:?}) == false"
+            );
+        }
+        for accepted in ["1.98.0", "1.99.1", "1.100.0-nightly"] {
+            assert!(
+                rustdoc_supports_remap_path_prefix(accepted),
+                "expected rustdoc_supports_remap_path_prefix({accepted:?}) == true"
             );
         }
     }

@@ -9238,6 +9238,7 @@ mod tests {
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
             clippy_supported: false,
+            rustdoc_supported: false,
         }
     }
 
@@ -11815,6 +11816,7 @@ mod tests {
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
             clippy_supported: false,
+            rustdoc_supported: false,
         };
         let (linux_tx, mut linux_rx) = connect_mock_worker_opts(
             coord.channel.clone(),
@@ -11897,6 +11899,7 @@ mod tests {
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
             clippy_supported: false,
+            rustdoc_supported: false,
         };
         let (mac_tx, mut mac_rx) = connect_mock_worker_opts(
             coord.channel.clone(),
@@ -11955,6 +11958,7 @@ mod tests {
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
             clippy_supported: false,
+            rustdoc_supported: false,
         };
         linux_tx
             .send(WorkerToCoordinator {
@@ -15481,6 +15485,7 @@ mod tests {
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
             clippy_supported: false,
+            rustdoc_supported: false,
         };
         let arm_tc = ToolchainInfo {
             rustc_release: "1.99.0".to_string(),
@@ -15497,6 +15502,7 @@ mod tests {
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
             clippy_supported: false,
+            rustdoc_supported: false,
         };
 
         let (x86_tx, mut x86_rx) = connect_mock_worker_opts(
@@ -16124,6 +16130,7 @@ mod tests {
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
             clippy_supported: false,
+            rustdoc_supported: false,
         };
         let arm_tc = ToolchainInfo {
             rustc_release: "1.99.0".to_string(),
@@ -16140,6 +16147,7 @@ mod tests {
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
             clippy_supported: false,
+            rustdoc_supported: false,
         };
         let glibc = Some(GlibcVersion {
             major: 2,

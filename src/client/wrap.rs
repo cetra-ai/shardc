@@ -11,32 +11,26 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
-use tonic::Code;
 
-use crate::action_key::{
-    compute_action_key, validate_clippy_args, validate_clippy_disable_docs_links,
-};
-use crate::cas::{CasStore, decode_inline_blob, decompress_chunk, encode_blob_chunks};
+use crate::action_key::{validate_clippy_args, validate_clippy_disable_docs_links};
 use crate::client::classify::{
     Classification, ClassifiedLocalLink, ClassifiedRemote, CrateTimeKind, DagLocalContext,
-    RemoteLinkKind, SearchDir, classify_driver_args_for_host, crate_time_key,
-    expand_response_files, lexical_normalize,
+    RemoteLinkKind, classify_driver_args_for_host, crate_time_key, expand_response_files,
+    lexical_normalize,
 };
 use crate::client::collect::{
     ClippyConfigSource, CollectOptions, append_in_target_native_so_stubs_daemon,
-    append_in_target_native_so_stubs_sync, collect_cargo_inputs_with_daemon_options,
-    collect_cargo_inputs_with_options, detect_crates_io_hint, detect_is_workspace_crate,
-    discover_clippy_config,
+    collect_cargo_inputs_with_daemon_options, collect_cargo_inputs_with_options,
+    detect_is_workspace_crate, discover_clippy_config,
 };
 use crate::client::daemon::{
-    CachedBaseSysrootMeta, ClientShardsEvent, ClusterCapabilities, CrateSpanWire, DaemonClient,
-    ExecuteRemoteStreamEvent, LocalPermitHandle, PipelinedMetadataDelivery, RemoteDaemonOutcome,
-    WireRemapOverride,
+    ClientShardsEvent, ClusterCapabilities, DaemonClient, ExecuteRemoteStreamEvent,
+    LocalPermitHandle, WireRemapOverride,
 };
 use crate::client::dag::{
-    ArtifactKind, BUILD_RECIPE_VERSION, BuildRecipe, DagStore, DepEntry, NativeLibKind,
-    NativeLibSpec, RecipeExtern, SHADOW_TAINT_RECORD_VERSION, ShadowTaintRecord,
-    filter_native_libs_for_dag_record, is_standard_os_runtime_lib_for_target,
+    ArtifactKind, BUILD_RECIPE_VERSION, BuildRecipe, DagStore, DepEntry, NativeLibSpec,
+    RecipeExtern, SHADOW_TAINT_RECORD_VERSION, ShadowTaintRecord,
+    filter_native_libs_for_dag_record,
 };
 use crate::client::shadow::{
     ShadowResolveContext, apply_shadow_substitutions_to_resolved_deps, resolve_shadow_proc_macros,
@@ -53,33 +47,20 @@ use crate::client::hydrate::{
     parse_local_invocation_inputs, resolve_hydration_log_target_root,
 };
 use crate::client::rewrite::{
-    EnvDepMismatch, PathMapping, extract_missing_compile_env_keys, find_manifest_path_env_dep,
-    find_manifest_path_env_dep_in_lines, rewrite_dep_info_and_verify_env, rewrite_dep_info_paths,
-    rewrite_stderr, rewrite_stderr_with_rules, should_fallback_on_compile_error,
-    verify_env_dep_lines,
-};
-use crate::client::sysroot::{
-    AugmentedSysrootRequest, BaseSysrootCacheData, ElfStubCache, ExternalLibKind,
-    ExternalLibRequest, SysrootFlavor, build_augmented_sysroot,
-    build_client_base_sysroot_with_data,
+    PathMapping, extract_missing_compile_env_keys, find_manifest_path_env_dep_in_lines,
+    rewrite_dep_info_paths, rewrite_stderr, rewrite_stderr_with_rules,
+    should_fallback_on_compile_error, verify_env_dep_lines,
 };
 use crate::client::trace::TraceSession;
 use crate::config::Config;
-use crate::proto::cas_service_client::CasServiceClient;
 use crate::proto::execution_service_client::ExecutionServiceClient;
 use crate::proto::identity_service_client::IdentityServiceClient;
 use crate::proto::{
-    ActionResult, BlobChunk, BuildSourceProto, CANONICAL_PREFIX, ClusterStatus, CrateKindProto,
-    CrateOutcomeProto, CratesIoHint, DownloadBlobRequest, DriverKind, ExecuteRequest,
-    FindMissingBlobsRequest, GetActionResultRequest, GetClusterStatusRequest, GlibcVersion,
-    HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputFile, InputKind,
-    LinkMode, MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile, PROTOCOL_VERSION,
-    WhoAmIRequest, execute_event,
+    CANONICAL_PREFIX, ClusterStatus, DriverKind, ExecuteRequest, GetClusterStatusRequest,
+    GlibcVersion, InputFile, InputKind, LinkMode, MAX_GRPC_MESSAGE_BYTES, OutputFile,
+    PROTOCOL_VERSION, WhoAmIRequest,
 };
-use crate::stub::{
-    StubArtifactKind, StubMetadata, is_stub_eligible_output, read_stub_file, write_stub_atomic,
-};
-use crate::transport::{CoordinatorChannel, CoordinatorClientTransport};
+use crate::stub::read_stub_file;
 use crate::worker::codegen_plugin::{
     AssembleIpcBarrier, BarrierDecision, ENV_CGU_IPC_SOCKET, ENV_CGU_MODE, ENV_CGU_SENTINEL,
     ENV_CGU_SHARD, ENV_CGU_SHARD_DIR, IMPORTED_MANIFEST_FILENAME, ShardManifestModule,
@@ -87,64 +68,31 @@ use crate::worker::codegen_plugin::{
     read_plugin_sentinel,
 };
 use crate::worker::executor::is_plugin_loader_error;
-use crate::worker::toolchain::{detect_glibc_version, parse_rustc_vv};
+use crate::worker::toolchain::detect_glibc_version;
 
-#[derive(Debug)]
-pub struct WrapOutput {
-    pub exit_code: i32,
-    pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>,
-}
-
-fn error_wrap_output(msg: String, stream_stdio: bool) -> WrapOutput {
-    let mut bytes = msg.into_bytes();
-    if !bytes.ends_with(b"\n") {
-        bytes.push(b'\n');
-    }
-    if stream_stdio {
-        let mut stderr = std::io::stderr().lock();
-        let _ = stderr.write_all(&bytes);
-        let _ = stderr.flush();
-        WrapOutput {
-            exit_code: 1,
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-        }
-    } else {
-        WrapOutput {
-            exit_code: 1,
-            stdout: Vec::new(),
-            stderr: bytes,
-        }
-    }
-}
-
-fn missing_stub_wrap_output(
-    missing_stubs: &[(String, PathBuf)],
-    dag_store: &DagStore,
-    stream_stdio: bool,
-) -> WrapOutput {
-    let cleanup = crate::client::hydrate::cleanup_stale_stubs(missing_stubs, dag_store);
-    error_wrap_output(
-        crate::client::hydrate::format_evicted_stubs_error(missing_stubs, &cleanup),
-        stream_stdio,
-    )
-}
-
-enum MaterializeError {
-    NotFound(String),
-    EnvDepMismatch(EnvDepMismatch),
-    ManifestEnvDep(&'static str),
-    CanonicalOutPathLeak,
-    CanonicalSrcPathLeak,
-    Other(anyhow::Error),
-}
-
-impl From<anyhow::Error> for MaterializeError {
-    fn from(err: anyhow::Error) -> Self {
-        Self::Other(err)
-    }
-}
+pub use crate::client::wrap_common::WrapOutput;
+pub(crate) use crate::client::wrap_common::resolve_local_program;
+use crate::client::remote_exec::{
+    DirectManifestEnvCtx, EmittedPipelinedMetadata, FinalizeRemoteOutcome, RemoteExecuteOutcome,
+    canonical_manifest_dir_for_ws_rel, connect_coordinator_channel,
+    finalize_remote_normalized_args, handle_pipelined_metadata, portable_canonical_remap_args,
+    record_emitted_rmeta_pairs, try_finalize_remote, try_remote_execute,
+    workspace_relative_subdir,
+};
+use crate::client::remote_link::{
+    DaemonSysrootRequest, SysrootManifestDigests, build_extra_dep_args,
+    build_proactive_external_lib_requests, collect_crates_io_hints, collect_mapping_dep_dirs,
+    compute_needs_external_sysroot, has_non_portable_local_so_dep, is_remote_link_target_eligible,
+    is_split_debuginfo_remote_supported, prepare_daemon_remote_link_sysroot,
+    resolve_transitive_deps, rewrite_direct_extern_args, should_allow_cgu_sharding,
+    should_prefer_remote_queue, should_set_no_cache_for_remote_link,
+    try_reactive_daemon_sysroot_upgrade, upsert_sysroot_manifest_entries,
+};
+use crate::client::wrap_common::{
+    ProbedToolchain, error_wrap_output, exit_code_from_status, finish_trace_and_upload_span,
+    missing_stub_wrap_output, probe_driver_with_daemon_or_local,
+    start_trace_session_for_invocation,
+};
 
 fn is_known_two_arg_flag(arg: &str) -> bool {
     matches!(
@@ -234,21 +182,7 @@ fn start_trace_session(
     args: &[String],
     daemon: Option<&DaemonClient>,
 ) -> Option<TraceSession> {
-    let trace_path = config
-        .client
-        .trace_file
-        .as_ref()
-        .filter(|p| !p.as_os_str().is_empty())
-        .cloned();
-    let want_telemetry = config.client.upload_build_telemetry
-        && daemon.is_some()
-        && !config.client.disable
-        && !is_fast_probe(args);
-    if trace_path.is_some() || want_telemetry {
-        Some(TraceSession::start(trace_path, args))
-    } else {
-        None
-    }
+    start_trace_session_for_invocation(config, args, daemon, is_fast_probe(args))
 }
 
 fn args_specify_explicit_color(args: &[String]) -> bool {
@@ -296,118 +230,6 @@ fn is_artifact_json_line(line: &[u8]) -> bool {
     serde_json::from_slice::<serde_json::Value>(trimmed).is_ok_and(|val| {
         val.get("$message_type").and_then(|v| v.as_str()) == Some("artifact")
     })
-}
-
-fn build_crate_span_wire(
-    trace: &TraceSession,
-    out: &WrapOutput,
-    cwd: &Path,
-    client_env: &HashMap<String, String>,
-) -> CrateSpanWire {
-    let meta = trace.crate_meta();
-    let kind = if trace.is_clippy() {
-        CrateKindProto::CrateKindClippy
-    } else if meta.is_proc_macro {
-        CrateKindProto::CrateKindProcMacro
-    } else if meta.is_test {
-        CrateKindProto::CrateKindTest
-    } else if meta.crate_type.as_deref() == Some("bin") {
-        CrateKindProto::CrateKindBin
-    } else {
-        CrateKindProto::CrateKindLib
-    } as i32;
-    let outcome_enum = if out.exit_code != 0 {
-        CrateOutcomeProto::CrateOutcomeCompileError
-    } else {
-        match trace.outcome() {
-            "remote_hit" => CrateOutcomeProto::CrateOutcomeRemoteHit,
-            "remote_miss" => CrateOutcomeProto::CrateOutcomeRemoteMiss,
-            "sharded" => CrateOutcomeProto::CrateOutcomeSharded,
-            _ => CrateOutcomeProto::CrateOutcomeLocalFallback,
-        }
-    };
-    let outcome = outcome_enum as i32;
-    let cwd_norm = lexical_normalize(cwd);
-    let cwd_str = cwd_norm.to_string_lossy();
-    let home_str = client_env.get("HOME").map(String::as_str).unwrap_or("");
-    let prefixes = [(cwd_str.as_ref(), "<workspace>"), (home_str, "<home>")];
-    let fallback_reason = trace
-        .fallback_reason()
-        .map(|r| {
-            crate::telemetry::scrub_secrets_and_paths(
-                r,
-                &prefixes,
-                crate::telemetry::MAX_REASON_STR_BYTES,
-            )
-        })
-        .unwrap_or_default();
-    let stderr_snippet = if out.exit_code != 0 {
-        let raw = if !trace.telemetry_stderr().is_empty() {
-            trace.telemetry_stderr()
-        } else {
-            &out.stderr
-        };
-        let diag = crate::telemetry::extract_diagnostic_stderr(raw);
-        crate::telemetry::scrub_secrets_and_paths(
-            &diag,
-            &prefixes,
-            crate::telemetry::MAX_STDERR_SNIPPET_BYTES,
-        )
-    } else {
-        String::new()
-    };
-    let local_cores = u32::try_from(
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1),
-    )
-    .unwrap_or(u32::MAX);
-    let target_triple = trace.target_triple().unwrap_or_default();
-    let link_mode = trace.link_mode().unwrap_or_default();
-    let shadow_proc_macro_count = trace.shadow_proc_macro_count();
-    let is_remote_success = matches!(
-        outcome_enum,
-        CrateOutcomeProto::CrateOutcomeRemoteHit
-            | CrateOutcomeProto::CrateOutcomeRemoteMiss
-            | CrateOutcomeProto::CrateOutcomeSharded
-    );
-    let offload_category = if outcome_enum == CrateOutcomeProto::CrateOutcomeCompileError {
-        ""
-    } else if !is_remote_success {
-        "local_fallback"
-    } else if link_mode == "client_virtual_sysroot"
-        && crate::worker::toolchain::is_darwin_target(target_triple)
-    {
-        if trace.debuginfo_enabled() {
-            "remote_macho_link_dsym"
-        } else {
-            "remote_macho_link"
-        }
-    } else if trace.is_clippy() {
-        "remote_clippy"
-    } else if shadow_proc_macro_count > 0 {
-        "shadow_proc_macro"
-    } else {
-        "pure_rust"
-    };
-
-    CrateSpanWire {
-        crate_name: meta.crate_name.unwrap_or_else(|| "unknown".to_string()),
-        kind,
-        outcome,
-        start_unix_ms: trace.start_unix_ms(),
-        duration_ms: trace.elapsed_ms().max(1),
-        orig_compile_ms: trace.orig_compile_ms(),
-        orig_worker_speed_score: trace.orig_worker_speed_score(),
-        bwob_bytes_avoided: trace.bwob_bytes_avoided(),
-        fallback_reason,
-        stderr_snippet,
-        local_cores,
-        target_triple: target_triple.to_string(),
-        link_mode: link_mode.to_string(),
-        shadow_proc_macro_count,
-        offload_category: offload_category.to_string(),
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -568,42 +390,6 @@ pub async fn run_wrap_captured(
     run_wrap_with_env(config, rustc_path, args, cwd, &client_env).await
 }
 
-fn should_allow_cgu_sharding(client_cgu_sharding: bool, is_metadata_only: bool) -> bool {
-    client_cgu_sharding && !is_metadata_only
-}
-
-/// Returns whether Action Cache lookup/writes should be disabled (`ExecuteRequest.no_cache`)
-/// for an invocation, enabling caching for `LinkMode::ClientVirtualSysroot` non-`proc-macro`
-/// executables when `cache_linked_binaries` is enabled.
-fn should_set_no_cache_for_remote_link(
-    is_remote_link: bool,
-    is_proc_macro_crate: bool,
-    selected_link_mode: Option<LinkMode>,
-    client_no_cache: bool,
-    cache_linked_binaries: bool,
-) -> bool {
-    if is_remote_link && !is_proc_macro_crate {
-        if selected_link_mode == Some(LinkMode::ClientVirtualSysroot) && cache_linked_binaries {
-            client_no_cache
-        } else {
-            true
-        }
-    } else {
-        client_no_cache
-    }
-}
-
-/// Returns whether remote execution should wait in the extended BwoB remote queue rather than
-/// overflowing to local execution (`thin-client` mode or stub hydration above the local threshold).
-fn should_prefer_remote_queue(
-    bwob_enabled: bool,
-    bwob_local_overflow: bool,
-    stub_bytes_to_hydrate: u64,
-    bwob_max_local_hydrate_bytes: u64,
-) -> bool {
-    bwob_enabled && (!bwob_local_overflow || stub_bytes_to_hydrate > bwob_max_local_hydrate_bytes)
-}
-
 /// Returns whether speculative local hedging is permitted for a remote-eligible invocation.
 fn should_allow_speculative_hedge(
     colocated_worker: bool,
@@ -690,441 +476,6 @@ fn dag_context_from_classified(classified: &ClassifiedRemote) -> DagLocalContext
         out_dir: classified.client_out_dir.clone(),
         has_untracked_externs: false,
         cli_native_libs: classified.cli_native_libs.clone(),
-    }
-}
-
-fn is_split_debuginfo_remote_supported(
-    mode: Option<&str>,
-    target_triple: &str,
-    is_metadata_only: bool,
-) -> bool {
-    match mode {
-        None | Some("off") => true,
-        Some("packed" | "unpacked") => is_metadata_only || target_triple.contains("-apple-"),
-        Some(_) => false,
-    }
-}
-
-fn collect_crates_io_hints(
-    manifest_dir: Option<&Path>,
-    input_manifest: &[InputFile],
-    client_env: &HashMap<String, String>,
-    max_source_bytes: u64,
-    enabled: bool,
-) -> Vec<CratesIoHint> {
-    if !enabled {
-        return Vec::new();
-    }
-    let Some(mdir) = manifest_dir else {
-        return Vec::new();
-    };
-    let Some(entry) = input_manifest
-        .iter()
-        .find(|f| f.kind == InputKind::TreeBundle as i32 && f.canonical_path == "src")
-    else {
-        return Vec::new();
-    };
-    match detect_crates_io_hint(mdir, &entry.digest, client_env, max_source_bytes) {
-        Some(hint) => vec![hint],
-        None => Vec::new(),
-    }
-}
-
-/// Tracks the active sysroot manifest digests across initial setup and reactive retry.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct SysrootManifestDigests {
-    /// `"sysroot"` on Linux, `"sysroot/sdk"` on Darwin.
-    primary: String,
-    /// Darwin-only `"sysroot/metadata.json"` digest.
-    metadata: Option<String>,
-    /// Darwin-only optional `"sysroot/ext"` digest.
-    ext: Option<String>,
-}
-
-impl SysrootManifestDigests {
-    fn from_cached_meta(meta: &CachedBaseSysrootMeta) -> Self {
-        Self {
-            primary: meta.digest.clone(),
-            metadata: meta.metadata_digest.clone(),
-            ext: meta.ext_digest.clone(),
-        }
-    }
-
-    fn from_bundle(bundle: &crate::client::sysroot::BaseSysrootBundle) -> Self {
-        Self {
-            primary: bundle.digest.clone(),
-            metadata: bundle.metadata_digest.clone(),
-            ext: bundle.ext_digest.clone(),
-        }
-    }
-}
-
-/// Checks whether a `bin`/`--test`/`proc-macro` linking invocation is eligible for remote linking.
-/// - Linux glibc: native `target == host`, `client_glibc.is_some()`, non-musl Linux.
-/// - Apple Silicon macOS: native `aarch64-apple-darwin`, NOT `proc-macro`, and either
-///   `debuginfo_enabled == false` OR (`split_debuginfo != Some("off")` && `has_darwin_dsymutil_worker`).
-fn is_remote_link_target_eligible(
-    host_triple: &str,
-    target_triple: &str,
-    client_glibc: Option<GlibcVersion>,
-    is_proc_macro_crate: bool,
-    debuginfo_enabled: bool,
-    split_debuginfo: Option<&str>,
-    has_darwin_dsymutil_worker: bool,
-) -> Result<(), &'static str> {
-    if crate::worker::toolchain::is_darwin_target(target_triple) {
-        if target_triple != "aarch64-apple-darwin" || host_triple != "aarch64-apple-darwin" {
-            return Err("ineligible_remote_link_target");
-        }
-        if is_proc_macro_crate {
-            return Err("ineligible_remote_link_target");
-        }
-        if debuginfo_enabled && (split_debuginfo == Some("off") || !has_darwin_dsymutil_worker) {
-            return Err("darwin_debuginfo_local_link");
-        }
-        return Ok(());
-    }
-    if target_triple == host_triple
-        && client_glibc.is_some()
-        && target_triple.contains("linux")
-        && !target_triple.contains("musl")
-    {
-        Ok(())
-    } else {
-        Err("ineligible_remote_link_target")
-    }
-}
-
-fn is_native_worker_glibc_compatible(
-    client_glibc: Option<GlibcVersion>,
-    caps: ClusterCapabilities,
-) -> bool {
-    let Some(cg) = client_glibc else {
-        return false;
-    };
-    let client_ver = (cg.major, cg.minor);
-    caps.has_native_linking_worker
-        && caps.min_native_linking_glibc.is_some_and(|w| w <= client_ver)
-}
-
-fn should_prepare_base_sysroot(
-    is_proc_macro: bool,
-    target_triple: &str,
-    client_glibc: Option<GlibcVersion>,
-    caps: ClusterCapabilities,
-    requires_virtual_sysroot: bool,
-) -> bool {
-    let is_darwin = crate::worker::toolchain::is_darwin_target(target_triple);
-    let has_lld = if is_darwin {
-        caps.has_darwin_lld_worker
-    } else {
-        caps.has_sysroot_lld_worker
-    };
-    if !caps.has_tree_bundle_worker || !has_lld {
-        return false;
-    }
-    if is_darwin {
-        return !is_proc_macro;
-    }
-    client_glibc.is_some()
-        && (requires_virtual_sysroot
-            || !is_proc_macro
-            || !is_native_worker_glibc_compatible(client_glibc, caps))
-}
-
-fn select_remote_link_mode(
-    is_proc_macro: bool,
-    target_triple: &str,
-    client_glibc: Option<GlibcVersion>,
-    caps: ClusterCapabilities,
-    has_base_sysroot: bool,
-    requires_virtual_sysroot: bool,
-) -> Option<LinkMode> {
-    let is_darwin = crate::worker::toolchain::is_darwin_target(target_triple);
-    let has_lld = if is_darwin {
-        caps.has_darwin_lld_worker
-    } else {
-        caps.has_sysroot_lld_worker
-    };
-    let sysroot_compatible = caps.has_tree_bundle_worker && has_lld && has_base_sysroot;
-    if is_darwin {
-        return (!is_proc_macro && sysroot_compatible).then_some(LinkMode::ClientVirtualSysroot);
-    }
-    if requires_virtual_sysroot {
-        return (client_glibc.is_some() && sysroot_compatible)
-            .then_some(LinkMode::ClientVirtualSysroot);
-    }
-    let native_compatible = is_native_worker_glibc_compatible(client_glibc, caps);
-    if is_proc_macro {
-        if native_compatible {
-            Some(LinkMode::WorkerNativeLibc)
-        } else if client_glibc.is_some() && sysroot_compatible {
-            Some(LinkMode::ClientVirtualSysroot)
-        } else {
-            None
-        }
-    } else if client_glibc.is_some() && sysroot_compatible {
-        Some(LinkMode::ClientVirtualSysroot)
-    } else if native_compatible {
-        Some(LinkMode::WorkerNativeLibc)
-    } else {
-        None
-    }
-}
-
-fn should_prepare_base_sysroot_opt(
-    is_proc_macro: bool,
-    target_triple: &str,
-    client_glibc: Option<GlibcVersion>,
-    caps: Option<ClusterCapabilities>,
-    requires_virtual_sysroot: bool,
-) -> bool {
-    match caps {
-        Some(c) => should_prepare_base_sysroot(
-            is_proc_macro,
-            target_triple,
-            client_glibc,
-            c,
-            requires_virtual_sysroot,
-        ),
-        None => {
-            if crate::worker::toolchain::is_darwin_target(target_triple) {
-                !is_proc_macro
-            } else {
-                client_glibc.is_some()
-            }
-        }
-    }
-}
-
-fn select_remote_link_mode_opt(
-    is_proc_macro: bool,
-    target_triple: &str,
-    client_glibc: Option<GlibcVersion>,
-    caps: Option<ClusterCapabilities>,
-    has_base_sysroot: bool,
-    requires_virtual_sysroot: bool,
-) -> Option<LinkMode> {
-    match caps {
-        Some(c) => select_remote_link_mode(
-            is_proc_macro,
-            target_triple,
-            client_glibc,
-            c,
-            has_base_sysroot,
-            requires_virtual_sysroot,
-        ),
-        None => {
-            let is_darwin = crate::worker::toolchain::is_darwin_target(target_triple);
-            if has_base_sysroot && (is_darwin || client_glibc.is_some()) && (!is_darwin || !is_proc_macro) {
-                Some(LinkMode::ClientVirtualSysroot)
-            } else if !is_darwin && !requires_virtual_sysroot && client_glibc.is_some() {
-                Some(LinkMode::WorkerNativeLibc)
-            } else {
-                None
-            }
-        }
-    }
-}
-
-fn build_proactive_external_lib_requests(
-    cli_libs: &[NativeLibSpec],
-    dag_libs: &[NativeLibSpec],
-) -> Vec<ExternalLibRequest> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    for spec in cli_libs.iter().chain(dag_libs.iter()) {
-        let kind = match spec.kind {
-            NativeLibKind::Dylib => ExternalLibKind::Dylib,
-            NativeLibKind::Static => ExternalLibKind::Static,
-            NativeLibKind::Framework => ExternalLibKind::Framework,
-        };
-        let req = ExternalLibRequest {
-            kind,
-            name: spec.name.clone(),
-            verbatim: spec.verbatim,
-        };
-        if seen.insert(req.clone()) {
-            out.push(req);
-        }
-    }
-    out
-}
-
-fn compute_needs_external_sysroot(
-    classified: &ClassifiedRemote,
-    proactive_libs: &[ExternalLibRequest],
-    target_triple: &str,
-) -> (bool, bool) {
-    let proc_macro_has_external_dylib = classified.is_proc_macro_crate
-        && proactive_libs.iter().any(|l| match l.kind {
-            ExternalLibKind::Dylib => {
-                l.verbatim || !is_standard_os_runtime_lib_for_target(&l.name, target_triple)
-            }
-            ExternalLibKind::Framework => true,
-            ExternalLibKind::Static | ExternalLibKind::AnyHint => false,
-        });
-    let needs_external = classified.requires_external_native_linking
-        || proactive_libs.iter().any(|l| match l.kind {
-            ExternalLibKind::Dylib => {
-                l.verbatim || !is_standard_os_runtime_lib_for_target(&l.name, target_triple)
-            }
-            ExternalLibKind::Static => {
-                let filename = if l.verbatim {
-                    l.name.clone()
-                } else {
-                    format!("lib{}.a", l.name)
-                };
-                !classified
-                    .native_search_dirs
-                    .iter()
-                    .any(|d| d.path.join(&filename).is_file())
-            }
-            ExternalLibKind::Framework => {
-                !crate::worker::toolchain::is_darwin_target(target_triple)
-                    || !classified.external_framework_search_dirs.is_empty()
-            }
-            ExternalLibKind::AnyHint => true,
-        });
-    (needs_external, proc_macro_has_external_dylib)
-}
-
-/// Returns `true` if any local non-stub `.so` dependency in `resolved_deps.files`
-/// links a non-OS-runtime `DT_NEEDED` library (e.g. `libsqlite3.so.0` or a local
-/// `TempDir` `.so`). Such proc-macro `.so`s cannot be `dlopen`ed on remote workers
-/// (and `rustc 1.99+` collapses the OS `dlopen` failure into `E0463: can't find crate`),
-/// so downstream crates depending on them must fall back locally cleanly.
-fn has_non_portable_local_so_dep(files: &[crate::client::dag::ResolvedDepFile]) -> bool {
-    for dep in files {
-        if !dep.is_so || dep.is_stub {
-            continue;
-        }
-        let Ok(bytes) = fs::read(&dep.local_path) else {
-            continue;
-        };
-        if !crate::elf::is_elf_bytes(&bytes) {
-            continue;
-        }
-        match crate::elf::check_native_elf_dt_needed(&bytes) {
-            Ok(disallowed) if !disallowed.is_empty() => {
-                tracing::debug!(
-                    path = %dep.local_path.display(),
-                    disallowed = ?disallowed,
-                    "local proc-macro .so links non-OS-runtime DT_NEEDED; falling back locally"
-                );
-                return true;
-            }
-            Ok(_) => {}
-            Err(err) => {
-                tracing::debug!(
-                    path = %dep.local_path.display(),
-                    error = %err,
-                    "failed checking DT_NEEDED on local .so; falling back locally"
-                );
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn missing_lib_token_to_request(token: &str) -> ExternalLibRequest {
-    if let Some(name) = token.strip_prefix("framework:").filter(|s| !s.is_empty()) {
-        ExternalLibRequest {
-            kind: ExternalLibKind::Framework,
-            name: name.to_string(),
-            verbatim: false,
-        }
-    } else if let Some(v) = token.strip_prefix(':') {
-        ExternalLibRequest {
-            kind: ExternalLibKind::AnyHint,
-            name: v.to_string(),
-            verbatim: true,
-        }
-    } else {
-        ExternalLibRequest {
-            kind: ExternalLibKind::AnyHint,
-            name: token.to_string(),
-            verbatim: false,
-        }
-    }
-}
-
-fn merge_reactive_lib_requests(
-    effective_libs: &mut Vec<ExternalLibRequest>,
-    missing_tokens: &[String],
-) -> bool {
-    let mut added_any = false;
-    for token in missing_tokens {
-        let req = missing_lib_token_to_request(token);
-        if !effective_libs.contains(&req) {
-            effective_libs.push(req);
-            added_any = true;
-        }
-    }
-    added_any
-}
-
-/// Upserts either Linux single-mount `"sysroot"` (when `digests.metadata.is_none()`)
-/// or Darwin two-mount `"sysroot/sdk"` + `"sysroot/metadata.json"` + optional `"sysroot/ext"`
-/// into `input_manifest`, removing any stale conflicting entries and keeping `input_manifest`
-/// sorted by `canonical_path`.
-fn upsert_sysroot_manifest_entries(
-    input_manifest: &mut Vec<InputFile>,
-    digests: &SysrootManifestDigests,
-) {
-    input_manifest.retain(|e| {
-        !matches!(
-            e.canonical_path.as_str(),
-            "sysroot" | "sysroot/sdk" | "sysroot/metadata.json" | "sysroot/ext"
-        )
-    });
-    if let Some(meta_digest) = &digests.metadata {
-        input_manifest.push(InputFile {
-            canonical_path: "sysroot/sdk".to_string(),
-            kind: InputKind::TreeBundle as i32,
-            is_executable: false,
-            digest: digests.primary.clone(),
-            symlink_target: String::new(),
-        });
-        input_manifest.push(InputFile {
-            canonical_path: "sysroot/metadata.json".to_string(),
-            kind: InputKind::Regular as i32,
-            is_executable: false,
-            digest: meta_digest.clone(),
-            symlink_target: String::new(),
-        });
-        if let Some(ext_digest) = &digests.ext {
-            input_manifest.push(InputFile {
-                canonical_path: "sysroot/ext".to_string(),
-                kind: InputKind::TreeBundle as i32,
-                is_executable: false,
-                digest: ext_digest.clone(),
-                symlink_target: String::new(),
-            });
-        }
-    } else {
-        input_manifest.push(InputFile {
-            canonical_path: "sysroot".to_string(),
-            kind: InputKind::TreeBundle as i32,
-            is_executable: false,
-            digest: digests.primary.clone(),
-            symlink_target: String::new(),
-        });
-    }
-    input_manifest.sort_by(|a, b| a.canonical_path.cmp(&b.canonical_path));
-}
-
-fn insert_sysroot_bundle_blobs(
-    blobs: &mut HashMap<String, Vec<u8>>,
-    bundle: crate::client::sysroot::BaseSysrootBundle,
-) {
-    blobs.insert(bundle.digest, bundle.bytes);
-    if let (Some(md), Some(mb)) = (bundle.metadata_digest, bundle.metadata_bytes) {
-        blobs.insert(md, mb);
-    }
-    if let (Some(ed), Some(eb)) = (bundle.ext_digest, bundle.ext_bytes) {
-        blobs.insert(ed, eb);
     }
 }
 
@@ -1411,38 +762,16 @@ async fn run_wrap_inner(
     .await;
     match res {
         Ok(out) => {
-            if let Some(t) = trace.take() {
-                if config.client.upload_build_telemetry
-                    && !config.client.disable
-                    && !is_fast_probe(args)
-                    && let Some(dc) = daemon
-                {
-                    let span = build_crate_span_wire(&t, &out, cwd, client_env);
-                    let build_id = client_env
-                        .get("SHARDC_BUILD_ID")
-                        .filter(|s| !s.is_empty())
-                        .cloned();
-                    let source = if client_env.get("GITHUB_ACTIONS").map(String::as_str)
-                        == Some("true")
-                    {
-                        BuildSourceProto::BuildSourceGithubActions as i32
-                    } else {
-                        BuildSourceProto::BuildSourceLaptop as i32
-                    };
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(100),
-                        dc.record_crate_span(
-                            build_id,
-                            config.client.coordinator_url.clone(),
-                            lexical_normalize(cwd),
-                            source,
-                            span,
-                        ),
-                    )
-                    .await;
-                }
-                t.finish_and_write(out.exit_code);
-            }
+            finish_trace_and_upload_span(
+                trace.take(),
+                &out,
+                config,
+                cwd,
+                client_env,
+                daemon,
+                is_fast_probe(args),
+            )
+            .await;
             Ok(out)
         }
         Err(err) => {
@@ -1799,83 +1128,19 @@ async fn run_wrap_traced(
         }
     }
 
-    let (toolchain, daemon_glibc) = if let Some(dc) = daemon {
-        match dc.probe_driver(rustc_path, cwd, client_env).await {
-            Ok((Some(tc), glibc)) => (
-                ProbedToolchain {
-                    release: tc.release,
-                    commit_hash: tc.commit_hash,
-                    commit_date: tc.commit_date,
-                    host_triple: tc.host_triple,
-                    llvm_version: tc.llvm_version,
-                    sysroot_rustc: Some(tc.sysroot_rustc),
-                },
-                Some(glibc),
-            ),
-            Ok((None, _)) => {
-                if let Some(t) = trace.as_mut() {
-                    t.set_fallback("probe_driver_unsupported");
-                }
-                return run_shardable_or_local_fallback(
-                    shardable_fallback,
-                    fallback_dag_ctx,
-                    daemon,
-                    config,
-                    rustc_path,
-                    args,
-                    cwd,
-                    client_env,
-                    inherit_os_env,
-                    stream_stdio,
-                    &dag_store,
-                    manifest_dir,
-                    out_dir_env,
-                    None,
-                    None,
-                    Some("probe_driver_unsupported"),
-                    None,
-                    trace.as_mut(),
-                )
-                .await;
-            }
-            Err(err) => {
-                tracing::debug!(error = %err, "daemon ProbeDriver failed; falling back to local probe");
-                let Some(tc) =
-                    verify_driver_and_probe(rustc_path, cwd, client_env, inherit_os_env).await
-                else {
-                    if let Some(t) = trace.as_mut() {
-                        t.set_fallback("probe_driver_failed");
-                    }
-                    return run_shardable_or_local_fallback(
-                        shardable_fallback,
-                        fallback_dag_ctx,
-                        daemon,
-                        config,
-                        rustc_path,
-                        args,
-                        cwd,
-                        client_env,
-                        inherit_os_env,
-                        stream_stdio,
-                        &dag_store,
-                        manifest_dir,
-                        out_dir_env,
-                        None,
-                        None,
-                        Some("probe_driver_failed"),
-                        None,
-                        trace.as_mut(),
-                    )
-                    .await;
-                };
-                (tc, None)
-            }
-        }
-    } else {
-        let Some(tc) = verify_driver_and_probe(rustc_path, cwd, client_env, inherit_os_env).await
-        else {
+    let (toolchain, daemon_glibc) = match probe_driver_with_daemon_or_local(
+        daemon,
+        rustc_path,
+        cwd,
+        client_env,
+        inherit_os_env,
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(reason) => {
             if let Some(t) = trace.as_mut() {
-                t.set_fallback("probe_driver_failed");
+                t.set_fallback(reason);
             }
             return run_shardable_or_local_fallback(
                 shardable_fallback,
@@ -1893,13 +1158,12 @@ async fn run_wrap_traced(
                 out_dir_env,
                 None,
                 None,
-                Some("probe_driver_failed"),
+                Some(reason),
                 None,
                 trace.as_mut(),
             )
             .await;
-        };
-        (tc, None)
+        }
     };
 
     if let Some(t) = trace.as_mut() {
@@ -2133,22 +1397,14 @@ async fn run_wrap_traced(
         };
 
     let prefer_rmeta = !is_remote_link;
-    let resolved_deps_opt = if let Some(dc) = daemon {
-        dag_store
-            .resolve_transitive_closure_with_daemon_mode(
-                &classified.direct_externs,
-                &classified.dep_search_dirs,
-                dc,
-                prefer_rmeta,
-            )
-            .await
-    } else {
-        dag_store.resolve_transitive_closure_with_mode(
-            &classified.direct_externs,
-            &classified.dep_search_dirs,
-            prefer_rmeta,
-        )
-    };
+    let resolved_deps_opt = resolve_transitive_deps(
+        &dag_store,
+        daemon,
+        &classified.direct_externs,
+        &classified.dep_search_dirs,
+        prefer_rmeta,
+    )
+    .await;
     let Some(mut resolved_deps) = resolved_deps_opt else {
         tracing::debug!("transitive DAG closure incomplete; falling back to local rustc");
         if let Some(t) = trace.as_mut() {
@@ -2271,6 +1527,7 @@ async fn run_wrap_traced(
                     && crate::worker::toolchain::is_darwin_target(&target_triple)
                     && classified.debuginfo_enabled,
                 is_clippy,
+                false,
             )
             .await
     {
@@ -2481,71 +1738,21 @@ async fn run_wrap_traced(
     let (base_sysroot_meta, selected_link_mode) = if is_remote_link
         && let Some(dc) = daemon
     {
-        let sysroot_meta = if should_prepare_base_sysroot_opt(
-            classified.is_proc_macro_crate,
-            &target_triple,
+        let sysroot_req = DaemonSysrootRequest {
+            daemon: dc,
+            caps: daemon_caps,
             client_glibc,
-            daemon_caps,
+            is_proc_macro_crate: classified.is_proc_macro_crate,
+            target_triple: &target_triple,
+            external_native_search_dirs: &classified.external_native_search_dirs,
+            external_framework_search_dirs: &classified.external_framework_search_dirs,
+            in_target_native_dirs: &in_target_native_dirs,
             needs_external_sysroot,
-        ) {
-            if needs_external_sysroot {
-                match dc
-                    .build_augmented_sysroot_with_options(
-                        &target_triple,
-                        classified.external_native_search_dirs.clone(),
-                        classified.external_framework_search_dirs.clone(),
-                        in_target_native_dirs.clone(),
-                        proactive_libs.clone(),
-                        !classified.is_proc_macro_crate,
-                        config.client.bwob_max_external_static_bytes,
-                        min_macos_version_override.clone(),
-                    )
-                    .await
-                {
-                    Ok(Ok(meta)) => Some(meta),
-                    Ok(Err(reason)) => {
-                        tracing::debug!(
-                            %reason,
-                            "daemon build_augmented_sysroot failed; falling back"
-                        );
-                        None
-                    }
-                    Err(err) => {
-                        tracing::debug!(
-                            error = %err,
-                            "daemon build_augmented_sysroot RPC failed; falling back"
-                        );
-                        None
-                    }
-                }
-            } else {
-                dc.get_base_sysroot_with_options(
-                    &target_triple,
-                    min_macos_version_override.clone(),
-                )
-                .await
-                .ok()
-                .flatten()
-            }
-        } else {
-            None
+            proactive_libs: &proactive_libs,
+            max_external_static_bytes: config.client.bwob_max_external_static_bytes,
+            min_macos_version_override: min_macos_version_override.as_deref(),
         };
-        let selected = select_remote_link_mode_opt(
-            classified.is_proc_macro_crate,
-            &target_triple,
-            client_glibc,
-            daemon_caps,
-            sysroot_meta.is_some(),
-            needs_external_sysroot,
-        );
-        let Some(mode) = selected else {
-            tracing::debug!(
-                is_proc_macro = classified.is_proc_macro_crate,
-                needs_external_sysroot,
-                caps = ?daemon_caps,
-                has_base_sysroot = sysroot_meta.is_some(),
-                "cluster has no compatible remote link worker for target; falling back"
-            );
+        let Some(prepared) = prepare_daemon_remote_link_sysroot(&sysroot_req).await else {
             if let Some(t) = trace.as_mut() {
                 t.set_fallback("no_compatible_link_worker");
             }
@@ -2571,56 +1778,44 @@ async fn run_wrap_traced(
             )
             .await;
         };
-        (sysroot_meta, Some(mode))
+        (prepared.base_sysroot_meta, Some(prepared.link_mode))
     } else {
         (None, None)
     };
 
     let mut base_normalized_args = classified.normalized_args.clone();
-    for ext in &classified.direct_externs {
-        let Some(canon_path) = resolved_deps.direct_extern_canonical.get(&ext.path) else {
-            if let Some(t) = trace.as_mut() {
-                t.set_fallback("missing_direct_extern_canonical");
-            }
-            return run_shardable_or_local_fallback(
-                shardable_fallback,
-                fallback_dag_ctx,
-                daemon,
-                config,
-                rustc_path,
-                args,
-                cwd,
-                client_env,
-                inherit_os_env,
-                stream_stdio,
-                &dag_store,
-                manifest_dir,
-                out_dir_env,
-                None,
-                None,
-                Some("missing_direct_extern_canonical"),
-                host_build_recipe.as_ref(),
-                trace.as_mut(),
-            )
-            .await;
-        };
-        base_normalized_args[ext.arg_idx] = if ext.attached_eq {
-            format!("--extern={}{}", ext.prefix_with_eq, canon_path)
-        } else {
-            format!("{}{}", ext.prefix_with_eq, canon_path)
-        };
+    if !rewrite_direct_extern_args(
+        &mut base_normalized_args,
+        &classified.direct_externs,
+        &resolved_deps.direct_extern_canonical,
+    ) {
+        if let Some(t) = trace.as_mut() {
+            t.set_fallback("missing_direct_extern_canonical");
+        }
+        return run_shardable_or_local_fallback(
+            shardable_fallback,
+            fallback_dag_ctx,
+            daemon,
+            config,
+            rustc_path,
+            args,
+            cwd,
+            client_env,
+            inherit_os_env,
+            stream_stdio,
+            &dag_store,
+            manifest_dir,
+            out_dir_env,
+            None,
+            None,
+            Some("missing_direct_extern_canonical"),
+            host_build_recipe.as_ref(),
+            trace.as_mut(),
+        )
+        .await;
     }
 
-    let extra_dep_args: Vec<String> = if !resolved_deps.extra_dep_dirs.is_empty() {
-        let mut extra_args = Vec::with_capacity(resolved_deps.extra_dep_dirs.len() * 2);
-        for dir in &resolved_deps.extra_dep_dirs {
-            extra_args.push("-L".to_string());
-            extra_args.push(format!("dependency={CANONICAL_PREFIX}/deps/{}", dir.idx));
-        }
-        extra_args
-    } else {
-        Vec::new()
-    };
+    let extra_dep_args = build_extra_dep_args(&resolved_deps.extra_dep_dirs);
 
     let direct_extern_crates: Vec<&str> = classified
         .direct_externs
@@ -2782,17 +1977,8 @@ async fn run_wrap_traced(
         .filter(|s| !s.is_empty())
         .cloned();
 
-    let mut dep_dirs: Vec<(usize, PathBuf)> = classified
-        .dep_search_dirs
-        .iter()
-        .map(|d| (d.idx, d.path.clone()))
-        .collect();
-    dep_dirs.extend(
-        resolved_deps
-            .extra_dep_dirs
-            .iter()
-            .map(|d| (d.idx, d.path.clone())),
-    );
+    let dep_dirs =
+        collect_mapping_dep_dirs(&classified.dep_search_dirs, &resolved_deps.extra_dep_dirs);
     let native_dirs: Vec<(usize, PathBuf)> = classified
         .native_search_dirs
         .iter()
@@ -3816,53 +3002,35 @@ async fn run_wrap_traced(
                         if selected_link_mode == Some(LinkMode::ClientVirtualSysroot)
                             && !missing_native_libs.is_empty()
                             && reactive_retry_count == 0
-                            && merge_reactive_lib_requests(&mut effective_libs, &missing_native_libs)
+                            && try_reactive_daemon_sysroot_upgrade(
+                                &DaemonSysrootRequest {
+                                    daemon: dc,
+                                    caps: daemon_caps,
+                                    client_glibc,
+                                    is_proc_macro_crate: classified.is_proc_macro_crate,
+                                    target_triple: &target_triple,
+                                    external_native_search_dirs: &classified
+                                        .external_native_search_dirs,
+                                    external_framework_search_dirs: &classified
+                                        .external_framework_search_dirs,
+                                    in_target_native_dirs: &in_target_native_dirs,
+                                    needs_external_sysroot,
+                                    proactive_libs: &proactive_libs,
+                                    max_external_static_bytes: config
+                                        .client
+                                        .bwob_max_external_static_bytes,
+                                    min_macos_version_override: min_macos_version_override
+                                        .as_deref(),
+                                },
+                                &mut effective_libs,
+                                &missing_native_libs,
+                                &mut req.input_manifest,
+                                &mut current_sysroot_digests,
+                            )
+                            .await
                         {
-                            match dc
-                                .build_augmented_sysroot_with_options(
-                                    &target_triple,
-                                    classified.external_native_search_dirs.clone(),
-                                    classified.external_framework_search_dirs.clone(),
-                                    in_target_native_dirs.clone(),
-                                    effective_libs.clone(),
-                                    !classified.is_proc_macro_crate,
-                                    config.client.bwob_max_external_static_bytes,
-                                    min_macos_version_override.clone(),
-                                )
-                                .await
-                            {
-                                Ok(Ok(new_meta)) => {
-                                    let new_digests =
-                                        SysrootManifestDigests::from_cached_meta(&new_meta);
-                                    if current_sysroot_digests.as_ref() != Some(&new_digests) {
-                                        upsert_sysroot_manifest_entries(
-                                            &mut req.input_manifest,
-                                            &new_digests,
-                                        );
-                                        current_sysroot_digests = Some(new_digests);
-                                        reactive_retry_count = 1;
-                                        continue 'reactive;
-                                    }
-                                    tracing::debug!(
-                                        ?missing_native_libs,
-                                        "reactive augmented sysroot digest unchanged; falling back locally"
-                                    );
-                                }
-                                Ok(Err(reason)) => {
-                                    tracing::debug!(
-                                        %reason,
-                                        ?missing_native_libs,
-                                        "reactive augmented sysroot build rejected; falling back locally"
-                                    );
-                                }
-                                Err(err) => {
-                                    tracing::debug!(
-                                        error = %err,
-                                        ?missing_native_libs,
-                                        "reactive augmented sysroot RPC failed; falling back locally"
-                                    );
-                                }
-                            }
+                            reactive_retry_count = 1;
+                            continue 'reactive;
                         }
                         break 'reactive AttemptOutcome::Fallback {
                             missing_native_libs,
@@ -4350,19 +3518,7 @@ pub fn format_cluster_status(coordinator_url: &str, status: &ClusterStatus) -> S
 }
 
 pub async fn run_status(config: &Config) -> anyhow::Result<()> {
-    let transport = CoordinatorClientTransport::from_client_config(&config.client)?;
-    let connect_timeout = if crate::transport::is_https_url(&config.client.coordinator_url) {
-        Duration::from_secs(10)
-    } else {
-        Duration::from_secs(5)
-    };
-    let channel = transport
-        .connect_channel(
-            &config.client.coordinator_url,
-            connect_timeout,
-            Some((HTTP2_STREAM_WINDOW_BYTES, HTTP2_CONN_WINDOW_BYTES)),
-        )
-        .await?;
+    let channel = connect_coordinator_channel(config, Duration::from_secs(5)).await?;
     let mut identity_client = IdentityServiceClient::new(channel.clone())
         .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
@@ -4441,51 +3597,6 @@ fn pre_hash_direct_externs(dag_ctx: &DagLocalContext) -> Option<Vec<DepEntry>> {
         }
     }
     Some(entries)
-}
-
-fn record_emitted_rmeta_pairs(
-    dag_store: &DagStore,
-    emitted: &[(PathBuf, ArtifactKind, String)],
-) {
-    let mut rmetas: HashMap<(Option<PathBuf>, std::ffi::OsString), (String, String)> =
-        HashMap::new();
-    for (path, kind, digest) in emitted {
-        if *kind == ArtifactKind::Rmeta
-            && let Some(stem) = path.file_stem()
-            && let Some(filename) = path.file_name().and_then(|f| f.to_str())
-        {
-            rmetas.insert(
-                (path.parent().map(Path::to_path_buf), stem.to_os_string()),
-                (filename.to_string(), digest.clone()),
-            );
-        }
-    }
-    if rmetas.is_empty() {
-        return;
-    }
-    for (path, kind, rlib_digest) in emitted {
-        if *kind == ArtifactKind::Rlib
-            && let Some(stem) = path.file_stem()
-            && let Some(rlib_filename) = path.file_name().and_then(|f| f.to_str())
-            && let Some((rmeta_filename, rmeta_digest)) =
-                rmetas.get(&(path.parent().map(Path::to_path_buf), stem.to_os_string()))
-            && let Err(err) = dag_store.record_bidirectional_pair(
-                rlib_filename,
-                rlib_digest,
-                rmeta_filename,
-                rmeta_digest,
-            )
-        {
-            tracing::warn!(
-                error = %err,
-                rlib = %path.display(),
-                %rlib_digest,
-                %rmeta_filename,
-                %rmeta_digest,
-                "failed to record bidirectional .rlib <-> .rmeta pair in DAG store"
-            );
-        }
-    }
 }
 
 fn maybe_record_local_json_artifact(
@@ -4569,12 +3680,6 @@ fn maybe_record_local_json_artifact(
     Some((artifact_path, kind, digest))
 }
 
-fn exit_code_from_status(status: std::process::ExitStatus) -> i32 {
-    status
-        .code()
-        .unwrap_or_else(|| status.signal().map(|s| 128 + s).unwrap_or(1))
-}
-
 struct AbortTaskGuard<T>(Option<tokio::task::JoinHandle<T>>);
 
 impl<T> Drop for AbortTaskGuard<T> {
@@ -4582,27 +3687,6 @@ impl<T> Drop for AbortTaskGuard<T> {
         if let Some(handle) = self.0.take() {
             handle.abort();
         }
-    }
-}
-
-pub(crate) fn resolve_local_program(
-    rustc_path: &Path,
-    cwd: &Path,
-    client_env: &HashMap<String, String>,
-    inherit_os_env: bool,
-) -> PathBuf {
-    if !inherit_os_env {
-        resolve_driver_path(rustc_path, cwd, client_env, false).unwrap_or_else(|| {
-            if has_path_separator(rustc_path) && rustc_path.is_relative() {
-                cwd.join(rustc_path)
-            } else {
-                rustc_path.to_path_buf()
-            }
-        })
-    } else if has_path_separator(rustc_path) && rustc_path.is_relative() {
-        cwd.join(rustc_path)
-    } else {
-        rustc_path.to_path_buf()
     }
 }
 
@@ -5116,30 +4200,6 @@ async fn run_speculative_local(
     })
 }
 
-#[derive(Debug, Clone)]
-struct EmittedPipelinedMetadata {
-    rel_path: PathBuf,
-    digest: String,
-    rewritten_artifact_path: String,
-}
-
-fn strip_emitted_metadata_json_line(stderr: &[u8], emitted_artifact_path: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(stderr.len());
-    for line in stderr.split_inclusive(|&b| b == b'\n') {
-        let trimmed = line.trim_ascii();
-        if trimmed.starts_with(b"{")
-            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(trimmed)
-            && val.get("$message_type").and_then(|v| v.as_str()) == Some("artifact")
-            && val.get("emit").and_then(|v| v.as_str()) == Some("metadata")
-            && val.get("artifact").and_then(|v| v.as_str()) == Some(emitted_artifact_path)
-        {
-            continue;
-        }
-        out.extend_from_slice(line);
-    }
-    out
-}
-
 fn is_matching_metadata_artifact_line(
     line: &[u8],
     cwd: &Path,
@@ -5161,107 +4221,6 @@ fn is_matching_metadata_artifact_line(
         return false;
     };
     !artifact_str.is_empty() && lexical_normalize(&cwd.join(artifact_str)) == suppressed_norm
-}
-
-#[allow(clippy::too_many_arguments)]
-fn handle_pipelined_metadata(
-    delivery: PipelinedMetadataDelivery,
-    mapping: &PathMapping,
-    dag_store: &DagStore,
-    direct_dep_entries: &[DepEntry],
-    dag_native_libs: &[NativeLibSpec],
-    host_build_recipe: Option<&BuildRecipe>,
-    shadow_taint_record: Option<&ShadowTaintRecord>,
-    stream_stdio: bool,
-) -> Option<EmittedPipelinedMetadata> {
-    let rel_path = validate_output_rel_path(&delivery.rel_path).ok()?;
-    let rewritten_line = rewrite_stderr(&delivery.json_artifact_line, mapping);
-    let val = serde_json::from_slice::<serde_json::Value>(rewritten_line.trim_ascii()).ok()?;
-    if val.get("$message_type").and_then(|v| v.as_str()) != Some("artifact")
-        || val.get("emit").and_then(|v| v.as_str()) != Some("metadata")
-    {
-        return None;
-    }
-    let rewritten_artifact_path = val.get("artifact")?.as_str()?.to_string();
-    if rewritten_artifact_path.is_empty() {
-        return None;
-    }
-
-    let dest = mapping.emit_root.join(&rel_path);
-    let dest_parent = dest.parent()?;
-    fs::create_dir_all(dest_parent).ok()?;
-
-    if let Some(taint) = shadow_taint_record
-        && let Err(err) = dag_store.record_shadow_taint(&delivery.digest, taint)
-    {
-        tracing::warn!(
-            error = %err,
-            output = %rel_path.display(),
-            digest = %delivery.digest,
-            "failed to record pipelined remote shadow taint"
-        );
-    }
-
-    if delivery.is_stub {
-        let meta = StubMetadata {
-            digest: delivery.digest.clone(),
-            size_bytes: delivery.size_bytes,
-            is_executable: false,
-            artifact_kind: StubArtifactKind::from_path(&rel_path),
-            linked_glibc: None,
-        };
-        write_stub_atomic(&dest, &meta).ok()?;
-    } else {
-        let mut tmp = tempfile::NamedTempFile::new_in(dest_parent).ok()?;
-        tmp.write_all(&delivery.data).ok()?;
-        tmp.as_file().flush().ok()?;
-        tmp.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o644))
-            .ok()?;
-        tmp.persist(&dest).ok()?;
-    }
-
-    if let Err(err) = dag_store.record(&delivery.digest, direct_dep_entries) {
-        tracing::warn!(
-            error = %err,
-            output = %rel_path.display(),
-            digest = %delivery.digest,
-            "failed to record pipelined remote DAG entry"
-        );
-    }
-    if let Err(err) = dag_store.record_native_libs(&delivery.digest, dag_native_libs) {
-        tracing::warn!(
-            error = %err,
-            output = %rel_path.display(),
-            digest = %delivery.digest,
-            "failed to record pipelined remote DAG native_libs"
-        );
-    }
-    if let Some(recipe) = host_build_recipe
-        && let Err(err) = dag_store.record_build_recipe(&delivery.digest, recipe)
-    {
-        tracing::warn!(
-            error = %err,
-            output = %rel_path.display(),
-            digest = %delivery.digest,
-            "failed to record pipelined remote host BuildRecipe"
-        );
-    }
-
-    if stream_stdio {
-        let mut stderr = std::io::stderr().lock();
-        let _ = stderr.write_all(&rewritten_line);
-        if !rewritten_line.ends_with(b"\n") {
-            let _ = stderr.write_all(b"\n");
-        }
-        let _ = stderr.flush();
-    }
-
-    Some(EmittedPipelinedMetadata {
-        rel_path,
-        digest: delivery.digest,
-        rewritten_artifact_path,
-    })
 }
 
 fn crate_learned_env_key(
@@ -5319,355 +4278,6 @@ async fn record_learned_env_and_warn_secrets(
         let _ = dc.record_learned_env(learned_env_key, &learnable).await;
     }
     learnable
-}
-
-enum FinalizeRemoteOutcome {
-    Completed(WrapOutput),
-    RetryWithoutTreeBundles,
-    Fallback {
-        missing_native_libs: Vec<String>,
-        missing_env_keys: Vec<String>,
-        manifest_env_key: Option<&'static str>,
-        disable_shardable_fallback: bool,
-        canonical_src_path_leak: bool,
-        reason: Option<String>,
-        user_notice: Option<String>,
-    },
-}
-
-pub(crate) fn stderr_indicates_crate_svh_mismatch(stderr: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(stderr);
-    text.contains("error[E0460]")
-        || text.contains("found possibly newer version of crate")
-        || text.contains("error[E0463]")
-        || text.contains("can't find crate for")
-        || text.contains("error[E0786]")
-        || text.contains("found invalid metadata files for crate")
-}
-
-#[allow(clippy::too_many_arguments)]
-fn try_finalize_remote(
-    remote_res: anyhow::Result<RemoteDaemonOutcome>,
-    mapping: &PathMapping,
-    manifest_dir: Option<&Path>,
-    cwd: &Path,
-    client_env: &HashMap<String, String>,
-    dag_store: &DagStore,
-    direct_dep_entries: &[DepEntry],
-    dag_native_libs: &[NativeLibSpec],
-    pipelined_emitted: Option<&EmittedPipelinedMetadata>,
-    stream_stdio: bool,
-    emit_stubs: bool,
-    is_proc_macro_crate: bool,
-    is_test_crate: bool,
-    reject_manifest_path_env_dep: bool,
-    reject_canonical_src_path_leak: bool,
-    host_build_recipe: Option<&BuildRecipe>,
-    shadow_taint_record: Option<&ShadowTaintRecord>,
-    has_shadow_tainted_inputs: bool,
-    shadow_so_to_macos: &HashMap<String, String>,
-    shadow_worker_host: Option<&str>,
-    mut trace: Option<&mut TraceSession>,
-) -> FinalizeRemoteOutcome {
-    let mut fallback_missing_env_keys = Vec::new();
-    let mut fallback_disable_shardable = false;
-    let fallback_reason: Option<String>;
-    match remote_res {
-        Ok(RemoteDaemonOutcome::Completed {
-            result,
-            output_blobs,
-            staged_output_files,
-            uds_claim_guard,
-            from_action_cache,
-            was_sharded,
-            stats,
-        }) => {
-            if let Some(t) = trace.as_deref_mut() {
-                t.merge_remote_stats(&stats);
-                t.set_cgu_sharded(was_sharded);
-                t.set_from_action_cache(from_action_cache);
-            }
-            if result.exit_code == 0 {
-                let mat_res = materialize_remote_outputs(
-                    &result,
-                    &output_blobs,
-                    &staged_output_files,
-                    mapping,
-                    client_env,
-                    dag_store,
-                    direct_dep_entries,
-                    pipelined_emitted,
-                    stream_stdio,
-                    emit_stubs,
-                    is_proc_macro_crate,
-                    reject_manifest_path_env_dep,
-                    reject_canonical_src_path_leak,
-                    dag_native_libs,
-                    host_build_recipe,
-                    shadow_taint_record,
-                );
-                drop(uds_claim_guard);
-                match mat_res {
-                    Ok(out) => {
-                        if let Some(t) = trace {
-                            let outcome = if from_action_cache {
-                                "remote_hit"
-                            } else if was_sharded {
-                                "sharded"
-                            } else {
-                                "remote_miss"
-                            };
-                            t.set_outcome(outcome, None);
-                        }
-                        return FinalizeRemoteOutcome::Completed(out);
-                    }
-                    Err(MaterializeError::EnvDepMismatch(mismatch)) => {
-                        tracing::warn!(
-                            key = %mismatch.key,
-                            "remote output failed # env-dep verification; falling back locally"
-                        );
-                        if mismatch.expected_local != mismatch.observed_remote
-                            && client_env.contains_key(&mismatch.key)
-                        {
-                            fallback_missing_env_keys = vec![mismatch.key.clone()];
-                        }
-                        let reason = "materialize_env_dep_mismatch".to_string();
-                        if let Some(t) = trace {
-                            t.set_fallback(reason.clone());
-                        }
-                        fallback_reason = Some(reason);
-                    }
-                    Err(MaterializeError::ManifestEnvDep(key)) => {
-                        let reason = if is_test_crate {
-                            format!("test_manifest_env_dep:{key}")
-                        } else {
-                            format!("manifest_env_dep:{key}")
-                        };
-                        tracing::warn!(
-                            key,
-                            is_test_crate,
-                            "remote output depends on compile-time manifest path env var; falling back"
-                        );
-                        if let Some(t) = trace {
-                            t.set_fallback(reason.clone());
-                        }
-                        return FinalizeRemoteOutcome::Fallback {
-                            missing_native_libs: Vec::new(),
-                            missing_env_keys: Vec::new(),
-                            manifest_env_key: Some(key),
-                            disable_shardable_fallback: true,
-                            canonical_src_path_leak: false,
-                            reason: Some(reason),
-                            user_notice: None,
-                        };
-                    }
-                    Err(MaterializeError::CanonicalOutPathLeak) => {
-                        let reason = "out_dir_path_baked_in_output".to_string();
-                        tracing::warn!(
-                            "remote output embeds canonical OUT_DIR path; falling back locally"
-                        );
-                        if let Some(t) = trace {
-                            t.set_fallback(reason.clone());
-                        }
-                        return FinalizeRemoteOutcome::Fallback {
-                            missing_native_libs: Vec::new(),
-                            missing_env_keys: Vec::new(),
-                            manifest_env_key: None,
-                            disable_shardable_fallback: true,
-                            canonical_src_path_leak: false,
-                            reason: Some(reason),
-                            user_notice: None,
-                        };
-                    }
-                    Err(MaterializeError::CanonicalSrcPathLeak) => {
-                        let reason = "src_dir_path_baked_in_output".to_string();
-                        tracing::warn!(
-                            "remote output embeds canonical source path; falling back"
-                        );
-                        if let Some(t) = trace {
-                            t.set_fallback(reason.clone());
-                        }
-                        return FinalizeRemoteOutcome::Fallback {
-                            missing_native_libs: Vec::new(),
-                            missing_env_keys: Vec::new(),
-                            manifest_env_key: None,
-                            disable_shardable_fallback: true,
-                            canonical_src_path_leak: true,
-                            reason: Some(reason),
-                            user_notice: None,
-                        };
-                    }
-                    Err(MaterializeError::NotFound(digest)) => {
-                        tracing::warn!(
-                            %digest,
-                            "remote output missing from daemon payload; falling back locally"
-                        );
-                        let reason = "materialize_blob_not_found".to_string();
-                        if let Some(t) = trace {
-                            t.set_fallback(reason.clone());
-                        }
-                        fallback_reason = Some(reason);
-                    }
-                    Err(MaterializeError::Other(err)) => {
-                        tracing::warn!(
-                            error = %err,
-                            "failed to materialize remote outputs; falling back locally"
-                        );
-                        let reason = "materialize_failed".to_string();
-                        if let Some(t) = trace {
-                            t.set_fallback(reason.clone());
-                        }
-                        fallback_reason = Some(reason);
-                    }
-                }
-            } else {
-                drop(uds_claim_guard);
-                let mut stderr = rewrite_stderr(&result.stderr, mapping);
-                if should_fallback_on_compile_error(&stderr, manifest_dir, cwd, client_env) {
-                    tracing::debug!(
-                        exit_code = result.exit_code,
-                        "remote compile error matched local fallback heuristic; falling back"
-                    );
-                    fallback_missing_env_keys =
-                        extract_missing_compile_env_keys(&stderr, client_env);
-                    let reason = "compile_error_local_fallback".to_string();
-                    if let Some(t) = trace {
-                        t.set_fallback(reason.clone());
-                    }
-                    fallback_reason = Some(reason);
-                } else if (!shadow_so_to_macos.is_empty() || has_shadow_tainted_inputs)
-                    && stderr_indicates_crate_svh_mismatch(&stderr)
-                {
-                    tracing::debug!(
-                        exit_code = result.exit_code,
-                        "remote shadow-tainted compile failed with crate SVH mismatch; falling back locally"
-                    );
-                    fallback_disable_shardable = true;
-                    let reason = "shadow_svh_mismatch_local_fallback".to_string();
-                    if let Some(t) = trace {
-                        t.set_fallback(reason.clone());
-                    }
-                    fallback_reason = Some(reason);
-                } else {
-                    if stream_stdio
-                        && let Some(pm) = pipelined_emitted
-                    {
-                        stderr = strip_emitted_metadata_json_line(
-                            &stderr,
-                            &pm.rewritten_artifact_path,
-                        );
-                    }
-                    if let Some(t) = trace {
-                        let outcome = if from_action_cache {
-                            "remote_hit"
-                        } else if was_sharded {
-                            "sharded"
-                        } else {
-                            "remote_miss"
-                        };
-                        t.set_outcome(outcome, None);
-                        if !stderr.is_empty() {
-                            t.set_telemetry_stderr(stderr.clone());
-                        }
-                    }
-                    return FinalizeRemoteOutcome::Completed(WrapOutput {
-                        exit_code: result.exit_code,
-                        stdout: result.stdout,
-                        stderr,
-                    });
-                }
-            }
-        }
-        Ok(RemoteDaemonOutcome::Fallback {
-            reason,
-            retry_without_tree_bundles,
-            missing_native_libs,
-            stats,
-            user_notice,
-            disable_shardable_fallback,
-        }) => {
-            tracing::debug!(
-                %reason,
-                retry_without_tree_bundles,
-                ?missing_native_libs,
-                "daemon remote execution advised local fallback"
-            );
-            if let Some(t) = trace {
-                t.merge_remote_stats(&stats);
-                t.set_fallback(reason.clone());
-            }
-            if retry_without_tree_bundles {
-                return FinalizeRemoteOutcome::RetryWithoutTreeBundles;
-            }
-            return FinalizeRemoteOutcome::Fallback {
-                missing_native_libs,
-                missing_env_keys: Vec::new(),
-                manifest_env_key: None,
-                disable_shardable_fallback,
-                canonical_src_path_leak: false,
-                reason: Some(reason),
-                user_notice,
-            };
-        }
-        Ok(RemoteDaemonOutcome::MissingStubs {
-            missing_stubs,
-            stats,
-        }) => {
-            let mut evicted_shadow = false;
-            for (digest, _) in &missing_stubs {
-                if let Some(macos_digest) = shadow_so_to_macos.get(digest) {
-                    evicted_shadow = true;
-                    if let Some(worker_host) = shadow_worker_host {
-                        let _ = dag_store.remove_shadow_mapping(macos_digest, worker_host);
-                    }
-                }
-            }
-            if evicted_shadow {
-                if let Some(t) = trace {
-                    t.merge_remote_stats(&stats);
-                    t.set_fallback("shadow_proc_macro_cas_evicted");
-                }
-                return FinalizeRemoteOutcome::Fallback {
-                    missing_native_libs: Vec::new(),
-                    missing_env_keys: Vec::new(),
-                    manifest_env_key: None,
-                    disable_shardable_fallback: false,
-                    canonical_src_path_leak: false,
-                    reason: Some("shadow_proc_macro_cas_evicted".to_string()),
-                    user_notice: None,
-                };
-            }
-            if let Some(t) = trace {
-                t.merge_remote_stats(&stats);
-                t.set_outcome("error", Some("missing_stubs".to_string()));
-            }
-            return FinalizeRemoteOutcome::Completed(missing_stub_wrap_output(
-                &missing_stubs,
-                dag_store,
-                stream_stdio,
-            ));
-        }
-        Err(err) => {
-            tracing::warn!(
-                error = %err,
-                "daemon ExecuteRemote failed; falling back to local rustc"
-            );
-            let reason = format!("daemon_execute_remote_error: {err}");
-            if let Some(t) = trace {
-                t.set_fallback(reason.clone());
-            }
-            fallback_reason = Some(reason);
-        }
-    }
-    FinalizeRemoteOutcome::Fallback {
-        missing_native_libs: Vec::new(),
-        missing_env_keys: fallback_missing_env_keys,
-        manifest_env_key: None,
-        disable_shardable_fallback: fallback_disable_shardable,
-        canonical_src_path_leak: false,
-        reason: fallback_reason,
-        user_notice: None,
-    }
 }
 
 fn infer_crate_name_and_kind(
@@ -6268,15 +4878,6 @@ async fn run_local_with_dag(
     })
 }
 
-struct ProbedToolchain {
-    release: String,
-    commit_hash: String,
-    commit_date: String,
-    host_triple: String,
-    llvm_version: String,
-    sysroot_rustc: Option<PathBuf>,
-}
-
 fn stage_shard_output_file(
     shard_dir: &Path,
     filename: &str,
@@ -6336,213 +4937,6 @@ async fn abort_local_shard0(
     }
     permit.release(true).await;
     drop(shard_dir);
-}
-
-/// Returns validated workspace-relative directory (`""` for workspace root, `"testing"` for
-/// `<cwd>/testing`) when `manifest_dir` is present, `input_rs_is_relative == true`, and
-/// `client_src_root` is under `cwd` with safe UTF-8 segments (rejecting `=`, `\`, any
-/// ASCII control char `c.is_ascii_control()`, `..`, or `"__shardc__"`), AND the resulting
-/// `/__shardc__/ws[/<rel>]` path passes `crate::coordinator::validate::validate_canonical_ws_manifest_dir`.
-fn workspace_relative_subdir(
-    manifest_dir: Option<&Path>,
-    input_rs_is_relative: bool,
-    client_src_root: &Path,
-    cwd: &Path,
-) -> Option<String> {
-    if manifest_dir.is_none() || !input_rs_is_relative {
-        return None;
-    }
-    let src_norm = lexical_normalize(client_src_root);
-    let cwd_norm = lexical_normalize(cwd);
-    let rel = src_norm.strip_prefix(&cwd_norm).ok()?;
-    let mut components = Vec::new();
-    for comp in rel.components() {
-        match comp {
-            std::path::Component::Normal(seg) => {
-                let s = seg.to_str()?;
-                if s.contains(['=', '\\'])
-                    || s.chars().any(|c| c.is_ascii_control())
-                    || s.contains("__shardc__")
-                {
-                    return None;
-                }
-                components.push(s);
-            }
-            std::path::Component::CurDir => {}
-            _ => return None,
-        }
-    }
-    let rel_str = components.join("/");
-    let ws_dest = if rel_str.is_empty() {
-        crate::action_key::CANONICAL_WS_DIR.to_string()
-    } else {
-        format!("{}/{rel_str}", crate::action_key::CANONICAL_WS_DIR)
-    };
-    if crate::coordinator::validate::validate_canonical_ws_manifest_dir(&ws_dest).is_err() {
-        return None;
-    }
-    Some(rel_str)
-}
-
-fn canonical_manifest_dir_for_ws_rel(ws_rel: Option<&str>) -> Option<String> {
-    match ws_rel {
-        Some("") => Some(crate::action_key::CANONICAL_WS_DIR.to_string()),
-        Some(rel) => Some(format!("{}/{rel}", crate::action_key::CANONICAL_WS_DIR)),
-        None => None,
-    }
-}
-
-/// Computes the deterministic, cross-user-cacheable `--remap-path-prefix` args to prepend
-/// BEFORE user `--remap-path-prefix` flags on every remote compile:
-/// - `use_ws_layout == true`: `["--remap-path-prefix", "/__shardc__/ws="]`
-/// - else if `manifest_dir.is_some() && input_rs_is_relative`:
-///   `["--remap-path-prefix", "/__shardc__/src=<rel>"]` (where `<rel>` is from
-///   `workspace_relative_subdir`, falling back to `""` if outside `cwd` or unsafe)
-/// - else if `manifest_dir.is_some() && is_workspace_crate` (absolute local path dep, e.g. trybuild):
-///   `["--remap-path-prefix", "/__shardc__/src="]`
-/// - else if `manifest_dir.is_some() && !is_workspace_crate` (crates.io / git registry dep):
-///   `["--remap-path-prefix", "/__shardc__/src=<sanitized_dir_name>"]`
-///   (using `lexical_normalize(mdir).file_name()`, falling back to `"crate"` if empty or containing
-///   `=`, `/`, `\`, control chars, or `"__shardc__"`)
-/// - else (`manifest_dir.is_none()`, raw non-Cargo `rustc`):
-///   `["--remap-path-prefix", "/__shardc__/src="]`
-///
-/// Plus, whenever `has_canonical_out_dir == true`:
-/// - `["--remap-path-prefix", "/__shardc__/out=out"]`.
-fn portable_canonical_remap_args(
-    manifest_dir: Option<&Path>,
-    input_rs_is_relative: bool,
-    is_workspace_crate: bool,
-    client_src_root: &Path,
-    cwd: &Path,
-    use_ws_layout: bool,
-    has_canonical_out_dir: bool,
-) -> Vec<String> {
-    let mut args = Vec::with_capacity(if has_canonical_out_dir { 4 } else { 2 });
-    if use_ws_layout {
-        args.push("--remap-path-prefix".to_string());
-        args.push(format!("{CANONICAL_PREFIX}/ws="));
-    } else if manifest_dir.is_some() && input_rs_is_relative {
-        let rel = workspace_relative_subdir(
-            manifest_dir,
-            input_rs_is_relative,
-            client_src_root,
-            cwd,
-        )
-        .unwrap_or_default();
-        args.push("--remap-path-prefix".to_string());
-        args.push(format!("{CANONICAL_PREFIX}/src={rel}"));
-    } else if manifest_dir.is_some() && is_workspace_crate {
-        args.push("--remap-path-prefix".to_string());
-        args.push(format!("{CANONICAL_PREFIX}/src="));
-    } else if let Some(mdir) = manifest_dir {
-        let mdir_norm = lexical_normalize(mdir);
-        let sanitized = mdir_norm
-            .file_name()
-            .and_then(|n| n.to_str())
-            .filter(|s| {
-                !s.is_empty()
-                    && !s.contains(['=', '/', '\\'])
-                    && !s.chars().any(|c| c.is_ascii_control())
-                    && !s.contains("__shardc__")
-            })
-            .unwrap_or("crate");
-        args.push("--remap-path-prefix".to_string());
-        args.push(format!("{CANONICAL_PREFIX}/src={sanitized}"));
-    } else {
-        args.push("--remap-path-prefix".to_string());
-        args.push(format!("{CANONICAL_PREFIX}/src="));
-    }
-    if has_canonical_out_dir {
-        args.push("--remap-path-prefix".to_string());
-        args.push(format!("{CANONICAL_PREFIX}/out=out"));
-    }
-    args
-}
-
-fn is_split_debuginfo_codegen_kv(val: &str) -> bool {
-    let key = match val.split_once('=') {
-        Some((k, _)) => k,
-        None => val,
-    };
-    key.replace('_', "-") == "split-debuginfo"
-}
-
-fn ensure_darwin_packed_split_debuginfo(args: &mut Vec<String>) {
-    let mut cleaned = Vec::with_capacity(args.len() + 2);
-    let mut i = 0;
-    let mut dashdash_pos: Option<usize> = None;
-    while i < args.len() {
-        let arg = args[i].as_str();
-        if arg == "--" {
-            dashdash_pos = Some(cleaned.len());
-            cleaned.extend(args[i..].iter().cloned());
-            break;
-        }
-        if (arg == "-C" || arg == "--codegen")
-            && let Some(val) = args.get(i + 1)
-            && is_split_debuginfo_codegen_kv(val)
-        {
-            i += 2;
-            continue;
-        }
-        if let Some(val) = arg
-            .strip_prefix("--codegen=")
-            .or_else(|| arg.strip_prefix("-C"))
-            && !val.is_empty()
-            && is_split_debuginfo_codegen_kv(val)
-        {
-            i += 1;
-            continue;
-        }
-        cleaned.push(args[i].clone());
-        i += 1;
-    }
-    let insert_at = dashdash_pos.unwrap_or(cleaned.len());
-    cleaned.splice(
-        insert_at..insert_at,
-        ["-C".to_string(), "split-debuginfo=packed".to_string()],
-    );
-    *args = cleaned;
-}
-
-/// Builds remote `normalized_args` in the required index order:
-/// 1. Rewrite `input_rs_arg_idx` to:
-///    - If `ws_layout_rel == Some("")`: `rel_rs_canonical.to_string()`
-///    - If `ws_layout_rel == Some(rel)` (non-empty): `format!("{rel}/{rel_rs_canonical}")`
-///    - If `ws_layout_rel == None`: `format!("{CANONICAL_PREFIX}/src/{rel_rs_canonical}")`
-/// 2. Prepend `remap_args` at index `0` (before user `--remap-path-prefix` flags).
-/// 3. Splice `extra_dep_args` before `--` (or at `0`).
-/// 4. When `force_darwin_packed_split_debuginfo` is true, strip any `split-debuginfo` codegen
-///    flags before `--` and insert `-C split-debuginfo=packed` immediately before `--` (or at end).
-fn finalize_remote_normalized_args(
-    mut normalized_args: Vec<String>,
-    input_rs_arg_idx: usize,
-    rel_rs_canonical: &str,
-    ws_layout_rel: Option<&str>,
-    remap_args: &[String],
-    extra_dep_args: &[String],
-    force_darwin_packed_split_debuginfo: bool,
-) -> Vec<String> {
-    normalized_args[input_rs_arg_idx] = match ws_layout_rel {
-        Some("") => rel_rs_canonical.to_string(),
-        Some(rel) => format!("{rel}/{rel_rs_canonical}"),
-        None => format!("{CANONICAL_PREFIX}/src/{rel_rs_canonical}"),
-    };
-    if !remap_args.is_empty() {
-        normalized_args.splice(0..0, remap_args.iter().cloned());
-    }
-    if !extra_dep_args.is_empty() {
-        let insert_at = normalized_args
-            .iter()
-            .position(|a| a == "--")
-            .unwrap_or(0);
-        normalized_args.splice(insert_at..insert_at, extra_dep_args.iter().cloned());
-    }
-    if force_darwin_packed_split_debuginfo {
-        ensure_darwin_packed_split_debuginfo(&mut normalized_args);
-    }
-    normalized_args
 }
 
 fn resolve_same_cwd_input_rs_arg(input_rs_raw: &str, rel_rs_canonical: &str) -> String {
@@ -6641,13 +5035,14 @@ async fn try_client_assembler_sharding(
     }
 
     // 2. Resolve transitive DAG dependencies.
-    let Some(resolved_deps) = dag_store
-        .resolve_transitive_closure_with_daemon(
-            &local_link.remote_shard.direct_externs,
-            &local_link.remote_shard.dep_search_dirs,
-            dc,
-        )
-        .await
+    let Some(resolved_deps) = resolve_transitive_deps(
+        dag_store,
+        Some(dc),
+        &local_link.remote_shard.direct_externs,
+        &local_link.remote_shard.dep_search_dirs,
+        false,
+    )
+    .await
     else {
         tracing::debug!("transitive DAG closure incomplete for ShardableLocalLink; falling back");
         return Ok(None);
@@ -6694,38 +5089,18 @@ async fn try_client_assembler_sharding(
         .flatten();
     let cwd_norm = lexical_normalize(cwd);
     let mut base_normalized_args = local_link.remote_shard.normalized_args.clone();
-    for ext in &local_link.remote_shard.direct_externs {
-        let Some(canon_path) = resolved_deps.direct_extern_canonical.get(&ext.path) else {
-            return Ok(None);
-        };
-        base_normalized_args[ext.arg_idx] = if ext.attached_eq {
-            format!("--extern={}{}", ext.prefix_with_eq, canon_path)
-        } else {
-            format!("{}{}", ext.prefix_with_eq, canon_path)
-        };
+    if !rewrite_direct_extern_args(
+        &mut base_normalized_args,
+        &local_link.remote_shard.direct_externs,
+        &resolved_deps.direct_extern_canonical,
+    ) {
+        return Ok(None);
     }
-    let extra_dep_args: Vec<String> = if !resolved_deps.extra_dep_dirs.is_empty() {
-        let mut extra_args = Vec::with_capacity(resolved_deps.extra_dep_dirs.len() * 2);
-        for dir in &resolved_deps.extra_dep_dirs {
-            extra_args.push("-L".to_string());
-            extra_args.push(format!("dependency={CANONICAL_PREFIX}/deps/{}", dir.idx));
-        }
-        extra_args
-    } else {
-        Vec::new()
-    };
+    let extra_dep_args = build_extra_dep_args(&resolved_deps.extra_dep_dirs);
 
-    let mut dep_dirs: Vec<(usize, PathBuf)> = local_link
-        .remote_shard
-        .dep_search_dirs
-        .iter()
-        .map(|d| (d.idx, d.path.clone()))
-        .collect();
-    dep_dirs.extend(
-        resolved_deps
-            .extra_dep_dirs
-            .iter()
-            .map(|d| (d.idx, d.path.clone())),
+    let dep_dirs = collect_mapping_dep_dirs(
+        &local_link.remote_shard.dep_search_dirs,
+        &resolved_deps.extra_dep_dirs,
     );
 
     let exclude_worker_id = if config.client.colocated_worker {
@@ -7730,1836 +6105,36 @@ async fn try_client_assembler_sharding(
     }
 }
 
-fn has_path_separator(path: &Path) -> bool {
-    let mut comps = path.components();
-    !(comps.next().is_some_and(|c| matches!(c, Component::Normal(_))) && comps.next().is_none())
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    fs::metadata(path)
-        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
-        .unwrap_or(false)
-}
-
-fn resolve_driver_path(
-    rustc_path: &Path,
-    cwd: &Path,
-    client_env: &HashMap<String, String>,
-    inherit_os_env: bool,
-) -> Option<PathBuf> {
-    if !has_path_separator(rustc_path) {
-        let path_var = if inherit_os_env {
-            std::env::var_os("PATH")?
-        } else {
-            client_env.get("PATH").map(std::ffi::OsString::from)?
-        };
-        for dir in std::env::split_paths(&path_var) {
-            let base = if dir.as_os_str().is_empty() {
-                cwd.to_path_buf()
-            } else if dir.is_relative() {
-                cwd.join(&dir)
-            } else {
-                dir
-            };
-            let candidate = base.join(rustc_path);
-            if is_executable_file(&candidate) {
-                return Some(candidate);
-            }
-        }
-        None
-    } else if rustc_path.is_relative() {
-        Some(cwd.join(rustc_path))
-    } else {
-        Some(rustc_path.to_path_buf())
-    }
-}
-
-async fn verify_driver_and_probe(
-    rustc_path: &Path,
-    cwd: &Path,
-    client_env: &HashMap<String, String>,
-    inherit_os_env: bool,
-) -> Option<ProbedToolchain> {
-    let driver_basename = rustc_path.file_name().and_then(|n| n.to_str())?;
-    let is_clippy = driver_basename == "clippy-driver";
-    if driver_basename != "rustc" && !is_clippy {
-        return None;
-    }
-
-    let driver_path = resolve_driver_path(rustc_path, cwd, client_env, inherit_os_env)?;
-    let canonical_path = fs::canonicalize(&driver_path).ok()?;
-    let canonical_name = canonical_path.file_name().and_then(|n| n.to_str())?;
-    let canonical_ok = if is_clippy {
-        canonical_name == "clippy-driver"
-            || canonical_name.starts_with("clippy-driver-")
-            || canonical_name.starts_with("rustup")
-    } else {
-        canonical_name == "rustc"
-            || canonical_name.starts_with("rustc-")
-            || canonical_name.starts_with("rustup")
-    };
-    if !canonical_ok {
-        return None;
-    }
-
-    // Run `driver_path` (NOT `canonical_path`!) so rustup proxy resolution respects `cwd`.
-    let mut v_cmd = tokio::process::Command::new(&driver_path);
-    v_cmd.arg("-V").current_dir(cwd).stdin(Stdio::null());
-    if !inherit_os_env {
-        v_cmd.env_clear().envs(client_env);
-    }
-    v_cmd.env_remove("SHARDC_AUTH_TOKEN");
-    v_cmd.env_remove("CLIPPY_ARGS");
-    let v_out = v_cmd.output().await.ok()?;
-    if !v_out.status.success() {
-        return None;
-    }
-    let v_str = String::from_utf8_lossy(&v_out.stdout);
-    let clippy_short_hash = if is_clippy {
-        Some(crate::client::cache::parse_clippy_short_commit_from_v(&v_str)?.to_string())
-    } else {
-        if !v_str.starts_with("rustc ") {
-            return None;
-        }
-        None
-    };
-
-    let mut vv_cmd = tokio::process::Command::new(&driver_path);
-    vv_cmd.arg("-vV").current_dir(cwd).stdin(Stdio::null());
-    if !inherit_os_env {
-        vv_cmd.env_clear().envs(client_env);
-    }
-    vv_cmd.env_remove("SHARDC_AUTH_TOKEN");
-    vv_cmd.env_remove("CLIPPY_ARGS");
-    let vv_out = vv_cmd.output().await.ok()?;
-    if !vv_out.status.success() {
-        return None;
-    }
-    let vv_str = String::from_utf8_lossy(&vv_out.stdout);
-    let (release, commit_hash, commit_date, host_triple, llvm_version) =
-        parse_rustc_vv(&vv_str)?;
-    if let Some(short_hash) = clippy_short_hash.as_deref()
-        && !commit_hash.starts_with(short_hash)
-    {
-        return None;
-    }
-
-    Some(ProbedToolchain {
-        release,
-        commit_hash,
-        commit_date,
-        host_triple,
-        llvm_version,
-        sysroot_rustc: None,
-    })
-}
-
-enum RemoteExecuteOutcome {
-    Completed(WrapOutput),
-    MissingStubs(Vec<(String, PathBuf)>),
-    Fallback {
-        disable_shardable_fallback: bool,
-        reason: Option<String>,
-    },
-}
-
-fn find_missing_stubs_direct(
-    missing: &[String],
-    blobs: &HashMap<String, Vec<u8>>,
-    stub_input_paths: &HashMap<String, PathBuf>,
-) -> Vec<(String, PathBuf)> {
-    let mut by_digest: std::collections::BTreeMap<String, PathBuf> =
-        std::collections::BTreeMap::new();
-    for digest in missing {
-        if !blobs.contains_key(digest)
-            && let Some(path) = stub_input_paths.get(digest)
-        {
-            by_digest
-                .entry(digest.clone())
-                .or_insert_with(|| path.clone());
-        }
-    }
-    by_digest.into_iter().collect()
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn build_augmented_sysroot_direct(
-    base_data: &Arc<BaseSysrootCacheData>,
-    external_search_dirs: &[PathBuf],
-    external_framework_search_dirs: &[PathBuf],
-    in_target_native_dirs: &[PathBuf],
-    libs: &[ExternalLibRequest],
-    allow_external_dylibs: bool,
-    max_external_static_bytes: u64,
-    min_macos_version: Option<&str>,
-    stub_cache: &mut ElfStubCache,
-) -> anyhow::Result<
-    Result<
-        crate::client::sysroot::BaseSysrootBundle,
-        crate::client::sysroot::ExternalSysrootError,
-    >,
-> {
-    let bd = Arc::clone(base_data);
-    let ext_dirs = external_search_dirs.to_vec();
-    let ext_fw_dirs = external_framework_search_dirs.to_vec();
-    let in_target = in_target_native_dirs.to_vec();
-    let libs_owned = libs.to_vec();
-    let min_macos = min_macos_version.map(str::to_string);
-    let mut moved_cache = std::mem::take(stub_cache);
-    let (res, returned_cache) = tokio::task::spawn_blocking(move || {
-        let r = build_augmented_sysroot(
-            &bd,
-            &AugmentedSysrootRequest {
-                external_search_dirs: &ext_dirs,
-                external_framework_search_dirs: &ext_fw_dirs,
-                in_target_native_dirs: &in_target,
-                libs: &libs_owned,
-                allow_external_dylibs,
-                max_external_static_bytes,
-                min_macos_version: min_macos.as_deref(),
-            },
-            &mut moved_cache,
-        );
-        (r, moved_cache)
-    })
-    .await?;
-    *stub_cache = returned_cache;
-    Ok(res)
-}
-
-struct DirectManifestEnvCtx<'a> {
-    real_manifest_mount_eligible: bool,
-    real_manifest_mount_any_crate_eligible: bool,
-    proactive_manifest_env_key: Option<&'static str>,
-    out_dir_env: Option<&'a Path>,
-    input_rs_abs: &'a Path,
-    direct_extern_crates: &'a [&'a str],
-    base_normalized_args: &'a [String],
-    input_rs_arg_idx: usize,
-    rel_rs_canonical: &'a str,
-    extra_dep_args: &'a [String],
-    input_rs_is_relative: bool,
-    is_workspace_crate: bool,
-    has_user_src_remap: bool,
-    force_darwin_packed_split_debuginfo: bool,
-    clippy_env_options: Option<ClippyEnvOptions<'a>>,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn apply_direct_layout_and_env(
-    req: &mut ExecuteRequest,
-    mapping: &mut PathMapping,
-    config: &Config,
-    manifest_env_ctx: &DirectManifestEnvCtx<'_>,
-    manifest_dir: Option<&Path>,
-    cwd: &Path,
-    client_env: &HashMap<String, String>,
-    preserve_manifest_env_paths: bool,
-    has_workspace_layout_worker: bool,
-) {
-    let ws_rel = if preserve_manifest_env_paths
-        || !has_workspace_layout_worker
-        || manifest_env_ctx.has_user_src_remap
-        || !manifest_env_ctx.is_workspace_crate
-    {
-        None
-    } else {
-        workspace_relative_subdir(
-            manifest_dir,
-            manifest_env_ctx.input_rs_is_relative,
-            &mapping.src_root,
-            cwd,
-        )
-    };
-    let canon_mdir = canonical_manifest_dir_for_ws_rel(ws_rel.as_deref());
-    req.normalized_env = collect_normalized_env_with_clippy_options(
-        client_env,
-        manifest_dir,
-        manifest_env_ctx.out_dir_env,
-        &config.client.forward_env,
-        &EnvDiscoveryOptions {
-            input_rs: Some(manifest_env_ctx.input_rs_abs),
-            direct_extern_crates: manifest_env_ctx.direct_extern_crates,
-            learned_keys: &[],
-            auto_discovery: config.client.auto_env_discovery,
-            preserve_manifest_env_paths,
-            canonical_manifest_dir: canon_mdir.as_deref(),
-        },
-        manifest_env_ctx.clippy_env_options,
-    )
-    .env_vars;
-    let remap_args = portable_canonical_remap_args(
-        manifest_dir,
-        manifest_env_ctx.input_rs_is_relative,
-        manifest_env_ctx.is_workspace_crate,
-        &mapping.src_root,
-        cwd,
-        ws_rel.is_some(),
-        manifest_env_ctx.out_dir_env.is_some(),
-    );
-    req.normalized_args = finalize_remote_normalized_args(
-        manifest_env_ctx.base_normalized_args.to_vec(),
-        manifest_env_ctx.input_rs_arg_idx,
-        manifest_env_ctx.rel_rs_canonical,
-        ws_rel.as_deref(),
-        &remap_args,
-        manifest_env_ctx.extra_dep_args,
-        manifest_env_ctx.force_darwin_packed_split_debuginfo,
-    );
-    mapping.canonical_manifest_dir = canon_mdir;
-    mapping.canonical_ws_root = ws_rel.map(|_| lexical_normalize(cwd));
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn try_remote_execute(
-    config: &Config,
-    mut req: ExecuteRequest,
-    blobs: &mut HashMap<String, Vec<u8>>,
-    stub_input_paths: &HashMap<String, PathBuf>,
-    emit_stubs: bool,
-    is_remote_link: bool,
-    is_proc_macro_crate: bool,
-    is_test_crate: bool,
-    debuginfo_enabled: bool,
-    manifest_env_ctx: &DirectManifestEnvCtx<'_>,
-    external_search_dirs: &[PathBuf],
-    external_framework_search_dirs: &[PathBuf],
-    in_target_native_dirs: &[SearchDir],
-    proactive_libs: &[ExternalLibRequest],
-    needs_external_sysroot: bool,
-    min_macos_version: Option<&str>,
-    dag_native_libs: &[NativeLibSpec],
-    mapping: &mut PathMapping,
-    manifest_dir: Option<&Path>,
-    cwd: &Path,
-    client_env: &HashMap<String, String>,
-    dag_store: &DagStore,
-    direct_dep_entries: &[DepEntry],
-    host_build_recipe: Option<&BuildRecipe>,
-    shadow_taint_record: Option<&ShadowTaintRecord>,
-    has_shadow_tainted_inputs: bool,
-) -> anyhow::Result<RemoteExecuteOutcome> {
-    let transport = CoordinatorClientTransport::from_client_config(&config.client)?;
-    let connect_timeout = if crate::transport::is_https_url(&config.client.coordinator_url) {
-        Duration::from_secs(10)
-    } else {
-        Duration::from_secs(2)
-    };
-    let channel = transport
-        .connect_channel(
-            &config.client.coordinator_url,
-            connect_timeout,
-            Some((HTTP2_STREAM_WINDOW_BYTES, HTTP2_CONN_WINDOW_BYTES)),
-        )
-        .await?;
-
-    let mut cas_client = CasServiceClient::new(channel.clone())
-        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
-        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
-    let mut exec_client = ExecutionServiceClient::new(channel)
-        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
-        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
-
-    let in_target_native_paths: Vec<PathBuf> = in_target_native_dirs
-        .iter()
-        .map(|d| d.path.clone())
-        .collect();
-    let mut base_data: Option<Arc<BaseSysrootCacheData>> = None;
-    let mut stub_cache = ElfStubCache::new();
-    let mut effective_libs: Vec<ExternalLibRequest> = proactive_libs.to_vec();
-    let mut current_sysroot_digests: Option<SysrootManifestDigests> = None;
-    let mut selected_mode: Option<LinkMode> = None;
-
-    let caps = if is_remote_link
-        || manifest_env_ctx.real_manifest_mount_eligible
-        || manifest_env_ctx.real_manifest_mount_any_crate_eligible
-        || manifest_env_ctx.proactive_manifest_env_key.is_some()
-        || (!manifest_env_ctx.has_user_src_remap
-            && manifest_env_ctx.is_workspace_crate
-            && manifest_env_ctx.input_rs_is_relative)
-    {
-        match tokio::time::timeout(
-            Duration::from_secs(2),
-            exec_client.get_cluster_status(GetClusterStatusRequest { host_triple: None }),
-        )
-        .await
-        {
-            Ok(Ok(resp)) => ClusterCapabilities::from_status(&resp.into_inner()),
-            Ok(Err(err)) => {
-                if is_remote_link {
-                    tracing::debug!(
-                        error = %err,
-                        "GetClusterStatus failed for remote-link capability check; falling back"
-                    );
-                    return Ok(RemoteExecuteOutcome::Fallback {
-                        disable_shardable_fallback: false,
-                        reason: Some("direct_cluster_status_failed".to_string()),
-                    });
-                }
-                tracing::debug!(
-                    error = %err,
-                    "GetClusterStatus failed for direct manifest-mount check; assuming unavailable"
-                );
-                ClusterCapabilities::default()
-            }
-            Err(_) => {
-                if is_remote_link {
-                    tracing::debug!(
-                        "GetClusterStatus timed out for remote-link capability check; falling back"
-                    );
-                    return Ok(RemoteExecuteOutcome::Fallback {
-                        disable_shardable_fallback: false,
-                        reason: Some("direct_cluster_status_timeout".to_string()),
-                    });
-                }
-                tracing::debug!(
-                    "GetClusterStatus timed out for direct manifest-mount check; assuming unavailable"
-                );
-                ClusterCapabilities::default()
-            }
-        }
-    } else {
-        ClusterCapabilities::default()
-    };
-
-    if is_remote_link
-        && crate::worker::toolchain::is_darwin_target(&req.target_triple)
-        && debuginfo_enabled
-        && !caps.has_darwin_dsymutil_worker
-    {
-        return Ok(RemoteExecuteOutcome::Fallback {
-            disable_shardable_fallback: false,
-            reason: Some("darwin_debuginfo_local_link".to_string()),
-        });
-    }
-
-    let can_mount_real_manifest =
-        manifest_env_ctx.real_manifest_mount_eligible && caps.has_manifest_dir_mount_worker;
-    let can_mount_real_manifest_any_crate =
-        manifest_env_ctx.real_manifest_mount_any_crate_eligible
-            && caps.has_manifest_dir_mount_worker;
-    let mut preserve_manifest_env_paths = false;
-    let mut manifest_retry_done = false;
-    if let Some(key) = manifest_env_ctx.proactive_manifest_env_key {
-        if can_mount_real_manifest {
-            preserve_manifest_env_paths = true;
-        } else if is_test_crate {
-            return Ok(RemoteExecuteOutcome::Fallback {
-                disable_shardable_fallback: true,
-                reason: Some(format!("test_manifest_env_dep:{key}")),
-            });
-        }
-    }
-    apply_direct_layout_and_env(
-        &mut req,
-        mapping,
-        config,
-        manifest_env_ctx,
-        manifest_dir,
-        cwd,
-        client_env,
-        preserve_manifest_env_paths,
-        caps.has_workspace_layout_worker,
-    );
-
-    if is_remote_link {
-        base_data = if should_prepare_base_sysroot(
-            is_proc_macro_crate,
-            &req.target_triple,
-            req.client_glibc,
-            caps,
-            needs_external_sysroot,
-        ) {
-            let target = req.target_triple.clone();
-            tokio::task::spawn_blocking(move || build_client_base_sysroot_with_data(&target))
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .map(Arc::new)
-        } else {
-            None
-        };
-        let initial_sysroot_bundle = if let Some(ref bd) = base_data {
-            if needs_external_sysroot {
-                match build_augmented_sysroot_direct(
-                    bd,
-                    external_search_dirs,
-                    external_framework_search_dirs,
-                    &in_target_native_paths,
-                    &effective_libs,
-                    !is_proc_macro_crate,
-                    config.client.bwob_max_external_static_bytes,
-                    min_macos_version,
-                    &mut stub_cache,
-                )
-                .await
-                {
-                    Ok(Ok(bundle)) => Some(bundle),
-                    Ok(Err(err)) => {
-                        tracing::debug!(
-                            error = %err,
-                            "direct proactive build_augmented_sysroot failed; falling back"
-                        );
-                        None
-                    }
-                    Err(err) => {
-                        tracing::debug!(
-                            error = %err,
-                            "direct proactive build_augmented_sysroot task failed; falling back"
-                        );
-                        None
-                    }
-                }
-            } else if bd.bundle.metadata.flavor == SysrootFlavor::Darwin
-                && min_macos_version.is_some()
-            {
-                match crate::client::sysroot::darwin::build_darwin_metadata_override(
-                    bd,
-                    min_macos_version,
-                ) {
-                    Ok((metadata, md, mb)) => {
-                        let mut bundle = bd.bundle.clone();
-                        bundle.metadata = metadata;
-                        bundle.metadata_digest = Some(md);
-                        bundle.metadata_bytes = Some(mb);
-                        Some(bundle)
-                    }
-                    Err(err) => {
-                        tracing::debug!(
-                            error = %err,
-                            ?min_macos_version,
-                            "direct Darwin metadata override failed; falling back"
-                        );
-                        None
-                    }
-                }
-            } else {
-                Some(bd.bundle.clone())
-            }
-        } else {
-            None
-        };
-        let Some(selected) = select_remote_link_mode(
-            is_proc_macro_crate,
-            &req.target_triple,
-            req.client_glibc,
-            caps,
-            initial_sysroot_bundle.is_some(),
-            needs_external_sysroot,
-        ) else {
-            tracing::debug!(
-                is_proc_macro = is_proc_macro_crate,
-                needs_external_sysroot,
-                ?caps,
-                has_base_sysroot = initial_sysroot_bundle.is_some(),
-                "cluster has no compatible remote link worker for target; falling back"
-            );
-            return Ok(RemoteExecuteOutcome::Fallback {
-                disable_shardable_fallback: preserve_manifest_env_paths,
-                reason: Some("no_compatible_link_worker".to_string()),
-            });
-        };
-        selected_mode = Some(selected);
-        req.link_mode = selected as i32;
-        req.no_cache = should_set_no_cache_for_remote_link(
-            true,
-            is_proc_macro_crate,
-            Some(selected),
-            config.client.no_cache,
-            config.client.cache_linked_binaries,
-        );
-        req.max_worker_glibc = if selected == LinkMode::WorkerNativeLibc {
-            req.client_glibc
-        } else {
-            None
-        };
-        if selected == LinkMode::ClientVirtualSysroot {
-            if !is_proc_macro_crate
-                && (!crate::worker::toolchain::is_darwin_target(&req.target_triple)
-                    || !debuginfo_enabled)
-            {
-                req.allow_cgu_sharding =
-                    should_allow_cgu_sharding(config.client.cgu_sharding, false);
-            }
-            if let Some(bundle) = initial_sysroot_bundle {
-                let digests = SysrootManifestDigests::from_bundle(&bundle);
-                upsert_sysroot_manifest_entries(&mut req.input_manifest, &digests);
-                insert_sysroot_bundle_blobs(blobs, bundle);
-                current_sysroot_digests = Some(digests);
-            }
-            if !is_proc_macro_crate
-                && !in_target_native_dirs.is_empty()
-                && let Err(err) = append_in_target_native_so_stubs_sync(
-                    &mut req.input_manifest,
-                    blobs,
-                    in_target_native_dirs,
-                    &mut stub_cache,
-                )
-            {
-                tracing::debug!(
-                    error = %err,
-                    "direct append_in_target_native_so_stubs_sync failed; falling back locally"
-                );
-                return Ok(RemoteExecuteOutcome::Fallback {
-                    disable_shardable_fallback: preserve_manifest_env_paths,
-                    reason: Some("in_target_native_stubs_failed".to_string()),
-                });
-            }
-        }
-    }
-
-    let mut reactive_retry_count: u8 = 0;
-    'reactive: loop {
-        let reject_manifest_path_env_dep =
-            !preserve_manifest_env_paths && (is_test_crate || can_mount_real_manifest);
-        let action_key = compute_action_key(&req);
-        if !req.no_cache {
-            let secondary_action_key = crate::action_key::compute_sharded_action_key(&req);
-            let bitcode_action_key = crate::action_key::compute_bitcode_sharded_action_key(&req);
-            let resp = exec_client
-                .get_action_result(GetActionResultRequest {
-                    action_key,
-                    secondary_action_key,
-                    omit_output_blobs: emit_stubs,
-                    session_id: String::new(),
-                    max_worker_glibc: if req.link_mode == LinkMode::WorkerNativeLibc as i32 {
-                        req.max_worker_glibc
-                    } else {
-                        None
-                    },
-                    bitcode_action_key,
-                    is_linked_binary: crate::action_key::request_is_linked_binary(&req),
-                })
-                .await?
-                .into_inner();
-            if resp.hit
-                && let Some(result) = resp.result
-                && result.exit_code == 0
-                && crate::client::daemon::linked_glibc_compatible_for_request(&req, &result)
-            {
-                match finalize_remote_success(
-                    &cas_client,
-                    &result,
-                    &resp.inline_blobs,
-                    mapping,
-                    client_env,
-                    dag_store,
-                    direct_dep_entries,
-                    emit_stubs,
-                    is_proc_macro_crate,
-                    reject_manifest_path_env_dep,
-                    !preserve_manifest_env_paths,
-                    dag_native_libs,
-                    host_build_recipe,
-                    shadow_taint_record,
-                )
-                .await
-                {
-                    Ok(out) => return Ok(RemoteExecuteOutcome::Completed(out)),
-                    Err(MaterializeError::NotFound(digest)) => {
-                        tracing::warn!(
-                            %digest,
-                            "action cache output missing from CAS; falling through to Execute"
-                        );
-                    }
-                    Err(MaterializeError::EnvDepMismatch(mismatch)) => {
-                        tracing::warn!(
-                            key = %mismatch.key,
-                            "cached remote output failed # env-dep verification; falling back locally"
-                        );
-                        return Ok(RemoteExecuteOutcome::Fallback {
-                            disable_shardable_fallback: preserve_manifest_env_paths,
-                            reason: Some("materialize_env_dep_mismatch".to_string()),
-                        });
-                    }
-                    Err(MaterializeError::ManifestEnvDep(key)) => {
-                        if can_mount_real_manifest
-                            && !preserve_manifest_env_paths
-                            && !manifest_retry_done
-                        {
-                            preserve_manifest_env_paths = true;
-                            manifest_retry_done = true;
-                            apply_direct_layout_and_env(
-                                &mut req,
-                                mapping,
-                                config,
-                                manifest_env_ctx,
-                                manifest_dir,
-                                cwd,
-                                client_env,
-                                true,
-                                caps.has_workspace_layout_worker,
-                            );
-                            continue 'reactive;
-                        }
-                        let reason = if is_test_crate {
-                            format!("test_manifest_env_dep:{key}")
-                        } else {
-                            format!("manifest_env_dep:{key}")
-                        };
-                        tracing::warn!(
-                            key,
-                            is_test_crate,
-                            "cached remote output depends on compile-time manifest path env var; falling back"
-                        );
-                        return Ok(RemoteExecuteOutcome::Fallback {
-                            disable_shardable_fallback: true,
-                            reason: Some(reason),
-                        });
-                    }
-                    Err(MaterializeError::CanonicalOutPathLeak) => {
-                        tracing::warn!(
-                            "cached remote output embeds canonical OUT_DIR path; falling back locally"
-                        );
-                        return Ok(RemoteExecuteOutcome::Fallback {
-                            disable_shardable_fallback: true,
-                            reason: Some("out_dir_path_baked_in_output".to_string()),
-                        });
-                    }
-                    Err(MaterializeError::CanonicalSrcPathLeak) => {
-                        if can_mount_real_manifest_any_crate
-                            && !preserve_manifest_env_paths
-                            && !manifest_retry_done
-                        {
-                            preserve_manifest_env_paths = true;
-                            manifest_retry_done = true;
-                            apply_direct_layout_and_env(
-                                &mut req,
-                                mapping,
-                                config,
-                                manifest_env_ctx,
-                                manifest_dir,
-                                cwd,
-                                client_env,
-                                true,
-                                caps.has_workspace_layout_worker,
-                            );
-                            continue 'reactive;
-                        }
-                        tracing::warn!(
-                            "cached remote output embeds canonical source path; falling back locally"
-                        );
-                        return Ok(RemoteExecuteOutcome::Fallback {
-                            disable_shardable_fallback: true,
-                            reason: Some("src_dir_path_baked_in_output".to_string()),
-                        });
-                    }
-                    Err(MaterializeError::Other(err)) => return Err(err),
-                }
-            }
-        }
-
-        let mut all_digests: Vec<String> = Vec::with_capacity(blobs.len() + stub_input_paths.len());
-        let mut seen_digests: HashSet<&str> =
-            HashSet::with_capacity(blobs.len() + stub_input_paths.len());
-        for d in blobs.keys() {
-            if seen_digests.insert(d.as_str()) {
-                all_digests.push(d.clone());
-            }
-        }
-        for d in stub_input_paths.keys() {
-            if seen_digests.insert(d.as_str()) {
-                all_digests.push(d.clone());
-            }
-        }
-        if !all_digests.is_empty() {
-            let missing = cas_client
-                .find_missing_blobs(FindMissingBlobsRequest {
-                    digests: all_digests,
-                    crates_io_hints: req.crates_io_hints.clone(),
-                    session_id: String::new(),
-                })
-                .await?
-                .into_inner()
-                .missing_digests;
-            let missing_stubs = find_missing_stubs_direct(&missing, blobs, stub_input_paths);
-            if !missing_stubs.is_empty() {
-                return Ok(RemoteExecuteOutcome::MissingStubs(missing_stubs));
-            }
-            upload_missing_blobs(&mut cas_client, blobs, &missing).await?;
-        }
-
-        for attempt in 0..2 {
-            let mut stream = exec_client.execute(req.clone()).await?.into_inner();
-            let mut retry_missing: Option<Vec<String>> = None;
-
-            while let Some(ev) = stream.message().await? {
-                match ev.event {
-                    Some(execute_event::Event::AcceptedJobId(_)) => {}
-                    Some(execute_event::Event::PipelinedMetadata(_)) => {}
-                    Some(execute_event::Event::MissingBlobs(missing)) => {
-                        let missing_stubs =
-                            find_missing_stubs_direct(&missing.digests, blobs, stub_input_paths);
-                        if !missing_stubs.is_empty() {
-                            return Ok(RemoteExecuteOutcome::MissingStubs(missing_stubs));
-                        }
-                        retry_missing = Some(missing.digests);
-                        break;
-                    }
-                    Some(execute_event::Event::Completed(result)) => {
-                        if result.exit_code == 0 {
-                            if !crate::client::daemon::linked_glibc_compatible_for_request(
-                                &req, &result,
-                            ) {
-                                tracing::warn!(
-                                    "remote linked_glibc incompatible with client glibc; falling back locally"
-                                );
-                                return Ok(RemoteExecuteOutcome::Fallback {
-                                    disable_shardable_fallback: preserve_manifest_env_paths,
-                                    reason: Some("linked_glibc_incompatible".to_string()),
-                                });
-                            }
-                            match finalize_remote_success(
-                                &cas_client,
-                                &result,
-                                &ev.inline_blobs,
-                                mapping,
-                                client_env,
-                                dag_store,
-                                direct_dep_entries,
-                                emit_stubs,
-                                is_proc_macro_crate,
-                                reject_manifest_path_env_dep,
-                                !preserve_manifest_env_paths,
-                                dag_native_libs,
-                                host_build_recipe,
-                                shadow_taint_record,
-                            )
-                            .await
-                            {
-                                Ok(out) => return Ok(RemoteExecuteOutcome::Completed(out)),
-                                Err(MaterializeError::NotFound(digest)) => {
-                                    tracing::warn!(
-                                        %digest,
-                                        "executed output missing from CAS; falling back locally"
-                                    );
-                                    return Ok(RemoteExecuteOutcome::Fallback {
-                                        disable_shardable_fallback: preserve_manifest_env_paths,
-                                        reason: Some("materialize_blob_not_found".to_string()),
-                                    });
-                                }
-                                Err(MaterializeError::EnvDepMismatch(mismatch)) => {
-                                    tracing::warn!(
-                                        key = %mismatch.key,
-                                        "remote output failed # env-dep verification; falling back locally"
-                                    );
-                                    return Ok(RemoteExecuteOutcome::Fallback {
-                                        disable_shardable_fallback: preserve_manifest_env_paths,
-                                        reason: Some("materialize_env_dep_mismatch".to_string()),
-                                    });
-                                }
-                                Err(MaterializeError::ManifestEnvDep(key)) => {
-                                    if can_mount_real_manifest
-                                        && !preserve_manifest_env_paths
-                                        && !manifest_retry_done
-                                    {
-                                        preserve_manifest_env_paths = true;
-                                        manifest_retry_done = true;
-                                        apply_direct_layout_and_env(
-                                            &mut req,
-                                            mapping,
-                                            config,
-                                            manifest_env_ctx,
-                                            manifest_dir,
-                                            cwd,
-                                            client_env,
-                                            true,
-                                            caps.has_workspace_layout_worker,
-                                        );
-                                        continue 'reactive;
-                                    }
-                                    let reason = if is_test_crate {
-                                        format!("test_manifest_env_dep:{key}")
-                                    } else {
-                                        format!("manifest_env_dep:{key}")
-                                    };
-                                    tracing::warn!(
-                                        key,
-                                        is_test_crate,
-                                        "remote output depends on compile-time manifest path env var; falling back"
-                                    );
-                                    return Ok(RemoteExecuteOutcome::Fallback {
-                                        disable_shardable_fallback: true,
-                                        reason: Some(reason),
-                                    });
-                                }
-                                Err(MaterializeError::CanonicalOutPathLeak) => {
-                                    tracing::warn!(
-                                        "remote output embeds canonical OUT_DIR path; falling back locally"
-                                    );
-                                    return Ok(RemoteExecuteOutcome::Fallback {
-                                        disable_shardable_fallback: true,
-                                        reason: Some("out_dir_path_baked_in_output".to_string()),
-                                    });
-                                }
-                                Err(MaterializeError::CanonicalSrcPathLeak) => {
-                                    if can_mount_real_manifest_any_crate
-                                        && !preserve_manifest_env_paths
-                                        && !manifest_retry_done
-                                    {
-                                        preserve_manifest_env_paths = true;
-                                        manifest_retry_done = true;
-                                        apply_direct_layout_and_env(
-                                            &mut req,
-                                            mapping,
-                                            config,
-                                            manifest_env_ctx,
-                                            manifest_dir,
-                                            cwd,
-                                            client_env,
-                                            true,
-                                            caps.has_workspace_layout_worker,
-                                        );
-                                        continue 'reactive;
-                                    }
-                                    tracing::warn!(
-                                        "remote output embeds canonical source path; falling back locally"
-                                    );
-                                    return Ok(RemoteExecuteOutcome::Fallback {
-                                        disable_shardable_fallback: true,
-                                        reason: Some("src_dir_path_baked_in_output".to_string()),
-                                    });
-                                }
-                                Err(MaterializeError::Other(err)) => return Err(err),
-                            }
-                        } else {
-                            let stderr = rewrite_stderr(&result.stderr, mapping);
-                            if should_fallback_on_compile_error(
-                                &stderr,
-                                manifest_dir,
-                                cwd,
-                                client_env,
-                            ) {
-                                tracing::debug!(
-                                    exit_code = result.exit_code,
-                                    "remote compile error matched local fallback heuristic; falling back"
-                                );
-                                return Ok(RemoteExecuteOutcome::Fallback {
-                                    disable_shardable_fallback: preserve_manifest_env_paths,
-                                    reason: Some("compile_error_local_fallback".to_string()),
-                                });
-                            } else if has_shadow_tainted_inputs
-                                && stderr_indicates_crate_svh_mismatch(&stderr)
-                            {
-                                tracing::debug!(
-                                    exit_code = result.exit_code,
-                                    "direct remote shadow-tainted compile failed with crate SVH mismatch; falling back locally"
-                                );
-                                return Ok(RemoteExecuteOutcome::Fallback {
-                                    disable_shardable_fallback: true,
-                                    reason: Some("shadow_svh_mismatch_local_fallback".to_string()),
-                                });
-                            }
-                            return Ok(RemoteExecuteOutcome::Completed(WrapOutput {
-                                exit_code: result.exit_code,
-                                stdout: result.stdout,
-                                stderr,
-                            }));
-                        }
-                    }
-                    Some(execute_event::Event::TryLocalReason(reason)) => {
-                        tracing::warn!(%reason, "coordinator advised TryLocal");
-                        return Ok(RemoteExecuteOutcome::Fallback {
-                            disable_shardable_fallback: preserve_manifest_env_paths,
-                            reason: Some(reason),
-                        });
-                    }
-                    Some(execute_event::Event::UnavailableReason(reason)) => {
-                        tracing::warn!(%reason, "coordinator unavailable for job");
-                        return Ok(RemoteExecuteOutcome::Fallback {
-                            disable_shardable_fallback: preserve_manifest_env_paths,
-                            reason: Some(reason),
-                        });
-                    }
-                    Some(execute_event::Event::LinkFallback(fb)) => {
-                        if selected_mode == Some(LinkMode::ClientVirtualSysroot)
-                            && !fb.missing_native_libs.is_empty()
-                            && reactive_retry_count == 0
-                            && let Some(ref bd) = base_data
-                            && merge_reactive_lib_requests(
-                                &mut effective_libs,
-                                &fb.missing_native_libs,
-                            )
-                        {
-                            match build_augmented_sysroot_direct(
-                                bd,
-                                external_search_dirs,
-                                external_framework_search_dirs,
-                                &in_target_native_paths,
-                                &effective_libs,
-                                !is_proc_macro_crate,
-                                config.client.bwob_max_external_static_bytes,
-                                min_macos_version,
-                                &mut stub_cache,
-                            )
-                            .await
-                            {
-                                Ok(Ok(new_bundle)) => {
-                                    let new_digests =
-                                        SysrootManifestDigests::from_bundle(&new_bundle);
-                                    if current_sysroot_digests.as_ref() != Some(&new_digests) {
-                                        upsert_sysroot_manifest_entries(
-                                            &mut req.input_manifest,
-                                            &new_digests,
-                                        );
-                                        if let Some(old_digests) = current_sysroot_digests.take() {
-                                            for old_digest in std::iter::once(old_digests.primary)
-                                                .chain(old_digests.metadata)
-                                                .chain(old_digests.ext)
-                                            {
-                                                if !req
-                                                    .input_manifest
-                                                    .iter()
-                                                    .any(|e| e.digest == old_digest)
-                                                {
-                                                    blobs.remove(&old_digest);
-                                                }
-                                            }
-                                        }
-                                        insert_sysroot_bundle_blobs(blobs, new_bundle);
-                                        current_sysroot_digests = Some(new_digests);
-                                        reactive_retry_count = 1;
-                                        continue 'reactive;
-                                    }
-                                    tracing::debug!(
-                                        missing_native_libs = ?fb.missing_native_libs,
-                                        "direct reactive augmented sysroot digest unchanged; falling back locally"
-                                    );
-                                }
-                                Ok(Err(err)) => {
-                                    tracing::debug!(
-                                        error = %err,
-                                        missing_native_libs = ?fb.missing_native_libs,
-                                        "direct reactive augmented sysroot build rejected; falling back locally"
-                                    );
-                                }
-                                Err(err) => {
-                                    tracing::debug!(
-                                        error = %err,
-                                        missing_native_libs = ?fb.missing_native_libs,
-                                        "direct reactive augmented sysroot task failed; falling back locally"
-                                    );
-                                }
-                            }
-                        }
-                        tracing::warn!(
-                            reason = %fb.reason,
-                            missing_native_libs = ?fb.missing_native_libs,
-                            "remote link fallback"
-                        );
-                        return Ok(RemoteExecuteOutcome::Fallback {
-                            disable_shardable_fallback: preserve_manifest_env_paths,
-                            reason: Some(fb.reason),
-                        });
-                    }
-                    None => {}
-                }
-            }
-
-            if let Some(missing_digests) = retry_missing
-                && attempt == 0
-            {
-                upload_missing_blobs(&mut cas_client, blobs, &missing_digests).await?;
-                continue;
-            }
-
-            return Ok(RemoteExecuteOutcome::Fallback {
-                disable_shardable_fallback: preserve_manifest_env_paths,
-                reason: Some("direct_remote_fallback".to_string()),
-            });
-        }
-
-        return Ok(RemoteExecuteOutcome::Fallback {
-            disable_shardable_fallback: preserve_manifest_env_paths,
-            reason: Some("direct_remote_fallback".to_string()),
-        });
-    }
-}
-
-async fn upload_missing_blobs(
-    cas_client: &mut CasServiceClient<CoordinatorChannel>,
-    blobs: &HashMap<String, Vec<u8>>,
-    missing_digests: &[String],
-) -> anyhow::Result<()> {
-    const MAX_BATCH_BLOBS: usize = 64;
-    const MAX_BATCH_BYTES: u64 = 32 * 1024 * 1024;
-
-    if missing_digests.is_empty() {
-        return Ok(());
-    }
-
-    let mut seen = HashSet::with_capacity(missing_digests.len());
-    let mut batches: Vec<Vec<Vec<BlobChunk>>> = Vec::new();
-    let mut current_batch: Vec<Vec<BlobChunk>> = Vec::new();
-    let mut current_bytes: u64 = 0;
-
-    for digest in missing_digests {
-        if !seen.insert(digest.as_str()) {
-            continue;
-        }
-        let data = blobs
-            .get(digest)
-            .with_context(|| format!("missing local blob for digest {digest}"))?;
-        let est_bytes = data.len() as u64;
-        let chunks = encode_blob_chunks(digest, data)?;
-        if !current_batch.is_empty()
-            && (current_batch.len() >= MAX_BATCH_BLOBS
-                || current_bytes.saturating_add(est_bytes) > MAX_BATCH_BYTES)
-        {
-            batches.push(std::mem::take(&mut current_batch));
-            current_bytes = 0;
-        }
-        current_bytes = current_bytes.saturating_add(est_bytes);
-        current_batch.push(chunks);
-    }
-    if !current_batch.is_empty() {
-        batches.push(current_batch);
-    }
-
-    let mut batch_supported = true;
-    for batch in batches {
-        if batch_supported {
-            let all_chunks: Vec<BlobChunk> = batch.iter().flatten().cloned().collect();
-            match cas_client
-                .batch_upload_blobs(tokio_stream::iter(all_chunks))
-                .await
-            {
-                Ok(_) => continue,
-                Err(status) if status.code() == Code::Unimplemented => {
-                    batch_supported = false;
-                }
-                Err(status) => return Err(status.into()),
-            }
-        }
-        for chunks in batch {
-            cas_client.upload_blob(tokio_stream::iter(chunks)).await?;
-        }
-    }
-    Ok(())
-}
-
-async fn download_verified_blob(
-    cas_client: &CasServiceClient<CoordinatorChannel>,
-    digest: &str,
-    expected_size: u64,
-) -> Result<Vec<u8>, MaterializeError> {
-    CasStore::validate_digest(digest).map_err(|e| MaterializeError::Other(e.into()))?;
-
-    let mut client = cas_client.clone();
-    let mut stream = match client
-        .download_blob(DownloadBlobRequest {
-            digest: digest.to_string(),
-            preferred_zstd_level: 0,
-        })
-        .await
-    {
-        Ok(resp) => resp.into_inner(),
-        Err(status) if status.code() == Code::NotFound => {
-            return Err(MaterializeError::NotFound(digest.to_string()));
-        }
-        Err(status) => return Err(MaterializeError::Other(status.into())),
-    };
-
-    let initial_cap = usize::try_from(expected_size)
-        .unwrap_or(usize::MAX)
-        .min(16 * 1024 * 1024);
-    let mut buf = Vec::with_capacity(initial_cap);
-    let mut chunk_idx = 0usize;
-    let mut declared_total = 0u64;
-    let mut expected_offset = 0u64;
-
-    loop {
-        let maybe_chunk = match stream.message().await {
-            Ok(c) => c,
-            Err(status) if status.code() == Code::NotFound => {
-                return Err(MaterializeError::NotFound(digest.to_string()));
-            }
-            Err(status) => return Err(MaterializeError::Other(status.into())),
-        };
-        let Some(chunk) = maybe_chunk else {
-            break;
-        };
-
-        if chunk_idx == 0 {
-            if chunk.digest != digest {
-                return Err(MaterializeError::Other(anyhow::anyhow!(
-                    "DownloadBlob chunk 0 digest mismatch: expected {}, got {}",
-                    digest,
-                    chunk.digest
-                )));
-            }
-            if chunk.offset != 0 {
-                return Err(MaterializeError::Other(anyhow::anyhow!(
-                    "DownloadBlob chunk 0 offset must be 0, got {}",
-                    chunk.offset
-                )));
-            }
-            declared_total = chunk.total_size;
-        } else {
-            if !chunk.digest.is_empty() && chunk.digest != digest {
-                return Err(MaterializeError::Other(anyhow::anyhow!(
-                    "DownloadBlob chunk {chunk_idx} digest mismatch: expected {}, got {}",
-                    digest,
-                    chunk.digest
-                )));
-            }
-            if chunk.total_size != 0 && chunk.total_size != declared_total {
-                return Err(MaterializeError::Other(anyhow::anyhow!(
-                    "DownloadBlob chunk {chunk_idx} total_size mismatch: expected {}, got {}",
-                    declared_total,
-                    chunk.total_size
-                )));
-            }
-            if declared_total == 0 || chunk.raw_len == 0 {
-                return Err(MaterializeError::Other(anyhow::anyhow!(
-                    "DownloadBlob unexpected empty or trailing chunk {chunk_idx} for {digest}"
-                )));
-            }
-        }
-
-        if chunk.offset != expected_offset {
-            return Err(MaterializeError::Other(anyhow::anyhow!(
-                "DownloadBlob non-contiguous offset: expected {}, got {}",
-                expected_offset,
-                chunk.offset
-            )));
-        }
-
-        let raw_len = usize::try_from(chunk.raw_len).map_err(|_| {
-            MaterializeError::Other(anyhow::anyhow!("DownloadBlob chunk raw_len overflow"))
-        })?;
-        let raw = decompress_chunk(&chunk.zstd_data, raw_len)
-            .map_err(|e| MaterializeError::Other(e.into()))?;
-        let next_offset = expected_offset
-            .checked_add(raw.len() as u64)
-            .ok_or_else(|| {
-                MaterializeError::Other(anyhow::anyhow!("DownloadBlob size overflow for {digest}"))
-            })?;
-        if next_offset > declared_total {
-            return Err(MaterializeError::Other(anyhow::anyhow!(
-                "DownloadBlob exceeded declared total_size for {digest}: {next_offset} > {declared_total}"
-            )));
-        }
-        buf.extend_from_slice(&raw);
-        expected_offset = next_offset;
-        chunk_idx += 1;
-    }
-
-    if chunk_idx == 0 {
-        return Err(MaterializeError::Other(anyhow::anyhow!(
-            "empty DownloadBlob stream for {digest}"
-        )));
-    }
-    if expected_offset != declared_total || expected_offset != expected_size {
-        return Err(MaterializeError::Other(anyhow::anyhow!(
-            "DownloadBlob size mismatch for {digest}: got {expected_offset}, declared {declared_total}, expected {expected_size}"
-        )));
-    }
-
-    let actual_digest = blake3::hash(&buf).to_hex().to_string();
-    if actual_digest != digest {
-        return Err(MaterializeError::Other(anyhow::anyhow!(
-            "DownloadBlob BLAKE3 mismatch: expected {digest}, got {actual_digest}"
-        )));
-    }
-
-    Ok(buf)
-}
-
-fn validate_output_rel_path(rel_path: &str) -> anyhow::Result<PathBuf> {
-    if rel_path.is_empty() || rel_path.contains('\0') {
-        anyhow::bail!("invalid output rel_path: {rel_path:?}");
-    }
-    if rel_path.split('/').any(|seg| seg == "." || seg == "..") {
-        anyhow::bail!("output rel_path contains '.' or '..': {rel_path:?}");
-    }
-    let path = Path::new(rel_path);
-    let mut has_normal = false;
-    for comp in path.components() {
-        match comp {
-            Component::Normal(_) => has_normal = true,
-            _ => anyhow::bail!("non-normal component in output rel_path: {rel_path:?}"),
-        }
-    }
-    if !has_normal {
-        anyhow::bail!("empty output rel_path: {rel_path:?}");
-    }
-    Ok(path.to_path_buf())
-}
-
-/// Platform-independent testable inner codesign helper (gated `#[cfg(any(target_os = "macos", test))]`
-/// so Linux non-test `clippy --all-targets -- -D warnings` has zero `dead_code` warnings).
-#[cfg(any(target_os = "macos", test))]
-fn codesign_macho_file_with_runner<F>(
-    path: &Path,
-    is_executable: bool,
-    run_codesign: F,
-) -> anyhow::Result<bool>
-where
-    F: FnOnce(&Path) -> anyhow::Result<()>,
-{
-    use std::io::Read;
-
-    if !is_executable {
-        return Ok(false);
-    }
-    let mut file = fs::File::open(path)?;
-    let mut header = [0u8; 16];
-    let mut read = 0usize;
-    while read < header.len() {
-        match file.read(&mut header[read..]) {
-            Ok(0) => return Ok(false),
-            Ok(n) => read += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e.into()),
-        }
-    }
-    const MH_MAGIC_64: [u8; 4] = [0xcf, 0xfa, 0xed, 0xfe];
-    const MH_EXECUTE: u32 = 2;
-    if header[0..4] != MH_MAGIC_64 {
-        return Ok(false);
-    }
-    let filetype = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
-    if filetype != MH_EXECUTE {
-        return Ok(false);
-    }
-    run_codesign(path)?;
-    Ok(true)
-}
-
-/// Runs `codesign --force --sign - <path>` on a staged executable file BEFORE atomic
-/// `persist`/`rename` when `is_executable` is true and the file starts with a 16+ byte
-/// Mach-O 64-bit header having `MH_MAGIC_64` (`[0xcf, 0xfa, 0xed, 0xfe]`) and
-/// `filetype == MH_EXECUTE` (`2`), skipping `.dSYM` DWARF bundles (`MH_DSYM = 10`),
-/// objects (`MH_OBJECT = 1`), and dylibs (`MH_DYLIB = 6`). Zero-cost no-op on non-macOS hosts.
-fn maybe_codesign_staged_macho(path: &Path, is_executable: bool) -> anyhow::Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        codesign_macho_file_with_runner(path, is_executable, |p| {
-            let run = |prog: &str| {
-                std::process::Command::new(prog)
-                    .args(["--force", "--sign", "-"])
-                    .arg(p)
-                    .stdin(Stdio::null())
-                    .env_remove("SHARDC_AUTH_TOKEN")
-                    .output()
-            };
-            let output = match run("/usr/bin/codesign") {
-                Ok(out) => out,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => run("codesign")
-                    .with_context(|| format!("failed to invoke codesign on {}", p.display()))?,
-                Err(err) => {
-                    return Err(err).with_context(|| {
-                        format!("failed to invoke /usr/bin/codesign on {}", p.display())
-                    });
-                }
-            };
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                anyhow::bail!(
-                    "codesign --force --sign - {} failed ({}): {}",
-                    p.display(),
-                    output.status,
-                    stderr.trim()
-                );
-            }
-            Ok(())
-        })?;
-        Ok(())
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (path, is_executable);
-        Ok(())
-    }
-}
-
-fn copy_staged_to_dest_atomic(
-    staged_path: &Path,
-    dest: &Path,
-    is_executable: bool,
-    unlink_staged: bool,
-) -> anyhow::Result<()> {
-    let dest_parent = dest
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("output path {} has no parent", dest.display()))?;
-    let mut src = fs::File::open(staged_path)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dest_parent)?;
-    std::io::copy(&mut src, &mut tmp)?;
-    tmp.as_file().flush()?;
-    let mode = if is_executable { 0o755 } else { 0o644 };
-    tmp.as_file()
-        .set_permissions(fs::Permissions::from_mode(mode))?;
-    let tmp_path = tmp.into_temp_path();
-    maybe_codesign_staged_macho(&tmp_path, is_executable)?;
-    tmp_path.persist(dest).map_err(|e| e.error)?;
-    if unlink_staged {
-        let _ = fs::remove_file(staged_path);
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn materialize_remote_outputs(
-    result: &ActionResult,
-    output_blobs: &HashMap<String, Vec<u8>>,
-    staged_output_files: &HashMap<String, PathBuf>,
-    mapping: &PathMapping,
-    client_env: &HashMap<String, String>,
-    dag_store: &DagStore,
-    direct_dep_entries: &[DepEntry],
-    pipelined_emitted: Option<&EmittedPipelinedMetadata>,
-    stream_stdio: bool,
-    emit_stubs: bool,
-    is_proc_macro_crate: bool,
-    reject_manifest_path_env_dep: bool,
-    reject_canonical_src_path_leak: bool,
-    dag_native_libs: &[NativeLibSpec],
-    host_build_recipe: Option<&BuildRecipe>,
-    shadow_taint_record: Option<&ShadowTaintRecord>,
-) -> Result<WrapOutput, MaterializeError> {
-    enum StagedContent<'a> {
-        Stub(StubMetadata),
-        Real {
-            data: std::borrow::Cow<'a, [u8]>,
-            is_executable: bool,
-        },
-        StagedFile {
-            path: &'a Path,
-            is_executable: bool,
-        },
-    }
-
-    struct StagedOutput<'a> {
-        rel_path: PathBuf,
-        content: StagedContent<'a>,
-        digest: &'a str,
-        kind: ArtifactKind,
-    }
-
-    let mut staged: Vec<StagedOutput<'_>> = Vec::with_capacity(result.outputs.len());
-    let mut staged_digest_uses: HashMap<&str, usize> = HashMap::new();
-
-    // Validate digests and rewrite every `.d` `# env-dep:` BEFORE persisting any file or stub.
-    for output in &result.outputs {
-        let rel_path = validate_output_rel_path(&output.rel_path)?;
-        let kind = ArtifactKind::from_path(&rel_path);
-        let is_pipelined = pipelined_emitted
-            .is_some_and(|pm| rel_path == pm.rel_path && output.digest == pm.digest);
-        let content = if emit_stubs && is_stub_eligible_output(&output.rel_path) {
-            CasStore::validate_digest(&output.digest)
-                .map_err(|e| MaterializeError::Other(e.into()))?;
-            let linked_glibc = if kind == ArtifactKind::So {
-                result.linked_glibc.map(|g| (g.major, g.minor))
-            } else {
-                None
-            };
-            StagedContent::Stub(StubMetadata {
-                digest: output.digest.clone(),
-                size_bytes: output.size_bytes,
-                is_executable: output.is_executable,
-                artifact_kind: StubArtifactKind::from_path(&rel_path),
-                linked_glibc,
-            })
-        } else if let Some(raw) = output_blobs.get(&output.digest) {
-            if raw.len() as u64 != output.size_bytes {
-                return Err(MaterializeError::Other(anyhow::anyhow!(
-                    "output blob {} size mismatch: expected {}, got {}",
-                    output.digest,
-                    output.size_bytes,
-                    raw.len()
-                )));
-            }
-            let data = if output.rel_path.ends_with(".d") {
-                if reject_manifest_path_env_dep
-                    && let Some(key) = find_manifest_path_env_dep(raw)
-                {
-                    return Err(MaterializeError::ManifestEnvDep(key));
-                }
-                std::borrow::Cow::Owned(
-                    rewrite_dep_info_and_verify_env(raw, mapping, client_env)
-                        .map_err(MaterializeError::EnvDepMismatch)?,
-                )
-            } else {
-                std::borrow::Cow::Borrowed(raw.as_slice())
-            };
-            StagedContent::Real {
-                data,
-                is_executable: output.is_executable,
-            }
-        } else if let Some(staged_path) = staged_output_files.get(&output.digest) {
-            let meta = fs::symlink_metadata(staged_path)
-                .map_err(|e| MaterializeError::Other(e.into()))?;
-            if !meta.file_type().is_file() {
-                return Err(MaterializeError::Other(anyhow::anyhow!(
-                    "staged output {} is not a regular file",
-                    staged_path.display()
-                )));
-            }
-            if meta.len() != output.size_bytes {
-                return Err(MaterializeError::Other(anyhow::anyhow!(
-                    "staged output {} size mismatch: expected {}, got {}",
-                    output.digest,
-                    output.size_bytes,
-                    meta.len()
-                )));
-            }
-            if output.rel_path.ends_with(".d") {
-                let raw = fs::read(staged_path).map_err(|e| MaterializeError::Other(e.into()))?;
-                if reject_manifest_path_env_dep
-                    && let Some(key) = find_manifest_path_env_dep(&raw)
-                {
-                    return Err(MaterializeError::ManifestEnvDep(key));
-                }
-                let rewritten = rewrite_dep_info_and_verify_env(&raw, mapping, client_env)
-                    .map_err(MaterializeError::EnvDepMismatch)?;
-                StagedContent::Real {
-                    data: std::borrow::Cow::Owned(rewritten),
-                    is_executable: output.is_executable,
-                }
-            } else {
-                if !is_pipelined {
-                    *staged_digest_uses.entry(output.digest.as_str()).or_insert(0) += 1;
-                }
-                StagedContent::StagedFile {
-                    path: staged_path.as_path(),
-                    is_executable: output.is_executable,
-                }
-            }
-        } else {
-            return Err(MaterializeError::NotFound(output.digest.clone()));
-        };
-        staged.push(StagedOutput {
-            rel_path,
-            content,
-            digest: &output.digest,
-            kind,
-        });
-    }
-
-    if result.embeds_canonical_out_path {
-        return Err(MaterializeError::CanonicalOutPathLeak);
-    }
-    if result.embeds_canonical_src_path && reject_canonical_src_path_leak {
-        return Err(MaterializeError::CanonicalSrcPathLeak);
-    }
-
-    let _taint_lock = if let (Some(taint), Some(pm)) = (shadow_taint_record, pipelined_emitted) {
-        let lock_key = crate::client::hydrate::shadow_taint_lock_key(
-            taint,
-            &mapping.emit_root.join(&pm.rel_path),
-        );
-        let lock_path = dag_store
-            .shadow_taint_lock_path(&lock_key)
-            .map_err(MaterializeError::Other)?;
-        Some(
-            crate::client::shadow::ShadowFileLock::acquire(&lock_path)
-                .map_err(MaterializeError::Other)?,
-        )
-    } else {
-        None
-    };
-
-    let skip_tainted_rlib_rmeta_overwrite =
-        if let (Some(_taint), Some(pm)) = (shadow_taint_record, pipelined_emitted) {
-            let pm_path = mapping.emit_root.join(&pm.rel_path);
-            match crate::client::cache::inspect_dep_file_uncached(&pm_path) {
-                Ok(cur) => cur.digest != pm.digest && !dag_store.is_shadow_tainted(&cur.digest),
-                Err(_) => false,
-            }
-        } else {
-            false
-        };
-
-    if let Some(taint) = shadow_taint_record
-        && !skip_tainted_rlib_rmeta_overwrite
-    {
-        for entry in &staged {
-            if matches!(entry.kind, ArtifactKind::Rlib | ArtifactKind::Rmeta)
-                && let Err(err) = dag_store.record_shadow_taint(entry.digest, taint)
-            {
-                tracing::warn!(
-                    error = %err,
-                    output = %entry.rel_path.display(),
-                    digest = %entry.digest,
-                    "failed to record remote shadow taint"
-                );
-            }
-        }
-    }
-
-    for entry in &staged {
-        if skip_tainted_rlib_rmeta_overwrite
-            && matches!(entry.kind, ArtifactKind::Rlib | ArtifactKind::Rmeta)
-        {
-            continue;
-        }
-        if let Some(pm) = pipelined_emitted
-            && entry.rel_path == pm.rel_path
-            && entry.digest == pm.digest
-        {
-            continue;
-        }
-        let dest = mapping.emit_root.join(&entry.rel_path);
-        match &entry.content {
-            StagedContent::Stub(meta) => {
-                write_stub_atomic(&dest, meta).map_err(MaterializeError::Other)?;
-            }
-            StagedContent::Real {
-                data,
-                is_executable,
-            } => {
-                let dest_parent = dest.parent().ok_or_else(|| {
-                    anyhow::anyhow!("output path {} has no parent", dest.display())
-                })?;
-                fs::create_dir_all(dest_parent).map_err(|e| MaterializeError::Other(e.into()))?;
-
-                let mut tmp = tempfile::NamedTempFile::new_in(dest_parent)
-                    .map_err(|e| MaterializeError::Other(e.into()))?;
-                tmp.write_all(data)
-                    .map_err(|e| MaterializeError::Other(e.into()))?;
-                tmp.as_file()
-                    .flush()
-                    .map_err(|e| MaterializeError::Other(e.into()))?;
-                let mode = if *is_executable { 0o755 } else { 0o644 };
-                tmp.as_file()
-                    .set_permissions(fs::Permissions::from_mode(mode))
-                    .map_err(|e| MaterializeError::Other(e.into()))?;
-                let tmp_path = tmp.into_temp_path();
-                maybe_codesign_staged_macho(&tmp_path, *is_executable)
-                    .map_err(MaterializeError::Other)?;
-                tmp_path
-                    .persist(&dest)
-                    .map_err(|e| MaterializeError::Other(e.error.into()))?;
-            }
-            StagedContent::StagedFile {
-                path,
-                is_executable,
-            } => {
-                let dest_parent = dest.parent().ok_or_else(|| {
-                    anyhow::anyhow!("output path {} has no parent", dest.display())
-                })?;
-                fs::create_dir_all(dest_parent).map_err(|e| MaterializeError::Other(e.into()))?;
-                let rem = staged_digest_uses.get_mut(entry.digest).ok_or_else(|| {
-                    anyhow::anyhow!("missing staged digest count for {}", entry.digest)
-                })?;
-                if *rem > 1 {
-                    *rem -= 1;
-                    copy_staged_to_dest_atomic(path, &dest, *is_executable, false)
-                        .map_err(MaterializeError::Other)?;
-                } else {
-                    let mode = if *is_executable { 0o755 } else { 0o644 };
-                    fs::set_permissions(path, fs::Permissions::from_mode(mode))
-                        .map_err(|e| MaterializeError::Other(e.into()))?;
-                    maybe_codesign_staged_macho(path, *is_executable)
-                        .map_err(MaterializeError::Other)?;
-                    match fs::rename(path, &dest) {
-                        Ok(()) => {}
-                        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
-                            copy_staged_to_dest_atomic(path, &dest, *is_executable, true)
-                                .map_err(MaterializeError::Other)?;
-                        }
-                        Err(e) => return Err(MaterializeError::Other(e.into())),
-                    }
-                }
-            }
-        }
-    }
-
-    // Best-effort DAG recording before returning stdout/stderr to Cargo.
-    let mut emitted = Vec::new();
-    for entry in &staged {
-        if skip_tainted_rlib_rmeta_overwrite
-            && matches!(entry.kind, ArtifactKind::Rlib | ArtifactKind::Rmeta)
-        {
-            continue;
-        }
-        if matches!(entry.kind, ArtifactKind::Rmeta | ArtifactKind::Rlib) {
-            emitted.push((
-                entry.rel_path.clone(),
-                entry.kind,
-                entry.digest.to_string(),
-            ));
-        }
-        if let Some(pm) = pipelined_emitted
-            && entry.rel_path == pm.rel_path
-            && entry.digest == pm.digest
-        {
-            continue;
-        }
-        if matches!(entry.kind, ArtifactKind::Rmeta | ArtifactKind::Rlib) {
-            if let Err(err) = dag_store.record(entry.digest, direct_dep_entries) {
-                tracing::warn!(
-                    error = %err,
-                    output = %entry.rel_path.display(),
-                    digest = %entry.digest,
-                    "failed to record remote DAG entry"
-                );
-            }
-            if let Err(err) = dag_store.record_native_libs(entry.digest, dag_native_libs) {
-                tracing::warn!(
-                    error = %err,
-                    output = %entry.rel_path.display(),
-                    digest = %entry.digest,
-                    "failed to record remote DAG native_libs"
-                );
-            }
-        } else if is_proc_macro_crate
-            && matches!(entry.kind, ArtifactKind::So | ArtifactKind::Dylib)
-        {
-            if let Err(err) = dag_store.record(entry.digest, &[]) {
-                tracing::warn!(
-                    error = %err,
-                    output = %entry.rel_path.display(),
-                    digest = %entry.digest,
-                    "failed to record remote proc-macro DAG entry"
-                );
-            }
-            if let Err(err) = dag_store.record_native_libs(entry.digest, &[]) {
-                tracing::warn!(
-                    error = %err,
-                    output = %entry.rel_path.display(),
-                    digest = %entry.digest,
-                    "failed to record remote proc-macro DAG native_libs"
-                );
-            }
-            if entry.kind == ArtifactKind::So
-                && let Some(g) = result.linked_glibc
-                && let Err(err) = dag_store.record_linked_glibc(entry.digest, (g.major, g.minor))
-            {
-                tracing::warn!(
-                    error = %err,
-                    output = %entry.rel_path.display(),
-                    digest = %entry.digest,
-                    "failed to record remote proc-macro linked_glibc"
-                );
-            }
-        }
-    }
-    record_emitted_rmeta_pairs(dag_store, &emitted);
-    if let Some(recipe) = host_build_recipe {
-        for entry in &staged {
-            if skip_tainted_rlib_rmeta_overwrite
-                && matches!(entry.kind, ArtifactKind::Rlib | ArtifactKind::Rmeta)
-            {
-                continue;
-            }
-            if matches!(
-                entry.kind,
-                ArtifactKind::Rlib | ArtifactKind::Rmeta | ArtifactKind::Dylib
-            ) && let Err(err) = dag_store.record_build_recipe(entry.digest, recipe)
-            {
-                tracing::warn!(
-                    error = %err,
-                    output = %entry.rel_path.display(),
-                    digest = %entry.digest,
-                    "failed to record remote host BuildRecipe"
-                );
-            }
-        }
-    }
-    drop(_taint_lock);
-
-    let mut stderr = rewrite_stderr(&result.stderr, mapping);
-    if stream_stdio
-        && let Some(pm) = pipelined_emitted
-    {
-        stderr = strip_emitted_metadata_json_line(&stderr, &pm.rewritten_artifact_path);
-    }
-    Ok(WrapOutput {
-        exit_code: result.exit_code,
-        stdout: result.stdout.clone(),
-        stderr,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn finalize_remote_success(
-    cas_client: &CasServiceClient<CoordinatorChannel>,
-    result: &ActionResult,
-    inline_blobs: &[InlineBlob],
-    mapping: &PathMapping,
-    client_env: &HashMap<String, String>,
-    dag_store: &DagStore,
-    direct_dep_entries: &[DepEntry],
-    omit_stub_eligible: bool,
-    is_proc_macro_crate: bool,
-    reject_manifest_path_env_dep: bool,
-    reject_canonical_src_path_leak: bool,
-    dag_native_libs: &[NativeLibSpec],
-    host_build_recipe: Option<&BuildRecipe>,
-    shadow_taint_record: Option<&ShadowTaintRecord>,
-) -> Result<WrapOutput, MaterializeError> {
-    let mut preloaded: HashMap<String, Vec<u8>> = HashMap::with_capacity(inline_blobs.len());
-    for blob in inline_blobs {
-        let (digest, raw) = decode_inline_blob(blob.clone(), MAX_INLINE_OUTPUT_TOTAL_BYTES)
-            .map_err(|e| MaterializeError::Other(e.into()))?;
-        preloaded.entry(digest).or_insert(raw);
-    }
-
-    let mut output_blobs: HashMap<String, Vec<u8>> = HashMap::new();
-    for output in &result.outputs {
-        if omit_stub_eligible && is_stub_eligible_output(&output.rel_path) {
-            continue;
-        }
-        if let Some(existing) = output_blobs.get(&output.digest) {
-            if existing.len() as u64 != output.size_bytes {
-                return Err(MaterializeError::Other(anyhow::anyhow!(
-                    "duplicate output digest {} size mismatch: cached {} vs {}",
-                    output.digest,
-                    existing.len(),
-                    output.size_bytes
-                )));
-            }
-            continue;
-        }
-        let data = if let Some(inlined) = preloaded.remove(&output.digest) {
-            if inlined.len() as u64 != output.size_bytes {
-                return Err(MaterializeError::Other(anyhow::anyhow!(
-                    "inline output digest {} size mismatch: expected {}, got {}",
-                    output.digest,
-                    output.size_bytes,
-                    inlined.len()
-                )));
-            }
-            inlined
-        } else {
-            download_verified_blob(cas_client, &output.digest, output.size_bytes).await?
-        };
-        output_blobs.insert(output.digest.clone(), data);
-    }
-
-    let empty_staged = HashMap::new();
-    materialize_remote_outputs(
-        result,
-        &output_blobs,
-        &empty_staged,
-        mapping,
-        client_env,
-        dag_store,
-        direct_dep_entries,
-        None,
-        false,
-        omit_stub_eligible,
-        is_proc_macro_crate,
-        reject_manifest_path_env_dep,
-        reject_canonical_src_path_leak,
-        dag_native_libs,
-        host_build_recipe,
-        shadow_taint_record,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Instant;
 
-    use crate::client::classify::classify_rustc_args;
-
-    use crate::client::dag::ResolvedDeps;
+    use crate::client::classify::{SearchDir, classify_rustc_args};
+    use crate::client::daemon::{CachedBaseSysrootMeta, RemoteDaemonOutcome};
+    use crate::client::dag::{NativeLibKind, ResolvedDeps};
+    use crate::client::remote_exec::{
+        finalize_remote_success, materialize_remote_outputs, strip_emitted_metadata_json_line,
+        upload_missing_blobs,
+    };
+    use crate::client::remote_link::{
+        merge_reactive_lib_requests, missing_lib_token_to_request, select_remote_link_mode,
+        select_remote_link_mode_opt, should_prepare_base_sysroot, should_prepare_base_sysroot_opt,
+    };
+    use crate::client::rewrite::rewrite_dep_info_and_verify_env;
+    use crate::client::sysroot::{ExternalLibKind, ExternalLibRequest, SysrootFlavor};
+    use crate::client::wrap_common::{
+        MaterializeError, build_crate_span_wire, codesign_macho_file_with_runner,
+        stderr_indicates_crate_svh_mismatch,
+    };
     use crate::coordinator::{CoordinatorState, serve_coordinator_on_listener};
-    use crate::proto::{InputKind, OutputFile};
+    use crate::proto::cas_service_client::CasServiceClient;
+    use crate::proto::{
+        ActionResult, CrateKindProto, CrateOutcomeProto, DownloadBlobRequest,
+        FindMissingBlobsRequest, GetActionResultRequest, HTTP2_CONN_WINDOW_BYTES,
+        HTTP2_STREAM_WINDOW_BYTES, InputKind, OutputFile, execute_event,
+    };
+    use crate::stub::{StubArtifactKind, StubMetadata, write_stub_atomic};
     use crate::worker::run_worker_with_shutdown;
     use tempfile::TempDir;
     use tokio::net::TcpListener;
@@ -10325,6 +6900,7 @@ mod tests {
                         cranelift_supported: false,
                         supports_darwin_lld_linking: false,
                         clippy_supported: false,
+                        rustdoc_supported: false,
                     }],
                     glibc_version: Some(GlibcVersion {
                         major: 2,
@@ -10797,6 +7373,7 @@ mod tests {
                         cranelift_supported: false,
                         supports_darwin_lld_linking: false,
                         clippy_supported: false,
+                        rustdoc_supported: false,
                     }],
                     glibc_version: None,
                     speed_score: 2.0,
@@ -10832,6 +7409,7 @@ mod tests {
                         cranelift_supported: false,
                         supports_darwin_lld_linking: false,
                         clippy_supported: false,
+                        rustdoc_supported: false,
                     }],
                     glibc_version: None,
                     speed_score: 1.5,
@@ -10891,6 +7469,7 @@ mod tests {
                         cranelift_supported: false,
                         supports_darwin_lld_linking: false,
                         clippy_supported: false,
+                        rustdoc_supported: false,
                     }],
                     glibc_version: None,
                     speed_score: 2.0,
@@ -10929,6 +7508,7 @@ mod tests {
                         cranelift_supported: false,
                         supports_darwin_lld_linking: false,
                         clippy_supported: false,
+                        rustdoc_supported: false,
                     }],
                     glibc_version: None,
                     speed_score: 3.0,
@@ -10964,6 +7544,7 @@ mod tests {
                         cranelift_supported: false,
                         supports_darwin_lld_linking: false,
                         clippy_supported: false,
+                        rustdoc_supported: false,
                     }],
                     glibc_version: None,
                     speed_score: 1.0,
@@ -10999,6 +7580,7 @@ mod tests {
                         cranelift_supported: false,
                         supports_darwin_lld_linking: false,
                         clippy_supported: false,
+                        rustdoc_supported: false,
                     }],
                     glibc_version: None,
                     speed_score: 1.0,
@@ -11064,6 +7646,7 @@ mod tests {
                         cranelift_supported: false,
                         supports_darwin_lld_linking: false,
                         clippy_supported: false,
+                        rustdoc_supported: false,
                     }],
                     glibc_version: None,
                     speed_score: 2.0,
@@ -11102,6 +7685,7 @@ mod tests {
                         cranelift_supported: true,
                         supports_darwin_lld_linking: false,
                         clippy_supported: false,
+                        rustdoc_supported: false,
                     }],
                     glibc_version: None,
                     speed_score: 3.0,
@@ -12284,6 +8868,7 @@ mod tests {
             has_manifest_dir_mount_worker: false,
             has_workspace_layout_worker: false,
             has_clippy_worker: false,
+            has_rustdoc_worker: false,
             has_auto_install_worker: false,
         };
         let newer_worker_caps = ClusterCapabilities {

@@ -177,6 +177,7 @@ pub struct DiscoveredToolchain {
     pub info: ToolchainInfo,
     pub rustc_bin: PathBuf,
     pub clippy_bin: Option<PathBuf>,
+    pub rustdoc_bin: Option<PathBuf>,
     pub cgu_plugin_path: Option<PathBuf>,
     pub lld_bin: Option<PathBuf>,
     pub darwin_lld_bin: Option<PathBuf>,
@@ -282,6 +283,12 @@ pub fn probe_cranelift_for_toolchain(sysroot: &Path, host_triple: &str) -> bool 
 /// Probes `<sysroot>/bin/clippy-driver` and returns its path when it is an executable file.
 pub fn probe_clippy_for_toolchain(sysroot: &Path) -> Option<PathBuf> {
     let candidate = sysroot.join("bin").join("clippy-driver");
+    is_executable_tool_file(&candidate).then_some(candidate)
+}
+
+/// Probes `<sysroot>/bin/rustdoc` and returns its path when it is an executable file.
+pub fn probe_rustdoc_for_toolchain(sysroot: &Path) -> Option<PathBuf> {
+    let candidate = sysroot.join("bin").join("rustdoc");
     is_executable_tool_file(&candidate).then_some(candidate)
 }
 
@@ -434,6 +441,8 @@ pub fn probe_rustc_binary_in_dir(
     let cranelift_supported = probe_cranelift_for_toolchain(&sysroot_path, &host_triple);
     let clippy_bin = probe_clippy_for_toolchain(&sysroot_path);
     let clippy_supported = clippy_bin.is_some();
+    let rustdoc_bin = probe_rustdoc_for_toolchain(&sysroot_path);
+    let rustdoc_supported = rustdoc_bin.is_some();
 
     Ok(Some(DiscoveredToolchain {
         info: ToolchainInfo {
@@ -451,9 +460,11 @@ pub fn probe_rustc_binary_in_dir(
             cranelift_supported,
             supports_darwin_lld_linking,
             clippy_supported,
+            rustdoc_supported,
         },
         rustc_bin: direct_bin,
         clippy_bin,
+        rustdoc_bin,
         cgu_plugin_path: None,
         lld_bin: probed_lld.gnu_lld_bin,
         darwin_lld_bin: probed_lld.darwin_lld_bin,
@@ -482,8 +493,12 @@ fn merge_into_existing(existing: &mut DiscoveredToolchain, tc: DiscoveredToolcha
     existing.info.parallel_frontend_supported |= tc.info.parallel_frontend_supported;
     existing.info.cranelift_supported |= tc.info.cranelift_supported;
     existing.info.clippy_supported |= tc.info.clippy_supported;
+    existing.info.rustdoc_supported |= tc.info.rustdoc_supported;
     if existing.clippy_bin.is_none() && tc.clippy_bin.is_some() {
         existing.clippy_bin = tc.clippy_bin;
+    }
+    if existing.rustdoc_bin.is_none() && tc.rustdoc_bin.is_some() {
+        existing.rustdoc_bin = tc.rustdoc_bin;
     }
     if existing.cgu_plugin_path.is_none() && tc.cgu_plugin_path.is_some() {
         existing.cgu_plugin_path = tc.cgu_plugin_path;
@@ -1401,11 +1416,13 @@ release: 1.88.0
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
             clippy_supported: false,
+            rustdoc_supported: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
             rustc_bin: PathBuf::from("/usr/bin/rustc"),
             clippy_bin: None,
+            rustdoc_bin: None,
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
@@ -1424,6 +1441,7 @@ release: 1.88.0
                 info: second_info,
                 rustc_bin: PathBuf::from("/usr/bin/rustc"),
                 clippy_bin: None,
+                rustdoc_bin: None,
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
@@ -1460,9 +1478,11 @@ release: 1.88.0
                 cranelift_supported: false,
                 supports_darwin_lld_linking: false,
                 clippy_supported: false,
+                rustdoc_supported: false,
             },
             rustc_bin: PathBuf::from(rustc_bin),
             clippy_bin: None,
+            rustdoc_bin: None,
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
@@ -1587,11 +1607,13 @@ release: 1.88.0
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
             clippy_supported: false,
+            rustdoc_supported: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
             rustc_bin: PathBuf::from("/opt/nightly/bin/rustc"),
             clippy_bin: None,
+            rustdoc_bin: None,
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
@@ -1607,6 +1629,7 @@ release: 1.88.0
                 info: second_info,
                 rustc_bin: PathBuf::from("/opt/nightly/bin/rustc"),
                 clippy_bin: None,
+                rustdoc_bin: None,
                 cgu_plugin_path: Some(PathBuf::from("/cache/libshardc_codegen.so")),
                 lld_bin: None,
                 darwin_lld_bin: None,
@@ -1637,6 +1660,7 @@ release: 1.88.0
                 info: third_info,
                 rustc_bin: PathBuf::from("/opt/nightly/bin/rustc"),
                 clippy_bin: None,
+                rustdoc_bin: None,
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
@@ -1711,11 +1735,13 @@ release: 1.88.0
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
             clippy_supported: false,
+            rustdoc_supported: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
             rustc_bin: PathBuf::from("/opt/tc/bin/rustc"),
             clippy_bin: None,
+            rustdoc_bin: None,
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
@@ -1730,6 +1756,7 @@ release: 1.88.0
                 info: with_lld,
                 rustc_bin: PathBuf::from("/opt/tc/bin/rustc"),
                 clippy_bin: None,
+                rustdoc_bin: None,
                 cgu_plugin_path: None,
                 lld_bin: Some(rust_lld.clone()),
                 darwin_lld_bin: None,
@@ -1854,11 +1881,13 @@ release: 1.88.0
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
             clippy_supported: false,
+            rustdoc_supported: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
             rustc_bin: PathBuf::from("/opt/tc/bin/rustc"),
             clippy_bin: None,
+            rustdoc_bin: None,
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
@@ -1874,6 +1903,7 @@ release: 1.88.0
                 info: darwin_info,
                 rustc_bin: PathBuf::from("/opt/tc/bin/rustc"),
                 clippy_bin: None,
+                rustdoc_bin: None,
                 cgu_plugin_path: None,
                 lld_bin: Some(rust_lld.clone()),
                 darwin_lld_bin: Some(rust_lld.clone()),
@@ -1891,6 +1921,7 @@ release: 1.88.0
                 info: base_info,
                 rustc_bin: PathBuf::from("/opt/tc/bin/rustc"),
                 clippy_bin: None,
+                rustdoc_bin: None,
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
@@ -1919,11 +1950,13 @@ release: 1.88.0
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
             clippy_supported: false,
+            rustdoc_supported: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
             rustc_bin: PathBuf::from("/opt/tc/bin/rustc"),
             clippy_bin: None,
+            rustdoc_bin: None,
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
@@ -1940,6 +1973,7 @@ release: 1.88.0
                 info: second_info,
                 rustc_bin: PathBuf::from("/opt/tc/bin/rustc"),
                 clippy_bin: None,
+                rustdoc_bin: None,
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
@@ -1971,6 +2005,7 @@ release: 1.88.0
                 info: third_info,
                 rustc_bin: PathBuf::from("/opt/tc/bin/rustc"),
                 clippy_bin: None,
+                rustdoc_bin: None,
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
@@ -2046,11 +2081,13 @@ Available unstable options:
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
             clippy_supported: false,
+            rustdoc_supported: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
             rustc_bin: PathBuf::from("/opt/nightly/bin/rustc"),
             clippy_bin: None,
+            rustdoc_bin: None,
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
@@ -2066,6 +2103,7 @@ Available unstable options:
                 info: second_info,
                 rustc_bin: PathBuf::from("/opt/nightly/bin/rustc"),
                 clippy_bin: None,
+                rustdoc_bin: None,
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
@@ -2086,6 +2124,7 @@ Available unstable options:
                 info: third_info,
                 rustc_bin: PathBuf::from("/opt/nightly/bin/rustc"),
                 clippy_bin: None,
+                rustdoc_bin: None,
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
@@ -2156,11 +2195,13 @@ Available unstable options:
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
             clippy_supported: false,
+            rustdoc_supported: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
             rustc_bin: PathBuf::from("/opt/nightly/bin/rustc"),
             clippy_bin: None,
+            rustdoc_bin: None,
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
@@ -2176,6 +2217,7 @@ Available unstable options:
                 info: second_info,
                 rustc_bin: PathBuf::from("/opt/nightly/bin/rustc"),
                 clippy_bin: None,
+                rustdoc_bin: None,
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
@@ -2196,6 +2238,7 @@ Available unstable options:
                 info: third_info,
                 rustc_bin: PathBuf::from("/opt/nightly/bin/rustc"),
                 clippy_bin: None,
+                rustdoc_bin: None,
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
@@ -2388,11 +2431,13 @@ nightly-2026-11-03-x86_64-unknown-linux-gnu
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
             clippy_supported: false,
+            rustdoc_supported: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
             rustc_bin: bin_dir.join("rustc"),
             clippy_bin: None,
+            rustdoc_bin: None,
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
@@ -2408,6 +2453,7 @@ nightly-2026-11-03-x86_64-unknown-linux-gnu
                 info: with_clippy,
                 rustc_bin: bin_dir.join("rustc"),
                 clippy_bin: Some(clippy_path.clone()),
+                rustdoc_bin: None,
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
@@ -2425,6 +2471,7 @@ nightly-2026-11-03-x86_64-unknown-linux-gnu
                 info: base_info,
                 rustc_bin: bin_dir.join("rustc"),
                 clippy_bin: None,
+                rustdoc_bin: None,
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
@@ -2448,5 +2495,98 @@ nightly-2026-11-03-x86_64-unknown-linux-gnu
             ..list[0].clone()
         };
         assert_eq!(bare.sysroot(), None);
+    }
+
+    #[test]
+    fn probe_rustdoc_and_merge() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sysroot = dir.path().join("sysroot");
+        let bin_dir = sysroot.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        // Missing rustdoc returns None.
+        assert_eq!(probe_rustdoc_for_toolchain(&sysroot), None);
+
+        // Non-executable rustdoc returns None.
+        let rustdoc_path = bin_dir.join("rustdoc");
+        std::fs::write(&rustdoc_path, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&rustdoc_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(probe_rustdoc_for_toolchain(&sysroot), None);
+
+        // Executable rustdoc returns Some(rustdoc_path).
+        std::fs::set_permissions(&rustdoc_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            probe_rustdoc_for_toolchain(&sysroot),
+            Some(rustdoc_path.clone())
+        );
+
+        // merge_into_existing ORs rustdoc_supported and fills/preserves rustdoc_bin.
+        let base_info = ToolchainInfo {
+            rustc_release: "1.99.1".to_string(),
+            commit_hash: "abc123".to_string(),
+            commit_date: "2026-09-01".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "22.0.0".to_string(),
+            target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+            cgu_sharding_supported: false,
+            supports_sysroot_lld_linking: false,
+            bitcode_sharding_supported: false,
+            llvm_targets: Vec::new(),
+            parallel_frontend_supported: false,
+            cranelift_supported: false,
+            supports_darwin_lld_linking: false,
+            clippy_supported: false,
+            rustdoc_supported: false,
+        };
+        let mut list = vec![DiscoveredToolchain {
+            info: base_info.clone(),
+            rustc_bin: bin_dir.join("rustc"),
+            clippy_bin: None,
+            rustdoc_bin: None,
+            cgu_plugin_path: None,
+            lld_bin: None,
+            darwin_lld_bin: None,
+            llvm_lib_path: None,
+            rustup_toolchain_name: None,
+        }];
+
+        let mut with_rustdoc = base_info.clone();
+        with_rustdoc.rustdoc_supported = true;
+        merge_toolchain_into(
+            &mut list,
+            DiscoveredToolchain {
+                info: with_rustdoc,
+                rustc_bin: bin_dir.join("rustc"),
+                clippy_bin: None,
+                rustdoc_bin: Some(rustdoc_path.clone()),
+                cgu_plugin_path: None,
+                lld_bin: None,
+                darwin_lld_bin: None,
+                llvm_lib_path: None,
+                rustup_toolchain_name: None,
+            },
+        );
+        assert!(list[0].info.rustdoc_supported);
+        assert_eq!(list[0].rustdoc_bin, Some(rustdoc_path.clone()));
+
+        // Merging an entry without rustdoc_supported / rustdoc_bin must not clobber existing values.
+        merge_toolchain_into(
+            &mut list,
+            DiscoveredToolchain {
+                info: base_info,
+                rustc_bin: bin_dir.join("rustc"),
+                clippy_bin: None,
+                rustdoc_bin: None,
+                cgu_plugin_path: None,
+                lld_bin: None,
+                darwin_lld_bin: None,
+                llvm_lib_path: None,
+                rustup_toolchain_name: None,
+            },
+        );
+        assert!(list[0].info.rustdoc_supported);
+        assert_eq!(list[0].rustdoc_bin, Some(rustdoc_path));
     }
 }
