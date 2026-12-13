@@ -42,9 +42,10 @@ use crate::client::env::{
     is_auto_forward_allowed_env, is_hard_denied_env, is_secret_env,
 };
 use crate::client::hydrate::{
-    HYDRATION_RUN_ID_ENV, HydrationEventRecord, LocalHydrationResult, LocalInvocationKind,
-    append_hydration_event, current_unix_ms, format_hydration_reason, hydrate_for_local_invocation,
-    parse_local_invocation_inputs, resolve_hydration_log_target_root,
+    HYDRATION_RUN_ID_ENV, HydrationEventRecord, LocalInvocationHydration, LocalInvocationKind,
+    LocalInvocationOverlay, append_hydration_event, current_unix_ms, format_hydration_reason,
+    hydrate_for_local_invocation_isolated, parse_local_invocation_inputs,
+    resolve_hydration_log_target_root,
 };
 use crate::client::rewrite::{
     PathMapping, extract_missing_compile_env_keys, find_manifest_path_env_dep_in_lines,
@@ -3810,7 +3811,15 @@ pub async fn run_status(config: &Config) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn pre_hash_direct_externs(dag_ctx: &DagLocalContext) -> Option<Vec<DepEntry>> {
+    pre_hash_direct_externs_with_overlay(dag_ctx, None)
+}
+
+fn pre_hash_direct_externs_with_overlay(
+    dag_ctx: &DagLocalContext,
+    overlay: Option<&LocalInvocationOverlay>,
+) -> Option<Vec<DepEntry>> {
     if dag_ctx.is_proc_macro_crate {
         return Some(Vec::new());
     }
@@ -3825,18 +3834,27 @@ fn pre_hash_direct_externs(dag_ctx: &DagLocalContext) -> Option<Vec<DepEntry>> {
         if filename.is_empty() || filename.contains('\0') {
             return None;
         }
-        let digest = match crate::client::cache::inspect_dep_file_uncached(path).map(|i| i.digest)
+        let effective_path = if let Some(ov) = overlay
+            && let Some(parent) = path.parent()
+            && let Some(overlay_dir) = ov.resolve_overlay_dir(parent)
         {
-            Ok(d) => d,
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    path = %path.display(),
-                    "failed to pre-hash direct extern; skipping local DAG recording"
-                );
-                return None;
-            }
+            overlay_dir.join(&filename)
+        } else {
+            path.clone()
         };
+        let digest =
+            match crate::client::cache::inspect_dep_file_uncached(&effective_path).map(|i| i.digest)
+            {
+                Ok(d) => d,
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        path = %effective_path.display(),
+                        "failed to pre-hash direct extern; skipping local DAG recording"
+                    );
+                    return None;
+                }
+            };
         if seen.insert((filename.clone(), digest.clone())) {
             entries.push(DepEntry {
                 filename,
@@ -4757,17 +4775,22 @@ async fn run_local_with_dag(
     host_build_recipe: Option<&BuildRecipe>,
 ) -> anyhow::Result<WrapOutput> {
     const MAX_LOCAL_TELEMETRY_STDERR_BYTES: usize = 16 * 1024;
+    let kind = if rustc_path.file_name().and_then(|n| n.to_str()) == Some("clippy-driver") {
+        LocalInvocationKind::ClippyDriver
+    } else {
+        LocalInvocationKind::Rustc
+    };
+    let mut overlay_guard: Option<LocalInvocationOverlay> = None;
     if !config.client.disable && !is_fast_probe(args) {
-        let kind = if rustc_path.file_name().and_then(|n| n.to_str()) == Some("clippy-driver") {
-            LocalInvocationKind::ClippyDriver
-        } else {
-            LocalInvocationKind::Rustc
-        };
-        match hydrate_for_local_invocation(config, kind, args, cwd, dag_store, daemon).await {
-            Ok(LocalHydrationResult::Hydrated {
+        match hydrate_for_local_invocation_isolated(config, kind, args, cwd, dag_store, daemon)
+            .await
+        {
+            Ok(LocalInvocationHydration::Hydrated {
                 hydrated_count,
                 hydrated_bytes,
+                overlay,
             }) => {
+                overlay_guard = overlay;
                 if hydrated_bytes > 0 {
                     let hint_path = dag_ctx.map(|c| c.out_dir.clone()).or_else(|| {
                         parse_local_invocation_inputs(kind, args, cwd)
@@ -4789,7 +4812,7 @@ async fn run_local_with_dag(
                     );
                 }
             }
-            Ok(LocalHydrationResult::MissingStubs { missing }) => {
+            Ok(LocalInvocationHydration::MissingStubs { missing }) => {
                 return Ok(missing_stub_wrap_output(&missing, dag_store, stream_stdio));
             }
             Err(err) => {
@@ -4801,6 +4824,10 @@ async fn run_local_with_dag(
         }
     }
 
+    let base_args: &[String] = overlay_guard
+        .as_ref()
+        .map(|o| o.rewritten_args.as_slice())
+        .unwrap_or(args);
     let published_rmeta_norm = emitted_pipelined_metadata
         .map(|em| lexical_normalize(&cwd.join(&em.rewritten_artifact_path)));
     let suppressed_norm = if suppress_metadata_artifact_line {
@@ -4814,9 +4841,14 @@ async fn run_local_with_dag(
     let dep_entries = if intercept_json
         || (!config.client.disable && emitted_pipelined_metadata.is_some())
     {
-        dag_ctx.and_then(pre_hash_direct_externs)
+        dag_ctx.and_then(|ctx| pre_hash_direct_externs_with_overlay(ctx, overlay_guard.as_ref()))
     } else {
         None
+    };
+    let effective_host_build_recipe = if overlay_guard.is_some() {
+        None
+    } else {
+        host_build_recipe
     };
 
     struct StagedFallbackSetup<'a> {
@@ -4850,9 +4882,16 @@ async fn run_local_with_dag(
                 let staging_dir = tempfile::Builder::new()
                     .prefix(".shardc-pipelined-fallback-")
                     .tempdir_in(&emit_root)?;
-                if let Some(staged_args) =
-                    rewrite_args_for_staging_out_dir(args, cwd, staging_dir.path())
+                if let Some(mut staged_args) =
+                    rewrite_args_for_staging_out_dir(base_args, cwd, staging_dir.path())
                 {
+                    if let Some(ref ov) = overlay_guard {
+                        staged_args = ov.compact_args_for_overlay(
+                            kind,
+                            staged_args,
+                            "outer_staged_args.rsp",
+                        )?;
+                    }
                     let staging_path = staging_dir.path().to_path_buf();
                     let emit_bytes = emit_root.as_os_str().as_encoded_bytes();
                     let mut owned_pairs: Vec<(Vec<u8>, Vec<u8>)> = vec![(
@@ -4902,7 +4941,11 @@ async fn run_local_with_dag(
     let program = resolve_local_program(rustc_path, cwd, client_env, inherit_os_env);
 
     let mut cmd = tokio::process::Command::new(&program);
-    cmd.args(staged_fallback.as_ref().map_or(args, |s| s.staged_args.as_slice()))
+    cmd.args(
+        staged_fallback
+            .as_ref()
+            .map_or(base_args, |s| s.staged_args.as_slice()),
+    )
         .current_dir(cwd)
         .kill_on_drop(true);
     if !inherit_os_env {
@@ -5007,7 +5050,7 @@ async fn run_local_with_dag(
                             | ArtifactKind::Dylib
                     );
                     let info = if is_dag_artifact
-                        && (dep_entries.is_some() || host_build_recipe.is_some())
+                        && (dep_entries.is_some() || effective_host_build_recipe.is_some())
                     {
                         match crate::client::cache::inspect_dep_file_uncached(entry.path()) {
                             Ok(i) => Some(i),
@@ -5075,7 +5118,7 @@ async fn run_local_with_dag(
                 staged.emitted_pm.digest.clone(),
             ));
             record_emitted_rmeta_pairs(dag_store, &emitted);
-            if let Some(recipe) = host_build_recipe {
+            if let Some(recipe) = effective_host_build_recipe {
                 for (_, digest) in &recipe_targets {
                     if let Err(err) = dag_store.record_build_recipe(digest, recipe) {
                         tracing::warn!(
@@ -5420,7 +5463,7 @@ async fn run_local_with_dag(
     let exit_code = exit_code_from_status(status);
     if exit_code == 0 {
         record_emitted_rmeta_pairs(dag_store, &emitted);
-        if let Some(recipe) = host_build_recipe {
+        if let Some(recipe) = effective_host_build_recipe {
             for (_, kind, digest) in &emitted {
                 if matches!(
                     kind,
@@ -5562,7 +5605,32 @@ async fn try_client_assembler_sharding(
         return Ok(None);
     }
 
-    match hydrate_for_local_invocation(
+    // 2. Resolve transitive DAG dependencies BEFORE isolated hydration so shadow-tainted
+    //    inputs short-circuit cleanly without double-rebuilding the tainted closure.
+    let mut resolved_deps = match resolve_transitive_deps(
+        dag_store,
+        Some(dc),
+        &local_link.remote_shard.direct_externs,
+        &local_link.remote_shard.dep_search_dirs,
+        false,
+    )
+    .await
+    {
+        Some(r) => r,
+        None => {
+            tracing::debug!("transitive DAG closure incomplete for ShardableLocalLink; falling back");
+            return Ok(None);
+        }
+    };
+
+    if resolved_deps.has_shadow_tainted_inputs {
+        tracing::debug!(
+            "ShardableLocalLink has shadow-tainted inputs; falling back to isolated local rebuild"
+        );
+        return Ok(None);
+    }
+
+    match hydrate_for_local_invocation_isolated(
         config,
         LocalInvocationKind::Rustc,
         args,
@@ -5572,10 +5640,17 @@ async fn try_client_assembler_sharding(
     )
     .await
     {
-        Ok(LocalHydrationResult::Hydrated {
+        Ok(LocalInvocationHydration::Hydrated {
             hydrated_count,
             hydrated_bytes,
+            overlay,
         }) => {
+            if overlay.is_some() {
+                tracing::debug!(
+                    "isolated local hydration discovered shadow-tainted inputs for ShardableLocalLink; falling back locally"
+                );
+                return Ok(None);
+            }
             if hydrated_bytes > 0 {
                 record_local_hydration_event(
                     LocalInvocationKind::Rustc,
@@ -5590,8 +5665,30 @@ async fn try_client_assembler_sharding(
                     hydrated_bytes,
                 );
             }
+            if hydrated_count > 0 {
+                resolved_deps = match resolve_transitive_deps(
+                    dag_store,
+                    Some(dc),
+                    &local_link.remote_shard.direct_externs,
+                    &local_link.remote_shard.dep_search_dirs,
+                    false,
+                )
+                .await
+                {
+                    Some(r) => r,
+                    None => {
+                        tracing::debug!(
+                            "transitive DAG closure incomplete after hydration for ShardableLocalLink; falling back"
+                        );
+                        return Ok(None);
+                    }
+                };
+                if resolved_deps.has_shadow_tainted_inputs {
+                    return Ok(None);
+                }
+            }
         }
-        Ok(LocalHydrationResult::MissingStubs { missing }) => {
+        Ok(LocalInvocationHydration::MissingStubs { missing }) => {
             if let Some(t) = trace.as_deref_mut() {
                 t.set_outcome("error", Some("missing_stubs".to_string()));
             }
@@ -5607,20 +5704,6 @@ async fn try_client_assembler_sharding(
             )));
         }
     }
-
-    // 2. Resolve transitive DAG dependencies.
-    let Some(resolved_deps) = resolve_transitive_deps(
-        dag_store,
-        Some(dc),
-        &local_link.remote_shard.direct_externs,
-        &local_link.remote_shard.dep_search_dirs,
-        false,
-    )
-    .await
-    else {
-        tracing::debug!("transitive DAG closure incomplete for ShardableLocalLink; falling back");
-        return Ok(None);
-    };
 
     if resolved_deps.has_so_inputs && has_non_portable_local_so_dep(&resolved_deps.files) {
         tracing::debug!(

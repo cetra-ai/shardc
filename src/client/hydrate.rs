@@ -425,6 +425,67 @@ pub enum LocalHydrationResult {
     },
 }
 
+fn resolve_overlay_dir_in_map<'a>(
+    overlay_dir_map: &'a HashMap<PathBuf, PathBuf>,
+    dir: &Path,
+) -> Option<&'a PathBuf> {
+    let norm = lexical_normalize(dir);
+    if let Some(found) = overlay_dir_map.get(&norm) {
+        return Some(found);
+    }
+    if let Ok(canon) = std::fs::canonicalize(&norm)
+        && let Some(found) = overlay_dir_map.get(&canon)
+    {
+        return Some(found);
+    }
+    None
+}
+
+/// Isolated per-invocation overlay directory and rewritten compiler/driver arguments
+/// for shadow-tainted local fallbacks. Keeps shared `target/bwob/*/deps` stubs and
+/// `DagStore` entries untouched.
+#[derive(Debug)]
+pub struct LocalInvocationOverlay {
+    /// Complete rewritten argv (expanded `@rsp`, or compacted into `@outer_args.rsp` inside
+    /// `_scratch_dir` when exceeding 64 KiB) pointing `--extern` and `-L` / `--library-path` at overlay dirs.
+    pub rewritten_args: Vec<String>,
+    /// Map from normalized (and canonical, when distinct) original dep directory
+    /// (e.g. `target/bwob/debug/deps`) to its isolated overlay directory inside `_scratch_dir`.
+    pub overlay_dir_map: HashMap<PathBuf, PathBuf>,
+    /// Keeps the overlay `TempDir` alive for the lifetime of the local child process.
+    _scratch_dir: tempfile::TempDir,
+}
+
+impl LocalInvocationOverlay {
+    /// Resolves `dir` via `lexical_normalize` first, falling back to `fs::canonicalize`
+    /// so macOS symlinked paths (`/var` <-> `/private/var`) always hit the overlay map.
+    pub fn resolve_overlay_dir(&self, dir: &Path) -> Option<&PathBuf> {
+        resolve_overlay_dir_in_map(&self.overlay_dir_map, dir)
+    }
+
+    pub(crate) fn compact_args_for_overlay(
+        &self,
+        kind: LocalInvocationKind,
+        args: Vec<String>,
+        rsp_filename: &str,
+    ) -> anyhow::Result<Vec<String>> {
+        compact_args_if_oversized(kind, args, self._scratch_dir.path(), rsp_filename)
+    }
+}
+
+/// Outcome of pre-local isolated hydration for automatic local fallbacks.
+#[derive(Debug)]
+pub enum LocalInvocationHydration {
+    Hydrated {
+        hydrated_count: usize,
+        hydrated_bytes: u64,
+        overlay: Option<LocalInvocationOverlay>,
+    },
+    MissingStubs {
+        missing: Vec<(String, PathBuf)>,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ShadowTaintRebuildOutcome {
     Completed {
@@ -435,6 +496,27 @@ enum ShadowTaintRebuildOutcome {
     MissingStubs {
         missing: Vec<(String, PathBuf)>,
     },
+}
+
+enum OverlayRebuildOutcome {
+    NoTaintedDeps,
+    MissingStubs {
+        missing: Vec<(String, PathBuf)>,
+    },
+    Rebuilt {
+        hydrated_count: usize,
+        hydrated_bytes: u64,
+        overlay: LocalInvocationOverlay,
+        excluded_tainted_paths: HashSet<PathBuf>,
+    },
+}
+
+fn local_invocation_kind_for_rustc_path(rustc_path: &Path) -> LocalInvocationKind {
+    if rustc_path.file_name().and_then(|n| n.to_str()) == Some("clippy-driver") {
+        LocalInvocationKind::ClippyDriver
+    } else {
+        LocalInvocationKind::Rustc
+    }
 }
 
 fn strip_json_and_error_format_flags(args: &[String]) -> Vec<String> {
@@ -648,6 +730,7 @@ fn is_two_arg_local_flag(arg: &str) -> bool {
             | "--index-page"
             | "--static-root-path"
             | "--extern-html-root-url"
+            | "--library-path"
     )
 }
 
@@ -710,7 +793,12 @@ fn invocation_parse_start_idx(kind: LocalInvocationKind, args: &[String]) -> usi
     }
 }
 
-fn collect_search_dirs_only(args: &[String], start_idx: usize, cwd: &Path) -> Vec<PathBuf> {
+fn collect_search_dirs_only(
+    kind: LocalInvocationKind,
+    args: &[String],
+    start_idx: usize,
+    cwd: &Path,
+) -> Vec<PathBuf> {
     let mut search_dirs = Vec::new();
     let mut i = start_idx;
     while i < args.len() {
@@ -732,6 +820,18 @@ fn collect_search_dirs_only(args: &[String], start_idx: usize, cwd: &Path) -> Ve
             }
             i += if two { 2 } else { 1 };
             continue;
+        }
+        if kind == LocalInvocationKind::Rustdoc {
+            if let Some((val, two)) = take_eq_or_next(args, i, "--library-path") {
+                if let Some(dir) = parse_search_dir_value(val) {
+                    push_unique_dir(&mut search_dirs, lexical_normalize(&cwd.join(dir)));
+                }
+                i += if two { 2 } else { 1 };
+                continue;
+            }
+            if arg == "--library-path" {
+                break;
+            }
         }
         if is_two_arg_local_flag(arg)
             || matches!(arg.as_str(), "--extern" | "--crate-type" | "--emit" | "-C" | "--codegen")
@@ -756,7 +856,7 @@ pub fn parse_local_invocation_inputs(
         let raw_start = invocation_parse_start_idx(kind, args);
         return ParsedLocalInputs {
             direct_externs: Vec::new(),
-            search_dirs: collect_search_dirs_only(args, raw_start, cwd),
+            search_dirs: collect_search_dirs_only(kind, args, raw_start, cwd),
             is_linking: true,
             has_untracked_externs: true,
         };
@@ -815,6 +915,19 @@ pub fn parse_local_invocation_inputs(
             }
             i += if two { 2 } else { 1 };
             continue;
+        }
+
+        if kind == LocalInvocationKind::Rustdoc {
+            if let Some((val, two)) = take_eq_or_next(&expanded, i, "--library-path") {
+                if let Some(dir) = parse_search_dir_value(val) {
+                    push_unique_dir(&mut search_dirs, lexical_normalize(&cwd.join(dir)));
+                }
+                i += if two { 2 } else { 1 };
+                continue;
+            }
+            if arg == "--library-path" {
+                break;
+            }
         }
 
         if let Some((val, two)) = take_eq_or_next(&expanded, i, "--crate-type") {
@@ -1951,21 +2064,16 @@ fn topological_sort_tainted_nodes(
     Ok(order)
 }
 
-async fn rebuild_shadow_tainted_closure_for_parsed(
-    config: &Config,
+async fn discover_tainted_closure_nodes(
     parsed: &ParsedLocalInputs,
     dag_store: &DagStore,
     daemon: Option<&DaemonClient>,
-) -> anyhow::Result<ShadowTaintRebuildOutcome> {
+) -> anyhow::Result<(BTreeMap<String, TaintedCrateNode>, HashSet<PathBuf>)> {
     let mut info_memo: HashMap<PathBuf, Option<DepFileInfo>> = HashMap::new();
     let initial_tainted =
         discover_tainted_deps_for_parsed(parsed, dag_store, daemon, &mut info_memo).await;
     if initial_tainted.exact.is_empty() && initial_tainted.scanned.is_empty() {
-        return Ok(ShadowTaintRebuildOutcome::Completed {
-            hydrated_count: 0,
-            hydrated_bytes: 0,
-            rebuilt_count: 0,
-        });
+        return Ok((BTreeMap::new(), HashSet::new()));
     }
 
     let mut nodes: BTreeMap<String, TaintedCrateNode> = BTreeMap::new();
@@ -1991,12 +2099,17 @@ async fn rebuild_shadow_tainted_closure_for_parsed(
         .find(|(_, n)| !n.walked_raw_args)
         .map(|(k, _)| k.clone())
     {
-        let (raw_args, cwd) = {
+        let (raw_args, cwd, rustc_path) = {
             let node = nodes.get_mut(&pending_key).expect("pending key exists");
             node.walked_raw_args = true;
-            (node.record.raw_args.clone(), node.record.cwd.clone())
+            (
+                node.record.raw_args.clone(),
+                node.record.cwd.clone(),
+                node.record.rustc_path.clone(),
+            )
         };
-        let dep_parsed = parse_local_invocation_inputs(LocalInvocationKind::Rustc, &raw_args, &cwd);
+        let node_kind = local_invocation_kind_for_rustc_path(&rustc_path);
+        let dep_parsed = parse_local_invocation_inputs(node_kind, &raw_args, &cwd);
         let upstream_tainted =
             discover_tainted_deps_for_parsed(&dep_parsed, dag_store, daemon, &mut info_memo).await;
         for artifact in upstream_tainted.exact {
@@ -2029,18 +2142,22 @@ async fn rebuild_shadow_tainted_closure_for_parsed(
         }
     }
 
-    let topo_order = topological_sort_tainted_nodes(&nodes)?;
+    Ok((nodes, tainted_path_set))
+}
 
-    // Step C: Hydrate ONLY non-tainted stubs required by tainted crates' raw_args.
+async fn hydrate_step_c_non_tainted_deps(
+    config: &Config,
+    nodes: &BTreeMap<String, TaintedCrateNode>,
+    tainted_path_set: &HashSet<PathBuf>,
+    dag_store: &DagStore,
+    daemon: Option<&DaemonClient>,
+) -> anyhow::Result<LocalHydrationResult> {
     let mut non_tainted_targets: Vec<HydrateTarget> = Vec::new();
     let mut seen_target_paths: HashSet<PathBuf> = HashSet::new();
-    for key in &topo_order {
-        let node = &nodes[key];
-        let dep_parsed = parse_local_invocation_inputs(
-            LocalInvocationKind::Rustc,
-            &node.record.raw_args,
-            &node.record.cwd,
-        );
+    for node in nodes.values() {
+        let node_kind = local_invocation_kind_for_rustc_path(&node.record.rustc_path);
+        let dep_parsed =
+            parse_local_invocation_inputs(node_kind, &node.record.raw_args, &node.record.cwd);
         let plan = plan_local_hydration(&dep_parsed, dag_store, daemon).await;
         for target in plan.targets {
             let norm = lexical_normalize(&target.path);
@@ -2052,8 +2169,32 @@ async fn rebuild_shadow_tainted_closure_for_parsed(
             }
         }
     }
+    hydrate_targets_with_daemon_or_direct(config, &non_tainted_targets, daemon).await
+}
+
+async fn rebuild_shadow_tainted_closure_for_parsed(
+    config: &Config,
+    parsed: &ParsedLocalInputs,
+    dag_store: &DagStore,
+    daemon: Option<&DaemonClient>,
+) -> anyhow::Result<ShadowTaintRebuildOutcome> {
+    let (nodes, tainted_path_set) =
+        discover_tainted_closure_nodes(parsed, dag_store, daemon).await?;
+    if nodes.is_empty() {
+        return Ok(ShadowTaintRebuildOutcome::Completed {
+            hydrated_count: 0,
+            hydrated_bytes: 0,
+            rebuilt_count: 0,
+        });
+    }
+
+    let topo_order = topological_sort_tainted_nodes(&nodes)?;
+
+    // Step C: Hydrate ONLY non-tainted stubs required by tainted crates' raw_args.
     let (step_c_hydrated_count, step_c_hydrated_bytes) =
-        match hydrate_targets_with_daemon_or_direct(config, &non_tainted_targets, daemon).await? {
+        match hydrate_step_c_non_tainted_deps(config, &nodes, &tainted_path_set, dag_store, daemon)
+            .await?
+        {
             LocalHydrationResult::Hydrated {
                 hydrated_count,
                 hydrated_bytes,
@@ -2227,8 +2368,9 @@ async fn rebuild_shadow_tainted_closure_for_parsed(
                 emitted.push((fname, dest, new_digest, artifact_kind));
             }
 
+            let node_kind = local_invocation_kind_for_rustc_path(&node.record.rustc_path);
             let dep_parsed = parse_local_invocation_inputs(
-                LocalInvocationKind::Rustc,
+                node_kind,
                 &node.record.raw_args,
                 &node.record.cwd,
             );
@@ -2352,6 +2494,577 @@ pub async fn hydrate_for_local_invocation(
         }),
         LocalHydrationResult::MissingStubs { missing } => {
             Ok(LocalHydrationResult::MissingStubs { missing })
+        }
+    }
+}
+
+fn compact_args_if_oversized(
+    kind: LocalInvocationKind,
+    rewritten_args: Vec<String>,
+    scratch_dir: &Path,
+    rsp_filename: &str,
+) -> anyhow::Result<Vec<String>> {
+    const MAX_INLINE_ARG_BYTES: usize = 64 * 1024;
+    let start_idx = invocation_parse_start_idx(kind, &rewritten_args);
+    let tail = &rewritten_args[start_idx..];
+    let total_bytes: usize = tail.iter().map(String::len).sum();
+    if total_bytes > MAX_INLINE_ARG_BYTES && !tail.iter().any(|s| s.contains('\n') || s.contains('\r'))
+    {
+        let rsp_path = scratch_dir.join(rsp_filename);
+        let mut contents = String::with_capacity(total_bytes + tail.len());
+        for arg in tail {
+            contents.push_str(arg);
+            contents.push('\n');
+        }
+        std::fs::write(&rsp_path, contents)?;
+        let mut compacted = Vec::with_capacity(start_idx + 1);
+        compacted.extend(rewritten_args[..start_idx].iter().cloned());
+        compacted.push(format!("@{}", rsp_path.display()));
+        Ok(compacted)
+    } else {
+        Ok(rewritten_args)
+    }
+}
+
+fn rewrite_extern_value(
+    val: &str,
+    cwd: &Path,
+    overlay_dir_map: &HashMap<PathBuf, PathBuf>,
+) -> Option<String> {
+    let (prefix, path_part) = val.split_once('=')?;
+    if path_part.is_empty() {
+        return None;
+    }
+    let norm = lexical_normalize(&cwd.join(path_part));
+    let parent = norm.parent()?;
+    let fname = norm.file_name()?;
+    let overlay_dir = resolve_overlay_dir_in_map(overlay_dir_map, parent)?;
+    let rewritten_path = overlay_dir.join(fname);
+    Some(format!("{prefix}={}", rewritten_path.display()))
+}
+
+fn rewrite_search_dir_value(
+    val: &str,
+    cwd: &Path,
+    overlay_dir_map: &HashMap<PathBuf, PathBuf>,
+) -> Option<String> {
+    if val.starts_with("framework=") {
+        return None;
+    }
+    let (kind_prefix, dir_part) = if let Some(d) = val.strip_prefix("dependency=") {
+        ("dependency=", d)
+    } else if let Some(d) = val.strip_prefix("all=") {
+        ("all=", d)
+    } else if let Some(d) = val.strip_prefix("crate=") {
+        ("crate=", d)
+    } else if let Some(d) = val.strip_prefix("native=") {
+        ("native=", d)
+    } else {
+        ("", val)
+    };
+    if dir_part.is_empty() {
+        return None;
+    }
+    let norm = lexical_normalize(&cwd.join(dir_part));
+    let overlay_dir = resolve_overlay_dir_in_map(overlay_dir_map, &norm)?;
+    Some(format!("{kind_prefix}{}", overlay_dir.display()))
+}
+
+fn rewrite_invocation_args_for_overlay(
+    kind: LocalInvocationKind,
+    args: &[String],
+    cwd: &Path,
+    overlay_dir_map: &HashMap<PathBuf, PathBuf>,
+    scratch_dir: &Path,
+    rsp_filename: &str,
+) -> anyhow::Result<Vec<String>> {
+    let expanded = expand_response_files(args, cwd)
+        .map_err(|reason| anyhow::anyhow!("failed to expand response files for overlay: {reason}"))?;
+    let start_idx = invocation_parse_start_idx(kind, &expanded);
+    let mut rewritten = Vec::with_capacity(expanded.len());
+    rewritten.extend(expanded[..start_idx].iter().cloned());
+
+    let mut i = start_idx;
+    while i < expanded.len() {
+        let arg = &expanded[i];
+        if arg == "--" {
+            rewritten.extend(expanded[i..].iter().cloned());
+            break;
+        }
+
+        // 1. `--extern <val>` / `--extern=<val>`
+        if arg == "--extern" {
+            rewritten.push(arg.clone());
+            if let Some(val) = expanded.get(i + 1) {
+                rewritten.push(
+                    rewrite_extern_value(val, cwd, overlay_dir_map).unwrap_or_else(|| val.clone()),
+                );
+                i += 2;
+                continue;
+            }
+            break;
+        }
+        if let Some(val) = arg.strip_prefix("--extern=") {
+            if let Some(new_val) = rewrite_extern_value(val, cwd, overlay_dir_map) {
+                rewritten.push(format!("--extern={new_val}"));
+            } else {
+                rewritten.push(arg.clone());
+            }
+            i += 1;
+            continue;
+        }
+
+        // 2. `-L <val>` / `-L<val>` and (when Rustdoc) `--library-path <val>` / `--library-path=<val>`
+        if arg == "-L" {
+            rewritten.push(arg.clone());
+            if let Some(val) = expanded.get(i + 1) {
+                rewritten.push(
+                    rewrite_search_dir_value(val, cwd, overlay_dir_map)
+                        .unwrap_or_else(|| val.clone()),
+                );
+                i += 2;
+                continue;
+            }
+            break;
+        }
+        if let Some(val) = arg.strip_prefix("-L") {
+            if let Some(new_val) = rewrite_search_dir_value(val, cwd, overlay_dir_map) {
+                rewritten.push(format!("-L{new_val}"));
+            } else {
+                rewritten.push(arg.clone());
+            }
+            i += 1;
+            continue;
+        }
+        if kind == LocalInvocationKind::Rustdoc {
+            if arg == "--library-path" {
+                rewritten.push(arg.clone());
+                if let Some(val) = expanded.get(i + 1) {
+                    rewritten.push(
+                        rewrite_search_dir_value(val, cwd, overlay_dir_map)
+                            .unwrap_or_else(|| val.clone()),
+                    );
+                    i += 2;
+                    continue;
+                }
+                break;
+            }
+            if let Some(val) = arg.strip_prefix("--library-path=") {
+                if let Some(new_val) = rewrite_search_dir_value(val, cwd, overlay_dir_map) {
+                    rewritten.push(format!("--library-path={new_val}"));
+                } else {
+                    rewritten.push(arg.clone());
+                }
+                i += 1;
+                continue;
+            }
+        }
+
+        // 3. Fallback known two-arg flags (only after checks 1 & 2)
+        if is_two_arg_local_flag(arg)
+            || matches!(
+                arg.as_str(),
+                "--crate-type" | "--emit" | "-C" | "--codegen"
+            )
+        {
+            rewritten.push(arg.clone());
+            if let Some(val) = expanded.get(i + 1) {
+                rewritten.push(val.clone());
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+
+        rewritten.push(arg.clone());
+        i += 1;
+    }
+
+    compact_args_if_oversized(kind, rewritten, scratch_dir, rsp_filename)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn rebuild_shadow_tainted_closure_isolated(
+    config: &Config,
+    kind: LocalInvocationKind,
+    args: &[String],
+    cwd: &Path,
+    parsed: &ParsedLocalInputs,
+    dag_store: &DagStore,
+    daemon: Option<&DaemonClient>,
+) -> anyhow::Result<OverlayRebuildOutcome> {
+    let (nodes, tainted_path_set) =
+        discover_tainted_closure_nodes(parsed, dag_store, daemon).await?;
+    if nodes.is_empty() {
+        return Ok(OverlayRebuildOutcome::NoTaintedDeps);
+    }
+
+    let topo_order = topological_sort_tainted_nodes(&nodes)?;
+
+    let (step_c_hydrated_count, step_c_hydrated_bytes) =
+        match hydrate_step_c_non_tainted_deps(config, &nodes, &tainted_path_set, dag_store, daemon)
+            .await?
+        {
+            LocalHydrationResult::Hydrated {
+                hydrated_count,
+                hydrated_bytes,
+            } => (hydrated_count, hydrated_bytes),
+            LocalHydrationResult::MissingStubs { missing } => {
+                return Ok(OverlayRebuildOutcome::MissingStubs { missing });
+            }
+        };
+
+    let mut excluded_tainted_paths: HashSet<PathBuf> = HashSet::new();
+    let mut record_excluded = |p: &Path| {
+        let norm = lexical_normalize(p);
+        if let (Some(parent), Some(fname)) = (norm.parent(), norm.file_name())
+            && let Ok(canon_parent) = std::fs::canonicalize(parent)
+            && canon_parent != parent
+        {
+            excluded_tainted_paths.insert(canon_parent.join(fname));
+        }
+        excluded_tainted_paths.insert(norm);
+    };
+
+    let mut dir_spellings: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
+    let mut add_replaced_dir = |raw_dir: &Path| {
+        if raw_dir.as_os_str().is_empty() {
+            return;
+        }
+        let norm = lexical_normalize(raw_dir);
+        let canon = std::fs::canonicalize(&norm).unwrap_or_else(|_| norm.clone());
+        let spellings = dir_spellings.entry(canon).or_default();
+        if !spellings.contains(&norm) {
+            spellings.push(norm);
+        }
+    };
+
+    for node in nodes.values() {
+        add_replaced_dir(&node.emit_root);
+        for p in &node.tainted_paths {
+            record_excluded(p);
+            if let Some(parent) = p.parent() {
+                add_replaced_dir(parent);
+            }
+        }
+        for (ap, _) in &node.alias_paths {
+            record_excluded(ap);
+            if let Some(parent) = ap.parent() {
+                add_replaced_dir(parent);
+            }
+        }
+    }
+
+    let scratch_dir = tempfile::Builder::new()
+        .prefix(".shardc-shadow-overlay-")
+        .tempdir()?;
+    let mut overlay_dir_map: HashMap<PathBuf, PathBuf> = HashMap::new();
+
+    for (idx, (canon_dir, original_spellings)) in dir_spellings.into_iter().enumerate() {
+        let overlay_dir = scratch_dir.path().join(format!("overlay_{idx}"));
+        std::fs::create_dir_all(&overlay_dir)?;
+        for spelling in original_spellings {
+            overlay_dir_map.insert(spelling, overlay_dir.clone());
+        }
+        overlay_dir_map.insert(canon_dir.clone(), overlay_dir.clone());
+
+        if canon_dir.is_dir() {
+            for entry_res in std::fs::read_dir(&canon_dir)? {
+                let entry = match entry_res {
+                    Ok(e) => e,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e.into()),
+                };
+                let fname = entry.file_name();
+                if fname
+                    .to_str()
+                    .is_some_and(|s| s.starts_with(".shardc-") || s.starts_with(".tmp"))
+                {
+                    continue;
+                }
+                let entry_path = canon_dir.join(&fname);
+                let entry_norm = lexical_normalize(&entry_path);
+                if excluded_tainted_paths.contains(&entry_norm)
+                    || excluded_tainted_paths.contains(&entry_path)
+                {
+                    continue;
+                }
+                let link_path = overlay_dir.join(&fname);
+                if let Err(e) = std::os::unix::fs::symlink(&entry_path, &link_path) {
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        continue;
+                    }
+                    return Err(e.into());
+                }
+            }
+        }
+    }
+
+    let permit = match daemon {
+        Some(dc) => dc.acquire_local_permit().await.ok(),
+        None => None,
+    };
+    let mut any_signal_killed = false;
+    let rebuild_res: anyhow::Result<()> = async {
+        for (k, key) in topo_order.iter().enumerate() {
+            let node = &nodes[key];
+            let node_kind = local_invocation_kind_for_rustc_path(&node.record.rustc_path);
+            let stage_dir = scratch_dir.path().join(format!("stage_{k}"));
+            std::fs::create_dir_all(&stage_dir)?;
+
+            let expanded = expand_response_files(&node.record.raw_args, &node.record.cwd)
+                .map_err(|reason| {
+                    anyhow::anyhow!(
+                        "cannot expand response files for shadow-tainted crate {}: {reason}",
+                        node.record.crate_name
+                    )
+                })?;
+            let (shifted_head, tail) = if node_kind == LocalInvocationKind::ClippyDriver
+                && invocation_parse_start_idx(node_kind, &expanded) == 1
+            {
+                (Some(expanded[0].clone()), &expanded[1..])
+            } else {
+                (None, expanded.as_slice())
+            };
+
+            let rewritten = crate::client::wrap::rewrite_args_for_staging_out_dir(
+                tail,
+                &node.record.cwd,
+                &stage_dir,
+            )
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "cannot rewrite --out-dir for shadow-tainted crate {}",
+                    node.record.crate_name
+                )
+            })?;
+            let mut staged_args = strip_json_and_error_format_flags(&rewritten);
+            if let Some(head) = shifted_head {
+                staged_args.insert(0, head);
+            }
+            let final_args = rewrite_invocation_args_for_overlay(
+                node_kind,
+                &staged_args,
+                &node.record.cwd,
+                &overlay_dir_map,
+                scratch_dir.path(),
+                &format!("node_{k}_args.rsp"),
+            )?;
+
+            let env_map: HashMap<String, String> =
+                node.record.client_env.iter().cloned().collect();
+            let program = crate::client::wrap::resolve_local_program(
+                &node.record.rustc_path,
+                &node.record.cwd,
+                &env_map,
+                false,
+            );
+            let mut cmd = tokio::process::Command::new(&program);
+            cmd.args(&final_args)
+                .current_dir(&node.record.cwd)
+                .env_clear()
+                .envs(&env_map)
+                .env_remove("SHARDC_AUTH_TOKEN")
+                .env_remove("RUSTC_WRAPPER")
+                .env_remove("RUSTC_WORKSPACE_WRAPPER")
+                .env_remove("MAKEFLAGS")
+                .env_remove("CARGO_MAKEFLAGS")
+                .env_remove("MFLAGS")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            if let Some(ref p) = permit {
+                cmd.env(
+                    "CARGO_MAKEFLAGS",
+                    format!("--jobserver-auth=fifo:{}", p.fifo_path().display()),
+                );
+            }
+
+            let output = cmd.output().await.with_context(|| {
+                format!(
+                    "failed to spawn local rustc {} for shadow-tainted crate {}",
+                    program.display(),
+                    node.record.crate_name
+                )
+            })?;
+            #[cfg(unix)]
+            if output.status.signal().is_some() {
+                any_signal_killed = true;
+            }
+            if !output.status.success() {
+                let stderr_str = String::from_utf8_lossy(&output.stderr);
+                let snippet: String = stderr_str.trim().chars().take(1024).collect();
+                anyhow::bail!(
+                    "local isolated rebuild of shadow-tainted crate {} failed (status {}): {}",
+                    node.record.crate_name,
+                    output.status,
+                    snippet
+                );
+            }
+
+            let mut staged_files: Vec<(String, PathBuf)> = Vec::new();
+            for entry in std::fs::read_dir(&stage_dir)? {
+                let entry = entry?;
+                if !entry.file_type()?.is_file() {
+                    continue;
+                }
+                let staged_path = entry.path();
+                if !matches!(
+                    ArtifactKind::from_path(&staged_path),
+                    ArtifactKind::Rlib | ArtifactKind::Rmeta
+                ) {
+                    continue;
+                }
+                if let Some(fname) = entry.file_name().to_str() {
+                    staged_files.push((fname.to_string(), staged_path));
+                }
+            }
+            staged_files.sort_by(|a, b| a.0.cmp(&b.0));
+            anyhow::ensure!(
+                !staged_files.is_empty(),
+                "local isolated rebuild of shadow-tainted crate {} produced zero .rlib/.rmeta outputs",
+                node.record.crate_name
+            );
+
+            let target_overlay_dir = resolve_overlay_dir_in_map(&overlay_dir_map, &node.emit_root)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "missing overlay dir for emit_root {}",
+                        node.emit_root.display()
+                    )
+                })?;
+
+            for (fname, staged_path) in staged_files {
+                let artifact_kind = ArtifactKind::from_path(&staged_path);
+                let dest = target_overlay_dir.join(&fname);
+                #[cfg(unix)]
+                std::fs::set_permissions(&staged_path, std::fs::Permissions::from_mode(0o644))?;
+                std::fs::rename(&staged_path, &dest)?;
+
+                for (alias_path, alias_kind) in &node.alias_paths {
+                    if *alias_kind == artifact_kind {
+                        let alias_parent = alias_path.parent().ok_or_else(|| {
+                            anyhow::anyhow!("alias path {} has no parent", alias_path.display())
+                        })?;
+                        let alias_fname = alias_path.file_name().ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "alias path {} has no filename",
+                                alias_path.display()
+                            )
+                        })?;
+                        let alias_overlay_dir =
+                            resolve_overlay_dir_in_map(&overlay_dir_map, alias_parent)
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!(
+                                        "missing overlay dir for alias parent {}",
+                                        alias_parent.display()
+                                    )
+                                })?;
+                        let alias_dest = alias_overlay_dir.join(alias_fname);
+                        if alias_dest == dest {
+                            continue;
+                        }
+                        let mut src_file = std::fs::File::open(&dest)?;
+                        let mut tmp = NamedTempFile::new_in(alias_overlay_dir)?;
+                        std::io::copy(&mut src_file, &mut tmp)?;
+                        tmp.as_file_mut().flush()?;
+                        #[cfg(unix)]
+                        tmp.as_file()
+                            .set_permissions(std::fs::Permissions::from_mode(0o644))?;
+                        tmp.persist(&alias_dest).map_err(|e| e.error)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    if let Some(p) = permit {
+        p.release(any_signal_killed).await;
+    }
+    rebuild_res?;
+
+    let rewritten_args = rewrite_invocation_args_for_overlay(
+        kind,
+        args,
+        cwd,
+        &overlay_dir_map,
+        scratch_dir.path(),
+        "outer_args.rsp",
+    )?;
+    let overlay = LocalInvocationOverlay {
+        rewritten_args,
+        overlay_dir_map,
+        _scratch_dir: scratch_dir,
+    };
+
+    Ok(OverlayRebuildOutcome::Rebuilt {
+        hydrated_count: step_c_hydrated_count,
+        hydrated_bytes: step_c_hydrated_bytes,
+        overlay,
+        excluded_tainted_paths,
+    })
+}
+
+/// Pre-local hydration entry point for automatic local fallbacks (`rustc`, `clippy-driver`,
+/// `rustdoc`). Rebuilds any M13a shadow-tainted closure into an isolated per-invocation overlay
+/// `TempDir` with rewritten `--extern`/`-L`/`--library-path` args, leaving `target/bwob/*/deps`
+/// stubs and `DagStore` entries untouched.
+pub async fn hydrate_for_local_invocation_isolated(
+    config: &Config,
+    kind: LocalInvocationKind,
+    args: &[String],
+    cwd: &Path,
+    dag_store: &DagStore,
+    daemon: Option<&DaemonClient>,
+) -> anyhow::Result<LocalInvocationHydration> {
+    let parsed = parse_local_invocation_inputs(kind, args, cwd);
+    let (pre_count, pre_bytes, overlay_opt, excluded_tainted_paths) =
+        match rebuild_shadow_tainted_closure_isolated(
+            config, kind, args, cwd, &parsed, dag_store, daemon,
+        )
+        .await?
+        {
+            OverlayRebuildOutcome::NoTaintedDeps => (0usize, 0u64, None, HashSet::new()),
+            OverlayRebuildOutcome::MissingStubs { missing } => {
+                return Ok(LocalInvocationHydration::MissingStubs { missing });
+            }
+            OverlayRebuildOutcome::Rebuilt {
+                hydrated_count,
+                hydrated_bytes,
+                overlay,
+                excluded_tainted_paths,
+            } => (
+                hydrated_count,
+                hydrated_bytes,
+                Some(overlay),
+                excluded_tainted_paths,
+            ),
+        };
+
+    let mut plan = plan_local_hydration(&parsed, dag_store, daemon).await;
+    if overlay_opt.is_some() {
+        plan.targets.retain(|t| {
+            let norm = lexical_normalize(&t.path);
+            !excluded_tainted_paths.contains(&norm)
+                && !is_stub_shadow_tainted(dag_store, &t.stub.digest, &t.path)
+        });
+    }
+
+    match hydrate_targets_with_daemon_or_direct(config, &plan.targets, daemon).await? {
+        LocalHydrationResult::Hydrated {
+            hydrated_count,
+            hydrated_bytes,
+        } => Ok(LocalInvocationHydration::Hydrated {
+            hydrated_count: pre_count + hydrated_count,
+            hydrated_bytes: pre_bytes + hydrated_bytes,
+            overlay: overlay_opt,
+        }),
+        LocalHydrationResult::MissingStubs { missing } => {
+            Ok(LocalInvocationHydration::MissingStubs { missing })
         }
     }
 }
@@ -2602,10 +3315,11 @@ pub(crate) async fn run_local_rustdoc_with_hydration(
     cwd: &Path,
     hydration_reason: &str,
 ) -> anyhow::Result<i32> {
+    let mut overlay_guard: Option<LocalInvocationOverlay> = None;
     if !config.client.disable && !is_rustdoc_fast_probe(args) {
         let daemon = connect_running_daemon(config).await;
         let dag_store = DagStore::new(config.client_dag_dir());
-        match hydrate_for_local_invocation(
+        match hydrate_for_local_invocation_isolated(
             config,
             LocalInvocationKind::Rustdoc,
             args,
@@ -2615,10 +3329,12 @@ pub(crate) async fn run_local_rustdoc_with_hydration(
         )
         .await
         {
-            Ok(LocalHydrationResult::Hydrated {
+            Ok(LocalInvocationHydration::Hydrated {
                 hydrated_count,
                 hydrated_bytes,
+                overlay,
             }) => {
+                overlay_guard = overlay;
                 if hydrated_bytes > 0 {
                     let cargo_target_dir = std::env::var_os("CARGO_TARGET_DIR")
                         .filter(|s| !s.is_empty())
@@ -2650,7 +3366,7 @@ pub(crate) async fn run_local_rustdoc_with_hydration(
                     }
                 }
             }
-            Ok(LocalHydrationResult::MissingStubs { missing }) => {
+            Ok(LocalInvocationHydration::MissingStubs { missing }) => {
                 let cleanup = cleanup_stale_stubs(&missing, &dag_store);
                 eprintln!("{}", format_evicted_stubs_error(&missing, &cleanup));
                 return Ok(1);
@@ -2663,8 +3379,12 @@ pub(crate) async fn run_local_rustdoc_with_hydration(
     }
 
     let real_rustdoc = resolve_real_rustdoc(config, cwd);
+    let effective_args: &[String] = overlay_guard
+        .as_ref()
+        .map(|o| o.rewritten_args.as_slice())
+        .unwrap_or(args);
     let status = tokio::process::Command::new(&real_rustdoc)
-        .args(args)
+        .args(effective_args)
         .current_dir(cwd)
         .env_remove("SHARDC_AUTH_TOKEN")
         .stdin(Stdio::inherit())
@@ -2673,6 +3393,7 @@ pub(crate) async fn run_local_rustdoc_with_hydration(
         .status()
         .await
         .with_context(|| format!("failed to execute rustdoc at {}", real_rustdoc.display()))?;
+    drop(overlay_guard);
     Ok(exit_code_from_status(status))
 }
 
@@ -5152,5 +5873,273 @@ pub fn extra_marker_for_svh_diff(_input: TokenStream) -> TokenStream {
                 "expected permission denied error, got: {err:#}"
             );
         }
+    }
+
+    #[test]
+    fn parse_local_invocation_inputs_parses_rustdoc_library_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+
+        let rustdoc_parsed = parse_local_invocation_inputs(
+            LocalInvocationKind::Rustdoc,
+            &vec_args(&[
+                "--crate-name",
+                "my_crate",
+                "--library-path",
+                "target/bwob/debug/deps",
+                "--library-path=dependency=target/bwob/debug",
+                "--library-path=crate=target/crates",
+                "--library-path",
+                "framework=/System/Library/Frameworks",
+                "--extern",
+                "foo=target/bwob/debug/deps/libfoo.rlib",
+                "src/lib.rs",
+            ]),
+            cwd,
+        );
+        assert!(!rustdoc_parsed.is_linking);
+        assert_eq!(
+            rustdoc_parsed.search_dirs,
+            vec![
+                cwd.join("target/bwob/debug/deps"),
+                cwd.join("target/bwob/debug"),
+                cwd.join("target/crates"),
+            ]
+        );
+        assert_eq!(
+            rustdoc_parsed.direct_externs,
+            vec![cwd.join("target/bwob/debug/deps/libfoo.rlib")]
+        );
+
+        // Trailing bare `--library-path` terminates cleanly.
+        let trailing = parse_local_invocation_inputs(
+            LocalInvocationKind::Rustdoc,
+            &vec_args(&["--library-path", "a/deps", "--library-path"]),
+            cwd,
+        );
+        assert_eq!(trailing.search_dirs, vec![cwd.join("a/deps")]);
+
+        // Unreadable @rsp fallback (`collect_search_dirs_only`) also collects `--library-path` for Rustdoc.
+        let fallback_parsed = parse_local_invocation_inputs(
+            LocalInvocationKind::Rustdoc,
+            &vec_args(&[
+                "@missing.rsp",
+                "--library-path",
+                "fallback/deps",
+                "--library-path=native=fallback/native",
+                "--library-path=framework=/Library/Frameworks",
+            ]),
+            cwd,
+        );
+        assert!(fallback_parsed.has_untracked_externs);
+        assert_eq!(
+            fallback_parsed.search_dirs,
+            vec![cwd.join("fallback/deps"), cwd.join("fallback/native")]
+        );
+
+        // Rustc ignores `--library-path` as a search dir (while skipping its value safely).
+        let rustc_parsed = parse_local_invocation_inputs(
+            LocalInvocationKind::Rustc,
+            &vec_args(&[
+                "--library-path",
+                "ignored/deps",
+                "-L",
+                "real/deps",
+                "src/lib.rs",
+            ]),
+            cwd,
+        );
+        assert_eq!(rustc_parsed.search_dirs, vec![cwd.join("real/deps")]);
+    }
+
+    #[test]
+    fn rewrite_invocation_args_for_overlay_rewrites_extern_replaces_search_dirs_and_compacts_rsp() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let real_deps = cwd.join("real_target/deps");
+        let link_deps = cwd.join("link_deps");
+        let top_dir = cwd.join("real_target");
+        let untouched_dir = cwd.join("other/libs");
+        fs::create_dir_all(&real_deps).unwrap();
+        fs::create_dir_all(&untouched_dir).unwrap();
+        symlink(&real_deps, &link_deps).unwrap();
+
+        let scratch = tempfile::tempdir().unwrap();
+        let overlay_deps = scratch.path().join("overlay_0");
+        let overlay_top = scratch.path().join("overlay_1");
+        fs::create_dir_all(&overlay_deps).unwrap();
+        fs::create_dir_all(&overlay_top).unwrap();
+
+        let mut overlay_map = HashMap::new();
+        overlay_map.insert(fs::canonicalize(&real_deps).unwrap(), overlay_deps.clone());
+        overlay_map.insert(top_dir.clone(), overlay_top.clone());
+
+        let rsp_file = cwd.join("inner.rsp");
+        fs::write(
+            &rsp_file,
+            format!(
+                "--extern\ndep_a=link_deps/libdep_a.rlib\n--extern=priv:dep_b=real_target/libdep_b.rlib\n-L\nlink_deps\n-Ldependency=real_target/deps\n-Lnative=real_target/deps\n-L\nframework=/System/Library/Frameworks\n--library-path\nreal_target/deps\n--library-path=crate=real_target\n-L\n{}\n--remap-path-prefix\n-Lreal_target/deps=/src\n--\n-L\nreal_target/deps\n--extern\ndep_a=real_target/deps/libdep_a.rlib\n",
+                untouched_dir.display()
+            ),
+        )
+        .unwrap();
+
+        let rustdoc_rewritten = rewrite_invocation_args_for_overlay(
+            LocalInvocationKind::Rustdoc,
+            &vec_args(&["--crate-name", "doc_crate", "@inner.rsp"]),
+            cwd,
+            &overlay_map,
+            scratch.path(),
+            "rustdoc.rsp",
+        )
+        .unwrap();
+
+        assert_eq!(
+            rustdoc_rewritten,
+            vec_args(&[
+                "--crate-name",
+                "doc_crate",
+                "--extern",
+                &format!("dep_a={}", overlay_deps.join("libdep_a.rlib").display()),
+                &format!(
+                    "--extern=priv:dep_b={}",
+                    overlay_top.join("libdep_b.rlib").display()
+                ),
+                "-L",
+                &overlay_deps.display().to_string(),
+                &format!("-Ldependency={}", overlay_deps.display()),
+                &format!("-Lnative={}", overlay_deps.display()),
+                "-L",
+                "framework=/System/Library/Frameworks",
+                "--library-path",
+                &overlay_deps.display().to_string(),
+                &format!("--library-path=crate={}", overlay_top.display()),
+                "-L",
+                &untouched_dir.display().to_string(),
+                "--remap-path-prefix",
+                "-Lreal_target/deps=/src",
+                "--",
+                "-L",
+                "real_target/deps",
+                "--extern",
+                "dep_a=real_target/deps/libdep_a.rlib",
+            ])
+        );
+
+        // Oversized ClippyDriver invocation preserves shifted `args[0]` before `@outer_args.rsp`.
+        let mut oversized_args = vec![
+            "/usr/bin/rustc".to_string(),
+            "--crate-name".to_string(),
+            "big_crate".to_string(),
+            "-L".to_string(),
+            "link_deps".to_string(),
+        ];
+        for idx in 0..1200 {
+            oversized_args.push("--cfg".to_string());
+            oversized_args.push(format!("feature_{idx:04}=\"{}\"", "x".repeat(64)));
+        }
+        let compacted = rewrite_invocation_args_for_overlay(
+            LocalInvocationKind::ClippyDriver,
+            &oversized_args,
+            cwd,
+            &overlay_map,
+            scratch.path(),
+            "outer_args.rsp",
+        )
+        .unwrap();
+        assert_eq!(compacted.len(), 2);
+        assert_eq!(compacted[0], "/usr/bin/rustc");
+        assert!(compacted[1].starts_with('@'));
+        let expanded_compacted = expand_response_files(&compacted, cwd).unwrap();
+        assert_eq!(expanded_compacted[0], "/usr/bin/rustc");
+        assert_eq!(expanded_compacted[3], "-L");
+        assert_eq!(expanded_compacted[4], overlay_deps.display().to_string());
+        assert_eq!(expanded_compacted.len(), oversized_args.len());
+    }
+
+    #[tokio::test]
+    async fn hydrate_for_local_invocation_isolated_untainted_fast_path_returns_no_overlay() {
+        use crate::coordinator::{CoordinatorState, serve_coordinator_on_listener};
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut coord_cfg = Config {
+            data_dir: Some(dir.path().join("coord_data")),
+            ..Config::default()
+        };
+        coord_cfg.coordinator.multi_tenant = false;
+        coord_cfg.coordinator.crates_io_fetch = false;
+        let state = CoordinatorState::open(&coord_cfg).unwrap();
+        let pure_bytes = b"real-untainted-rlib-bytes".to_vec();
+        let pure_digest = state
+            .cas
+            .put_bytes(None, false, &pure_bytes, Duration::from_secs(60))
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let server_task = tokio::spawn(async move {
+            let _ = serve_coordinator_on_listener(listener, state).await;
+        });
+
+        let deps_dir = dir.path().join("target/bwob/debug/deps");
+        fs::create_dir_all(&deps_dir).unwrap();
+        let pure_rlib = deps_dir.join("libpure_dep-000.rlib");
+        let t_pure = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_050);
+        write_stub_with_mtime(&pure_rlib, &pure_bytes, false, Some(t_pure));
+
+        let mut config = Config {
+            data_dir: Some(dir.path().join("client_data")),
+            ..Config::default()
+        };
+        config.client.coordinator_url = coord_url;
+        config.client.daemon_socket = Some(dir.path().join("no-daemon.sock"));
+
+        let dag_store = DagStore::new(config.client_dag_dir());
+        dag_store.record(&pure_digest, &[]).unwrap();
+
+        let args = vec_args(&[
+            "--crate-name",
+            "app",
+            "--crate-type",
+            "bin",
+            "-L",
+            &format!("dependency={}", deps_dir.display()),
+            "--extern",
+            &format!("pure_dep={}", pure_rlib.display()),
+            "src/main.rs",
+        ]);
+
+        let res = hydrate_for_local_invocation_isolated(
+            &config,
+            LocalInvocationKind::Rustc,
+            &args,
+            dir.path(),
+            &dag_store,
+            None,
+        )
+        .await
+        .unwrap();
+
+        match res {
+            LocalInvocationHydration::Hydrated {
+                hydrated_count,
+                hydrated_bytes,
+                overlay,
+            } => {
+                assert_eq!(hydrated_count, 1);
+                assert_eq!(hydrated_bytes, pure_bytes.len() as u64);
+                assert!(overlay.is_none(), "untainted fast path must return no overlay");
+            }
+            other => panic!("expected Hydrated, got {other:?}"),
+        }
+
+        assert!(read_stub_file(&pure_rlib).unwrap().is_none());
+        assert_eq!(fs::read(&pure_rlib).unwrap(), pure_bytes);
+        assert_eq!(
+            fs::metadata(&pure_rlib).unwrap().modified().unwrap(),
+            t_pure
+        );
+        server_task.abort();
     }
 }
