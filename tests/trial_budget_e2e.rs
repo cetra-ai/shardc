@@ -2157,7 +2157,10 @@ async fn e2e_daemon_uds_trial_notice_and_cli_status_doctor() {
         serde_json::from_slice(&doc_limit_out.stdout).expect("parse limit-reached doctor --json");
     assert_eq!(doc_limit_json["ok"], false);
     let checks = doc_limit_json["checks"].as_array().unwrap();
-    assert_eq!(checks.len(), 7);
+    assert_eq!(
+        checks.len(),
+        if cfg!(target_os = "macos") { 11 } else { 8 }
+    );
     let limit_auth_check = checks
         .iter()
         .find(|c| c["name"] == "coordinator_auth")
@@ -2174,6 +2177,11 @@ async fn e2e_daemon_uds_trial_notice_and_cli_status_doctor() {
         .find(|c| c["name"] == "cas_access")
         .expect("cas_access check present");
     assert_eq!(cas_check["status"], "skip");
+    let cluster_clippy_check = checks
+        .iter()
+        .find(|c| c["name"] == "cluster_clippy")
+        .expect("cluster_clippy check present");
+    assert_eq!(cluster_clippy_check["status"], "skip");
 
     drop(w_tx);
     coord.shutdown().await;

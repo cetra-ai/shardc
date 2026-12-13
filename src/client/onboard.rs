@@ -1682,6 +1682,65 @@ pub fn evaluate_macos_tools_status(
     }
 }
 
+/// Evaluates online worker readiness for remote `clippy-driver` (and `rustdoc --test`)
+/// matching `local_target` and `local_commit_hash` (when known).
+pub fn evaluate_cluster_clippy_readiness(
+    status: &ClusterStatus,
+    local_target: Option<&str>,
+    local_commit_hash: Option<&str>,
+) -> DoctorCheck {
+    let target_filter = local_target.filter(|t| !t.is_empty());
+    let commit_filter = local_commit_hash.filter(|h| !h.is_empty() && *h != "unknown");
+    let matches = |wt: &ToolchainInfo| {
+        target_filter.is_none_or(|t| wt.target_triples.iter().any(|x| x == t))
+            && commit_filter.is_none_or(|c| wt.commit_hash == c)
+    };
+
+    let mut clippy_workers = 0usize;
+    let mut rustdoc_workers = 0usize;
+    let mut auto_install_workers = 0usize;
+
+    for w in &status.workers {
+        if w.toolchains.iter().any(|wt| matches(wt) && wt.clippy_supported) {
+            clippy_workers += 1;
+        }
+        if w.toolchains.iter().any(|wt| matches(wt) && wt.rustdoc_supported) {
+            rustdoc_workers += 1;
+        }
+        if w.auto_install_toolchains {
+            auto_install_workers += 1;
+        }
+    }
+
+    let auto_install_available = status.supports_auto_install || auto_install_workers > 0;
+    let breakdown = format!(
+        "clippy={clippy_workers}, rustdoc={rustdoc_workers}, auto_install={auto_install_available}"
+    );
+    if clippy_workers > 0 {
+        DoctorCheck {
+            name: "cluster_clippy".to_string(),
+            status: CheckStatus::Pass,
+            detail: format!("cluster clippy readiness satisfied ({breakdown})"),
+        }
+    } else if auto_install_available {
+        DoctorCheck {
+            name: "cluster_clippy".to_string(),
+            status: CheckStatus::Pass,
+            detail: format!(
+                "0 pre-installed clippy workers, but bounded auto-install is available ({breakdown})"
+            ),
+        }
+    } else {
+        DoctorCheck {
+            name: "cluster_clippy".to_string(),
+            status: CheckStatus::Warn,
+            detail: format!(
+                "no online workers advertise clippy for local toolchain; cargo clippy will fall back locally ({breakdown})"
+            ),
+        }
+    }
+}
+
 /// Evaluates online worker readiness for `aarch64-apple-darwin` remote builds, linking, `.dSYM`, and C/C++ compiles.
 pub fn evaluate_macos_cluster_readiness(
     status: &ClusterStatus,
@@ -1827,7 +1886,7 @@ pub async fn run_doctor(
     cli_config_path: Option<&Path>,
     opts: DoctorOptions,
 ) -> anyhow::Result<i32> {
-    let mut checks: Vec<DoctorCheck> = Vec::with_capacity(7);
+    let mut checks: Vec<DoctorCheck> = Vec::with_capacity(8);
 
     // 1. config
     let env_config_path = std::env::var("SHARDC_CONFIG")
@@ -2320,7 +2379,25 @@ pub async fn run_doctor(
         });
     }
 
-    // 8-10. macOS readiness checks (gated at runtime so probes compile without dead_code warnings)
+    // 8. cluster_clippy
+    match fetched_cluster_status {
+        Some(ref status) => {
+            let local_target = local_tc.as_ref().map(|t| t.info.host_triple.as_str());
+            let local_commit = local_tc.as_ref().map(|t| t.info.commit_hash.as_str());
+            checks.push(evaluate_cluster_clippy_readiness(
+                status,
+                local_target,
+                local_commit,
+            ));
+        }
+        None => checks.push(DoctorCheck {
+            name: "cluster_clippy".to_string(),
+            status: CheckStatus::Skip,
+            detail: "skipped because cluster_workers status was not available".to_string(),
+        }),
+    }
+
+    // 9-11. macOS readiness checks (gated at runtime so probes compile without dead_code warnings)
     if cfg!(target_os = "macos") {
         checks.push(probe_macos_sdk_check().await);
         checks.push(probe_macos_tools_check().await);
@@ -2892,6 +2969,180 @@ k = 1";
         assert_eq!(
             format_trial_status_line(0, 0, 1_000 + 86_400 + 1, false, 1_000).as_deref(),
             Some("2d left")
+        );
+    }
+
+    #[test]
+    fn evaluate_cluster_clippy_readiness_cases() {
+        use crate::proto::WorkerSummary;
+
+        let mk_tc = |commit: &str,
+                     targets: Vec<&str>,
+                     clippy_supported: bool,
+                     rustdoc_supported: bool| ToolchainInfo {
+            rustc_release: "1.99.1".to_string(),
+            commit_hash: commit.to_string(),
+            commit_date: "2026-10-01".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "21.1.8".to_string(),
+            target_triples: targets.into_iter().map(String::from).collect(),
+            cgu_sharding_supported: true,
+            supports_sysroot_lld_linking: true,
+            bitcode_sharding_supported: true,
+            llvm_targets: vec!["x86_64".to_string()],
+            parallel_frontend_supported: false,
+            cranelift_supported: false,
+            supports_darwin_lld_linking: false,
+            clippy_supported,
+            rustdoc_supported,
+        };
+
+        let mk_worker =
+            |id: &str, toolchains: Vec<ToolchainInfo>, auto_install: bool| WorkerSummary {
+                worker_id: id.to_string(),
+                cpu_cores: 8,
+                max_concurrent_jobs: 8,
+                active_jobs: 0,
+                toolchains,
+                glibc_version: None,
+                speed_score: 1.0,
+                auto_install_toolchains: auto_install,
+                last_heartbeat_ms_ago: 10,
+                rtt_ms: 1.0,
+                supports_tree_bundles: true,
+                supports_native_linking: true,
+                supports_manifest_dir_mount: true,
+                supports_workspace_layout: true,
+                clang: None,
+                supports_darwin_dsymutil: false,
+                supports_darwin_llvm_ar: false,
+                sandbox_mode: String::new(),
+            };
+
+        // 1. Matching worker with clippy_supported = true, rustdoc_supported = true -> Pass
+        let status_ready = ClusterStatus {
+            workers: vec![mk_worker(
+                "w1",
+                vec![mk_tc("commit-ok", vec!["x86_64-unknown-linux-gnu"], true, true)],
+                false,
+            )],
+            ..Default::default()
+        };
+        let check_ready = evaluate_cluster_clippy_readiness(
+            &status_ready,
+            Some("x86_64-unknown-linux-gnu"),
+            Some("commit-ok"),
+        );
+        assert_eq!(check_ready.name, "cluster_clippy");
+        assert_eq!(check_ready.status, CheckStatus::Pass);
+        assert!(
+            check_ready.detail.contains("clippy=1, rustdoc=1"),
+            "detail: {}",
+            check_ready.detail
+        );
+
+        // 2. 0 clippy workers + supports_auto_install = true (or w.auto_install_toolchains = true) -> Pass
+        let status_cluster_auto = ClusterStatus {
+            workers: vec![mk_worker(
+                "w1",
+                vec![mk_tc("commit-ok", vec!["x86_64-unknown-linux-gnu"], false, true)],
+                false,
+            )],
+            supports_auto_install: true,
+            ..Default::default()
+        };
+        let check_cluster_auto = evaluate_cluster_clippy_readiness(
+            &status_cluster_auto,
+            Some("x86_64-unknown-linux-gnu"),
+            Some("commit-ok"),
+        );
+        assert_eq!(check_cluster_auto.status, CheckStatus::Pass);
+        assert!(
+            check_cluster_auto.detail.contains("auto_install=true"),
+            "detail: {}",
+            check_cluster_auto.detail
+        );
+
+        let status_worker_auto = ClusterStatus {
+            workers: vec![mk_worker(
+                "w1",
+                vec![mk_tc("commit-ok", vec!["x86_64-unknown-linux-gnu"], false, false)],
+                true,
+            )],
+            supports_auto_install: false,
+            ..Default::default()
+        };
+        let check_worker_auto = evaluate_cluster_clippy_readiness(
+            &status_worker_auto,
+            Some("x86_64-unknown-linux-gnu"),
+            Some("commit-ok"),
+        );
+        assert_eq!(check_worker_auto.status, CheckStatus::Pass);
+        assert!(
+            check_worker_auto.detail.contains("auto_install=true"),
+            "detail: {}",
+            check_worker_auto.detail
+        );
+
+        // 3. 0 clippy workers + no auto-install -> Warn
+        let status_no_clippy = ClusterStatus {
+            workers: vec![mk_worker(
+                "w1",
+                vec![mk_tc("commit-ok", vec!["x86_64-unknown-linux-gnu"], false, false)],
+                false,
+            )],
+            supports_auto_install: false,
+            ..Default::default()
+        };
+        let check_no_clippy = evaluate_cluster_clippy_readiness(
+            &status_no_clippy,
+            Some("x86_64-unknown-linux-gnu"),
+            Some("commit-ok"),
+        );
+        assert_eq!(check_no_clippy.status, CheckStatus::Warn);
+        assert!(
+            check_no_clippy.detail.contains("clippy=0")
+                && check_no_clippy.detail.contains("auto_install=false"),
+            "detail: {}",
+            check_no_clippy.detail
+        );
+
+        // 4. Worker with clippy_supported = true for a different commit hash or target triple -> Warn (clippy=0)
+        let check_diff_commit = evaluate_cluster_clippy_readiness(
+            &status_ready,
+            Some("x86_64-unknown-linux-gnu"),
+            Some("other-commit"),
+        );
+        assert_eq!(check_diff_commit.status, CheckStatus::Warn);
+        assert!(
+            check_diff_commit.detail.contains("clippy=0"),
+            "detail: {}",
+            check_diff_commit.detail
+        );
+
+        let check_diff_target = evaluate_cluster_clippy_readiness(
+            &status_ready,
+            Some("aarch64-unknown-linux-gnu"),
+            Some("commit-ok"),
+        );
+        assert_eq!(check_diff_target.status, CheckStatus::Warn);
+        assert!(
+            check_diff_target.detail.contains("clippy=0"),
+            "detail: {}",
+            check_diff_target.detail
+        );
+
+        // 5. local_commit_hash = Some("unknown") matches by target triple alone -> Pass
+        let check_unknown_commit = evaluate_cluster_clippy_readiness(
+            &status_ready,
+            Some("x86_64-unknown-linux-gnu"),
+            Some("unknown"),
+        );
+        assert_eq!(check_unknown_commit.status, CheckStatus::Pass);
+        assert!(
+            check_unknown_commit.detail.contains("clippy=1, rustdoc=1"),
+            "detail: {}",
+            check_unknown_commit.detail
         );
     }
 }
