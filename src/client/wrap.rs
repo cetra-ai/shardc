@@ -567,6 +567,10 @@ async fn run_shardable_or_local_fallback(
 
     if let Some(local_link) = shardable_fallback
         && let Some(dc) = daemon
+        && matches!(
+            rustc_path.file_name().and_then(|n| n.to_str()),
+            Some("rustc" | "clippy-driver")
+        )
     {
         let (toolchain, daemon_glibc) = match dc.probe_driver(rustc_path, cwd, client_env).await {
             Ok((Some(tc), glibc)) => (
@@ -1128,6 +1132,37 @@ async fn run_wrap_traced(
         }
     }
 
+    if !matches!(
+        rustc_path.file_name().and_then(|n| n.to_str()),
+        Some("rustc" | "clippy-driver")
+    ) {
+        let reason = "probe_driver_unsupported";
+        if let Some(t) = trace.as_mut() {
+            t.set_fallback(reason);
+        }
+        return run_shardable_or_local_fallback(
+            None,
+            fallback_dag_ctx,
+            daemon,
+            config,
+            rustc_path,
+            args,
+            cwd,
+            client_env,
+            inherit_os_env,
+            stream_stdio,
+            &dag_store,
+            manifest_dir,
+            out_dir_env,
+            None,
+            None,
+            Some(reason),
+            None,
+            trace.as_mut(),
+        )
+        .await;
+    }
+
     let (toolchain, daemon_glibc) = match probe_driver_with_daemon_or_local(
         daemon,
         rustc_path,
@@ -1198,6 +1233,7 @@ async fn run_wrap_traced(
                 auto_discovery: config.client.auto_env_discovery,
                 preserve_manifest_env_paths: false,
                 canonical_manifest_dir: None,
+                ..Default::default()
             },
         );
         let normalized_env: Vec<(String, String)> = env_res
@@ -1940,6 +1976,7 @@ async fn run_wrap_traced(
             auto_discovery: config.client.auto_env_discovery,
             preserve_manifest_env_paths,
             canonical_manifest_dir: initial_canon_mdir.as_deref(),
+            ..Default::default()
         },
         clippy_env_options,
     );
@@ -2159,6 +2196,7 @@ async fn run_wrap_traced(
                         auto_discovery: config.client.auto_env_discovery,
                         preserve_manifest_env_paths,
                         canonical_manifest_dir: canon_mdir.as_deref(),
+                        ..Default::default()
                     },
                     clippy_env_options,
                 );
@@ -2820,6 +2858,7 @@ async fn run_wrap_traced(
                                     auto_discovery: config.client.auto_env_discovery,
                                     preserve_manifest_env_paths: true,
                                     canonical_manifest_dir: None,
+                                    ..Default::default()
                                 },
                                 clippy_env_options,
                             );
@@ -2892,6 +2931,7 @@ async fn run_wrap_traced(
                                     auto_discovery: config.client.auto_env_discovery,
                                     preserve_manifest_env_paths: true,
                                     canonical_manifest_dir: None,
+                                    ..Default::default()
                                 },
                                 clippy_env_options,
                             );
@@ -2986,6 +3026,7 @@ async fn run_wrap_traced(
                                         auto_discovery: config.client.auto_env_discovery,
                                         preserve_manifest_env_paths,
                                         canonical_manifest_dir: canon_mdir.as_deref(),
+                                        ..Default::default()
                                     },
                                     clippy_env_options,
                                 );
@@ -4223,7 +4264,7 @@ fn is_matching_metadata_artifact_line(
     !artifact_str.is_empty() && lexical_normalize(&cwd.join(artifact_str)) == suppressed_norm
 }
 
-fn crate_learned_env_key(
+pub(crate) fn crate_learned_env_key(
     manifest_dir: Option<&Path>,
     input_rs_abs: &Path,
     crate_name: Option<&str>,
@@ -4251,7 +4292,7 @@ fn crate_learned_env_key(
     )
 }
 
-async fn record_learned_env_and_warn_secrets(
+pub(crate) async fn record_learned_env_and_warn_secrets(
     dc: &DaemonClient,
     learned_env_key: &str,
     missing_env_keys: &[String],
@@ -5254,6 +5295,7 @@ async fn try_client_assembler_sharding(
                 auto_discovery: config.client.auto_env_discovery,
                 preserve_manifest_env_paths: false,
                 canonical_manifest_dir: None,
+                ..Default::default()
             },
         );
         if bundle_attempt == 0 {
@@ -12745,5 +12787,141 @@ mod tests {
         assert!(dag_store.load(&stale_rlib_digest).unwrap().is_none());
         assert!(dag_store.load_rmeta_pair(&stale_rlib_digest).unwrap().is_none());
         assert!(dag_store.load_rlib_pair(&stale_rmeta_digest).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn run_wrap_rejects_non_rustc_clippy_driver_basename() {
+        let tmp = TempDir::new().unwrap();
+        let pkg = tmp.path().join("pkg");
+        let out_dir = tmp.path().join("out");
+        let bin_dir = tmp.path().join("bin");
+        fs::create_dir_all(pkg.join("src")).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::write(pkg.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+        fs::write(pkg.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+        let probe_marker = tmp.path().join("probe.marker");
+        let fake_rustdoc = bin_dir.join("rustdoc");
+        fs::write(
+            &fake_rustdoc,
+            format!(
+                "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"-V\" ] || [ \"$a\" = \"-vV\" ]; then\n    echo PROBED > \"{}\"\n  fi\ndone\nexit 0\n",
+                probe_marker.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&fake_rustdoc).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_rustdoc, perms).unwrap();
+
+        let mut env = base_test_env();
+        env.insert(
+            "CARGO_MANIFEST_DIR".to_string(),
+            pkg.to_string_lossy().into_owned(),
+        );
+
+        // 1. RemoteEligible (--crate-type lib) must reject before probing at wrap.rs:1131.
+        let trace_lib = tmp.path().join("trace_lib.jsonl");
+        let mut cfg_lib = Config {
+            data_dir: Some(tmp.path().join("data_lib")),
+            ..Config::default()
+        };
+        cfg_lib.client.trace_file = Some(trace_lib.clone());
+        let args_lib = vec_args(&[
+            "--crate-name",
+            "demo_lib",
+            "--crate-type",
+            "lib",
+            "--edition",
+            "2021",
+            "--out-dir",
+            &out_dir.to_string_lossy(),
+            "src/lib.rs",
+        ]);
+        let res_lib = run_wrap_with_env(&cfg_lib, &fake_rustdoc, &args_lib, &pkg, &env)
+            .await
+            .unwrap();
+        assert_eq!(res_lib.exit_code, 0);
+        assert!(
+            !probe_marker.exists(),
+            "RemoteEligible path must never probe rustdoc"
+        );
+        let trace_lib_line = fs::read_to_string(&trace_lib).unwrap();
+        let rec_lib: crate::client::trace::TraceRecord =
+            serde_json::from_str(trace_lib_line.trim()).unwrap();
+        assert_eq!(
+            rec_lib.fallback_reason.as_deref(),
+            Some("probe_driver_unsupported")
+        );
+
+        // 2. ShardableLocalLink (--crate-type bin -L framework=/opt/fw) with a running daemon
+        //    must reject before daemon probe_driver at wrap.rs:568.
+        let sock_path = tmp.path().join("daemon.sock");
+        let trace_bin = tmp.path().join("trace_bin.jsonl");
+        let mut cfg_bin = Config {
+            data_dir: Some(tmp.path().join("data_bin")),
+            ..Config::default()
+        };
+        cfg_bin.client.coordinator_url = "http://127.0.0.1:1".to_string();
+        cfg_bin.client.trace_file = Some(trace_bin.clone());
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let daemon_cfg = cfg_bin.clone();
+        let daemon_sock = sock_path.clone();
+        let daemon_task = tokio::spawn(async move {
+            crate::client::daemon::run_daemon_with_shutdown(
+                &daemon_cfg,
+                daemon_sock,
+                Duration::from_secs(30),
+                shutdown_rx,
+            )
+            .await
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while tokio::net::UnixStream::connect(&sock_path).await.is_err() {
+            assert!(Instant::now() < deadline, "daemon socket never became ready");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let daemon_client = DaemonClient::for_socket(&sock_path);
+
+        let args_bin = vec_args(&[
+            "--crate-name",
+            "demo_bin",
+            "--crate-type",
+            "bin",
+            "--edition",
+            "2021",
+            "-L",
+            "framework=/opt/fw",
+            "--out-dir",
+            &out_dir.to_string_lossy(),
+            "src/main.rs",
+        ]);
+        let res_bin = run_wrap_with_daemon(
+            &cfg_bin,
+            &fake_rustdoc,
+            &args_bin,
+            &pkg,
+            &env,
+            Some(&daemon_client),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res_bin.exit_code, 0);
+        assert!(
+            !probe_marker.exists(),
+            "ShardableLocalLink path must never probe rustdoc"
+        );
+        let trace_bin_line = fs::read_to_string(&trace_bin).unwrap();
+        let rec_bin: crate::client::trace::TraceRecord =
+            serde_json::from_str(trace_bin_line.trim()).unwrap();
+        assert_eq!(
+            rec_bin.fallback_reason.as_deref(),
+            Some("shardable_local_link")
+        );
+
+        let _ = shutdown_tx.send(());
+        let _ = daemon_task.await;
     }
 }

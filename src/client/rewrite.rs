@@ -744,10 +744,20 @@ pub fn extract_missing_compile_env_keys(
     extract_missing_compile_env_keys_from_texts(&texts, client_env)
 }
 
-/// Inspects rewritten `stderr` diagnostics to decide whether a non-zero remote
-/// compilation failure warrants transparent local `rustc` fallback.
-pub fn should_fallback_on_compile_error(
+/// Extracts environment variable names reported as missing across both
+/// rewritten `stdout` and `stderr` diagnostics that are present in `client_env`.
+pub fn extract_missing_compile_env_keys_streams(
+    rewritten_stdout: &[u8],
     rewritten_stderr: &[u8],
+    client_env: &HashMap<String, String>,
+) -> Vec<String> {
+    let mut texts = extract_diagnostic_texts(rewritten_stdout);
+    texts.extend(extract_diagnostic_texts(rewritten_stderr));
+    extract_missing_compile_env_keys_from_texts(&texts, client_env)
+}
+
+fn should_fallback_on_diagnostic_texts(
+    texts: &[String],
     manifest_dir: Option<&Path>,
     client_cwd: &Path,
     client_env: &HashMap<String, String>,
@@ -755,14 +765,13 @@ pub fn should_fallback_on_compile_error(
     let client_cwd_norm = lexical_normalize(client_cwd);
     let manifest_dir_norm = manifest_dir.map(|m| lexical_normalize(&client_cwd_norm.join(m)));
 
-    let texts = extract_diagnostic_texts(rewritten_stderr);
-    if !extract_missing_compile_env_keys_from_texts(&texts, client_env).is_empty() {
+    if !extract_missing_compile_env_keys_from_texts(texts, client_env).is_empty() {
         return true;
     }
 
     let mut has_missing_file_indicator = false;
 
-    for text in &texts {
+    for text in texts {
         // 1. Loader / ABI / linker errors
         if text.contains("dlopen")
             || text.contains("GLIBC_")
@@ -796,7 +805,7 @@ pub fn should_fallback_on_compile_error(
 
     // 4. Missing out-of-tree or locally-existing file
     if has_missing_file_indicator {
-        for text in &texts {
+        for text in texts {
             for candidate in extract_missing_file_candidates(text) {
                 if path_triggers_fallback(
                     &candidate,
@@ -810,6 +819,32 @@ pub fn should_fallback_on_compile_error(
     }
 
     false
+}
+
+/// Inspects rewritten `stderr` diagnostics to decide whether a non-zero remote
+/// compilation failure warrants transparent local `rustc` fallback.
+pub fn should_fallback_on_compile_error(
+    rewritten_stderr: &[u8],
+    manifest_dir: Option<&Path>,
+    client_cwd: &Path,
+    client_env: &HashMap<String, String>,
+) -> bool {
+    let texts = extract_diagnostic_texts(rewritten_stderr);
+    should_fallback_on_diagnostic_texts(&texts, manifest_dir, client_cwd, client_env)
+}
+
+/// Inspects both rewritten `stdout` and `stderr` diagnostics to decide whether a
+/// non-zero remote compilation failure warrants transparent local fallback.
+pub fn should_fallback_on_compile_error_streams(
+    rewritten_stdout: &[u8],
+    rewritten_stderr: &[u8],
+    manifest_dir: Option<&Path>,
+    client_cwd: &Path,
+    client_env: &HashMap<String, String>,
+) -> bool {
+    let mut texts = extract_diagnostic_texts(rewritten_stdout);
+    texts.extend(extract_diagnostic_texts(rewritten_stderr));
+    should_fallback_on_diagnostic_texts(&texts, manifest_dir, client_cwd, client_env)
 }
 
 #[cfg(test)]
@@ -1632,5 +1667,48 @@ mod tests {
                 observed_remote: None,
             }
         );
+    }
+
+    #[test]
+    fn compile_error_streams_inspects_stdout_and_stderr() {
+        let mdir = Path::new("/ws/crates/my_crate");
+        let empty_env = HashMap::new();
+
+        // 1. Out-of-tree include_str!("../../README.md") in stdout (empty stderr) triggers fallback.
+        let out_of_tree_stdout =
+            b"error: couldn't read ../../README.md: No such file or directory (os error 2)\n";
+        assert!(should_fallback_on_compile_error_streams(
+            out_of_tree_stdout,
+            b"",
+            Some(mdir),
+            mdir,
+            &empty_env,
+        ));
+
+        // 2. Missing env var in stdout is extracted and triggers fallback.
+        let mut client_env = HashMap::new();
+        client_env.insert("MY_DOC_VAR".to_string(), "doc_val".to_string());
+        let env_stdout = b"error: environment variable `MY_DOC_VAR` not defined at compile time\n";
+        assert_eq!(
+            extract_missing_compile_env_keys_streams(env_stdout, b"", &client_env),
+            vec!["MY_DOC_VAR".to_string()]
+        );
+        assert!(should_fallback_on_compile_error_streams(
+            env_stdout,
+            b"",
+            Some(mdir),
+            mdir,
+            &client_env,
+        ));
+
+        // 3. Ordinary Rust type error in stdout does NOT trigger fallback.
+        let type_err_stdout = b"error[E0308]: mismatched types\n  --> src/lib.rs:3:5\n";
+        assert!(!should_fallback_on_compile_error_streams(
+            type_err_stdout,
+            b"",
+            Some(mdir),
+            mdir,
+            &client_env,
+        ));
     }
 }
