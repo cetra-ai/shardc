@@ -2150,6 +2150,33 @@ pub mod darwin {
         Ok(version.to_string())
     }
 
+    /// Parses `rustc --print deployment-target --target <triple>` stdout for a
+    /// valid `MACOSX_DEPLOYMENT_TARGET=<ver>` line (major >= `MIN_DARWIN_DEPLOYMENT_MAJOR`).
+    pub fn parse_rustc_deployment_target_output(stdout: &str) -> Option<String> {
+        for line in stdout.lines() {
+            let trimmed = line.trim();
+            if let Some(raw_ver) = trimmed.strip_prefix("MACOSX_DEPLOYMENT_TARGET=") {
+                let ver = raw_ver.trim();
+                if validate_darwin_dotted_version(
+                    "min_macos_version",
+                    ver,
+                    MIN_DARWIN_DEPLOYMENT_MAJOR,
+                )
+                .is_ok()
+                {
+                    return Some(ver.to_string());
+                }
+            }
+        }
+        None
+    }
+
+    /// Returns the fallback default minimum macOS deployment target version when
+    /// `rustc --print deployment-target` cannot be probed.
+    pub fn default_min_macos_version_for_target(_target_triple: &str) -> &'static str {
+        "11.0"
+    }
+
     fn walk_json_for_reexports(
         val: &serde_json::Value,
         in_reexport_section: bool,
@@ -3760,6 +3787,27 @@ pub mod darwin {
     }
 
     #[cfg(target_os = "macos")]
+    fn probe_rustc_default_deployment_target(target_triple: &str) -> Option<String> {
+        let rustc_bin = std::env::var_os("RUSTC")
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| std::ffi::OsString::from("rustc"));
+        let output = Command::new(&rustc_bin)
+            .args(["--print", "deployment-target", "--target", target_triple])
+            .stdin(Stdio::null())
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
+            .env_remove("SHARDC_AUTH_TOKEN")
+            .env_remove("MACOSX_DEPLOYMENT_TARGET")
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let stdout = std::str::from_utf8(&output.stdout).ok()?;
+        parse_rustc_deployment_target_output(stdout)
+    }
+
+    #[cfg(target_os = "macos")]
     pub(super) fn build_macos_host_base_sysroot_with_data(
         target_triple: &str,
     ) -> anyhow::Result<BaseSysrootCacheData> {
@@ -3778,15 +3826,8 @@ pub mod darwin {
             Err(_) => run_probe_stdout("xcrun", &["--sdk", "macosx", "--show-sdk-version"])?,
         };
 
-        let min_macos_version = match run_probe_stdout("sw_vers", &["-productVersion"]) {
-            Ok(ver) => ver
-                .split('.')
-                .next()
-                .filter(|m| !m.is_empty() && m.bytes().all(|b| b.is_ascii_digit()))
-                .map(|m| format!("{m}.0"))
-                .unwrap_or_else(|| sdk_version.clone()),
-            Err(_) => sdk_version.clone(),
-        };
+        let min_macos_version = probe_rustc_default_deployment_target(target_triple)
+            .unwrap_or_else(|| default_min_macos_version_for_target(target_triple).to_string());
 
         build_darwin_base_sysroot_from_sdk_dir(
             &sdk_dir,
@@ -5706,5 +5747,52 @@ exports:
         // JSON v5 .tbd is returned verbatim.
         let json_v5 = b"{\"tapi_tbd_version\":5,\"main_library\":{\"target_info\":[{\"target\":\"arm64-macos\"}]}}";
         assert_eq!(darwin::sanitize_tbd_v4_targets(json_v5.to_vec()), json_v5);
+    }
+
+    #[test]
+    fn parse_rustc_deployment_target_output_parses_valid_and_rejects_malformed() {
+        assert_eq!(
+            darwin::parse_rustc_deployment_target_output("MACOSX_DEPLOYMENT_TARGET=11.0\n"),
+            Some("11.0".to_string())
+        );
+        assert_eq!(
+            darwin::parse_rustc_deployment_target_output("MACOSX_DEPLOYMENT_TARGET=13.5\n"),
+            Some("13.5".to_string())
+        );
+        assert_eq!(
+            darwin::parse_rustc_deployment_target_output("MACOSX_DEPLOYMENT_TARGET=14.2.1\n"),
+            Some("14.2.1".to_string())
+        );
+        assert_eq!(
+            darwin::parse_rustc_deployment_target_output(
+                "deployment_target:\n  MACOSX_DEPLOYMENT_TARGET= 12.4 \nother=ignored\n"
+            ),
+            Some("12.4".to_string())
+        );
+
+        for invalid in [
+            "",
+            "unrelated=11.0\n",
+            "MACOSX_DEPLOYMENT_TARGET=abc\n",
+            "MACOSX_DEPLOYMENT_TARGET=11..0\n",
+            "MACOSX_DEPLOYMENT_TARGET=.11\n",
+            "MACOSX_DEPLOYMENT_TARGET=011.0\n",
+            "MACOSX_DEPLOYMENT_TARGET=10.12\n",
+            "MACOSX_DEPLOYMENT_TARGET=11.0.0.1\n",
+        ] {
+            assert_eq!(
+                darwin::parse_rustc_deployment_target_output(invalid),
+                None,
+                "expected None for {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_min_macos_version_for_target_returns_11_0_for_arm64_darwin() {
+        assert_eq!(
+            darwin::default_min_macos_version_for_target("aarch64-apple-darwin"),
+            "11.0"
+        );
     }
 }

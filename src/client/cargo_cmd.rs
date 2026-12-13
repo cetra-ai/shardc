@@ -1002,8 +1002,11 @@ async fn collect_git_metadata(cwd: &Path, fallback_repo: &str) -> (String, Strin
     (repo, branch, commit_sha)
 }
 
-fn is_cargo_clippy_fix_invocation(cargo_args: &[String]) -> bool {
+fn is_cargo_fix_or_clippy_fix_invocation(cargo_args: &[String]) -> bool {
     let parsed = parse_cargo_command(cargo_args);
+    if parsed.subcommand == Some("fix") {
+        return true;
+    }
     if parsed.subcommand != Some("clippy") {
         return false;
     }
@@ -1013,6 +1016,38 @@ fn is_cargo_clippy_fix_invocation(cargo_args: &[String]) -> bool {
         .flatten()
         .take_while(|arg| arg.as_str() != "--")
         .any(|arg| arg == "--fix")
+}
+
+fn resolve_explicit_cargo_target_dir_with_env(
+    cargo_args: &[String],
+    cwd: &Path,
+    env_target_dir: Option<&OsStr>,
+    env_build_target_dir: Option<&OsStr>,
+) -> Option<PathBuf> {
+    if let Some(cli_target_dir) = extract_cargo_target_dir(cargo_args) {
+        Some(lexical_normalize(&cwd.join(cli_target_dir)))
+    } else if let Some(cfg_td) =
+        extract_cargo_config_string(cargo_args, cargo_args.len(), "build", "target-dir")
+    {
+        Some(lexical_normalize(&cwd.join(Path::new(&cfg_td))))
+    } else if let Some(td) = env_target_dir.filter(|s| !s.is_empty()) {
+        Some(lexical_normalize(&cwd.join(Path::new(td))))
+    } else {
+        env_build_target_dir
+            .filter(|s| !s.is_empty())
+            .map(|td| lexical_normalize(&cwd.join(Path::new(td))))
+    }
+}
+
+fn resolve_explicit_cargo_target_dir(cargo_args: &[String], cwd: &Path) -> Option<PathBuf> {
+    let env_target_dir = std::env::var_os("CARGO_TARGET_DIR");
+    let env_build_target_dir = std::env::var_os("CARGO_BUILD_TARGET_DIR");
+    resolve_explicit_cargo_target_dir_with_env(
+        cargo_args,
+        cwd,
+        env_target_dir.as_deref(),
+        env_build_target_dir.as_deref(),
+    )
 }
 
 fn should_install_rustdoc_wrapper(
@@ -1069,7 +1104,8 @@ pub async fn run_cargo(
     let raw_exe = std::env::current_exe().context("failed to locate current executable")?;
     let exe = std::fs::canonicalize(&raw_exe).unwrap_or(raw_exe);
     cmd.env("RUSTC_WRAPPER", &exe);
-    if is_cargo_clippy_fix_invocation(cargo_args) {
+    let is_fix_mode = is_cargo_fix_or_clippy_fix_invocation(cargo_args);
+    if is_fix_mode {
         cmd.env("SHARDC_REMOTE_CLIPPY", "0");
     }
     if std::env::var_os("CARGO_INCREMENTAL").is_none()
@@ -1084,34 +1120,32 @@ pub async fn run_cargo(
         cmd.env("ZERO_AR_DATE", "1");
     }
 
-    let bwob_enabled = config.resolved_bwob(true);
+    let bwob_configured = config.resolved_bwob(true);
+    let bwob_enabled = bwob_configured && !is_fix_mode;
     cmd.env("SHARDC_BWOB", if bwob_enabled { "1" } else { "0" });
 
     let mut effective_bwob_target_dir: Option<PathBuf> = None;
     let mut hydration_run_id: Option<String> = None;
+
+    if is_fix_mode
+        && bwob_configured
+        && !is_non_project_cargo_invocation(cargo_args)
+        && let Some(explicit_td) = resolve_explicit_cargo_target_dir(cargo_args, cwd)
+        && explicit_td.exists()
+    {
+        let code = crate::client::hydrate::run_hydrate_quiet(config, &explicit_td).await?;
+        if code != 0 {
+            return Ok(code);
+        }
+    }
 
     if bwob_enabled && !is_non_project_cargo_invocation(cargo_args) {
         let run_id = uuid::Uuid::new_v4().to_string();
         cmd.env(HYDRATION_RUN_ID_ENV, &run_id);
         hydration_run_id = Some(run_id);
 
-        if let Some(cli_target_dir) = extract_cargo_target_dir(cargo_args) {
-            effective_bwob_target_dir = Some(lexical_normalize(&cwd.join(cli_target_dir)));
-        } else if let Some(cfg_td) =
-            extract_cargo_config_string(cargo_args, cargo_args.len(), "build", "target-dir")
-        {
-            effective_bwob_target_dir = Some(lexical_normalize(&cwd.join(Path::new(&cfg_td))));
-        } else if let Some(env_target_dir) =
-            std::env::var_os("CARGO_TARGET_DIR").filter(|s| !s.is_empty())
-        {
-            effective_bwob_target_dir =
-                Some(lexical_normalize(&cwd.join(Path::new(&env_target_dir))));
-        } else if let Some(env_build_target_dir) =
-            std::env::var_os("CARGO_BUILD_TARGET_DIR").filter(|s| !s.is_empty())
-        {
-            effective_bwob_target_dir = Some(lexical_normalize(
-                &cwd.join(Path::new(&env_build_target_dir)),
-            ));
+        if let Some(explicit_td) = resolve_explicit_cargo_target_dir(cargo_args, cwd) {
+            effective_bwob_target_dir = Some(explicit_td);
         } else if !cargo_args_specify_target_dir(cargo_args)
             && let Some(bwob_target_dir) = resolve_cargo_bwob_target_dir(
                 cwd,
@@ -2680,11 +2714,20 @@ mod tests {
     }
 
     #[test]
-    fn is_cargo_clippy_fix_invocation_checks_before_dashdash() {
-        assert!(is_cargo_clippy_fix_invocation(&vec_args(&[
+    fn is_cargo_fix_or_clippy_fix_invocation_matches_fix_and_clippy_fix_and_ignores_after_double_dash() {
+        assert!(is_cargo_fix_or_clippy_fix_invocation(&vec_args(&["fix"])));
+        assert!(is_cargo_fix_or_clippy_fix_invocation(&vec_args(&[
+            "fix",
+            "--allow-dirty"
+        ])));
+        assert!(is_cargo_fix_or_clippy_fix_invocation(&vec_args(&[
+            "+nightly",
+            "fix"
+        ])));
+        assert!(is_cargo_fix_or_clippy_fix_invocation(&vec_args(&[
             "clippy", "--fix"
         ])));
-        assert!(is_cargo_clippy_fix_invocation(&vec_args(&[
+        assert!(is_cargo_fix_or_clippy_fix_invocation(&vec_args(&[
             "clippy",
             "--all-targets",
             "--fix",
@@ -2692,19 +2735,95 @@ mod tests {
             "-D",
             "warnings",
         ])));
-        assert!(is_cargo_clippy_fix_invocation(&vec_args(&[
+        assert!(is_cargo_fix_or_clippy_fix_invocation(&vec_args(&[
             "+nightly",
             "--locked",
             "clippy",
             "--fix",
         ])));
-        assert!(!is_cargo_clippy_fix_invocation(&vec_args(&[
+        assert!(!is_cargo_fix_or_clippy_fix_invocation(&vec_args(&[
             "clippy", "--", "--fix"
         ])));
-        assert!(!is_cargo_clippy_fix_invocation(&vec_args(&[
+        assert!(!is_cargo_fix_or_clippy_fix_invocation(&vec_args(&[
+            "clippy",
+            "--all-targets"
+        ])));
+        assert!(!is_cargo_fix_or_clippy_fix_invocation(&vec_args(&[
             "build", "--fix"
         ])));
-        assert!(!is_cargo_clippy_fix_invocation(&vec_args(&["clippy"])));
+        assert!(!is_cargo_fix_or_clippy_fix_invocation(&vec_args(&[
+            "build"
+        ])));
+        assert!(!is_cargo_fix_or_clippy_fix_invocation(&vec_args(&[
+            "clippy"
+        ])));
+    }
+
+    #[test]
+    fn resolve_explicit_cargo_target_dir_precedence() {
+        let cwd = Path::new("/ws/project");
+        let empty = OsStr::new("");
+
+        // 1. CLI --target-dir wins over config and env
+        assert_eq!(
+            resolve_explicit_cargo_target_dir_with_env(
+                &vec_args(&[
+                    "fix",
+                    "--config",
+                    "build.target-dir=\"cfg_td\"",
+                    "--target-dir",
+                    "../cli_td",
+                ]),
+                cwd,
+                Some(OsStr::new("env_td")),
+                Some(OsStr::new("build_env_td")),
+            ),
+            Some(PathBuf::from("/ws/cli_td"))
+        );
+
+        // 2. --config build.target-dir wins over env
+        assert_eq!(
+            resolve_explicit_cargo_target_dir_with_env(
+                &vec_args(&["fix", "--config", "build.target-dir=\"./cfg_td\""]),
+                cwd,
+                Some(OsStr::new("env_td")),
+                Some(OsStr::new("build_env_td")),
+            ),
+            Some(PathBuf::from("/ws/project/cfg_td"))
+        );
+
+        // 3. CARGO_TARGET_DIR wins over CARGO_BUILD_TARGET_DIR
+        assert_eq!(
+            resolve_explicit_cargo_target_dir_with_env(
+                &vec_args(&["fix"]),
+                cwd,
+                Some(OsStr::new("env_td")),
+                Some(OsStr::new("build_env_td")),
+            ),
+            Some(PathBuf::from("/ws/project/env_td"))
+        );
+
+        // 4. CARGO_BUILD_TARGET_DIR used when CARGO_TARGET_DIR is absent or empty
+        assert_eq!(
+            resolve_explicit_cargo_target_dir_with_env(
+                &vec_args(&["fix"]),
+                cwd,
+                Some(empty),
+                Some(OsStr::new("../build_env_td")),
+            ),
+            Some(PathBuf::from("/ws/build_env_td"))
+        );
+
+        // 5. None when all sources are absent or empty
+        assert_eq!(
+            resolve_explicit_cargo_target_dir_with_env(
+                &vec_args(&["fix"]),
+                cwd,
+                None,
+                Some(empty),
+            ),
+            None
+        );
     }
 
     #[test]

@@ -992,9 +992,8 @@ pub fn parse_local_invocation_inputs(
     }
 
     let is_linking = match kind {
-        LocalInvocationKind::ClippyDriver => false,
         LocalInvocationKind::Rustdoc => has_test_flag,
-        LocalInvocationKind::Rustc => {
+        LocalInvocationKind::Rustc | LocalInvocationKind::ClippyDriver => {
             if !emit_kinds.is_empty() && !emit_kinds.iter().any(|e| e == "link") {
                 false
             } else {
@@ -3550,6 +3549,24 @@ pub async fn run_hydrate(
         return Ok(0);
     }
 
+    run_hydrate_inner(config, target_root, false).await
+}
+
+/// Hydrates all `MRSTUB01` stubs under `target_dir` without writing status lines to stdout
+/// (eviction errors still go to stderr). Returns `Ok(0)` if `target_dir` does not exist or
+/// hydration succeeds, `Ok(1)` if any stub was evicted from CAS.
+pub async fn run_hydrate_quiet(config: &Config, target_dir: &Path) -> anyhow::Result<i32> {
+    if !target_dir.exists() {
+        return Ok(0);
+    }
+    run_hydrate_inner(config, target_dir.to_path_buf(), true).await
+}
+
+async fn run_hydrate_inner(
+    config: &Config,
+    target_root: PathBuf,
+    quiet: bool,
+) -> anyhow::Result<i32> {
     let dag_store = DagStore::new(config.client_dag_dir());
     let daemon = connect_running_daemon(config).await;
 
@@ -3604,10 +3621,12 @@ pub async fn run_hydrate(
 
     let targets = discover_stubs_recursively(target_root.clone()).await;
     if targets.is_empty() && pre_count == 0 && rebuilt_count == 0 {
-        println!(
-            "shardc hydrate: 0 stubs found under {}",
-            target_root.display()
-        );
+        if !quiet {
+            println!(
+                "shardc hydrate: 0 stubs found under {}",
+                target_root.display()
+            );
+        }
         return Ok(0);
     }
 
@@ -3616,18 +3635,20 @@ pub async fn run_hydrate(
             hydrated_count,
             hydrated_bytes,
         } => {
-            let total_count = pre_count + hydrated_count;
-            let total_bytes = pre_bytes + hydrated_bytes;
-            if rebuilt_count > 0 {
-                println!(
-                    "shardc hydrate: hydrated {total_count} stub(s) ({total_bytes} bytes), rebuilt {rebuilt_count} shadow-tainted crate(s) under {}",
-                    target_root.display()
-                );
-            } else {
-                println!(
-                    "shardc hydrate: hydrated {total_count} stub(s) ({total_bytes} bytes) under {}",
-                    target_root.display()
-                );
+            if !quiet {
+                let total_count = pre_count + hydrated_count;
+                let total_bytes = pre_bytes + hydrated_bytes;
+                if rebuilt_count > 0 {
+                    println!(
+                        "shardc hydrate: hydrated {total_count} stub(s) ({total_bytes} bytes), rebuilt {rebuilt_count} shadow-tainted crate(s) under {}",
+                        target_root.display()
+                    );
+                } else {
+                    println!(
+                        "shardc hydrate: hydrated {total_count} stub(s) ({total_bytes} bytes) under {}",
+                        target_root.display()
+                    );
+                }
             }
             Ok(0)
         }
@@ -3774,8 +3795,8 @@ mod tests {
         );
         assert_eq!(rsp_parsed.search_dirs, vec![cwd.join("target/deps")]);
 
-        // 4. clippy-driver shifted rustc prefix skipped cleanly, is_linking = false
-        let clippy_parsed = parse_local_invocation_inputs(
+        // 4. clippy-driver shifted rustc prefix skipped cleanly; linking obeys rustc rules
+        let clippy_metadata = parse_local_invocation_inputs(
             LocalInvocationKind::ClippyDriver,
             &vec_args(&[
                 "/usr/local/bin/rustc",
@@ -3783,6 +3804,7 @@ mod tests {
                 "foo",
                 "--crate-type",
                 "bin",
+                "--emit=dep-info,metadata",
                 "--extern",
                 "a=target/deps/liba.rlib",
                 "-L",
@@ -3791,13 +3813,68 @@ mod tests {
             ]),
             cwd,
         );
-        assert!(!clippy_parsed.is_linking);
-        assert!(!clippy_parsed.has_untracked_externs);
+        assert!(!clippy_metadata.is_linking);
+        assert!(!clippy_metadata.has_untracked_externs);
         assert_eq!(
-            clippy_parsed.direct_externs,
+            clippy_metadata.direct_externs,
             vec![cwd.join("target/deps/liba.rlib")]
         );
-        assert_eq!(clippy_parsed.search_dirs, vec![cwd.join("target/deps")]);
+        assert_eq!(clippy_metadata.search_dirs, vec![cwd.join("target/deps")]);
+
+        let clippy_bin_no_emit = parse_local_invocation_inputs(
+            LocalInvocationKind::ClippyDriver,
+            &vec_args(&[
+                "/usr/local/bin/rustc",
+                "--crate-name",
+                "build_script_build",
+                "--crate-type",
+                "bin",
+                "--extern",
+                "a=target/deps/liba.rlib",
+                "-L",
+                "target/deps",
+                "build.rs",
+            ]),
+            cwd,
+        );
+        assert!(clippy_bin_no_emit.is_linking);
+        assert_eq!(
+            clippy_bin_no_emit.direct_externs,
+            vec![cwd.join("target/deps/liba.rlib")]
+        );
+
+        let clippy_bin_emit_link = parse_local_invocation_inputs(
+            LocalInvocationKind::ClippyDriver,
+            &vec_args(&[
+                "/usr/local/bin/rustc",
+                "--crate-name",
+                "foo",
+                "--crate-type",
+                "bin",
+                "--emit=dep-info,link",
+                "--extern",
+                "a=target/deps/liba.rlib",
+                "src/main.rs",
+            ]),
+            cwd,
+        );
+        assert!(clippy_bin_emit_link.is_linking);
+
+        let clippy_lib_no_emit = parse_local_invocation_inputs(
+            LocalInvocationKind::ClippyDriver,
+            &vec_args(&[
+                "/usr/local/bin/rustc",
+                "--crate-name",
+                "mylib",
+                "--crate-type",
+                "lib",
+                "--extern",
+                "a=target/deps/liba.rlib",
+                "src/lib.rs",
+            ]),
+            cwd,
+        );
+        assert!(!clippy_lib_no_emit.is_linking);
 
         // 5. rustdoc --test => is_linking = true vs rustdoc => is_linking = false
         let rustdoc_test = parse_local_invocation_inputs(
@@ -4289,6 +4366,23 @@ mod tests {
         assert!(read_stub_file(&outside_stub).unwrap().is_some());
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn run_hydrate_quiet_returns_zero_for_missing_dir_and_empty_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = Config {
+            data_dir: Some(tmp.path().join("data")),
+            ..Default::default()
+        };
+        config.client.daemon_socket = Some(tmp.path().join("missing.sock"));
+
+        let missing = tmp.path().join("does-not-exist");
+        assert_eq!(run_hydrate_quiet(&config, &missing).await.unwrap(), 0);
+
+        let empty = tmp.path().join("empty-target");
+        fs::create_dir_all(&empty).unwrap();
+        assert_eq!(run_hydrate_quiet(&config, &empty).await.unwrap(), 0);
     }
 
     #[test]
