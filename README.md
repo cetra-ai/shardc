@@ -1,12 +1,8 @@
 <div align="center">
 
 <a href="https://shardc.dev">
-  <img src="docs/assets/banner.png" alt="shardc: Distributed Rust compilation, intra-crate LLVM sharding, and thin ./target" width="100%" />
+  <img src="docs/assets/banner.png" alt="shardc: Distributed Rust compilation · Official rustc + LLVM · ~90 MB ./target" width="100%" />
 </a>
-
-<br />
-
-**Distributed Rust compilation, intra-crate LLVM sharding, and ~90 MB `./target` directories for stock `cargo`.**
 
 [![shardc Cloud](https://img.shields.io/badge/Cloud-shardc.dev-f97316?style=flat-square&labelColor=18181b)](https://shardc.dev)
 [![Isolation](https://img.shields.io/badge/Isolation-KVM_microVMs-5ef2c2?style=flat-square&labelColor=18181b)](https://shardc.dev/#how-it-works)
@@ -24,26 +20,26 @@
 
 ## Why Rust engineers switch to `shardc`
 
-- **Up to 10x faster cold & CI builds:** Cache misses fan out across a pool of Linux worker machines instead of pinning your laptop cores or stalling on 4-core CI runners.
-- **Intra-crate LLVM CGU sharding:** When one giant binary or workspace crate bottlenecks your build, `shardc` splits its LLVM codegen units across multiple servers simultaneously and links remotely.
-- **Thin local `./target` (~90 MB):** Build-without-the-Bytes (BwoB) keeps gigabytes of intermediate `.rlib`, `.rmeta`, and `.o` artifacts in BLAKE3 Content-Addressed Storage (CAS) and writes 108-byte valid stubs locally. Run 5+ parallel Claude Code, Codex, or Cursor worktrees without burning 200+ GB of SSD.
+- **Dramatically faster cold & CI builds:** Offload compilation from your laptop and 4-core CI runners onto a shared pool of Linux servers, turning long cold and release builds into fast feedback loops.
+- **Multi-server crate & LLVM CGU sharding:** Independent crates fan out across all workers in parallel, and when a single giant binary or workspace crate bottlenecks your build, `shardc` splits its LLVM codegen units across multiple servers and links remotely.
+- **Thin local `./target` (~90 MB):** Intermediate `.rlib`, `.rmeta`, and `.o` artifacts stay in remote BLAKE3 cache while only 108-byte valid stubs and your final binaries hit disk. Run 5+ parallel Claude Code, Codex, or Cursor worktrees without burning 200+ GB of SSD.
 - **100% identical official `rustc` binaries:** Workers run the exact official `rustc` + LLVM pinned in your `rust-toolchain.toml` across Linux (`x86_64`, `aarch64`) and macOS Apple Silicon (`aarch64-apple-darwin`), including proc-macros and C/C++ `-sys` crates, with zero `Cargo.toml` changes.
-- **Hardware-virtualized KVM microVMs:** Remote compiles execute inside fresh, zero-network KVM/Firecracker microVMs with a dedicated Linux kernel per job, wiped immediately after completion.
+- **Silent fans, idle CPU, all-day battery:** Your laptop stays near idle while remote servers take the heat. Run 5+ parallel coding agents unplugged on MacBook or Linux without screaming fans or thermal throttling.
 - **Zero-risk acceleration:** Offline, network hiccup, or exotic local flag? `shardc` transparently falls back to local `rustc`. Worst case is always your normal local compile speed, never a failed build or broken CI.
 
 ---
 
 ## How `shardc` compares
 
-| Capability | `shardc` | `kache` | `sccache` | `NativeLink` |
+| Capability | `shardc` | `kache` | `sccache` | `actions/cache` |
 |---|---|---|---|---|
-| Drop-in stock `cargo` (zero Bazel rewrite) | **Yes** | Yes | Yes | No (Bazel / Buck2) |
-| Compiles cache misses on remote CPUs | **Up to 512 CPUs** | Local CPU only | Local CPU only | Yes (REAPI) |
-| Intra-crate LLVM CGU sharding | **Multi-server** | Single machine | Single machine | 1 crate / worker |
-| Thin local `./target` (~90 MB BwoB) | **108-byte stubs** | Local reflinks | Full `./target` | Bazel BwoB |
-| Hardware KVM microVM isolation | **Built-in** | Local host | DIY namespaces | DIY |
-| Built-in AI agent MCP server (`shardc mcp`) | **Built-in** | No | No | No |
-| Self-hostable for $0 | **Yes (`FSL-1.1-ALv2`)** | Yes | Yes (`Apache-2.0`) | Yes (`Apache-2.0`) |
+| Compiles misses on remote CPUs | ✅ **Remote (512+ CPUs)** | ❌ Local CPU | ❌ Local CPU | ❌ 4-core runner |
+| Splits giant crates across servers | ✅ **Multi-server CGU** | ❌ Single machine | ❌ Single machine | ❌ Single runner |
+| Thin local `./target` (~90 MB) | ✅ **108-byte stubs** | ⚠️ Local reflinks | ❌ Full `./target` | ❌ Full tar download |
+| Shared cache: Laptop ↔ Worktrees ↔ CI | ✅ **Built-in** | ⚠️ DIY S3 / GCS | ⚠️ DIY S3 / Redis | ❌ CI only (10 GB) |
+| Caches proc-macros & C/C++ deps | ✅ **Automatic** | ✅ Supported | ⚠️ Misses macros | ⚠️ Manual & fragile |
+| Hardware KVM microVM isolation | ✅ **Built-in** | ❌ Local host | ⚠️ DIY namespaces | ⚠️ CI VM only |
+| Self-hostable for $0 | ✅ **FSL-1.1-ALv2** | ✅ Yes | ✅ Apache-2.0 | ❌ GitHub only |
 
 Detailed breakdowns: [shardc vs sccache](https://shardc.dev/vs/sccache) · [shardc vs kache](https://shardc.dev/vs/kache) · [shardc vs NativeLink](https://shardc.dev/vs/nativelink) · [shardc for GitHub Actions](https://shardc.dev/for/github-actions)
 
@@ -53,14 +49,14 @@ Detailed breakdowns: [shardc vs sccache](https://shardc.dev/vs/sccache) · [shar
 
 ### Self-Host on Your Own Servers ($0 forever)
 
-Run the entire distributed build cluster on your own Linux servers, homelab, or Tailscale network. All network connections are outbound to a single Coordinator port (`:9876`), so worker machines and developer laptops need zero inbound firewall ports.
+Run the entire distributed build cluster on your own Linux servers, homelab, or Tailscale network.
 
 **Prerequisites:** Linux (`x86_64` or `aarch64`) hosts with `rustup` installed (plus `protoc` when building `shardc` from source). Client workstations can run Linux or macOS Apple Silicon.
 
 ```bash
-# 1. Build from source (or download a prebuilt binary from Releases)
+# 1. Compile from source on your machines (or download a prebuilt binary from Releases)
 cargo build --release
-# Copy ./target/release/shardc onto $PATH on your Coordinator, Workers, and dev machine
+# Binary is at ./target/release/shardc
 
 # 2. Start the Coordinator on an always-on Linux machine on your LAN / Tailscale
 shardc coordinator --listen 0.0.0.0:9876
@@ -74,11 +70,11 @@ shardc worker \
 shardc status --coordinator http://192.168.1.10:9876
 export SHARDC_COORDINATOR=http://192.168.1.10:9876
 shardc cargo build --release
-```
 
-Useful worker flags:
-- `--max-jobs <N>`: cap concurrent `rustc` jobs on a worker (defaults to CPU core count, coordinated via an epoch-based FIFO jobserver).
-- `--auto-install-toolchains`: automatically install missing `rustup` toolchains in the background when requested by clients.
+# Alternative: use RUSTC_WRAPPER directly (skips automatic cluster -j scaling, C/C++ caching, and rustdoc hydration)
+export RUSTC_WRAPPER=shardc
+cargo build --release
+```
 
 ---
 
@@ -183,7 +179,7 @@ A single `shardc` binary implements all cluster roles. All network connections a
 │  Local Client Daemon (auto-spawned, lockfile-guarded)    │
 │   • Persistent gRPC channel pool (TLS 1.3 + zstd)        │
 │   • BLAKE3 hash, rustc -vV, & target ABI probe caches    │
-│   • Transitive DAG tracker & 108-byte BwoB stub hydrator │
+│   • Transitive DAG tracker & 108-byte stub hydrator      │
 └────────────────────────────┬─────────────────────────────┘
                              │ Outbound gRPC (HTTP/2 + zstd)
                              ▼
@@ -227,7 +223,7 @@ Subcommands:
 - `shardc login`: authenticate with a Coordinator / `shardc Cloud` and write `0600` credentials.
 - `shardc status [--coordinator <URL>]`: prints online workers, speed scores, toolchains, CAS usage, and Action Cache hit rate.
 - `shardc doctor [--json]`: checks coordinator reachability, auth, toolchains, and local setup health.
-- `shardc hydrate [--why]`: hydrates BwoB stubs on demand or explains why a local tool triggered hydration.
+- `shardc hydrate [--why]`: hydrates local artifact stubs on demand or explains why a local tool triggered hydration.
 - `shardc daemon [--socket <PATH>] [--idle-timeout <SECS>]`: starts the local client daemon explicitly (normally auto-spawned on demand with a 600s idle timeout).
 - `shardc mcp [--default-cwd <DIR>] [--default-timeout-secs <SECS>]`: starts the local `stdio` JSON-RPC 2.0 MCP server (`2024-11-05`) for AI coding agents.
 
