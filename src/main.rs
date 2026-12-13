@@ -327,6 +327,7 @@ fn run() -> anyhow::Result<i32> {
                     cas_advertise,
                     tls_ca_cert,
                     auth_token_file,
+                    auth_token_ssm_param,
                     tenant_pool,
                     sandbox_mode,
                     bwrap_path,
@@ -335,6 +336,8 @@ fn run() -> anyhow::Result<i32> {
                     cgroup_root,
                     drain_timeout_secs,
                     imds_spot_monitor,
+                    discovery_cache_file,
+                    warm_discovery_cache,
                 } => {
                     if let Some(c) = coordinator {
                         config.worker.coordinator_url = c;
@@ -372,6 +375,15 @@ fn run() -> anyhow::Result<i32> {
                     if let Some(tf) = auth_token_file {
                         config.worker.auth_token_file = Some(tf);
                         config.worker.auth_token_env = None;
+                    }
+                    if let Some(param) = auth_token_ssm_param {
+                        let trimmed = param.trim().to_string();
+                        if trimmed.is_empty() {
+                            config.worker.auth_token_ssm_param = None;
+                        } else {
+                            config.worker.auth_token_ssm_param = Some(trimmed);
+                            config.worker.auth_token_env = None;
+                        }
                     }
                     if let Some(pool) = tenant_pool {
                         let trimmed = pool.trim().to_string();
@@ -421,10 +433,55 @@ fn run() -> anyhow::Result<i32> {
                     if imds_spot_monitor {
                         config.worker.imds_spot_monitor = true;
                     }
+                    if let Some(path) = discovery_cache_file {
+                        config.worker.discovery_cache_file = if path.as_os_str().is_empty() {
+                            None
+                        } else {
+                            Some(path)
+                        };
+                    }
+                    if warm_discovery_cache {
+                        let cache_path = config.worker_discovery_cache_path();
+                        let res = shardc::worker::discovery_cache::discover_worker_capabilities_cached(
+                            Some(&cache_path),
+                            config.worker.clang_path.as_deref(),
+                            config.worker.dsymutil_path.as_deref(),
+                            config.worker.llvm_ar_path.as_deref(),
+                            true,
+                            true,
+                        )?;
+                        let clang_ver = res
+                            .clang
+                            .as_ref()
+                            .map(|c| c.info.clang_version.as_str())
+                            .unwrap_or("none");
+                        let dsymutil_str = res
+                            .dsymutil_bin
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| "none".to_string());
+                        let llvm_ar_str = res
+                            .llvm_ar_bin
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| "none".to_string());
+                        println!(
+                            "Wrote worker discovery cache to {}: {} toolchains, clang={clang_ver}, dsymutil={dsymutil_str}, llvm-ar={llvm_ar_str}",
+                            cache_path.display(),
+                            res.toolchains.len(),
+                        );
+                        return Ok(0);
+                    }
                     shardc::direct_fetch::validate_worker_direct_cas_config(
                         &config.worker.cas_listen,
                         &config.worker.cas_advertise,
                     )?;
+                    anyhow::ensure!(
+                        !(config.worker.auth_token_ssm_param.is_some()
+                            && (config.worker.auth_token_file.is_some()
+                                || config.worker.auth_token_env.is_some())),
+                        "worker --auth-token-ssm-param cannot be combined with --auth-token-file or SHARDC_AUTH_TOKEN"
+                    );
                     rt.block_on(run_worker(&config))?;
                     Ok(0)
                 }

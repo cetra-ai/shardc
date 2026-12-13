@@ -44,7 +44,7 @@ use crate::s3_cas::MAX_PRESIGNED_RPC_ITEMS;
 use crate::transport::{CoordinatorChannel, CoordinatorClientTransport};
 use crate::tree_bundle::MAX_TREE_BUNDLE_EXTRACT_BYTES;
 use crate::worker::bwrap::{WorkerSandboxMode, probe_bwrap_sandbox_with_seccomp};
-use crate::worker::clang::{DiscoveredClang, discover_clang, run_direct_clang_compile};
+use crate::worker::clang::{DiscoveredClang, run_direct_clang_compile};
 use crate::worker::codegen_plugin::{
     AssembleIpcBarrier, BarrierDecision, IMPORTED_MANIFEST_FILENAME, ShardManifestModule,
     cached_plugin_path, ensure_plugin_built, ensure_plugin_built_async, failed_marker_path,
@@ -59,7 +59,7 @@ use crate::worker::executor::{
 use crate::worker::imds::{DEFAULT_IMDS_BASE_URL, DEFAULT_IMDS_POLL_INTERVAL};
 use crate::worker::sandbox::SandboxManager;
 use crate::worker::toolchain::{
-    DiscoveredToolchain, detect_glibc_version, discover_toolchains, install_toolchain_blocking,
+    DiscoveredToolchain, detect_glibc_version, install_toolchain_blocking,
     merge_toolchain_into, probe_native_linker_available, try_install_rustc_dev_component,
     uninstall_toolchain_blocking, validate_install_toolchain_request,
 };
@@ -2663,7 +2663,24 @@ async fn run_worker_inner(
         &config.worker.cas_listen,
         &config.worker.cas_advertise,
     )?;
-    let transport = CoordinatorClientTransport::from_worker_config(&config.worker)?;
+    anyhow::ensure!(
+        !(config.worker.auth_token_ssm_param.is_some()
+            && (config.worker.auth_token_file.is_some()
+                || config.worker.auth_token_env.is_some())),
+        "worker.auth_token_ssm_param cannot be combined with worker.auth_token_file or SHARDC_AUTH_TOKEN"
+    );
+    let transport = if let Some(ref ssm_param) = config.worker.auth_token_ssm_param {
+        let fetched = crate::worker::imds::fetch_ssm_parameter_via_imds(ssm_param).await?;
+        tracing::info!(
+            ssm_param = %ssm_param,
+            "loaded worker bearer token from AWS SSM Parameter Store via IMDSv2"
+        );
+        let mut worker_cfg = config.worker.clone();
+        worker_cfg.auth_token_env = Some(fetched);
+        CoordinatorClientTransport::from_worker_config(&worker_cfg)?
+    } else {
+        CoordinatorClientTransport::from_worker_config(&config.worker)?
+    };
     let (endpoint, auth_interceptor) = transport.build_endpoint(
         &config.worker.coordinator_url,
         Duration::from_secs(5),
@@ -2759,7 +2776,42 @@ async fn run_worker_inner(
     };
     let allow_sysroot_lld = driver_bin.is_some();
 
-    let mut discovered = discover_toolchains();
+    use anyhow::Context as _;
+    let discovery_cache_path = config.worker_discovery_cache_path();
+    let discovery_cache_path_bg = discovery_cache_path.clone();
+    let clang_path_cfg = config.worker.clang_path.clone();
+    let dsymutil_path_cfg = config.worker.dsymutil_path.clone();
+    let llvm_ar_path_cfg = config.worker.llvm_ar_path.clone();
+    let discovery_start = Instant::now();
+    let (discovery_res, glibc_res, native_link_res) = tokio::join!(
+        tokio::task::spawn_blocking(move || {
+            crate::worker::discovery_cache::discover_worker_capabilities_cached(
+                Some(&discovery_cache_path_bg),
+                clang_path_cfg.as_deref(),
+                dsymutil_path_cfg.as_deref(),
+                llvm_ar_path_cfg.as_deref(),
+                false,
+                false,
+            )
+        }),
+        tokio::task::spawn_blocking(detect_glibc_version),
+        tokio::task::spawn_blocking(probe_native_linker_available),
+    );
+    let discovery = discovery_res.context("worker capability discovery task panicked")??;
+    let glibc_version = glibc_res.context("glibc detection task panicked")?;
+    let supports_native_linking =
+        native_link_res.context("native linker probe task panicked")?;
+    let discovery_elapsed_ms = discovery_start.elapsed().as_millis() as u64;
+    tracing::info!(
+        cache_hit = discovery.cache_hit,
+        cache_miss_reason = discovery.cache_miss_reason.as_deref(),
+        elapsed_ms = discovery_elapsed_ms,
+        toolchains = discovery.toolchains.len(),
+        cache_path = %discovery_cache_path.display(),
+        "worker capability discovery finished"
+    );
+
+    let mut discovered = discovery.toolchains;
     if discovered.is_empty() {
         tracing::warn!("no rustc toolchains discovered on worker");
     }
@@ -2787,14 +2839,7 @@ async fn run_worker_inner(
     )));
     let toolchains = Arc::new(RwLock::new(discovered));
     let toolchain_gen = Arc::new(AtomicU64::new(0));
-    let glibc_version = detect_glibc_version();
-    let supports_native_linking = probe_native_linker_available();
-    let clang_path_cfg = config.worker.clang_path.clone();
-    let discovered_clang = Arc::new(
-        tokio::task::spawn_blocking(move || discover_clang(clang_path_cfg.as_deref()))
-            .await
-            .unwrap_or(None),
-    );
+    let discovered_clang = Arc::new(discovery.clang);
     if let Some(ref clang) = *discovered_clang {
         tracing::info!(
             clang_bin = %clang.clang_bin.display(),
@@ -2807,24 +2852,14 @@ async fn run_worker_inner(
         tracing::debug!("no LLVM 19+ clang toolchain discovered; remote C execution disabled");
     }
 
-    let dsymutil_path_cfg = config.worker.dsymutil_path.clone();
-    let dsymutil_bin = tokio::task::spawn_blocking(move || {
-        crate::worker::toolchain::discover_darwin_dsymutil(dsymutil_path_cfg.as_deref())
-    })
-    .await
-    .unwrap_or(None);
+    let dsymutil_bin = discovery.dsymutil_bin;
     if let Some(ref bin) = dsymutil_bin {
         tracing::info!(dsymutil_bin = %bin.display(), "discovered darwin dsymutil");
     } else {
         tracing::debug!("no darwin dsymutil discovered; Darwin packed debuginfo links will fall back");
     }
 
-    let llvm_ar_path_cfg = config.worker.llvm_ar_path.clone();
-    let llvm_ar_bin = tokio::task::spawn_blocking(move || {
-        crate::worker::toolchain::discover_darwin_llvm_ar(llvm_ar_path_cfg.as_deref())
-    })
-    .await
-    .unwrap_or(None);
+    let llvm_ar_bin = discovery.llvm_ar_bin;
     if let Some(ref bin) = llvm_ar_bin {
         tracing::info!(llvm_ar_bin = %bin.display(), "discovered darwin llvm-ar");
     } else {
@@ -8303,6 +8338,8 @@ async fn download_blob_into_cas(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::worker::clang::discover_clang;
+    use crate::worker::toolchain::discover_toolchains;
     use tonic::transport::Endpoint;
 
     #[test]

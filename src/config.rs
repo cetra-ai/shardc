@@ -323,6 +323,7 @@ pub struct WorkerConfig {
     pub cas_advertise: Option<String>,
     pub tls_ca_cert: Option<PathBuf>,
     pub auth_token_file: Option<PathBuf>,
+    pub auth_token_ssm_param: Option<String>,
     #[serde(skip)]
     pub auth_token_env: Option<crate::transport::AuthTokenSecret>,
     pub allow_insecure_http_token: bool,
@@ -345,6 +346,7 @@ pub struct WorkerConfig {
     pub bitcode_job_pids: u32,
     pub cgroup_cpu_mode: String,
     pub cgroup_root: Option<PathBuf>,
+    pub discovery_cache_file: Option<PathBuf>,
     pub drain_timeout_secs: u64,
     pub imds_spot_monitor: bool,
 }
@@ -366,6 +368,7 @@ impl Default for WorkerConfig {
             cas_advertise: None,
             tls_ca_cert: None,
             auth_token_file: None,
+            auth_token_ssm_param: None,
             auth_token_env: None,
             allow_insecure_http_token: false,
             tenant_pool: String::new(),
@@ -387,6 +390,7 @@ impl Default for WorkerConfig {
             bitcode_job_pids: DEFAULT_BITCODE_JOB_PIDS,
             cgroup_cpu_mode: CGROUP_CPU_MODE_AUTO.to_string(),
             cgroup_root: None,
+            discovery_cache_file: None,
             drain_timeout_secs: DEFAULT_WORKER_DRAIN_TIMEOUT_SECS,
             imds_spot_monitor: false,
         }
@@ -922,6 +926,13 @@ impl Config {
                 Some(PathBuf::from(val))
             };
         }
+        if let Some(val) = env("SHARDC_WORKER_DISCOVERY_CACHE_FILE") {
+            config.worker.discovery_cache_file = if val.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(val))
+            };
+        }
         if let Some(val) = env("SHARDC_TLS_CA_CERT").filter(|s| !s.is_empty()) {
             let path = PathBuf::from(val);
             config.client.tls_ca_cert = Some(path.clone());
@@ -943,6 +954,14 @@ impl Config {
         }
         if let Some(val) = env("SHARDC_WORKER_AUTH_TOKEN_FILE").filter(|s| !s.is_empty()) {
             config.worker.auth_token_file = Some(PathBuf::from(val));
+        }
+        if let Some(val) = env("SHARDC_WORKER_AUTH_TOKEN_SSM_PARAM") {
+            let trimmed = val.trim();
+            config.worker.auth_token_ssm_param = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
         }
         if let Some(val) = env("SHARDC_AUTH_TOKEN").filter(|s| !s.is_empty()) {
             let secret = crate::transport::AuthTokenSecret::new(val)?;
@@ -1017,6 +1036,27 @@ impl Config {
         {
             config.worker.cgroup_root = None;
         }
+        if config
+            .worker
+            .discovery_cache_file
+            .as_ref()
+            .is_some_and(|p| p.as_os_str().is_empty())
+        {
+            config.worker.discovery_cache_file = None;
+        }
+        config.worker.auth_token_ssm_param = config
+            .worker
+            .auth_token_ssm_param
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        anyhow::ensure!(
+            !(config.worker.auth_token_ssm_param.is_some()
+                && (config.worker.auth_token_file.is_some()
+                    || config.worker.auth_token_env.is_some())),
+            "worker.auth_token_ssm_param cannot be combined with worker.auth_token_file or SHARDC_AUTH_TOKEN"
+        );
 
         anyhow::ensure!(
             !(config.coordinator.multi_tenant && config.coordinator.auth_token_file.is_some()),
@@ -1261,6 +1301,13 @@ impl Config {
             .work_dir
             .clone()
             .unwrap_or_else(|| self.resolved_data_dir().join("worker").join("work"))
+    }
+
+    pub fn worker_discovery_cache_path(&self) -> PathBuf {
+        self.worker
+            .discovery_cache_file
+            .clone()
+            .unwrap_or_else(|| self.resolved_data_dir().join("worker").join("discovery-cache.json"))
     }
 
     pub fn client_dag_dir(&self) -> PathBuf {
@@ -4546,6 +4593,125 @@ async_c_cache_puts = false
         assert!(
             err.to_string().contains("SHARDC_REMOTE_CLIPPY"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn config_loads_worker_discovery_cache_file_from_toml_and_env() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert!(default_cfg.worker.discovery_cache_file.is_none());
+        let expected_default = default_cfg
+            .resolved_data_dir()
+            .join("worker")
+            .join("discovery-cache.json");
+        assert_eq!(default_cfg.worker_discovery_cache_path(), expected_default);
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("discovery_cache.toml");
+        std::fs::write(
+            &cfg_path,
+            "[worker]\ndiscovery_cache_file = \"/opt/rustup/.shardc-discovery-cache.json\"\n",
+        )
+        .unwrap();
+        let toml_cfg = Config::load_with_env(Some(&cfg_path), &|_| None).unwrap();
+        assert_eq!(
+            toml_cfg.worker.discovery_cache_file.as_deref(),
+            Some(Path::new("/opt/rustup/.shardc-discovery-cache.json"))
+        );
+        assert_eq!(
+            toml_cfg.worker_discovery_cache_path(),
+            Path::new("/opt/rustup/.shardc-discovery-cache.json")
+        );
+
+        let empty_toml = dir.path().join("empty_discovery_cache.toml");
+        std::fs::write(&empty_toml, "[worker]\ndiscovery_cache_file = \"\"\n").unwrap();
+        let empty_cfg = Config::load_with_env(Some(&empty_toml), &|_| None).unwrap();
+        assert!(empty_cfg.worker.discovery_cache_file.is_none());
+
+        // Empty SHARDC_WORKER_DISCOVERY_CACHE_FILE clears TOML value -> None.
+        let cleared_cfg = Config::load_with_env(Some(&cfg_path), &|k| {
+            (k == "SHARDC_WORKER_DISCOVERY_CACHE_FILE").then(|| "".to_string())
+        })
+        .unwrap();
+        assert!(cleared_cfg.worker.discovery_cache_file.is_none());
+
+        let env_cfg = Config::load_with_env(Some(&cfg_path), &|k| {
+            (k == "SHARDC_WORKER_DISCOVERY_CACHE_FILE")
+                .then(|| "/var/cache/shardc/worker-cache.json".to_string())
+        })
+        .unwrap();
+        assert_eq!(
+            env_cfg.worker.discovery_cache_file.as_deref(),
+            Some(Path::new("/var/cache/shardc/worker-cache.json"))
+        );
+        assert_eq!(
+            env_cfg.worker_discovery_cache_path(),
+            Path::new("/var/cache/shardc/worker-cache.json")
+        );
+    }
+
+    #[test]
+    fn config_loads_worker_auth_token_ssm_param_and_rejects_conflicts() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert!(default_cfg.worker.auth_token_ssm_param.is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("ssm_param.toml");
+        std::fs::write(
+            &cfg_path,
+            "[worker]\nauth_token_ssm_param = \"  /shardc/prod/worker-token  \"\n",
+        )
+        .unwrap();
+        let toml_cfg = Config::load_with_env(Some(&cfg_path), &|_| None).unwrap();
+        assert_eq!(
+            toml_cfg.worker.auth_token_ssm_param.as_deref(),
+            Some("/shardc/prod/worker-token")
+        );
+
+        let empty_toml = dir.path().join("empty_ssm_param.toml");
+        std::fs::write(&empty_toml, "[worker]\nauth_token_ssm_param = \"   \"\n").unwrap();
+        let empty_cfg = Config::load_with_env(Some(&empty_toml), &|_| None).unwrap();
+        assert!(empty_cfg.worker.auth_token_ssm_param.is_none());
+
+        // Whitespace-only SHARDC_WORKER_AUTH_TOKEN_SSM_PARAM clears TOML value -> None.
+        let cleared_cfg = Config::load_with_env(Some(&cfg_path), &|k| {
+            (k == "SHARDC_WORKER_AUTH_TOKEN_SSM_PARAM").then(|| "  \t ".to_string())
+        })
+        .unwrap();
+        assert!(cleared_cfg.worker.auth_token_ssm_param.is_none());
+
+        let env_cfg = Config::load_with_env(Some(&cfg_path), &|k| {
+            (k == "SHARDC_WORKER_AUTH_TOKEN_SSM_PARAM")
+                .then(|| " /shardc/staging/worker-token ".to_string())
+        })
+        .unwrap();
+        assert_eq!(
+            env_cfg.worker.auth_token_ssm_param.as_deref(),
+            Some("/shardc/staging/worker-token")
+        );
+
+        // Fail-closed when combined with auth_token_file.
+        let conflict_file_err = Config::load_with_env(Some(&cfg_path), &|k| {
+            (k == "SHARDC_WORKER_AUTH_TOKEN_FILE").then(|| "/run/shardc/worker.token".to_string())
+        })
+        .unwrap_err();
+        assert!(
+            conflict_file_err
+                .to_string()
+                .contains("auth_token_ssm_param cannot be combined"),
+            "unexpected error: {conflict_file_err}"
+        );
+
+        // Fail-closed when combined with SHARDC_AUTH_TOKEN.
+        let conflict_env_err = Config::load_with_env(Some(&cfg_path), &|k| {
+            (k == "SHARDC_AUTH_TOKEN").then(|| "secret-token-123".to_string())
+        })
+        .unwrap_err();
+        assert!(
+            conflict_env_err
+                .to_string()
+                .contains("auth_token_ssm_param cannot be combined"),
+            "unexpected error: {conflict_env_err}"
         );
     }
 }

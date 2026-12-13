@@ -11,7 +11,7 @@ pub fn is_darwin_target(target_triple: &str) -> bool {
     target_triple.ends_with("-apple-darwin")
 }
 
-const DEFAULT_DARWIN_DSYMUTIL_NAMES: &[&str] = &[
+pub(crate) const DEFAULT_DARWIN_DSYMUTIL_NAMES: &[&str] = &[
     "dsymutil",
     "llvm-dsymutil",
     "dsymutil-23",
@@ -20,7 +20,7 @@ const DEFAULT_DARWIN_DSYMUTIL_NAMES: &[&str] = &[
     "dsymutil-20",
     "dsymutil-19",
 ];
-const DEFAULT_DARWIN_LLVM_AR_NAMES: &[&str] = &[
+pub(crate) const DEFAULT_DARWIN_LLVM_AR_NAMES: &[&str] = &[
     "llvm-ar",
     "llvm-ar-23",
     "llvm-ar-22",
@@ -28,9 +28,9 @@ const DEFAULT_DARWIN_LLVM_AR_NAMES: &[&str] = &[
     "llvm-ar-20",
     "llvm-ar-19",
 ];
-const DEFAULT_LLVM_TOOL_DIRS: &[&str] = &["/usr/bin", "/usr/local/bin"];
+pub(crate) const DEFAULT_LLVM_TOOL_DIRS: &[&str] = &["/usr/bin", "/usr/local/bin"];
 
-fn is_executable_tool_file(path: &Path) -> bool {
+pub(crate) fn is_executable_tool_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
@@ -547,32 +547,58 @@ pub fn discover_toolchains() -> Vec<DiscoveredToolchain> {
         && list_out.status.success()
     {
         let stdout = String::from_utf8_lossy(&list_out.stdout);
-        for line in stdout.lines() {
-            if line.contains("no installed toolchains") {
-                continue;
+        let tc_names: Vec<String> = stdout
+            .lines()
+            .filter(|line| !line.contains("no installed toolchains"))
+            .filter_map(|line| line.split_whitespace().next())
+            .map(ToString::to_string)
+            .collect();
+        if !tc_names.is_empty() {
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let slots: Vec<std::sync::Mutex<Option<DiscoveredToolchain>>> =
+                (0..tc_names.len()).map(|_| std::sync::Mutex::new(None)).collect();
+            let max_threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .clamp(1, 8)
+                .min(tc_names.len());
+            std::thread::scope(|s| {
+                for _ in 0..max_threads {
+                    s.spawn(|| loop {
+                        let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(tc_name) = tc_names.get(idx) else {
+                            break;
+                        };
+                        let Ok(which_out) = Command::new("rustup")
+                            .args(["which", "--toolchain", tc_name, "rustc"])
+                            .output()
+                        else {
+                            continue;
+                        };
+                        if !which_out.status.success() {
+                            continue;
+                        }
+                        let bin_path_str =
+                            String::from_utf8_lossy(&which_out.stdout).trim().to_string();
+                        if bin_path_str.is_empty() {
+                            continue;
+                        }
+                        let Ok(Some(mut tc)) = probe_rustc_binary(Path::new(&bin_path_str)) else {
+                            continue;
+                        };
+                        populate_installed_targets(&mut tc, tc_name);
+                        tc.rustup_toolchain_name = Some(tc_name.to_string());
+                        if let Ok(mut guard) = slots[idx].lock() {
+                            *guard = Some(tc);
+                        }
+                    });
+                }
+            });
+            for slot in slots {
+                if let Some(tc) = slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                    merge_discovered_toolchain(&mut toolchains, &mut index, tc);
+                }
             }
-            let Some(tc_name) = line.split_whitespace().next() else {
-                continue;
-            };
-            let Ok(which_out) = Command::new("rustup")
-                .args(["which", "--toolchain", tc_name, "rustc"])
-                .output()
-            else {
-                continue;
-            };
-            if !which_out.status.success() {
-                continue;
-            }
-            let bin_path_str = String::from_utf8_lossy(&which_out.stdout).trim().to_string();
-            if bin_path_str.is_empty() {
-                continue;
-            }
-            let Ok(Some(mut tc)) = probe_rustc_binary(Path::new(&bin_path_str)) else {
-                continue;
-            };
-            populate_installed_targets(&mut tc, tc_name);
-            tc.rustup_toolchain_name = Some(tc_name.to_string());
-            merge_discovered_toolchain(&mut toolchains, &mut index, tc);
         }
     }
 
