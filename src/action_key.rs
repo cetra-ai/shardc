@@ -43,29 +43,31 @@ pub fn request_rustdoc_merge_mode(req: &ExecuteRequest) -> crate::proto::Rustdoc
         .unwrap_or(crate::proto::RustdocMergeMode::RustdocMergeDefault)
 }
 
-/// Returns `true` when `rustc_release` supports stable `rustdoc --remap-path-prefix`
-/// (parsed `(major, minor) >= (1, 98)` — accepts `1.98.0`, `1.99.1`, `1.100.0-nightly`,
-/// while rejecting pre-1.98 stable AND pre-1.98 nightly where `-Z unstable-options` is required).
-pub fn rustdoc_supports_remap_path_prefix(rustc_release: &str) -> bool {
-    let core = rustc_release.split('-').next().unwrap_or("");
+fn parse_rustc_major_minor(rustc_release: &str) -> Option<(u32, u32)> {
+    let core = rustc_release.split('-').next()?;
     let mut parts = core.split('.');
-    let (Some(maj_s), Some(min_s)) = (parts.next(), parts.next()) else {
-        return false;
-    };
+    let (maj_s, min_s) = (parts.next()?, parts.next()?);
     if maj_s.is_empty()
         || !maj_s.bytes().all(|b| b.is_ascii_digit())
         || min_s.is_empty()
         || !min_s.bytes().all(|b| b.is_ascii_digit())
     {
-        return false;
+        return None;
     }
-    let Ok(major) = maj_s.parse::<u32>() else {
-        return false;
-    };
-    let Ok(minor) = min_s.parse::<u32>() else {
-        return false;
-    };
-    (major, minor) >= (1, 98)
+    Some((maj_s.parse::<u32>().ok()?, min_s.parse::<u32>().ok()?))
+}
+
+/// Returns `true` when `rustc_release` supports stable `rustdoc --remap-path-prefix`
+/// (parsed `(major, minor) >= (1, 98)` — accepts `1.98.0`, `1.99.1`, `1.100.0-nightly`,
+/// while rejecting pre-1.98 stable AND pre-1.98 nightly where `-Z unstable-options` is required).
+pub fn rustdoc_supports_remap_path_prefix(rustc_release: &str) -> bool {
+    parse_rustc_major_minor(rustc_release).is_some_and(|v| v >= (1, 98))
+}
+
+/// Returns `true` when `rustc_release` supports `rustdoc --merge-doctests=yes`
+/// (introduced in Rust 1.95: `(major, minor) >= (1, 95)`).
+pub fn rustdoc_supports_merge_doctests(rustc_release: &str) -> bool {
+    parse_rustc_major_minor(rustc_release).is_some_and(|v| v >= (1, 95))
 }
 
 fn is_valid_lint_ident(s: &str) -> bool {
@@ -3194,6 +3196,22 @@ mod tests {
             assert!(
                 rustdoc_supports_remap_path_prefix(accepted),
                 "expected rustdoc_supports_remap_path_prefix({accepted:?}) == true"
+            );
+        }
+    }
+
+    #[test]
+    fn rustdoc_supports_merge_doctests_version_bounds() {
+        for rejected in ["1.88.0", "1.94.9", "+1.95.0", "", "1"] {
+            assert!(
+                !rustdoc_supports_merge_doctests(rejected),
+                "expected rustdoc_supports_merge_doctests({rejected:?}) == false"
+            );
+        }
+        for accepted in ["1.95.0", "1.95.0-nightly", "1.99.1", "2.0.0"] {
+            assert!(
+                rustdoc_supports_merge_doctests(accepted),
+                "expected rustdoc_supports_merge_doctests({accepted:?}) == true"
             );
         }
     }

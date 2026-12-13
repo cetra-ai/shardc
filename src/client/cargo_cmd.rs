@@ -1015,6 +1015,17 @@ fn is_cargo_clippy_fix_invocation(cargo_args: &[String]) -> bool {
         .any(|arg| arg == "--fix")
 }
 
+fn should_install_rustdoc_wrapper(
+    bwob_enabled: bool,
+    remote_rustdoc_tests: bool,
+    disable: bool,
+    cargo_args: &[String],
+) -> bool {
+    (bwob_enabled || remote_rustdoc_tests)
+        && !disable
+        && !is_non_project_cargo_invocation(cargo_args)
+}
+
 /// Launches `cargo <cargo_args...>` with `RUSTC_WRAPPER`, propagated CLI flags,
 /// and cluster-amplified `CARGO_BUILD_JOBS`.
 pub async fn run_cargo(
@@ -1123,7 +1134,14 @@ pub async fn run_cargo(
             }
             effective_bwob_target_dir = Some(bwob_target_dir);
         }
+    }
 
+    if should_install_rustdoc_wrapper(
+        bwob_enabled,
+        config.client.remote_rustdoc_tests,
+        config.client.disable,
+        cargo_args,
+    ) {
         match ensure_rustdoc_wrapper_symlink(&config.client_bin_dir(), &exe) {
             Ok(wrapper_symlink) => {
                 let env_rustdoc = std::env::var_os("RUSTDOC").filter(|s| !s.is_empty());
@@ -2687,5 +2705,39 @@ mod tests {
             "build", "--fix"
         ])));
         assert!(!is_cargo_clippy_fix_invocation(&vec_args(&["clippy"])));
+    }
+
+    #[test]
+    fn should_install_rustdoc_wrapper_gating() {
+        assert!(should_install_rustdoc_wrapper(
+            false,
+            true,
+            false,
+            &vec_args(&["test", "--doc"])
+        ));
+        assert!(should_install_rustdoc_wrapper(
+            true,
+            false,
+            false,
+            &vec_args(&["doc"])
+        ));
+        assert!(!should_install_rustdoc_wrapper(
+            false,
+            false,
+            false,
+            &vec_args(&["test", "--doc"])
+        ));
+        assert!(!should_install_rustdoc_wrapper(
+            false,
+            true,
+            true,
+            &vec_args(&["test", "--doc"])
+        ));
+        assert!(!should_install_rustdoc_wrapper(
+            false,
+            true,
+            false,
+            &vec_args(&["--version"])
+        ));
     }
 }

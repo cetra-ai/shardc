@@ -104,6 +104,8 @@ pub struct ClientConfig {
     pub upload_build_telemetry: bool,
     pub cargo_shim: Option<bool>,
     pub remote_clippy: bool,
+    pub remote_rustdoc_tests: bool,
+    pub remote_rustdoc_merge_bootstrap: bool,
 }
 
 impl Default for ClientConfig {
@@ -149,6 +151,8 @@ impl Default for ClientConfig {
             upload_build_telemetry: true,
             cargo_shim: None,
             remote_clippy: true,
+            remote_rustdoc_tests: true,
+            remote_rustdoc_merge_bootstrap: false,
         }
     }
 }
@@ -690,6 +694,14 @@ impl Config {
         }
         if let Some(val) = env("SHARDC_REMOTE_CLIPPY") {
             config.client.remote_clippy = parse_env_bool("SHARDC_REMOTE_CLIPPY", &val)?;
+        }
+        if let Some(val) = env("SHARDC_REMOTE_RUSTDOC_TESTS") {
+            config.client.remote_rustdoc_tests =
+                parse_env_bool("SHARDC_REMOTE_RUSTDOC_TESTS", &val)?;
+        }
+        if let Some(val) = env("SHARDC_REMOTE_RUSTDOC_MERGE_BOOTSTRAP") {
+            config.client.remote_rustdoc_merge_bootstrap =
+                parse_env_bool("SHARDC_REMOTE_RUSTDOC_MERGE_BOOTSTRAP", &val)?;
         }
         if let Some(val) = env("SHARDC_WORKER_CAS_LISTEN") {
             config.worker.cas_listen = Some(val);
@@ -4657,6 +4669,64 @@ async_c_cache_puts = false
         assert!(
             err.to_string().contains("SHARDC_REMOTE_CLIPPY"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn config_loads_remote_rustdoc_toggles_defaults_toml_and_env() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert!(default_cfg.client.remote_rustdoc_tests);
+        assert!(!default_cfg.client.remote_rustdoc_merge_bootstrap);
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("m14b3_rustdoc.toml");
+        std::fs::write(
+            &cfg_path,
+            "[client]\n\
+             remote_rustdoc_tests = false\n\
+             remote_rustdoc_merge_bootstrap = true\n",
+        )
+        .unwrap();
+        let toml_cfg = Config::load_with_env(Some(&cfg_path), &|_| None).unwrap();
+        assert!(!toml_cfg.client.remote_rustdoc_tests);
+        assert!(toml_cfg.client.remote_rustdoc_merge_bootstrap);
+
+        let env_cfg = Config::load_with_env(Some(&cfg_path), &|k| match k {
+            "SHARDC_REMOTE_RUSTDOC_TESTS" => Some("1".to_string()),
+            "SHARDC_REMOTE_RUSTDOC_MERGE_BOOTSTRAP" => Some("0".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(env_cfg.client.remote_rustdoc_tests);
+        assert!(!env_cfg.client.remote_rustdoc_merge_bootstrap);
+
+        let env_flip = Config::load_with_env(None, &|k| match k {
+            "SHARDC_REMOTE_RUSTDOC_TESTS" => Some("0".to_string()),
+            "SHARDC_REMOTE_RUSTDOC_MERGE_BOOTSTRAP" => Some("1".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(!env_flip.client.remote_rustdoc_tests);
+        assert!(env_flip.client.remote_rustdoc_merge_bootstrap);
+
+        let err_tests = Config::load_with_env(None, &|k| {
+            (k == "SHARDC_REMOTE_RUSTDOC_TESTS").then(|| "not-a-bool".to_string())
+        })
+        .unwrap_err();
+        assert!(
+            err_tests.to_string().contains("SHARDC_REMOTE_RUSTDOC_TESTS"),
+            "unexpected error: {err_tests}"
+        );
+
+        let err_merge = Config::load_with_env(None, &|k| {
+            (k == "SHARDC_REMOTE_RUSTDOC_MERGE_BOOTSTRAP").then(|| "not-a-bool".to_string())
+        })
+        .unwrap_err();
+        assert!(
+            err_merge
+                .to_string()
+                .contains("SHARDC_REMOTE_RUSTDOC_MERGE_BOOTSTRAP"),
+            "unexpected error: {err_merge}"
         );
     }
 
