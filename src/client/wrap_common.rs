@@ -174,7 +174,8 @@ pub(crate) async fn verify_driver_and_probe(
 ) -> Option<ProbedToolchain> {
     let driver_basename = rustc_path.file_name().and_then(|n| n.to_str())?;
     let is_clippy = driver_basename == "clippy-driver";
-    if driver_basename != "rustc" && !is_clippy {
+    let is_rustdoc = driver_basename == "rustdoc";
+    if driver_basename != "rustc" && !is_clippy && !is_rustdoc {
         return None;
     }
 
@@ -184,6 +185,10 @@ pub(crate) async fn verify_driver_and_probe(
     let canonical_ok = if is_clippy {
         canonical_name == "clippy-driver"
             || canonical_name.starts_with("clippy-driver-")
+            || canonical_name.starts_with("rustup")
+    } else if is_rustdoc {
+        canonical_name == "rustdoc"
+            || canonical_name.starts_with("rustdoc-")
             || canonical_name.starts_with("rustup")
     } else {
         canonical_name == "rustc"
@@ -202,6 +207,7 @@ pub(crate) async fn verify_driver_and_probe(
     }
     v_cmd.env_remove("SHARDC_AUTH_TOKEN");
     v_cmd.env_remove("CLIPPY_ARGS");
+    v_cmd.env_remove("RUSTDOCFLAGS");
     let v_out = v_cmd.output().await.ok()?;
     if !v_out.status.success() {
         return None;
@@ -209,6 +215,11 @@ pub(crate) async fn verify_driver_and_probe(
     let v_str = String::from_utf8_lossy(&v_out.stdout);
     let clippy_short_hash = if is_clippy {
         Some(crate::client::cache::parse_clippy_short_commit_from_v(&v_str)?.to_string())
+    } else if is_rustdoc {
+        if !v_str.starts_with("rustdoc ") {
+            return None;
+        }
+        None
     } else {
         if !v_str.starts_with("rustc ") {
             return None;
@@ -223,6 +234,7 @@ pub(crate) async fn verify_driver_and_probe(
     }
     vv_cmd.env_remove("SHARDC_AUTH_TOKEN");
     vv_cmd.env_remove("CLIPPY_ARGS");
+    vv_cmd.env_remove("RUSTDOCFLAGS");
     let vv_out = vv_cmd.output().await.ok()?;
     if !vv_out.status.success() {
         return None;
@@ -599,5 +611,92 @@ pub(crate) async fn finish_trace_and_upload_span(
             .await;
         }
         t.finish_and_write(out.exit_code);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn verify_driver_and_probe_accepts_rustdoc_and_rejects_bad_banner() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        let project_dir = dir.path().join("project");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&project_dir).unwrap();
+
+        let fake_rustdoc = bin_dir.join("rustdoc");
+        let valid_script = r#"#!/bin/sh
+if [ -n "${RUSTDOCFLAGS+x}" ]; then
+  exit 98
+fi
+case "$*" in
+  *--print*)
+    exit 97
+    ;;
+  "-V")
+    echo "rustdoc 1.99.1 (6b00bc388 2026-01-01)"
+    ;;
+  "-vV")
+    echo "rustdoc 1.99.1 (6b00bc388 2026-01-01)"
+    echo "binary: rustdoc"
+    echo "commit-hash: 6b00bc3880198600130e1cf62b8f8a93494488cc"
+    echo "commit-date: 2026-01-01"
+    echo "host: x86_64-unknown-linux-gnu"
+    echo "release: 1.99.1"
+    echo "LLVM version: 20.1.5"
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#;
+        fs::write(&fake_rustdoc, valid_script).unwrap();
+        fs::set_permissions(&fake_rustdoc, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut env = HashMap::new();
+        env.insert("PATH".to_string(), bin_dir.to_string_lossy().into_owned());
+        env.insert("RUSTDOCFLAGS".to_string(), "-D warnings".to_string());
+
+        let probed = verify_driver_and_probe(Path::new("rustdoc"), &project_dir, &env, false)
+            .await
+            .expect("valid rustdoc should probe cleanly");
+        assert_eq!(probed.release, "1.99.1");
+        assert_eq!(
+            probed.commit_hash,
+            "6b00bc3880198600130e1cf62b8f8a93494488cc"
+        );
+        assert_eq!(probed.host_triple, "x86_64-unknown-linux-gnu");
+        assert_eq!(probed.llvm_version, "20.1.5");
+        assert!(probed.sysroot_rustc.is_none());
+
+        // Bad -V banner ("rustc ..." instead of "rustdoc ...") must be rejected.
+        let bad_banner_script = r#"#!/bin/sh
+case "$*" in
+  "-V")
+    echo "rustc 1.99.1 (6b00bc388 2026-01-01)"
+    ;;
+  "-vV")
+    echo "rustc 1.99.1 (6b00bc388 2026-01-01)"
+    echo "binary: rustc"
+    echo "commit-hash: 6b00bc3880198600130e1cf62b8f8a93494488cc"
+    echo "commit-date: 2026-01-01"
+    echo "host: x86_64-unknown-linux-gnu"
+    echo "release: 1.99.1"
+    echo "LLVM version: 20.1.5"
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#;
+        fs::write(&fake_rustdoc, bad_banner_script).unwrap();
+        fs::set_permissions(&fake_rustdoc, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            verify_driver_and_probe(Path::new("rustdoc"), &project_dir, &env, false)
+                .await
+                .is_none()
+        );
     }
 }
