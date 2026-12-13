@@ -954,9 +954,6 @@ async fn handle_stage_blob_header(
             format!("pending chunk stream limit ({MAX_PENDING_CHUNK_STREAMS}) reached"),
         )
         .await;
-        if hdr.total_size_bytes > 0 {
-            pending_stage_blobs.insert(stream_id, PendingStageBlob::DrainingRejected);
-        }
         return;
     }
 
@@ -1369,9 +1366,6 @@ async fn handle_run_clang_job(
             0,
         )
         .await;
-        if req.preprocessed_total_bytes > 0 {
-            pending_clang_inputs.insert(stream_id, PendingClangInput::DrainingRejected);
-        }
         return;
     }
 
@@ -1711,13 +1705,12 @@ async fn handle_data_connection(
                 };
                 if let Some(tx) = maybe_tx {
                     let _ = tx.send(());
-                } else if let Some(entry) = pending_clang_inputs.get_mut(&target) {
+                } else if let Some(entry) = pending_clang_inputs.remove(&target) {
                     if !matches!(entry, PendingClangInput::DrainingRejected) {
-                        *entry = PendingClangInput::DrainingRejected;
                         send_clang_error(&resp_tx, target, "cancelled", 0).await;
                     }
-                } else if let Some(entry) = pending_stage_blobs.get_mut(&target) {
-                    *entry = PendingStageBlob::DrainingRejected;
+                } else {
+                    pending_stage_blobs.remove(&target);
                 }
             }
         }
@@ -1814,6 +1807,23 @@ pub async fn run_guest_worker_server(
     Ok(())
 }
 
+/// Validates `--sandbox-mode` for in-guest processes (`shardc-guest-init` and
+/// `__internal-guest-worker`), accepting only `"linux-ns"` and `"none"` and failing closed on
+/// `"kvm-microvm"` or unknown values.
+pub(crate) fn parse_guest_sandbox_mode(mode: &str) -> anyhow::Result<String> {
+    let normalized = mode.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        crate::config::SANDBOX_MODE_LINUX_NS => Ok(crate::config::SANDBOX_MODE_LINUX_NS.to_string()),
+        crate::config::SANDBOX_MODE_NONE => Ok(crate::config::SANDBOX_MODE_NONE.to_string()),
+        crate::config::SANDBOX_MODE_KVM_MICROVM => anyhow::bail!(
+            "unsupported guest --sandbox-mode {mode:?}: \"kvm-microvm\" is a host-level mode; guest supports only \"linux-ns\" or \"none\""
+        ),
+        _ => anyhow::bail!(
+            "invalid guest --sandbox-mode {mode:?}: expected \"linux-ns\" or \"none\""
+        ),
+    }
+}
+
 /// CLI entry for `shardc __internal-guest-worker`.
 pub fn run_internal_guest_worker_cli(args: &[String]) -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
@@ -1883,8 +1893,7 @@ pub fn run_internal_guest_worker_cli(args: &[String]) -> anyhow::Result<()> {
                         );
                     }
                     "--sandbox-mode" => {
-                        sandbox_mode_str =
-                            crate::config::normalize_and_validate_sandbox_mode(val)?;
+                        sandbox_mode_str = parse_guest_sandbox_mode(val)?;
                     }
                     "--seccomp-mode" => {
                         seccomp_mode_str =
@@ -1896,6 +1905,17 @@ pub fn run_internal_guest_worker_cli(args: &[String]) -> anyhow::Result<()> {
                             .parse::<i32>()
                             .with_context(|| format!("invalid --ready-fd {val:?}"))?;
                         anyhow::ensure!(parsed >= 0, "--ready-fd must be >= 0");
+                        #[cfg(unix)]
+                        {
+                            // Restore FD_CLOEXEC so child probe processes (`bwrap`, `getconf`,
+                            // `ldd`) spawned before signaling readiness never inherit the pipe
+                            // write end.
+                            if unsafe { libc::fcntl(parsed, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+                                return Err(std::io::Error::last_os_error()).with_context(|| {
+                                    format!("failed setting FD_CLOEXEC on --ready-fd {parsed}")
+                                });
+                            }
+                        }
                         ready_fd = Some(parsed);
                     }
                     _ => unreachable!(),
@@ -1926,29 +1946,32 @@ pub fn run_internal_guest_worker_cli(args: &[String]) -> anyhow::Result<()> {
         }
     }
 
-    let sandbox_mode = if sandbox_mode_str == crate::config::SANDBOX_MODE_LINUX_NS {
-        let seccomp_mode = SeccompMode::parse(&seccomp_mode_str)?;
-        let bwrap_bin =
-            crate::worker::bwrap::probe_bwrap_sandbox_with_seccomp(None, seccomp_mode)?;
-        let effective_cgroup_mode = cgroup_cpu_mode.as_deref().unwrap_or(if cgroup_root.is_some() {
-            crate::config::CGROUP_CPU_MODE_REQUIRED
-        } else {
-            crate::config::CGROUP_CPU_MODE_AUTO
-        });
-        let cgroup_cpu = CgroupCpuController::probe_with_policy(
-            effective_cgroup_mode,
-            cgroup_root.as_deref(),
-            CgroupResourcePolicy::default(),
-        )?;
-        WorkerSandboxMode::LinuxNs {
-            bwrap_bin,
-            max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
-            helper_exe: None,
-            cgroup_cpu,
-            seccomp_mode,
+    let sandbox_mode = match sandbox_mode_str.as_str() {
+        crate::config::SANDBOX_MODE_LINUX_NS => {
+            let seccomp_mode = SeccompMode::parse(&seccomp_mode_str)?;
+            let bwrap_bin =
+                crate::worker::bwrap::probe_bwrap_sandbox_with_seccomp(None, seccomp_mode)?;
+            let effective_cgroup_mode =
+                cgroup_cpu_mode.as_deref().unwrap_or(if cgroup_root.is_some() {
+                    crate::config::CGROUP_CPU_MODE_REQUIRED
+                } else {
+                    crate::config::CGROUP_CPU_MODE_AUTO
+                });
+            let cgroup_cpu = CgroupCpuController::probe_with_policy(
+                effective_cgroup_mode,
+                cgroup_root.as_deref(),
+                CgroupResourcePolicy::default(),
+            )?;
+            WorkerSandboxMode::LinuxNs {
+                bwrap_bin,
+                max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+                helper_exe: None,
+                cgroup_cpu,
+                seccomp_mode,
+            }
         }
-    } else {
-        WorkerSandboxMode::None
+        crate::config::SANDBOX_MODE_NONE => WorkerSandboxMode::None,
+        other => anyhow::bail!("unsupported guest sandbox mode {other:?}"),
     };
 
     let cfg = GuestWorkerConfig {
@@ -2344,7 +2367,8 @@ mod tests {
         .await
         .unwrap();
 
-        // CancelStream on active staging stream 9 drains remaining chunk cleanly.
+        // CancelStream on active staging stream 9 removes it immediately; any stray trailing chunk
+        // receives StageBlobAck { ok: false, .. }.
         let c_digest = blake3::hash(b"123456").to_hex().to_string();
         write_frame(
             &mut client,
@@ -2374,9 +2398,9 @@ mod tests {
         )
         .await
         .unwrap();
-        write_frame(
+        let ack_after_cancel = send_data(
             &mut client,
-            &DataRequest {
+            DataRequest {
                 stream_id: 9,
                 payload: Some(data_request::Payload::StageBlobChunk(StageBlobChunk {
                     data: b"123456".to_vec(),
@@ -2384,8 +2408,12 @@ mod tests {
                 })),
             },
         )
-        .await
-        .unwrap();
+        .await;
+        assert_eq!(ack_after_cancel.stream_id, 9);
+        assert!(matches!(
+            ack_after_cancel.payload,
+            Some(data_response::Payload::StageBlobAck(StageBlobAck { ok: false, .. }))
+        ));
 
         // Verify sibling QueryPresentBlobs still responds cleanly on stream 11.
         let q3 = send_data(
@@ -2415,5 +2443,138 @@ mod tests {
         drop(client);
         let _ = shutdown_tx.send(());
         server_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn guest_worker_cancel_stream_frees_pending_slots_without_hitting_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let uds = dir.path().join("worker-cancel.sock");
+        let cfg = GuestWorkerConfig {
+            listen: GuestListenAddr::Unix { path: uds.clone() },
+            scratch_dir: dir.path().join("scratch"),
+            scratch_cas_max_bytes: 32 * 1024 * 1024,
+            toolchain_mount_base: dir.path().join("tc"),
+            sandbox_mode: WorkerSandboxMode::None,
+            driver_bin: None,
+            clang_bin: None,
+            dsymutil_bin: None,
+            allow_toolchain_dir_override: true,
+            ready_fd: None,
+        };
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let server_task = tokio::spawn(run_guest_worker_server(cfg, shutdown_rx));
+
+        for _ in 0..50 {
+            if uds.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let mut client = UnixStream::connect(&uds).await.unwrap();
+        let payload = b"cancelled payload".to_vec();
+        let digest = blake3::hash(&payload).to_hex().to_string();
+
+        // Exceed MAX_PENDING_CHUNK_STREAMS sequentially, cancelling each before sending any chunks.
+        let iterations = MAX_PENDING_CHUNK_STREAMS + 10;
+        let mut next_sid: u64 = 1;
+        for _ in 0..iterations {
+            let stage_sid = next_sid;
+            let cancel_sid = next_sid + 1;
+            next_sid += 2;
+
+            write_frame(
+                &mut client,
+                &DataRequest {
+                    stream_id: stage_sid,
+                    payload: Some(data_request::Payload::StageBlobHeader(StageBlobHeader {
+                        blob: Some(BlobKeySpec {
+                            digest: digest.clone(),
+                            is_executable: false,
+                            is_tree_bundle: false,
+                        }),
+                        total_size_bytes: payload.len() as u64,
+                    })),
+                },
+            )
+            .await
+            .unwrap();
+            write_frame(
+                &mut client,
+                &DataRequest {
+                    stream_id: cancel_sid,
+                    payload: Some(data_request::Payload::CancelStream(CancelStreamRequest {
+                        target_stream_id: stage_sid,
+                        reason: "abort".to_string(),
+                    })),
+                },
+            )
+            .await
+            .unwrap();
+        }
+
+        // A subsequent full upload must succeed (slots were freed, never leaked).
+        let final_sid = next_sid;
+        write_frame(
+            &mut client,
+            &DataRequest {
+                stream_id: final_sid,
+                payload: Some(data_request::Payload::StageBlobHeader(StageBlobHeader {
+                    blob: Some(BlobKeySpec {
+                        digest,
+                        is_executable: false,
+                        is_tree_bundle: false,
+                    }),
+                    total_size_bytes: payload.len() as u64,
+                })),
+            },
+        )
+        .await
+        .unwrap();
+        let ack = send_data(
+            &mut client,
+            DataRequest {
+                stream_id: final_sid,
+                payload: Some(data_request::Payload::StageBlobChunk(StageBlobChunk {
+                    data: payload,
+                    is_last: true,
+                })),
+            },
+        )
+        .await;
+        assert_eq!(ack.stream_id, final_sid);
+        match ack.payload {
+            Some(data_response::Payload::StageBlobAck(a)) => {
+                assert!(a.ok, "final stage after cancelled uploads failed: {}", a.error);
+            }
+            other => panic!("expected StageBlobAck, got {other:?}"),
+        }
+
+        drop(client);
+        let _ = shutdown_tx.send(());
+        server_task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn guest_sandbox_mode_rejects_kvm_microvm_and_unknown_values() {
+        assert_eq!(parse_guest_sandbox_mode("linux-ns").unwrap(), "linux-ns");
+        assert_eq!(parse_guest_sandbox_mode("  LINUX-NS ").unwrap(), "linux-ns");
+        assert_eq!(parse_guest_sandbox_mode("none").unwrap(), "none");
+        assert_eq!(parse_guest_sandbox_mode("  None ").unwrap(), "none");
+
+        for bad in ["kvm-microvm", "  KVM-MICROVM ", "", "   ", "bogus"] {
+            assert!(
+                parse_guest_sandbox_mode(bad).is_err(),
+                "expected error for guest sandbox mode {bad:?}"
+            );
+        }
+
+        let err = run_internal_guest_worker_cli(&[
+            "--sandbox-mode".to_string(),
+            "kvm-microvm".to_string(),
+        ])
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("kvm-microvm"));
     }
 }

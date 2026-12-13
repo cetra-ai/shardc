@@ -742,6 +742,15 @@ fn validate_output_manifest_and_blobs(
                 ),
             });
         }
+        if blob.is_executable != output.is_executable {
+            return Err(GuestProtocolViolation::IntegrityMismatch {
+                digest: output.digest.clone(),
+                detail: format!(
+                    "output {:?} declares is_executable={}, but streamed blob header had is_executable={}",
+                    output.rel_path, output.is_executable, blob.is_executable
+                ),
+            });
+        }
         referenced_digests.insert(output.digest.as_str());
     }
 
@@ -1480,5 +1489,40 @@ mod tests {
         assert_eq!(outcome.exit_code, 0);
         assert!(outcome.embeds_canonical_path);
         assert!(outcome.object_bytes.is_some());
+    }
+
+    #[test]
+    fn rustc_verifier_rejects_is_executable_mismatch_between_header_and_manifest() {
+        let data = b"hello executable bit".to_vec();
+        let digest = blake3::hash(&data).to_hex().to_string();
+        let mut r = HostOutputBlobReceiver::new(None);
+        r.begin_blob(digest.clone(), false, data.len() as u64)
+            .unwrap();
+        r.push_chunk(&data, true).unwrap();
+        let done = RustcJobDone {
+            outcome_kind: RustcOutcomeKind::Completed as i32,
+            exit_code: 0,
+            outputs: vec![OutputFile {
+                rel_path: "tool".to_string(),
+                digest,
+                size_bytes: data.len() as u64,
+                is_executable: true,
+            }],
+            error_or_fallback_reason: String::new(),
+            missing_native_libs: Vec::new(),
+            duration_ms: 1,
+        };
+        let spec = HostRustcVerifySpec {
+            link_mode: LinkMode::None,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            guest_glibc: None,
+            client_sysroot_glibc: None,
+            expects_darwin_dsym: false,
+            enforce_os_dt_needed: false,
+        };
+        assert!(matches!(
+            r.finish_and_verify_rustc(done, &spec),
+            Err(GuestProtocolViolation::IntegrityMismatch { .. })
+        ));
     }
 }

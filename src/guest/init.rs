@@ -71,6 +71,10 @@ impl SpawnedGuestWorker {
         let _ = self.child.wait();
         self.reaped = true;
     }
+
+    fn mark_reaped(&mut self) {
+        self.reaped = true;
+    }
 }
 
 impl Drop for SpawnedGuestWorker {
@@ -711,10 +715,7 @@ mod linux_ops {
                             let write_err = if written < 0 {
                                 Some(std::io::Error::last_os_error())
                             } else if written as usize != payload.len() {
-                                Some(std::io::Error::new(
-                                    std::io::ErrorKind::WriteZero,
-                                    "short write to worker cgroup.procs",
-                                ))
+                                Some(std::io::Error::from(std::io::ErrorKind::WriteZero))
                             } else {
                                 None
                             };
@@ -787,6 +788,17 @@ fn reap_zombies(active_worker: &mut Option<SpawnedGuestWorker>) {
             let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
             if pid <= 0 {
                 break;
+            }
+            if let Some(w) = active_worker.as_mut()
+                && w.pid() == pid as u32
+            {
+                w.mark_reaped();
+                tracing::warn!(
+                    pid,
+                    status,
+                    "guest worker exited unexpectedly (reaped via PID 1 waitpid)"
+                );
+                *active_worker = None;
             }
         }
     }
@@ -1084,7 +1096,7 @@ pub fn run_guest_init_cli(args: &[String]) -> anyhow::Result<()> {
                         "--toolchain-mount-base" => toolchain_mount_base = PathBuf::from(val),
                         "--sandbox-mode" => {
                             worker_sandbox_mode =
-                                crate::config::normalize_and_validate_sandbox_mode(val)?;
+                                crate::guest::worker::parse_guest_sandbox_mode(val)?;
                         }
                         _ => unreachable!(),
                     }
@@ -1566,5 +1578,20 @@ mod tests {
 
         let _ = shutdown_tx.send(());
         server_task.await.unwrap().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn guest_init_cli_rejects_kvm_microvm_sandbox_mode() {
+        let err = run_guest_init_cli(&[
+            "--sandbox-mode".to_string(),
+            "kvm-microvm".to_string(),
+        ])
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("kvm-microvm"),
+            "expected explicit kvm-microvm rejection error, got: {msg}"
+        );
     }
 }

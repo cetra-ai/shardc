@@ -643,6 +643,8 @@ impl GuestDataClient {
         if total_size_bytes > 0 {
             let mut sent_bytes: u64 = 0;
             let mut buf = vec![0u8; DEFAULT_GUEST_BLOB_CHUNK_BYTES];
+            let sleep = tokio::time::sleep_until(deadline);
+            tokio::pin!(sleep);
             while sent_bytes < total_size_bytes {
                 let remaining = total_size_bytes - sent_bytes;
                 let max_read = (remaining as usize).min(buf.len());
@@ -688,7 +690,44 @@ impl GuestDataClient {
                         is_last,
                     })),
                 };
-                self.send_request_at(chunk_req, deadline, timeout).await?;
+
+                tokio::select! {
+                    biased;
+                    maybe_msg = rx.recv() => {
+                        self.inner.shared.taint();
+                        let violation = match maybe_msg {
+                            None => GuestProtocolViolation::Framing(FrameError::UnexpectedEof),
+                            Some(Err(v)) => v,
+                            Some(Ok(resp)) => match resp.payload {
+                                Some(data_response::Payload::StageBlobAck(ack)) if !ack.ok => {
+                                    GuestProtocolViolation::Policy(cap_error_reason(&ack.error))
+                                }
+                                Some(data_response::Payload::StreamError(err)) => {
+                                    GuestProtocolViolation::Policy(cap_error_reason(&err.message))
+                                }
+                                _ => GuestProtocolViolation::Policy(
+                                    "unexpected early DataResponse frame while streaming StageBlob chunks"
+                                        .to_string(),
+                                ),
+                            },
+                        };
+                        return Err(StageInputsError::Guest(violation));
+                    }
+                    _ = &mut sleep => {
+                        self.inner.shared.taint();
+                        return Err(StageInputsError::Guest(GuestProtocolViolation::Timeout(
+                            timeout,
+                        )));
+                    }
+                    send_res = self.inner.writer_tx.send(chunk_req) => {
+                        if send_res.is_err() {
+                            self.inner.shared.taint();
+                            return Err(StageInputsError::Guest(GuestProtocolViolation::Framing(
+                                FrameError::UnexpectedEof,
+                            )));
+                        }
+                    }
+                }
             }
         }
 
@@ -1041,6 +1080,51 @@ impl GuestDataClient {
                     _ = &mut sleep => {
                         self.inner.shared.taint();
                         return Err(GuestProtocolViolation::Timeout(timeout));
+                    }
+                    maybe_msg = rx.recv() => {
+                        match maybe_msg {
+                            None => {
+                                self.inner.shared.taint();
+                                return Err(GuestProtocolViolation::Framing(FrameError::UnexpectedEof));
+                            }
+                            Some(Err(v)) => {
+                                self.inner.shared.taint();
+                                return Err(v);
+                            }
+                            Some(Ok(resp)) => match resp.payload {
+                                Some(data_response::Payload::ClangJobDone(done))
+                                    if !done.ok && !done.has_object =>
+                                {
+                                    match verify_guest_clang_outcome(&verify_req, done, None) {
+                                        Ok(res) => {
+                                            self.inner.send_cancel_nonblocking(
+                                                stream_id,
+                                                "host stopping input stream after early ClangJobDone"
+                                                    .to_string(),
+                                            );
+                                            return Ok(res);
+                                        }
+                                        Err(v) => {
+                                            self.inner.shared.taint();
+                                            return Err(v);
+                                        }
+                                    }
+                                }
+                                Some(data_response::Payload::StreamError(err)) => {
+                                    self.inner.shared.taint();
+                                    return Err(GuestProtocolViolation::Policy(cap_error_reason(
+                                        &err.message,
+                                    )));
+                                }
+                                _ => {
+                                    self.inner.shared.taint();
+                                    return Err(GuestProtocolViolation::Policy(
+                                        "unexpected early DataResponse frame while streaming RunClangInputChunk"
+                                            .to_string(),
+                                    ));
+                                }
+                            },
+                        }
                     }
                     send_res = self.inner.writer_tx.send(chunk_req) => {
                         if send_res.is_err() {
@@ -1478,6 +1562,59 @@ mod tests {
             .unwrap();
         assert!(matches!(outcome, ExecutionOutcome::ExecutionError(ref m) if m == "job cancelled"));
         assert!(!data_client.is_tainted());
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stage_blob_from_reader_detects_unsolicited_server_flood_without_deadlock() {
+        use tokio::io::AsyncReadExt as _;
+
+        let (client_end, server_end) = tokio::net::UnixStream::pair().unwrap();
+        let server_task = tokio::spawn(async move {
+            let mut s = GuestStream::Unix(server_end);
+            let header_req: DataRequest = read_frame(&mut s).await.unwrap().unwrap();
+            let sid = header_req.stream_id;
+            // Stop reading chunks completely and flood unsolicited responses back so both
+            // directions would deadlock if the client did not poll rx.recv() while uploading.
+            let flood_resp = DataResponse {
+                stream_id: sid,
+                payload: Some(data_response::Payload::QueryPresentBlobsResp(
+                    crate::guest_proto::QueryPresentBlobsResponse {
+                        present: vec![true],
+                    },
+                )),
+            };
+            for _ in 0..200 {
+                if write_frame(&mut s, &flood_resp).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let data_client = GuestDataClient::from_stream(GuestStream::Unix(client_end), None);
+        let total_size = 16 * 1024 * 1024u64;
+        let mut reader = tokio::io::repeat(b'a').take(total_size);
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            data_client.stage_blob_from_reader(
+                BlobKeySpec {
+                    digest: "c".repeat(64),
+                    is_executable: false,
+                    is_tree_bundle: false,
+                },
+                total_size,
+                &mut reader,
+                Duration::from_secs(10),
+            ),
+        )
+        .await
+        .expect("stage_blob_from_reader must not deadlock on unsolicited frame flood");
+
+        assert!(matches!(
+            res,
+            Err(StageInputsError::Guest(GuestProtocolViolation::Policy(_)))
+        ));
+        assert!(data_client.is_tainted());
         server_task.await.unwrap();
     }
 }
