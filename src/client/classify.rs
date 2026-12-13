@@ -1127,6 +1127,10 @@ pub fn classify_driver_args_for_host(
             local_only!("local-only probe, help, or unsupported flag");
         }
 
+        if is_clippy && (arg == "--rustc" || arg == "--fix") {
+            local_only!("clippy --rustc/--fix invocation");
+        }
+
         // --crate-name
         if let Some(res) = take_eq_or_next(&expanded, i, "--crate-name") {
             let (val, two) = match res {
@@ -4857,6 +4861,30 @@ mod tests {
                     assert_eq!(reason, "clippy linking invocation");
                 }
                 other => panic!("expected LocalOnly for clippy link {link_args:?}, got {other:?}"),
+            }
+        }
+
+        // 4. `--rustc` and `--fix` under clippy are immediately rejected as LocalOnly.
+        for clippy_local_args in [
+            s(&["--rustc"]),
+            s(&["/usr/bin/rustc", "--fix", "--crate-type", "lib", "--emit=metadata", "src/lib.rs"]),
+        ] {
+            match classify_driver_args_for_host(
+                &clippy_local_args,
+                cwd,
+                Some(cwd),
+                None,
+                None,
+                &[],
+                None,
+                true,
+            ) {
+                Classification::LocalOnly { reason, .. } => {
+                    assert_eq!(reason, "clippy --rustc/--fix invocation");
+                }
+                other => panic!(
+                    "expected LocalOnly for clippy --rustc/--fix {clippy_local_args:?}, got {other:?}"
+                ),
             }
         }
     }

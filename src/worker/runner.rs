@@ -1940,9 +1940,11 @@ impl Drop for AssembleTasksGuard {
     }
 }
 
+type InFlightInstallKey = (String, String, bool, bool);
+
 struct InFlightInstallGuard {
-    in_flight: Arc<Mutex<HashSet<(String, String, bool, bool)>>>,
-    key: (String, String, bool, bool),
+    in_flight: Arc<Mutex<HashSet<InFlightInstallKey>>>,
+    key: InFlightInstallKey,
 }
 
 impl Drop for InFlightInstallGuard {
@@ -2873,7 +2875,7 @@ async fn run_worker_inner(
     } else {
         None
     };
-    let in_flight_installs: Arc<Mutex<HashSet<(String, String, bool, bool)>>> =
+    let in_flight_installs: Arc<Mutex<HashSet<InFlightInstallKey>>> =
         Arc::new(Mutex::new(HashSet::new()));
 
     let (direct_cas_auth, cas_advertise_url, _direct_cas_listener_guard) =

@@ -1159,7 +1159,9 @@ fn validate_normalized_args(
 
 fn validate_normalized_env(env: &[EnvVar], driver_kind: DriverKind) -> Result<(), String> {
     let mut seen_manifest_dir = false;
+    let mut seen_clippy_args = false;
     let mut seen_clippy_conf_dir = false;
+    let mut seen_clippy_disable_docs_links = false;
     for ev @ EnvVar { key, value } in env {
         if key.is_empty() || key.len() > MAX_ENV_KEY_LEN {
             return Err(format!("invalid env key length: {:?}", key));
@@ -1188,7 +1190,13 @@ fn validate_normalized_env(env: &[EnvVar], driver_kind: DriverKind) -> Result<()
                 ));
             }
             match key.as_str() {
-                "CLIPPY_ARGS" => crate::action_key::validate_clippy_args(&ev.value)?,
+                "CLIPPY_ARGS" => {
+                    if seen_clippy_args {
+                        return Err("duplicate CLIPPY_ARGS env var".to_string());
+                    }
+                    crate::action_key::validate_clippy_args(&ev.value)?;
+                    seen_clippy_args = true;
+                }
                 "CLIPPY_CONF_DIR" => {
                     if seen_clippy_conf_dir {
                         return Err("duplicate CLIPPY_CONF_DIR env var".to_string());
@@ -1197,7 +1205,11 @@ fn validate_normalized_env(env: &[EnvVar], driver_kind: DriverKind) -> Result<()
                     seen_clippy_conf_dir = true;
                 }
                 "CLIPPY_DISABLE_DOCS_LINKS" => {
-                    crate::action_key::validate_clippy_disable_docs_links(&ev.value)?
+                    if seen_clippy_disable_docs_links {
+                        return Err("duplicate CLIPPY_DISABLE_DOCS_LINKS env var".to_string());
+                    }
+                    crate::action_key::validate_clippy_disable_docs_links(&ev.value)?;
+                    seen_clippy_disable_docs_links = true;
                 }
                 _ => return Err(format!("unsupported CLIPPY_* env var: {key:?}")),
             }
@@ -2582,6 +2594,20 @@ mod tests {
             value: "/__shardc__/src".to_string(),
         });
         assert!(validate_execute_request_args_and_env(&dup_conf_dir).is_err());
+
+        let mut dup_clippy_args = valid_clippy.clone();
+        dup_clippy_args.normalized_env.push(EnvVar {
+            key: "CLIPPY_ARGS".to_string(),
+            value: "--no-deps".to_string(),
+        });
+        assert!(validate_execute_request_args_and_env(&dup_clippy_args).is_err());
+
+        let mut dup_docs_links = valid_clippy.clone();
+        dup_docs_links.normalized_env.push(EnvVar {
+            key: "CLIPPY_DISABLE_DOCS_LINKS".to_string(),
+            value: "1".to_string(),
+        });
+        assert!(validate_execute_request_args_and_env(&dup_docs_links).is_err());
 
         let mut bad_clippy_key = valid_clippy.clone();
         bad_clippy_key.normalized_env.push(EnvVar {
