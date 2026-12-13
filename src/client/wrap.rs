@@ -2271,6 +2271,7 @@ async fn run_wrap_traced(
                     && crate::worker::toolchain::is_darwin_target(&target_triple)
                     && classified.debuginfo_enabled,
                 is_clippy,
+                false,
             )
             .await
     {
@@ -12214,6 +12215,7 @@ mod tests {
             has_manifest_dir_mount_worker: false,
             has_workspace_layout_worker: false,
             has_clippy_worker: false,
+            has_rustdoc_worker: false,
             has_auto_install_worker: false,
         };
         let newer_worker_caps = ClusterCapabilities {
