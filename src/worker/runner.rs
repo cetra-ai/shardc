@@ -17,7 +17,10 @@ use crate::cas::{
     decompress_chunk, encode_blob_chunks, encode_inline_blob, resolve_download_zstd_level,
     spawn_stream_encode_file_chunks, spawn_stream_encode_file_chunks_with_level,
 };
-use crate::config::{Config, SANDBOX_MODE_LINUX_NS, normalize_and_validate_sandbox_mode};
+use crate::config::{
+    Config, SANDBOX_MODE_LINUX_NS, is_microvm_mode, is_sandboxed_mode,
+    normalize_and_validate_sandbox_mode,
+};
 use crate::direct_fetch::{
     DIRECT_FETCH_SECRET_LEN, DIRECT_FETCH_WORKER_CAS_GRACE_SECS, DirectFetchSecret,
     current_unix_secs, validate_worker_direct_cas_config, verify_direct_fetch_token,
@@ -2600,7 +2603,14 @@ pub async fn run_worker(config: &Config) -> anyhow::Result<()> {
         }
     }));
 
-    run_worker_inner(config, shutdown_rx, Some(drain_rx), std::env::current_exe().ok()).await
+    run_worker_inner(
+        config,
+        shutdown_rx,
+        Some(drain_rx),
+        std::env::current_exe().ok(),
+        None,
+    )
+    .await
 }
 
 fn persist_worker_id_file(path: &Path, worker_id: &str) -> std::io::Result<()> {
@@ -2627,6 +2637,128 @@ fn persist_worker_id_file(path: &Path, worker_id: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+pub const WARM_TENANTS_HEARTBEAT_DEBOUNCE: Duration = Duration::from_millis(50);
+
+/// Thread-safe state shared between the worker gRPC session loop and the future
+/// microVM pool supervisor (Milestones B4a/B4b): tracks warm tenant namespaces
+/// for debounced immediate heartbeats and records the Coordinator's
+/// `HeartbeatAck.other_tenants_queued` pressure hint.
+#[derive(Debug)]
+pub struct WarmTenantsTracker {
+    warm_tenants: Mutex<std::collections::BTreeSet<String>>,
+    dirty_tx: tokio::sync::watch::Sender<u64>,
+    other_tenants_queued: std::sync::atomic::AtomicBool,
+}
+
+impl Default for WarmTenantsTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WarmTenantsTracker {
+    pub fn new() -> Self {
+        let (dirty_tx, _) = tokio::sync::watch::channel(0u64);
+        Self {
+            warm_tenants: Mutex::new(std::collections::BTreeSet::new()),
+            dirty_tx,
+            other_tenants_queued: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Replaces the warm tenant set (filtering empty strings and capping at
+    /// `MAX_WARM_TENANTS_PER_HEARTBEAT`). Returns true and notifies watchers iff changed.
+    pub fn set_warm_tenants<I, S>(&self, tenants: I) -> bool
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut next = std::collections::BTreeSet::new();
+        for t in tenants {
+            let s = t.into();
+            if s.is_empty() {
+                continue;
+            }
+            if next.len() >= crate::config::MAX_WARM_TENANTS_PER_HEARTBEAT {
+                break;
+            }
+            next.insert(s);
+        }
+        let mut guard = self
+            .warm_tenants
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if *guard == next {
+            return false;
+        }
+        *guard = next;
+        drop(guard);
+        self.dirty_tx.send_modify(|v| *v = v.wrapping_add(1));
+        true
+    }
+
+    pub fn add_warm_tenant(&self, tenant: impl Into<String>) -> bool {
+        let s = tenant.into();
+        if s.is_empty() {
+            return false;
+        }
+        let mut guard = self
+            .warm_tenants
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if guard.contains(&s) || guard.len() >= crate::config::MAX_WARM_TENANTS_PER_HEARTBEAT {
+            return false;
+        }
+        guard.insert(s);
+        drop(guard);
+        self.dirty_tx.send_modify(|v| *v = v.wrapping_add(1));
+        true
+    }
+
+    pub fn remove_warm_tenant(&self, tenant: &str) -> bool {
+        let mut guard = self
+            .warm_tenants
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if !guard.remove(tenant) {
+            return false;
+        }
+        drop(guard);
+        self.dirty_tx.send_modify(|v| *v = v.wrapping_add(1));
+        true
+    }
+
+    pub fn snapshot(&self) -> Vec<String> {
+        self.warm_tenants
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.dirty_tx.subscribe()
+    }
+
+    pub fn set_other_tenants_queued(&self, queued: bool) {
+        self.other_tenants_queued
+            .store(queued, Ordering::Release);
+    }
+
+    pub fn other_tenants_queued(&self) -> bool {
+        self.other_tenants_queued.load(Ordering::Acquire)
+    }
+}
+
+/// Fail-closed tenant guard for worker job assignments.
+pub fn validate_assigned_tenant_id(sandbox_mode: &str, tenant_id: &str) -> Result<(), String> {
+    if crate::config::is_microvm_mode(sandbox_mode) && tenant_id.trim().is_empty() {
+        return Err("missing tenant_id in kvm-microvm sandbox mode".to_string());
+    }
+    Ok(())
+}
+
 pub async fn run_worker_with_shutdown(
     config: &Config,
     shutdown: oneshot::Receiver<()>,
@@ -2639,7 +2771,7 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
     shutdown: oneshot::Receiver<()>,
     driver_target_exe: Option<PathBuf>,
 ) -> anyhow::Result<()> {
-    run_worker_inner(config, shutdown, None, driver_target_exe).await
+    run_worker_inner(config, shutdown, None, driver_target_exe, None).await
 }
 
 pub async fn run_worker_with_drain(
@@ -2647,7 +2779,15 @@ pub async fn run_worker_with_drain(
     shutdown: oneshot::Receiver<()>,
     drain_rx: mpsc::UnboundedReceiver<&'static str>,
 ) -> anyhow::Result<()> {
-    run_worker_inner(config, shutdown, Some(drain_rx), None).await
+    run_worker_inner(config, shutdown, Some(drain_rx), None, None).await
+}
+
+pub async fn run_worker_with_warm_tenants(
+    config: &Config,
+    shutdown: oneshot::Receiver<()>,
+    warm_tenants: Arc<WarmTenantsTracker>,
+) -> anyhow::Result<()> {
+    run_worker_inner(config, shutdown, None, None, Some(warm_tenants)).await
 }
 
 async fn run_worker_inner(
@@ -2655,7 +2795,16 @@ async fn run_worker_inner(
     mut shutdown: oneshot::Receiver<()>,
     mut ext_drain_rx: Option<mpsc::UnboundedReceiver<&'static str>>,
     driver_target_exe: Option<PathBuf>,
+    warm_tenants: Option<Arc<WarmTenantsTracker>>,
 ) -> anyhow::Result<()> {
+    let sandbox_mode = normalize_and_validate_sandbox_mode(&config.worker.sandbox_mode)?;
+    if is_microvm_mode(&sandbox_mode) {
+        anyhow::bail!(
+            "worker sandbox_mode {:?} is not yet available in this build (Firecracker microVM runtime lands in Milestones B4a/B4b)",
+            sandbox_mode
+        );
+    }
+    let warm_tenants_tracker = warm_tenants.unwrap_or_else(|| Arc::new(WarmTenantsTracker::new()));
     let direct_cas_config = validate_worker_direct_cas_config(
         &config.worker.cas_listen,
         &config.worker.cas_advertise,
@@ -2680,7 +2829,6 @@ async fn run_worker_inner(
             "failed persisting worker_id file: {err}"
         );
     }
-    let sandbox_mode = normalize_and_validate_sandbox_mode(&config.worker.sandbox_mode)?;
     let helper_exe = driver_target_exe
         .as_deref()
         .and_then(|p| std::fs::canonicalize(p).ok())
@@ -2730,12 +2878,12 @@ async fn run_worker_inner(
     } else {
         WorkerSandboxMode::None
     };
-    let is_linux_ns = matches!(resolved_sandbox_mode, WorkerSandboxMode::LinuxNs { .. });
+    let is_sandboxed = is_sandboxed_mode(&sandbox_mode);
 
     let plugins_dir = config.worker_codegen_plugins_dir();
-    let enable_cgu_sharding = config.worker.enable_cgu_sharding && !is_linux_ns;
+    let enable_cgu_sharding = config.worker.enable_cgu_sharding && !is_sandboxed;
     let enable_bitcode_sharding =
-        config.worker.enable_cgu_sharding && (!is_linux_ns || helper_exe.is_some());
+        config.worker.enable_cgu_sharding && (!is_sandboxed || helper_exe.is_some());
 
     let driver_bin = match driver_target_exe {
         Some(exe) => match crate::worker::lld_driver::ensure_lld_driver_symlink(
@@ -3127,7 +3275,7 @@ async fn run_worker_inner(
                 supports_conditional_overlapped_upload: true,
                 tenant_pool: config.worker.tenant_pool.clone(),
                 sandbox_mode: sandbox_mode.clone(),
-                supports_manifest_dir_mount: is_linux_ns,
+                supports_manifest_dir_mount: is_sandboxed,
                 supports_workspace_layout: true,
                 clang: discovered_clang.as_ref().as_ref().map(|c| c.info.clone()),
                 supports_darwin_dsymutil: allow_sysroot_lld && dsymutil_bin.is_some(),
@@ -3256,6 +3404,8 @@ async fn run_worker_inner(
 
         backoff = Duration::from_millis(500);
         *active_out_tx.lock().expect("active_out_tx mutex poisoned") = Some(out_tx.clone());
+        let mut warm_tenants_rx = warm_tenants_tracker.subscribe();
+        warm_tenants_rx.borrow_and_update();
         if out_tx
             .send(WorkerToCoordinator {
                 msg: Some(worker_to_coordinator::Msg::Heartbeat(WorkerHeartbeat {
@@ -3263,7 +3413,7 @@ async fn run_worker_inner(
                     speed_score: load_speed_score(&speed_score),
                     rtt_ms: measured_rtt_ms,
                     ping_seq: 0,
-                    warm_tenants: Vec::new(),
+                    warm_tenants: warm_tenants_tracker.snapshot(),
                 })),
             })
             .await
@@ -3341,6 +3491,7 @@ async fn run_worker_inner(
         let mut stream_closed = false;
         let mut next_ping_seq: u64 = 1;
         let mut pending_pings: HashMap<u64, Instant> = HashMap::new();
+        let mut warm_hb_deadline: Option<tokio::time::Instant> = None;
 
         loop {
             while job_tasks.try_join_next().is_some() {}
@@ -3381,7 +3532,36 @@ async fn run_worker_inner(
                     );
                     break;
                 }
+                Ok(()) = warm_tenants_rx.changed(), if warm_hb_deadline.is_none() => {
+                    warm_hb_deadline =
+                        Some(tokio::time::Instant::now() + WARM_TENANTS_HEARTBEAT_DEBOUNCE);
+                }
+                _ = async {
+                    if let Some(deadline) = warm_hb_deadline {
+                        tokio::time::sleep_until(deadline).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                }, if warm_hb_deadline.is_some() => {
+                    warm_hb_deadline = None;
+                    warm_tenants_rx.borrow_and_update();
+                    let hb = WorkerToCoordinator {
+                        msg: Some(worker_to_coordinator::Msg::Heartbeat(WorkerHeartbeat {
+                            active_jobs: active_jobs.load(Ordering::Relaxed),
+                            speed_score: load_speed_score(&speed_score),
+                            rtt_ms: measured_rtt_ms,
+                            ping_seq: 0,
+                            warm_tenants: warm_tenants_tracker.snapshot(),
+                        })),
+                    };
+                    if out_tx.send(hb).await.is_err() {
+                        stream_closed = true;
+                        break;
+                    }
+                }
                 _ = hb_interval.tick() => {
+                    warm_hb_deadline = None;
+                    warm_tenants_rx.borrow_and_update();
                     let now = Instant::now();
                     pending_pings.retain(|_, sent_at| {
                         now.saturating_duration_since(*sent_at) < Duration::from_secs(30)
@@ -3405,7 +3585,7 @@ async fn run_worker_inner(
                             speed_score: load_speed_score(&speed_score),
                             rtt_ms: measured_rtt_ms,
                             ping_seq: seq,
-                            warm_tenants: Vec::new(),
+                            warm_tenants: warm_tenants_tracker.snapshot(),
                         })),
                     };
                     if out_tx.send(hb).await.is_err() {
@@ -3436,6 +3616,21 @@ async fn run_worker_inner(
                                                 JobExecutionError {
                                                     job_id: assign.job_id,
                                                     reason: "worker draining".to_string(),
+                                                },
+                                            )),
+                                        })
+                                        .await;
+                                    continue;
+                                }
+                                if let Err(reason) =
+                                    validate_assigned_tenant_id(&sandbox_mode, &assign.tenant_id)
+                                {
+                                    let _ = out_tx
+                                        .send(WorkerToCoordinator {
+                                            msg: Some(worker_to_coordinator::Msg::JobError(
+                                                JobExecutionError {
+                                                    job_id: assign.job_id,
+                                                    reason,
                                                 },
                                             )),
                                         })
@@ -3556,7 +3751,7 @@ async fn run_worker_inner(
                                         local_cas_c,
                                         max_cached_binary_bytes,
                                         requested_parallel_frontend_threads,
-                                        is_linux_ns,
+                                        is_sandboxed,
                                         enable_bitcode_sharding,
                                         requested_cpu_slots,
                                         cpu_cores,
@@ -3906,6 +4101,8 @@ async fn run_worker_inner(
                                 });
                             }
                             Some(coordinator_to_worker::Msg::HeartbeatAck(ack)) => {
+                                warm_tenants_tracker
+                                    .set_other_tenants_queued(ack.other_tenants_queued);
                                 if let Some(sent_at) = pending_pings.remove(&ack.ping_seq) {
                                     let sample_ms = sent_at.elapsed().as_secs_f64() * 1000.0;
                                     measured_rtt_ms = update_rtt_ewma(measured_rtt_ms, sample_ms);
@@ -3927,6 +4124,18 @@ async fn run_worker_inner(
                                         &out_tx,
                                         &task,
                                         "worker draining".to_string(),
+                                        Instant::now(),
+                                    )
+                                    .await;
+                                    continue;
+                                }
+                                if let Err(reason) =
+                                    validate_assigned_tenant_id(&sandbox_mode, &task.tenant_id)
+                                {
+                                    send_bitcode_cgu_done_err(
+                                        &out_tx,
+                                        &task,
+                                        reason,
                                         Instant::now(),
                                     )
                                     .await;
@@ -4030,6 +4239,21 @@ async fn run_worker_inner(
                                         .await;
                                     continue;
                                 }
+                                if let Err(reason) =
+                                    validate_assigned_tenant_id(&sandbox_mode, &assign.tenant_id)
+                                {
+                                    let _ = out_tx
+                                        .send(WorkerToCoordinator {
+                                            msg: Some(worker_to_coordinator::Msg::JobError(
+                                                JobExecutionError {
+                                                    job_id: assign.job_id,
+                                                    reason,
+                                                },
+                                            )),
+                                        })
+                                        .await;
+                                    continue;
+                                }
                                 let job_id = assign.job_id;
                                 let Some(req) = assign.request else {
                                     let _ = out_tx
@@ -4124,7 +4348,7 @@ async fn run_worker_inner(
                                     speed_score: load_speed_score(&speed_score),
                                     rtt_ms: measured_rtt_ms,
                                     ping_seq: 0,
-                                    warm_tenants: Vec::new(),
+                                    warm_tenants: warm_tenants_tracker.snapshot(),
                                 })),
                             };
                             if out_tx.send(hb).await.is_err() {
@@ -4215,6 +4439,7 @@ async fn run_worker_inner(
         }
 
         *active_out_tx.lock().expect("active_out_tx mutex poisoned") = None;
+        warm_tenants_tracker.set_other_tenants_queued(false);
         drop(_session_secret_guard);
 
         // Drain and fire all active cancellations immediately so no orphaned rustc processes survive.
@@ -5521,7 +5746,7 @@ async fn run_assigned_job(
     local_cas_for_direct_fetch: Option<Arc<CasStore>>,
     max_cached_binary_bytes: Option<u64>,
     requested_parallel_frontend_threads: u32,
-    is_linux_ns: bool,
+    is_sandboxed: bool,
     enable_bitcode_sharding: bool,
     requested_cpu_slots: u32,
     cpu_cores: u32,
@@ -5549,22 +5774,22 @@ async fn run_assigned_job(
             .await;
         return;
     }
-    if !is_linux_ns && crate::action_key::requested_manifest_dir_mount(&req).is_some() {
+    if !is_sandboxed && crate::action_key::requested_manifest_dir_mount(&req).is_some() {
         remove_cancel(&active_cancels, &job_id);
         send_job_error(
             &out_tx,
             job_id,
-            "real manifest dir mount requires linux-ns sandbox mode".to_string(),
+            "real manifest dir mount requires a sandboxed worker".to_string(),
         )
         .await;
         return;
     }
-    if is_linux_ns && shard_spec.is_some() {
+    if is_sandboxed && shard_spec.is_some() {
         remove_cancel(&active_cancels, &job_id);
         send_job_error(
             &out_tx,
             job_id,
-            "sharding disabled in linux-ns sandbox mode".to_string(),
+            "sharding disabled in sandboxed mode".to_string(),
         )
         .await;
         return;
@@ -5816,7 +6041,7 @@ async fn run_assigned_job(
         }
     };
 
-    let lease: Option<JobserverLease> = if is_linux_ns {
+    let lease: Option<JobserverLease> = if is_sandboxed {
         None
     } else {
         let lease_res = tokio::select! {
@@ -5856,7 +6081,7 @@ async fn run_assigned_job(
         let mut clamped = requested_parallel_frontend_threads
             .min(crate::config::MAX_PARALLEL_FRONTEND_THREADS)
             .min(effective_cpu_slots);
-        if !is_linux_ns {
+        if !is_sandboxed {
             clamped = clamped.min(u32::try_from(jobserver.budget()).unwrap_or(u32::MAX));
         }
         if clamped >= 2 { clamped } else { 0 }
@@ -6104,7 +6329,7 @@ async fn run_assigned_job(
         (None, None)
     };
 
-    let (slot_control_tx, slot_control_task) = if is_linux_ns
+    let (slot_control_tx, slot_control_task) = if is_sandboxed
         && ((effective_cpu_slots >= 2 && !is_sharded && codegen_slot_cap > 1)
             || link_mode == LinkMode::ClientVirtualSysroot)
     {
@@ -14731,5 +14956,101 @@ mod tests {
         unlimited.record_dynamic_installed("1.98.0-x86_64-unknown-linux-gnu", t0);
         unlimited.record_dynamic_installed("1.97.0-x86_64-unknown-linux-gnu", t0 + Duration::from_secs(1));
         assert_eq!(unlimited.select_eviction_victim(), EvictionDecision::NotNeeded);
+    }
+
+    #[test]
+    fn validate_assigned_tenant_id_enforces_non_empty_in_microvm_mode() {
+        assert!(validate_assigned_tenant_id("none", "").is_ok());
+        assert!(validate_assigned_tenant_id("linux-ns", "").is_ok());
+        assert!(validate_assigned_tenant_id("kvm-microvm", "").is_err());
+        assert!(validate_assigned_tenant_id("kvm-microvm", "   \t ").is_err());
+        assert!(validate_assigned_tenant_id("kvm-microvm", "legacy").is_ok());
+        assert!(validate_assigned_tenant_id("kvm-microvm", "public").is_ok());
+        assert!(validate_assigned_tenant_id("kvm-microvm", "tenant-a").is_ok());
+    }
+
+    #[tokio::test]
+    async fn run_worker_fails_closed_for_kvm_microvm_mode_until_b4() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        config.worker.coordinator_url = "http://127.0.0.1:1".to_string();
+        config.worker.sandbox_mode = "kvm-microvm".to_string();
+
+        let worker_id_path = config.worker_id_file_path();
+        let (_tx, rx) = oneshot::channel();
+        let err = run_worker_with_shutdown(&config, rx)
+            .await
+            .expect_err("expected kvm-microvm mode to fail closed");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("kvm-microvm"),
+            "expected error mentioning kvm-microvm, got: {msg}"
+        );
+        assert!(
+            !worker_id_path.exists(),
+            "worker_id file should not be persisted when startup fails closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn warm_tenants_tracker_dedups_caps_notifies_and_stores_pressure_hint() {
+        let tracker = WarmTenantsTracker::new();
+        let mut rx = tracker.subscribe();
+        rx.borrow_and_update();
+
+        assert!(!tracker.add_warm_tenant(""));
+        assert!(!rx.has_changed().unwrap());
+
+        assert!(tracker.add_warm_tenant("tenant-b"));
+        assert!(rx.has_changed().unwrap());
+        rx.borrow_and_update();
+
+        assert!(!tracker.add_warm_tenant("tenant-b"));
+        assert!(!rx.has_changed().unwrap());
+
+        assert!(tracker.add_warm_tenant("tenant-a"));
+        assert!(rx.has_changed().unwrap());
+        rx.borrow_and_update();
+        assert_eq!(
+            tracker.snapshot(),
+            vec!["tenant-a".to_string(), "tenant-b".to_string()]
+        );
+
+        assert!(!tracker.remove_warm_tenant("missing"));
+        assert!(!rx.has_changed().unwrap());
+        assert!(tracker.remove_warm_tenant("tenant-a"));
+        assert!(rx.has_changed().unwrap());
+        rx.borrow_and_update();
+        assert_eq!(tracker.snapshot(), vec!["tenant-b".to_string()]);
+
+        // set_warm_tenants filters empty, deduplicates, sorts, and caps at MAX_WARM_TENANTS_PER_HEARTBEAT.
+        let mut inputs = vec![String::new(), "z-dup".to_string(), "z-dup".to_string()];
+        for i in 0..(crate::config::MAX_WARM_TENANTS_PER_HEARTBEAT + 20) {
+            inputs.push(format!("tenant-{i:04}"));
+        }
+        assert!(tracker.set_warm_tenants(inputs.clone()));
+        assert!(rx.has_changed().unwrap());
+        rx.borrow_and_update();
+        let snap = tracker.snapshot();
+        assert_eq!(snap.len(), crate::config::MAX_WARM_TENANTS_PER_HEARTBEAT);
+        assert!(!snap.iter().any(|s| s.is_empty()));
+        assert!(snap.windows(2).all(|w| w[0] < w[1]));
+
+        // Setting the exact same set does not notify.
+        assert!(!tracker.set_warm_tenants(snap.clone()));
+        assert!(!rx.has_changed().unwrap());
+
+        // add_warm_tenant refuses once capped.
+        assert!(!tracker.add_warm_tenant("zz-over-cap"));
+        assert!(!rx.has_changed().unwrap());
+
+        assert!(!tracker.other_tenants_queued());
+        tracker.set_other_tenants_queued(true);
+        assert!(tracker.other_tenants_queued());
+        tracker.set_other_tenants_queued(false);
+        assert!(!tracker.other_tenants_queued());
     }
 }
