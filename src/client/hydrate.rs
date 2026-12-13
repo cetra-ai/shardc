@@ -125,7 +125,13 @@ pub fn format_hydration_reason(raw_reason: &str) -> String {
         "doctest_manifest_env_dep" => {
             "doctest uses env!(\"CARGO_MANIFEST_DIR\")".to_string()
         }
-        "darwin_rustdoc_deferred_m14c" => "macOS rustdoc --test (runs locally)".to_string(),
+        "darwin_rustdoc_debuginfo_local" => {
+            "macOS rustdoc --test with debuginfo (runs locally)".to_string()
+        }
+        "shadow_proc_macro_cas_evicted" => "shadow proc-macro evicted from cache".to_string(),
+        "shadow_svh_mismatch_local_fallback" => {
+            "shadow proc-macro SVH mismatch (runs locally)".to_string()
+        }
         "no_rustdoc_worker" => "no rustdoc-capable worker online".to_string(),
         "" => "local fallback".to_string(),
         other => other.to_string(),
@@ -3780,6 +3786,18 @@ mod tests {
         assert_eq!(
             format_hydration_reason("compile_error_local_fallback"),
             "compile error local retry"
+        );
+        assert_eq!(
+            format_hydration_reason("darwin_rustdoc_debuginfo_local"),
+            "macOS rustdoc --test with debuginfo (runs locally)"
+        );
+        assert_eq!(
+            format_hydration_reason("shadow_proc_macro_cas_evicted"),
+            "shadow proc-macro evicted from cache"
+        );
+        assert_eq!(
+            format_hydration_reason("shadow_svh_mismatch_local_fallback"),
+            "shadow proc-macro SVH mismatch (runs locally)"
         );
         assert_eq!(format_hydration_reason(""), "local fallback");
         assert_eq!(format_hydration_reason("  custom_reason  "), "custom_reason");

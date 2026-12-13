@@ -467,7 +467,9 @@ pub(crate) fn build_crate_span_wire(
     client_env: &HashMap<String, String>,
 ) -> CrateSpanWire {
     let meta = trace.crate_meta();
-    let kind = if trace.is_clippy() {
+    let kind = if trace.is_rustdoc_test() {
+        CrateKindProto::CrateKindRustdocTest
+    } else if trace.is_clippy() {
         CrateKindProto::CrateKindClippy
     } else if meta.is_proc_macro {
         CrateKindProto::CrateKindProcMacro
@@ -537,6 +539,8 @@ pub(crate) fn build_crate_span_wire(
         ""
     } else if !is_remote_success {
         "local_fallback"
+    } else if trace.is_rustdoc_test() {
+        "remote_rustdoc_test"
     } else if link_mode == "client_virtual_sysroot"
         && crate::worker::toolchain::is_darwin_target(target_triple)
     {
@@ -698,5 +702,92 @@ esac
                 .await
                 .is_none()
         );
+    }
+
+    #[test]
+    fn build_crate_span_wire_classifies_rustdoc_test_linux_darwin_fallback_and_error() {
+        let cwd = Path::new("/ws");
+        let env = HashMap::new();
+        let ok_out = WrapOutput {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        };
+        let err_out = WrapOutput {
+            exit_code: 101,
+            stdout: Vec::new(),
+            stderr: b"error[E0425]: cannot find value `x` in this scope\n".to_vec(),
+        };
+
+        // 1. Remote success on Linux (even on a proc-macro --test crate).
+        let mut linux_ok = TraceSession::start(
+            None,
+            &[
+                "--crate-name".to_string(),
+                "my_pm_doctests".to_string(),
+                "--crate-type".to_string(),
+                "proc-macro".to_string(),
+                "--test".to_string(),
+                "--target".to_string(),
+                "x86_64-unknown-linux-gnu".to_string(),
+            ],
+        );
+        linux_ok.set_is_rustdoc_test(true);
+        linux_ok.set_outcome("remote_miss", None);
+        let linux_span = build_crate_span_wire(&linux_ok, &ok_out, cwd, &env);
+        assert_eq!(linux_span.kind, CrateKindProto::CrateKindRustdocTest as i32);
+        assert_eq!(linux_span.offload_category, "remote_rustdoc_test");
+
+        // 2. Remote success on Darwin client_virtual_sysroot with shadow proc-macro.
+        let mut darwin_ok = TraceSession::start(
+            None,
+            &[
+                "--crate-name".to_string(),
+                "my_darwin_doctests".to_string(),
+                "--test".to_string(),
+                "--target".to_string(),
+                "aarch64-apple-darwin".to_string(),
+            ],
+        );
+        darwin_ok.set_is_rustdoc_test(true);
+        darwin_ok.set_link_mode(Some("client_virtual_sysroot"));
+        darwin_ok.set_shadow_proc_macro_count(1);
+        darwin_ok.set_outcome("remote_hit", None);
+        let darwin_span = build_crate_span_wire(&darwin_ok, &ok_out, cwd, &env);
+        assert_eq!(
+            darwin_span.kind,
+            CrateKindProto::CrateKindRustdocTest as i32
+        );
+        assert_eq!(darwin_span.offload_category, "remote_rustdoc_test");
+        assert_eq!(darwin_span.shadow_proc_macro_count, 1);
+
+        // 3. Local fallback.
+        let mut fb = TraceSession::start(
+            None,
+            &[
+                "--crate-name".to_string(),
+                "my_fb_doctests".to_string(),
+                "--test".to_string(),
+            ],
+        );
+        fb.set_is_rustdoc_test(true);
+        fb.set_fallback("darwin_rustdoc_debuginfo_local");
+        let fb_span = build_crate_span_wire(&fb, &ok_out, cwd, &env);
+        assert_eq!(fb_span.kind, CrateKindProto::CrateKindRustdocTest as i32);
+        assert_eq!(
+            fb_span.outcome,
+            CrateOutcomeProto::CrateOutcomeLocalFallback as i32
+        );
+        assert_eq!(fb_span.offload_category, "local_fallback");
+        assert_eq!(fb_span.fallback_reason, "darwin_rustdoc_debuginfo_local");
+
+        // 4. Compile error (exit_code = 101).
+        let err_span = build_crate_span_wire(&linux_ok, &err_out, cwd, &env);
+        assert_eq!(err_span.kind, CrateKindProto::CrateKindRustdocTest as i32);
+        assert_eq!(
+            err_span.outcome,
+            CrateOutcomeProto::CrateOutcomeCompileError as i32
+        );
+        assert_eq!(err_span.offload_category, "");
     }
 }

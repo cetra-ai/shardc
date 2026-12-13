@@ -116,7 +116,7 @@ impl Default for ClientConfig {
             disable: false,
             colocated_worker: false,
             max_source_bytes: 64 * 1024 * 1024,
-            max_cargo_jobs: 64,
+            max_cargo_jobs: 512,
             max_local_jobs: None,
             speculative_hedge_delay_ms: 0,
             daemon_idle_timeout_secs: 600,
@@ -175,7 +175,7 @@ pub const DEFAULT_CRATES_IO_BASE_URL: &str = "https://static.crates.io/crates";
 pub const DEFAULT_COORDINATOR_MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_CAS_PUBLIC_RESERVED_BYTES: u64 = 10 * 1024 * 1024 * 1024; // 10 GiB
 pub const DEFAULT_MAX_SESSIONS_PER_TENANT: usize = 64;
-pub const DEFAULT_MAX_QUEUED_JOBS_PER_TENANT: usize = 128;
+pub const DEFAULT_MAX_QUEUED_JOBS_PER_TENANT: usize = 512;
 pub const DEFAULT_MAX_ESTIMATED_DURATION_MS: u64 = 600_000;
 pub const DEFAULT_MAX_PRIVATE_AC_ENTRIES_PER_TENANT: u64 = 50_000;
 pub const DEFAULT_CRATES_IO_MAX_CONCURRENT_PER_TENANT: usize = 4;
@@ -1789,6 +1789,7 @@ mod tests {
     fn config_defaults_and_role_partitioning() {
         let mut cfg = Config::default();
         assert_eq!(cfg.client.coordinator_url, "http://127.0.0.1:9876");
+        assert_eq!(cfg.client.max_cargo_jobs, 512);
         assert_eq!(cfg.client.speculative_hedge_delay_ms, 0);
         assert_eq!(cfg.worker.coordinator_url, "http://127.0.0.1:9876");
         assert_eq!(cfg.coordinator.listen_addr, "0.0.0.0:9876");
@@ -3763,6 +3764,7 @@ async_c_cache_puts = false
     #[test]
     fn m9d_quota_and_metrics_config_defaults_env_and_validation() {
         let mut default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert_eq!(DEFAULT_MAX_QUEUED_JOBS_PER_TENANT, 512);
         assert_eq!(
             default_cfg.coordinator.max_queued_jobs_per_tenant,
             DEFAULT_MAX_QUEUED_JOBS_PER_TENANT

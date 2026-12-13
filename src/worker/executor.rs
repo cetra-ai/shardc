@@ -4379,6 +4379,7 @@ impl Executor for LocalProcessExecutor {
             };
         }
 
+        let mut doctest_expected_exe_count: Option<usize> = None;
         if let Some(ref rustdoc_cfg) = ctx.rustdoc_test {
             let cap_dir = capture_dir.clone();
             let emit_dir = ctx.sandbox.emit_dir.clone();
@@ -4404,7 +4405,9 @@ impl Executor for LocalProcessExecutor {
                 res = consolidate_fut => res,
             };
             match consolidate_res {
-                Ok(Ok(_manifest)) => {}
+                Ok(Ok(manifest)) => {
+                    doctest_expected_exe_count = Some(manifest.executables.len());
+                }
                 Ok(Err(e)) => {
                     return ExecutionOutcome::ExecutionError(format!(
                         "failed consolidating captured doctests: {e:#}"
@@ -4450,6 +4453,7 @@ impl Executor for LocalProcessExecutor {
             && crate::action_key::args_request_packed_split_debuginfo(&ctx.normalized_args)
             && crate::action_key::args_enable_debuginfo(&ctx.normalized_args);
         let mut saw_valid_macho_exe = false;
+        let mut valid_macho_exe_count: usize = 0;
         let mut saw_dsym_dwarf = false;
         let mut to_upload: Vec<OutputUploadEntry> = Vec::with_capacity(emitted.len());
         let mut outputs = Vec::with_capacity(emitted.len());
@@ -4468,7 +4472,9 @@ impl Executor for LocalProcessExecutor {
                 && !is_depfile
                 && !rel_path.ends_with(".rmeta")
                 && !rel_path.ends_with(".rlib")
-                && !rel_path.contains(".dSYM/");
+                && !rel_path.contains(".dSYM/")
+                && !(ctx.rustdoc_test.is_some()
+                    && rel_path == crate::doctest::DOCTEST_MANIFEST_FILENAME);
             let should_scan_leak = !is_depfile
                 && !rel_path.ends_with(".rmeta")
                 && !(is_darwin_sysroot && rel_path.contains(".dSYM/"))
@@ -4648,6 +4654,7 @@ impl Executor for LocalProcessExecutor {
                             };
                         }
                         saw_valid_macho_exe = true;
+                        valid_macho_exe_count += 1;
                     } else if !is_darwin_sysroot
                         && matches!(
                             ctx.link_mode,
@@ -4721,6 +4728,7 @@ impl Executor for LocalProcessExecutor {
                 } => {
                     if is_valid_macho_exe {
                         saw_valid_macho_exe = true;
+                        valid_macho_exe_count += 1;
                     }
                     path_leaks.merge(leaks);
                     if seen_digests.insert(digest.clone()) && !already_uploaded.contains(&digest) {
@@ -4743,12 +4751,18 @@ impl Executor for LocalProcessExecutor {
             }
         }
 
-        if is_darwin_sysroot && !saw_valid_macho_exe {
-            return ExecutionOutcome::LinkFallback {
-                reason: "Darwin ClientVirtualSysroot link produced no valid ARM64 Mach-O executable"
-                    .to_string(),
-                missing_native_libs: Vec::new(),
+        if is_darwin_sysroot {
+            let missing_macho_exe = match doctest_expected_exe_count {
+                Some(expected) => valid_macho_exe_count != expected,
+                None => !saw_valid_macho_exe,
             };
+            if missing_macho_exe {
+                return ExecutionOutcome::LinkFallback {
+                    reason: "Darwin ClientVirtualSysroot link produced no valid ARM64 Mach-O executable"
+                        .to_string(),
+                    missing_native_libs: Vec::new(),
+                };
+            }
         }
         if expects_darwin_dsym && !saw_dsym_dwarf {
             return ExecutionOutcome::LinkFallback {
@@ -11151,6 +11165,249 @@ done
                 assert_eq!(missing_native_libs, vec!["bar".to_string(), "foo".to_string()]);
             }
             other => panic!("expected LinkFallback with missing libs, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_rustdoc_test_darwin_macho_manifest_exemption_zero_exe_and_corrupt_rejection() {
+        use crate::cas::decode_inline_blob;
+        use crate::doctest::{DOCTEST_MANIFEST_FILENAME, DoctestManifest};
+        use crate::proto::RustdocMergeMode;
+
+        let dir = TempDir::new().unwrap();
+        let mgr = SandboxManager::new(
+            dir.path().join("cas"),
+            dir.path().join("work"),
+            32 * 1024 * 1024,
+            true,
+        )
+        .unwrap();
+
+        let capture_script = dir.path().join("fake-doctest-capture.sh");
+        std::fs::write(
+            &capture_script,
+            "#!/bin/sh\nset -e\ncp \"$1\" \"$SHARDC_DOCTEST_CAPTURE_DIR/bin-captured-$$\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&capture_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let darwin_meta = crate::client::sysroot::SysrootMetadata {
+            version: crate::client::sysroot::SYSROOT_METADATA_VERSION,
+            flavor: crate::client::sysroot::SysrootFlavor::Darwin,
+            target_triple: "aarch64-apple-darwin".to_string(),
+            client_glibc: None,
+            pt_interp: None,
+            has_pie_crt: false,
+            has_non_pie_crt: false,
+            sdk_version: Some("14.5".to_string()),
+            min_macos_version: Some("13.0".to_string()),
+            arch: Some("arm64".to_string()),
+            ext_dirs: Vec::new(),
+            framework_dirs: Vec::new(),
+        };
+        let meta_bytes = serde_json::to_vec(&darwin_meta).unwrap();
+
+        let payload_path = dir.path().join("doctest_payload.bin");
+        let fake_rustdoc_with_exe = dir.path().join("fake-rustdoc-darwin-exe.sh");
+        std::fs::write(
+            &fake_rustdoc_with_exe,
+            format!(
+                r#"#!/bin/sh
+set -e
+runtool=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--test-runtool" ]; then
+    runtool="$a"
+    break
+  fi
+  prev="$a"
+done
+"$runtool" "{payload}"
+"#,
+                payload = payload_path.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            &fake_rustdoc_with_exe,
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+
+        let fake_rustdoc_zero_exe = dir.path().join("fake-rustdoc-darwin-zero.sh");
+        std::fs::write(&fake_rustdoc_zero_exe, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(
+            &fake_rustdoc_zero_exe,
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+
+        let run_case = |job_id: &str, payload: Option<Vec<u8>>| {
+            let mgr = &mgr;
+            let meta_bytes = &meta_bytes;
+            let payload_path = &payload_path;
+            let capture_script = capture_script.clone();
+            let rustc_bin = if let Some(bytes) = payload {
+                std::fs::write(payload_path, bytes).unwrap();
+                fake_rustdoc_with_exe.clone()
+            } else {
+                fake_rustdoc_zero_exe.clone()
+            };
+            let job_id = job_id.to_string();
+            async move {
+                let sb = mgr.materialize(&job_id, &[]).unwrap();
+                let sysroot_dir = sb.job_dir.join("sysroot");
+                std::fs::create_dir_all(&sysroot_dir).unwrap();
+                std::fs::write(sysroot_dir.join("metadata.json"), meta_bytes).unwrap();
+                let (_tx, rx) = tokio::sync::oneshot::channel();
+                LocalProcessExecutor::new()
+                    .execute(
+                        ExecutionContext {
+                            job_id,
+                            rustc_bin,
+                            sandbox: sb,
+                            normalized_args: vec![
+                                "--test".to_string(),
+                                "--".to_string(),
+                                format!("{CANONICAL_PREFIX}/src/lib.rs"),
+                            ],
+                            normalized_env: Vec::new(),
+                            timeout: Duration::from_secs(10),
+                            jobserver_fifo: None,
+                            pipelined_tx: None,
+                            shard_execution: None,
+                            link_mode: LinkMode::ClientVirtualSysroot,
+                            worker_glibc: None,
+                            sysroot_lld: Some(SysrootLldConfig {
+                                lld_bin: PathBuf::from("/usr/bin/rust-lld"),
+                                driver_bin: PathBuf::from("/usr/bin/false"),
+                                target_triple: "aarch64-apple-darwin".to_string(),
+                                dsymutil_bin: None,
+                            }),
+                            bitcode_shard: None,
+                            parallel_frontend_threads: 0,
+                            cpu_slots: 1,
+                            slot_control_tx: None,
+                            rustdoc_test: Some(RustdocTestExecConfig {
+                                merge_mode: RustdocMergeMode::RustdocMergeDefault,
+                                rustc_release: "1.99.1".to_string(),
+                                target_triple: "aarch64-apple-darwin".to_string(),
+                                capture_bin: capture_script,
+                            }),
+                        },
+                        rx,
+                        Arc::new(MockUploader::default()),
+                    )
+                    .await
+            }
+        };
+
+        let valid_hdr =
+            make_test_macho_arm64_header(MACHO_CPU_TYPE_ARM64, MACHO_FILETYPE_EXECUTE, 0);
+
+        // 1. Small 1-exe case (<= MAX_INLINE_OUTPUT_FILE_BYTES)
+        match run_case("job_rd_darwin_small", Some(valid_hdr.to_vec())).await {
+            ExecutionOutcome::Completed {
+                result,
+                inline_outputs,
+            } => {
+                assert_eq!(result.exit_code, 0);
+                let manifest_out = result
+                    .outputs
+                    .iter()
+                    .find(|o| o.rel_path == DOCTEST_MANIFEST_FILENAME)
+                    .expect("doctest-manifest.json output");
+                assert!(
+                    result
+                        .outputs
+                        .iter()
+                        .any(|o| o.rel_path == "doctests/0/rust_out"),
+                    "expected doctests/0/rust_out in {:?}",
+                    result.outputs
+                );
+                let (_, manifest_bytes) = inline_outputs
+                    .iter()
+                    .map(|b| decode_inline_blob(b.clone(), MAX_INLINE_OUTPUT_TOTAL_BYTES).unwrap())
+                    .find(|(d, _)| d == &manifest_out.digest)
+                    .unwrap();
+                let manifest: DoctestManifest = serde_json::from_slice(&manifest_bytes).unwrap();
+                assert_eq!(manifest.executables.len(), 1);
+            }
+            other => panic!("expected Completed for small Darwin doctest, got {other:?}"),
+        }
+
+        // 2. Large 1-exe case (> MAX_INLINE_OUTPUT_FILE_BYTES)
+        let mut large_payload = vec![0u8; MAX_INLINE_OUTPUT_FILE_BYTES + 4096];
+        large_payload[..valid_hdr.len()].copy_from_slice(&valid_hdr);
+        match run_case("job_rd_darwin_large", Some(large_payload)).await {
+            ExecutionOutcome::Completed {
+                result,
+                inline_outputs,
+            } => {
+                assert_eq!(result.exit_code, 0);
+                let manifest_out = result
+                    .outputs
+                    .iter()
+                    .find(|o| o.rel_path == DOCTEST_MANIFEST_FILENAME)
+                    .expect("doctest-manifest.json output");
+                let bin_out = result
+                    .outputs
+                    .iter()
+                    .find(|o| o.rel_path == "doctests/0/rust_out")
+                    .expect("doctests/0/rust_out output");
+                assert!(bin_out.size_bytes > MAX_INLINE_OUTPUT_FILE_BYTES as u64);
+                let (_, manifest_bytes) = inline_outputs
+                    .iter()
+                    .map(|b| decode_inline_blob(b.clone(), MAX_INLINE_OUTPUT_TOTAL_BYTES).unwrap())
+                    .find(|(d, _)| d == &manifest_out.digest)
+                    .unwrap();
+                let manifest: DoctestManifest = serde_json::from_slice(&manifest_bytes).unwrap();
+                assert_eq!(manifest.executables.len(), 1);
+                assert_eq!(manifest.executables[0].digest, bin_out.digest);
+            }
+            other => panic!("expected Completed for large Darwin doctest, got {other:?}"),
+        }
+
+        // 3. 0-exe case: fake rustdoc exits 0 without calling --test-runtool
+        match run_case("job_rd_darwin_zero_exe", None).await {
+            ExecutionOutcome::Completed {
+                result,
+                inline_outputs,
+            } => {
+                assert_eq!(result.exit_code, 0);
+                assert_eq!(
+                    result.outputs.len(),
+                    1,
+                    "expected only doctest-manifest.json, got {:?}",
+                    result.outputs
+                );
+                assert_eq!(result.outputs[0].rel_path, DOCTEST_MANIFEST_FILENAME);
+                let (_, manifest_bytes) = inline_outputs
+                    .iter()
+                    .map(|b| decode_inline_blob(b.clone(), MAX_INLINE_OUTPUT_TOTAL_BYTES).unwrap())
+                    .find(|(d, _)| d == &result.outputs[0].digest)
+                    .unwrap();
+                let manifest: DoctestManifest = serde_json::from_slice(&manifest_bytes).unwrap();
+                assert!(manifest.executables.is_empty());
+            }
+            other => panic!("expected Completed for 0-exe Darwin doctest, got {other:?}"),
+        }
+
+        // 4. Corrupt-exe case: valid MH_MAGIC_64 + invalid filetype = 6 (MH_DYLIB)
+        let corrupt_hdr = make_test_macho_arm64_header(MACHO_CPU_TYPE_ARM64, 6, 0);
+        match run_case("job_rd_darwin_corrupt", Some(corrupt_hdr.to_vec())).await {
+            ExecutionOutcome::LinkFallback {
+                reason,
+                missing_native_libs,
+            } => {
+                assert!(
+                    reason.contains("invalid Darwin Mach-O output doctests/0/rust_out"),
+                    "unexpected LinkFallback reason: {reason}"
+                );
+                assert!(missing_native_libs.is_empty());
+            }
+            other => panic!("expected LinkFallback for corrupt Darwin doctest, got {other:?}"),
         }
     }
 }

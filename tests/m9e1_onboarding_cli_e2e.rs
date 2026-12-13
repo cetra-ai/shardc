@@ -887,7 +887,7 @@ async fn m9e1_e2e_doctor_json_reports_all_checks_healthy_and_diagnoses_failures(
         .await;
     assert_output_ok(&login_out, "login before doctor");
 
-    // 1. All 7 checks healthy -> exit 0, ok == true, every check == "pass".
+    // 1. All 8 checks healthy -> exit 0, ok == true (first 7 pass, cluster_clippy pass/warn).
     let doc_ok_out = env
         .command(work_dir.path(), &["doctor", "--json"])
         .output()
@@ -906,15 +906,24 @@ async fn m9e1_e2e_doctor_json_reports_all_checks_healthy_and_diagnoses_failures(
         "cluster_workers",
         "cas_access",
         "local_daemon",
+        "cluster_clippy",
     ];
     assert_eq!(checks.len(), expected_names.len());
     for (idx, name) in expected_names.iter().enumerate() {
         assert_eq!(checks[idx]["name"], *name);
-        assert_eq!(
-            checks[idx]["status"], "pass",
-            "expected {name} to pass, got {:?}",
-            checks[idx]
-        );
+        if *name == "cluster_clippy" {
+            assert!(
+                matches!(checks[idx]["status"].as_str(), Some("pass" | "warn")),
+                "expected cluster_clippy to be pass or warn, got {:?}",
+                checks[idx]
+            );
+        } else {
+            assert_eq!(
+                checks[idx]["status"], "pass",
+                "expected {name} to pass, got {:?}",
+                checks[idx]
+            );
+        }
     }
 
     // 2. Revoke the tenant token -> exit 1, ok == false, coordinator_auth == "fail".

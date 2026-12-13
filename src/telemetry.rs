@@ -44,6 +44,7 @@ const SAFE_BOOL_CARGO_FLAGS: &[&str] = &[
     "--offline",
     "--frozen",
     "--no-run",
+    "--doc",
 ];
 
 const SAFE_VALUE_CARGO_FLAGS: &[&str] = &[
@@ -793,5 +794,14 @@ mod tests {
             Item { err: true, primary: false, dur: 50, start: 200 },
         ];
         assert_eq!(pick(&many_errors, 3), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn sanitize_cargo_command_preserves_doc_flag() {
+        let args: Vec<String> = ["test", "--doc", "--release"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(sanitize_cargo_command(&args), "cargo test --doc --release");
     }
 }

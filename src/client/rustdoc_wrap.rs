@@ -5,6 +5,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Instant;
 
 use anyhow::Context;
 use tempfile::NamedTempFile;
@@ -41,9 +42,15 @@ use crate::client::rewrite::{
     PathMapping, extract_missing_compile_env_keys_streams, rewrite_stderr,
     should_fallback_on_compile_error_streams,
 };
+use crate::client::shadow::{
+    ShadowResolveContext, apply_shadow_substitutions_to_resolved_deps, resolve_shadow_proc_macros,
+};
+use crate::client::trace::TraceSession;
 use crate::client::wrap::{crate_learned_env_key, record_learned_env_and_warn_secrets};
 use crate::client::wrap_common::{
-    exit_code_from_status, missing_stub_wrap_output, probe_driver_with_daemon_or_local,
+    WrapOutput, exit_code_from_status, finish_trace_and_upload_span, maybe_codesign_staged_macho,
+    missing_stub_wrap_output, probe_driver_with_daemon_or_local,
+    start_trace_session_for_invocation, stderr_indicates_crate_svh_mismatch,
 };
 use crate::config::Config;
 use crate::doctest::{DOCTEST_MANIFEST_FILENAME, DoctestManifest, validate_doctest_manifest};
@@ -314,9 +321,6 @@ pub(crate) fn classify_rustdoc_test_args(
     };
 
     let effective_target = pre_target_triple.as_deref().unwrap_or(host_triple);
-    if crate::worker::toolchain::is_darwin_target(effective_target) {
-        return RustdocClassification::LocalOnly("darwin_rustdoc_deferred_m14c");
-    }
     if let Err(reason) = is_remote_link_target_eligible(
         host_triple,
         effective_target,
@@ -328,6 +332,11 @@ pub(crate) fn classify_rustdoc_test_args(
     ) {
         return RustdocClassification::LocalOnly(reason);
     }
+
+    let is_darwin = crate::worker::toolchain::is_darwin_target(effective_target);
+    let mut darwin_link_arg_validator =
+        crate::coordinator::validate::DarwinLinkArgValidator::default();
+    let mut external_framework_search_dirs: Vec<PathBuf> = Vec::new();
 
     // Pass 2: validate and normalize rustdoc --test args.
     let mut normalized_args = Vec::with_capacity(expanded.len());
@@ -398,6 +407,14 @@ pub(crate) fn classify_rustdoc_test_args(
             normalized_args.push(arg.clone());
             i += 1;
             continue;
+        }
+
+        if arg == "-g" {
+            local_only!(if is_darwin {
+                "darwin_rustdoc_debuginfo_local"
+            } else {
+                "unsupported_rustdoc_flag"
+            });
         }
 
         if let Some(res) = take_eq_or_next(&expanded, i, "--target") {
@@ -727,7 +744,7 @@ pub(crate) fn classify_rustdoc_test_args(
                 &mut remote_link_disqualified,
                 &mut remote_link_strip_indices,
                 &mut remote_link_value_replacements,
-                None,
+                is_darwin.then_some(&mut darwin_link_arg_validator),
             );
             normalized_args.push(arg.clone());
             if two {
@@ -770,10 +787,17 @@ pub(crate) fn classify_rustdoc_test_args(
                 local_only!("empty -L value");
             }
             if let Some(d) = val.strip_prefix("framework=") {
+                if !is_darwin {
+                    local_only!("unsupported_rustdoc_flag");
+                }
                 if d.is_empty() {
                     local_only!("empty -L framework dir");
                 }
-                local_only!("unsupported_rustdoc_flag");
+                let dir_abs = lexical_normalize(&cwd.join(d));
+                if !external_framework_search_dirs.contains(&dir_abs) {
+                    external_framework_search_dirs.push(dir_abs);
+                }
+                requires_external_native_linking = true;
             } else if let Some(d) = val.strip_prefix("dependency=") {
                 if d.is_empty() {
                     local_only!("empty -L dependency dir");
@@ -916,6 +940,31 @@ pub(crate) fn classify_rustdoc_test_args(
         None,
     );
 
+    if is_darwin {
+        if darwin_link_arg_validator.finish().is_err() {
+            local_only!("unsupported codegen flag");
+        }
+        if debuginfo_enabled {
+            local_only!("darwin_rustdoc_debuginfo_local");
+        }
+        let insert_at = normalized_args
+            .iter()
+            .position(|a| a == "--")
+            .unwrap_or(normalized_args.len());
+        normalized_args.splice(
+            insert_at..insert_at,
+            ["-C".to_string(), "debuginfo=0".to_string()],
+        );
+        if insert_at <= input_rs_arg_idx {
+            input_rs_arg_idx += 2;
+        }
+        for ext in &mut direct_externs {
+            if insert_at <= ext.arg_idx {
+                ext.arg_idx += 2;
+            }
+        }
+    }
+
     let (merge_mode, expected_merged) =
         select_rustdoc_merge_mode(edition, rustc_release, merge_bootstrap);
     let has_unmerged_unsupported = has_unmerged_unsupported_test_args(&test_args_values);
@@ -945,7 +994,7 @@ pub(crate) fn classify_rustdoc_test_args(
         verbatim_static_files: Vec::new(),
         cli_native_libs: Vec::new(),
         external_native_search_dirs,
-        external_framework_search_dirs: Vec::new(),
+        external_framework_search_dirs,
         requires_external_native_linking,
         has_user_src_remap,
         debuginfo_enabled,
@@ -1081,7 +1130,9 @@ fn materialize_single_doctest_exe(
         tmp.as_file().flush()?;
         tmp.as_file()
             .set_permissions(fs::Permissions::from_mode(0o700))?;
-        tmp.into_temp_path().persist(dest).map_err(|e| e.error)?;
+        let tmp_path = tmp.into_temp_path();
+        maybe_codesign_staged_macho(&tmp_path, true)?;
+        tmp_path.persist(dest).map_err(|e| e.error)?;
         return Ok(());
     }
 
@@ -1152,7 +1203,9 @@ fn materialize_single_doctest_exe(
         tmp.as_file().flush()?;
         tmp.as_file()
             .set_permissions(fs::Permissions::from_mode(0o700))?;
-        tmp.into_temp_path().persist(dest).map_err(|e| e.error)?;
+        let tmp_path = tmp.into_temp_path();
+        maybe_codesign_staged_macho(&tmp_path, true)?;
+        tmp_path.persist(dest).map_err(|e| e.error)?;
         return Ok(());
     }
 
@@ -1378,11 +1431,54 @@ pub(crate) async fn execute_materialized_doctests(
     .await
 }
 
+async fn finish_rustdoc_local_fallback(
+    mut trace: Option<TraceSession>,
+    config: &Config,
+    args: &[String],
+    cwd: &Path,
+    client_env: &HashMap<String, String>,
+    daemon: Option<&DaemonClient>,
+    reason: &str,
+) -> anyhow::Result<i32> {
+    if let Some(t) = trace.as_mut() {
+        t.set_fallback(reason);
+    }
+    let local_started = Instant::now();
+    let res = run_local_rustdoc_with_hydration(config, args, cwd, reason).await;
+    if let Some(t) = trace.as_mut() {
+        t.add_local_exec_ms(local_started.elapsed().as_millis() as u64);
+    }
+    let exit_code = match &res {
+        Ok(rc) => *rc,
+        Err(_) => 1,
+    };
+    finish_trace_and_upload_span(
+        trace,
+        &WrapOutput {
+            exit_code,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        },
+        config,
+        cwd,
+        client_env,
+        daemon,
+        false,
+    )
+    .await;
+    res
+}
+
 pub(crate) async fn run_rustdoc_test_wrapper(
     config: &Config,
     args: &[String],
     cwd: &Path,
 ) -> anyhow::Result<i32> {
+    let mut trace = start_trace_session_for_invocation(config, args, None, false);
+    if let Some(t) = trace.as_mut() {
+        t.set_is_rustdoc_test(true);
+    }
+
     let has_non_utf8_critical_env = [
         "CARGO_MANIFEST_DIR",
         "OUT_DIR",
@@ -1392,10 +1488,28 @@ pub(crate) async fn run_rustdoc_test_wrapper(
     .iter()
     .any(|key| std::env::var_os(key).is_some_and(|v| v.into_string().is_err()));
     if has_non_utf8_critical_env {
-        return run_local_rustdoc_with_hydration(config, args, cwd, "non_utf8_critical_env").await;
+        return finish_rustdoc_local_fallback(
+            trace,
+            config,
+            args,
+            cwd,
+            &HashMap::new(),
+            None,
+            "non_utf8_critical_env",
+        )
+        .await;
     }
     if std::env::var_os("RUSTC_BOOTSTRAP").is_some_and(|v| !v.is_empty()) {
-        return run_local_rustdoc_with_hydration(config, args, cwd, "rustdoc_bootstrap_env").await;
+        return finish_rustdoc_local_fallback(
+            trace,
+            config,
+            args,
+            cwd,
+            &HashMap::new(),
+            None,
+            "rustdoc_bootstrap_env",
+        )
+        .await;
     }
 
     let client_env: HashMap<String, String> = std::env::vars_os()
@@ -1421,21 +1535,53 @@ pub(crate) async fn run_rustdoc_test_wrapper(
     let cargo_target_dir_env = cargo_target_dir_norm.as_deref();
 
     if config.client.coordinator_url.trim().is_empty() {
-        return run_local_rustdoc_with_hydration(config, args, cwd, "no_coordinator_url").await;
+        return finish_rustdoc_local_fallback(
+            trace,
+            config,
+            args,
+            cwd,
+            &client_env,
+            None,
+            "no_coordinator_url",
+        )
+        .await;
     }
 
     let dc = match DaemonClient::connect_or_spawn(config).await {
         Ok(dc) => dc,
         Err(err) => {
             tracing::debug!(error = %err, "daemon unavailable for rustdoc --test; falling back locally");
-            return run_local_rustdoc_with_hydration(config, args, cwd, "daemon_unavailable").await;
+            return finish_rustdoc_local_fallback(
+                trace,
+                config,
+                args,
+                cwd,
+                &client_env,
+                None,
+                "daemon_unavailable",
+            )
+            .await;
         }
     };
+    if trace.is_none() {
+        trace = start_trace_session_for_invocation(config, args, Some(&dc), false);
+        if let Some(t) = trace.as_mut() {
+            t.set_is_rustdoc_test(true);
+        }
+    }
 
     let real_rustdoc = resolve_real_rustdoc(config, cwd);
     if real_rustdoc.file_name().and_then(|n| n.to_str()) != Some("rustdoc") {
-        return run_local_rustdoc_with_hydration(config, args, cwd, "probe_driver_unsupported")
-            .await;
+        return finish_rustdoc_local_fallback(
+            trace,
+            config,
+            args,
+            cwd,
+            &client_env,
+            Some(&dc),
+            "probe_driver_unsupported",
+        )
+        .await;
     }
 
     let (toolchain, daemon_glibc) =
@@ -1444,9 +1590,21 @@ pub(crate) async fn run_rustdoc_test_wrapper(
         {
             Ok(pair) => pair,
             Err(reason) => {
-                return run_local_rustdoc_with_hydration(config, args, cwd, reason).await;
+                return finish_rustdoc_local_fallback(
+                    trace,
+                    config,
+                    args,
+                    cwd,
+                    &client_env,
+                    Some(&dc),
+                    reason,
+                )
+                .await;
             }
         };
+    if let Some(t) = trace.as_mut() {
+        t.set_target_triple_if_missing(&toolchain.host_triple);
+    }
     let client_glibc = daemon_glibc
         .flatten()
         .or_else(crate::worker::toolchain::detect_glibc_version);
@@ -1465,7 +1623,16 @@ pub(crate) async fn run_rustdoc_test_wrapper(
     ) {
         RustdocClassification::Remote(c) => c,
         RustdocClassification::LocalOnly(reason) => {
-            return run_local_rustdoc_with_hydration(config, args, cwd, reason).await;
+            return finish_rustdoc_local_fallback(
+                trace,
+                config,
+                args,
+                cwd,
+                &client_env,
+                Some(&dc),
+                reason,
+            )
+            .await;
         }
     };
     let remote = &classified.remote;
@@ -1473,6 +1640,9 @@ pub(crate) async fn run_rustdoc_test_wrapper(
         .target_triple
         .as_deref()
         .unwrap_or(&toolchain.host_triple);
+    if let Some(t) = trace.as_mut() {
+        t.set_target_triple_if_missing(effective_target);
+    }
 
     let caps = dc
         .cluster_capabilities(&config.client.coordinator_url)
@@ -1480,11 +1650,20 @@ pub(crate) async fn run_rustdoc_test_wrapper(
         .ok()
         .flatten();
     if caps.is_some_and(|c| !c.has_rustdoc_worker) {
-        return run_local_rustdoc_with_hydration(config, args, cwd, "no_rustdoc_worker").await;
+        return finish_rustdoc_local_fallback(
+            trace,
+            config,
+            args,
+            cwd,
+            &client_env,
+            Some(&dc),
+            "no_rustdoc_worker",
+        )
+        .await;
     }
 
     let dag_store = DagStore::new(config.client_dag_dir());
-    let Some(resolved_deps) = resolve_transitive_deps(
+    let Some(mut resolved_deps) = resolve_transitive_deps(
         &dag_store,
         Some(&dc),
         &remote.direct_externs,
@@ -1493,17 +1672,114 @@ pub(crate) async fn run_rustdoc_test_wrapper(
     )
     .await
     else {
-        return run_local_rustdoc_with_hydration(config, args, cwd, "dag_closure_incomplete").await;
+        return finish_rustdoc_local_fallback(
+            trace,
+            config,
+            args,
+            cwd,
+            &client_env,
+            Some(&dc),
+            "dag_closure_incomplete",
+        )
+        .await;
     };
 
     if has_non_portable_local_so_dep(&resolved_deps.files) {
-        return run_local_rustdoc_with_hydration(config, args, cwd, "non_portable_local_so").await;
+        return finish_rustdoc_local_fallback(
+            trace,
+            config,
+            args,
+            cwd,
+            &client_env,
+            Some(&dc),
+            "non_portable_local_so",
+        )
+        .await;
+    }
+
+    let mut effective_host_triple = toolchain.host_triple.clone();
+    let mut shadow_so_to_macos: HashMap<String, String> = HashMap::new();
+    let mut shadow_worker_host: Option<String> = None;
+    let mut shadow_fallback_reason: Option<String> = None;
+
+    if resolved_deps.has_dylib_inputs
+        && crate::worker::toolchain::is_darwin_target(effective_target)
+        && matches!(
+            dc.has_matching_host_worker(&config.client.coordinator_url, &toolchain.host_triple)
+                .await,
+            Ok(Some(false))
+        )
+        && let Ok(Some(selection)) = dc
+            .resolve_shadow_host_for_link(
+                &config.client.coordinator_url,
+                &toolchain.release,
+                &toolchain.commit_hash,
+                &toolchain.llvm_version,
+                effective_target,
+                true,  // require_darwin_lld
+                false, // require_darwin_dsymutil
+                false, // require_clippy
+                true,  // require_rustdoc
+            )
+            .await
+    {
+        let shadow_ctx = ShadowResolveContext {
+            config,
+            daemon: &dc,
+            dag_store: &dag_store,
+            coordinator_url: &config.client.coordinator_url,
+            selection: &selection,
+            rustc_release: &toolchain.release,
+            rustc_commit_hash: &toolchain.commit_hash,
+        };
+        match resolve_shadow_proc_macros(&shadow_ctx, &resolved_deps).await {
+            Ok(substitutions) => {
+                match apply_shadow_substitutions_to_resolved_deps(
+                    &mut resolved_deps,
+                    &substitutions,
+                ) {
+                    Ok(entries) => {
+                        if let Some(t) = trace.as_mut() {
+                            t.set_shadow_proc_macro_count(entries.len() as u32);
+                        }
+                        for entry in entries {
+                            shadow_so_to_macos
+                                .insert(entry.shadow_so_digest, entry.macos_digest);
+                        }
+                        effective_host_triple = selection.worker_host_triple.clone();
+                        shadow_worker_host = Some(selection.worker_host_triple);
+                    }
+                    Err(reason) => {
+                        tracing::debug!(
+                            reason,
+                            "shadow dependency substitution failed for rustdoc; falling back locally"
+                        );
+                        shadow_fallback_reason = Some(format!("shadow_proc_macro:{reason}"));
+                    }
+                }
+            }
+            Err(reason) => {
+                tracing::debug!(
+                    reason,
+                    "shadow proc-macro resolution failed for rustdoc; falling back locally"
+                );
+                shadow_fallback_reason = Some(format!("shadow_proc_macro:{reason}"));
+            }
+        }
     }
 
     let min_worker_glibc = if resolved_deps.has_so_inputs {
         let Some(g) = resolved_deps.min_worker_glibc(client_glibc) else {
-            return run_local_rustdoc_with_hydration(config, args, cwd, "missing_client_glibc")
-                .await;
+            return finish_rustdoc_local_fallback(
+                trace,
+                config,
+                args,
+                cwd,
+                &client_env,
+                Some(&dc),
+                "missing_client_glibc",
+            )
+            .await;
         };
         Some(g)
     } else {
@@ -1511,13 +1787,35 @@ pub(crate) async fn run_rustdoc_test_wrapper(
     };
     if resolved_deps.has_host_dylib_inputs()
         && matches!(
-            dc.has_matching_host_worker(&config.client.coordinator_url, &toolchain.host_triple)
+            dc.has_matching_host_worker(&config.client.coordinator_url, &effective_host_triple)
                 .await,
             Ok(Some(false))
         )
     {
-        return run_local_rustdoc_with_hydration(config, args, cwd, "no_matching_host_worker").await;
+        let reason = shadow_fallback_reason
+            .as_deref()
+            .unwrap_or("no_matching_host_worker");
+        return finish_rustdoc_local_fallback(
+            trace,
+            config,
+            args,
+            cwd,
+            &client_env,
+            Some(&dc),
+            reason,
+        )
+        .await;
     }
+
+    let min_macos_version_override: Option<String> =
+        if crate::worker::toolchain::is_darwin_target(effective_target) {
+            client_env
+                .get("MACOSX_DEPLOYMENT_TARGET")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
 
     let proactive_libs =
         build_proactive_external_lib_requests(&remote.cli_native_libs, &resolved_deps.native_libs);
@@ -1540,14 +1838,29 @@ pub(crate) async fn run_rustdoc_test_wrapper(
         needs_external_sysroot,
         proactive_libs: &proactive_libs,
         max_external_static_bytes: config.client.bwob_max_external_static_bytes,
-        min_macos_version_override: None,
+        min_macos_version_override: min_macos_version_override.as_deref(),
     };
     let Some(prepared) = prepare_daemon_remote_link_sysroot(&sysroot_req).await else {
-        return run_local_rustdoc_with_hydration(config, args, cwd, "no_compatible_link_worker")
-            .await;
+        return finish_rustdoc_local_fallback(
+            trace,
+            config,
+            args,
+            cwd,
+            &client_env,
+            Some(&dc),
+            "no_compatible_link_worker",
+        )
+        .await;
     };
     let base_sysroot_meta = prepared.base_sysroot_meta;
     let link_mode = prepared.link_mode;
+    if let Some(t) = trace.as_mut() {
+        t.set_link_mode(match link_mode {
+            LinkMode::ClientVirtualSysroot => Some("client_virtual_sysroot"),
+            LinkMode::WorkerNativeLibc => Some("worker_native_libc"),
+            LinkMode::None => None,
+        });
+    }
 
     let max_worker_glibc = if link_mode == LinkMode::WorkerNativeLibc {
         client_glibc
@@ -1576,10 +1889,13 @@ pub(crate) async fn run_rustdoc_test_wrapper(
         &remote.direct_externs,
         &resolved_deps.direct_extern_canonical,
     ) {
-        return run_local_rustdoc_with_hydration(
+        return finish_rustdoc_local_fallback(
+            trace,
             config,
             args,
             cwd,
+            &client_env,
+            Some(&dc),
             "missing_direct_extern_canonical",
         )
         .await;
@@ -1621,8 +1937,16 @@ pub(crate) async fn run_rustdoc_test_wrapper(
             && c.has_manifest_dir_mount_worker
     });
     if proactive_manifest_env_key.is_some() && !daemon_can_mount_real_manifest {
-        return run_local_rustdoc_with_hydration(config, args, cwd, "doctest_manifest_env_dep")
-            .await;
+        return finish_rustdoc_local_fallback(
+            trace,
+            config,
+            args,
+            cwd,
+            &client_env,
+            Some(&dc),
+            "doctest_manifest_env_dep",
+        )
+        .await;
     }
     let learned_manifest_env = learned_keys
         .iter()
@@ -1695,6 +2019,9 @@ pub(crate) async fn run_rustdoc_test_wrapper(
                 fallback_reason = "in_target_native_stubs_failed".to_string();
                 break 'bundle;
             }
+        }
+        if let Some(t) = trace.as_mut() {
+            t.set_input_files(collected.input_manifest.len() as u32);
         }
 
         let crates_io_hints = collect_crates_io_hints(
@@ -1770,7 +2097,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
             rustc_release: toolchain.release.clone(),
             rustc_commit_hash: toolchain.commit_hash.clone(),
             rustc_commit_date: toolchain.commit_date.clone(),
-            host_triple: toolchain.host_triple.clone(),
+            host_triple: effective_host_triple.clone(),
             target_triple: effective_target.to_string(),
             llvm_version: toolchain.llvm_version.clone(),
             normalized_args,
@@ -1821,17 +2148,53 @@ pub(crate) async fn run_rustdoc_test_wrapper(
                 )
                 .await
             {
-                Ok(RemoteDaemonOutcome::MissingStubs { missing_stubs, .. }) => {
-                    missing_stub_wrap_output(&missing_stubs, &dag_store, true);
+                Ok(RemoteDaemonOutcome::MissingStubs {
+                    missing_stubs,
+                    stats,
+                }) => {
+                    if let Some(t) = trace.as_mut() {
+                        t.merge_remote_stats(&stats);
+                    }
+                    let mut evicted_shadow = false;
+                    for (digest, _) in &missing_stubs {
+                        if let Some(macos_digest) = shadow_so_to_macos.get(digest) {
+                            evicted_shadow = true;
+                            if let Some(worker_host) = shadow_worker_host.as_deref() {
+                                let _ = dag_store.remove_shadow_mapping(macos_digest, worker_host);
+                            }
+                        }
+                    }
+                    if evicted_shadow {
+                        fallback_reason = "shadow_proc_macro_cas_evicted".to_string();
+                        break 'bundle;
+                    }
+                    let out = missing_stub_wrap_output(&missing_stubs, &dag_store, true);
+                    if let Some(t) = trace.as_mut() {
+                        t.set_outcome("error", Some("missing_stubs".to_string()));
+                    }
+                    finish_trace_and_upload_span(
+                        trace,
+                        &out,
+                        config,
+                        cwd,
+                        &client_env,
+                        Some(&dc),
+                        false,
+                    )
+                    .await;
                     return Ok(1);
                 }
                 Ok(RemoteDaemonOutcome::Fallback {
                     reason,
                     retry_without_tree_bundles,
                     missing_native_libs,
+                    stats,
                     user_notice,
                     ..
                 }) => {
+                    if let Some(t) = trace.as_mut() {
+                        t.merge_remote_stats(&stats);
+                    }
                     if retry_without_tree_bundles
                         && use_bundles_this_attempt
                         && link_mode != LinkMode::ClientVirtualSysroot
@@ -1872,8 +2235,13 @@ pub(crate) async fn run_rustdoc_test_wrapper(
                     output_blobs,
                     staged_output_files,
                     uds_claim_guard,
+                    from_action_cache,
+                    stats,
                     ..
                 }) => {
+                    if let Some(t) = trace.as_mut() {
+                        t.merge_remote_stats(&stats);
+                    }
                     let rewritten_stdout = rewrite_stderr(&result.stdout, &mapping);
                     let rewritten_stderr = rewrite_stderr(&result.stderr, &mapping);
 
@@ -1933,12 +2301,55 @@ pub(crate) async fn run_rustdoc_test_wrapper(
                             fallback_reason = "compile_error_local_fallback".to_string();
                             break 'bundle;
                         }
+                        if (!shadow_so_to_macos.is_empty()
+                            || resolved_deps.has_shadow_tainted_inputs)
+                            && (stderr_indicates_crate_svh_mismatch(&rewritten_stderr)
+                                || stderr_indicates_crate_svh_mismatch(&rewritten_stdout))
+                        {
+                            fallback_reason = "shadow_svh_mismatch_local_fallback".to_string();
+                            break 'bundle;
+                        }
                         let mut stdout = std::io::stdout().lock();
                         stdout.write_all(&rewritten_stdout)?;
                         stdout.flush()?;
                         let mut stderr = std::io::stderr().lock();
                         stderr.write_all(&rewritten_stderr)?;
                         stderr.flush()?;
+                        if let Some(t) = trace.as_mut() {
+                            t.set_outcome(
+                                if from_action_cache {
+                                    "remote_hit"
+                                } else {
+                                    "remote_miss"
+                                },
+                                None,
+                            );
+                            let mut combined = rewritten_stdout;
+                            if !combined.is_empty()
+                                && !rewritten_stderr.is_empty()
+                                && !combined.ends_with(b"\n")
+                            {
+                                combined.push(b'\n');
+                            }
+                            combined.extend_from_slice(&rewritten_stderr);
+                            if !combined.is_empty() {
+                                t.set_telemetry_stderr(combined);
+                            }
+                        }
+                        finish_trace_and_upload_span(
+                            trace,
+                            &WrapOutput {
+                                exit_code: result.exit_code,
+                                stdout: Vec::new(),
+                                stderr: Vec::new(),
+                            },
+                            config,
+                            cwd,
+                            &client_env,
+                            Some(&dc),
+                            false,
+                        )
+                        .await;
                         return Ok(result.exit_code);
                     }
 
@@ -2014,22 +2425,54 @@ pub(crate) async fn run_rustdoc_test_wrapper(
                     if classified.has_unmerged_unsupported_test_args
                         && exes.iter().any(|e| !e.is_merged)
                     {
-                        return run_local_rustdoc_with_hydration(
+                        return finish_rustdoc_local_fallback(
+                            trace,
                             config,
                             args,
                             cwd,
+                            &client_env,
+                            Some(&dc),
                             "unmerged_special_test_args",
                         )
                         .await;
                     }
 
-                    return execute_materialized_doctests(
+                    if let Some(t) = trace.as_mut() {
+                        t.set_outcome(
+                            if from_action_cache {
+                                "remote_hit"
+                            } else {
+                                "remote_miss"
+                            },
+                            None,
+                        );
+                    }
+                    let local_started = Instant::now();
+                    let test_res = execute_materialized_doctests(
                         &exes,
                         run_cwd,
                         &rewritten_stdout,
                         &rewritten_stderr,
                     )
                     .await;
+                    if let Some(t) = trace.as_mut() {
+                        t.add_local_exec_ms(local_started.elapsed().as_millis() as u64);
+                    }
+                    finish_trace_and_upload_span(
+                        trace,
+                        &WrapOutput {
+                            exit_code: 0,
+                            stdout: Vec::new(),
+                            stderr: Vec::new(),
+                        },
+                        config,
+                        cwd,
+                        &client_env,
+                        Some(&dc),
+                        false,
+                    )
+                    .await;
+                    return test_res;
                 }
                 Err(err) => {
                     tracing::debug!(
@@ -2043,7 +2486,16 @@ pub(crate) async fn run_rustdoc_test_wrapper(
         }
     }
 
-    run_local_rustdoc_with_hydration(config, args, cwd, &fallback_reason).await
+    finish_rustdoc_local_fallback(
+        trace,
+        config,
+        args,
+        cwd,
+        &client_env,
+        Some(&dc),
+        &fallback_reason,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -2172,7 +2624,7 @@ mod tests {
     }
 
     #[test]
-    fn classify_rustdoc_test_args_rejects_forbidden_flags_and_darwin() {
+    fn classify_rustdoc_test_args_rejects_forbidden_flags_and_cross_os() {
         let dir = TempDir::new().unwrap();
         let mdir = dir.path();
 
@@ -2207,13 +2659,15 @@ mod tests {
             &["-C", "linker-plugin-lto"],
             &["-C", "target-cpu=NATIVE"],
             &["-C", "extra-filename=../x"],
+            &["-g"],
+            &["-L", "framework=/opt/fw"],
         ] {
             assert!(
                 matches!(
                     run_classify(forbidden, "x86_64-unknown-linux-gnu", "1.99.1"),
                     RustdocClassification::LocalOnly(_)
                 ),
-                "expected {forbidden:?} to be rejected"
+                "expected {forbidden:?} to be rejected on Linux"
             );
         }
 
@@ -2235,14 +2689,126 @@ mod tests {
             RustdocClassification::LocalOnly(r) => panic!("expected Remote, got {r}"),
         }
 
-        // Darwin target deferred to M14c.
+        // Cross-OS Linux->Darwin and Intel macOS remain ineligible.
         assert!(matches!(
             run_classify(
                 &["--target", "aarch64-apple-darwin"],
-                "aarch64-apple-darwin",
+                "x86_64-unknown-linux-gnu",
                 "1.99.1",
             ),
-            RustdocClassification::LocalOnly("darwin_rustdoc_deferred_m14c")
+            RustdocClassification::LocalOnly("ineligible_remote_link_target")
+        ));
+        assert!(matches!(
+            classify_rustdoc_test_args(
+                &[
+                    s("--edition"),
+                    s("2024"),
+                    s("--test"),
+                    s("--target"),
+                    s("x86_64-apple-darwin"),
+                    s("src/lib.rs"),
+                ],
+                mdir,
+                Some(mdir),
+                None,
+                None,
+                &[],
+                "x86_64-apple-darwin",
+                "1.99.1",
+                None,
+                false,
+            ),
+            RustdocClassification::LocalOnly("ineligible_remote_link_target")
+        ));
+    }
+
+    #[test]
+    fn classify_rustdoc_test_args_supports_darwin_arm64_debuginfo_framework_and_link_args() {
+        let dir = TempDir::new().unwrap();
+        let mdir = dir.path();
+
+        let run_darwin = |extra: &[&str]| -> RustdocClassification {
+            let mut args: Vec<String> = vec![
+                s("--edition"),
+                s("2024"),
+                s("--test"),
+                s("--target"),
+                s("aarch64-apple-darwin"),
+            ];
+            args.extend(extra.iter().map(|v| (*v).to_string()));
+            args.push(s("--"));
+            args.push(s("src/lib.rs"));
+            classify_rustdoc_test_args(
+                &args,
+                mdir,
+                Some(mdir),
+                None,
+                None,
+                &[],
+                "aarch64-apple-darwin",
+                "1.99.1",
+                None,
+                false,
+            )
+        };
+
+        // 1. Default Darwin invocation injects -C debuginfo=0 before `--`, accepts -L framework=
+        //    (stripped from normalized_args) and valid Darwin -C link-arg=-Wl,-dead_strip.
+        match run_darwin(&[
+            "-L",
+            "framework=/opt/fw",
+            "-C",
+            "link-arg=-Wl,-dead_strip",
+        ]) {
+            RustdocClassification::Remote(c) => {
+                assert_eq!(c.remote.external_framework_search_dirs, vec![PathBuf::from("/opt/fw")]);
+                assert!(c.remote.requires_external_native_linking);
+                assert!(!c.remote.debuginfo_enabled);
+                assert!(
+                    !c.remote
+                        .normalized_args
+                        .iter()
+                        .any(|a| a.contains("framework=")),
+                    "expected -L framework= stripped: {:?}",
+                    c.remote.normalized_args
+                );
+                let ddash_pos = c
+                    .remote
+                    .normalized_args
+                    .iter()
+                    .position(|a| a == "--")
+                    .unwrap();
+                assert_eq!(
+                    &c.remote.normalized_args[ddash_pos - 2..ddash_pos],
+                    &[s("-C"), s("debuginfo=0")]
+                );
+                assert_eq!(c.remote.normalized_args[c.remote.input_rs_arg_idx], "src/lib.rs");
+            }
+            RustdocClassification::LocalOnly(r) => panic!("expected Remote, got {r}"),
+        }
+
+        // 2. Explicit non-zero debuginfo or -g falls back locally with darwin_rustdoc_debuginfo_local.
+        assert!(matches!(
+            run_darwin(&["-C", "debuginfo=2"]),
+            RustdocClassification::LocalOnly("darwin_rustdoc_debuginfo_local")
+        ));
+        assert!(matches!(
+            run_darwin(&["-g"]),
+            RustdocClassification::LocalOnly("darwin_rustdoc_debuginfo_local")
+        ));
+
+        // 3. Last debuginfo flag wins (-C debuginfo=2 followed by -C debuginfo=0 -> Remote).
+        match run_darwin(&["-C", "debuginfo=2", "-C", "debuginfo=0"]) {
+            RustdocClassification::Remote(c) => {
+                assert!(!c.remote.debuginfo_enabled);
+            }
+            RustdocClassification::LocalOnly(r) => panic!("expected Remote, got {r}"),
+        }
+
+        // 4. Incomplete Darwin link-arg pair fails DarwinLinkArgValidator::finish().
+        assert!(matches!(
+            run_darwin(&["-C", "link-arg=-framework"]),
+            RustdocClassification::LocalOnly("unsupported codegen flag")
         ));
     }
 

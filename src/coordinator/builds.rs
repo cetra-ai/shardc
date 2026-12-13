@@ -523,6 +523,7 @@ impl BuildStore {
                     normalize_crate_kind(s.kind),
                     k if k == CrateKindProto::CrateKindBin as i32
                         || k == CrateKindProto::CrateKindTest as i32
+                        || k == CrateKindProto::CrateKindRustdocTest as i32
                 )
             },
             |s| s.duration_ms.min(MAX_BUILD_WALL_MS),
@@ -1774,5 +1775,103 @@ mod tests {
                 .any(|detail| detail.contains("idx_builds_started")),
             "expected idx_builds_started in query plan, got: {unfiltered_plan:?}"
         );
+    }
+
+    #[test]
+    fn report_and_get_build_roundtrips_rustdoc_test_and_clippy_categories() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("builds_rustdoc_clippy.db");
+        let store = BuildStore::open(&db_path).unwrap();
+
+        let mut req = sample_req("org/doctest-clippy", 1_700_000_050_000);
+        req.command = "cargo test --doc --release".to_string();
+        req.total_crates = 520;
+        req.spans.clear();
+
+        // 515 fast CrateKindLib spans with duration 10ms.
+        for idx in 0..515u64 {
+            req.spans.push(CrateSpanProto {
+                crate_name: format!("dep_lib_{idx}"),
+                kind: CrateKindProto::CrateKindLib as i32,
+                outcome: CrateOutcomeProto::CrateOutcomeRemoteHit as i32,
+                start_ms: idx,
+                duration_ms: 10,
+                estimated_local_ms: 30,
+                fallback_reason: String::new(),
+                stderr_snippet: String::new(),
+                fix_hint: String::new(),
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                link_mode: "none".to_string(),
+                shadow_proc_macro_count: 0,
+                offload_category: "pure_rust".to_string(),
+            });
+        }
+        // CrateKindClippy span.
+        req.spans.push(CrateSpanProto {
+            crate_name: "app_clippy".to_string(),
+            kind: CrateKindProto::CrateKindClippy as i32,
+            outcome: CrateOutcomeProto::CrateOutcomeRemoteMiss as i32,
+            start_ms: 600,
+            duration_ms: 25,
+            estimated_local_ms: 80,
+            fallback_reason: String::new(),
+            stderr_snippet: String::new(),
+            fix_hint: String::new(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            link_mode: "none".to_string(),
+            shadow_proc_macro_count: 0,
+            offload_category: "remote_clippy".to_string(),
+        });
+        // CrateKindRustdocTest span with tiny duration (1ms) after >512 CrateKindLib spans;
+        // must still be retained ahead of CrateKindLib spans.
+        req.spans.push(CrateSpanProto {
+            crate_name: "app_doctests".to_string(),
+            kind: CrateKindProto::CrateKindRustdocTest as i32,
+            outcome: CrateOutcomeProto::CrateOutcomeRemoteHit as i32,
+            start_ms: 700,
+            duration_ms: 1,
+            estimated_local_ms: 5,
+            fallback_reason: String::new(),
+            stderr_snippet: String::new(),
+            fix_hint: String::new(),
+            target_triple: "aarch64-apple-darwin".to_string(),
+            link_mode: "client_virtual_sysroot".to_string(),
+            shadow_proc_macro_count: 1,
+            offload_category: "remote_rustdoc_test".to_string(),
+        });
+
+        let build_id = store.record_build("acme", req).unwrap();
+        drop(store);
+
+        let reopened = BuildStore::open(&db_path).unwrap();
+        let (summary, spans) = reopened.get_build("acme", &build_id).unwrap().unwrap();
+        assert_eq!(summary.command, "cargo test --doc --release");
+        assert_eq!(summary.offload_category_counts.get("pure_rust"), Some(&515));
+        assert_eq!(
+            summary.offload_category_counts.get("remote_clippy"),
+            Some(&1)
+        );
+        assert_eq!(
+            summary.offload_category_counts.get("remote_rustdoc_test"),
+            Some(&1)
+        );
+        assert_eq!(spans.len(), MAX_BUILD_SPANS);
+
+        let doctest_span = spans
+            .iter()
+            .find(|s| s.crate_name == "app_doctests")
+            .expect("CrateKindRustdocTest span must be retained ahead of CrateKindLib spans");
+        assert_eq!(
+            doctest_span.kind,
+            CrateKindProto::CrateKindRustdocTest as i32
+        );
+        assert_eq!(doctest_span.offload_category, "remote_rustdoc_test");
+
+        let clippy_span = spans
+            .iter()
+            .find(|s| s.crate_name == "app_clippy")
+            .expect("CrateKindClippy span should be retained by duration");
+        assert_eq!(clippy_span.kind, CrateKindProto::CrateKindClippy as i32);
+        assert_eq!(clippy_span.offload_category, "remote_clippy");
     }
 }
