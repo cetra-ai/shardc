@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 use shardc::cas::encode_blob_chunks;
 use shardc::client::daemon::{DaemonClient, DaemonRequest};
+use shardc::client::dag::DagStore;
+use shardc::client::shadow::check_recipe_shadow_eligibility;
 use shardc::client::trace::TraceRecord;
 use shardc::config::{Config, SANDBOX_MODE_LINUX_NS, SANDBOX_MODE_NONE};
 use shardc::coordinator::auth::{AuthRole, CreateTokenParams, TenantQuotas};
@@ -583,6 +585,25 @@ impl ClientTestEnv {
             .arg("--bwob")
             .arg("wrap")
             .args(wrap_args);
+        for key in SANITIZED_ENV_VARS {
+            cmd.env_remove(key);
+        }
+        cmd.env("SHARDC_COLOCATED_WORKER", "1")
+            .env("SHARDC_BWOB", "1")
+            .env("SHARDC_DATA_DIR", &self.client_data_dir)
+            .env("SHARDC_DAEMON_SOCKET", &self.daemon_socket)
+            .env("XDG_CONFIG_HOME", &self.xdg_config_home)
+            .env("CARGO_HOME", &self.cargo_home);
+        cmd
+    }
+
+    fn shardc_cargo_command(&self, cwd: &Path, cfg_path: &Path, cargo_args: &[&str]) -> Command {
+        let mut cmd = Command::new(SHARDC_BIN);
+        cmd.current_dir(cwd)
+            .arg("--config")
+            .arg(cfg_path)
+            .arg("cargo")
+            .args(cargo_args);
         for key in SANITIZED_ENV_VARS {
             cmd.env_remove(key);
         }
@@ -1577,5 +1598,220 @@ async fn m14a_e2e_coordinator_security_validation_and_clippy_worker_matching() {
         other => panic!("expected Completed for routed Clippy job, got {other:?}"),
     }
 
+    coord.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn m14a_e2e_clippy_workspace_proc_macro_records_shadow_recipe_and_offloads_consumer() {
+    let tc = find_clippy_toolchain();
+    let rustup_tc_name = tc
+        .rustc_bin
+        .parent()
+        .and_then(Path::parent)
+        .filter(|tc_root| {
+            tc_root
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|n| n.to_str())
+                == Some("toolchains")
+        })
+        .and_then(Path::file_name)
+        .and_then(|n| n.to_str())
+        .map(str::to_string);
+
+    let tmp = TempDir::new().unwrap();
+    let (ca_pem, server_pem, server_key) = generate_ephemeral_test_pki(&tmp.path().join("pki"));
+    let coord =
+        MultiTenantCoord::start_with_config(ca_pem.clone(), server_pem, server_key, |_| {}).await;
+
+    let admin_secret = coord.create_token(AuthRole::Admin, None, None, None, "m14a-t4-admin");
+    let worker_secret = coord.create_token(
+        AuthRole::Worker,
+        None,
+        Some("w-m14a-t4"),
+        None,
+        "m14a-t4-worker",
+    );
+    let tenant_secret = coord.create_token(
+        AuthRole::Tenant,
+        Some("tenant-m14a-t4"),
+        None,
+        Some(TenantQuotas::pro()),
+        "m14a-t4-tenant",
+    );
+    let tenant_token_file = write_auth_token_file(
+        &tmp.path().join("tenant.token"),
+        tenant_secret.as_str(),
+    );
+
+    let worker = RealWorkerHandle::spawn(
+        &coord.coord_url,
+        "w-m14a-t4",
+        Some(ca_pem.clone()),
+        Some(worker_secret),
+    );
+    let mut admin_exec = MultiTenantCoord::exec_client(coord.connect(&admin_secret).await);
+    wait_for_workers(
+        &mut admin_exec,
+        1,
+        |w| {
+            w.toolchains
+                .iter()
+                .any(|wt| wt.commit_hash == tc.info.commit_hash && wt.clippy_supported)
+        },
+        "worker with clippy_supported matching local toolchain",
+    )
+    .await;
+
+    let env = ClientTestEnv::new();
+    let cfg_path = tmp.path().join("shardc-client.toml");
+    env.write_client_config(&cfg_path, &coord.coord_url, &ca_pem, &tenant_token_file);
+
+    let ws = TempDir::new().unwrap();
+    write_file(
+        &ws.path().join("Cargo.toml"),
+        "[workspace]\nmembers = [\"pm_helper\", \"my_macros\", \"app\"]\nresolver = \"2\"\n\n[workspace.lints.clippy]\neq_op = \"warn\"\n",
+    );
+    write_file(
+        &ws.path().join("pm_helper/Cargo.toml"),
+        "[package]\nname = \"pm_helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lints]\nworkspace = true\n",
+    );
+    write_file(
+        &ws.path().join("pm_helper/src/lib.rs"),
+        "pub fn helper_suffix() -> &'static str {\n    \"_from_helper\"\n}\n",
+    );
+    write_file(
+        &ws.path().join("my_macros/Cargo.toml"),
+        "[package]\nname = \"my_macros\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\nproc-macro = true\n\n[dependencies]\npm_helper = { path = \"../pm_helper\" }\n\n[lints]\nworkspace = true\n",
+    );
+    write_file(
+        &ws.path().join("my_macros/src/lib.rs"),
+        "extern crate proc_macro;\nuse proc_macro::TokenStream;\n\n#[proc_macro]\npub fn make_answer(_input: TokenStream) -> TokenStream {\n    let suffix = pm_helper::helper_suffix();\n    format!(\"pub fn answer() -> &'static str {{ \\\"42{suffix}\\\" }}\")\n        .parse()\n        .unwrap()\n}\n",
+    );
+    write_file(
+        &ws.path().join("app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nmy_macros = { path = \"../my_macros\" }\n\n[lints]\nworkspace = true\n",
+    );
+    write_file(
+        &ws.path().join("app/src/lib.rs"),
+        "my_macros::make_answer!();\n\npub fn check_answer(x: u32) -> bool {\n    if x == x {\n        answer() == \"42_from_helper\"\n    } else {\n        false\n    }\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn it_works() {\n        assert!(super::check_answer(1));\n    }\n}\n",
+    );
+
+    let trace_path = tmp.path().join("trace_clippy_ws.jsonl");
+    let mut cmd = env.shardc_cargo_command(
+        ws.path(),
+        &cfg_path,
+        &["clippy", "--workspace", "--all-targets"],
+    );
+    if let Some(ref tc_name) = rustup_tc_name {
+        cmd.env("RUSTUP_TOOLCHAIN", tc_name);
+    }
+    cmd.env("SHARDC_ENABLE_SHADOW_RECIPES", "1")
+        .env("SHARDC_TRACE_FILE", &trace_path);
+
+    let out = cmd.output().await.unwrap();
+    assert_output_ok(&out, "shardc cargo clippy --workspace --all-targets");
+
+    let deps_dir = ws.path().join("target/bwob/debug/deps");
+    let mut pm_helper_rlib: Option<PathBuf> = None;
+    let mut my_macros_so: Option<PathBuf> = None;
+    let pm_ext = if cfg!(target_os = "macos") {
+        ".dylib"
+    } else {
+        ".so"
+    };
+    for entry in fs::read_dir(&deps_dir).unwrap() {
+        let path = entry.unwrap().path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with("libpm_helper-") && name.ends_with(".rlib") {
+            pm_helper_rlib = Some(path);
+        } else if name.starts_with("libmy_macros-") && name.ends_with(pm_ext) {
+            my_macros_so = Some(path);
+        }
+    }
+    let pm_helper_rlib = pm_helper_rlib.expect("expected libpm_helper-*.rlib in deps");
+    let my_macros_so = my_macros_so.expect("expected libmy_macros-*.so/.dylib in deps");
+
+    assert!(
+        !fs::read(&pm_helper_rlib).unwrap().starts_with(STUB_MAGIC),
+        "pm_helper .rlib must be materialized locally"
+    );
+    assert!(
+        !fs::read(&my_macros_so).unwrap().starts_with(STUB_MAGIC),
+        "my_macros proc-macro must be materialized locally"
+    );
+
+    let dag_store = DagStore::new(env.client_data_dir.join("client").join("dag"));
+    let helper_digest = DagStore::hash_file(&pm_helper_rlib).unwrap();
+    let pm_digest = DagStore::hash_file(&my_macros_so).unwrap();
+
+    let helper_recipe = dag_store
+        .load_build_recipe(&helper_digest)
+        .unwrap()
+        .expect("expected BuildRecipe for clippy-linked pm_helper .rlib");
+    let pm_recipe = dag_store
+        .load_build_recipe(&pm_digest)
+        .unwrap()
+        .expect("expected BuildRecipe for clippy-linked my_macros proc-macro");
+
+    assert!(!helper_recipe.is_proc_macro);
+    assert!(pm_recipe.is_proc_macro);
+    assert_eq!(check_recipe_shadow_eligibility(&helper_recipe), Ok(()));
+    assert_eq!(check_recipe_shadow_eligibility(&pm_recipe), Ok(()));
+    assert!(
+        pm_recipe
+            .direct_externs
+            .iter()
+            .any(|ext| ext.digest == helper_digest),
+        "expected my_macros BuildRecipe direct_externs to reference pm_helper digest {helper_digest}, got {:?}",
+        pm_recipe.direct_externs
+    );
+    for (label, recipe) in [("pm_helper", &helper_recipe), ("my_macros", &pm_recipe)] {
+        assert!(
+            !recipe
+                .normalized_env
+                .iter()
+                .any(|(k, _)| k.to_ascii_uppercase().starts_with("CLIPPY_")),
+            "{label} recipe leaked CLIPPY_* env var: {:?}",
+            recipe.normalized_env
+        );
+        assert!(
+            !recipe
+                .normalized_args
+                .iter()
+                .any(|a| a.contains("clippy::")),
+            "{label} recipe leaked clippy::* lint arg: {:?}",
+            recipe.normalized_args
+        );
+    }
+
+    let recs = parse_trace_jsonl(&trace_path);
+    assert!(
+        !recs.iter().any(|r| {
+            r.fallback_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("shadow_proc_macro"))
+        }),
+        "unexpected shadow_proc_macro fallback in trace records: {recs:?}"
+    );
+    let app_recs: Vec<&TraceRecord> = recs
+        .iter()
+        .filter(|r| r.crate_name.as_deref() == Some("app"))
+        .collect();
+    assert!(
+        !app_recs.is_empty(),
+        "expected trace records for app crate, got: {recs:?}"
+    );
+    assert!(
+        app_recs
+            .iter()
+            .all(|r| matches!(r.outcome.as_str(), "remote_miss" | "remote_hit")),
+        "expected all app invocations to offload remotely, got: {app_recs:?}"
+    );
+
+    env.shutdown_daemon().await;
+    worker.shutdown().await;
     coord.shutdown().await;
 }
