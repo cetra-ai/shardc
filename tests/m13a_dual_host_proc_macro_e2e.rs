@@ -645,6 +645,7 @@ fn make_dylib_resolved_deps(ws_dir: &Path, filename: &str, macos_digest: &str) -
         has_dylib_inputs: true,
         stub_bytes_to_hydrate: 0,
         native_libs: Vec::new(),
+        has_shadow_tainted_inputs: false,
     }
 }
 
