@@ -3881,6 +3881,7 @@ impl ExecutionService for ExecutionServiceImpl {
                 msg: Some(coordinator_to_worker::Msg::AssignCJob(AssignCJob {
                     job_id: assigned.job_id.clone(),
                     request: Some(req.clone()),
+                    tenant_id: String::new(),
                 })),
             };
             let send_res = assigned.worker_tx.try_send(Ok(assign_msg));
@@ -4443,6 +4444,7 @@ async fn run_execute_shards_task(
                 max_cached_binary_bytes: None,
                 parallel_frontend_threads: 0,
                 cpu_slots: 1,
+                tenant_id: String::new(),
             })),
         };
         let send_res = tokio::select! {
@@ -5262,6 +5264,7 @@ async fn run_bitcode_sharded_attempt(
             ),
             parallel_frontend_threads: shard0_parallel_frontend_threads,
             cpu_slots: shard0_cpu_slots,
+            tenant_id: String::new(),
         })),
     };
     let send_res = tokio::select! {
@@ -5438,6 +5441,7 @@ async fn run_bitcode_sharded_attempt(
                                     bc_digest: emit.bc_digest.clone(),
                                     bc_raw_size: emit.bc_raw_size,
                                     bc_zstd_inline: emit.bc_zstd_inline.clone(),
+                                    tenant_id: String::new(),
                                 },
                             )),
                         };
@@ -5919,6 +5923,7 @@ async fn run_sharded_attempt(
                 max_cached_binary_bytes: None,
                 parallel_frontend_threads: 0,
                 cpu_slots: 1,
+                tenant_id: String::new(),
             })),
         };
         let send_res = tokio::select! {
@@ -6855,6 +6860,7 @@ async fn run_execute_task(
                 ),
                 parallel_frontend_threads: assigned_parallel_frontend_threads,
                 cpu_slots: assigned_cpu_slots,
+                tenant_id: String::new(),
             })),
         };
         let send_res = worker_tx.try_send(Ok(assign_msg));
@@ -7552,7 +7558,10 @@ impl WorkerService for WorkerServiceImpl {
                                     if ping_seq > 0 {
                                         let ack_msg = CoordinatorToWorker {
                                             msg: Some(coordinator_to_worker::Msg::HeartbeatAck(
-                                                HeartbeatAck { ping_seq },
+                                                HeartbeatAck {
+                                                    ping_seq,
+                                                    other_tenants_queued: false,
+                                                },
                                             )),
                                         };
                                         let _ = tx.try_send(Ok(ack_msg));
@@ -7945,6 +7954,7 @@ impl AdminService for AdminServiceImpl {
                 draining: w.draining,
                 connected_at_unix_secs: w.connected_at_unix_secs,
                 idle_since_unix_secs: w.idle_since_unix_secs,
+                sandbox_mode: String::new(),
             })
             .collect();
         Ok(Response::new(ListWorkersResponse {
@@ -9898,6 +9908,7 @@ mod tests {
                             speed_score: 1.0,
                             rtt_ms: 0.0,
                             ping_seq: 0,
+                            warm_tenants: Vec::new(),
                         })),
                     })
                     .await
@@ -10094,6 +10105,7 @@ mod tests {
                     speed_score: 3.2,
                     rtt_ms: 2_500.0,
                     ping_seq: 0,
+                    warm_tenants: Vec::new(),
                 })),
             })
             .await
@@ -10793,6 +10805,7 @@ mod tests {
                 speed_score: 2.5,
                 rtt_ms: 1.0,
                 ping_seq: 0,
+                warm_tenants: Vec::new(),
             })),
         })
         .await
@@ -10804,6 +10817,7 @@ mod tests {
                 speed_score: 2.5,
                 rtt_ms: 1.0,
                 ping_seq: 42,
+                warm_tenants: Vec::new(),
             })),
         })
         .await
@@ -10816,7 +10830,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             ack1.msg,
-            Some(coordinator_to_worker::Msg::HeartbeatAck(HeartbeatAck { ping_seq: 42 }))
+            Some(coordinator_to_worker::Msg::HeartbeatAck(HeartbeatAck { ping_seq: 42, .. }))
         ));
 
         w_tx.send(WorkerToCoordinator {
@@ -10825,6 +10839,7 @@ mod tests {
                 speed_score: 2.5,
                 rtt_ms: 2.0,
                 ping_seq: 99,
+                warm_tenants: Vec::new(),
             })),
         })
         .await
@@ -10837,7 +10852,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             ack2.msg,
-            Some(coordinator_to_worker::Msg::HeartbeatAck(HeartbeatAck { ping_seq: 99 }))
+            Some(coordinator_to_worker::Msg::HeartbeatAck(HeartbeatAck { ping_seq: 99, .. }))
         ));
     }
 
@@ -11096,6 +11111,7 @@ mod tests {
                     speed_score: 10.0,
                     rtt_ms: 50.0,
                     ping_seq: 0,
+                    warm_tenants: Vec::new(),
                 })),
             })
             .await

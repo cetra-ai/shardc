@@ -3263,6 +3263,7 @@ async fn run_worker_inner(
                     speed_score: load_speed_score(&speed_score),
                     rtt_ms: measured_rtt_ms,
                     ping_seq: 0,
+                    warm_tenants: Vec::new(),
                 })),
             })
             .await
@@ -3404,6 +3405,7 @@ async fn run_worker_inner(
                             speed_score: load_speed_score(&speed_score),
                             rtt_ms: measured_rtt_ms,
                             ping_seq: seq,
+                            warm_tenants: Vec::new(),
                         })),
                     };
                     if out_tx.send(hb).await.is_err() {
@@ -4122,6 +4124,7 @@ async fn run_worker_inner(
                                     speed_score: load_speed_score(&speed_score),
                                     rtt_ms: measured_rtt_ms,
                                     ping_seq: 0,
+                                    warm_tenants: Vec::new(),
                                 })),
                             };
                             if out_tx.send(hb).await.is_err() {
@@ -11591,6 +11594,7 @@ mod tests {
             bc_digest: bc_digest.clone(),
             bc_raw_size,
             bc_zstd_inline,
+            tenant_id: String::new(),
         };
         let (c_tx, c_rx) = oneshot::channel();
         active_cancels
@@ -11643,6 +11647,7 @@ mod tests {
             bc_digest,
             bc_raw_size,
             bc_zstd_inline: Vec::new(),
+            tenant_id: String::new(),
         };
         let (c_tx2, c_rx2) = oneshot::channel();
         active_cancels
@@ -11685,6 +11690,7 @@ mod tests {
             bc_digest: "not-a-valid-digest".to_string(),
             bc_raw_size: 16,
             bc_zstd_inline: Vec::new(),
+            tenant_id: String::new(),
         };
         let (c_tx3, c_rx3) = oneshot::channel();
         active_cancels
@@ -11727,6 +11733,7 @@ mod tests {
             bc_digest: "a".repeat(64),
             bc_raw_size: 16,
             bc_zstd_inline: Vec::new(),
+            tenant_id: String::new(),
         };
         let (c_tx4, c_rx4) = oneshot::channel();
         active_cancels
@@ -13076,6 +13083,7 @@ mod tests {
                     crate::proto::AssignCJob {
                         job_id: "job-race-c".to_string(),
                         request: Some(ExecuteCRequest::default()),
+                        tenant_id: String::new(),
                     },
                 )),
             }))

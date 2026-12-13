@@ -1481,6 +1481,7 @@ async fn m9a1_e2e_worker_pool_prefix_anti_hijack_and_direct_fetch_suppressed() {
                 speed_score: 4.0,
                 rtt_ms: 1.0,
                 ping_seq: 77,
+                warm_tenants: Vec::new(),
             })),
         })
         .await

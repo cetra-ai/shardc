@@ -545,6 +545,7 @@ impl MockNightlyWorker {
                             speed_score: 10.0,
                             rtt_ms: 0.0,
                             ping_seq: 0,
+                            warm_tenants: Vec::new(),
                         })),
                     })
                     .await

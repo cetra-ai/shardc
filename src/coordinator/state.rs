@@ -3777,6 +3777,7 @@ impl CoordinatorState {
                     clang: w.clang.clone(),
                     supports_darwin_dsymutil: w.supports_darwin_dsymutil,
                     supports_darwin_llvm_ar: w.supports_darwin_llvm_ar,
+                    sandbox_mode: String::new(),
                 });
             }
             workers.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
@@ -4020,6 +4021,7 @@ impl CoordinatorState {
                         clang: clang_key.as_ref().map(CanonicalClangKey::to_proto),
                         supports_darwin_dsymutil,
                         supports_darwin_llvm_ar,
+                        sandbox_mode: String::new(),
                     });
                 }
 
@@ -6611,6 +6613,7 @@ mod tests {
                 speed_score: 1.0,
                 rtt_ms: 2_500.0,
                 ping_seq: 0,
+                warm_tenants: Vec::new(),
             },
         );
         let mut req = sharding_request();
@@ -6941,6 +6944,7 @@ mod tests {
                 speed_score: 5.94,
                 rtt_ms: 0.4,
                 ping_seq: 0,
+                warm_tenants: Vec::new(),
             },
         );
         let (s_arm, _rx_arm) = register_test_worker(&state, "w-arm", 10, 10, 9.37, true);
@@ -6952,6 +6956,7 @@ mod tests {
                 speed_score: 9.37,
                 rtt_ms: 93.0,
                 ping_seq: 0,
+                warm_tenants: Vec::new(),
             },
         );
 
@@ -6991,6 +6996,7 @@ mod tests {
                 speed_score: 5.0,
                 rtt_ms: 0.4,
                 ping_seq: 0,
+                warm_tenants: Vec::new(),
             },
         );
         let (s_wifi, _rx_wifi) = register_test_worker(&state, "w-wifi", 10, 10, 9.37, true);
@@ -7002,6 +7008,7 @@ mod tests {
                 speed_score: 9.37,
                 rtt_ms: 80.0,
                 ping_seq: 0,
+                warm_tenants: Vec::new(),
             },
         );
 
@@ -7028,6 +7035,7 @@ mod tests {
                 speed_score: 9.37,
                 rtt_ms: 1.0,
                 ping_seq: 1,
+                warm_tenants: Vec::new(),
             },
         );
         let j2 = match state.try_assign_job(&unknown_req, None) {

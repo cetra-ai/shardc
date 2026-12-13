@@ -245,6 +245,7 @@ message WorkerSummary {
   optional ClangToolchainInfo clang = 15;
   bool supports_darwin_dsymutil = 16;
   bool supports_darwin_llvm_ar = 17;
+  string sandbox_mode = 18;
 }
 
 message ClusterStatus {
@@ -493,7 +494,7 @@ message WorkerRegister {
   bool supports_conditional_overlapped_upload = 12;
   // Optional worker pool affinity (empty treated as "default").
   string tenant_pool = 13;
-  // Worker execution sandbox mode: "" / "none" or "linux-ns".
+  // Worker execution sandbox mode: "" / "none", "linux-ns", or "kvm-microvm".
   string sandbox_mode = 14;
   bool supports_manifest_dir_mount = 15;
   bool supports_workspace_layout = 16;
@@ -507,6 +508,8 @@ message WorkerHeartbeat {
   double speed_score = 2;
   double rtt_ms = 3;
   uint64 ping_seq = 4;
+  // Bounded list of tenant namespaces currently warm in this worker's microVM pool.
+  repeated string warm_tenants = 5;
 }
 
 message JobCompleted {
@@ -634,6 +637,8 @@ message BitcodeCguTask {
   string bc_digest = 8;
   uint64 bc_raw_size = 9;
   bytes bc_zstd_inline = 10;
+  // Authoritative principal namespace ("legacy", "public", or customer tenant_id).
+  string tenant_id = 11;
 }
 
 message BitcodeCguDone {
@@ -660,6 +665,8 @@ message BitcodeCguResult {
 message AssignCJob {
   string job_id = 1;
   ExecuteCRequest request = 2;
+  // Authoritative principal namespace ("legacy", "public", or customer tenant_id).
+  string tenant_id = 3;
 }
 
 message CJobCompleted {
@@ -730,6 +737,8 @@ message AssignJob {
   uint32 parallel_frontend_threads = 7;
   // 0 = legacy default of 1 CPU slot.
   uint32 cpu_slots = 8;
+  // Authoritative principal namespace ("legacy", "public", or customer tenant_id).
+  string tenant_id = 9;
 }
 
 message CancelJob {
@@ -739,6 +748,8 @@ message CancelJob {
 
 message HeartbeatAck {
   uint64 ping_seq = 1;
+  // True when at least one dispatchable waiter for a non-warm tenant matches this worker.
+  bool other_tenants_queued = 2;
 }
 
 message CoordinatorToWorker {
@@ -896,6 +907,7 @@ message WorkerAdminInfo {
   bool draining = 8;
   uint64 connected_at_unix_secs = 9;
   uint64 idle_since_unix_secs = 10;
+  string sandbox_mode = 11;
 }
 
 message ListWorkersRequest {}

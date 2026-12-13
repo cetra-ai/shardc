@@ -1489,6 +1489,7 @@ mod tests {
             clang: None,
             supports_darwin_dsymutil: false,
             supports_darwin_llvm_ar: false,
+            sandbox_mode: String::new(),
         };
 
         let status = ClusterStatus {
@@ -1687,6 +1688,7 @@ mod tests {
             clang: None,
             supports_darwin_dsymutil: false,
             supports_darwin_llvm_ar: false,
+            sandbox_mode: String::new(),
         };
         let linux_only_worker = WorkerSummary {
             worker_id: "w-linux-only".to_string(),
@@ -1720,6 +1722,7 @@ mod tests {
             clang: None,
             supports_darwin_dsymutil: false,
             supports_darwin_llvm_ar: false,
+            sandbox_mode: String::new(),
         };
         let status = ClusterStatus {
             workers: vec![linux_cross_worker, linux_only_worker],

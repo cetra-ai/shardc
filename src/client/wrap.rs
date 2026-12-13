@@ -10075,6 +10075,7 @@ mod tests {
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
+                    sandbox_mode: String::new(),
                 },
                 WorkerSummary {
                     worker_id: "w-slow".to_string(),
@@ -10094,6 +10095,7 @@ mod tests {
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
+                    sandbox_mode: String::new(),
                 },
             ],
             cluster_cores: 12,
@@ -10137,6 +10139,7 @@ mod tests {
                 clang: None,
                 supports_darwin_dsymutil: false,
                 supports_darwin_llvm_ar: false,
+                sandbox_mode: String::new(),
             }],
             cluster_cores: 16,
             total_active_jobs: 0,
@@ -10477,6 +10480,7 @@ mod tests {
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
+                    sandbox_mode: String::new(),
                 },
                 WorkerSummary {
                     worker_id: "w-host-only".to_string(),
@@ -10510,6 +10514,7 @@ mod tests {
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
+                    sandbox_mode: String::new(),
                 },
             ],
             cluster_cores: 24,
@@ -10566,6 +10571,7 @@ mod tests {
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
+                    sandbox_mode: String::new(),
                 },
                 WorkerSummary {
                     worker_id: "w-nightly-cross".to_string(),
@@ -10602,6 +10608,7 @@ mod tests {
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
+                    sandbox_mode: String::new(),
                 },
                 WorkerSummary {
                     worker_id: "w-stable".to_string(),
@@ -10635,6 +10642,7 @@ mod tests {
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
+                    sandbox_mode: String::new(),
                 },
                 WorkerSummary {
                     worker_id: "w-stable-bc".to_string(),
@@ -10668,6 +10676,7 @@ mod tests {
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
+                    sandbox_mode: String::new(),
                 },
             ],
             cluster_cores: 32,
@@ -10730,6 +10739,7 @@ mod tests {
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
+                    sandbox_mode: String::new(),
                 },
                 WorkerSummary {
                     worker_id: "w-clif".to_string(),
@@ -10766,6 +10776,7 @@ mod tests {
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
+                    sandbox_mode: String::new(),
                 },
             ],
             ..Default::default()
@@ -10935,6 +10946,7 @@ mod tests {
                         clang: None,
                         supports_darwin_dsymutil: false,
                         supports_darwin_llvm_ar: false,
+                        sandbox_mode: String::new(),
                     }],
                     cluster_cores: 4,
                     total_active_jobs: 0,

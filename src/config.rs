@@ -23,6 +23,18 @@ pub const MAX_PARALLEL_FRONTEND_THREADS: u32 = 8;
 pub const DEFAULT_TENANT_POOL: &str = "default";
 pub const SANDBOX_MODE_NONE: &str = "none";
 pub const SANDBOX_MODE_LINUX_NS: &str = "linux-ns";
+pub const SANDBOX_MODE_KVM_MICROVM: &str = "kvm-microvm";
+pub const MAX_WARM_TENANTS_PER_HEARTBEAT: usize = 256;
+
+/// Returns true for isolation modes that isolate jobs from the host OS (`linux-ns` or `kvm-microvm`).
+pub fn is_sandboxed_mode(mode: &str) -> bool {
+    matches!(mode, SANDBOX_MODE_LINUX_NS | SANDBOX_MODE_KVM_MICROVM)
+}
+
+/// Returns true strictly for per-tenant KVM microVM isolation (`kvm-microvm`).
+pub fn is_microvm_mode(mode: &str) -> bool {
+    mode == SANDBOX_MODE_KVM_MICROVM
+}
 pub const SECCOMP_MODE_ENFORCE: &str = "enforce";
 pub const SECCOMP_MODE_OFF: &str = "off";
 pub const DEFAULT_MAX_JOB_FSIZE_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
@@ -202,6 +214,8 @@ pub struct CoordinatorConfig {
     pub allow_direct_fetch_in_multi_tenant: bool,
     /// `None` resolves to `true` when `multi_tenant = true`, `false` in legacy LAN mode.
     pub require_sandboxed_workers: Option<bool>,
+    /// When true, only `"kvm-microvm"` workers are eligible for dispatch and non-admin status.
+    pub require_microvm_workers: bool,
     pub cas_public_reserved_bytes: u64,
     pub max_sessions_per_tenant: usize,
     pub max_queued_jobs_per_tenant: usize,
@@ -263,6 +277,7 @@ impl Default for CoordinatorConfig {
             auth_db_path: None,
             allow_direct_fetch_in_multi_tenant: false,
             require_sandboxed_workers: None,
+            require_microvm_workers: false,
             cas_public_reserved_bytes: DEFAULT_CAS_PUBLIC_RESERVED_BYTES,
             max_sessions_per_tenant: DEFAULT_MAX_SESSIONS_PER_TENANT,
             max_queued_jobs_per_tenant: DEFAULT_MAX_QUEUED_JOBS_PER_TENANT,
@@ -769,6 +784,12 @@ impl Config {
                 "SHARDC_COORDINATOR_REQUIRE_SANDBOXED_WORKERS",
                 &val,
             )?);
+        }
+        if let Some(val) = env("SHARDC_COORDINATOR_REQUIRE_MICROVM_WORKERS") {
+            config.coordinator.require_microvm_workers = parse_env_bool(
+                "SHARDC_COORDINATOR_REQUIRE_MICROVM_WORKERS",
+                &val,
+            )?;
         }
         if let Some(val) = env("SHARDC_WORKER_SANDBOX_MODE") {
             config.worker.sandbox_mode = val;
@@ -1603,8 +1624,9 @@ pub fn normalize_and_validate_sandbox_mode(mode: &str) -> anyhow::Result<String>
     match normalized.as_str() {
         "" | SANDBOX_MODE_NONE => Ok(SANDBOX_MODE_NONE.to_string()),
         SANDBOX_MODE_LINUX_NS => Ok(SANDBOX_MODE_LINUX_NS.to_string()),
+        SANDBOX_MODE_KVM_MICROVM => Ok(SANDBOX_MODE_KVM_MICROVM.to_string()),
         _ => anyhow::bail!(
-            "invalid worker.sandbox_mode {mode:?}: expected \"none\" or \"linux-ns\""
+            "invalid worker.sandbox_mode {mode:?}: expected \"none\", \"linux-ns\", or \"kvm-microvm\""
         ),
     }
 }
@@ -3426,6 +3448,48 @@ async_c_cache_puts = false
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn microvm_sandbox_config_and_predicates() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert!(!default_cfg.coordinator.require_microvm_workers);
+
+        assert_eq!(
+            normalize_and_validate_sandbox_mode("  KVM-MICROVM ").unwrap(),
+            SANDBOX_MODE_KVM_MICROVM
+        );
+
+        assert!(is_sandboxed_mode(SANDBOX_MODE_LINUX_NS));
+        assert!(is_sandboxed_mode(SANDBOX_MODE_KVM_MICROVM));
+        assert!(!is_sandboxed_mode(SANDBOX_MODE_NONE));
+        assert!(!is_sandboxed_mode(""));
+        assert!(!is_sandboxed_mode("other"));
+
+        assert!(is_microvm_mode(SANDBOX_MODE_KVM_MICROVM));
+        assert!(!is_microvm_mode(SANDBOX_MODE_LINUX_NS));
+        assert!(!is_microvm_mode(SANDBOX_MODE_NONE));
+        assert!(!is_microvm_mode(""));
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("microvm.toml");
+        std::fs::write(
+            &cfg_path,
+            "[coordinator]\nrequire_microvm_workers = true\n[worker]\nsandbox_mode = \"  KVM-MICROVM \"\n",
+        )
+        .unwrap();
+        let toml_cfg = Config::load_with_env(Some(&cfg_path), &|_| None).unwrap();
+        assert!(toml_cfg.coordinator.require_microvm_workers);
+        assert_eq!(toml_cfg.worker.sandbox_mode, SANDBOX_MODE_KVM_MICROVM);
+
+        let env_cfg = Config::load_with_env(None, &|k| match k {
+            "SHARDC_COORDINATOR_REQUIRE_MICROVM_WORKERS" => Some("true".to_string()),
+            "SHARDC_WORKER_SANDBOX_MODE" => Some("kvm-microvm".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(env_cfg.coordinator.require_microvm_workers);
+        assert_eq!(env_cfg.worker.sandbox_mode, SANDBOX_MODE_KVM_MICROVM);
     }
 
     #[test]

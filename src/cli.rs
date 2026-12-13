@@ -68,6 +68,8 @@ pub enum Command {
         #[arg(long)]
         require_sandboxed_workers: Option<bool>,
         #[arg(long)]
+        require_microvm_workers: Option<bool>,
+        #[arg(long)]
         metrics_listen: Option<String>,
         #[arg(long)]
         advertised_burst_cores: Option<u32>,
@@ -1074,6 +1076,7 @@ mod tests {
                     multi_tenant,
                     auth_db,
                     require_sandboxed_workers,
+                    require_microvm_workers,
                     metrics_listen,
                     advertised_burst_cores,
                     s3_bucket,
@@ -1092,6 +1095,7 @@ mod tests {
                     assert!(!multi_tenant);
                     assert!(auth_db.is_none());
                     assert!(require_sandboxed_workers.is_none());
+                    assert!(require_microvm_workers.is_none());
                     assert!(metrics_listen.is_none());
                     assert!(advertised_burst_cores.is_none());
                     assert!(s3_bucket.is_none());
@@ -2411,6 +2415,60 @@ mod tests {
                         Some(PathBuf::from("/opt/rustup/.shardc-discovery-cache.json"))
                     );
                     assert!(warm_discovery_cache);
+                }
+                other => panic!("expected Command::Worker, got {other:?}"),
+            },
+            other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_require_microvm_workers_and_kvm_sandbox_mode() {
+        let coord_true = parse_invocation(
+            &args(&["shardc", "coordinator", "--require-microvm-workers", "true"]),
+            false,
+        )
+        .unwrap();
+        match coord_true {
+            Invocation::Command(cli) => match cli.command {
+                Command::Coordinator {
+                    require_microvm_workers,
+                    ..
+                } => {
+                    assert_eq!(require_microvm_workers, Some(true));
+                }
+                other => panic!("expected Command::Coordinator, got {other:?}"),
+            },
+            other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+
+        let coord_false = parse_invocation(
+            &args(&["shardc", "coordinator", "--require-microvm-workers", "false"]),
+            false,
+        )
+        .unwrap();
+        match coord_false {
+            Invocation::Command(cli) => match cli.command {
+                Command::Coordinator {
+                    require_microvm_workers,
+                    ..
+                } => {
+                    assert_eq!(require_microvm_workers, Some(false));
+                }
+                other => panic!("expected Command::Coordinator, got {other:?}"),
+            },
+            other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+
+        let worker_kvm = parse_invocation(
+            &args(&["shardc", "worker", "--sandbox-mode", "kvm-microvm"]),
+            false,
+        )
+        .unwrap();
+        match worker_kvm {
+            Invocation::Command(cli) => match cli.command {
+                Command::Worker { sandbox_mode, .. } => {
+                    assert_eq!(sandbox_mode.as_deref(), Some("kvm-microvm"));
                 }
                 other => panic!("expected Command::Worker, got {other:?}"),
             },
