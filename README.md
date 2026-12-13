@@ -2,7 +2,7 @@
 
 A Fair Source ([FSL-1.1-ALv2](LICENSE.md)), self-hostable distributed compilation system for Cargo/Rust projects.
 
-Run `shardc cargo build` (or set `RUSTC_WRAPPER=shardc`) on your Linux workstation, and eligible `rustc` invocations are transparently distributed across a pool of Linux worker machines over a LAN or Tailscale network — backed by a BLAKE3 Content-Addressed Storage (CAS) layer and SQLite Action Cache.
+Run `shardc cargo build` (or plain `cargo build` when installed via `install.sh`'s passive `cargo` shim) on your workstation, and eligible `rustc` and C/C++ invocations are transparently distributed across a pool of Linux worker machines — backed by a BLAKE3 Content-Addressed Storage (CAS) layer and SQLite Action Cache.
 
 ---
 
@@ -14,7 +14,7 @@ A single `shardc` binary implements all three roles (**Client**, **Coordinator**
 ┌──────────────────────────────────────────────────────────┐
 │ Developer Machine (Linux) — Client Role                  │
 │                                                          │
-│  shardc cargo <args...>  (or RUSTC_WRAPPER=...)      │
+│  shardc cargo <args...>  (or passive cargo shim)         │
 │        │                                                 │
 │        ▼                                                 │
 │  Wrapper Shim (per rustc call; local fallback runs here) │
@@ -100,19 +100,14 @@ shardc status --coordinator http://192.168.1.10:9876
 
 ### 5. Build a Rust project using the cluster
 
-Using `shardc cargo` (automatically configures `RUSTC_WRAPPER` and scales `CARGO_BUILD_JOBS` to `cluster_cores + local_cores`):
+Using `shardc cargo` (recommended — automatically configures `RUSTC_WRAPPER`, scales `CARGO_BUILD_JOBS` to `cluster_cores + local_cores`, injects C/C++ caching wrappers, wraps `rustdoc` hydration, and records build waterfalls):
 
 ```bash
 export SHARDC_COORDINATOR=http://192.168.1.10:9876
 shardc cargo build --release
 ```
 
-Or directly via `RUSTC_WRAPPER`:
-
-```bash
-export SHARDC_COORDINATOR=http://192.168.1.10:9876
-RUSTC_WRAPPER=shardc cargo build --release -j 32
-```
+*(If installed via `install.sh`'s passive `~/.shardc/shims/cargo` shim, running plain `cargo build --release` invokes the exact same `shardc cargo` path automatically. Advanced/low-level usage can still pass `RUSTC_WRAPPER=shardc` directly, though it skips automatic `-j` scaling, C/C++ caching, and `rustdoc` hydration.)*
 
 ---
 
