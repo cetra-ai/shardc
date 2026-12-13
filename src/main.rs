@@ -110,6 +110,61 @@ fn run() -> anyhow::Result<i32> {
     );
     init_tracing(is_wrapper);
 
+    if let Invocation::Command(Cli {
+        command:
+            Command::VmmLauncher {
+                socket,
+                kvm_data_dir,
+                kernel_path,
+                rootfs_path,
+                firecracker_path,
+                jailer_path,
+                mkfs_ext4_path,
+                worker_uid,
+                worker_gid,
+                vm_uid_base,
+                vm_uid_count,
+                parent_cgroup,
+                vmm_memory_max_fraction,
+                vmm_overhead_mib,
+            },
+        ..
+    }) = invocation
+    {
+        let kernel_path = match shardc::config::normalize_optional_path(kernel_path) {
+            Some(p) => p,
+            None => kvm_data_dir.join("base").join(
+                shardc::config::default_kvm_kernel_filename_for_arch(std::env::consts::ARCH)?,
+            ),
+        };
+        let rootfs_path = match shardc::config::normalize_optional_path(rootfs_path) {
+            Some(p) => p,
+            None => kvm_data_dir.join("base").join(
+                shardc::config::default_kvm_rootfs_filename_for_arch(std::env::consts::ARCH)?,
+            ),
+        };
+        let launcher_cfg = shardc::vmm_launcher::VmmLauncherConfig {
+            socket_path: socket,
+            kvm_data_dir,
+            kernel_path,
+            rootfs_path,
+            firecracker_path,
+            jailer_path,
+            mkfs_ext4_path,
+            allowed_worker_uid: worker_uid,
+            allowed_worker_gid: worker_gid,
+            allow_root_worker: false,
+            vm_uid_base,
+            vm_uid_count,
+            parent_cgroup_rel: parent_cgroup,
+            vmm_memory_max_fraction,
+            vmm_overhead_mib,
+            api_sock_ready_timeout: shardc::vmm_launcher::DEFAULT_API_SOCK_READY_TIMEOUT,
+        };
+        shardc::vmm_launcher::run_vmm_launcher_cli(launcher_cfg)?;
+        return Ok(0);
+    }
+
     let cwd = std::env::current_dir()?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -378,6 +433,14 @@ fn run() -> anyhow::Result<i32> {
                     kvm_data_dir,
                     mkfs_erofs_path,
                     prepack_erofs_toolchains,
+                    kvm_launcher_socket,
+                    kvm_kernel_path,
+                    kvm_rootfs_path,
+                    firecracker_path,
+                    jailer_path,
+                    vm_max_vcpus,
+                    vm_max_mem_mib,
+                    vm_scratch_size_mib,
                 } => {
                     if let Some(c) = coordinator {
                         config.worker.coordinator_url = c;
@@ -494,6 +557,36 @@ fn run() -> anyhow::Result<i32> {
                             Some(path)
                         };
                     }
+                    if let Some(path) = kvm_launcher_socket {
+                        config.worker.kvm_launcher_socket =
+                            shardc::config::normalize_optional_path(Some(path));
+                    }
+                    if let Some(path) = kvm_kernel_path {
+                        config.worker.kvm_kernel_path =
+                            shardc::config::normalize_optional_path(Some(path));
+                    }
+                    if let Some(path) = kvm_rootfs_path {
+                        config.worker.kvm_rootfs_path =
+                            shardc::config::normalize_optional_path(Some(path));
+                    }
+                    if let Some(path) = firecracker_path {
+                        config.worker.firecracker_path =
+                            shardc::config::normalize_optional_path(Some(path));
+                    }
+                    if let Some(path) = jailer_path {
+                        config.worker.jailer_path =
+                            shardc::config::normalize_optional_path(Some(path));
+                    }
+                    if let Some(vcpus) = vm_max_vcpus {
+                        config.worker.vm_max_vcpus = vcpus;
+                    }
+                    if let Some(mem) = vm_max_mem_mib {
+                        config.worker.vm_max_mem_mib = mem;
+                    }
+                    if let Some(scratch) = vm_scratch_size_mib {
+                        config.worker.vm_scratch_size_mib = scratch;
+                    }
+                    shardc::config::validate_worker_kvm_config(&config.worker)?;
                     if warm_discovery_cache || prepack_erofs_toolchains {
                         let cache_path = config.worker_discovery_cache_path();
                         let res = shardc::worker::discovery_cache::discover_worker_capabilities_cached(
@@ -750,6 +843,9 @@ fn run() -> anyhow::Result<i32> {
                         Ok(0)
                     }
                 },
+                Command::VmmLauncher { .. } => {
+                    unreachable!("handled before main Tokio runtime")
+                }
                 Command::Login { .. }
                 | Command::Init { .. }
                 | Command::Doctor { .. }
