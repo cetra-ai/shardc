@@ -349,6 +349,9 @@ fn run() -> anyhow::Result<i32> {
                     imds_spot_monitor,
                     discovery_cache_file,
                     warm_discovery_cache,
+                    kvm_data_dir,
+                    mkfs_erofs_path,
+                    prepack_erofs_toolchains,
                 } => {
                     if let Some(c) = coordinator {
                         config.worker.coordinator_url = c;
@@ -451,36 +454,68 @@ fn run() -> anyhow::Result<i32> {
                             Some(path)
                         };
                     }
-                    if warm_discovery_cache {
+                    if let Some(dir) = kvm_data_dir {
+                        config.worker.kvm_data_dir = if dir.as_os_str().is_empty() {
+                            None
+                        } else {
+                            Some(dir)
+                        };
+                    }
+                    if let Some(path) = mkfs_erofs_path {
+                        config.worker.mkfs_erofs_path = if path.as_os_str().is_empty() {
+                            None
+                        } else {
+                            Some(path)
+                        };
+                    }
+                    if warm_discovery_cache || prepack_erofs_toolchains {
                         let cache_path = config.worker_discovery_cache_path();
                         let res = shardc::worker::discovery_cache::discover_worker_capabilities_cached(
                             Some(&cache_path),
                             config.worker.clang_path.as_deref(),
                             config.worker.dsymutil_path.as_deref(),
                             config.worker.llvm_ar_path.as_deref(),
-                            true,
-                            true,
+                            warm_discovery_cache,
+                            warm_discovery_cache,
                         )?;
-                        let clang_ver = res
-                            .clang
-                            .as_ref()
-                            .map(|c| c.info.clang_version.as_str())
-                            .unwrap_or("none");
-                        let dsymutil_str = res
-                            .dsymutil_bin
-                            .as_ref()
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_else(|| "none".to_string());
-                        let llvm_ar_str = res
-                            .llvm_ar_bin
-                            .as_ref()
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_else(|| "none".to_string());
-                        println!(
-                            "Wrote worker discovery cache to {}: {} toolchains, clang={clang_ver}, dsymutil={dsymutil_str}, llvm-ar={llvm_ar_str}",
-                            cache_path.display(),
-                            res.toolchains.len(),
-                        );
+                        if warm_discovery_cache {
+                            let clang_ver = res
+                                .clang
+                                .as_ref()
+                                .map(|c| c.info.clang_version.as_str())
+                                .unwrap_or("none");
+                            let dsymutil_str = res
+                                .dsymutil_bin
+                                .as_ref()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_else(|| "none".to_string());
+                            let llvm_ar_str = res
+                                .llvm_ar_bin
+                                .as_ref()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_else(|| "none".to_string());
+                            println!(
+                                "Wrote worker discovery cache to {}: {} toolchains, clang={clang_ver}, dsymutil={dsymutil_str}, llvm-ar={llvm_ar_str}",
+                                cache_path.display(),
+                                res.toolchains.len(),
+                            );
+                        }
+                        if prepack_erofs_toolchains {
+                            let store = shardc::worker::erofs_store::ErofsToolchainStore::open(
+                                config.worker_erofs_toolchains_dir(),
+                                config.worker.mkfs_erofs_path.as_deref(),
+                            )?;
+                            let report = store.reconcile_discovered_toolchains(&res.toolchains)?;
+                            let stub_path = store.ensure_stub_erofs()?;
+                            println!(
+                                "Pre-packed EROFS toolchains in {}: {} packed, {} reused, {} orphans removed, stub={}",
+                                store.toolchains_dir().display(),
+                                report.packed_count,
+                                report.reused_count,
+                                report.unlinked_orphans,
+                                stub_path.display(),
+                            );
+                        }
                         return Ok(0);
                     }
                     shardc::direct_fetch::validate_worker_direct_cas_config(

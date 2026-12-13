@@ -60,6 +60,9 @@ use crate::worker::executor::{
     PipelinedMetadataEmit, ShardExecutionConfig, ShardExecutionRole, SlotControlMsg,
 };
 use crate::worker::imds::{DEFAULT_IMDS_BASE_URL, DEFAULT_IMDS_POLL_INTERVAL};
+use crate::worker::erofs_store::{
+    ErofsGcAction, ErofsPackOutcome, ErofsReconcileReport, ErofsToolchainStore,
+};
 use crate::worker::sandbox::SandboxManager;
 use crate::worker::toolchain::{
     DiscoveredToolchain, detect_glibc_version, install_toolchain_blocking,
@@ -2622,6 +2625,7 @@ pub async fn run_worker(config: &Config) -> anyhow::Result<()> {
         Some(drain_rx),
         std::env::current_exe().ok(),
         None,
+        None,
     )
     .await
 }
@@ -2784,7 +2788,7 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
     shutdown: oneshot::Receiver<()>,
     driver_target_exe: Option<PathBuf>,
 ) -> anyhow::Result<()> {
-    run_worker_inner(config, shutdown, None, driver_target_exe, None).await
+    run_worker_inner(config, shutdown, None, driver_target_exe, None, None).await
 }
 
 pub async fn run_worker_with_drain(
@@ -2792,7 +2796,7 @@ pub async fn run_worker_with_drain(
     shutdown: oneshot::Receiver<()>,
     drain_rx: mpsc::UnboundedReceiver<&'static str>,
 ) -> anyhow::Result<()> {
-    run_worker_inner(config, shutdown, Some(drain_rx), None, None).await
+    run_worker_inner(config, shutdown, Some(drain_rx), None, None, None).await
 }
 
 pub async fn run_worker_with_warm_tenants(
@@ -2800,7 +2804,132 @@ pub async fn run_worker_with_warm_tenants(
     shutdown: oneshot::Receiver<()>,
     warm_tenants: Arc<WarmTenantsTracker>,
 ) -> anyhow::Result<()> {
-    run_worker_inner(config, shutdown, None, None, Some(warm_tenants)).await
+    run_worker_inner(config, shutdown, None, None, Some(warm_tenants), None).await
+}
+
+pub async fn run_worker_with_erofs_store(
+    config: &Config,
+    shutdown: oneshot::Receiver<()>,
+    erofs_store: Arc<ErofsToolchainStore>,
+) -> anyhow::Result<()> {
+    run_worker_inner(config, shutdown, None, None, None, Some(erofs_store)).await
+}
+
+async fn reconcile_erofs_store_at_startup(
+    store: &Arc<ErofsToolchainStore>,
+    discovered: &[DiscoveredToolchain],
+) -> anyhow::Result<ErofsReconcileReport> {
+    use anyhow::Context as _;
+    let store_bg = Arc::clone(store);
+    let discovered_bg = discovered.to_vec();
+    let (report, stub_path) = tokio::task::spawn_blocking(move || {
+        let report = store_bg.reconcile_discovered_toolchains(&discovered_bg)?;
+        let stub_path = store_bg.ensure_stub_erofs()?;
+        Ok::<_, anyhow::Error>((report, stub_path))
+    })
+    .await
+    .context("EROFS startup reconciliation task panicked")??;
+    tracing::info!(
+        toolchains_dir = %store.toolchains_dir().display(),
+        packed = report.packed_count,
+        reused = report.reused_count,
+        orphans_removed = report.unlinked_orphans,
+        swept_temps = report.swept_temp_files,
+        stub = %stub_path.display(),
+        "reconciled worker EROFS toolchain store"
+    );
+    Ok(report)
+}
+
+fn mark_evicted_toolchains_in_erofs_store(
+    store: &ErofsToolchainStore,
+    evicted_victims: &[String],
+) -> Vec<(String, Option<ErofsGcAction>)> {
+    let mut actions = Vec::with_capacity(evicted_victims.len());
+    for victim in evicted_victims {
+        let action = store.mark_toolchain_evicted(victim);
+        match &action {
+            Some(ErofsGcAction::UnlinkedImmediately { hash }) => {
+                tracing::info!(
+                    toolchain = %victim,
+                    hash = %hash,
+                    "unlinked evicted toolchain EROFS image immediately"
+                );
+            }
+            Some(ErofsGcAction::PendingUnmount {
+                hash,
+                active_mounts,
+            }) => {
+                tracing::info!(
+                    toolchain = %victim,
+                    hash = %hash,
+                    active_mounts,
+                    "marked evicted toolchain EROFS image pending unmount"
+                );
+            }
+            None => {
+                tracing::debug!(
+                    toolchain = %victim,
+                    "evicted toolchain had no active EROFS image binding"
+                );
+            }
+        }
+        actions.push((victim.clone(), action));
+    }
+    actions
+}
+
+fn build_post_merge_toolchain_candidate(
+    existing_toolchains: &[DiscoveredToolchain],
+    incoming: &DiscoveredToolchain,
+) -> DiscoveredToolchain {
+    let mut tmp = Vec::with_capacity(1);
+    if let Some(existing) = existing_toolchains.iter().find(|item| {
+        item.info.rustc_release == incoming.info.rustc_release
+            && item.info.commit_hash == incoming.info.commit_hash
+            && item.info.host_triple == incoming.info.host_triple
+            && item.info.llvm_version == incoming.info.llvm_version
+            && item.rustc_bin == incoming.rustc_bin
+    }) {
+        tmp.push(existing.clone());
+    }
+    merge_toolchain_into(&mut tmp, incoming.clone());
+    tmp.into_iter()
+        .next()
+        .expect("merge_toolchain_into always leaves at least one entry")
+}
+
+async fn pack_installed_toolchain_candidate(
+    store: &Arc<ErofsToolchainStore>,
+    toolchains: &Arc<RwLock<Vec<DiscoveredToolchain>>>,
+    incoming: &DiscoveredToolchain,
+) -> anyhow::Result<ErofsPackOutcome> {
+    use anyhow::Context as _;
+    let candidate = {
+        let guard = toolchains.read().expect("toolchains rwlock poisoned");
+        build_post_merge_toolchain_candidate(&guard, incoming)
+    };
+    let store_bg = Arc::clone(store);
+    let outcome = tokio::task::spawn_blocking(move || store_bg.ensure_packed_toolchain(&candidate))
+        .await
+        .context("EROFS toolchain pack task panicked")??;
+    if outcome.packed {
+        tracing::info!(
+            toolchain = %outcome.image.canonical_name,
+            hash = %outcome.image.hash,
+            size_bytes = outcome.image.size_bytes,
+            superseded_hash = ?outcome.superseded_hash,
+            "packed EROFS image for installed/updated toolchain"
+        );
+    } else {
+        tracing::debug!(
+            toolchain = %outcome.image.canonical_name,
+            hash = %outcome.image.hash,
+            superseded_hash = ?outcome.superseded_hash,
+            "reused existing EROFS image for installed/updated toolchain"
+        );
+    }
+    Ok(outcome)
 }
 
 async fn run_worker_inner(
@@ -2809,6 +2938,7 @@ async fn run_worker_inner(
     mut ext_drain_rx: Option<mpsc::UnboundedReceiver<&'static str>>,
     driver_target_exe: Option<PathBuf>,
     warm_tenants: Option<Arc<WarmTenantsTracker>>,
+    erofs_store: Option<Arc<ErofsToolchainStore>>,
 ) -> anyhow::Result<()> {
     let sandbox_mode = normalize_and_validate_sandbox_mode(&config.worker.sandbox_mode)?;
     if is_microvm_mode(&sandbox_mode) {
@@ -3014,6 +3144,9 @@ async fn run_worker_inner(
             tc.info.rustdoc_supported = false;
             tc.rustdoc_bin = None;
         }
+    }
+    if let Some(ref store) = erofs_store {
+        reconcile_erofs_store_at_startup(store, &discovered).await?;
     }
     let dynamic_tracker = Arc::new(Mutex::new(DynamicToolchainTracker::new(
         config.worker.max_auto_installed_toolchains,
@@ -3908,6 +4041,7 @@ async fn run_worker_inner(
                                 let toolchain_gen_c = Arc::clone(&toolchain_gen);
                                 let active_out_tx_c = Arc::clone(&active_out_tx);
                                 let plugins_dir_c = plugins_dir.clone();
+                                let erofs_store_c = erofs_store.clone();
 
                                 tokio::spawn(async move {
                                     let _guard = InFlightInstallGuard {
@@ -4004,6 +4138,12 @@ async fn run_worker_inner(
                                                     ),
                                                 })
                                                 .await;
+                                        }
+                                        if let Some(ref store) = erofs_store_c {
+                                            mark_evicted_toolchains_in_erofs_store(
+                                                store,
+                                                &evicted_victims,
+                                            );
                                         }
                                         let uninstall_res = tokio::task::spawn_blocking(move || {
                                             for victim in evicted_victims {
@@ -4112,6 +4252,23 @@ async fn run_worker_inner(
                                                 tc.info.bitcode_sharding_supported = false;
                                                 tc.info.llvm_targets.clear();
                                                 tc.llvm_lib_path = None;
+                                            }
+                                            if let Some(ref store) = erofs_store_c
+                                                && let Err(err) =
+                                                    pack_installed_toolchain_candidate(
+                                                        store,
+                                                        &toolchains_c,
+                                                        &tc,
+                                                    )
+                                                    .await
+                                            {
+                                                tracing::warn!(
+                                                    commit_hash = %tc.info.commit_hash,
+                                                    target_triples = ?tc.info.target_triples,
+                                                    error = %err,
+                                                    "failed to pack EROFS image for installed toolchain; skipping UpdateToolchains"
+                                                );
+                                                return;
                                             }
                                             let infos = {
                                                 let mut guard = toolchains_c
@@ -15507,5 +15664,220 @@ mod tests {
         assert!(tracker.other_tenants_queued());
         tracker.set_other_tenants_queued(false);
         assert!(!tracker.other_tenants_queued());
+    }
+
+    #[tokio::test]
+    async fn erofs_store_startup_and_eviction_hook_helpers() {
+        use crate::worker::erofs_store::{
+            ErofsPacker, STUB_EROFS_FILENAME, compute_toolchain_erofs_hash,
+        };
+
+        struct CountingFakePacker {
+            calls: AtomicUsize,
+            fail_next: AtomicBool,
+        }
+
+        impl ErofsPacker for CountingFakePacker {
+            fn pack_dir(&self, source_dir: &Path, output_file: &Path) -> anyhow::Result<()> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if self.fail_next.swap(false, Ordering::SeqCst) {
+                    anyhow::bail!("simulated mkfs.erofs failure");
+                }
+                std::fs::write(output_file, format!("erofs:{}", source_dir.display()))?;
+                Ok(())
+            }
+        }
+
+        let make_tc = |sysroot: &Path,
+                       name: &str,
+                       commit: &str,
+                       targets: &[&str],
+                       cranelift: bool,
+                       clippy: bool| {
+            let bin_dir = sysroot.join("bin");
+            std::fs::create_dir_all(&bin_dir).unwrap();
+            let rustc_bin = bin_dir.join("rustc");
+            std::fs::write(&rustc_bin, b"rustc").unwrap();
+            DiscoveredToolchain {
+                info: ToolchainInfo {
+                    rustc_release: "1.90.0".to_string(),
+                    commit_hash: commit.to_string(),
+                    commit_date: "2026-10-01".to_string(),
+                    host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                    llvm_version: "20.1.0".to_string(),
+                    target_triples: targets.iter().map(|s| (*s).to_string()).collect(),
+                    cgu_sharding_supported: false,
+                    supports_sysroot_lld_linking: false,
+                    bitcode_sharding_supported: false,
+                    llvm_targets: Vec::new(),
+                    parallel_frontend_supported: true,
+                    cranelift_supported: cranelift,
+                    supports_darwin_lld_linking: false,
+                    clippy_supported: clippy,
+                    rustdoc_supported: false,
+                },
+                rustc_bin,
+                clippy_bin: clippy.then(|| bin_dir.join("cargo-clippy")),
+                rustdoc_bin: None,
+                cgu_plugin_path: None,
+                lld_bin: None,
+                darwin_lld_bin: None,
+                llvm_lib_path: None,
+                rustup_toolchain_name: Some(name.to_string()),
+            }
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let packer = Arc::new(CountingFakePacker {
+            calls: AtomicUsize::new(0),
+            fail_next: AtomicBool::new(false),
+        });
+        let store_dir = tmp.path().join("kvm").join("toolchains");
+        let store = Arc::new(
+            ErofsToolchainStore::with_packer(store_dir.clone(), packer.clone()).unwrap(),
+        );
+
+        let tc_base = make_tc(
+            &tmp.path().join("sysroot-base"),
+            "1.90.0-x86_64-unknown-linux-gnu",
+            "1111111111111111111111111111111111111111",
+            &["x86_64-unknown-linux-gnu"],
+            false,
+            false,
+        );
+        let tc_dyn = make_tc(
+            &tmp.path().join("sysroot-dyn"),
+            "nightly-2026-10-01-x86_64-unknown-linux-gnu",
+            "2222222222222222222222222222222222222222",
+            &["x86_64-unknown-linux-gnu"],
+            false,
+            false,
+        );
+
+        let report = reconcile_erofs_store_at_startup(&store, &[tc_base.clone(), tc_dyn.clone()])
+            .await
+            .unwrap();
+        assert_eq!(report.packed_count, 2);
+        assert_eq!(report.reused_count, 0);
+        assert!(store_dir.join(STUB_EROFS_FILENAME).is_file());
+
+        let base_hash_v1 = compute_toolchain_erofs_hash(&tc_base);
+        let dyn_hash = compute_toolchain_erofs_hash(&tc_dyn);
+        assert!(store_dir.join(format!("{base_hash_v1}.erofs")).is_file());
+        assert!(store_dir.join(format!("{dyn_hash}.erofs")).is_file());
+
+        // 1. Eviction hook with 0 active mounts unlinks immediately.
+        let actions = mark_evicted_toolchains_in_erofs_store(
+            &store,
+            &["nightly-2026-10-01-x86_64-unknown-linux-gnu".to_string()],
+        );
+        assert_eq!(
+            actions,
+            vec![(
+                "nightly-2026-10-01-x86_64-unknown-linux-gnu".to_string(),
+                Some(ErofsGcAction::UnlinkedImmediately {
+                    hash: dyn_hash.clone()
+                }),
+            )]
+        );
+        assert!(!store_dir.join(format!("{dyn_hash}.erofs")).exists());
+
+        // 2. Eviction hook with active mount defers unlink until guard drops & emits unmount notice.
+        let dyn_guard = {
+            let outcome = store.ensure_packed_toolchain(&tc_dyn).unwrap();
+            store.acquire_mount(&outcome.image.hash).unwrap()
+        };
+        let mut unmount_rx = store.subscribe_gc_unmounts();
+        let actions_mounted = mark_evicted_toolchains_in_erofs_store(
+            &store,
+            &["nightly-2026-10-01-x86_64-unknown-linux-gnu".to_string()],
+        );
+        assert_eq!(
+            actions_mounted,
+            vec![(
+                "nightly-2026-10-01-x86_64-unknown-linux-gnu".to_string(),
+                Some(ErofsGcAction::PendingUnmount {
+                    hash: dyn_hash.clone(),
+                    active_mounts: 1,
+                }),
+            )]
+        );
+        assert_eq!(unmount_rx.try_recv().unwrap(), dyn_hash);
+        assert!(store_dir.join(format!("{dyn_hash}.erofs")).is_file());
+        drop(dyn_guard);
+        assert!(!store_dir.join(format!("{dyn_hash}.erofs")).exists());
+
+        // 3. Post-merge candidate hash reflects union of targets/cranelift/clippy before UpdateToolchains.
+        let toolchains = Arc::new(RwLock::new(vec![tc_base.clone()]));
+        let base_mount_guard = store.acquire_mount(&base_hash_v1).unwrap();
+
+        let tc_delta = make_tc(
+            &tmp.path().join("sysroot-base"),
+            "1.90.0-x86_64-unknown-linux-gnu",
+            "1111111111111111111111111111111111111111",
+            &["aarch64-unknown-linux-gnu"],
+            true,
+            true,
+        );
+        let delta_only_hash = compute_toolchain_erofs_hash(&tc_delta);
+        assert_ne!(delta_only_hash, base_hash_v1);
+
+        let candidate = {
+            let guard = toolchains.read().unwrap();
+            build_post_merge_toolchain_candidate(&guard, &tc_delta)
+        };
+        assert_eq!(
+            candidate.info.target_triples,
+            vec![
+                "x86_64-unknown-linux-gnu".to_string(),
+                "aarch64-unknown-linux-gnu".to_string(),
+            ]
+        );
+        assert!(candidate.info.cranelift_supported);
+        assert!(candidate.info.clippy_supported);
+        let merged_hash = compute_toolchain_erofs_hash(&candidate);
+        assert_ne!(merged_hash, base_hash_v1);
+        assert_ne!(merged_hash, delta_only_hash);
+
+        let outcome = pack_installed_toolchain_candidate(&store, &toolchains, &tc_delta)
+            .await
+            .unwrap();
+        assert!(outcome.packed);
+        assert_eq!(outcome.image.hash, merged_hash);
+        assert_eq!(outcome.superseded_hash.as_deref(), Some(base_hash_v1.as_str()));
+        assert_eq!(
+            outcome.superseded_gc,
+            Some(ErofsGcAction::PendingUnmount {
+                hash: base_hash_v1.clone(),
+                active_mounts: 1,
+            })
+        );
+        // `toolchains` has not been mutated yet until caller merges after packing succeeds.
+        assert_eq!(
+            toolchains.read().unwrap()[0].info.target_triples,
+            vec!["x86_64-unknown-linux-gnu".to_string()]
+        );
+        assert!(store_dir.join(format!("{merged_hash}.erofs")).is_file());
+        assert!(store_dir.join(format!("{base_hash_v1}.erofs")).is_file());
+        assert_eq!(unmount_rx.try_recv().unwrap(), base_hash_v1);
+        drop(base_mount_guard);
+        assert!(!store_dir.join(format!("{base_hash_v1}.erofs")).exists());
+        assert!(store_dir.join(format!("{merged_hash}.erofs")).is_file());
+
+        // 4. Packing failure returns Err so caller skips advertising un-packed toolchain.
+        packer.fail_next.store(true, Ordering::SeqCst);
+        let tc_fail = make_tc(
+            &tmp.path().join("sysroot-fail"),
+            "beta-2026-10-01-x86_64-unknown-linux-gnu",
+            "3333333333333333333333333333333333333333",
+            &["x86_64-unknown-linux-gnu"],
+            false,
+            false,
+        );
+        assert!(
+            pack_installed_toolchain_candidate(&store, &toolchains, &tc_fail)
+                .await
+                .is_err()
+        );
     }
 }

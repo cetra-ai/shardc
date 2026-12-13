@@ -185,6 +185,13 @@ pub struct DiscoveredToolchain {
     pub rustup_toolchain_name: Option<String>,
 }
 
+impl DiscoveredToolchain {
+    /// Returns the toolchain sysroot directory derived from `rustc_bin` (`<sysroot>/bin/rustc`).
+    pub fn sysroot(&self) -> Option<&Path> {
+        self.rustc_bin.parent().and_then(Path::parent)
+    }
+}
+
 fn probe_lld_bins_with_system_candidates(
     sysroot: &Path,
     host_triple: &str,
@@ -2481,6 +2488,13 @@ nightly-2026-11-03-x86_64-unknown-linux-gnu
         assert!(!try_install_clippy_component("../nightly-2026-11-03"));
         assert!(!try_install_clippy_component("nightly 2026-11-03"));
         assert!(!try_install_clippy_component("nightly;echo"));
+
+        assert_eq!(list[0].sysroot(), Some(sysroot.as_path()));
+        let bare = DiscoveredToolchain {
+            rustc_bin: PathBuf::from("rustc"),
+            ..list[0].clone()
+        };
+        assert_eq!(bare.sysroot(), None);
     }
 
     #[test]
