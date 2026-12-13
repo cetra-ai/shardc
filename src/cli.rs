@@ -112,6 +112,8 @@ pub enum Command {
         #[arg(long)]
         auth_token_file: Option<PathBuf>,
         #[arg(long)]
+        auth_token_ssm_param: Option<String>,
+        #[arg(long)]
         tenant_pool: Option<String>,
         #[arg(long)]
         sandbox_mode: Option<String>,
@@ -810,6 +812,7 @@ mod tests {
                     cas_advertise,
                     tls_ca_cert,
                     auth_token_file,
+                    auth_token_ssm_param,
                     tenant_pool,
                     sandbox_mode,
                     bwrap_path,
@@ -833,6 +836,7 @@ mod tests {
                     assert_eq!(cas_advertise.as_deref(), Some("http://10.0.0.5:9900"));
                     assert!(tls_ca_cert.is_none());
                     assert!(auth_token_file.is_none());
+                    assert!(auth_token_ssm_param.is_none());
                     assert!(tenant_pool.is_none());
                     assert!(sandbox_mode.is_none());
                     assert!(bwrap_path.is_none());
@@ -2411,6 +2415,35 @@ mod tests {
                         Some(PathBuf::from("/opt/rustup/.shardc-discovery-cache.json"))
                     );
                     assert!(warm_discovery_cache);
+                }
+                other => panic!("expected Command::Worker, got {other:?}"),
+            },
+            other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_worker_auth_token_ssm_param_flag() {
+        let inv = parse_invocation(
+            &args(&[
+                "shardc",
+                "worker",
+                "--auth-token-ssm-param",
+                "/shardc/prod/worker-token",
+            ]),
+            false,
+        )
+        .unwrap();
+        match inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Worker {
+                    auth_token_ssm_param,
+                    ..
+                } => {
+                    assert_eq!(
+                        auth_token_ssm_param.as_deref(),
+                        Some("/shardc/prod/worker-token")
+                    );
                 }
                 other => panic!("expected Command::Worker, got {other:?}"),
             },

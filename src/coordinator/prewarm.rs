@@ -9,7 +9,7 @@ use crate::coordinator::auth::now_unix_secs;
 use crate::coordinator::cas_visibility::CasVisibilityStore;
 use crate::coordinator::crates_io::validate_crates_io_hint;
 use crate::proto::{
-    ExecuteRequest, GetPrewarmStatsResponse, InputKind, PrewarmReportOutcomeProto,
+    DriverKind, ExecuteRequest, GetPrewarmStatsResponse, InputKind, PrewarmReportOutcomeProto,
     PrewarmSpecProto,
 };
 
@@ -200,6 +200,9 @@ pub fn extract_prewarm_spec_from_request(
     req: &ExecuteRequest,
     cas_visibility: Option<&CasVisibilityStore>,
 ) -> Option<PrewarmSpec> {
+    if req.driver_kind != DriverKind::Rustc as i32 {
+        return None;
+    }
     if !is_stable_rustc_release(&req.rustc_release) {
         return None;
     }
@@ -1011,6 +1014,15 @@ mod tests {
         let mut nightly_req = ok_req.clone();
         nightly_req.rustc_release = "1.99.0-nightly".to_string();
         assert!(extract_prewarm_spec_from_request(&nightly_req, Some(&vis)).is_none());
+
+        // Rejects non-Rustc driver kinds (Clippy / RustdocTest).
+        let mut clippy_req = ok_req.clone();
+        clippy_req.driver_kind = DriverKind::Clippy as i32;
+        assert!(extract_prewarm_spec_from_request(&clippy_req, Some(&vis)).is_none());
+
+        let mut rustdoc_req = ok_req.clone();
+        rustdoc_req.driver_kind = DriverKind::RustdocTest as i32;
+        assert!(extract_prewarm_spec_from_request(&rustdoc_req, Some(&vis)).is_none());
 
         let mut win_req = ok_req.clone();
         win_req.target_triple = "x86_64-pc-windows-msvc".to_string();

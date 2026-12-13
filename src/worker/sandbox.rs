@@ -183,9 +183,36 @@ impl SandboxManager {
 
         // Pre-scan manifest to validate TreeBundle prefixes and reject Regular/Symlink collisions.
         let mut tree_roots: HashSet<&str> = HashSet::new();
+        let mut seen_clippy_conf = false;
         for entry in manifest {
             let kind = InputKind::try_from(entry.kind)
                 .map_err(|_| anyhow::anyhow!("unknown InputKind value: {}", entry.kind))?;
+            if entry.canonical_path == "clippy_conf"
+                || entry.canonical_path.starts_with("clippy_conf/")
+            {
+                if kind != InputKind::Regular {
+                    anyhow::bail!(
+                        "clippy_conf entry {:?} must be InputKind::Regular",
+                        entry.canonical_path
+                    );
+                }
+                if !crate::action_key::is_valid_clippy_conf_canonical_path(&entry.canonical_path) {
+                    anyhow::bail!(
+                        "invalid clippy_conf canonical_path: {:?}",
+                        entry.canonical_path
+                    );
+                }
+                if entry.is_executable || !entry.symlink_target.is_empty() {
+                    anyhow::bail!(
+                        "clippy_conf entry {:?} must have is_executable=false and empty symlink_target",
+                        entry.canonical_path
+                    );
+                }
+                if seen_clippy_conf {
+                    anyhow::bail!("duplicate clippy_conf entry in input manifest");
+                }
+                seen_clippy_conf = true;
+            }
             if kind == InputKind::Symlink && entry.canonical_path == "sysroot/metadata.json" {
                 anyhow::bail!("Symlink entry for \"sysroot/metadata.json\" is disallowed");
             }
@@ -595,8 +622,16 @@ fn validate_canonical_rel_path(canonical_path: &str) -> anyhow::Result<&Path> {
     }
     match first_normal {
         Some("src" | "out" | "deps" | "native" | "sysroot") => Ok(path),
+        Some("clippy_conf")
+            if crate::action_key::is_valid_clippy_conf_canonical_path(canonical_path) =>
+        {
+            Ok(path)
+        }
+        Some("clippy_conf") => anyhow::bail!(
+            "clippy_conf canonical_path must be \"clippy_conf/clippy.toml\" or \"clippy_conf/.clippy.toml\", got {canonical_path:?}"
+        ),
         _ => anyhow::bail!(
-            "canonical_path must start with src/, out/, deps/, native/, or sysroot/: {canonical_path:?}"
+            "canonical_path must start with src/, out/, deps/, native/, sysroot/, or clippy_conf/: {canonical_path:?}"
         ),
     }
 }
@@ -1402,6 +1437,126 @@ mod tests {
                         kind: InputKind::TreeBundle as i32,
                         is_executable: false,
                         digest: sdk_digest,
+                        symlink_target: String::new(),
+                    },
+                ],
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn sandbox_materializes_clippy_conf_regular_file_and_rejects_traversal_and_symlink() {
+        let dir = TempDir::new().unwrap();
+        let mgr = SandboxManager::new(
+            dir.path().join("cas"),
+            dir.path().join("work"),
+            1024 * 1024,
+            true,
+        )
+        .unwrap();
+
+        let conf_bytes = b"msrv = \"1.88.0\"\n";
+        let conf_digest = mgr
+            .cas
+            .put_bytes(None, false, conf_bytes, Duration::from_secs(10))
+            .unwrap();
+        let exec_digest = mgr
+            .cas
+            .put_bytes(None, true, conf_bytes, Duration::from_secs(10))
+            .unwrap();
+
+        // Both clippy_conf/clippy.toml and clippy_conf/.clippy.toml materialize with mode 0o444.
+        for (idx, rel) in ["clippy_conf/clippy.toml", "clippy_conf/.clippy.toml"]
+            .into_iter()
+            .enumerate()
+        {
+            let sb = mgr
+                .materialize(
+                    &format!("job-clippy-ok-{idx}"),
+                    &[InputFile {
+                        canonical_path: rel.to_string(),
+                        kind: InputKind::Regular as i32,
+                        is_executable: false,
+                        digest: conf_digest.clone(),
+                        symlink_target: String::new(),
+                    }],
+                )
+                .unwrap();
+            let path = sb.job_dir.join(rel);
+            assert_eq!(fs::read(&path).unwrap(), conf_bytes);
+            assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o444);
+        }
+
+        // Reject other filenames under clippy_conf/, traversal, symlinks, executable entries, and duplicates.
+        assert!(
+            mgr.materialize(
+                "job-clippy-bad-name",
+                &[InputFile {
+                    canonical_path: "clippy_conf/other.toml".to_string(),
+                    kind: InputKind::Regular as i32,
+                    is_executable: false,
+                    digest: conf_digest.clone(),
+                    symlink_target: String::new(),
+                }],
+            )
+            .is_err()
+        );
+        assert!(
+            mgr.materialize(
+                "job-clippy-traversal",
+                &[InputFile {
+                    canonical_path: "clippy_conf/../src/clippy.toml".to_string(),
+                    kind: InputKind::Regular as i32,
+                    is_executable: false,
+                    digest: conf_digest.clone(),
+                    symlink_target: String::new(),
+                }],
+            )
+            .is_err()
+        );
+        assert!(
+            mgr.materialize(
+                "job-clippy-symlink",
+                &[InputFile {
+                    canonical_path: "clippy_conf/clippy.toml".to_string(),
+                    kind: InputKind::Symlink as i32,
+                    is_executable: false,
+                    digest: String::new(),
+                    symlink_target: "../src/clippy.toml".to_string(),
+                }],
+            )
+            .is_err()
+        );
+        assert!(
+            mgr.materialize(
+                "job-clippy-exec",
+                &[InputFile {
+                    canonical_path: "clippy_conf/clippy.toml".to_string(),
+                    kind: InputKind::Regular as i32,
+                    is_executable: true,
+                    digest: exec_digest,
+                    symlink_target: String::new(),
+                }],
+            )
+            .is_err()
+        );
+        assert!(
+            mgr.materialize(
+                "job-clippy-dup",
+                &[
+                    InputFile {
+                        canonical_path: "clippy_conf/clippy.toml".to_string(),
+                        kind: InputKind::Regular as i32,
+                        is_executable: false,
+                        digest: conf_digest.clone(),
+                        symlink_target: String::new(),
+                    },
+                    InputFile {
+                        canonical_path: "clippy_conf/.clippy.toml".to_string(),
+                        kind: InputKind::Regular as i32,
+                        is_executable: false,
+                        digest: conf_digest,
                         symlink_target: String::new(),
                     },
                 ],

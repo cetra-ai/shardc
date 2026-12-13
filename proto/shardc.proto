@@ -22,6 +22,7 @@ message ToolchainInfo {
   bool parallel_frontend_supported = 11;
   bool cranelift_supported = 12;
   bool supports_darwin_lld_linking = 13;
+  bool clippy_supported = 14;
 }
 
 enum InputKind {
@@ -54,6 +55,17 @@ enum LinkMode {
   LINK_MODE_NONE = 0;
   LINK_MODE_WORKER_NATIVE_LIBC = 1;
   LINK_MODE_CLIENT_VIRTUAL_SYSROOT = 2;
+}
+
+enum DriverKind {
+  DRIVER_KIND_RUSTC = 0;
+  DRIVER_KIND_CLIPPY = 1;
+  DRIVER_KIND_RUSTDOC_TEST = 2;
+}
+
+enum RustdocMergeMode {
+  RUSTDOC_MERGE_DEFAULT = 0;
+  RUSTDOC_MERGE_FORCE_MERGED = 1;
 }
 
 message ActionResult {
@@ -258,6 +270,7 @@ message ClusterStatus {
   uint64 action_cache_misses = 8;
   bool supports_crates_io_fetch = 9;
   uint32 advertised_burst_cores = 10;
+  bool supports_auto_install = 11;
 }
 
 message GetActionResultRequest {
@@ -333,6 +346,8 @@ message ExecuteRequest {
   uint64 source_bytes = 26;
   bool is_workspace_crate = 27;
   uint32 parallel_frontend_threads = 28;
+  DriverKind driver_kind = 29;
+  RustdocMergeMode rustdoc_merge_mode = 30;
 }
 
 message MissingBlobsEvent {
@@ -534,6 +549,7 @@ message InstallToolchain {
   optional string rustup_toolchain_hint = 6;
   bool requires_host_abi = 7;
   bool require_cranelift = 8;
+  bool require_clippy = 9;
 }
 
 message JobPipelinedMetadata {
@@ -1096,6 +1112,7 @@ enum CrateKindProto {
   CRATE_KIND_TEST = 3;
   CRATE_KIND_PROC_MACRO = 4;
   CRATE_KIND_C_OBJECT = 5;
+  CRATE_KIND_CLIPPY = 6;
 }
 
 enum CrateOutcomeProto {

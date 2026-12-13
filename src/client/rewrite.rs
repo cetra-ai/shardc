@@ -17,6 +17,12 @@ pub struct PathMapping {
     /// Optional client workspace root (`cwd`) for `"/__shardc__/ws"` when
     /// `canonical_manifest_dir` is a member path `"/__shardc__/ws/<rel>"`.
     pub canonical_ws_root: Option<PathBuf>,
+    /// Optional client directory backing `"/__shardc__/clippy_conf"` when a
+    /// `clippy.toml`/`.clippy.toml` was staged outside `CARGO_MANIFEST_DIR`.
+    pub clippy_conf_root: Option<PathBuf>,
+    /// Synthetic `CLIPPY_CONF_DIR` injected into remote `clippy-driver` env
+    /// (`"/__shardc__/src"` or `"/__shardc__/clippy_conf"`).
+    pub synthetic_clippy_conf_dir: Option<String>,
 }
 
 impl PathMapping {
@@ -28,6 +34,7 @@ impl PathMapping {
             2 + usize::from(self.out_dir_root.is_some())
                 + usize::from(self.canonical_manifest_dir.is_some())
                 + usize::from(self.canonical_ws_root.is_some())
+                + usize::from(self.clippy_conf_root.is_some())
                 + self.dep_dirs.len()
                 + self.native_dirs.len(),
         );
@@ -49,6 +56,12 @@ impl PathMapping {
             pairs.push((
                 crate::action_key::CANONICAL_WS_DIR.as_bytes().to_vec(),
                 ws_root.as_os_str().as_encoded_bytes().to_vec(),
+            ));
+        }
+        if let Some(conf_root) = &self.clippy_conf_root {
+            pairs.push((
+                format!("{CANONICAL_PREFIX}/clippy_conf").into_bytes(),
+                conf_root.as_os_str().as_encoded_bytes().to_vec(),
             ));
         }
         if let Some(out_root) = &self.out_dir_root {
@@ -293,12 +306,25 @@ fn verify_and_rewrite_env_dep_rest(
     rest: &[u8],
     unescaped_rules: &[(&[u8], &[u8])],
     client_env: &HashMap<String, String>,
+    synthetic_clippy_conf_dir: Option<&str>,
 ) -> Result<(String, Option<String>), EnvDepMismatch> {
     let rest_str = String::from_utf8_lossy(rest);
     let (key, remote_val) = match rest_str.split_once('=') {
         Some((k, raw_val)) => (k, Some(unescape_env_dep(raw_val))),
         None => (rest_str.as_ref(), None),
     };
+    if key == "CLIPPY_CONF_DIR"
+        && let Some(expected_synthetic) = synthetic_clippy_conf_dir
+    {
+        if remote_val.as_deref() == Some(expected_synthetic) {
+            return Ok((key.to_string(), client_env.get("CLIPPY_CONF_DIR").cloned()));
+        }
+        return Err(EnvDepMismatch {
+            key: key.to_string(),
+            expected_local: Some(expected_synthetic.to_string()),
+            observed_remote: remote_val,
+        });
+    }
     let rewritten_remote_val = remote_val.map(|v| {
         let rewritten = rewrite_prefixes_boundary_safe(v.as_bytes(), unescaped_rules);
         String::from_utf8_lossy(&rewritten).into_owned()
@@ -338,7 +364,12 @@ pub fn verify_env_dep_lines(
                 observed_remote: Some(line.clone()),
             });
         };
-        verify_and_rewrite_env_dep_rest(rest, &unescaped_rules, client_env)?;
+        verify_and_rewrite_env_dep_rest(
+            rest,
+            &unescaped_rules,
+            client_env,
+            mapping.synthetic_clippy_conf_dir.as_deref(),
+        )?;
     }
 
     Ok(())
@@ -413,8 +444,12 @@ pub fn rewrite_dep_info_and_verify_env(
         let (body, ending) = split_line_and_ending(line);
 
         if let Some(rest) = body.strip_prefix(b"# env-dep:") {
-            let (key, rewritten_remote_val) =
-                verify_and_rewrite_env_dep_rest(rest, &unescaped_rules, client_env)?;
+            let (key, rewritten_remote_val) = verify_and_rewrite_env_dep_rest(
+                rest,
+                &unescaped_rules,
+                client_env,
+                mapping.synthetic_clippy_conf_dir.as_deref(),
+            )?;
 
             out.extend_from_slice(b"# env-dep:");
             out.extend_from_slice(key.as_bytes());
@@ -793,6 +828,8 @@ mod tests {
             native_dirs: vec![(0, PathBuf::from("/client/native/zero"))],
             canonical_manifest_dir: None,
             canonical_ws_root: None,
+            clippy_conf_root: None,
+            synthetic_clippy_conf_dir: None,
         }
     }
 
@@ -1506,6 +1543,8 @@ mod tests {
             native_dirs: Vec::new(),
             canonical_manifest_dir: Some("/__shardc__/ws/testing".to_string()),
             canonical_ws_root: Some(PathBuf::from("/home/u/ws")),
+            clippy_conf_root: None,
+            synthetic_clippy_conf_dir: None,
         };
 
         let stderr_in = b"error: in /__shardc__/ws/testing/Cargo.toml and /__shardc__/ws/foo\n";
@@ -1520,6 +1559,78 @@ mod tests {
         assert_eq!(
             String::from_utf8(dep_out).unwrap(),
             "/home/u/ws/target/debug/deps/libt.rlib: /home/u/ws/testing/src/lib.rs /home/u/ws/other.rs\n"
+        );
+    }
+
+    #[test]
+    fn path_mapping_rewrites_clippy_conf_root_and_handles_synthetic_clippy_conf_dir() {
+        let mapping = PathMapping {
+            src_root: PathBuf::from("/home/u/ws/crate_a"),
+            out_dir_root: None,
+            emit_root: PathBuf::from("/home/u/ws/target/debug/deps"),
+            dep_dirs: Vec::new(),
+            native_dirs: Vec::new(),
+            canonical_manifest_dir: None,
+            canonical_ws_root: None,
+            clippy_conf_root: Some(PathBuf::from("/home/u/ws")),
+            synthetic_clippy_conf_dir: Some("/__shardc__/clippy_conf".to_string()),
+        };
+
+        // 1. Rewrites /__shardc__/clippy_conf in stderr and .d file deps; accepts synthetic
+        //    CLIPPY_CONF_DIR when local CLIPPY_CONF_DIR is unset (emitted verbatim as unset).
+        let stderr_in = b"error: invalid config in /__shardc__/clippy_conf/clippy.toml\n";
+        assert_eq!(
+            String::from_utf8(rewrite_stderr(stderr_in, &mapping)).unwrap(),
+            "error: invalid config in /home/u/ws/clippy.toml\n"
+        );
+        let dep_in = b"/__shardc__/emit/liba.rmeta: /__shardc__/src/src/lib.rs /__shardc__/clippy_conf/clippy.toml\n# env-dep:CLIPPY_CONF_DIR=/__shardc__/clippy_conf\n";
+        let dep_out_unset =
+            rewrite_dep_info_and_verify_env(dep_in, &mapping, &HashMap::new()).unwrap();
+        assert_eq!(
+            String::from_utf8(dep_out_unset).unwrap(),
+            "/home/u/ws/target/debug/deps/liba.rmeta: /home/u/ws/crate_a/src/lib.rs /home/u/ws/clippy.toml\n# env-dep:CLIPPY_CONF_DIR\n"
+        );
+
+        // 2. When local CLIPPY_CONF_DIR is relative, emits it verbatim in .d and passes verify_env_dep_lines.
+        let mut rel_env = HashMap::new();
+        rel_env.insert("CLIPPY_CONF_DIR".to_string(), "../conf".to_string());
+        let dep_out_rel = rewrite_dep_info_and_verify_env(dep_in, &mapping, &rel_env).unwrap();
+        assert_eq!(
+            String::from_utf8(dep_out_rel).unwrap(),
+            "/home/u/ws/target/debug/deps/liba.rmeta: /home/u/ws/crate_a/src/lib.rs /home/u/ws/clippy.toml\n# env-dep:CLIPPY_CONF_DIR=../conf\n"
+        );
+        verify_env_dep_lines(
+            &["# env-dep:CLIPPY_CONF_DIR=/__shardc__/clippy_conf".to_string()],
+            &mapping,
+            &rel_env,
+        )
+        .unwrap();
+
+        // 3. Rejects unexpected remote CLIPPY_CONF_DIR with EnvDepMismatch.
+        let unexpected = b"# env-dep:CLIPPY_CONF_DIR=/__shardc__/src\n";
+        let err = rewrite_dep_info_and_verify_env(unexpected, &mapping, &HashMap::new())
+            .expect_err("unexpected remote CLIPPY_CONF_DIR must fail");
+        assert_eq!(
+            err,
+            EnvDepMismatch {
+                key: "CLIPPY_CONF_DIR".to_string(),
+                expected_local: Some("/__shardc__/clippy_conf".to_string()),
+                observed_remote: Some("/__shardc__/src".to_string()),
+            }
+        );
+        let unset_err = verify_env_dep_lines(
+            &["# env-dep:CLIPPY_CONF_DIR".to_string()],
+            &mapping,
+            &HashMap::new(),
+        )
+        .expect_err("missing remote CLIPPY_CONF_DIR must fail");
+        assert_eq!(
+            unset_err,
+            EnvDepMismatch {
+                key: "CLIPPY_CONF_DIR".to_string(),
+                expected_local: Some("/__shardc__/clippy_conf".to_string()),
+                observed_remote: None,
+            }
         );
     }
 }

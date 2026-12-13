@@ -1,6 +1,6 @@
 # shardc
 
-An open-source, self-hostable distributed compilation system for Cargo/Rust projects.
+A Fair Source ([FSL-1.1-ALv2](LICENSE.md)), self-hostable distributed compilation system for Cargo/Rust projects.
 
 Run `shardc cargo build` (or set `RUSTC_WRAPPER=shardc`) on your Linux workstation, and eligible `rustc` invocations are transparently distributed across a pool of Linux worker machines over a LAN or Tailscale network — backed by a BLAKE3 Content-Addressed Storage (CAS) layer and SQLite Action Cache.
 
@@ -238,3 +238,11 @@ This spins up an isolated Coordinator + 2 Workers (`4` cores each) + Client daem
 - **Stage 2a (Milestone 4):** Cargo `.rmeta` pipelining (`PipelinedMetadata` streaming) and MacBook → Linux pure-Rust `.rlib` cross-compilation
 - **Stage 2b (Milestone 5):** Experimental nightly intra-crate CGU sharding (`-Z codegen-backend`)
 - **Stage 3 (Milestone 6):** TLS, authentication & quotas, Firecracker microVM `Executor`, and hosted cloud worker pools
+
+---
+
+## License
+
+`shardc` is licensed under the **Functional Source License, Version 1.1, Apache 2.0 Future License (`FSL-1.1-ALv2`)** — see [LICENSE.md](LICENSE.md).
+
+You are free to read, modify, and self-host `shardc` for your own personal or company builds forever, and every release automatically converts to **Apache-2.0** two years after its release date. The only restriction is offering `shardc` as a competing commercial hosted service.

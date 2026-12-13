@@ -1179,13 +1179,13 @@ mod imp {
             args.push(OsString::from(format!("{CANONICAL_PREFIX}/bin/dsymutil")));
         }
 
-        // Read-only job inputs (src/ and out/ always exist; deps/, native/, sysroot/ are optional).
+        // Read-only job inputs (src/ and out/ always exist; deps/, native/, sysroot/, clippy_conf/ are optional).
         for sub in ["src", "out"] {
             args.push(OsString::from("--ro-bind"));
             args.push(spec.job_dir.join(sub).into_os_string());
             args.push(OsString::from(format!("{CANONICAL_PREFIX}/{sub}")));
         }
-        for sub in ["deps", "native", "sysroot"] {
+        for sub in ["deps", "native", "sysroot", "clippy_conf"] {
             args.push(OsString::from("--ro-bind-try"));
             args.push(spec.job_dir.join(sub).into_os_string());
             args.push(OsString::from(format!("{CANONICAL_PREFIX}/{sub}")));
@@ -3098,6 +3098,65 @@ fn main() {{
             argv.windows(3)
                 .any(|w| w == ["--setenv", "LD_LIBRARY_PATH", expected_ld_lib.as_str()]),
             "expected LD_LIBRARY_PATH={expected_ld_lib} in {argv:?}"
+        );
+    }
+
+    #[test]
+    fn build_bwrap_command_mounts_clippy_conf_ro() {
+        let dir = TempDir::new().unwrap();
+        let fake_tc = dir.path().join("fake-tc");
+        let rustc_sysroot = fake_tc.join("sysroot");
+        let rustc_bin_dir = fake_tc.join("bin");
+        let clippy_bin = rustc_bin_dir.join("clippy-driver");
+        std::fs::create_dir_all(&rustc_sysroot).unwrap();
+        std::fs::create_dir_all(&rustc_bin_dir).unwrap();
+        std::fs::write(&clippy_bin, b"#!/bin/sh\n").unwrap();
+
+        let job_dir = dir.path().join("job");
+        let ctl_dir = dir.path().join("ctl");
+        let args: Vec<String> = Vec::new();
+        let env: Vec<(String, String)> = Vec::new();
+
+        let spec = BwrapMountSpec {
+            bwrap_bin: Path::new("/usr/bin/bwrap"),
+            job_dir: &job_dir,
+            ctl_dir: &ctl_dir,
+            rustc_bin: &clippy_bin,
+            rustc_sysroot: &rustc_sysroot,
+            lld_driver_host_exe: None,
+            lld_bin_host: None,
+            dsymutil_bin_host: None,
+            bc_objs_host_dir: None,
+            bc_lld_sock_host_path: None,
+            lld_boost_sock_host_path: None,
+            env_vars: &env,
+            jobserver_fifo_in_sandbox: None,
+            in_sandbox_cwd: "/__shardc__/src",
+            in_sandbox_args: &args,
+            max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+            real_manifest_dir_mount: None,
+            canonical_ws_rel_dir: None,
+            cpu_slots: 1,
+            cgroup_cpu: &CgroupCpuController::Disabled,
+            seccomp_mode: crate::worker::seccomp::SeccompMode::Enforce,
+        };
+        let (cmd, _, _seccomp_guard) = build_bwrap_rustc_command(&spec).unwrap();
+        let argv: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+
+        let expected_host_dir = job_dir.join("clippy_conf").to_string_lossy().into_owned();
+        assert!(
+            argv.windows(3).any(|w| {
+                w == [
+                    "--ro-bind-try",
+                    expected_host_dir.as_str(),
+                    "/__shardc__/clippy_conf",
+                ]
+            }),
+            "expected --ro-bind-try {expected_host_dir} /__shardc__/clippy_conf in {argv:?}"
         );
     }
 }
