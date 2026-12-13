@@ -44,7 +44,8 @@ pub fn resolve_plan_quotas(
     let mut quotas = match plan.map(|s| s.to_ascii_lowercase()).as_deref() {
         None | Some("starter") => TenantQuotas::starter(),
         Some("pro") => TenantQuotas::pro(),
-        Some(other) => anyhow::bail!("unknown plan {other:?}; expected starter or pro"),
+        Some("scale") => TenantQuotas::scale(),
+        Some(other) => anyhow::bail!("unknown plan {other:?}; expected starter, pro, or scale"),
     };
     if let Some(w) = fair_share_weight {
         quotas.fair_share_weight = w;
@@ -1084,8 +1085,9 @@ mod tests {
     use super::*;
     use crate::coordinator::auth::{
         PRO_FAIR_SHARE_WEIGHT, PRO_MAX_CONCURRENT_JOBS, PRO_MAX_PRIVATE_CAS_BYTES,
-        PRO_MAX_SESSION_PIN_BYTES, STARTER_FAIR_SHARE_WEIGHT, STARTER_MAX_CONCURRENT_JOBS,
-        STARTER_MAX_PRIVATE_CAS_BYTES, STARTER_MAX_SESSION_PIN_BYTES,
+        PRO_MAX_SESSION_PIN_BYTES, SCALE_FAIR_SHARE_WEIGHT, SCALE_MAX_CONCURRENT_JOBS,
+        SCALE_MAX_PRIVATE_CAS_BYTES, SCALE_MAX_SESSION_PIN_BYTES, STARTER_FAIR_SHARE_WEIGHT,
+        STARTER_MAX_CONCURRENT_JOBS, STARTER_MAX_PRIVATE_CAS_BYTES, STARTER_MAX_SESSION_PIN_BYTES,
     };
     use crate::transport::AuthTokenSecret;
 
@@ -1123,6 +1125,20 @@ mod tests {
         assert_eq!(pro.max_private_cas_bytes, PRO_MAX_PRIVATE_CAS_BYTES);
         assert_eq!(pro.max_session_pin_bytes, PRO_MAX_SESSION_PIN_BYTES);
 
+        let scale = resolve_plan_quotas(AuthRole::Tenant, Some("scale"), None, None, None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(scale.fair_share_weight, SCALE_FAIR_SHARE_WEIGHT);
+        assert_eq!(scale.max_concurrent_jobs, SCALE_MAX_CONCURRENT_JOBS);
+        assert_eq!(scale.max_private_cas_bytes, SCALE_MAX_PRIVATE_CAS_BYTES);
+        assert_eq!(scale.max_session_pin_bytes, SCALE_MAX_SESSION_PIN_BYTES);
+
+        let scale_title =
+            resolve_plan_quotas(AuthRole::Tenant, Some("Scale"), None, None, None, None)
+                .unwrap()
+                .unwrap();
+        assert_eq!(scale_title, scale);
+
         let overridden = resolve_plan_quotas(
             AuthRole::Tenant,
             Some("pro"),
@@ -1138,8 +1154,42 @@ mod tests {
         assert_eq!(overridden.max_private_cas_bytes, 50 * 1024 * 1024 * 1024);
         assert_eq!(overridden.max_session_pin_bytes, 1024 * 1024 * 1024);
 
-        // Invalid plan name is rejected.
-        assert!(resolve_plan_quotas(AuthRole::Tenant, Some("enterprise"), None, None, None, None).is_err());
+        let scale_overridden = resolve_plan_quotas(
+            AuthRole::Tenant,
+            Some("scale"),
+            Some(32),
+            Some(256),
+            Some(250 * 1024 * 1024 * 1024),
+            Some(8 * 1024 * 1024 * 1024),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(scale_overridden.fair_share_weight, 32);
+        assert_eq!(scale_overridden.max_concurrent_jobs, 256);
+        assert_eq!(
+            scale_overridden.max_private_cas_bytes,
+            250 * 1024 * 1024 * 1024
+        );
+        assert_eq!(
+            scale_overridden.max_session_pin_bytes,
+            8 * 1024 * 1024 * 1024
+        );
+
+        // Invalid plan name is rejected with expected plan list.
+        let bad_plan_err = resolve_plan_quotas(
+            AuthRole::Tenant,
+            Some("enterprise"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            bad_plan_err
+                .to_string()
+                .contains("expected starter, pro, or scale")
+        );
         // Quota validation errors (e.g. max_concurrent_jobs == 0) are rejected.
         assert!(resolve_plan_quotas(AuthRole::Tenant, Some("starter"), None, Some(0), None, None).is_err());
 
