@@ -831,7 +831,9 @@ impl Config {
             config.coordinator.s3_presign_ttl_secs =
                 parse_env_int("SHARDC_COORDINATOR_S3_PRESIGN_TTL_SECS", &val)?;
         }
-        if let Some(val) = env("SHARDC_COORDINATOR_S3_ACCESS_KEY_ID") {
+        if let Some(val) =
+            env("SHARDC_COORDINATOR_S3_ACCESS_KEY_ID").filter(|s| !s.trim().is_empty())
+        {
             config.coordinator.s3_access_key_id = Some(val);
         } else if let Some(val) = env("AWS_ACCESS_KEY_ID").filter(|s| !s.trim().is_empty()) {
             config.coordinator.s3_access_key_id = Some(val);

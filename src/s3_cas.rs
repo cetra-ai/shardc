@@ -210,7 +210,8 @@ fn resolve_s3_target(
         let canonical_uri = format!("{base_path}/{encoded_bucket}/{encoded_key}");
         Ok((target_url, host_header, canonical_uri))
     } else {
-        let host_header = format!("{}.s3.{}.amazonaws.com", cfg.bucket, cfg.region);
+        let host_header =
+            format!("{}.s3.{}.amazonaws.com", cfg.bucket, cfg.region).to_ascii_lowercase();
         let target_url = format!("https://{host_header}/{encoded_key}");
         let canonical_uri = format!("/{encoded_key}");
         Ok((target_url, host_header, canonical_uri))
@@ -896,6 +897,58 @@ mod tests {
                  SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={expected_sig}"
             )
         );
+
+        // Hardcoded known-answer assertion for regional virtual-hosted presign_s3_url
+        // (host: examplebucket.s3.us-east-1.amazonaws.com, ttl = 86400, 2013-05-24T00:00:00Z).
+        let presigned_aws_vec =
+            presign_s3_url(&aws_vec_cfg, "GET", "test.txt", 86_400, 1_369_353_600).unwrap();
+        assert_eq!(
+            presigned_aws_vec.url,
+            "https://examplebucket.s3.us-east-1.amazonaws.com/test.txt?\
+             X-Amz-Algorithm=AWS4-HMAC-SHA256&\
+             X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request&\
+             X-Amz-Date=20130524T000000Z&\
+             X-Amz-Expires=86400&\
+             X-Amz-SignedHeaders=host&\
+             X-Amz-Signature=762f4fcbacec730d460b0e337f554e569e4fe98643baefad7af1276fe3084e7f"
+        );
+
+        // Hardcoded known-answer assertion against AWS's official S3 SigV4 pre-signed GET
+        // docs vector (which uses the legacy unregionalized host:examplebucket.s3.amazonaws.com).
+        let legacy_canon = "\
+            GET\n\
+            /test.txt\n\
+            X-Amz-Algorithm=AWS4-HMAC-SHA256&\
+            X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request&\
+            X-Amz-Date=20130524T000000Z&\
+            X-Amz-Expires=86400&\
+            X-Amz-SignedHeaders=host\n\
+            host:examplebucket.s3.amazonaws.com\n\n\
+            host\n\
+            UNSIGNED-PAYLOAD";
+        let legacy_canon_hash = hex_encode_32(&Sha256::digest(legacy_canon.as_bytes()).into());
+        let legacy_sts = format!(
+            "AWS4-HMAC-SHA256\n20130524T000000Z\n20130524/us-east-1/s3/aws4_request\n{legacy_canon_hash}"
+        );
+        let legacy_signing_key = derive_sigv4_signing_key(
+            aws_vec_cfg.secret_access_key.as_str(),
+            "20130524",
+            "us-east-1",
+        );
+        let legacy_sig = hex_encode_32(&hmac_sha256(&legacy_signing_key, legacy_sts.as_bytes()));
+        assert_eq!(
+            legacy_sig,
+            "aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404"
+        );
+
+        // Virtual-hosted host_header is lowercased even if bucket/region contain uppercase.
+        let mut upper_cfg = aws_vec_cfg.clone();
+        upper_cfg.bucket = "ExampleBucket".to_string();
+        upper_cfg.region = "US-EAST-1".to_string();
+        let (upper_url, upper_headers) =
+            sign_s3_headers(&upper_cfg, "GET", "test.txt", EMPTY_SHA256, 1_369_353_600).unwrap();
+        assert!(upper_url.starts_with("https://examplebucket.s3.us-east-1.amazonaws.com/"));
+        assert!(!upper_headers.is_empty());
 
         // Pre-signed URL query param ordering with session_token:
         // X-Amz-Security-Token MUST strictly precede X-Amz-SignedHeaders.

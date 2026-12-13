@@ -759,14 +759,14 @@ impl GrpcOutputUploader {
     async fn try_upload_entries_presigned(
         &self,
         entries: Vec<OutputUploadEntry>,
-    ) -> Vec<OutputUploadEntry> {
+    ) -> anyhow::Result<Vec<OutputUploadEntry>> {
         if !self
             .cas_pool
             .presigned_upload_supported
             .load(Ordering::Relaxed)
             || entries.is_empty()
         {
-            return entries;
+            return Ok(entries);
         }
 
         let mut deduped: Vec<OutputUploadEntry> = Vec::with_capacity(entries.len());
@@ -822,7 +822,7 @@ impl GrpcOutputUploader {
                     self.cas_pool
                         .presigned_upload_supported
                         .store(false, Ordering::Relaxed);
-                    return deduped;
+                    return Ok(deduped);
                 }
                 Err(status) => {
                     tracing::debug!(
@@ -849,14 +849,16 @@ impl GrpcOutputUploader {
 
         let mut uploaded_entries: Vec<OutputUploadEntry> = Vec::with_capacity(to_upload.len());
         if !to_upload.is_empty() {
-            let mut join_set: JoinSet<(OutputUploadEntry, bool)> = JoinSet::new();
+            let mut join_set: JoinSet<anyhow::Result<(OutputUploadEntry, bool)>> = JoinSet::new();
             for (entry, url) in to_upload {
                 while join_set.len() >= MAX_CONCURRENT_CAS_TRANSFERS {
                     match join_set.join_next().await.expect("join_set non-empty") {
-                        Ok((entry, true)) => uploaded_entries.push(entry),
-                        Ok((entry, false)) => remaining_for_grpc.push(entry),
+                        Ok(Ok((entry, true))) => uploaded_entries.push(entry),
+                        Ok(Ok((entry, false))) => remaining_for_grpc.push(entry),
+                        Ok(Err(err)) => return Err(err),
                         Err(err) => {
-                            tracing::warn!(error = %err, "pre-signed PUT task panicked");
+                            return Err(anyhow::Error::from(err)
+                                .context("pre-signed PUT task panicked"));
                         }
                     }
                 }
@@ -867,30 +869,17 @@ impl GrpcOutputUploader {
                     let is_executable = entry.is_executable;
                     match entry.payload {
                         OutputUploadPayload::Bytes(data) => {
-                            let (data, zst_res) = match tokio::task::spawn_blocking(move || {
+                            let (data, zst_res) = tokio::task::spawn_blocking(move || {
                                 let level = adaptive_zstd_level(data.len() as u64);
                                 let zst_res = zstd::bulk::compress(&data, level);
                                 (data, zst_res)
                             })
                             .await
-                            {
-                                Ok(pair) => pair,
-                                Err(err) => {
-                                    tracing::warn!(
-                                        %digest,
-                                        error = %err,
-                                        "zstd compress task panicked during pre-signed PUT"
-                                    );
-                                    return (
-                                        OutputUploadEntry {
-                                            digest,
-                                            is_executable,
-                                            payload: OutputUploadPayload::Bytes(Vec::new()),
-                                        },
-                                        false,
-                                    );
-                                }
-                            };
+                            .map_err(|err| {
+                                anyhow::Error::from(err).context(format!(
+                                    "zstd compress task panicked during pre-signed PUT for {digest}"
+                                ))
+                            })?;
                             let zst = match zst_res {
                                 Ok(z) => z,
                                 Err(err) => {
@@ -899,14 +888,14 @@ impl GrpcOutputUploader {
                                         error = %err,
                                         "zstd compress failed for pre-signed PUT; falling back to gRPC"
                                     );
-                                    return (
+                                    return Ok((
                                         OutputUploadEntry {
                                             digest,
                                             is_executable,
                                             payload: OutputUploadPayload::Bytes(data),
                                         },
                                         false,
-                                    );
+                                    ));
                                 }
                             };
                             let put_ok = match http_client
@@ -916,7 +905,18 @@ impl GrpcOutputUploader {
                                 .send()
                                 .await
                             {
-                                Ok(resp) => resp.status().is_success(),
+                                Ok(resp) => {
+                                    if resp.status().is_success() {
+                                        true
+                                    } else {
+                                        tracing::debug!(
+                                            %digest,
+                                            status = %resp.status(),
+                                            "pre-signed S3 PUT returned non-success status; falling back to gRPC"
+                                        );
+                                        false
+                                    }
+                                }
                                 Err(err) => {
                                     tracing::debug!(
                                         %digest,
@@ -926,14 +926,14 @@ impl GrpcOutputUploader {
                                     false
                                 }
                             };
-                            (
+                            Ok((
                                 OutputUploadEntry {
                                     digest,
                                     is_executable,
                                     payload: OutputUploadPayload::Bytes(data),
                                 },
                                 put_ok,
-                            )
+                            ))
                         }
                         OutputUploadPayload::File { path, size_bytes } => {
                             let src_path = path.clone();
@@ -977,29 +977,19 @@ impl GrpcOutputUploader {
                                         error = %err,
                                         "S3 PUT file compression failed; falling back to gRPC"
                                     );
-                                    return (
+                                    return Ok((
                                         OutputUploadEntry {
                                             digest,
                                             is_executable,
                                             payload: OutputUploadPayload::File { path, size_bytes },
                                         },
                                         false,
-                                    );
+                                    ));
                                 }
                                 Err(err) => {
-                                    tracing::warn!(
-                                        %digest,
-                                        error = %err,
-                                        "S3 PUT file compression task panicked"
-                                    );
-                                    return (
-                                        OutputUploadEntry {
-                                            digest,
-                                            is_executable,
-                                            payload: OutputUploadPayload::File { path, size_bytes },
-                                        },
-                                        false,
-                                    );
+                                    return Err(anyhow::Error::from(err).context(format!(
+                                        "S3 PUT file compression task panicked for {digest}"
+                                    )));
                                 }
                             };
                             let put_ok = match tokio::fs::File::open(&temp_path).await {
@@ -1010,7 +1000,18 @@ impl GrpcOutputUploader {
                                     .send()
                                     .await
                                 {
-                                    Ok(resp) => resp.status().is_success(),
+                                    Ok(resp) => {
+                                        if resp.status().is_success() {
+                                            true
+                                        } else {
+                                            tracing::debug!(
+                                                %digest,
+                                                status = %resp.status(),
+                                                "pre-signed S3 PUT returned non-success status; falling back to gRPC"
+                                            );
+                                            false
+                                        }
+                                    }
                                     Err(err) => {
                                         tracing::debug!(
                                             %digest,
@@ -1030,14 +1031,14 @@ impl GrpcOutputUploader {
                                 }
                             };
                             drop(temp_path);
-                            (
+                            Ok((
                                 OutputUploadEntry {
                                     digest,
                                     is_executable,
                                     payload: OutputUploadPayload::File { path, size_bytes },
                                 },
                                 put_ok,
-                            )
+                            ))
                         }
                     }
                 });
@@ -1045,10 +1046,12 @@ impl GrpcOutputUploader {
 
             while let Some(joined) = join_set.join_next().await {
                 match joined {
-                    Ok((entry, true)) => uploaded_entries.push(entry),
-                    Ok((entry, false)) => remaining_for_grpc.push(entry),
+                    Ok(Ok((entry, true))) => uploaded_entries.push(entry),
+                    Ok(Ok((entry, false))) => remaining_for_grpc.push(entry),
+                    Ok(Err(err)) => return Err(err),
                     Err(err) => {
-                        tracing::warn!(error = %err, "pre-signed PUT task panicked");
+                        return Err(anyhow::Error::from(err)
+                            .context("pre-signed PUT task panicked"));
                     }
                 }
             }
@@ -1151,7 +1154,7 @@ impl GrpcOutputUploader {
             }
         }
 
-        remaining_for_grpc
+        Ok(remaining_for_grpc)
     }
 
     async fn upload_blob_entries_grpc(
@@ -1320,7 +1323,7 @@ impl OutputUploader for GrpcOutputUploader {
         if entries.is_empty() {
             return Ok(());
         }
-        let remaining = self.try_upload_entries_presigned(entries).await;
+        let remaining = self.try_upload_entries_presigned(entries).await?;
         if remaining.is_empty() {
             return Ok(());
         }
@@ -1360,7 +1363,7 @@ impl OutputUploader for GrpcOutputUploader {
         if entries.is_empty() {
             return Ok(());
         }
-        let entries = self.try_upload_entries_presigned(entries).await;
+        let entries = self.try_upload_entries_presigned(entries).await?;
         if entries.is_empty() {
             return Ok(());
         }

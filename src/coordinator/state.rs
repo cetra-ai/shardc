@@ -61,6 +61,12 @@ struct SpillInflightGuard {
     digest: String,
 }
 
+impl SpillInflightGuard {
+    fn new(inflight: Arc<Mutex<HashSet<String>>>, digest: String) -> Self {
+        Self { inflight, digest }
+    }
+}
+
 impl Drop for SpillInflightGuard {
     fn drop(&mut self) {
         self.inflight
@@ -78,18 +84,15 @@ async fn run_s3_spill_dispatcher(
 ) {
     let sem = Arc::new(tokio::sync::Semaphore::new(S3_SPILL_MAX_CONCURRENCY));
     while let Some((digest, raw_size_bytes)) = rx.recv().await {
-        let sem = Arc::clone(&sem);
+        let guard = SpillInflightGuard::new(Arc::clone(&inflight), digest.clone());
+        let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
+            break;
+        };
         let cas = Arc::clone(&cas);
         let s3 = Arc::clone(&s3);
-        let inflight = Arc::clone(&inflight);
         tokio::spawn(async move {
-            let _guard = SpillInflightGuard {
-                inflight,
-                digest: digest.clone(),
-            };
-            let Ok(_permit) = sem.acquire_owned().await else {
-                return;
-            };
+            let _guard = guard;
+            let _permit = permit;
             if s3.contains(&digest) {
                 return;
             }
@@ -4384,6 +4387,16 @@ impl CoordinatorState {
                                 },
                                 !ns_ok,
                             );
+                            if self.s3_cas.as_ref().is_some_and(|s3| s3.contains(&d))
+                                && leases
+                                    .sessions
+                                    .get_mut(&key)
+                                    .expect("checked above")
+                                    .s3_digests
+                                    .insert(d.clone())
+                            {
+                                *leases.s3_pinned_digests.entry(d).or_insert(0) += 1;
+                            }
                         }
                     }
                     false

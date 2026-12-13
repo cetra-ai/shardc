@@ -1733,6 +1733,10 @@ impl CasService for CasServiceImpl {
             _ => return Err(Status::permission_denied("unauthorized caller")),
         };
 
+        for item in &req.items {
+            CasStore::validate_digest(&item.digest).map_err(cas_err_to_status)?;
+        }
+
         let tier_threshold_bytes = s3.tier_threshold_bytes();
         let ticket_ttl = Duration::from_secs(s3.presign_ttl_secs().saturating_add(60));
         let mut seen = HashSet::with_capacity(req.items.len());
@@ -1740,7 +1744,6 @@ impl CasService for CasServiceImpl {
         let mut already_present_digests = Vec::new();
 
         for item in req.items {
-            CasStore::validate_digest(&item.digest).map_err(cas_err_to_status)?;
             if !seen.insert(item.digest.clone()) {
                 continue;
             }
@@ -1815,13 +1818,16 @@ impl CasService for CasServiceImpl {
             _ => return Err(Status::permission_denied("unauthorized caller")),
         };
 
+        for item in &req.items {
+            CasStore::validate_digest(&item.digest).map_err(cas_err_to_status)?;
+        }
+
         let tier_threshold_bytes = s3.tier_threshold_bytes();
         let mut seen = HashSet::with_capacity(req.items.len());
         let mut confirmed_digests = Vec::new();
         let mut missing_digests = Vec::new();
 
         for item in req.items {
-            CasStore::validate_digest(&item.digest).map_err(cas_err_to_status)?;
             if !seen.insert(item.digest.clone()) {
                 continue;
             }
