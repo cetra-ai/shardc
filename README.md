@@ -1,22 +1,22 @@
 <div align="center">
 
-# shardc
+<a href="https://shardc.dev">
+  <img src="docs/assets/banner.png" alt="shardc: Distributed Rust compilation, intra-crate LLVM sharding, and thin ./target" width="100%" />
+</a>
+
+<br />
 
 **Distributed Rust compilation, intra-crate LLVM sharding, and ~90 MB `./target` directories for stock `cargo`.**
 
-Self-host for free on your own Linux machines, or burst onto 512 cloud CPUs in 60 seconds.
-
-[![shardc Cloud](https://img.shields.io/badge/Cloud-shardc.dev-f97316?style=flat-square)](https://shardc.dev)
+[![shardc Cloud](https://img.shields.io/badge/Cloud-shardc.dev-f97316?style=flat-square&labelColor=18181b)](https://shardc.dev)
 [![Isolation](https://img.shields.io/badge/Isolation-KVM_microVMs-5ef2c2?style=flat-square&labelColor=18181b)](https://shardc.dev/#how-it-works)
-[![Platforms](https://img.shields.io/badge/Platforms-Linux_%26_macOS_Silicon-38bdf8?style=flat-square&labelColor=18181b)](#quickstart)
-[![License](https://img.shields.io/badge/License-FSL--1.1--ALv2-a855f7?style=flat-square&labelColor=18181b)](LICENSE.md)
+[![Platforms](https://img.shields.io/badge/Platforms-Linux_%26_macOS_Silicon-27272a?style=flat-square&labelColor=18181b)](#quickstart)
+[![License](https://img.shields.io/badge/License-FSL--1.1--ALv2-27272a?style=flat-square&labelColor=18181b)](LICENSE.md)
 
-[Self-Host ($0)](#self-host-on-your-own-servers-0-forever) ·
-[shardc Cloud (7-Day Free Trial)](#shardc-cloud-60-seconds-zero-ops) ·
-[Compare](#how-shardc-compares) ·
-[AI Agents (MCP)](#ai-coding-agents-mcp-server--skill) ·
-[GitHub Actions](#github-actions-ci) ·
-[Enterprise / BYOC](https://shardc.dev/enterprise)
+[**Self-Host ($0)**](#self-host-on-your-own-servers-0-forever) &nbsp;·&nbsp;
+[**shardc Cloud**](https://shardc.dev) &nbsp;·&nbsp;
+[**AI Agents (MCP)**](#ai-coding-agents-mcp-server--skill) &nbsp;·&nbsp;
+[**Enterprise / BYOC**](https://shardc.dev/enterprise)
 
 </div>
 
