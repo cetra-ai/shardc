@@ -171,6 +171,32 @@ impl WorkerTreeCache {
         Ok(self.trees_dir.join(ab).join(cd).join(digest))
     }
 
+    /// Returns true if `digest` is present on disk in the worker tree cache, refreshing its
+    /// LRU position and extending `grace_until` by `grace` without holding a pin.
+    pub fn contains_and_touch(&self, digest: &str, grace: Duration) -> bool {
+        let Ok(final_dir) = self.tree_path(digest) else {
+            return false;
+        };
+        let mut inner = self.inner.lock().expect("tree cache mutex poisoned");
+        if !inner.entries.contains_key(digest) {
+            return false;
+        }
+        if !final_dir.is_dir() {
+            if let Some(removed) = inner.entries.remove(digest) {
+                inner.total_bytes = inner.total_bytes.saturating_sub(removed.size_bytes);
+            }
+            return false;
+        }
+
+        let now = Instant::now();
+        let seq = inner.alloc_seq();
+        if let Some(entry) = inner.entries.get_mut(digest) {
+            entry.grace_until = entry.grace_until.max(now + grace);
+            entry.last_used_seq = seq;
+        }
+        true
+    }
+
     pub fn pin(self: &Arc<Self>, digest: &str, grace: Duration) -> anyhow::Result<TreePinGuard> {
         let final_dir = self.tree_path(digest)?;
         let mut inner = self.inner.lock().expect("tree cache mutex poisoned");
@@ -584,5 +610,45 @@ mod tests {
         );
         drop(pin_orphan);
         make_dirs_writable(&cas_dir);
+    }
+
+    #[test]
+    fn contains_and_touch_refreshes_grace_and_detects_missing_dir() {
+        let dir = TempDir::new().unwrap();
+        let cas_dir = dir.path().join("cas");
+        let blob_cas = CasStore::open(cas_dir.clone(), CasKeyMode::DigestAndExec, 1024).unwrap();
+        let tree_cache = WorkerTreeCache::open(&cas_dir, 1024).unwrap();
+
+        let (d1, b1) = make_bundle(&[("src/lib.rs", false, &[b'a'; 64])]);
+        assert!(!tree_cache.contains_and_touch(&d1, Duration::from_secs(30)));
+        assert!(!tree_cache.contains_and_touch("not-a-valid-digest", Duration::from_secs(30)));
+
+        let pin = tree_cache
+            .put_bundle(&d1, &b1, Duration::ZERO, &blob_cas)
+            .unwrap();
+        drop(pin);
+
+        let (seq_before, grace_before) = {
+            let inner = tree_cache.inner.lock().unwrap();
+            let entry = inner.entries.get(&d1).unwrap();
+            assert_eq!(entry.pin_count, 0);
+            (entry.last_used_seq, entry.grace_until)
+        };
+
+        assert!(tree_cache.contains_and_touch(&d1, Duration::from_secs(60)));
+        {
+            let inner = tree_cache.inner.lock().unwrap();
+            let entry = inner.entries.get(&d1).unwrap();
+            assert_eq!(entry.pin_count, 0);
+            assert!(entry.last_used_seq > seq_before);
+            assert!(entry.grace_until > grace_before);
+        }
+
+        // Removing the directory on disk causes contains_and_touch to return false and clean index.
+        let p1 = tree_cache.tree_path(&d1).unwrap();
+        make_dirs_writable(&p1);
+        fs::remove_dir_all(&p1).unwrap();
+        assert!(!tree_cache.contains_and_touch(&d1, Duration::from_secs(60)));
+        assert_eq!(tree_cache.stats(), (0, 0));
     }
 }

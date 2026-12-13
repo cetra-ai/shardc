@@ -9,6 +9,7 @@ pub mod direct_fetch;
 pub mod doctest;
 pub mod elf;
 pub mod elf_stub;
+pub mod guest_proto;
 pub mod jobserver;
 pub mod path_leak;
 pub mod prewarm;

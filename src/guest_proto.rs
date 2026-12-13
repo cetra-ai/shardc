@@ -1,0 +1,1411 @@
+use std::collections::HashMap;
+use std::io;
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+#[cfg(target_os = "linux")]
+use tokio::io::unix::AsyncFd;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::{UnixListener, UnixStream};
+
+pub const GUEST_CONTROL_VSOCK_PORT: u32 = 5200;
+pub const GUEST_DATA_VSOCK_PORT: u32 = 5201;
+pub const GUEST_TOOLCHAIN_SLOT_COUNT: u8 = 4;
+pub const GUEST_TOOLCHAIN_MOUNT_BASE: &str = "/run/shardc-tc";
+pub const GUEST_SCRATCH_MOUNT_DIR: &str = "/mnt/scratch";
+pub const GUEST_CGROUP_ROOT: &str = "/sys/fs/cgroup/shardc";
+pub const GUEST_WORKER_UID: u32 = 1000;
+pub const GUEST_WORKER_GID: u32 = 1000;
+pub const DEFAULT_GUEST_SCRATCH_CAS_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
+pub const MAX_VSOCK_FRAME_BYTES: usize = 8 * 1024 * 1024; // 8 MiB hard cap per frame
+pub const MAX_CONNECT_LINE_BYTES: usize = 128;
+pub const DEFAULT_GUEST_BLOB_CHUNK_BYTES: usize = 512 * 1024; // 512 KiB streaming chunks
+pub const MAX_QUERY_BLOBS_PER_REQUEST: usize = 8192;
+pub const MAX_ENTROPY_BYTES: usize = 256;
+pub const MIN_ENTROPY_BYTES: usize = 32;
+pub const MAX_GUEST_ERROR_REASON_BYTES: usize = 64 * 1024;
+pub const GUEST_CANCEL_GRACE: Duration = Duration::from_secs(5);
+pub const GUEST_PROTOCOL_VERSION: u32 = 1;
+pub const GUEST_SCRATCH_BLOCK_DEVICE: &str = "/dev/vdb";
+pub const MAX_PENDING_CHUNK_STREAMS: usize = 64;
+
+/// Returns `/run/shardc-tc/tc{slot}` for valid slots `0..4`.
+pub fn guest_toolchain_mount_path(slot: u8) -> anyhow::Result<PathBuf> {
+    if slot >= GUEST_TOOLCHAIN_SLOT_COUNT {
+        anyhow::bail!(
+            "invalid guest toolchain slot {slot} (expected 0..{GUEST_TOOLCHAIN_SLOT_COUNT})"
+        );
+    }
+    Ok(PathBuf::from(GUEST_TOOLCHAIN_MOUNT_BASE).join(format!("tc{slot}")))
+}
+
+/// Returns `/dev/vd{c,d,e,f}` for slots `0..4` (`/dev/vda`=rootfs, `/dev/vdb`=scratch).
+pub fn guest_toolchain_block_device(slot: u8) -> anyhow::Result<PathBuf> {
+    let letter = match slot {
+        0 => 'c',
+        1 => 'd',
+        2 => 'e',
+        3 => 'f',
+        _ => {
+            anyhow::bail!(
+                "invalid guest toolchain slot {slot} (expected 0..{GUEST_TOOLCHAIN_SLOT_COUNT})"
+            );
+        }
+    };
+    Ok(PathBuf::from(format!("/dev/vd{letter}")))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
+#[repr(i32)]
+pub enum GuestRustDriver {
+    Rustc = 0,
+    ClippyDriver = 1,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
+#[repr(i32)]
+pub enum RustcOutcomeKind {
+    Completed = 0,
+    LinkFallback = 1,
+    ExecutionError = 2,
+}
+
+// --- Control Port ---
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ControlRequest {
+    #[prost(uint64, tag = "1")]
+    pub req_id: u64,
+    #[prost(oneof = "control_request::Payload", tags = "2, 3, 4, 5, 6")]
+    pub payload: Option<control_request::Payload>,
+}
+
+pub mod control_request {
+    #[derive(Clone, PartialEq, prost::Oneof)]
+    pub enum Payload {
+        #[prost(message, tag = "2")]
+        ResetCheck(super::ResetCheckRequest),
+        #[prost(message, tag = "3")]
+        MountToolchain(super::MountToolchainRequest),
+        #[prost(message, tag = "4")]
+        UnmountToolchain(super::UnmountToolchainRequest),
+        #[prost(message, tag = "5")]
+        DropCaches(super::DropCachesRequest),
+        #[prost(message, tag = "6")]
+        ProbeCapabilities(super::ProbeCapabilitiesRequest),
+    }
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ResetCheckRequest {
+    #[prost(uint64, tag = "1")]
+    pub wall_clock_unix_ns: u64,
+    #[prost(bytes = "vec", tag = "2")]
+    pub host_entropy_bytes: Vec<u8>,
+    #[prost(uint64, tag = "3")]
+    pub scratch_cas_max_bytes: u64,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct MountToolchainRequest {
+    #[prost(uint32, tag = "1")]
+    pub slot: u32,
+    #[prost(string, tag = "2")]
+    pub expected_hash: String,
+    #[prost(uint64, tag = "3")]
+    pub expected_size_bytes: u64,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct UnmountToolchainRequest {
+    #[prost(uint32, tag = "1")]
+    pub slot: u32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct DropCachesRequest {}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ProbeCapabilitiesRequest {}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ControlResponse {
+    #[prost(uint64, tag = "1")]
+    pub req_id: u64,
+    #[prost(bool, tag = "2")]
+    pub ok: bool,
+    #[prost(string, tag = "3")]
+    pub error: String,
+    #[prost(oneof = "control_response::Payload", tags = "4, 5, 6, 7, 8")]
+    pub payload: Option<control_response::Payload>,
+}
+
+pub mod control_response {
+    #[allow(clippy::large_enum_variant)]
+    #[derive(Clone, PartialEq, prost::Oneof)]
+    pub enum Payload {
+        #[prost(message, tag = "4")]
+        ResetCheckAck(super::ResetCheckAck),
+        #[prost(message, tag = "5")]
+        MountToolchainAck(super::MountToolchainAck),
+        #[prost(message, tag = "6")]
+        UnmountToolchainAck(super::UnmountToolchainAck),
+        #[prost(message, tag = "7")]
+        DropCachesAck(super::DropCachesAck),
+        #[prost(message, tag = "8")]
+        ProbeCapabilitiesAck(super::GuestCapabilities),
+    }
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ResetCheckAck {
+    #[prost(uint32, tag = "1")]
+    pub worker_pid: u32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct MountToolchainAck {
+    #[prost(uint32, tag = "1")]
+    pub slot: u32,
+    #[prost(string, tag = "2")]
+    pub mount_path: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct UnmountToolchainAck {
+    #[prost(uint32, tag = "1")]
+    pub slot: u32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct DropCachesAck {}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct GuestCapabilities {
+    #[prost(string, tag = "1")]
+    pub host_triple: String,
+    #[prost(uint32, tag = "2")]
+    pub glibc_major: u32,
+    #[prost(uint32, tag = "3")]
+    pub glibc_minor: u32,
+    #[prost(bool, tag = "4")]
+    pub has_glibc: bool,
+    #[prost(bool, tag = "5")]
+    pub supports_native_linking: bool,
+    #[prost(message, optional, tag = "6")]
+    pub clang: Option<crate::proto::ClangToolchainInfo>,
+    #[prost(bool, tag = "7")]
+    pub supports_darwin_dsymutil: bool,
+    #[prost(bool, tag = "8")]
+    pub supports_darwin_llvm_ar: bool,
+    #[prost(bool, tag = "9")]
+    pub supports_gnu_lld: bool,
+    #[prost(bool, tag = "10")]
+    pub supports_darwin_lld: bool,
+}
+
+// --- Data Port ---
+
+#[derive(Clone, PartialEq, Eq, Hash, prost::Message)]
+pub struct BlobKeySpec {
+    #[prost(string, tag = "1")]
+    pub digest: String,
+    #[prost(bool, tag = "2")]
+    pub is_executable: bool,
+    #[prost(bool, tag = "3")]
+    pub is_tree_bundle: bool,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct DataRequest {
+    #[prost(uint64, tag = "1")]
+    pub stream_id: u64,
+    #[prost(oneof = "data_request::Payload", tags = "2, 3, 4, 5, 6, 7, 8")]
+    pub payload: Option<data_request::Payload>,
+}
+
+pub mod data_request {
+    #[allow(clippy::large_enum_variant)]
+    #[derive(Clone, PartialEq, prost::Oneof)]
+    pub enum Payload {
+        #[prost(message, tag = "2")]
+        QueryPresentBlobs(super::QueryPresentBlobsRequest),
+        #[prost(message, tag = "3")]
+        StageBlobHeader(super::StageBlobHeader),
+        #[prost(message, tag = "4")]
+        StageBlobChunk(super::StageBlobChunk),
+        #[prost(message, tag = "5")]
+        RunRustcJob(super::RunRustcJobRequest),
+        #[prost(message, tag = "6")]
+        RunClangJob(super::RunClangJobRequest),
+        #[prost(message, tag = "7")]
+        RunClangInputChunk(super::RunClangInputChunk),
+        #[prost(message, tag = "8")]
+        CancelStream(super::CancelStreamRequest),
+    }
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct QueryPresentBlobsRequest {
+    #[prost(message, repeated, tag = "1")]
+    pub blobs: Vec<BlobKeySpec>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct StageBlobHeader {
+    #[prost(message, optional, tag = "1")]
+    pub blob: Option<BlobKeySpec>,
+    #[prost(uint64, tag = "2")]
+    pub total_size_bytes: u64,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct StageBlobChunk {
+    #[prost(bytes = "vec", tag = "1")]
+    pub data: Vec<u8>,
+    #[prost(bool, tag = "2")]
+    pub is_last: bool,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RunRustcJobRequest {
+    #[prost(string, tag = "1")]
+    pub job_id: String,
+    #[prost(uint32, tag = "2")]
+    pub toolchain_slot: u32,
+    #[prost(string, tag = "3")]
+    pub toolchain_dir_override: String,
+    #[prost(enumeration = "GuestRustDriver", tag = "4")]
+    pub driver: i32,
+    #[prost(string, repeated, tag = "5")]
+    pub normalized_args: Vec<String>,
+    #[prost(message, repeated, tag = "6")]
+    pub normalized_env: Vec<crate::proto::EnvVar>,
+    #[prost(message, repeated, tag = "7")]
+    pub input_manifest: Vec<crate::proto::InputFile>,
+    #[prost(uint64, tag = "8")]
+    pub timeout_ms: u64,
+    #[prost(int32, tag = "9")]
+    pub link_mode: i32,
+    #[prost(string, tag = "10")]
+    pub target_triple: String,
+    #[prost(string, tag = "11")]
+    pub host_triple: String,
+    #[prost(string, tag = "12")]
+    pub rustc_release: String,
+    #[prost(uint32, tag = "13")]
+    pub parallel_frontend_threads: u32,
+    #[prost(uint32, tag = "14")]
+    pub cpu_slots: u32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RunClangJobRequest {
+    #[prost(string, tag = "1")]
+    pub job_id: String,
+    #[prost(message, optional, tag = "2")]
+    pub request: Option<crate::proto::ExecuteCRequest>,
+    #[prost(uint64, tag = "3")]
+    pub preprocessed_total_bytes: u64,
+    #[prost(uint64, tag = "4")]
+    pub timeout_ms: u64,
+    #[prost(uint64, tag = "5")]
+    pub max_object_bytes: u64,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RunClangInputChunk {
+    #[prost(bytes = "vec", tag = "1")]
+    pub data: Vec<u8>,
+    #[prost(bool, tag = "2")]
+    pub is_last: bool,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct CancelStreamRequest {
+    #[prost(uint64, tag = "1")]
+    pub target_stream_id: u64,
+    #[prost(string, tag = "2")]
+    pub reason: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct DataResponse {
+    #[prost(uint64, tag = "1")]
+    pub stream_id: u64,
+    #[prost(oneof = "data_response::Payload", tags = "2, 3, 4, 5, 6, 7, 8, 9, 10")]
+    pub payload: Option<data_response::Payload>,
+}
+
+pub mod data_response {
+    #[allow(clippy::large_enum_variant)]
+    #[derive(Clone, PartialEq, prost::Oneof)]
+    pub enum Payload {
+        #[prost(message, tag = "2")]
+        QueryPresentBlobsResp(super::QueryPresentBlobsResponse),
+        #[prost(message, tag = "3")]
+        StageBlobAck(super::StageBlobAck),
+        #[prost(message, tag = "4")]
+        RustcOutputHeader(super::RustcOutputHeader),
+        #[prost(message, tag = "5")]
+        RustcOutputChunk(super::RustcOutputChunk),
+        #[prost(message, tag = "6")]
+        RustcStdioChunk(super::RustcStdioChunk),
+        #[prost(message, tag = "7")]
+        RustcJobDone(super::RustcJobDone),
+        #[prost(message, tag = "8")]
+        ClangObjectChunk(super::ClangObjectChunk),
+        #[prost(message, tag = "9")]
+        ClangJobDone(super::ClangJobDone),
+        #[prost(message, tag = "10")]
+        StreamError(super::StreamError),
+    }
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct QueryPresentBlobsResponse {
+    #[prost(bool, repeated, tag = "1")]
+    pub present: Vec<bool>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct StageBlobAck {
+    #[prost(bool, tag = "1")]
+    pub ok: bool,
+    #[prost(string, tag = "2")]
+    pub error: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RustcOutputHeader {
+    #[prost(string, tag = "1")]
+    pub digest: String,
+    #[prost(bool, tag = "2")]
+    pub is_executable: bool,
+    #[prost(uint64, tag = "3")]
+    pub total_size_bytes: u64,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RustcOutputChunk {
+    #[prost(bytes = "vec", tag = "1")]
+    pub data: Vec<u8>,
+    #[prost(bool, tag = "2")]
+    pub is_last: bool,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RustcStdioChunk {
+    #[prost(bool, tag = "1")]
+    pub is_stderr: bool,
+    #[prost(bytes = "vec", tag = "2")]
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RustcJobDone {
+    #[prost(enumeration = "RustcOutcomeKind", tag = "1")]
+    pub outcome_kind: i32,
+    #[prost(int32, tag = "2")]
+    pub exit_code: i32,
+    #[prost(message, repeated, tag = "3")]
+    pub outputs: Vec<crate::proto::OutputFile>,
+    #[prost(string, tag = "4")]
+    pub error_or_fallback_reason: String,
+    #[prost(string, repeated, tag = "5")]
+    pub missing_native_libs: Vec<String>,
+    #[prost(uint64, tag = "6")]
+    pub duration_ms: u64,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ClangObjectChunk {
+    #[prost(bytes = "vec", tag = "1")]
+    pub data: Vec<u8>,
+    #[prost(bool, tag = "2")]
+    pub is_last: bool,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ClangJobDone {
+    #[prost(bool, tag = "1")]
+    pub ok: bool,
+    #[prost(int32, tag = "2")]
+    pub exit_code: i32,
+    #[prost(bytes = "vec", tag = "3")]
+    pub stdout: Vec<u8>,
+    #[prost(bytes = "vec", tag = "4")]
+    pub stderr: Vec<u8>,
+    #[prost(bool, tag = "5")]
+    pub has_object: bool,
+    #[prost(uint64, tag = "6")]
+    pub object_total_bytes: u64,
+    #[prost(string, tag = "7")]
+    pub object_blake3: String,
+    #[prost(string, tag = "8")]
+    pub error: String,
+    #[prost(uint64, tag = "9")]
+    pub duration_ms: u64,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct StreamError {
+    #[prost(string, tag = "1")]
+    pub message: String,
+}
+
+// --- Framing & Handshake ---
+
+#[derive(Debug, thiserror::Error)]
+pub enum FrameError {
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+    #[error("unexpected EOF while reading frame")]
+    UnexpectedEof,
+    #[error("frame length {len} exceeds maximum {max} bytes")]
+    FrameTooLarge { len: usize, max: usize },
+    #[error("empty frame (length 0)")]
+    EmptyFrame,
+    #[error("protobuf decode error: {0}")]
+    Decode(#[from] prost::DecodeError),
+    #[error("protobuf encode error: {0}")]
+    Encode(#[from] prost::EncodeError),
+    #[error("Firecracker vsock handshake failed: {0}")]
+    HandshakeFailed(String),
+}
+
+pub async fn write_frame<W: AsyncWrite + Unpin, M: prost::Message>(
+    writer: &mut W,
+    msg: &M,
+) -> Result<(), FrameError> {
+    let encoded_len = msg.encoded_len();
+    if encoded_len == 0 {
+        return Err(FrameError::EmptyFrame);
+    }
+    if encoded_len > MAX_VSOCK_FRAME_BYTES {
+        return Err(FrameError::FrameTooLarge {
+            len: encoded_len,
+            max: MAX_VSOCK_FRAME_BYTES,
+        });
+    }
+    let mut payload = Vec::with_capacity(encoded_len);
+    msg.encode(&mut payload)?;
+    let header = (payload.len() as u32).to_be_bytes();
+    writer.write_all(&header).await?;
+    writer.write_all(&payload).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+pub async fn read_frame<R: AsyncRead + Unpin, M: prost::Message + Default>(
+    reader: &mut R,
+) -> Result<Option<M>, FrameError> {
+    let mut len_buf = [0u8; 4];
+    let mut read_so_far = 0usize;
+    while read_so_far < 4 {
+        let n = reader.read(&mut len_buf[read_so_far..]).await?;
+        if n == 0 {
+            if read_so_far == 0 {
+                return Ok(None);
+            }
+            return Err(FrameError::UnexpectedEof);
+        }
+        read_so_far += n;
+    }
+
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 {
+        return Err(FrameError::EmptyFrame);
+    }
+    if len > MAX_VSOCK_FRAME_BYTES {
+        return Err(FrameError::FrameTooLarge {
+            len,
+            max: MAX_VSOCK_FRAME_BYTES,
+        });
+    }
+
+    let mut buf = vec![0u8; len];
+    match reader.read_exact(&mut buf).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+            return Err(FrameError::UnexpectedEof);
+        }
+        Err(e) => return Err(FrameError::Io(e)),
+    }
+    let msg = M::decode(buf.as_slice())?;
+    Ok(Some(msg))
+}
+
+async fn read_line_capped<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>, FrameError> {
+    let mut line = Vec::with_capacity(32);
+    let mut byte = [0u8; 1];
+    let mut total_read = 0usize;
+    loop {
+        let n = reader.read(&mut byte).await?;
+        if n == 0 {
+            if total_read == 0 {
+                return Ok(None);
+            }
+            return Err(FrameError::HandshakeFailed(
+                "unexpected EOF during Firecracker vsock handshake".to_string(),
+            ));
+        }
+        total_read += 1;
+        if byte[0] == b'\n' {
+            break;
+        }
+        if total_read >= max_bytes {
+            return Err(FrameError::HandshakeFailed(format!(
+                "handshake line exceeded {max_bytes} bytes"
+            )));
+        }
+        line.push(byte[0]);
+    }
+    let s = std::str::from_utf8(&line).map_err(|_| {
+        FrameError::HandshakeFailed("handshake line was not valid UTF-8".to_string())
+    })?;
+    Ok(Some(s.strip_suffix('\r').unwrap_or(s).to_string()))
+}
+
+pub async fn firecracker_vsock_connect_handshake<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    port: u32,
+    timeout: Duration,
+) -> Result<u32, FrameError> {
+    tokio::time::timeout(timeout, async {
+        let cmd = format!("CONNECT {port}\n");
+        stream.write_all(cmd.as_bytes()).await?;
+        stream.flush().await?;
+
+        let Some(line) = read_line_capped(stream, MAX_CONNECT_LINE_BYTES).await? else {
+            return Err(FrameError::HandshakeFailed(
+                "remote closed connection before Firecracker vsock OK line".to_string(),
+            ));
+        };
+        let Some(port_str) = line.strip_prefix("OK ") else {
+            return Err(FrameError::HandshakeFailed(format!(
+                "expected 'OK <host_port>', got {line:?}"
+            )));
+        };
+        let host_port = port_str.parse::<u32>().map_err(|e| {
+            FrameError::HandshakeFailed(format!(
+                "invalid host port in Firecracker vsock handshake {line:?}: {e}"
+            ))
+        })?;
+        Ok(host_port)
+    })
+    .await
+    .map_err(|_| {
+        FrameError::HandshakeFailed(format!(
+            "timed out after {timeout:?} waiting for Firecracker vsock CONNECT {port} handshake"
+        ))
+    })?
+}
+
+// --- Transport Abstraction ---
+
+#[derive(Debug, Clone)]
+pub enum GuestListenAddr {
+    #[cfg(target_os = "linux")]
+    Vsock { port: u32 },
+    Unix { path: PathBuf },
+}
+
+pub enum GuestListener {
+    Unix(UnixListener),
+    #[cfg(target_os = "linux")]
+    Vsock(AsyncFd<OwnedFd>),
+}
+
+impl GuestListener {
+    pub fn bind(addr: &GuestListenAddr) -> io::Result<Self> {
+        match addr {
+            GuestListenAddr::Unix { path } => {
+                match std::fs::remove_file(path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+                let listener = UnixListener::bind(path)?;
+                Ok(Self::Unix(listener))
+            }
+            #[cfg(target_os = "linux")]
+            GuestListenAddr::Vsock { port } => {
+                let raw_fd = unsafe {
+                    libc::socket(
+                        libc::AF_VSOCK,
+                        libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                        0,
+                    )
+                };
+                if raw_fd < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+                let mut addr_vm: libc::sockaddr_vm = unsafe { std::mem::zeroed() };
+                addr_vm.svm_family = libc::AF_VSOCK as libc::sa_family_t;
+                addr_vm.svm_cid = libc::VMADDR_CID_ANY;
+                addr_vm.svm_port = *port;
+                let bind_rc = unsafe {
+                    libc::bind(
+                        fd.as_raw_fd(),
+                        (&raw const addr_vm).cast::<libc::sockaddr>(),
+                        std::mem::size_of::<libc::sockaddr_vm>() as libc::socklen_t,
+                    )
+                };
+                if bind_rc < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let listen_rc = unsafe { libc::listen(fd.as_raw_fd(), 128) };
+                if listen_rc < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // SAFETY: `fd` is a valid non-blocking AF_VSOCK listening socket owned
+                // exclusively by `AsyncFd` for its entire lifetime.
+                let async_fd = unsafe { AsyncFd::register(fd)? };
+                Ok(Self::Vsock(async_fd))
+            }
+        }
+    }
+
+    pub async fn accept(&self) -> io::Result<GuestStream> {
+        match self {
+            Self::Unix(listener) => {
+                let (stream, _) = listener.accept().await?;
+                Ok(GuestStream::Unix(stream))
+            }
+            #[cfg(target_os = "linux")]
+            Self::Vsock(async_fd) => loop {
+                let mut guard = async_fd.readable().await?;
+                match guard.try_io(|inner| {
+                    let mut peer: libc::sockaddr_vm = unsafe { std::mem::zeroed() };
+                    let mut peer_len =
+                        std::mem::size_of::<libc::sockaddr_vm>() as libc::socklen_t;
+                    let client_fd = unsafe {
+                        libc::accept4(
+                            inner.as_raw_fd(),
+                            (&raw mut peer).cast::<libc::sockaddr>(),
+                            &raw mut peer_len,
+                            libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                        )
+                    };
+                    if client_fd < 0 {
+                        Err(io::Error::last_os_error())
+                    } else {
+                        Ok(unsafe { OwnedFd::from_raw_fd(client_fd) })
+                    }
+                }) {
+                    Ok(Ok(client_fd)) => {
+                        return Ok(GuestStream::Vsock(LinuxVsockStream::from_owned_fd(
+                            client_fd,
+                        )?));
+                    }
+                    Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Ok(Err(e)) => return Err(e),
+                    Err(_would_block) => continue,
+                }
+            },
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub struct LinuxVsockStream {
+    fd: Arc<AsyncFd<OwnedFd>>,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxVsockStream {
+    fn from_owned_fd(fd: OwnedFd) -> io::Result<Self> {
+        // SAFETY: `fd` is a valid non-blocking AF_VSOCK stream socket owned
+        // exclusively by `AsyncFd` for its entire lifetime.
+        let async_fd = unsafe { AsyncFd::register(fd)? };
+        Ok(Self {
+            fd: Arc::new(async_fd),
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn poll_read_vsock(
+    fd: &AsyncFd<OwnedFd>,
+    cx: &mut Context<'_>,
+    buf: &mut ReadBuf<'_>,
+) -> Poll<io::Result<()>> {
+    if buf.remaining() == 0 {
+        return Poll::Ready(Ok(()));
+    }
+    loop {
+        let mut guard = std::task::ready!(fd.poll_read_ready(cx))?;
+        let unfilled = buf.initialize_unfilled();
+        match guard.try_io(|inner| {
+            let n = unsafe {
+                libc::recv(
+                    inner.as_raw_fd(),
+                    unfilled.as_mut_ptr().cast::<libc::c_void>(),
+                    unfilled.len(),
+                    0,
+                )
+            };
+            if n < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(n as usize)
+            }
+        }) {
+            Ok(Ok(n)) => {
+                buf.advance(n);
+                return Poll::Ready(Ok(()));
+            }
+            Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Ok(Err(e)) => return Poll::Ready(Err(e)),
+            Err(_would_block) => continue,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn poll_write_vsock(
+    fd: &AsyncFd<OwnedFd>,
+    cx: &mut Context<'_>,
+    buf: &[u8],
+) -> Poll<io::Result<usize>> {
+    if buf.is_empty() {
+        return Poll::Ready(Ok(0));
+    }
+    loop {
+        let mut guard = std::task::ready!(fd.poll_write_ready(cx))?;
+        match guard.try_io(|inner| {
+            let n = unsafe {
+                libc::send(
+                    inner.as_raw_fd(),
+                    buf.as_ptr().cast::<libc::c_void>(),
+                    buf.len(),
+                    libc::MSG_NOSIGNAL,
+                )
+            };
+            if n < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(n as usize)
+            }
+        }) {
+            Ok(Ok(n)) => return Poll::Ready(Ok(n)),
+            Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Ok(Err(e)) => return Poll::Ready(Err(e)),
+            Err(_would_block) => continue,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn poll_shutdown_vsock(fd: &AsyncFd<OwnedFd>) -> Poll<io::Result<()>> {
+    let rc = unsafe { libc::shutdown(fd.as_raw_fd(), libc::SHUT_WR) };
+    if rc < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotConnected {
+            return Poll::Ready(Ok(()));
+        }
+        return Poll::Ready(Err(err));
+    }
+    Poll::Ready(Ok(()))
+}
+
+#[cfg(target_os = "linux")]
+impl AsyncRead for LinuxVsockStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        poll_read_vsock(&self.fd, cx, buf)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl AsyncWrite for LinuxVsockStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        poll_write_vsock(&self.fd, cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        poll_shutdown_vsock(&self.fd)
+    }
+}
+
+pub enum GuestStream {
+    Unix(UnixStream),
+    #[cfg(target_os = "linux")]
+    Vsock(LinuxVsockStream),
+}
+
+impl GuestStream {
+    pub fn into_split(self) -> (GuestReadHalf, GuestWriteHalf) {
+        match self {
+            Self::Unix(stream) => {
+                let (r, w) = stream.into_split();
+                (
+                    GuestReadHalf {
+                        inner: GuestReadHalfInner::Unix(r),
+                    },
+                    GuestWriteHalf {
+                        inner: GuestWriteHalfInner::Unix(w),
+                    },
+                )
+            }
+            #[cfg(target_os = "linux")]
+            Self::Vsock(stream) => (
+                GuestReadHalf {
+                    inner: GuestReadHalfInner::Vsock(Arc::clone(&stream.fd)),
+                },
+                GuestWriteHalf {
+                    inner: GuestWriteHalfInner::Vsock(stream.fd),
+                },
+            ),
+        }
+    }
+}
+
+impl AsyncRead for GuestStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Unix(s) => Pin::new(s).poll_read(cx, buf),
+            #[cfg(target_os = "linux")]
+            Self::Vsock(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for GuestStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Unix(s) => Pin::new(s).poll_write(cx, buf),
+            #[cfg(target_os = "linux")]
+            Self::Vsock(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Unix(s) => Pin::new(s).poll_flush(cx),
+            #[cfg(target_os = "linux")]
+            Self::Vsock(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Unix(s) => Pin::new(s).poll_shutdown(cx),
+            #[cfg(target_os = "linux")]
+            Self::Vsock(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+enum GuestReadHalfInner {
+    Unix(tokio::net::unix::OwnedReadHalf),
+    #[cfg(target_os = "linux")]
+    Vsock(Arc<AsyncFd<OwnedFd>>),
+}
+
+enum GuestWriteHalfInner {
+    Unix(tokio::net::unix::OwnedWriteHalf),
+    #[cfg(target_os = "linux")]
+    Vsock(Arc<AsyncFd<OwnedFd>>),
+}
+
+pub struct GuestReadHalf {
+    inner: GuestReadHalfInner,
+}
+
+pub struct GuestWriteHalf {
+    inner: GuestWriteHalfInner,
+}
+
+impl AsyncRead for GuestReadHalf {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match &mut self.get_mut().inner {
+            GuestReadHalfInner::Unix(r) => Pin::new(r).poll_read(cx, buf),
+            #[cfg(target_os = "linux")]
+            GuestReadHalfInner::Vsock(fd) => poll_read_vsock(fd, cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for GuestWriteHalf {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match &mut self.get_mut().inner {
+            GuestWriteHalfInner::Unix(w) => Pin::new(w).poll_write(cx, buf),
+            #[cfg(target_os = "linux")]
+            GuestWriteHalfInner::Vsock(fd) => poll_write_vsock(fd, cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut self.get_mut().inner {
+            GuestWriteHalfInner::Unix(w) => Pin::new(w).poll_flush(cx),
+            #[cfg(target_os = "linux")]
+            GuestWriteHalfInner::Vsock(_) => Poll::Ready(Ok(())),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut self.get_mut().inner {
+            GuestWriteHalfInner::Unix(w) => Pin::new(w).poll_shutdown(cx),
+            #[cfg(target_os = "linux")]
+            GuestWriteHalfInner::Vsock(fd) => poll_shutdown_vsock(fd),
+        }
+    }
+}
+
+// --- In-Process Firecracker UDS Vsock Mux Simulator ---
+
+pub struct SimulatedFirecrackerVsockMux {
+    uds_path: PathBuf,
+    ports: Arc<Mutex<HashMap<u32, PathBuf>>>,
+    tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    accept_task: tokio::task::JoinHandle<()>,
+}
+
+impl SimulatedFirecrackerVsockMux {
+    pub async fn start(uds_path: PathBuf) -> io::Result<Self> {
+        match std::fs::remove_file(&uds_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let listener = UnixListener::bind(&uds_path)?;
+        let ports: Arc<Mutex<HashMap<u32, PathBuf>>> = Arc::new(Mutex::new(HashMap::new()));
+        let tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let next_host_port = Arc::new(AtomicU32::new(10_000));
+
+        let ports_clone = Arc::clone(&ports);
+        let tasks_clone = Arc::clone(&tasks);
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut host_stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let ports = Arc::clone(&ports_clone);
+                let host_port_seq = Arc::clone(&next_host_port);
+                let bridge_handle = tokio::spawn(async move {
+                    let Ok(Some(line)) =
+                        read_line_capped(&mut host_stream, MAX_CONNECT_LINE_BYTES).await
+                    else {
+                        return;
+                    };
+                    let Some(port_str) = line.strip_prefix("CONNECT ") else {
+                        return;
+                    };
+                    let Ok(port) = port_str.parse::<u32>() else {
+                        return;
+                    };
+                    let target_uds = {
+                        let guard = ports.lock().expect("simulated vsock mux mutex poisoned");
+                        guard.get(&port).cloned()
+                    };
+                    let Some(target_uds) = target_uds else {
+                        return;
+                    };
+                    let Ok(mut target_stream) = UnixStream::connect(&target_uds).await else {
+                        return;
+                    };
+                    let assigned_port = host_port_seq.fetch_add(1, Ordering::Relaxed);
+                    let ack = format!("OK {assigned_port}\n");
+                    if host_stream.write_all(ack.as_bytes()).await.is_err()
+                        || host_stream.flush().await.is_err()
+                    {
+                        return;
+                    }
+                    let _ = tokio::io::copy_bidirectional(&mut host_stream, &mut target_stream)
+                        .await;
+                });
+
+                if let Ok(mut guard) = tasks_clone.lock() {
+                    guard.retain(|h| !h.is_finished());
+                    guard.push(bridge_handle);
+                }
+            }
+        });
+
+        Ok(Self {
+            uds_path,
+            ports,
+            tasks,
+            accept_task,
+        })
+    }
+
+    pub fn uds_path(&self) -> &Path {
+        &self.uds_path
+    }
+
+    pub fn register_port(&self, port: u32, target_uds: PathBuf) {
+        let mut guard = self
+            .ports
+            .lock()
+            .expect("simulated vsock mux mutex poisoned");
+        guard.insert(port, target_uds);
+    }
+}
+
+impl Drop for SimulatedFirecrackerVsockMux {
+    fn drop(&mut self) {
+        self.accept_task.abort();
+        if let Ok(mut guard) = self.tasks.lock() {
+            for handle in guard.drain(..) {
+                handle.abort();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn frame_roundtrip_and_oversized_or_truncated_rejection() {
+        // 1. ControlRequest & ControlResponse roundtrip (including GuestCapabilities)
+        let ctrl_req = ControlRequest {
+            req_id: 7,
+            payload: Some(control_request::Payload::ResetCheck(ResetCheckRequest {
+                wall_clock_unix_ns: 1_700_000_000_000_000_000,
+                host_entropy_bytes: vec![0xab; 32],
+                scratch_cas_max_bytes: DEFAULT_GUEST_SCRATCH_CAS_MAX_BYTES,
+            })),
+        };
+        let ctrl_resp = ControlResponse {
+            req_id: 7,
+            ok: true,
+            error: String::new(),
+            payload: Some(control_response::Payload::ProbeCapabilitiesAck(
+                GuestCapabilities {
+                    host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                    glibc_major: 2,
+                    glibc_minor: 39,
+                    has_glibc: true,
+                    supports_native_linking: true,
+                    clang: Some(crate::proto::ClangToolchainInfo {
+                        clang_version: "19.1.7".to_string(),
+                        version_banner: "clang version 19.1.7".to_string(),
+                        supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+                        supported_languages: vec!["c".to_string(), "c++".to_string()],
+                    }),
+                    supports_darwin_dsymutil: true,
+                    supports_darwin_llvm_ar: true,
+                    supports_gnu_lld: true,
+                    supports_darwin_lld: true,
+                },
+            )),
+        };
+
+        // 2. DataRequest & DataResponse roundtrip (including RustcStdioChunk)
+        let data_req = DataRequest {
+            stream_id: 42,
+            payload: Some(data_request::Payload::QueryPresentBlobs(
+                QueryPresentBlobsRequest {
+                    blobs: vec![BlobKeySpec {
+                        digest: "a".repeat(64),
+                        is_executable: true,
+                        is_tree_bundle: false,
+                    }],
+                },
+            )),
+        };
+        let data_resp = DataResponse {
+            stream_id: 42,
+            payload: Some(data_response::Payload::RustcStdioChunk(RustcStdioChunk {
+                is_stderr: true,
+                data: b"warning: unused variable\n".to_vec(),
+            })),
+        };
+
+        let (mut writer, mut reader) = tokio::io::duplex(64 * 1024);
+        write_frame(&mut writer, &ctrl_req).await.unwrap();
+        write_frame(&mut writer, &ctrl_resp).await.unwrap();
+        write_frame(&mut writer, &data_req).await.unwrap();
+        write_frame(&mut writer, &data_resp).await.unwrap();
+        drop(writer);
+
+        assert_eq!(
+            read_frame::<_, ControlRequest>(&mut reader)
+                .await
+                .unwrap()
+                .unwrap(),
+            ctrl_req
+        );
+        assert_eq!(
+            read_frame::<_, ControlResponse>(&mut reader)
+                .await
+                .unwrap()
+                .unwrap(),
+            ctrl_resp
+        );
+        assert_eq!(
+            read_frame::<_, DataRequest>(&mut reader)
+                .await
+                .unwrap()
+                .unwrap(),
+            data_req
+        );
+        assert_eq!(
+            read_frame::<_, DataResponse>(&mut reader)
+                .await
+                .unwrap()
+                .unwrap(),
+            data_resp
+        );
+        // Clean EOF returns Ok(None)
+        assert!(
+            read_frame::<_, DataResponse>(&mut reader)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // 3. len == 0 -> EmptyFrame
+        let (mut w, mut r) = tokio::io::duplex(1024);
+        w.write_all(&0u32.to_be_bytes()).await.unwrap();
+        assert!(matches!(
+            read_frame::<_, ControlRequest>(&mut r).await,
+            Err(FrameError::EmptyFrame)
+        ));
+
+        // 4. len > MAX_VSOCK_FRAME_BYTES -> FrameTooLarge (before allocation)
+        let (mut w, mut r) = tokio::io::duplex(1024);
+        let oversized = (MAX_VSOCK_FRAME_BYTES as u32) + 1;
+        w.write_all(&oversized.to_be_bytes()).await.unwrap();
+        assert!(matches!(
+            read_frame::<_, DataResponse>(&mut r).await,
+            Err(FrameError::FrameTooLarge { len, max })
+                if len == MAX_VSOCK_FRAME_BYTES + 1 && max == MAX_VSOCK_FRAME_BYTES
+        ));
+
+        // 5. Truncated body -> UnexpectedEof
+        let (mut w, mut r) = tokio::io::duplex(1024);
+        w.write_all(&16u32.to_be_bytes()).await.unwrap();
+        w.write_all(&[1, 2, 3, 4]).await.unwrap();
+        drop(w);
+        assert!(matches!(
+            read_frame::<_, ControlRequest>(&mut r).await,
+            Err(FrameError::UnexpectedEof)
+        ));
+
+        // 6. Truncated header -> UnexpectedEof
+        let (mut w, mut r) = tokio::io::duplex(1024);
+        w.write_all(&[0u8, 0u8]).await.unwrap();
+        drop(w);
+        assert!(matches!(
+            read_frame::<_, ControlRequest>(&mut r).await,
+            Err(FrameError::UnexpectedEof)
+        ));
+    }
+
+    #[tokio::test]
+    async fn firecracker_uds_handshake_and_simulated_mux_routes_control_and_data_ports() {
+        let dir = TempDir::new().unwrap();
+        let ctrl_uds = dir.path().join("ctrl.sock");
+        let data_uds = dir.path().join("data.sock");
+        let mux_uds = dir.path().join("vsock.sock");
+
+        // Pre-create stale socket file to verify GuestListener::bind unlinks it.
+        std::fs::write(&ctrl_uds, b"stale").unwrap();
+        let ctrl_listener = GuestListener::bind(&GuestListenAddr::Unix {
+            path: ctrl_uds.clone(),
+        })
+        .unwrap();
+        let data_listener = GuestListener::bind(&GuestListenAddr::Unix {
+            path: data_uds.clone(),
+        })
+        .unwrap();
+
+        let mux = SimulatedFirecrackerVsockMux::start(mux_uds.clone())
+            .await
+            .unwrap();
+        mux.register_port(GUEST_CONTROL_VSOCK_PORT, ctrl_uds);
+        mux.register_port(GUEST_DATA_VSOCK_PORT, data_uds);
+
+        // Control port routing
+        let ctrl_accept = tokio::spawn(async move {
+            let mut stream = ctrl_listener.accept().await.unwrap();
+            let req: ControlRequest = read_frame(&mut stream).await.unwrap().unwrap();
+            assert_eq!(req.req_id, 11);
+            let resp = ControlResponse {
+                req_id: 11,
+                ok: true,
+                error: String::new(),
+                payload: Some(control_response::Payload::DropCachesAck(DropCachesAck {})),
+            };
+            write_frame(&mut stream, &resp).await.unwrap();
+        });
+
+        let mut client_ctrl = UnixStream::connect(mux.uds_path()).await.unwrap();
+        let host_port = firecracker_vsock_connect_handshake(
+            &mut client_ctrl,
+            GUEST_CONTROL_VSOCK_PORT,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert!(host_port >= 10_000);
+        write_frame(
+            &mut client_ctrl,
+            &ControlRequest {
+                req_id: 11,
+                payload: Some(control_request::Payload::DropCaches(DropCachesRequest {})),
+            },
+        )
+        .await
+        .unwrap();
+        let resp: ControlResponse = read_frame(&mut client_ctrl).await.unwrap().unwrap();
+        assert_eq!(resp.req_id, 11);
+        assert!(resp.ok);
+        ctrl_accept.await.unwrap();
+
+        // Data port routing (using split halves)
+        let data_accept = tokio::spawn(async move {
+            let stream = data_listener.accept().await.unwrap();
+            let (mut r, mut w) = stream.into_split();
+            let req: DataRequest = read_frame(&mut r).await.unwrap().unwrap();
+            assert_eq!(req.stream_id, 99);
+            write_frame(
+                &mut w,
+                &DataResponse {
+                    stream_id: 99,
+                    payload: Some(data_response::Payload::StageBlobAck(StageBlobAck {
+                        ok: true,
+                        error: String::new(),
+                    })),
+                },
+            )
+            .await
+            .unwrap();
+        });
+
+        let mut client_data = UnixStream::connect(mux.uds_path()).await.unwrap();
+        firecracker_vsock_connect_handshake(
+            &mut client_data,
+            GUEST_DATA_VSOCK_PORT,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        write_frame(
+            &mut client_data,
+            &DataRequest {
+                stream_id: 99,
+                payload: Some(data_request::Payload::CancelStream(CancelStreamRequest {
+                    target_stream_id: 1,
+                    reason: "test".to_string(),
+                })),
+            },
+        )
+        .await
+        .unwrap();
+        let data_resp: DataResponse = read_frame(&mut client_data).await.unwrap().unwrap();
+        assert_eq!(data_resp.stream_id, 99);
+        data_accept.await.unwrap();
+
+        // Unknown port rejected (closed without OK)
+        let mut unknown_stream = UnixStream::connect(mux.uds_path()).await.unwrap();
+        assert!(matches!(
+            firecracker_vsock_connect_handshake(&mut unknown_stream, 9999, Duration::from_secs(2))
+                .await,
+            Err(FrameError::HandshakeFailed(_))
+        ));
+
+        // Malformed response line rejected
+        let (mut client_side, mut server_side) = tokio::io::duplex(1024);
+        let bad_server = tokio::spawn(async move {
+            let _ = read_line_capped(&mut server_side, MAX_CONNECT_LINE_BYTES).await;
+            server_side.write_all(b"ERR invalid\n").await.unwrap();
+        });
+        assert!(matches!(
+            firecracker_vsock_connect_handshake(&mut client_side, 5200, Duration::from_secs(2))
+                .await,
+            Err(FrameError::HandshakeFailed(_))
+        ));
+        bad_server.await.unwrap();
+
+        // Oversized response line rejected
+        let (mut client_side, mut server_side) = tokio::io::duplex(1024);
+        let long_server = tokio::spawn(async move {
+            let _ = read_line_capped(&mut server_side, MAX_CONNECT_LINE_BYTES).await;
+            let junk = vec![b'x'; MAX_CONNECT_LINE_BYTES + 16];
+            let _ = server_side.write_all(&junk).await;
+        });
+        assert!(matches!(
+            firecracker_vsock_connect_handshake(&mut client_side, 5200, Duration::from_secs(2))
+                .await,
+            Err(FrameError::HandshakeFailed(_))
+        ));
+        let _ = long_server.await;
+    }
+
+    #[test]
+    fn guest_toolchain_slot_paths_and_block_devices() {
+        for slot in 0..GUEST_TOOLCHAIN_SLOT_COUNT {
+            assert_eq!(
+                guest_toolchain_mount_path(slot).unwrap(),
+                PathBuf::from(format!("/run/shardc-tc/tc{slot}"))
+            );
+        }
+        assert_eq!(
+            guest_toolchain_block_device(0).unwrap(),
+            PathBuf::from("/dev/vdc")
+        );
+        assert_eq!(
+            guest_toolchain_block_device(1).unwrap(),
+            PathBuf::from("/dev/vdd")
+        );
+        assert_eq!(
+            guest_toolchain_block_device(2).unwrap(),
+            PathBuf::from("/dev/vde")
+        );
+        assert_eq!(
+            guest_toolchain_block_device(3).unwrap(),
+            PathBuf::from("/dev/vdf")
+        );
+
+        assert!(guest_toolchain_mount_path(4).is_err());
+        assert!(guest_toolchain_mount_path(255).is_err());
+        assert!(guest_toolchain_block_device(4).is_err());
+        assert!(guest_toolchain_block_device(255).is_err());
+    }
+}
