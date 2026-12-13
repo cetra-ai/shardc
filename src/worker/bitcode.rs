@@ -124,6 +124,56 @@ pub fn is_llvm_bitcode_bytes(bytes: &[u8]) -> bool {
     false
 }
 
+/// Streaming O(1)-RAM check for raw LLVM bitcode (`42 43 c0 de`) or a Darwin/LLVM bitcode
+/// wrapper (`de c0 17 0b` with `42 43 c0 de` at its header offset) within `start_offset..start_offset + len`.
+pub fn is_llvm_bitcode_reader<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    start_offset: u64,
+    len: u64,
+) -> std::io::Result<bool> {
+    if len < 4 {
+        return Ok(false);
+    }
+    reader.seek(std::io::SeekFrom::Start(start_offset))?;
+    let mut magic = [0u8; 4];
+    reader.read_exact(&mut magic)?;
+    if magic == LLVM_BITCODE_MAGIC {
+        return Ok(true);
+    }
+    if len >= 24 && magic == LLVM_BITCODE_WRAPPER_MAGIC {
+        let Some(offset_pos) = start_offset.checked_add(8) else {
+            return Ok(false);
+        };
+        reader.seek(std::io::SeekFrom::Start(offset_pos))?;
+        let mut off_bytes = [0u8; 4];
+        reader.read_exact(&mut off_bytes)?;
+        let offset = u32::from_le_bytes(off_bytes) as u64;
+        if offset < 20 || !offset.checked_add(4).is_some_and(|end| end <= len) {
+            return Ok(false);
+        }
+        let Some(target) = start_offset.checked_add(offset) else {
+            return Ok(false);
+        };
+        reader.seek(std::io::SeekFrom::Start(target))?;
+        let mut inner_magic = [0u8; 4];
+        reader.read_exact(&mut inner_magic)?;
+        return Ok(inner_magic == LLVM_BITCODE_MAGIC);
+    }
+    Ok(false)
+}
+
+/// Validates a bitcode CGU identifier stem (`1..=MAX_BITCODE_CGU_ID_BYTES`, not `.` or `..`,
+/// and free of path separators, NUL, and control characters).
+pub fn validate_bitcode_cgu_id(cgu_id: &str) -> bool {
+    !cgu_id.is_empty()
+        && cgu_id.len() <= crate::guest_proto::MAX_BITCODE_CGU_ID_BYTES
+        && cgu_id != "."
+        && cgu_id != ".."
+        && !cgu_id
+            .chars()
+            .any(|c| matches!(c, '/' | '\\' | '\0') || c.is_control())
+}
+
 /// Validates a compiled bitcode object buffer for `target_triple`:
 /// - `Some(t)` where `is_darwin_target(t)`: delegates to
 ///   `crate::worker::clang::is_valid_object_for_target(bytes, t)` (ARM64 Mach-O `MH_OBJECT`).
@@ -1114,7 +1164,7 @@ mod linux_impl {
         Ok(rt)
     }
 
-    pub fn probe_llvm_lib_for_toolchain(sysroot: &Path) -> Option<LlvmLibProbe> {
+    fn sorted_llvm_lib_candidates(sysroot: &Path) -> Option<Vec<PathBuf>> {
         let lib_dir = sysroot.join("lib");
         let entries = std::fs::read_dir(&lib_dir).ok()?;
         let mut candidates: Vec<PathBuf> = entries
@@ -1128,8 +1178,20 @@ mod linux_impl {
             })
             .collect();
         candidates.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+        Some(candidates)
+    }
 
-        for candidate in candidates {
+    pub fn find_llvm_lib_path_for_toolchain(sysroot: &Path) -> Option<PathBuf> {
+        for candidate in sorted_llvm_lib_candidates(sysroot)? {
+            if matches!(crate::elf::is_elf_file(&candidate), Ok(true)) {
+                return Some(std::fs::canonicalize(&candidate).unwrap_or(candidate));
+            }
+        }
+        None
+    }
+
+    pub fn probe_llvm_lib_for_toolchain(sysroot: &Path) -> Option<LlvmLibProbe> {
+        for candidate in sorted_llvm_lib_candidates(sysroot)? {
             if !matches!(crate::elf::is_elf_file(&candidate), Ok(true)) {
                 continue;
             }
@@ -1684,6 +1746,10 @@ mod linux_impl {
 mod linux_impl {
     use super::*;
 
+    pub fn find_llvm_lib_path_for_toolchain(_sysroot: &Path) -> Option<PathBuf> {
+        None
+    }
+
     pub fn probe_llvm_lib_for_toolchain(_sysroot: &Path) -> Option<LlvmLibProbe> {
         None
     }
@@ -1703,6 +1769,13 @@ mod linux_impl {
     ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
         Ok(tokio::spawn(async {}))
     }
+}
+
+/// Scans `<sysroot>/lib` (sorted deterministically by filename) for a real ELF `libLLVM.so.*`
+/// shared library without calling `dlopen` (avoiding pinning EROFS toolchain mounts).
+/// On non-Linux targets returns `None`.
+pub fn find_llvm_lib_path_for_toolchain(sysroot: &Path) -> Option<PathBuf> {
+    linux_impl::find_llvm_lib_path_for_toolchain(sysroot)
 }
 
 /// Scans `<sysroot>/lib` (sorted deterministically by filename) for a real ELF `libLLVM.so.*`
@@ -3088,5 +3161,134 @@ fn main() {
         let extracted = extract_rlib_member_with_ar(&rlib_path, &rcgu_member, Some(&llvm_ar))
             .expect("extract_rlib_member_with_ar must succeed");
         assert_eq!(extracted, compiled_obj_bytes);
+    }
+
+    #[test]
+    fn find_llvm_lib_path_bitcode_reader_and_cgu_id_validation() {
+        // 1. find_llvm_lib_path_for_toolchain: rejects non-ELF, finds mock ELF without dlopen.
+        let dir = TempDir::new().unwrap();
+        let lib_dir = dir.path().join("lib");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        std::fs::write(lib_dir.join("libLLVM.so.18"), b"not-an-elf-file").unwrap();
+        assert!(find_llvm_lib_path_for_toolchain(dir.path()).is_none());
+
+        let mock_elf_path = lib_dir.join("libLLVM.so.19");
+        std::fs::write(&mock_elf_path, b"\x7fELFnot-dlopenable-mock").unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            let found = find_llvm_lib_path_for_toolchain(dir.path()).unwrap();
+            assert_eq!(found, std::fs::canonicalize(&mock_elf_path).unwrap());
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert!(find_llvm_lib_path_for_toolchain(dir.path()).is_none());
+        }
+
+        // 2. is_llvm_bitcode_reader: raw bitcode, Darwin wrappers with arbitrary valid offsets,
+        //    < 4 byte members, invalid offsets, and non-bitcode.
+        let mut raw_with_prefix = vec![0xaa; 10];
+        raw_with_prefix.extend_from_slice(&LLVM_BITCODE_MAGIC);
+        raw_with_prefix.extend_from_slice(&[0u8; 8]);
+        let mut cursor = std::io::Cursor::new(&raw_with_prefix);
+        assert!(is_llvm_bitcode_reader(&mut cursor, 10, 12).unwrap());
+        assert!(!is_llvm_bitcode_reader(&mut cursor, 10, 3).unwrap());
+        assert!(!is_llvm_bitcode_reader(&mut cursor, 0, 10).unwrap());
+
+        // Darwin wrapper with offset = 20 at start_offset = 7
+        let mut wrapper_20 = vec![0u8; 7];
+        wrapper_20.extend_from_slice(&LLVM_BITCODE_WRAPPER_MAGIC);
+        wrapper_20.extend_from_slice(&0u32.to_le_bytes()); // version
+        wrapper_20.extend_from_slice(&20u32.to_le_bytes()); // offset = 20
+        wrapper_20.extend_from_slice(&4u32.to_le_bytes()); // size
+        wrapper_20.extend_from_slice(&0u32.to_le_bytes()); // cputype
+        wrapper_20.extend_from_slice(&LLVM_BITCODE_MAGIC);
+        let mut cur20 = std::io::Cursor::new(&wrapper_20);
+        assert!(is_llvm_bitcode_reader(&mut cur20, 7, 24).unwrap());
+        // Truncated len (< offset + 4) must be rejected cleanly
+        assert!(!is_llvm_bitcode_reader(&mut cur20, 7, 23).unwrap());
+
+        // Darwin wrapper with arbitrary valid offset = 32
+        let mut wrapper_32 = Vec::new();
+        wrapper_32.extend_from_slice(&LLVM_BITCODE_WRAPPER_MAGIC);
+        wrapper_32.extend_from_slice(&0u32.to_le_bytes());
+        wrapper_32.extend_from_slice(&32u32.to_le_bytes());
+        wrapper_32.extend_from_slice(&4u32.to_le_bytes());
+        wrapper_32.extend_from_slice(&0u32.to_le_bytes());
+        wrapper_32.extend_from_slice(&[0u8; 12]); // padding to offset 32
+        wrapper_32.extend_from_slice(&LLVM_BITCODE_MAGIC);
+        let mut cur32 = std::io::Cursor::new(&wrapper_32);
+        assert!(is_llvm_bitcode_reader(&mut cur32, 0, wrapper_32.len() as u64).unwrap());
+
+        // Invalid wrapper offset < 20
+        let mut bad_small_off = wrapper_20[7..].to_vec();
+        bad_small_off[8..12].copy_from_slice(&16u32.to_le_bytes());
+        let mut cur_bad_off = std::io::Cursor::new(&bad_small_off);
+        assert!(!is_llvm_bitcode_reader(&mut cur_bad_off, 0, bad_small_off.len() as u64).unwrap());
+
+        // Wrapper whose inner magic is not LLVM bitcode
+        let mut bad_inner = wrapper_20[7..].to_vec();
+        bad_inner[20..24].copy_from_slice(b"NOPE");
+        let mut cur_bad_inner = std::io::Cursor::new(&bad_inner);
+        assert!(!is_llvm_bitcode_reader(&mut cur_bad_inner, 0, bad_inner.len() as u64).unwrap());
+
+        // Invalid wrapper offset > len (offset + 4 > len)
+        let mut cur_max_off = wrapper_20[7..].to_vec();
+        cur_max_off[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut cur_max = std::io::Cursor::new(&cur_max_off);
+        assert!(!is_llvm_bitcode_reader(&mut cur_max, 0, cur_max_off.len() as u64).unwrap());
+
+        // Overflowing start_offset + offset
+        let mut cur_overflow = std::io::Cursor::new(&wrapper_20[7..]);
+        assert!(!is_llvm_bitcode_reader(&mut cur_overflow, 0, 20).unwrap());
+
+        struct ShiftedReader<'a> {
+            base: u64,
+            pos: usize,
+            data: &'a [u8],
+        }
+        impl std::io::Read for ShiftedReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let avail = self.data.get(self.pos..).unwrap_or(&[]);
+                let n = buf.len().min(avail.len());
+                buf[..n].copy_from_slice(&avail[..n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+        impl std::io::Seek for ShiftedReader<'_> {
+            fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+                let std::io::SeekFrom::Start(abs) = pos else {
+                    return Err(std::io::Error::other("unsupported seek"));
+                };
+                let rel = abs
+                    .checked_sub(self.base)
+                    .ok_or_else(|| std::io::Error::other("before base"))?;
+                self.pos = usize::try_from(rel).unwrap_or(usize::MAX);
+                Ok(abs)
+            }
+        }
+        let mut shifted_data = wrapper_20[7..].to_vec();
+        shifted_data[8..12].copy_from_slice(&30u32.to_le_bytes());
+        let base = u64::MAX - 24;
+        let mut shifted = ShiftedReader {
+            base,
+            pos: 0,
+            data: &shifted_data,
+        };
+        assert!(!is_llvm_bitcode_reader(&mut shifted, base, 34).unwrap());
+
+        // 3. validate_bitcode_cgu_id
+        assert!(validate_bitcode_cgu_id("my_crate.cgu-0.rcgu"));
+        assert!(validate_bitcode_cgu_id(&"a".repeat(crate::guest_proto::MAX_BITCODE_CGU_ID_BYTES)));
+        assert!(!validate_bitcode_cgu_id(""));
+        assert!(!validate_bitcode_cgu_id("."));
+        assert!(!validate_bitcode_cgu_id(".."));
+        assert!(!validate_bitcode_cgu_id("a/b"));
+        assert!(!validate_bitcode_cgu_id("a\\b"));
+        assert!(!validate_bitcode_cgu_id("a\0b"));
+        assert!(!validate_bitcode_cgu_id("a\nb"));
+        assert!(!validate_bitcode_cgu_id(
+            &"a".repeat(crate::guest_proto::MAX_BITCODE_CGU_ID_BYTES + 1)
+        ));
     }
 }

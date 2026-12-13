@@ -34,6 +34,14 @@ pub const GUEST_CANCEL_GRACE: Duration = Duration::from_secs(5);
 pub const GUEST_PROTOCOL_VERSION: u32 = 1;
 pub const GUEST_SCRATCH_BLOCK_DEVICE: &str = "/dev/vdb";
 pub const MAX_PENDING_CHUNK_STREAMS: usize = 64;
+/// Maximum in-memory buffer for a single chunked bitcode `.bc`/`.o` payload before spilling to temp file.
+pub const MAX_BITCODE_IN_MEMORY_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
+/// Maximum `cgu_id` string length in bytes.
+pub const MAX_BITCODE_CGU_ID_BYTES: usize = 256;
+/// Maximum total `RustcSlotBoostRequest` messages allowed per `RunRustcJob`.
+pub const MAX_SLOT_BOOST_REQUESTS_PER_JOB: usize = 64;
+/// Maximum cumulative raw bytes across all `RustcBitcodeCguEmit` payloads for one `RunRustcJob`.
+pub const MAX_BITCODE_EMITS_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
 
 /// Returns `/run/shardc-tc/tc{slot}` for valid slots `0..4`.
 pub fn guest_toolchain_mount_path(slot: u8) -> anyhow::Result<PathBuf> {
@@ -226,7 +234,10 @@ pub struct BlobKeySpec {
 pub struct DataRequest {
     #[prost(uint64, tag = "1")]
     pub stream_id: u64,
-    #[prost(oneof = "data_request::Payload", tags = "2, 3, 4, 5, 6, 7, 8")]
+    #[prost(
+        oneof = "data_request::Payload",
+        tags = "2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14"
+    )]
     pub payload: Option<data_request::Payload>,
 }
 
@@ -248,6 +259,18 @@ pub mod data_request {
         RunClangInputChunk(super::RunClangInputChunk),
         #[prost(message, tag = "8")]
         CancelStream(super::CancelStreamRequest),
+        #[prost(message, tag = "9")]
+        RustcSlotBoostGrant(super::RustcSlotBoostGrant),
+        #[prost(message, tag = "10")]
+        RustcBitcodeCguResultHeader(super::RustcBitcodeCguResultHeader),
+        #[prost(message, tag = "11")]
+        RustcBitcodeCguResultChunk(super::RustcBitcodeCguResultChunk),
+        #[prost(message, tag = "12")]
+        RustcBitcodeResultsClosed(super::RustcBitcodeResultsClosed),
+        #[prost(message, tag = "13")]
+        RunBitcodeCguJob(super::RunBitcodeCguJobRequest),
+        #[prost(message, tag = "14")]
+        RunBitcodeCguInputChunk(super::RunBitcodeCguInputChunk),
     }
 }
 
@@ -303,6 +326,12 @@ pub struct RunRustcJobRequest {
     pub parallel_frontend_threads: u32,
     #[prost(uint32, tag = "14")]
     pub cpu_slots: u32,
+    #[prost(bool, tag = "15")]
+    pub enable_pipelining: bool,
+    #[prost(bool, tag = "16")]
+    pub enable_slot_control: bool,
+    #[prost(message, optional, tag = "17")]
+    pub bitcode_shard_spec: Option<crate::proto::BitcodeShardSpec>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -339,7 +368,10 @@ pub struct CancelStreamRequest {
 pub struct DataResponse {
     #[prost(uint64, tag = "1")]
     pub stream_id: u64,
-    #[prost(oneof = "data_response::Payload", tags = "2, 3, 4, 5, 6, 7, 8, 9, 10")]
+    #[prost(
+        oneof = "data_response::Payload",
+        tags = "2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18"
+    )]
     pub payload: Option<data_response::Payload>,
 }
 
@@ -365,6 +397,22 @@ pub mod data_response {
         ClangJobDone(super::ClangJobDone),
         #[prost(message, tag = "10")]
         StreamError(super::StreamError),
+        #[prost(message, tag = "11")]
+        RustcSlotRelease(super::RustcSlotRelease),
+        #[prost(message, tag = "12")]
+        RustcSlotBoostRequest(super::RustcSlotBoostRequest),
+        #[prost(message, tag = "13")]
+        RustcPipelinedMetadataHeader(super::RustcPipelinedMetadataHeader),
+        #[prost(message, tag = "14")]
+        RustcPipelinedMetadataChunk(super::RustcPipelinedMetadataChunk),
+        #[prost(message, tag = "15")]
+        RustcBitcodeCguEmitHeader(super::RustcBitcodeCguEmitHeader),
+        #[prost(message, tag = "16")]
+        RustcBitcodeCguEmitChunk(super::RustcBitcodeCguEmitChunk),
+        #[prost(message, tag = "17")]
+        BitcodeCguObjectChunk(super::BitcodeCguObjectChunk),
+        #[prost(message, tag = "18")]
+        BitcodeCguJobDone(super::BitcodeCguJobDone),
     }
 }
 
@@ -458,6 +506,158 @@ pub struct ClangJobDone {
 pub struct StreamError {
     #[prost(string, tag = "1")]
     pub message: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RustcSlotRelease {
+    #[prost(uint32, tag = "1")]
+    pub released_slots: u32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RustcSlotBoostRequest {
+    #[prost(uint32, tag = "1")]
+    pub desired_extra_slots: u32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RustcSlotBoostGrant {
+    #[prost(uint32, tag = "1")]
+    pub granted_extra_slots: u32,
+}
+
+/// Guest -> Host live pipelined `.rmeta` artifact header.
+/// Always followed by `RustcPipelinedMetadataChunk*` obeying the universal 0-byte/chunking rule
+/// for `total_size_bytes` (raw uncompressed `.rmeta` bytes; host NEVER decompresses untrusted zstd).
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RustcPipelinedMetadataHeader {
+    #[prost(string, tag = "1")]
+    pub rel_path: String,
+    #[prost(string, tag = "2")]
+    pub digest: String,
+    #[prost(uint64, tag = "3")]
+    pub total_size_bytes: u64,
+    #[prost(bytes = "vec", tag = "4")]
+    pub json_artifact_line: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RustcPipelinedMetadataChunk {
+    #[prost(bytes = "vec", tag = "1")]
+    pub data: Vec<u8>,
+    #[prost(bool, tag = "2")]
+    pub is_last: bool,
+}
+
+/// Guest -> Host bitcode `.rcgu.bc` emit header.
+/// Always followed by `RustcBitcodeCguEmitChunk*` obeying the universal chunking rule
+/// for `bc_raw_size` (`> 0` raw uncompressed `.bc` bytes; host compresses inline zstd itself
+/// if `<= BITCODE_INLINE_MAX_RAW_BYTES`, never decompressing untrusted guest zstd).
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RustcBitcodeCguEmitHeader {
+    #[prost(string, tag = "1")]
+    pub cgu_id: String,
+    #[prost(string, tag = "2")]
+    pub bc_digest: String,
+    #[prost(uint64, tag = "3")]
+    pub bc_raw_size: u64,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RustcBitcodeCguEmitChunk {
+    #[prost(bytes = "vec", tag = "1")]
+    pub data: Vec<u8>,
+    #[prost(bool, tag = "2")]
+    pub is_last: bool,
+}
+
+/// Host -> Guest compiled `.o` delivery (or `compile_locally = true` fallback) for a bitcode CGU.
+/// When `compile_locally == true`: `obj_raw_size` MUST be 0 and ZERO chunks follow.
+/// When `compile_locally == false`: `obj_raw_size > 0` raw `.o` bytes follow as
+/// `RustcBitcodeCguResultChunk*` obeying the universal chunking rule.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RustcBitcodeCguResultHeader {
+    #[prost(string, tag = "1")]
+    pub cgu_id: String,
+    #[prost(bool, tag = "2")]
+    pub compile_locally: bool,
+    #[prost(string, tag = "3")]
+    pub obj_digest: String,
+    #[prost(uint64, tag = "4")]
+    pub obj_raw_size: u64,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RustcBitcodeCguResultChunk {
+    #[prost(bytes = "vec", tag = "1")]
+    pub data: Vec<u8>,
+    #[prost(bool, tag = "2")]
+    pub is_last: bool,
+}
+
+/// Host -> Guest signal that no further `RustcBitcodeCguResult*` frames will arrive for this
+/// `RunRustcJob` (e.g., coordinator channel closed), causing the guest to drop `result_tx` so
+/// `LocalProcessExecutor` triggers local fallback cleanly instead of hanging.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RustcBitcodeResultsClosed {}
+
+/// Host -> Guest standalone `BitcodeCguTask` request.
+/// Followed by `RunBitcodeCguInputChunk*` obeying the universal chunking rule for `bc_raw_size > 0`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RunBitcodeCguJobRequest {
+    #[prost(string, tag = "1")]
+    pub task_id: String,
+    #[prost(string, tag = "2")]
+    pub parent_job_id: String,
+    #[prost(string, tag = "3")]
+    pub cgu_id: String,
+    #[prost(uint32, tag = "4")]
+    pub toolchain_slot: u32,
+    #[prost(string, tag = "5")]
+    pub toolchain_dir_override: String,
+    #[prost(string, tag = "6")]
+    pub target_triple: String,
+    #[prost(message, optional, tag = "7")]
+    pub codegen_spec: Option<crate::proto::BitcodeCodeGenSpecProto>,
+    #[prost(string, tag = "8")]
+    pub bc_digest: String,
+    #[prost(uint64, tag = "9")]
+    pub bc_raw_size: u64,
+    #[prost(uint64, tag = "10")]
+    pub timeout_ms: u64,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RunBitcodeCguInputChunk {
+    #[prost(bytes = "vec", tag = "1")]
+    pub data: Vec<u8>,
+    #[prost(bool, tag = "2")]
+    pub is_last: bool,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct BitcodeCguObjectChunk {
+    #[prost(bytes = "vec", tag = "1")]
+    pub data: Vec<u8>,
+    #[prost(bool, tag = "2")]
+    pub is_last: bool,
+}
+
+/// Guest -> Host terminal response for `RunBitcodeCguJob`.
+/// ALL pre-exec, exec, timeout, and cancel failures MUST return `BitcodeCguJobDone { ok: false, error, .. }`
+/// (NEVER `StreamError`), matching `ClangJobDone` in the Data-Port Error-Frame Table.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct BitcodeCguJobDone {
+    #[prost(bool, tag = "1")]
+    pub ok: bool,
+    #[prost(string, tag = "2")]
+    pub error: String,
+    #[prost(string, tag = "3")]
+    pub obj_digest: String,
+    #[prost(uint64, tag = "4")]
+    pub obj_raw_size: u64,
+    #[prost(uint64, tag = "5")]
+    pub duration_ms: u64,
 }
 
 // --- Framing & Handshake ---
@@ -1407,5 +1607,206 @@ mod tests {
         assert!(guest_toolchain_mount_path(255).is_err());
         assert!(guest_toolchain_block_device(4).is_err());
         assert!(guest_toolchain_block_device(255).is_err());
+    }
+
+    #[tokio::test]
+    async fn b3b_streaming_and_bitcode_frames_roundtrip() {
+        let cg_proto = crate::proto::BitcodeCodeGenSpecProto {
+            opt_level: "2".to_string(),
+            target_cpu: "generic".to_string(),
+            target_features: "+aes".to_string(),
+            reloc_model: 2,
+            code_model: 3,
+            embed_bitcode: true,
+        };
+        let requests = vec![
+            DataRequest {
+                stream_id: 1,
+                payload: Some(data_request::Payload::RunRustcJob(RunRustcJobRequest {
+                    job_id: "job-b3b".to_string(),
+                    toolchain_slot: 1,
+                    toolchain_dir_override: String::new(),
+                    driver: GuestRustDriver::Rustc as i32,
+                    normalized_args: vec!["--crate-type".to_string(), "rlib".to_string()],
+                    normalized_env: Vec::new(),
+                    input_manifest: Vec::new(),
+                    timeout_ms: 10_000,
+                    link_mode: crate::proto::LinkMode::None as i32,
+                    target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                    host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                    rustc_release: "1.85.0".to_string(),
+                    parallel_frontend_threads: 4,
+                    cpu_slots: 4,
+                    enable_pipelining: true,
+                    enable_slot_control: true,
+                    bitcode_shard_spec: Some(crate::proto::BitcodeShardSpec {
+                        parent_job_id: "job-b3b".to_string(),
+                        codegen_spec: Some(cg_proto.clone()),
+                        explicit_codegen_units: 16,
+                    }),
+                })),
+            },
+            DataRequest {
+                stream_id: 2,
+                payload: Some(data_request::Payload::RustcSlotBoostGrant(
+                    RustcSlotBoostGrant {
+                        granted_extra_slots: 3,
+                    },
+                )),
+            },
+            DataRequest {
+                stream_id: 3,
+                payload: Some(data_request::Payload::RustcBitcodeCguResultHeader(
+                    RustcBitcodeCguResultHeader {
+                        cgu_id: "cgu0.rcgu".to_string(),
+                        compile_locally: false,
+                        obj_digest: "b".repeat(64),
+                        obj_raw_size: 4096,
+                    },
+                )),
+            },
+            DataRequest {
+                stream_id: 4,
+                payload: Some(data_request::Payload::RustcBitcodeCguResultChunk(
+                    RustcBitcodeCguResultChunk {
+                        data: vec![0x7f, b'E', b'L', b'F'],
+                        is_last: true,
+                    },
+                )),
+            },
+            DataRequest {
+                stream_id: 5,
+                payload: Some(data_request::Payload::RustcBitcodeResultsClosed(
+                    RustcBitcodeResultsClosed {},
+                )),
+            },
+            DataRequest {
+                stream_id: 6,
+                payload: Some(data_request::Payload::RunBitcodeCguJob(
+                    RunBitcodeCguJobRequest {
+                        task_id: "task-1".to_string(),
+                        parent_job_id: "job-b3b".to_string(),
+                        cgu_id: "cgu0.rcgu".to_string(),
+                        toolchain_slot: 2,
+                        toolchain_dir_override: "/opt/tc".to_string(),
+                        target_triple: "aarch64-apple-darwin".to_string(),
+                        codegen_spec: Some(cg_proto),
+                        bc_digest: "c".repeat(64),
+                        bc_raw_size: 8192,
+                        timeout_ms: 30_000,
+                    },
+                )),
+            },
+            DataRequest {
+                stream_id: 7,
+                payload: Some(data_request::Payload::RunBitcodeCguInputChunk(
+                    RunBitcodeCguInputChunk {
+                        data: vec![0x42, 0x43, 0xc0, 0xde],
+                        is_last: true,
+                    },
+                )),
+            },
+        ];
+
+        let responses = vec![
+            DataResponse {
+                stream_id: 1,
+                payload: Some(data_response::Payload::RustcSlotRelease(
+                    RustcSlotRelease { released_slots: 2 },
+                )),
+            },
+            DataResponse {
+                stream_id: 2,
+                payload: Some(data_response::Payload::RustcSlotBoostRequest(
+                    RustcSlotBoostRequest {
+                        desired_extra_slots: 4,
+                    },
+                )),
+            },
+            DataResponse {
+                stream_id: 3,
+                payload: Some(data_response::Payload::RustcPipelinedMetadataHeader(
+                    RustcPipelinedMetadataHeader {
+                        rel_path: "target/debug/deps/libfoo.rmeta".to_string(),
+                        digest: "d".repeat(64),
+                        total_size_bytes: 1024,
+                        json_artifact_line: br#"{"$message_type":"artifact"}"#.to_vec(),
+                    },
+                )),
+            },
+            DataResponse {
+                stream_id: 4,
+                payload: Some(data_response::Payload::RustcPipelinedMetadataChunk(
+                    RustcPipelinedMetadataChunk {
+                        data: vec![1, 2, 3, 4],
+                        is_last: true,
+                    },
+                )),
+            },
+            DataResponse {
+                stream_id: 5,
+                payload: Some(data_response::Payload::RustcBitcodeCguEmitHeader(
+                    RustcBitcodeCguEmitHeader {
+                        cgu_id: "cgu0.rcgu".to_string(),
+                        bc_digest: "e".repeat(64),
+                        bc_raw_size: 2048,
+                    },
+                )),
+            },
+            DataResponse {
+                stream_id: 6,
+                payload: Some(data_response::Payload::RustcBitcodeCguEmitChunk(
+                    RustcBitcodeCguEmitChunk {
+                        data: vec![0x42, 0x43, 0xc0, 0xde],
+                        is_last: true,
+                    },
+                )),
+            },
+            DataResponse {
+                stream_id: 7,
+                payload: Some(data_response::Payload::BitcodeCguObjectChunk(
+                    BitcodeCguObjectChunk {
+                        data: vec![0xcf, 0xfa, 0xed, 0xfe],
+                        is_last: true,
+                    },
+                )),
+            },
+            DataResponse {
+                stream_id: 8,
+                payload: Some(data_response::Payload::BitcodeCguJobDone(
+                    BitcodeCguJobDone {
+                        ok: true,
+                        error: String::new(),
+                        obj_digest: "f".repeat(64),
+                        obj_raw_size: 512,
+                        duration_ms: 42,
+                    },
+                )),
+            },
+        ];
+
+        let (mut writer, mut reader) = tokio::io::duplex(256 * 1024);
+        for req in &requests {
+            write_frame(&mut writer, req).await.unwrap();
+        }
+        for resp in &responses {
+            write_frame(&mut writer, resp).await.unwrap();
+        }
+        drop(writer);
+
+        for expected in &requests {
+            let decoded: DataRequest = read_frame(&mut reader).await.unwrap().unwrap();
+            assert_eq!(&decoded, expected);
+        }
+        for expected in &responses {
+            let decoded: DataResponse = read_frame(&mut reader).await.unwrap().unwrap();
+            assert_eq!(&decoded, expected);
+        }
+        assert!(
+            read_frame::<_, DataResponse>(&mut reader)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }

@@ -12,7 +12,7 @@ use crate::coordinator::validate::{
     MAX_REMOTE_C_OBJECT_BYTES, MAX_REMOTE_C_PREPROCESSED_BYTES, validate_execute_c_request,
 };
 use crate::guest_proto::{
-    ClangJobDone, ClangObjectChunk, DEFAULT_GUEST_BLOB_CHUNK_BYTES,
+    BitcodeCguJobDone, ClangJobDone, ClangObjectChunk, DEFAULT_GUEST_BLOB_CHUNK_BYTES,
     DEFAULT_GUEST_SCRATCH_CAS_MAX_BYTES, DataRequest, DataResponse, GUEST_SCRATCH_MOUNT_DIR,
     GUEST_TOOLCHAIN_MOUNT_BASE, GUEST_TOOLCHAIN_SLOT_COUNT, GuestListenAddr, GuestListener,
     GuestRustDriver, MAX_GUEST_ERROR_REASON_BYTES, MAX_PENDING_CHUNK_STREAMS,
@@ -1712,6 +1712,25 @@ async fn handle_data_connection(
                 } else {
                     pending_stage_blobs.remove(&target);
                 }
+            }
+            data_request::Payload::RustcSlotBoostGrant(_)
+            | data_request::Payload::RustcBitcodeCguResultHeader(_)
+            | data_request::Payload::RustcBitcodeCguResultChunk(_)
+            | data_request::Payload::RustcBitcodeResultsClosed(_) => {}
+            data_request::Payload::RunBitcodeCguJob(_)
+            | data_request::Payload::RunBitcodeCguInputChunk(_) => {
+                let _ = send_resp(
+                    &resp_tx,
+                    stream_id,
+                    data_response::Payload::BitcodeCguJobDone(BitcodeCguJobDone {
+                        ok: false,
+                        error: "not implemented yet".to_string(),
+                        obj_digest: String::new(),
+                        obj_raw_size: 0,
+                        duration_ms: 0,
+                    }),
+                )
+                .await;
             }
         }
     }

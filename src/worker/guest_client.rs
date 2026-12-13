@@ -1407,6 +1407,9 @@ mod tests {
             rustc_release: "1.85.0".to_string(),
             parallel_frontend_threads: 1,
             cpu_slots: 1,
+            enable_pipelining: false,
+            enable_slot_control: false,
+            bitcode_shard_spec: None,
         };
         let verify_spec = HostRustcVerifySpec {
             link_mode: LinkMode::None,
@@ -1549,6 +1552,9 @@ mod tests {
             rustc_release: "1.85.0".to_string(),
             parallel_frontend_threads: 1,
             cpu_slots: 1,
+            enable_pipelining: false,
+            enable_slot_control: false,
+            bitcode_shard_spec: None,
         };
         let outcome = data_client
             .run_rustc_job(
