@@ -1881,11 +1881,214 @@ async fn probe_macos_tools_check() -> DoctorCheck {
     evaluate_macos_tools_status(tapi_ok, codesign_ok, clang_path.as_deref())
 }
 
-/// Runs diagnostic checks and returns exit code `0` (zero `Fail`) or `1` (any `Fail`).
-pub async fn run_doctor(
+#[derive(Debug, Clone)]
+pub struct AgentEnvFacts {
+    pub config_present: bool,
+    pub client_disabled: bool,
+    pub cargo_shim_disabled_in_config: bool,
+    pub shim_symlink_exists: bool,
+    pub first_cargo_matches_self: bool,
+    pub first_cargo_path: Option<String>,
+    pub shim_dir_path: Option<String>,
+    pub raw_rustc_wrapper_vars: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentEnvAssessment {
+    pub cargo_shim_active: bool,
+    pub cargo_shim_detail: String,
+    pub rustc_wrapper_warning: Option<String>,
+    pub checks: Vec<DoctorCheck>,
+}
+
+/// Pure evaluator (zero filesystem/env I/O) for unit testing and reuse by both
+/// `shardc_status` and `shardc_doctor`.
+pub fn evaluate_agent_env(facts: &AgentEnvFacts) -> AgentEnvAssessment {
+    let cargo_shim_active = facts.first_cargo_matches_self
+        && facts.config_present
+        && !facts.client_disabled
+        && !facts.cargo_shim_disabled_in_config;
+
+    let cargo_shim_check = if cargo_shim_active {
+        DoctorCheck {
+            name: "cargo_shim".to_string(),
+            status: CheckStatus::Pass,
+            detail: format!(
+                "cargo PATH shim is active ({})",
+                facts.first_cargo_path.as_deref().unwrap_or("cargo")
+            ),
+        }
+    } else if facts.first_cargo_matches_self && !facts.config_present {
+        DoctorCheck {
+            name: "cargo_shim".to_string(),
+            status: CheckStatus::Warn,
+            detail: "cargo shim is on PATH but inactive (passthrough) until you run shardc login or create config.toml".to_string(),
+        }
+    } else if facts.first_cargo_matches_self
+        && (facts.client_disabled || facts.cargo_shim_disabled_in_config)
+    {
+        DoctorCheck {
+            name: "cargo_shim".to_string(),
+            status: CheckStatus::Warn,
+            detail: "cargo shim is on PATH but disabled in config (client.disable or cargo_shim = false)".to_string(),
+        }
+    } else if facts.shim_symlink_exists && !facts.first_cargo_matches_self {
+        DoctorCheck {
+            name: "cargo_shim".to_string(),
+            status: CheckStatus::Warn,
+            detail: format!(
+                "cargo shim exists at {} but another cargo ({}) precedes it on PATH; run shardc enable or use shardc cargo ...",
+                facts.shim_dir_path.as_deref().unwrap_or("~/.shardc/shims"),
+                facts.first_cargo_path.as_deref().unwrap_or("unknown")
+            ),
+        }
+    } else {
+        DoctorCheck {
+            name: "cargo_shim".to_string(),
+            status: CheckStatus::Warn,
+            detail: "cargo PATH shim is not installed; invoke shardc cargo ... explicitly or run shardc enable".to_string(),
+        }
+    };
+
+    let (rustc_wrapper_warning, rustc_wrapper_check) = if !facts.raw_rustc_wrapper_vars.is_empty()
+    {
+        let vars = facts
+            .raw_rustc_wrapper_vars
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let warning = format!(
+            "detected raw wrapper env var(s) pointing to shardc ({vars}); setting RUSTC_WRAPPER, RUSTC_WORKSPACE_WRAPPER, CARGO_BUILD_RUSTC_WRAPPER, or CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER directly bypasses shardc cargo -j scaling, BwoB, C/C++ caching, and rustdoc hydration"
+        );
+        (
+            Some(warning.clone()),
+            DoctorCheck {
+                name: "rustc_wrapper".to_string(),
+                status: CheckStatus::Warn,
+                detail: warning,
+            },
+        )
+    } else {
+        (
+            None,
+            DoctorCheck {
+                name: "rustc_wrapper".to_string(),
+                status: CheckStatus::Pass,
+                detail: "no raw RUSTC_WRAPPER env var pointing to shardc".to_string(),
+            },
+        )
+    };
+
+    AgentEnvAssessment {
+        cargo_shim_active,
+        cargo_shim_detail: cargo_shim_check.detail.clone(),
+        rustc_wrapper_warning,
+        checks: vec![cargo_shim_check, rustc_wrapper_check],
+    }
+}
+
+pub(crate) fn inspect_agent_env(
+    loaded_config: Option<&Config>,
+    config_present: bool,
+) -> AgentEnvAssessment {
+    const WRAPPER_ENV_VARS: [&str; 4] = [
+        "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER",
+        "CARGO_BUILD_RUSTC_WRAPPER",
+        "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+    ];
+
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let current_exe = std::env::current_exe().ok();
+    let current_exe_canon = current_exe
+        .as_ref()
+        .and_then(|p| std::fs::canonicalize(p).ok());
+
+    let shim_dir = Config::resolved_shim_dir_with_env(&|k| std::env::var(k).ok()).map(|dir| {
+        if dir.is_relative() {
+            crate::client::classify::lexical_normalize(&cwd.join(&dir))
+        } else {
+            crate::client::classify::lexical_normalize(&dir)
+        }
+    });
+    let shim_symlink_exists = shim_dir
+        .as_ref()
+        .is_some_and(|dir| is_executable_file(&dir.join("cargo")));
+    let shim_dir_path = shim_dir.as_ref().map(|p| p.display().to_string());
+
+    let first_cargo = first_executable_cargo_on_path(&cwd, std::env::var_os("PATH").as_deref());
+    let first_cargo_matches_self = first_cargo
+        .as_ref()
+        .and_then(|p| std::fs::canonicalize(p).ok())
+        .zip(current_exe_canon.as_ref())
+        .is_some_and(|(a, b)| &a == b);
+    let first_cargo_path = first_cargo.as_ref().map(|p| p.display().to_string());
+
+    let client_disabled = loaded_config.map(|c| c.client.disable).unwrap_or_else(|| {
+        std::env::var("SHARDC_DISABLE")
+            .ok()
+            .and_then(|v| crate::config::parse_env_bool("SHARDC_DISABLE", v.trim()).ok())
+            .unwrap_or(false)
+    });
+    let cargo_shim_disabled_in_config = loaded_config
+        .map(|c| c.client.cargo_shim == Some(false))
+        .unwrap_or_else(|| {
+            std::env::var("SHARDC_CARGO_SHIM")
+                .ok()
+                .and_then(|v| {
+                    let t = v.trim();
+                    if t.is_empty() {
+                        None
+                    } else {
+                        crate::config::parse_env_bool("SHARDC_CARGO_SHIM", t).ok()
+                    }
+                })
+                == Some(false)
+        });
+
+    let mut raw_rustc_wrapper_vars = Vec::new();
+    for key in WRAPPER_ENV_VARS {
+        if let Ok(raw) = std::env::var(key) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let p = Path::new(trimmed);
+            let name_matches = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == "shardc" || n == "shardc.exe");
+            let canon_matches = current_exe_canon.as_ref().is_some_and(|exe| {
+                let resolved = if p.is_relative() {
+                    cwd.join(p)
+                } else {
+                    p.to_path_buf()
+                };
+                std::fs::canonicalize(&resolved).ok().as_ref() == Some(exe)
+            });
+            if name_matches || canon_matches {
+                raw_rustc_wrapper_vars.push((key.to_string(), trimmed.to_string()));
+            }
+        }
+    }
+
+    evaluate_agent_env(&AgentEnvFacts {
+        config_present,
+        client_disabled,
+        cargo_shim_disabled_in_config,
+        shim_symlink_exists,
+        first_cargo_matches_self,
+        first_cargo_path,
+        shim_dir_path,
+        raw_rustc_wrapper_vars,
+    })
+}
+
+async fn collect_doctor_report_inner(
     cli_config_path: Option<&Path>,
-    opts: DoctorOptions,
-) -> anyhow::Result<i32> {
+    opts: &DoctorOptions,
+) -> (DoctorResultJson, Option<Config>, bool) {
     let mut checks: Vec<DoctorCheck> = Vec::with_capacity(8);
 
     // 1. config
@@ -1896,6 +2099,7 @@ pub async fn run_doctor(
     let default_config_path = Config::default_config_path();
     let explicit_config = cli_config_path.is_some() || env_config_path.is_some();
     let default_exists = default_config_path.as_ref().is_some_and(|p| p.exists());
+    let has_coordinator_env = std::env::var_os("SHARDC_COORDINATOR").is_some_and(|v| !v.is_empty());
     let display_config_path = cli_config_path
         .map(PathBuf::from)
         .or(env_config_path)
@@ -1911,14 +2115,14 @@ pub async fn run_doctor(
             None
         }
         Ok(mut cfg) => {
-            if let Some(url) = opts.coordinator_override {
-                cfg.client.coordinator_url = url;
+            if let Some(ref url) = opts.coordinator_override {
+                cfg.client.coordinator_url = url.clone();
             }
-            if let Some(ca) = opts.tls_ca_cert_override {
-                cfg.client.tls_ca_cert = Some(ca);
+            if let Some(ref ca) = opts.tls_ca_cert_override {
+                cfg.client.tls_ca_cert = Some(ca.clone());
             }
-            if let Some(tf) = opts.auth_token_file_override {
-                cfg.client.auth_token_file = Some(tf);
+            if let Some(ref tf) = opts.auth_token_file_override {
+                cfg.client.auth_token_file = Some(tf.clone());
                 cfg.client.auth_token_env = None;
             }
             if explicit_config || default_exists {
@@ -2421,14 +2625,47 @@ pub async fn run_doctor(
     }
 
     let ok = checks.iter().all(|c| c.status != CheckStatus::Fail);
+    let config_present = loaded_cfg.is_some()
+        && (explicit_config
+            || default_exists
+            || opts.coordinator_override.is_some()
+            || has_coordinator_env);
+    (DoctorResultJson { ok, checks }, loaded_cfg, config_present)
+}
+
+/// Collects the standard `shardc doctor` diagnostic report without printing.
+pub async fn collect_doctor_report(
+    cli_config_path: Option<&Path>,
+    opts: &DoctorOptions,
+) -> DoctorResultJson {
+    collect_doctor_report_inner(cli_config_path, opts).await.0
+}
+
+/// Collects `shardc doctor` checks plus agent environment checks (`cargo_shim`, `rustc_wrapper`).
+pub async fn collect_doctor_report_with_agent_env(
+    cli_config_path: Option<&Path>,
+    opts: &DoctorOptions,
+) -> DoctorResultJson {
+    let (mut report, loaded_cfg, config_present) =
+        collect_doctor_report_inner(cli_config_path, opts).await;
+    let agent_env = inspect_agent_env(loaded_cfg.as_ref(), config_present);
+    report.checks.extend(agent_env.checks);
+    report.ok = report.checks.iter().all(|c| c.status != CheckStatus::Fail);
+    report
+}
+
+/// Runs diagnostic checks and returns exit code `0` (zero `Fail`) or `1` (any `Fail`).
+pub async fn run_doctor(
+    cli_config_path: Option<&Path>,
+    opts: DoctorOptions,
+) -> anyhow::Result<i32> {
+    let report = collect_doctor_report(cli_config_path, &opts).await;
+    let ok = report.ok;
 
     if opts.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&DoctorResultJson { ok, checks })?
-        );
+        println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        for c in &checks {
+        for c in &report.checks {
             let tag = match c.status {
                 CheckStatus::Pass => "PASS",
                 CheckStatus::Warn => "WARN",
@@ -3144,5 +3381,91 @@ k = 1";
             "detail: {}",
             check_unknown_commit.detail
         );
+    }
+
+    #[test]
+    fn evaluate_agent_env_detects_passthrough_precedence_and_raw_rustc_wrapper() {
+        let base = AgentEnvFacts {
+            config_present: true,
+            client_disabled: false,
+            cargo_shim_disabled_in_config: false,
+            shim_symlink_exists: true,
+            first_cargo_matches_self: true,
+            first_cargo_path: Some("/home/user/.shardc/shims/cargo".to_string()),
+            shim_dir_path: Some("/home/user/.shardc/shims".to_string()),
+            raw_rustc_wrapper_vars: Vec::new(),
+        };
+
+        // 1. Active shim, no raw RUSTC_WRAPPER -> both Pass
+        let active = evaluate_agent_env(&base);
+        assert!(active.cargo_shim_active);
+        assert_eq!(active.rustc_wrapper_warning, None);
+        assert_eq!(active.checks[0].name, "cargo_shim");
+        assert_eq!(active.checks[0].status, CheckStatus::Pass);
+        assert_eq!(active.checks[1].name, "rustc_wrapper");
+        assert_eq!(active.checks[1].status, CheckStatus::Pass);
+
+        // 2. Unconfigured passthrough -> Warn
+        let passthrough = evaluate_agent_env(&AgentEnvFacts {
+            config_present: false,
+            ..base.clone()
+        });
+        assert!(!passthrough.cargo_shim_active);
+        assert_eq!(passthrough.checks[0].status, CheckStatus::Warn);
+        assert!(passthrough.checks[0].detail.contains("passthrough"));
+
+        // 3. Disabled in config -> Warn
+        let disabled = evaluate_agent_env(&AgentEnvFacts {
+            cargo_shim_disabled_in_config: true,
+            ..base.clone()
+        });
+        assert!(!disabled.cargo_shim_active);
+        assert_eq!(disabled.checks[0].status, CheckStatus::Warn);
+        assert!(disabled.checks[0].detail.contains("disabled in config"));
+
+        let client_disabled = evaluate_agent_env(&AgentEnvFacts {
+            client_disabled: true,
+            ..base.clone()
+        });
+        assert!(!client_disabled.cargo_shim_active);
+        assert_eq!(client_disabled.checks[0].status, CheckStatus::Warn);
+
+        // 4. Shadowed PATH -> Warn
+        let shadowed = evaluate_agent_env(&AgentEnvFacts {
+            first_cargo_matches_self: false,
+            first_cargo_path: Some("/usr/local/cargo/bin/cargo".to_string()),
+            ..base.clone()
+        });
+        assert!(!shadowed.cargo_shim_active);
+        assert_eq!(shadowed.checks[0].status, CheckStatus::Warn);
+        assert!(shadowed.checks[0].detail.contains("precedes it on PATH"));
+
+        // 5. No shim installed -> Warn
+        let missing = evaluate_agent_env(&AgentEnvFacts {
+            shim_symlink_exists: false,
+            first_cargo_matches_self: false,
+            first_cargo_path: Some("/usr/bin/cargo".to_string()),
+            ..base.clone()
+        });
+        assert!(!missing.cargo_shim_active);
+        assert_eq!(missing.checks[0].status, CheckStatus::Warn);
+        assert!(missing.checks[0].detail.contains("not installed"));
+
+        // 6. Raw RUSTC_WRAPPER / CARGO_BUILD_RUSTC_WRAPPER -> Warn
+        let with_wrapper = evaluate_agent_env(&AgentEnvFacts {
+            raw_rustc_wrapper_vars: vec![
+                ("RUSTC_WRAPPER".to_string(), "shardc".to_string()),
+                (
+                    "CARGO_BUILD_RUSTC_WRAPPER".to_string(),
+                    "/usr/local/bin/shardc".to_string(),
+                ),
+            ],
+            ..base
+        });
+        assert!(with_wrapper.rustc_wrapper_warning.is_some());
+        assert_eq!(with_wrapper.checks[1].status, CheckStatus::Warn);
+        let warn_msg = with_wrapper.rustc_wrapper_warning.as_deref().unwrap();
+        assert!(warn_msg.contains("RUSTC_WRAPPER=shardc"));
+        assert!(warn_msg.contains("CARGO_BUILD_RUSTC_WRAPPER=/usr/local/bin/shardc"));
     }
 }
