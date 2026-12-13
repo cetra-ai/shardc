@@ -673,9 +673,11 @@ async fn e2e_drain_worker_completes_inflight_compile_routes_new_jobs_to_replacem
     let mut exec_status = coord.exec_client();
     let mut cas = coord.cas_client();
 
-    // Start Worker 1 (4 slots, c8a.xlarge-like) first so Job 1 deterministically starts on w1.
-    let mut w1 = RealDrainWorkerHandle::spawn_legacy(&coord.coord_url, "w-base-1", 4, 30);
+    // Start BOTH workers before submitting Job 1 so no cold-boot latency occurs while Job 1 runs.
+    let w1 = RealDrainWorkerHandle::spawn_legacy(&coord.coord_url, "w-base-1", 4, 30);
     let tc = coord.wait_for_worker_ready("w-base-1").await;
+    let w2 = RealDrainWorkerHandle::spawn_legacy(&coord.coord_url, "w-burst-2", 8, 30);
+    let _ = coord.wait_for_worker_ready("w-burst-2").await;
 
     let slow_src = slow_const_rlib_src(6_000_000, 1);
     let slow_digest = upload_cas_bytes_legacy(&mut cas, &slow_src).await;
@@ -687,36 +689,35 @@ async fn e2e_drain_worker_completes_inflight_compile_routes_new_jobs_to_replacem
         recv_execute_terminal_event(&mut stream1, Duration::from_secs(30)).await
     });
 
-    // Wait until w-base-1 has the compile in flight.
+    // Identify whichever worker picked up Job 1 so we drain it while Job 1 is actively compiling.
     let active_deadline = Instant::now() + Duration::from_secs(10);
-    loop {
+    let draining_wid = loop {
         let lw = admin
             .list_workers(ListWorkersRequest {})
             .await
             .unwrap()
             .into_inner();
-        if lw
-            .workers
-            .iter()
-            .any(|w| w.worker_id == "w-base-1" && w.active_jobs == 1)
-        {
-            break;
+        if let Some(active_w) = lw.workers.iter().find(|w| w.active_jobs == 1) {
+            break active_w.worker_id.clone();
         }
         assert!(
             Instant::now() < active_deadline,
-            "timed out waiting for w-base-1 active_jobs == 1: {lw:?}"
+            "timed out waiting for active_jobs == 1 on a connected worker: {lw:?}"
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    };
 
-    // Start replacement Worker 2 (8 slots).
-    let w2 = RealDrainWorkerHandle::spawn_legacy(&coord.coord_url, "w-burst-2", 8, 30);
-    let _ = coord.wait_for_worker_ready("w-burst-2").await;
+    let (mut draining_worker, other_worker, draining_wid, other_wid, expected_ready_cores) =
+        if draining_wid == "w-base-1" {
+            (w1, w2, "w-base-1", "w-burst-2", 8u32)
+        } else {
+            (w2, w1, "w-burst-2", "w-base-1", 4u32)
+        };
 
-    // Drain w-base-1 via AdminService::DrainWorker while Job 1 is still in flight.
+    // Drain the active worker via AdminService::DrainWorker while Job 1 is still in flight.
     let drain_resp = admin
         .drain_worker(DrainWorkerRequest {
-            worker_id: "w-base-1".to_string(),
+            worker_id: draining_wid.to_string(),
         })
         .await
         .unwrap()
@@ -725,28 +726,28 @@ async fn e2e_drain_worker_completes_inflight_compile_routes_new_jobs_to_replacem
     assert!(drain_resp.draining);
     assert_eq!(drain_resp.active_jobs, 1);
 
-    // ListWorkers reports w-base-1 draining=true, w-burst-2 draining=false, ready_occupied_slots=0.
+    // ListWorkers reports draining_wid draining=true, other_wid draining=false, ready_occupied_slots=0.
     let lw_draining = admin
         .list_workers(ListWorkersRequest {})
         .await
         .unwrap()
         .into_inner();
     assert_eq!(lw_draining.workers.len(), 2);
-    let w1_info = lw_draining
+    let draining_info = lw_draining
         .workers
         .iter()
-        .find(|w| w.worker_id == "w-base-1")
+        .find(|w| w.worker_id == draining_wid)
         .unwrap();
-    let w2_info = lw_draining
+    let other_info = lw_draining
         .workers
         .iter()
-        .find(|w| w.worker_id == "w-burst-2")
+        .find(|w| w.worker_id == other_wid)
         .unwrap();
-    assert!(w1_info.draining);
-    assert!(!w2_info.draining);
+    assert!(draining_info.draining);
+    assert!(!other_info.draining);
     assert_eq!(lw_draining.ready_occupied_slots, 0);
 
-    // Prometheus /metrics reports draining=1 and ready-only cluster_cores=8.
+    // Prometheus /metrics reports draining=1 and ready-only cluster_cores.
     let (code, body) = http_get_metrics(metrics_addr, None).await;
     assert_eq!(code, 200);
     assert!(
@@ -757,9 +758,10 @@ async fn e2e_drain_worker_completes_inflight_compile_routes_new_jobs_to_replacem
         body.contains("shardc_workers_draining 1\n"),
         "expected shardc_workers_draining 1 in:\n{body}"
     );
+    let expected_cores_line = format!("shardc_cluster_cores {expected_ready_cores}\n");
     assert!(
-        body.contains("shardc_cluster_cores 8\n"),
-        "expected ready-only shardc_cluster_cores 8 in:\n{body}"
+        body.contains(&expected_cores_line),
+        "expected ready-only {expected_cores_line:?} in:\n{body}"
     );
     assert!(
         body.contains("shardc_pool_workers{pool=\"default\",state=\"ready\"} 1\n")
@@ -767,17 +769,17 @@ async fn e2e_drain_worker_completes_inflight_compile_routes_new_jobs_to_replacem
         "expected pool ready=1 and draining=1 in:\n{body}"
     );
 
-    // GetClusterStatus excludes draining w-base-1.
+    // GetClusterStatus excludes the draining worker.
     let st = exec_status
         .get_cluster_status(GetClusterStatusRequest { host_triple: None })
         .await
         .unwrap()
         .into_inner();
     assert_eq!(st.workers.len(), 1);
-    assert_eq!(st.workers[0].worker_id, "w-burst-2");
-    assert_eq!(st.cluster_cores, 8);
+    assert_eq!(st.workers[0].worker_id, other_wid);
+    assert_eq!(st.cluster_cores, expected_ready_cores);
 
-    // Submit 2 new jobs while w-base-1 is still draining -> must route exclusively to w-burst-2.
+    // Submit 2 new jobs while draining_wid is still draining -> must never run on draining_wid.
     let new_src_a = slow_const_rlib_src(2_000_000, 10);
     let new_src_b = slow_const_rlib_src(2_000_000, 20);
     let new_dig_a = upload_cas_bytes_legacy(&mut cas, &new_src_a).await;
@@ -803,9 +805,9 @@ async fn e2e_drain_worker_completes_inflight_compile_routes_new_jobs_to_replacem
         recv_execute_terminal_event(&mut s3, Duration::from_secs(30)).await
     });
 
-    // Observe w-burst-2 picking up work while w-base-1 never receives >1 active job.
-    let observe_deadline = Instant::now() + Duration::from_secs(5);
-    let mut saw_w2_active = false;
+    // Poll while new_job_a / new_job_b run to verify draining_wid never receives >1 active job
+    // (without failing if the two jobs complete faster than a poll interval).
+    let observe_deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < observe_deadline && (!job2_task.is_finished() || !job3_task.is_finished())
     {
         let lw = admin
@@ -813,23 +815,14 @@ async fn e2e_drain_worker_completes_inflight_compile_routes_new_jobs_to_replacem
             .await
             .unwrap()
             .into_inner();
-        if let Some(w1_row) = lw.workers.iter().find(|w| w.worker_id == "w-base-1") {
+        if let Some(draining_row) = lw.workers.iter().find(|w| w.worker_id == draining_wid) {
             assert!(
-                w1_row.active_jobs <= 1,
-                "draining w-base-1 must not receive new jobs: {w1_row:?}"
+                draining_row.active_jobs <= 1,
+                "draining {draining_wid} must not receive new jobs: {draining_row:?}"
             );
-        }
-        if lw
-            .workers
-            .iter()
-            .any(|w| w.worker_id == "w-burst-2" && w.active_jobs >= 1)
-        {
-            saw_w2_active = true;
-            break;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert!(saw_w2_active, "expected new jobs to run on w-burst-2");
 
     match job2_task.await.unwrap() {
         execute_event::Event::Completed(res) => assert_eq!(res.exit_code, 0),
@@ -840,7 +833,7 @@ async fn e2e_drain_worker_completes_inflight_compile_routes_new_jobs_to_replacem
         other => panic!("expected Completed for new_job_b, got {other:?}"),
     }
 
-    // Worker 1 finishes its in-flight compile cleanly and exits Ok(()) without reconnecting.
+    // Draining worker finishes its in-flight compile cleanly and exits Ok(()) without reconnecting.
     match job1_task.await.unwrap() {
         execute_event::Event::Completed(res) => {
             assert_eq!(res.exit_code, 0);
@@ -848,9 +841,26 @@ async fn e2e_drain_worker_completes_inflight_compile_routes_new_jobs_to_replacem
         }
         other => panic!("expected Completed for inflight job1, got {other:?}"),
     }
-    w1.wait_clean_exit(Duration::from_secs(10)).await;
+    draining_worker.wait_clean_exit(Duration::from_secs(10)).await;
 
-    // Confirm w-base-1 did not reconnect.
+    // Wait for coordinator to unregister the exited worker, then confirm it does not reconnect.
+    let disappear_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let lw = admin
+            .list_workers(ListWorkersRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        if !lw.workers.iter().any(|w| w.worker_id == draining_wid) {
+            break;
+        }
+        assert!(
+            Instant::now() < disappear_deadline,
+            "timed out waiting for {draining_wid} to disappear from ListWorkers: {lw:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
     tokio::time::sleep(Duration::from_millis(100)).await;
     let lw_after = admin
         .list_workers(ListWorkersRequest {})
@@ -858,17 +868,17 @@ async fn e2e_drain_worker_completes_inflight_compile_routes_new_jobs_to_replacem
         .unwrap()
         .into_inner();
     assert_eq!(lw_after.workers.len(), 1);
-    assert_eq!(lw_after.workers[0].worker_id, "w-burst-2");
+    assert_eq!(lw_after.workers[0].worker_id, other_wid);
 
     let (code_after, body_after) = http_get_metrics(metrics_addr, None).await;
     assert_eq!(code_after, 200);
     assert!(
         body_after.contains("shardc_workers_connected 1\n")
             && body_after.contains("shardc_workers_draining 0\n"),
-        "expected connected=1, draining=0 after w1 exit:\n{body_after}"
+        "expected connected=1, draining=0 after draining worker exit:\n{body_after}"
     );
 
-    w2.shutdown().await;
+    other_worker.shutdown().await;
     coord.shutdown().await;
 }
 
@@ -961,6 +971,23 @@ async fn e2e_worker_local_drain_trigger_notifies_coordinator_and_drains_cleanly(
     }
     worker.wait_clean_exit(Duration::from_secs(10)).await;
 
+    let disappear_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let lw = admin
+            .list_workers(ListWorkersRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        if lw.workers.is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < disappear_deadline,
+            "timed out waiting for w-local-spot to disappear from ListWorkers: {lw:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
     tokio::time::sleep(Duration::from_millis(100)).await;
     let lw_after = admin
         .list_workers(ListWorkersRequest {})
@@ -1016,6 +1043,7 @@ async fn e2e_advertised_burst_cores_clamped_by_tenant_plan_and_zero_when_drainin
     let mut admin_cli = MultiTenantTestCoordinator::admin_client(admin_ch.clone());
     let mut admin_exec = MultiTenantTestCoordinator::exec_client(admin_ch);
     let mut starter_exec = MultiTenantTestCoordinator::exec_client(starter_ch);
+    let mut pro_cas = MultiTenantTestCoordinator::cas_client(pro_ch.clone());
     let mut pro_exec = MultiTenantTestCoordinator::exec_client(pro_ch);
 
     let mut worker = RealDrainWorkerHandle::spawn_multitenant(
@@ -1063,6 +1091,40 @@ async fn e2e_advertised_burst_cores_clamped_by_tenant_plan_and_zero_when_drainin
     assert_eq!(admin_status.cluster_cores, 4);
     assert_eq!(admin_status.advertised_burst_cores, 128);
 
+    // Hold w-burst-base draining with an in-flight compile so GetClusterStatus is verified while
+    // w-burst-base is still connected and draining in ListWorkers.
+    let slow_src = slow_const_rlib_src(6_000_000, 31);
+    let slow_digest = upload_cas_bytes_mt(&mut pro_cas, &slow_src).await;
+    let mut inflight_stream = pro_exec
+        .execute(make_rlib_execute_request(&tc, "burst_hold_drain", slow_digest, true, true))
+        .await
+        .unwrap()
+        .into_inner();
+    let inflight_task = tokio::spawn(async move {
+        recv_execute_terminal_event(&mut inflight_stream, Duration::from_secs(30)).await
+    });
+
+    let active_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let lw = admin_cli
+            .list_workers(ListWorkersRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        if lw
+            .workers
+            .iter()
+            .any(|w| w.worker_id == "w-burst-base" && w.active_jobs == 1)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < active_deadline,
+            "timed out waiting for w-burst-base active_jobs == 1: {lw:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
     // Drain the sole worker -> cluster_cores == 0 and advertised_burst_cores == 0 for all roles.
     let drain_resp = admin_cli
         .drain_worker(DrainWorkerRequest {
@@ -1073,6 +1135,7 @@ async fn e2e_advertised_burst_cores_clamped_by_tenant_plan_and_zero_when_drainin
         .into_inner();
     assert!(drain_resp.found);
     assert!(drain_resp.draining);
+    assert_eq!(drain_resp.active_jobs, 1);
 
     for (label, status) in [
         (
@@ -1113,6 +1176,20 @@ async fn e2e_advertised_burst_cores_clamped_by_tenant_plan_and_zero_when_drainin
             effective_cluster_cores_for_build(&status, &tc.host_triple),
             0
         );
+    }
+
+    let lw_while_draining = admin_cli
+        .list_workers(ListWorkersRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(lw_while_draining.workers.len(), 1);
+    assert_eq!(lw_while_draining.workers[0].worker_id, "w-burst-base");
+    assert!(lw_while_draining.workers[0].draining);
+
+    match inflight_task.await.unwrap() {
+        execute_event::Event::Completed(res) => assert_eq!(res.exit_code, 0),
+        other => panic!("expected Completed for burst_hold_drain, got {other:?}"),
     }
 
     worker.wait_clean_exit(Duration::from_secs(10)).await;

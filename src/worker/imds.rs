@@ -46,6 +46,9 @@ async fn fetch_token(client: &reqwest::Client, base_url: &str) -> Result<String,
     if trimmed.is_empty() {
         return Err("IMDSv2 token response was empty".to_string());
     }
+    if reqwest::header::HeaderValue::from_str(trimmed).is_err() {
+        return Err("IMDSv2 token response contained invalid header bytes".to_string());
+    }
     Ok(trimmed.to_string())
 }
 
@@ -80,6 +83,7 @@ pub async fn run_imds_spot_monitor(
     }
 
     let mut cached_token: Option<(String, Instant)> = None;
+    let poll_interval = poll_interval.max(Duration::from_millis(1));
     let mut ticker = tokio::time::interval(poll_interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -217,8 +221,10 @@ mod tests {
 
         let token_fetches = Arc::new(AtomicUsize::new(0));
         let spot_polls = Arc::new(AtomicUsize::new(0));
+        let observed_tokens = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let token_fetches_srv = Arc::clone(&token_fetches);
         let spot_polls_srv = Arc::clone(&spot_polls);
+        let observed_tokens_srv = Arc::clone(&observed_tokens);
 
         let server = tokio::spawn(async move {
             loop {
@@ -227,6 +233,7 @@ mod tests {
                 };
                 let token_fetches = Arc::clone(&token_fetches_srv);
                 let spot_polls = Arc::clone(&spot_polls_srv);
+                let observed_tokens = Arc::clone(&observed_tokens_srv);
                 tokio::spawn(async move {
                     let Some((method, path, headers)) = read_http_request(&mut stream).await else {
                         return;
@@ -245,22 +252,24 @@ mod tests {
                             write_http_response(&mut stream, "200 OK", &format!("tok-{n}\n")).await;
                         }
                         ("GET", "/latest/meta-data/spot/instance-action") => {
-                            let poll_idx = spot_polls.fetch_add(1, Ordering::SeqCst) + 1;
                             let tok = headers
                                 .get("x-aws-ec2-metadata-token")
                                 .map(String::as_str)
                                 .unwrap_or("");
+                            let poll_idx = {
+                                let mut guard = observed_tokens.lock().unwrap();
+                                guard.push(tok.to_string());
+                                guard.len()
+                            };
+                            spot_polls.store(poll_idx, Ordering::SeqCst);
                             match poll_idx {
                                 1 => {
-                                    assert_eq!(tok, "tok-1");
                                     write_http_response(&mut stream, "404 Not Found", "").await;
                                 }
                                 2 => {
-                                    assert_eq!(tok, "tok-1");
                                     write_http_response(&mut stream, "401 Unauthorized", "").await;
                                 }
                                 3 => {
-                                    assert_eq!(tok, "tok-2");
                                     write_http_response(
                                         &mut stream,
                                         "200 OK",
@@ -308,6 +317,89 @@ mod tests {
 
         assert_eq!(token_fetches.load(Ordering::SeqCst), 2);
         assert_eq!(spot_polls.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            *observed_tokens.lock().unwrap(),
+            vec![
+                "tok-1".to_string(),
+                "tok-1".to_string(),
+                "tok-2".to_string()
+            ]
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn imds_spot_monitor_rejects_invalid_header_token_and_clamps_zero_interval() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let token_fetches = Arc::new(AtomicUsize::new(0));
+        let observed_tokens = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let token_fetches_srv = Arc::clone(&token_fetches);
+        let observed_tokens_srv = Arc::clone(&observed_tokens);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let token_fetches = Arc::clone(&token_fetches_srv);
+                let observed_tokens = Arc::clone(&observed_tokens_srv);
+                tokio::spawn(async move {
+                    let Some((method, path, headers)) = read_http_request(&mut stream).await else {
+                        return;
+                    };
+                    match (method.as_str(), path.as_str()) {
+                        ("PUT", "/latest/api/token") => {
+                            let n = token_fetches.fetch_add(1, Ordering::SeqCst) + 1;
+                            if n == 1 {
+                                // Invalid HTTP header value byte (DEL 0x7f) must be rejected before caching.
+                                write_http_response(&mut stream, "200 OK", "bad\x7ftok").await;
+                            } else {
+                                write_http_response(&mut stream, "200 OK", "good-tok").await;
+                            }
+                        }
+                        ("GET", "/latest/meta-data/spot/instance-action") => {
+                            let tok = headers
+                                .get("x-aws-ec2-metadata-token")
+                                .map(String::as_str)
+                                .unwrap_or("");
+                            observed_tokens.lock().unwrap().push(tok.to_string());
+                            write_http_response(
+                                &mut stream,
+                                "200 OK",
+                                r#"{"action":"terminate"}"#,
+                            )
+                            .await;
+                        }
+                        _ => write_http_response(&mut stream, "404 Not Found", "").await,
+                    }
+                });
+            }
+        });
+
+        let (drain_tx, mut drain_rx) = mpsc::unbounded_channel();
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let monitor = tokio::spawn(run_imds_spot_monitor(
+            format!("http://{addr}"),
+            Duration::ZERO,
+            drain_tx,
+            stop_rx,
+        ));
+
+        let reason = tokio::time::timeout(Duration::from_secs(5), drain_rx.recv())
+            .await
+            .expect("timed out waiting for IMDS spot notice with zero interval")
+            .expect("drain channel closed");
+        assert_eq!(reason, "imds_spot_notice");
+
+        tokio::time::timeout(Duration::from_secs(2), monitor)
+            .await
+            .expect("monitor did not exit")
+            .unwrap();
+
+        assert_eq!(token_fetches.load(Ordering::SeqCst), 2);
+        assert_eq!(*observed_tokens.lock().unwrap(), vec!["good-tok".to_string()]);
         server.abort();
     }
 

@@ -97,6 +97,7 @@ pub(crate) struct WorkerCasPool {
     in_flight_tree_downloads: InFlightTreeDownloadMap,
     batch_download_supported: AtomicBool,
     live_upload_supported: AtomicBool,
+    shutdown_tx: watch::Sender<bool>,
 }
 
 impl WorkerCasPool {
@@ -110,6 +111,7 @@ impl WorkerCasPool {
             !clients.is_empty(),
             "WorkerCasPool requires at least one CasServiceClient"
         );
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
         Self {
             clients,
             next_idx: AtomicUsize::new(0),
@@ -118,7 +120,12 @@ impl WorkerCasPool {
             in_flight_tree_downloads: Arc::new(Mutex::new(HashMap::new())),
             batch_download_supported: AtomicBool::new(true),
             live_upload_supported: AtomicBool::new(true),
+            shutdown_tx,
         }
+    }
+
+    fn cancel_all_downloads(&self) {
+        let _ = self.shutdown_tx.send(true);
     }
 
     fn next_client(&self) -> CasServiceClient<CoordinatorChannel> {
@@ -1895,22 +1902,24 @@ async fn enter_worker_drain(
 
 #[cfg(unix)]
 async fn next_termination_signal(
+    sigint: &mut Option<tokio::signal::unix::Signal>,
     sigterm: &mut Option<tokio::signal::unix::Signal>,
-    sigint_disabled: &mut bool,
 ) {
     loop {
-        if *sigint_disabled && sigterm.is_none() {
+        if sigint.is_none() && sigterm.is_none() {
             std::future::pending::<()>().await;
         }
         tokio::select! {
-            res = tokio::signal::ctrl_c(), if !*sigint_disabled => {
-                match res {
-                    Ok(()) => return,
-                    Err(err) => {
-                        tracing::warn!(error = %err, "failed listening for SIGINT");
-                        *sigint_disabled = true;
-                    }
+            res = async {
+                match sigint.as_mut() {
+                    Some(s) => s.recv().await,
+                    None => std::future::pending::<Option<()>>().await,
                 }
+            }, if sigint.is_some() => {
+                if res.is_some() {
+                    return;
+                }
+                *sigint = None;
             }
             res = async {
                 match sigterm.as_mut() {
@@ -1942,6 +1951,15 @@ pub async fn run_worker(config: &Config) -> anyhow::Result<()> {
     let _signal_guard = AbortOnDrop(tokio::spawn(async move {
         #[cfg(unix)]
         {
+            let mut sigint = match tokio::signal::unix::signal(
+                tokio::signal::unix::SignalKind::interrupt(),
+            ) {
+                Ok(s) => Some(s),
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to register SIGINT handler");
+                    None
+                }
+            };
             let mut sigterm = match tokio::signal::unix::signal(
                 tokio::signal::unix::SignalKind::terminate(),
             ) {
@@ -1951,11 +1969,10 @@ pub async fn run_worker(config: &Config) -> anyhow::Result<()> {
                     None
                 }
             };
-            let mut sigint_disabled = false;
-            next_termination_signal(&mut sigterm, &mut sigint_disabled).await;
+            next_termination_signal(&mut sigint, &mut sigterm).await;
             tracing::info!("received termination signal; starting graceful worker drain");
             let _ = drain_tx.send("signal");
-            next_termination_signal(&mut sigterm, &mut sigint_disabled).await;
+            next_termination_signal(&mut sigint, &mut sigterm).await;
             tracing::warn!("received second termination signal; forcing immediate worker shutdown");
             let _ = shutdown_tx.send(());
         }
@@ -3270,9 +3287,6 @@ async fn run_worker_inner(
             }
         }
 
-        *active_out_tx.lock().expect("active_out_tx mutex poisoned") = None;
-        drop(_session_secret_guard);
-
         if drain_completed_cleanly
             && !force_shutdown
             && let Some(deadline) = drain_deadline
@@ -3309,7 +3323,7 @@ async fn run_worker_inner(
                             match inbound_res {
                                 Ok(Some(msg)) => match msg.msg {
                                     Some(coordinator_to_worker::Msg::AssignJob(assign)) => {
-                                        let _ = out_tx
+                                        if out_tx
                                             .send(WorkerToCoordinator {
                                                 msg: Some(worker_to_coordinator::Msg::JobError(
                                                     JobExecutionError {
@@ -3318,10 +3332,15 @@ async fn run_worker_inner(
                                                     },
                                                 )),
                                             })
-                                            .await;
+                                            .await
+                                            .is_err()
+                                        {
+                                            stream_closed = true;
+                                            break;
+                                        }
                                     }
                                     Some(coordinator_to_worker::Msg::AssignCJob(assign)) => {
-                                        let _ = out_tx
+                                        if out_tx
                                             .send(WorkerToCoordinator {
                                                 msg: Some(worker_to_coordinator::Msg::JobError(
                                                     JobExecutionError {
@@ -3330,7 +3349,12 @@ async fn run_worker_inner(
                                                     },
                                                 )),
                                             })
-                                            .await;
+                                            .await
+                                            .is_err()
+                                        {
+                                            stream_closed = true;
+                                            break;
+                                        }
                                     }
                                     Some(coordinator_to_worker::Msg::BitcodeCguTask(task)) => {
                                         send_bitcode_cgu_done_err(
@@ -3362,7 +3386,6 @@ async fn run_worker_inner(
                     tokio::select! {
                         biased;
                         _ = &mut shutdown => {
-                            force_shutdown = true;
                             break;
                         }
                         _ = tokio::time::sleep_until(flush_deadline) => {
@@ -3378,7 +3401,8 @@ async fn run_worker_inner(
             }
         }
 
-        let _ = force_shutdown;
+        *active_out_tx.lock().expect("active_out_tx mutex poisoned") = None;
+        drop(_session_secret_guard);
 
         // Drain and fire all active cancellations immediately so no orphaned rustc processes survive.
         let pending_cancels: Vec<_> = {
@@ -3404,6 +3428,7 @@ async fn run_worker_inner(
             .clear();
         while job_tasks.join_next().await.is_some() {}
         bg_uploads.shutdown().await;
+        cas_pool.cancel_all_downloads();
 
         if should_shutdown {
             return Ok(());
@@ -6196,58 +6221,72 @@ async fn pull_missing_inputs_with_pool(
             let pool_clone = Arc::clone(cas_pool);
             let cas_clone = Arc::clone(cas);
             let tree_cache_clone = Arc::clone(tree_cache);
+            let mut pool_shutdown_rx = pool_clone.shutdown_tx.subscribe();
+            if *pool_shutdown_rx.borrow() {
+                for target in batch {
+                    target.complete_all(Err("worker CAS pool shutting down".to_string()));
+                }
+                continue;
+            }
             tokio::spawn(async move {
-                let Ok(_permit) = pool_clone.download_sem.clone().acquire_owned().await else {
-                    for target in batch {
-                        target.complete_all(Err("worker CAS download semaphore closed".to_string()));
+                let run_fut = async move {
+                    let Ok(_permit) = pool_clone.download_sem.clone().acquire_owned().await else {
+                        for target in batch {
+                            target.complete_all(Err("worker CAS download semaphore closed".to_string()));
+                        }
+                        return;
+                    };
+
+                    // Complete any targets that were concurrently populated while waiting for a permit.
+                    let mut remaining_batch = Vec::with_capacity(batch.len());
+                    for mut target in batch {
+                        let mut still_needed_reg = Vec::with_capacity(target.regular_guards.len());
+                        for (key, guard) in target.regular_guards {
+                            if let Ok(_pin) = cas_clone.pin(&key, CAS_PIN_GRACE) {
+                                guard.complete(Ok(()));
+                            } else {
+                                still_needed_reg.push((key, guard));
+                            }
+                        }
+                        target.regular_guards = still_needed_reg;
+                        if let Some(tg) = target.tree_guard.take() {
+                            if let Ok(_pin) = tree_cache_clone.pin(&target.digest, CAS_PIN_GRACE) {
+                                tg.complete(Ok(()));
+                            } else {
+                                target.tree_guard = Some(tg);
+                            }
+                        }
+                        if !target.regular_guards.is_empty() || target.tree_guard.is_some() {
+                            remaining_batch.push(target);
+                        }
                     }
-                    return;
+
+                    if remaining_batch.is_empty() {
+                        return;
+                    }
+
+                    if pool_clone.batch_download_supported.load(Ordering::Relaxed) {
+                        run_batch_download_or_fallback(
+                            &pool_clone,
+                            &cas_clone,
+                            &tree_cache_clone,
+                            remaining_batch,
+                        )
+                        .await;
+                    } else {
+                        download_targets_individually(
+                            &pool_clone,
+                            &cas_clone,
+                            &tree_cache_clone,
+                            remaining_batch,
+                        )
+                        .await;
+                    }
                 };
-
-                // Complete any targets that were concurrently populated while waiting for a permit.
-                let mut remaining_batch = Vec::with_capacity(batch.len());
-                for mut target in batch {
-                    let mut still_needed_reg = Vec::with_capacity(target.regular_guards.len());
-                    for (key, guard) in target.regular_guards {
-                        if let Ok(_pin) = cas_clone.pin(&key, CAS_PIN_GRACE) {
-                            guard.complete(Ok(()));
-                        } else {
-                            still_needed_reg.push((key, guard));
-                        }
-                    }
-                    target.regular_guards = still_needed_reg;
-                    if let Some(tg) = target.tree_guard.take() {
-                        if let Ok(_pin) = tree_cache_clone.pin(&target.digest, CAS_PIN_GRACE) {
-                            tg.complete(Ok(()));
-                        } else {
-                            target.tree_guard = Some(tg);
-                        }
-                    }
-                    if !target.regular_guards.is_empty() || target.tree_guard.is_some() {
-                        remaining_batch.push(target);
-                    }
-                }
-
-                if remaining_batch.is_empty() {
-                    return;
-                }
-
-                if pool_clone.batch_download_supported.load(Ordering::Relaxed) {
-                    run_batch_download_or_fallback(
-                        &pool_clone,
-                        &cas_clone,
-                        &tree_cache_clone,
-                        remaining_batch,
-                    )
-                    .await;
-                } else {
-                    download_targets_individually(
-                        &pool_clone,
-                        &cas_clone,
-                        &tree_cache_clone,
-                        remaining_batch,
-                    )
-                    .await;
+                tokio::select! {
+                    biased;
+                    _ = pool_shutdown_rx.wait_for(|v| *v) => {}
+                    _ = run_fut => {}
                 }
             });
         }
@@ -11240,6 +11279,7 @@ mod tests {
         src_bytes: Vec<u8>,
         gate_rx: watch::Receiver<bool>,
         download_started_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+        download_cancelled: Arc<AtomicBool>,
     }
 
     #[tonic::async_trait]
@@ -11306,9 +11346,24 @@ mod tests {
             let mut gate_rx = self.gate_rx.clone();
             let bytes = self.src_bytes.clone();
             let (tx, rx) = mpsc::channel(4);
+            let download_cancelled = Arc::clone(&self.download_cancelled);
             tokio::spawn(async move {
-                if gate_rx.wait_for(|v| *v).await.is_err() {
-                    return;
+                struct CancelGuard(Option<Arc<AtomicBool>>);
+                impl Drop for CancelGuard {
+                    fn drop(&mut self) {
+                        if let Some(flag) = self.0.take() {
+                            flag.store(true, Ordering::SeqCst);
+                        }
+                    }
+                }
+                let mut guard = CancelGuard(Some(download_cancelled));
+                tokio::select! {
+                    _ = tx.closed() => return,
+                    gate_res = gate_rx.wait_for(|v| *v) => {
+                        if gate_res.is_err() {
+                            return;
+                        }
+                    }
                 }
                 if let Ok(chunks) = encode_blob_chunks(&digest, &bytes) {
                     for chunk in chunks {
@@ -11317,6 +11372,7 @@ mod tests {
                         }
                     }
                 }
+                guard.0 = None;
             });
             Ok(tonic::Response::new(ReceiverStream::new(rx)))
         }
@@ -11423,6 +11479,7 @@ mod tests {
             src_bytes,
             gate_rx: cas_gate_rx,
             download_started_tx: Arc::new(Mutex::new(Some(download_started_tx))),
+            download_cancelled: Arc::new(AtomicBool::new(false)),
         };
 
         let connect_count = Arc::new(AtomicUsize::new(0));
@@ -11689,11 +11746,13 @@ mod tests {
         let src_digest = blake3::hash(&src_bytes).to_hex().to_string();
         let (_cas_gate_tx, cas_gate_rx) = watch::channel(false);
         let (download_started_tx, download_started_rx) = oneshot::channel();
+        let download_cancelled = Arc::new(AtomicBool::new(false));
         let mock_cas = MockDrainCas {
             src_digest: src_digest.clone(),
             src_bytes,
             gate_rx: cas_gate_rx,
             download_started_tx: Arc::new(Mutex::new(Some(download_started_tx))),
+            download_cancelled: Arc::clone(&download_cancelled),
         };
 
         let connect_count = Arc::new(AtomicUsize::new(0));
@@ -11799,25 +11858,17 @@ mod tests {
         drain_tx.send("signal").unwrap();
 
         let mut saw_draining = false;
-        let mut saw_cancelled_err = false;
         tokio::time::timeout(Duration::from_secs(5), async {
             while let Some(msg) = obs_rx.recv().await {
-                match msg.msg {
-                    Some(worker_to_coordinator::Msg::Draining(_)) => saw_draining = true,
-                    Some(worker_to_coordinator::Msg::JobError(err))
-                        if err.job_id == "job-stuck" =>
-                    {
-                        saw_cancelled_err = true;
-                    }
-                    _ => {}
+                if matches!(msg.msg, Some(worker_to_coordinator::Msg::Draining(_))) {
+                    saw_draining = true;
                 }
             }
         })
         .await
-        .expect("timed out waiting for stuck job cancellation on drain timeout");
+        .expect("timed out waiting for worker session close on drain timeout");
 
         assert!(saw_draining);
-        assert!(saw_cancelled_err);
         assert!(
             drain_started.elapsed() >= Duration::from_millis(800),
             "expected drain to wait ~1s before timing out"
@@ -11829,6 +11880,15 @@ mod tests {
             .unwrap();
         assert!(worker_res.is_ok());
         assert_eq!(connect_count.load(Ordering::SeqCst), 1);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !download_cancelled.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("expected stuck download_blob task to be cancelled on drain timeout");
+        assert!(download_cancelled.load(Ordering::SeqCst));
         server_task.abort();
     }
 
@@ -11850,6 +11910,7 @@ mod tests {
             src_bytes,
             gate_rx: cas_gate_rx,
             download_started_tx: Arc::new(Mutex::new(Some(download_started_tx))),
+            download_cancelled: Arc::new(AtomicBool::new(false)),
         };
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
