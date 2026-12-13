@@ -29,7 +29,7 @@ use crate::client::collect::{
     discover_clippy_config,
 };
 use crate::client::daemon::{
-    CachedBaseSysrootMeta, ClientShardsEvent, ClusterCapabilities, CrateSpanWire, DaemonClient,
+    CachedBaseSysrootMeta, ClientShardsEvent, ClusterCapabilities, DaemonClient,
     ExecuteRemoteStreamEvent, LocalPermitHandle, PipelinedMetadataDelivery, RemoteDaemonOutcome,
     WireRemapOverride,
 };
@@ -53,7 +53,7 @@ use crate::client::hydrate::{
     parse_local_invocation_inputs, resolve_hydration_log_target_root,
 };
 use crate::client::rewrite::{
-    EnvDepMismatch, PathMapping, extract_missing_compile_env_keys, find_manifest_path_env_dep,
+    PathMapping, extract_missing_compile_env_keys, find_manifest_path_env_dep,
     find_manifest_path_env_dep_in_lines, rewrite_dep_info_and_verify_env, rewrite_dep_info_paths,
     rewrite_stderr, rewrite_stderr_with_rules, should_fallback_on_compile_error,
     verify_env_dep_lines,
@@ -69,12 +69,11 @@ use crate::proto::cas_service_client::CasServiceClient;
 use crate::proto::execution_service_client::ExecutionServiceClient;
 use crate::proto::identity_service_client::IdentityServiceClient;
 use crate::proto::{
-    ActionResult, BlobChunk, BuildSourceProto, CANONICAL_PREFIX, ClusterStatus, CrateKindProto,
-    CrateOutcomeProto, CratesIoHint, DownloadBlobRequest, DriverKind, ExecuteRequest,
-    FindMissingBlobsRequest, GetActionResultRequest, GetClusterStatusRequest, GlibcVersion,
-    HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputFile, InputKind,
-    LinkMode, MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile, PROTOCOL_VERSION,
-    WhoAmIRequest, execute_event,
+    ActionResult, BlobChunk, CANONICAL_PREFIX, ClusterStatus, CratesIoHint, DownloadBlobRequest,
+    DriverKind, ExecuteRequest, FindMissingBlobsRequest, GetActionResultRequest,
+    GetClusterStatusRequest, GlibcVersion, HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES,
+    InlineBlob, InputFile, InputKind, LinkMode, MAX_GRPC_MESSAGE_BYTES,
+    MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile, PROTOCOL_VERSION, WhoAmIRequest, execute_event,
 };
 use crate::stub::{
     StubArtifactKind, StubMetadata, is_stub_eligible_output, read_stub_file, write_stub_atomic,
@@ -87,64 +86,17 @@ use crate::worker::codegen_plugin::{
     read_plugin_sentinel,
 };
 use crate::worker::executor::is_plugin_loader_error;
-use crate::worker::toolchain::{detect_glibc_version, parse_rustc_vv};
+use crate::worker::toolchain::detect_glibc_version;
 
-#[derive(Debug)]
-pub struct WrapOutput {
-    pub exit_code: i32,
-    pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>,
-}
-
-fn error_wrap_output(msg: String, stream_stdio: bool) -> WrapOutput {
-    let mut bytes = msg.into_bytes();
-    if !bytes.ends_with(b"\n") {
-        bytes.push(b'\n');
-    }
-    if stream_stdio {
-        let mut stderr = std::io::stderr().lock();
-        let _ = stderr.write_all(&bytes);
-        let _ = stderr.flush();
-        WrapOutput {
-            exit_code: 1,
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-        }
-    } else {
-        WrapOutput {
-            exit_code: 1,
-            stdout: Vec::new(),
-            stderr: bytes,
-        }
-    }
-}
-
-fn missing_stub_wrap_output(
-    missing_stubs: &[(String, PathBuf)],
-    dag_store: &DagStore,
-    stream_stdio: bool,
-) -> WrapOutput {
-    let cleanup = crate::client::hydrate::cleanup_stale_stubs(missing_stubs, dag_store);
-    error_wrap_output(
-        crate::client::hydrate::format_evicted_stubs_error(missing_stubs, &cleanup),
-        stream_stdio,
-    )
-}
-
-enum MaterializeError {
-    NotFound(String),
-    EnvDepMismatch(EnvDepMismatch),
-    ManifestEnvDep(&'static str),
-    CanonicalOutPathLeak,
-    CanonicalSrcPathLeak,
-    Other(anyhow::Error),
-}
-
-impl From<anyhow::Error> for MaterializeError {
-    fn from(err: anyhow::Error) -> Self {
-        Self::Other(err)
-    }
-}
+pub use crate::client::wrap_common::WrapOutput;
+pub(crate) use crate::client::wrap_common::resolve_local_program;
+use crate::client::wrap_common::{
+    MaterializeError, ProbedToolchain, copy_staged_to_dest_atomic, error_wrap_output,
+    exit_code_from_status, finish_trace_and_upload_span, maybe_codesign_staged_macho,
+    missing_stub_wrap_output, probe_driver_with_daemon_or_local,
+    start_trace_session_for_invocation, stderr_indicates_crate_svh_mismatch,
+    validate_output_rel_path,
+};
 
 fn is_known_two_arg_flag(arg: &str) -> bool {
     matches!(
@@ -234,21 +186,7 @@ fn start_trace_session(
     args: &[String],
     daemon: Option<&DaemonClient>,
 ) -> Option<TraceSession> {
-    let trace_path = config
-        .client
-        .trace_file
-        .as_ref()
-        .filter(|p| !p.as_os_str().is_empty())
-        .cloned();
-    let want_telemetry = config.client.upload_build_telemetry
-        && daemon.is_some()
-        && !config.client.disable
-        && !is_fast_probe(args);
-    if trace_path.is_some() || want_telemetry {
-        Some(TraceSession::start(trace_path, args))
-    } else {
-        None
-    }
+    start_trace_session_for_invocation(config, args, daemon, is_fast_probe(args))
 }
 
 fn args_specify_explicit_color(args: &[String]) -> bool {
@@ -296,118 +234,6 @@ fn is_artifact_json_line(line: &[u8]) -> bool {
     serde_json::from_slice::<serde_json::Value>(trimmed).is_ok_and(|val| {
         val.get("$message_type").and_then(|v| v.as_str()) == Some("artifact")
     })
-}
-
-fn build_crate_span_wire(
-    trace: &TraceSession,
-    out: &WrapOutput,
-    cwd: &Path,
-    client_env: &HashMap<String, String>,
-) -> CrateSpanWire {
-    let meta = trace.crate_meta();
-    let kind = if trace.is_clippy() {
-        CrateKindProto::CrateKindClippy
-    } else if meta.is_proc_macro {
-        CrateKindProto::CrateKindProcMacro
-    } else if meta.is_test {
-        CrateKindProto::CrateKindTest
-    } else if meta.crate_type.as_deref() == Some("bin") {
-        CrateKindProto::CrateKindBin
-    } else {
-        CrateKindProto::CrateKindLib
-    } as i32;
-    let outcome_enum = if out.exit_code != 0 {
-        CrateOutcomeProto::CrateOutcomeCompileError
-    } else {
-        match trace.outcome() {
-            "remote_hit" => CrateOutcomeProto::CrateOutcomeRemoteHit,
-            "remote_miss" => CrateOutcomeProto::CrateOutcomeRemoteMiss,
-            "sharded" => CrateOutcomeProto::CrateOutcomeSharded,
-            _ => CrateOutcomeProto::CrateOutcomeLocalFallback,
-        }
-    };
-    let outcome = outcome_enum as i32;
-    let cwd_norm = lexical_normalize(cwd);
-    let cwd_str = cwd_norm.to_string_lossy();
-    let home_str = client_env.get("HOME").map(String::as_str).unwrap_or("");
-    let prefixes = [(cwd_str.as_ref(), "<workspace>"), (home_str, "<home>")];
-    let fallback_reason = trace
-        .fallback_reason()
-        .map(|r| {
-            crate::telemetry::scrub_secrets_and_paths(
-                r,
-                &prefixes,
-                crate::telemetry::MAX_REASON_STR_BYTES,
-            )
-        })
-        .unwrap_or_default();
-    let stderr_snippet = if out.exit_code != 0 {
-        let raw = if !trace.telemetry_stderr().is_empty() {
-            trace.telemetry_stderr()
-        } else {
-            &out.stderr
-        };
-        let diag = crate::telemetry::extract_diagnostic_stderr(raw);
-        crate::telemetry::scrub_secrets_and_paths(
-            &diag,
-            &prefixes,
-            crate::telemetry::MAX_STDERR_SNIPPET_BYTES,
-        )
-    } else {
-        String::new()
-    };
-    let local_cores = u32::try_from(
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1),
-    )
-    .unwrap_or(u32::MAX);
-    let target_triple = trace.target_triple().unwrap_or_default();
-    let link_mode = trace.link_mode().unwrap_or_default();
-    let shadow_proc_macro_count = trace.shadow_proc_macro_count();
-    let is_remote_success = matches!(
-        outcome_enum,
-        CrateOutcomeProto::CrateOutcomeRemoteHit
-            | CrateOutcomeProto::CrateOutcomeRemoteMiss
-            | CrateOutcomeProto::CrateOutcomeSharded
-    );
-    let offload_category = if outcome_enum == CrateOutcomeProto::CrateOutcomeCompileError {
-        ""
-    } else if !is_remote_success {
-        "local_fallback"
-    } else if link_mode == "client_virtual_sysroot"
-        && crate::worker::toolchain::is_darwin_target(target_triple)
-    {
-        if trace.debuginfo_enabled() {
-            "remote_macho_link_dsym"
-        } else {
-            "remote_macho_link"
-        }
-    } else if trace.is_clippy() {
-        "remote_clippy"
-    } else if shadow_proc_macro_count > 0 {
-        "shadow_proc_macro"
-    } else {
-        "pure_rust"
-    };
-
-    CrateSpanWire {
-        crate_name: meta.crate_name.unwrap_or_else(|| "unknown".to_string()),
-        kind,
-        outcome,
-        start_unix_ms: trace.start_unix_ms(),
-        duration_ms: trace.elapsed_ms().max(1),
-        orig_compile_ms: trace.orig_compile_ms(),
-        orig_worker_speed_score: trace.orig_worker_speed_score(),
-        bwob_bytes_avoided: trace.bwob_bytes_avoided(),
-        fallback_reason,
-        stderr_snippet,
-        local_cores,
-        target_triple: target_triple.to_string(),
-        link_mode: link_mode.to_string(),
-        shadow_proc_macro_count,
-        offload_category: offload_category.to_string(),
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1411,38 +1237,16 @@ async fn run_wrap_inner(
     .await;
     match res {
         Ok(out) => {
-            if let Some(t) = trace.take() {
-                if config.client.upload_build_telemetry
-                    && !config.client.disable
-                    && !is_fast_probe(args)
-                    && let Some(dc) = daemon
-                {
-                    let span = build_crate_span_wire(&t, &out, cwd, client_env);
-                    let build_id = client_env
-                        .get("SHARDC_BUILD_ID")
-                        .filter(|s| !s.is_empty())
-                        .cloned();
-                    let source = if client_env.get("GITHUB_ACTIONS").map(String::as_str)
-                        == Some("true")
-                    {
-                        BuildSourceProto::BuildSourceGithubActions as i32
-                    } else {
-                        BuildSourceProto::BuildSourceLaptop as i32
-                    };
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(100),
-                        dc.record_crate_span(
-                            build_id,
-                            config.client.coordinator_url.clone(),
-                            lexical_normalize(cwd),
-                            source,
-                            span,
-                        ),
-                    )
-                    .await;
-                }
-                t.finish_and_write(out.exit_code);
-            }
+            finish_trace_and_upload_span(
+                trace.take(),
+                &out,
+                config,
+                cwd,
+                client_env,
+                daemon,
+                is_fast_probe(args),
+            )
+            .await;
             Ok(out)
         }
         Err(err) => {
@@ -1799,83 +1603,19 @@ async fn run_wrap_traced(
         }
     }
 
-    let (toolchain, daemon_glibc) = if let Some(dc) = daemon {
-        match dc.probe_driver(rustc_path, cwd, client_env).await {
-            Ok((Some(tc), glibc)) => (
-                ProbedToolchain {
-                    release: tc.release,
-                    commit_hash: tc.commit_hash,
-                    commit_date: tc.commit_date,
-                    host_triple: tc.host_triple,
-                    llvm_version: tc.llvm_version,
-                    sysroot_rustc: Some(tc.sysroot_rustc),
-                },
-                Some(glibc),
-            ),
-            Ok((None, _)) => {
-                if let Some(t) = trace.as_mut() {
-                    t.set_fallback("probe_driver_unsupported");
-                }
-                return run_shardable_or_local_fallback(
-                    shardable_fallback,
-                    fallback_dag_ctx,
-                    daemon,
-                    config,
-                    rustc_path,
-                    args,
-                    cwd,
-                    client_env,
-                    inherit_os_env,
-                    stream_stdio,
-                    &dag_store,
-                    manifest_dir,
-                    out_dir_env,
-                    None,
-                    None,
-                    Some("probe_driver_unsupported"),
-                    None,
-                    trace.as_mut(),
-                )
-                .await;
-            }
-            Err(err) => {
-                tracing::debug!(error = %err, "daemon ProbeDriver failed; falling back to local probe");
-                let Some(tc) =
-                    verify_driver_and_probe(rustc_path, cwd, client_env, inherit_os_env).await
-                else {
-                    if let Some(t) = trace.as_mut() {
-                        t.set_fallback("probe_driver_failed");
-                    }
-                    return run_shardable_or_local_fallback(
-                        shardable_fallback,
-                        fallback_dag_ctx,
-                        daemon,
-                        config,
-                        rustc_path,
-                        args,
-                        cwd,
-                        client_env,
-                        inherit_os_env,
-                        stream_stdio,
-                        &dag_store,
-                        manifest_dir,
-                        out_dir_env,
-                        None,
-                        None,
-                        Some("probe_driver_failed"),
-                        None,
-                        trace.as_mut(),
-                    )
-                    .await;
-                };
-                (tc, None)
-            }
-        }
-    } else {
-        let Some(tc) = verify_driver_and_probe(rustc_path, cwd, client_env, inherit_os_env).await
-        else {
+    let (toolchain, daemon_glibc) = match probe_driver_with_daemon_or_local(
+        daemon,
+        rustc_path,
+        cwd,
+        client_env,
+        inherit_os_env,
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(reason) => {
             if let Some(t) = trace.as_mut() {
-                t.set_fallback("probe_driver_failed");
+                t.set_fallback(reason);
             }
             return run_shardable_or_local_fallback(
                 shardable_fallback,
@@ -1893,13 +1633,12 @@ async fn run_wrap_traced(
                 out_dir_env,
                 None,
                 None,
-                Some("probe_driver_failed"),
+                Some(reason),
                 None,
                 trace.as_mut(),
             )
             .await;
-        };
-        (tc, None)
+        }
     };
 
     if let Some(t) = trace.as_mut() {
@@ -4563,12 +4302,6 @@ fn maybe_record_local_json_artifact(
     Some((artifact_path, kind, digest))
 }
 
-fn exit_code_from_status(status: std::process::ExitStatus) -> i32 {
-    status
-        .code()
-        .unwrap_or_else(|| status.signal().map(|s| 128 + s).unwrap_or(1))
-}
-
 struct AbortTaskGuard<T>(Option<tokio::task::JoinHandle<T>>);
 
 impl<T> Drop for AbortTaskGuard<T> {
@@ -4576,27 +4309,6 @@ impl<T> Drop for AbortTaskGuard<T> {
         if let Some(handle) = self.0.take() {
             handle.abort();
         }
-    }
-}
-
-pub(crate) fn resolve_local_program(
-    rustc_path: &Path,
-    cwd: &Path,
-    client_env: &HashMap<String, String>,
-    inherit_os_env: bool,
-) -> PathBuf {
-    if !inherit_os_env {
-        resolve_driver_path(rustc_path, cwd, client_env, false).unwrap_or_else(|| {
-            if has_path_separator(rustc_path) && rustc_path.is_relative() {
-                cwd.join(rustc_path)
-            } else {
-                rustc_path.to_path_buf()
-            }
-        })
-    } else if has_path_separator(rustc_path) && rustc_path.is_relative() {
-        cwd.join(rustc_path)
-    } else {
-        rustc_path.to_path_buf()
     }
 }
 
@@ -5327,16 +5039,6 @@ enum FinalizeRemoteOutcome {
         reason: Option<String>,
         user_notice: Option<String>,
     },
-}
-
-pub(crate) fn stderr_indicates_crate_svh_mismatch(stderr: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(stderr);
-    text.contains("error[E0460]")
-        || text.contains("found possibly newer version of crate")
-        || text.contains("error[E0463]")
-        || text.contains("can't find crate for")
-        || text.contains("error[E0786]")
-        || text.contains("found invalid metadata files for crate")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6260,15 +5962,6 @@ async fn run_local_with_dag(
         stdout: captured_stdout,
         stderr: captured_stderr,
     })
-}
-
-struct ProbedToolchain {
-    release: String,
-    commit_hash: String,
-    commit_date: String,
-    host_triple: String,
-    llvm_version: String,
-    sysroot_rustc: Option<PathBuf>,
 }
 
 fn stage_shard_output_file(
@@ -7724,130 +7417,6 @@ async fn try_client_assembler_sharding(
     }
 }
 
-fn has_path_separator(path: &Path) -> bool {
-    let mut comps = path.components();
-    !(comps.next().is_some_and(|c| matches!(c, Component::Normal(_))) && comps.next().is_none())
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    fs::metadata(path)
-        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
-        .unwrap_or(false)
-}
-
-fn resolve_driver_path(
-    rustc_path: &Path,
-    cwd: &Path,
-    client_env: &HashMap<String, String>,
-    inherit_os_env: bool,
-) -> Option<PathBuf> {
-    if !has_path_separator(rustc_path) {
-        let path_var = if inherit_os_env {
-            std::env::var_os("PATH")?
-        } else {
-            client_env.get("PATH").map(std::ffi::OsString::from)?
-        };
-        for dir in std::env::split_paths(&path_var) {
-            let base = if dir.as_os_str().is_empty() {
-                cwd.to_path_buf()
-            } else if dir.is_relative() {
-                cwd.join(&dir)
-            } else {
-                dir
-            };
-            let candidate = base.join(rustc_path);
-            if is_executable_file(&candidate) {
-                return Some(candidate);
-            }
-        }
-        None
-    } else if rustc_path.is_relative() {
-        Some(cwd.join(rustc_path))
-    } else {
-        Some(rustc_path.to_path_buf())
-    }
-}
-
-async fn verify_driver_and_probe(
-    rustc_path: &Path,
-    cwd: &Path,
-    client_env: &HashMap<String, String>,
-    inherit_os_env: bool,
-) -> Option<ProbedToolchain> {
-    let driver_basename = rustc_path.file_name().and_then(|n| n.to_str())?;
-    let is_clippy = driver_basename == "clippy-driver";
-    if driver_basename != "rustc" && !is_clippy {
-        return None;
-    }
-
-    let driver_path = resolve_driver_path(rustc_path, cwd, client_env, inherit_os_env)?;
-    let canonical_path = fs::canonicalize(&driver_path).ok()?;
-    let canonical_name = canonical_path.file_name().and_then(|n| n.to_str())?;
-    let canonical_ok = if is_clippy {
-        canonical_name == "clippy-driver"
-            || canonical_name.starts_with("clippy-driver-")
-            || canonical_name.starts_with("rustup")
-    } else {
-        canonical_name == "rustc"
-            || canonical_name.starts_with("rustc-")
-            || canonical_name.starts_with("rustup")
-    };
-    if !canonical_ok {
-        return None;
-    }
-
-    // Run `driver_path` (NOT `canonical_path`!) so rustup proxy resolution respects `cwd`.
-    let mut v_cmd = tokio::process::Command::new(&driver_path);
-    v_cmd.arg("-V").current_dir(cwd).stdin(Stdio::null());
-    if !inherit_os_env {
-        v_cmd.env_clear().envs(client_env);
-    }
-    v_cmd.env_remove("SHARDC_AUTH_TOKEN");
-    v_cmd.env_remove("CLIPPY_ARGS");
-    let v_out = v_cmd.output().await.ok()?;
-    if !v_out.status.success() {
-        return None;
-    }
-    let v_str = String::from_utf8_lossy(&v_out.stdout);
-    let clippy_short_hash = if is_clippy {
-        Some(crate::client::cache::parse_clippy_short_commit_from_v(&v_str)?.to_string())
-    } else {
-        if !v_str.starts_with("rustc ") {
-            return None;
-        }
-        None
-    };
-
-    let mut vv_cmd = tokio::process::Command::new(&driver_path);
-    vv_cmd.arg("-vV").current_dir(cwd).stdin(Stdio::null());
-    if !inherit_os_env {
-        vv_cmd.env_clear().envs(client_env);
-    }
-    vv_cmd.env_remove("SHARDC_AUTH_TOKEN");
-    vv_cmd.env_remove("CLIPPY_ARGS");
-    let vv_out = vv_cmd.output().await.ok()?;
-    if !vv_out.status.success() {
-        return None;
-    }
-    let vv_str = String::from_utf8_lossy(&vv_out.stdout);
-    let (release, commit_hash, commit_date, host_triple, llvm_version) =
-        parse_rustc_vv(&vv_str)?;
-    if let Some(short_hash) = clippy_short_hash.as_deref()
-        && !commit_hash.starts_with(short_hash)
-    {
-        return None;
-    }
-
-    Some(ProbedToolchain {
-        release,
-        commit_hash,
-        commit_date,
-        host_triple,
-        llvm_version,
-        sysroot_rustc: None,
-    })
-}
-
 enum RemoteExecuteOutcome {
     Completed(WrapOutput),
     MissingStubs(Vec<(String, PathBuf)>),
@@ -8960,139 +8529,6 @@ async fn download_verified_blob(
     Ok(buf)
 }
 
-fn validate_output_rel_path(rel_path: &str) -> anyhow::Result<PathBuf> {
-    if rel_path.is_empty() || rel_path.contains('\0') {
-        anyhow::bail!("invalid output rel_path: {rel_path:?}");
-    }
-    if rel_path.split('/').any(|seg| seg == "." || seg == "..") {
-        anyhow::bail!("output rel_path contains '.' or '..': {rel_path:?}");
-    }
-    let path = Path::new(rel_path);
-    let mut has_normal = false;
-    for comp in path.components() {
-        match comp {
-            Component::Normal(_) => has_normal = true,
-            _ => anyhow::bail!("non-normal component in output rel_path: {rel_path:?}"),
-        }
-    }
-    if !has_normal {
-        anyhow::bail!("empty output rel_path: {rel_path:?}");
-    }
-    Ok(path.to_path_buf())
-}
-
-/// Platform-independent testable inner codesign helper (gated `#[cfg(any(target_os = "macos", test))]`
-/// so Linux non-test `clippy --all-targets -- -D warnings` has zero `dead_code` warnings).
-#[cfg(any(target_os = "macos", test))]
-fn codesign_macho_file_with_runner<F>(
-    path: &Path,
-    is_executable: bool,
-    run_codesign: F,
-) -> anyhow::Result<bool>
-where
-    F: FnOnce(&Path) -> anyhow::Result<()>,
-{
-    use std::io::Read;
-
-    if !is_executable {
-        return Ok(false);
-    }
-    let mut file = fs::File::open(path)?;
-    let mut header = [0u8; 16];
-    let mut read = 0usize;
-    while read < header.len() {
-        match file.read(&mut header[read..]) {
-            Ok(0) => return Ok(false),
-            Ok(n) => read += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e.into()),
-        }
-    }
-    const MH_MAGIC_64: [u8; 4] = [0xcf, 0xfa, 0xed, 0xfe];
-    const MH_EXECUTE: u32 = 2;
-    if header[0..4] != MH_MAGIC_64 {
-        return Ok(false);
-    }
-    let filetype = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
-    if filetype != MH_EXECUTE {
-        return Ok(false);
-    }
-    run_codesign(path)?;
-    Ok(true)
-}
-
-/// Runs `codesign --force --sign - <path>` on a staged executable file BEFORE atomic
-/// `persist`/`rename` when `is_executable` is true and the file starts with a 16+ byte
-/// Mach-O 64-bit header having `MH_MAGIC_64` (`[0xcf, 0xfa, 0xed, 0xfe]`) and
-/// `filetype == MH_EXECUTE` (`2`), skipping `.dSYM` DWARF bundles (`MH_DSYM = 10`),
-/// objects (`MH_OBJECT = 1`), and dylibs (`MH_DYLIB = 6`). Zero-cost no-op on non-macOS hosts.
-fn maybe_codesign_staged_macho(path: &Path, is_executable: bool) -> anyhow::Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        codesign_macho_file_with_runner(path, is_executable, |p| {
-            let run = |prog: &str| {
-                std::process::Command::new(prog)
-                    .args(["--force", "--sign", "-"])
-                    .arg(p)
-                    .stdin(Stdio::null())
-                    .env_remove("SHARDC_AUTH_TOKEN")
-                    .output()
-            };
-            let output = match run("/usr/bin/codesign") {
-                Ok(out) => out,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => run("codesign")
-                    .with_context(|| format!("failed to invoke codesign on {}", p.display()))?,
-                Err(err) => {
-                    return Err(err).with_context(|| {
-                        format!("failed to invoke /usr/bin/codesign on {}", p.display())
-                    });
-                }
-            };
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                anyhow::bail!(
-                    "codesign --force --sign - {} failed ({}): {}",
-                    p.display(),
-                    output.status,
-                    stderr.trim()
-                );
-            }
-            Ok(())
-        })?;
-        Ok(())
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (path, is_executable);
-        Ok(())
-    }
-}
-
-fn copy_staged_to_dest_atomic(
-    staged_path: &Path,
-    dest: &Path,
-    is_executable: bool,
-    unlink_staged: bool,
-) -> anyhow::Result<()> {
-    let dest_parent = dest
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("output path {} has no parent", dest.display()))?;
-    let mut src = fs::File::open(staged_path)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dest_parent)?;
-    std::io::copy(&mut src, &mut tmp)?;
-    tmp.as_file().flush()?;
-    let mode = if is_executable { 0o755 } else { 0o644 };
-    tmp.as_file()
-        .set_permissions(fs::Permissions::from_mode(mode))?;
-    let tmp_path = tmp.into_temp_path();
-    maybe_codesign_staged_macho(&tmp_path, is_executable)?;
-    tmp_path.persist(dest).map_err(|e| e.error)?;
-    if unlink_staged {
-        let _ = fs::remove_file(staged_path);
-    }
-    Ok(())
-}
-
 #[allow(clippy::too_many_arguments)]
 fn materialize_remote_outputs(
     result: &ActionResult,
@@ -9552,8 +8988,9 @@ mod tests {
     use crate::client::classify::classify_rustc_args;
 
     use crate::client::dag::ResolvedDeps;
+    use crate::client::wrap_common::{build_crate_span_wire, codesign_macho_file_with_runner};
     use crate::coordinator::{CoordinatorState, serve_coordinator_on_listener};
-    use crate::proto::{InputKind, OutputFile};
+    use crate::proto::{CrateKindProto, CrateOutcomeProto, InputKind, OutputFile};
     use crate::worker::run_worker_with_shutdown;
     use tempfile::TempDir;
     use tokio::net::TcpListener;

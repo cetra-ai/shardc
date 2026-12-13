@@ -14,3 +14,4 @@ pub mod shadow;
 pub mod sysroot;
 pub mod trace;
 pub mod wrap;
+pub(crate) mod wrap_common;
