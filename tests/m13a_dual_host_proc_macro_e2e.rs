@@ -1593,6 +1593,8 @@ pub fn iso_mac(_input: TokenStream) -> TokenStream {
         source_bytes: 0,
         is_workspace_crate: false,
         parallel_frontend_threads: 0,
+        driver_kind: shardc::proto::DriverKind::Rustc as i32,
+        rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
     };
     let dummy_key = compute_action_key(&dummy_req);
     assert!(

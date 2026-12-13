@@ -63,8 +63,10 @@ USER 1000:1000
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
     | sh -s -- -y --default-toolchain "${RUST_TOOLCHAIN}" --profile minimal --no-modify-path \
     && for target in ${RUST_EXTRA_TARGETS}; do rustup target add --toolchain "${RUST_TOOLCHAIN}" "${target}" || exit 1; done \
+    && rustup component add --toolchain "${RUST_TOOLCHAIN}" clippy \
     && bwrap --version \
     && rustc -vV \
+    && "$(rustc --print sysroot)/bin/clippy-driver" -V \
     && rustup target list --installed \
     && /usr/bin/cc --version \
     && clang --version \

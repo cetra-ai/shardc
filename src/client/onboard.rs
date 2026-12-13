@@ -2761,6 +2761,7 @@ k = 1";
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: darwin_lld,
+            clippy_supported: false,
         };
 
         let mk_worker = |id: &str,

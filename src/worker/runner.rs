@@ -1943,9 +1943,11 @@ impl Drop for AssembleTasksGuard {
     }
 }
 
+type InFlightInstallKey = (String, String, bool, bool);
+
 struct InFlightInstallGuard {
-    in_flight: Arc<Mutex<HashSet<(String, String, bool)>>>,
-    key: (String, String, bool),
+    in_flight: Arc<Mutex<HashSet<InFlightInstallKey>>>,
+    key: InFlightInstallKey,
 }
 
 impl Drop for InFlightInstallGuard {
@@ -2229,6 +2231,7 @@ fn aggregate_toolchain_infos(
             aggregated[idx].bitcode_sharding_supported |= tc.info.bitcode_sharding_supported;
             aggregated[idx].parallel_frontend_supported |= tc.info.parallel_frontend_supported;
             aggregated[idx].cranelift_supported |= tc.info.cranelift_supported;
+            aggregated[idx].clippy_supported |= tc.info.clippy_supported;
             let existing = &mut aggregated[idx].target_triples;
             for triple in &tc.info.target_triples {
                 if !existing.contains(triple) {
@@ -2809,7 +2812,24 @@ async fn run_worker_inner(
         &config.worker.cas_listen,
         &config.worker.cas_advertise,
     )?;
-    let transport = CoordinatorClientTransport::from_worker_config(&config.worker)?;
+    anyhow::ensure!(
+        !(config.worker.auth_token_ssm_param.is_some()
+            && (config.worker.auth_token_file.is_some()
+                || config.worker.auth_token_env.is_some())),
+        "worker.auth_token_ssm_param cannot be combined with worker.auth_token_file or SHARDC_AUTH_TOKEN"
+    );
+    let transport = if let Some(ref ssm_param) = config.worker.auth_token_ssm_param {
+        let fetched = crate::worker::imds::fetch_ssm_parameter_via_imds(ssm_param).await?;
+        tracing::info!(
+            ssm_param = %ssm_param,
+            "loaded worker bearer token from AWS SSM Parameter Store via IMDSv2"
+        );
+        let mut worker_cfg = config.worker.clone();
+        worker_cfg.auth_token_env = Some(fetched);
+        CoordinatorClientTransport::from_worker_config(&worker_cfg)?
+    } else {
+        CoordinatorClientTransport::from_worker_config(&config.worker)?
+    };
     let (endpoint, auth_interceptor) = transport.build_endpoint(
         &config.worker.coordinator_url,
         Duration::from_secs(5),
@@ -3038,7 +3058,7 @@ async fn run_worker_inner(
     } else {
         None
     };
-    let in_flight_installs: Arc<Mutex<HashSet<(String, String, bool)>>> =
+    let in_flight_installs: Arc<Mutex<HashSet<InFlightInstallKey>>> =
         Arc::new(Mutex::new(HashSet::new()));
 
     let (direct_cas_auth, cas_advertise_url, _direct_cas_listener_guard) =
@@ -3801,6 +3821,8 @@ async fn run_worker_inner(
                                                 .any(|t| t == &req.target_triple)
                                             && (!req.require_cranelift
                                                 || tc.info.cranelift_supported)
+                                            && (!req.require_clippy
+                                                || tc.info.clippy_supported)
                                     });
                                     if already_installed {
                                         Some(aggregate_toolchain_infos(&guard, allow_sysroot_lld))
@@ -3828,6 +3850,7 @@ async fn run_worker_inner(
                                     req.commit_hash.clone(),
                                     req.target_triple.clone(),
                                     req.require_cranelift,
+                                    req.require_clippy,
                                 );
                                 let inserted = in_flight_installs
                                     .lock()
@@ -5784,6 +5807,18 @@ async fn run_assigned_job(
         .await;
         return;
     }
+    if req.driver_kind != crate::proto::DriverKind::Rustc as i32
+        && (shard_spec.is_some() || bitcode_shard_spec.is_some())
+    {
+        remove_cancel(&active_cancels, &job_id);
+        send_job_error(
+            &out_tx,
+            job_id,
+            "sharding is only supported for DRIVER_KIND_RUSTC".to_string(),
+        )
+        .await;
+        return;
+    }
     if is_sandboxed && shard_spec.is_some() {
         remove_cancel(&active_cancels, &job_id);
         send_job_error(
@@ -5928,8 +5963,11 @@ async fn run_assigned_job(
         .await;
         return;
     };
+    let is_rustc_driver = req.driver_kind == crate::proto::DriverKind::Rustc as i32;
+    let requires_clippy = crate::action_key::request_requires_clippy(&req);
     let MatchedToolchain {
         rustc_bin,
+        clippy_bin,
         host_triple: tc_host_triple,
         cgu_plugin_path,
         lld_bin: matched_lld_bin,
@@ -5937,6 +5975,23 @@ async fn run_assigned_job(
         parallel_frontend_supported: matched_parallel_frontend_supported,
         rustup_toolchain_name: _,
     } = matched;
+    let driver_exec_bin = if requires_clippy {
+        match clippy_bin {
+            Some(p) => p,
+            None => {
+                remove_cancel(&active_cancels, &job_id);
+                send_job_error(
+                    &out_tx,
+                    job_id,
+                    "matched toolchain missing clippy-driver binary".to_string(),
+                )
+                .await;
+                return;
+            }
+        }
+    } else {
+        rustc_bin
+    };
     let plugin_path = if require_cgu_plugin {
         match cgu_plugin_path {
             Some(p) => Some(p),
@@ -5994,7 +6049,8 @@ async fn run_assigned_job(
     let link_mode = request_link_mode(&req);
     let codegen_slot_cap =
         crate::coordinator::state::effective_codegen_slot_cap(&req.normalized_args);
-    let can_pipeline_rmeta = link_mode == LinkMode::None
+    let can_pipeline_rmeta = is_rustc_driver
+        && link_mode == LinkMode::None
         && crate::worker::executor::should_pipeline_rmeta(&req.normalized_args);
     let allow_overlapped_upload =
         crate::action_key::should_allow_overlapped_upload(&req) && validated_shard.is_none();
@@ -6074,7 +6130,8 @@ async fn run_assigned_job(
         }
     };
 
-    let effective_parallel_frontend_threads = if matched_parallel_frontend_supported
+    let effective_parallel_frontend_threads = if is_rustc_driver
+        && matched_parallel_frontend_supported
         && validated_shard.is_none()
         && requested_parallel_frontend_threads >= 2
     {
@@ -6103,7 +6160,7 @@ async fn run_assigned_job(
         ValidatedShardRole::Assemble => None,
     });
 
-    let (pipelined_tx, forwarder_task) = if disable_pipelining || is_sharded {
+    let (pipelined_tx, forwarder_task) = if !is_rustc_driver || disable_pipelining || is_sharded {
         (None, None)
     } else {
         let (tx, mut rx) = mpsc::channel::<PipelinedMetadataEmit>(4);
@@ -6481,7 +6538,7 @@ async fn run_assigned_job(
         .execute(
             ExecutionContext {
                 job_id: job_id.clone(),
-                rustc_bin,
+                rustc_bin: driver_exec_bin,
                 sandbox,
                 normalized_args,
                 normalized_env: req.normalized_env,
@@ -6709,6 +6766,7 @@ async fn send_job_error(
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct MatchedToolchain {
     rustc_bin: PathBuf,
+    clippy_bin: Option<PathBuf>,
     host_triple: String,
     cgu_plugin_path: Option<PathBuf>,
     lld_bin: Option<PathBuf>,
@@ -6766,6 +6824,7 @@ fn find_matching_toolchain_inner(
             Err(_) => return None,
         };
     let require_cranelift = crate::action_key::request_requires_cranelift(req);
+    let require_clippy = crate::action_key::request_requires_clippy(req);
     let require_darwin_lld = crate::worker::toolchain::is_darwin_target(&req.target_triple);
     let matches = |tc: &&DiscoveredToolchain, require_host: bool| -> bool {
         tc.info.rustc_release == req.rustc_release
@@ -6779,6 +6838,9 @@ fn find_matching_toolchain_inner(
                 .iter()
                 .any(|t| t == &req.target_triple)
             && (!require_cranelift || tc.info.cranelift_supported)
+            && (!require_clippy
+                || (tc.info.clippy_supported
+                    && tc.clippy_bin.as_ref().is_some_and(|p| p.is_file())))
             && (!require_cgu_plugin || tc.cgu_plugin_path.as_ref().is_some_and(|p| p.is_file()))
             && (!require_lld
                 || if require_darwin_lld {
@@ -6810,6 +6872,7 @@ fn find_matching_toolchain_inner(
         })
         .map(|tc| MatchedToolchain {
             rustc_bin: tc.rustc_bin.clone(),
+            clippy_bin: tc.clippy_bin.clone(),
             host_triple: tc.info.host_triple.clone(),
             cgu_plugin_path: tc.cgu_plugin_path.clone(),
             lld_bin: if require_lld && require_darwin_lld {
@@ -8596,11 +8659,13 @@ mod tests {
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            clippy_supported: false,
         };
         let toolchains = vec![
             DiscoveredToolchain {
                 info: base_info(vec!["x86_64-unknown-linux-gnu"]),
                 rustc_bin: PathBuf::from("/opt/sysroot-host/bin/rustc"),
+                clippy_bin: None,
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
@@ -8613,6 +8678,7 @@ mod tests {
                     "aarch64-unknown-linux-gnu",
                 ]),
                 rustc_bin: PathBuf::from("/opt/sysroot-cross/bin/rustc"),
+                clippy_bin: None,
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
@@ -8633,6 +8699,7 @@ mod tests {
             find_matching_toolchain(&toolchains, &cross_req, false),
             Some(MatchedToolchain {
                 rustc_bin: PathBuf::from("/opt/sysroot-cross/bin/rustc"),
+                clippy_bin: None,
                 host_triple: "x86_64-unknown-linux-gnu".to_string(),
                 cgu_plugin_path: None,
                 lld_bin: None,
@@ -8650,6 +8717,7 @@ mod tests {
             find_matching_toolchain(&toolchains, &host_req, false),
             Some(MatchedToolchain {
                 rustc_bin: PathBuf::from("/opt/sysroot-host/bin/rustc"),
+                clippy_bin: None,
                 host_triple: "x86_64-unknown-linux-gnu".to_string(),
                 cgu_plugin_path: None,
                 lld_bin: None,
@@ -8704,8 +8772,10 @@ mod tests {
                 parallel_frontend_supported: false,
                 cranelift_supported: false,
                 supports_darwin_lld_linking: false,
+                clippy_supported: false,
             },
             rustc_bin: PathBuf::from(bin),
+            clippy_bin: None,
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
@@ -8731,6 +8801,7 @@ mod tests {
             find_matching_toolchain(&linux_only, &pure_mac_req, false),
             Some(MatchedToolchain {
                 rustc_bin: PathBuf::from("/opt/linux/bin/rustc"),
+                clippy_bin: None,
                 host_triple: "x86_64-unknown-linux-gnu".to_string(),
                 cgu_plugin_path: None,
                 lld_bin: None,
@@ -8777,6 +8848,7 @@ mod tests {
             find_matching_toolchain(&both, &pure_mac_req, false),
             Some(MatchedToolchain {
                 rustc_bin: PathBuf::from("/opt/macos/bin/rustc"),
+                clippy_bin: None,
                 host_triple: "aarch64-apple-darwin".to_string(),
                 cgu_plugin_path: None,
                 lld_bin: None,
@@ -8998,8 +9070,10 @@ mod tests {
                 parallel_frontend_supported: false,
                 cranelift_supported: false,
                 supports_darwin_lld_linking: supported,
+                clippy_supported: false,
             },
             rustc_bin: PathBuf::from(bin),
+            clippy_bin: None,
             cgu_plugin_path: supported.then(|| PathBuf::from("/tmp/libshardc_codegen.so")),
             lld_bin: supported.then(|| PathBuf::from("/tmp/rust-lld")),
             darwin_lld_bin: supported.then(|| PathBuf::from("/tmp/rust-lld")),
@@ -9076,8 +9150,10 @@ mod tests {
                 parallel_frontend_supported,
                 cranelift_supported: false,
                 supports_darwin_lld_linking: false,
+                clippy_supported: false,
             },
             rustc_bin: PathBuf::from(bin),
+            clippy_bin: None,
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
@@ -9123,8 +9199,10 @@ mod tests {
                 parallel_frontend_supported: false,
                 cranelift_supported,
                 supports_darwin_lld_linking: false,
+                clippy_supported: false,
             },
             rustc_bin: PathBuf::from(bin),
+            clippy_bin: None,
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
@@ -9170,8 +9248,10 @@ mod tests {
                 parallel_frontend_supported: false,
                 cranelift_supported,
                 supports_darwin_lld_linking: false,
+                clippy_supported: false,
             },
             rustc_bin: PathBuf::from(bin),
+            clippy_bin: None,
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
@@ -9221,6 +9301,101 @@ mod tests {
     }
 
     #[test]
+    fn find_matching_toolchain_requires_clippy_bin_when_driver_is_clippy() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing_clippy = dir.path().join("missing-clippy-driver");
+        let ready_clippy = dir.path().join("ready-clippy-driver");
+        std::fs::write(&ready_clippy, b"#!/bin/sh\n").expect("write fake clippy-driver");
+
+        let make_tc = |bin: &str, clippy_supported: bool, clippy_bin: Option<PathBuf>| {
+            DiscoveredToolchain {
+                info: ToolchainInfo {
+                    rustc_release: "1.99.1".to_string(),
+                    commit_hash: "deadbeef12345678".to_string(),
+                    commit_date: "2026-09-01".to_string(),
+                    host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                    llvm_version: "22.0.0".to_string(),
+                    target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+                    cgu_sharding_supported: false,
+                    supports_sysroot_lld_linking: false,
+                    bitcode_sharding_supported: false,
+                    llvm_targets: Vec::new(),
+                    parallel_frontend_supported: false,
+                    cranelift_supported: false,
+                    supports_darwin_lld_linking: false,
+                    clippy_supported,
+                },
+                rustc_bin: PathBuf::from(bin),
+                clippy_bin,
+                cgu_plugin_path: None,
+                lld_bin: None,
+                darwin_lld_bin: None,
+                llvm_lib_path: None,
+                rustup_toolchain_name: None,
+            }
+        };
+
+        let toolchains = vec![
+            make_tc("/opt/no-clippy/bin/rustc", false, None),
+            make_tc("/opt/missing-file/bin/rustc", true, Some(missing_clippy)),
+            make_tc(
+                "/opt/with-clippy/bin/rustc",
+                true,
+                Some(ready_clippy.clone()),
+            ),
+        ];
+
+        let rustc_req = ExecuteRequest {
+            rustc_release: "1.99.1".to_string(),
+            rustc_commit_hash: "deadbeef12345678".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "22.0.0".to_string(),
+            driver_kind: crate::proto::DriverKind::Rustc as i32,
+            ..Default::default()
+        };
+        assert_eq!(
+            find_matching_toolchain(&toolchains, &rustc_req, false),
+            Some(MatchedToolchain {
+                rustc_bin: PathBuf::from("/opt/no-clippy/bin/rustc"),
+                clippy_bin: None,
+                host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                cgu_plugin_path: None,
+                lld_bin: None,
+                llvm_lib_path: None,
+                parallel_frontend_supported: false,
+                rustup_toolchain_name: None,
+            })
+        );
+
+        let clippy_req = ExecuteRequest {
+            driver_kind: crate::proto::DriverKind::Clippy as i32,
+            ..rustc_req
+        };
+        assert_eq!(
+            find_matching_toolchain(&toolchains[..2], &clippy_req, false),
+            None
+        );
+        assert_eq!(
+            find_matching_toolchain(&toolchains, &clippy_req, false),
+            Some(MatchedToolchain {
+                rustc_bin: PathBuf::from("/opt/with-clippy/bin/rustc"),
+                clippy_bin: Some(ready_clippy),
+                host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                cgu_plugin_path: None,
+                lld_bin: None,
+                llvm_lib_path: None,
+                parallel_frontend_supported: false,
+                rustup_toolchain_name: None,
+            })
+        );
+
+        let aggregated = aggregate_toolchain_infos(&toolchains, false);
+        assert_eq!(aggregated.len(), 1);
+        assert!(aggregated[0].clippy_supported);
+    }
+
+    #[test]
     fn worker_hydrate_cached_cgu_plugins_sets_flag_only_for_cached_nightly() {
         let dir = tempfile::tempdir().expect("tempdir");
         let plugins_dir = dir.path();
@@ -9255,8 +9430,10 @@ mod tests {
                     parallel_frontend_supported: false,
                     cranelift_supported: false,
                     supports_darwin_lld_linking: false,
+                    clippy_supported: false,
                 },
                 rustc_bin: PathBuf::from("/opt/nightly-cached/bin/rustc"),
+                clippy_bin: None,
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
@@ -9278,8 +9455,10 @@ mod tests {
                     parallel_frontend_supported: false,
                     cranelift_supported: false,
                     supports_darwin_lld_linking: false,
+                    clippy_supported: false,
                 },
                 rustc_bin: PathBuf::from("/opt/nightly-uncached/bin/rustc"),
+                clippy_bin: None,
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
@@ -9301,8 +9480,10 @@ mod tests {
                     parallel_frontend_supported: false,
                     cranelift_supported: false,
                     supports_darwin_lld_linking: false,
+                    clippy_supported: false,
                 },
                 rustc_bin: PathBuf::from("/opt/stable/bin/rustc"),
+                clippy_bin: None,
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
@@ -9345,8 +9526,10 @@ mod tests {
                 parallel_frontend_supported: false,
                 cranelift_supported: false,
                 supports_darwin_lld_linking: false,
+                clippy_supported: false,
             },
             rustc_bin: PathBuf::from(bin),
+            clippy_bin: None,
             cgu_plugin_path: plugin,
             lld_bin: None,
             darwin_lld_bin: None,
@@ -9374,6 +9557,7 @@ mod tests {
             find_matching_toolchain(&toolchains, &req, false),
             Some(MatchedToolchain {
                 rustc_bin: PathBuf::from("/opt/no-plugin/bin/rustc"),
+                clippy_bin: None,
                 host_triple: "x86_64-unknown-linux-gnu".to_string(),
                 cgu_plugin_path: None,
                 lld_bin: None,
@@ -9388,6 +9572,7 @@ mod tests {
             find_matching_toolchain(&toolchains, &req, true),
             Some(MatchedToolchain {
                 rustc_bin: PathBuf::from("/opt/ready-plugin/bin/rustc"),
+                clippy_bin: None,
                 host_triple: "x86_64-unknown-linux-gnu".to_string(),
                 cgu_plugin_path: Some(ready_plugin),
                 lld_bin: None,
@@ -10337,8 +10522,10 @@ mod tests {
                 parallel_frontend_supported: false,
                 cranelift_supported: false,
                 supports_darwin_lld_linking: false,
+                clippy_supported: false,
             },
             rustc_bin: PathBuf::from(bin),
+            clippy_bin: None,
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
@@ -10379,6 +10566,7 @@ mod tests {
             find_matching_toolchain(&toolchains, &aarch64_native_req, false),
             Some(MatchedToolchain {
                 rustc_bin: PathBuf::from("/opt/aarch64/bin/rustc"),
+                clippy_bin: None,
                 host_triple: "aarch64-unknown-linux-gnu".to_string(),
                 cgu_plugin_path: None,
                 lld_bin: None,
@@ -10419,6 +10607,7 @@ mod tests {
                 ..toolchains[0].info.clone()
             },
             rustc_bin: toolchains[0].rustc_bin.clone(),
+            clippy_bin: None,
             cgu_plugin_path: None,
             lld_bin: Some(real_lld.clone()),
             darwin_lld_bin: None,
@@ -10429,6 +10618,7 @@ mod tests {
             find_matching_toolchain(&vsys_toolchains, &virtual_sysroot_req, false),
             Some(MatchedToolchain {
                 rustc_bin: PathBuf::from("/opt/x86_64/bin/rustc"),
+                clippy_bin: None,
                 host_triple: "x86_64-unknown-linux-gnu".to_string(),
                 cgu_plugin_path: None,
                 lld_bin: Some(real_lld),
@@ -10507,8 +10697,10 @@ mod tests {
                 parallel_frontend_supported: false,
                 cranelift_supported: false,
                 supports_darwin_lld_linking: false,
+                clippy_supported: false,
             },
             rustc_bin: PathBuf::from("/opt/rustc/bin/rustc"),
+            clippy_bin: None,
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
@@ -10693,8 +10885,10 @@ mod tests {
                 parallel_frontend_supported: true,
                 cranelift_supported: false,
                 supports_darwin_lld_linking: false,
+                clippy_supported: false,
             },
             rustc_bin: PathBuf::from("/opt/rustc/bin/rustc"),
+            clippy_bin: None,
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
@@ -11698,8 +11892,10 @@ mod tests {
                 parallel_frontend_supported: false,
                 cranelift_supported: false,
                 supports_darwin_lld_linking: false,
+                clippy_supported: false,
             },
             rustc_bin: PathBuf::from("/opt/aarch64/bin/rustc"),
+            clippy_bin: None,
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
@@ -12631,6 +12827,7 @@ mod tests {
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            clippy_supported: false,
         };
 
         let req = ExecuteRequest {
@@ -12650,6 +12847,7 @@ mod tests {
                 ..base_info.clone()
             },
             rustc_bin: PathBuf::from("/opt/lld-only/bin/rustc"),
+            clippy_bin: None,
             cgu_plugin_path: None,
             lld_bin: Some(lld_path.clone()),
             darwin_lld_bin: None,
@@ -12663,6 +12861,7 @@ mod tests {
                 ..base_info.clone()
             },
             rustc_bin: PathBuf::from("/opt/llvm-only/bin/rustc"),
+            clippy_bin: None,
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
@@ -12676,6 +12875,7 @@ mod tests {
                 ..base_info
             },
             rustc_bin: PathBuf::from("/opt/both/bin/rustc"),
+            clippy_bin: None,
             cgu_plugin_path: None,
             lld_bin: Some(lld_path.clone()),
             darwin_lld_bin: None,
@@ -12716,6 +12916,7 @@ mod tests {
             ),
             Some(MatchedToolchain {
                 rustc_bin: PathBuf::from("/opt/both/bin/rustc"),
+                clippy_bin: None,
                 host_triple: "x86_64-unknown-linux-gnu".to_string(),
                 cgu_plugin_path: None,
                 lld_bin: Some(lld_path),
@@ -14873,8 +15074,10 @@ mod tests {
                 parallel_frontend_supported: false,
                 cranelift_supported: false,
                 supports_darwin_lld_linking: false,
+                clippy_supported: false,
             },
             rustc_bin: PathBuf::from("/opt/rustup/bin/rustc"),
+            clippy_bin: None,
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,

@@ -815,6 +815,8 @@ async fn e2e_cross_host_simulated_darwin_client_executes_on_linux_worker_and_sha
         source_bytes: 0,
         is_workspace_crate: false,
         parallel_frontend_threads: 0,
+        driver_kind: shardc::proto::DriverKind::Rustc as i32,
+        rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
     };
 
     let mut exec = coord.exec_client.clone();
@@ -896,6 +898,7 @@ async fn e2e_dylib_proc_macro_enforces_host_abi_isolation_and_skips_linux_auto_i
         parallel_frontend_supported: false,
         cranelift_supported: false,
         supports_darwin_lld_linking: false,
+        clippy_supported: false,
     };
 
     let mut w_linux = MockWorkerHandle::connect(
@@ -982,6 +985,8 @@ async fn e2e_dylib_proc_macro_enforces_host_abi_isolation_and_skips_linux_auto_i
         source_bytes: 0,
         is_workspace_crate: false,
         parallel_frontend_threads: 0,
+        driver_kind: shardc::proto::DriverKind::Rustc as i32,
+        rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
     };
 
     // 1. Only Linux worker online: must return UnavailableReason, never AssignJob, never InstallToolchain.
@@ -1020,6 +1025,7 @@ async fn e2e_dylib_proc_macro_enforces_host_abi_isolation_and_skips_linux_auto_i
         parallel_frontend_supported: false,
         cranelift_supported: false,
         supports_darwin_lld_linking: false,
+        clippy_supported: false,
     };
     let mut w_macos = MockWorkerHandle::connect(
         coord.channel.clone(),
@@ -1077,6 +1083,7 @@ async fn e2e_cross_target_auto_install_dispatched_to_linux_worker() {
         parallel_frontend_supported: false,
         cranelift_supported: false,
         supports_darwin_lld_linking: false,
+        clippy_supported: false,
     };
 
     let mut w_linux = MockWorkerHandle::connect(
@@ -1149,6 +1156,8 @@ async fn e2e_cross_target_auto_install_dispatched_to_linux_worker() {
         source_bytes: 0,
         is_workspace_crate: false,
         parallel_frontend_threads: 0,
+        driver_kind: shardc::proto::DriverKind::Rustc as i32,
+        rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
     };
 
     let mut s1 = exec.execute(req.clone()).await.unwrap().into_inner();

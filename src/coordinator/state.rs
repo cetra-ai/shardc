@@ -1,5 +1,5 @@
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -12,14 +12,20 @@ use uuid::Uuid;
 use crate::action_cache::{ActionCache, LEGACY_NAMESPACE, PUBLIC_NAMESPACE};
 use crate::action_key::{
     canonical_ws_rel_dir, request_has_tree_bundles, request_needs_glibc,
-    request_requires_cranelift, request_requires_host_abi, requested_manifest_dir_mount,
+    request_requires_clippy, request_requires_cranelift, request_requires_host_abi,
+    requested_manifest_dir_mount,
 };
 use crate::cas::{CasBlobKey, CasError, CasKeyMode, CasStore, HotChunkCache, PinGuard};
 use crate::config::{
     Config, CoordinatorConfig, MAX_WARM_TENANTS_PER_HEARTBEAT, is_microvm_mode, is_sandboxed_mode,
     normalize_and_validate_sandbox_mode, normalize_tenant_pool, validate_pool_name,
 };
-use crate::coordinator::auth::{AuthPrincipal, LiveTrialStatus, TokenStore, TrialLimitViolation};
+use crate::coordinator::admin_events::{
+    ActiveJobKindSnapshot, AdminEventCategory, AdminEventRingBuffer, AdminEventSeverity,
+};
+use crate::coordinator::auth::{
+    AuthPrincipal, LiveTrialStatus, TenantPolicy, TenantQuotas, TokenStore, TrialLimitViolation,
+};
 use crate::coordinator::builds::BuildStore;
 use crate::coordinator::cas_visibility::CasVisibilityStore;
 use crate::coordinator::crates_io::CratesIoFetcher;
@@ -82,6 +88,7 @@ async fn run_s3_spill_dispatcher(
     cas: Arc<CasStore>,
     s3: Arc<S3CasStore>,
     inflight: Arc<Mutex<HashSet<String>>>,
+    admin_events: Arc<AdminEventRingBuffer>,
 ) {
     let sem = Arc::new(tokio::sync::Semaphore::new(S3_SPILL_MAX_CONCURRENCY));
     while let Some((digest, raw_size_bytes)) = rx.recv().await {
@@ -91,6 +98,7 @@ async fn run_s3_spill_dispatcher(
         };
         let cas = Arc::clone(&cas);
         let s3 = Arc::clone(&s3);
+        let admin_events = Arc::clone(&admin_events);
         tokio::spawn(async move {
             let _guard = guard;
             let _permit = permit;
@@ -110,6 +118,14 @@ async fn run_s3_spill_dispatcher(
                     raw_size_bytes,
                     error = %err,
                     "background S3 CAS spill upload failed"
+                );
+                admin_events.record(
+                    AdminEventSeverity::Warn,
+                    AdminEventCategory::CasError,
+                    None,
+                    None,
+                    None,
+                    format!("background S3 CAS spill upload failed for {digest}: {err}"),
                 );
             }
         });
@@ -654,6 +670,9 @@ pub(crate) fn should_try_bitcode_sharding(
     config: &CoordinatorConfig,
     req: &ExecuteRequest,
 ) -> bool {
+    if req.driver_kind != crate::proto::DriverKind::Rustc as i32 {
+        return false;
+    }
     if config.cgu_shard_min_duration_ms == 0 {
         return true;
     }
@@ -672,6 +691,9 @@ pub(crate) fn effective_requested_parallel_frontend_threads(
     config: &CoordinatorConfig,
     req: &ExecuteRequest,
 ) -> u32 {
+    if req.driver_kind != crate::proto::DriverKind::Rustc as i32 {
+        return 0;
+    }
     let coord = if (2..=crate::config::MAX_PARALLEL_FRONTEND_THREADS)
         .contains(&config.parallel_frontend_threads)
     {
@@ -829,6 +851,7 @@ struct InFlightBitcodeTask {
     namespace: String,
     parent_job_id: String,
     cgu_id: String,
+    started_at_unix_secs: u64,
     done_tx: oneshot::Sender<BitcodeCguDone>,
 }
 
@@ -844,6 +867,9 @@ struct InFlightJob {
     worker_id: String,
     session_id: u64,
     namespace: String,
+    label: String,
+    kind: ActiveJobKindSnapshot,
+    started_at_unix_secs: u64,
     tenant_max_concurrent_jobs: Option<u32>,
     event_tx: mpsc::UnboundedSender<JobEvent>,
     pipelined_sent: u8,
@@ -868,6 +894,7 @@ struct RustWaiterSpec {
     requires_workspace_layout: bool,
     require_cranelift: bool,
     require_darwin_dsymutil: bool,
+    require_clippy: bool,
 }
 
 #[derive(Debug)]
@@ -920,7 +947,8 @@ impl Drop for QueueWaiterGuard {
     }
 }
 
-type TenantAutoInstallTuple = (String, String, bool);
+type TenantAutoInstallTuple = (String, String, bool, bool);
+type AutoInstallHistoryKey = (String, String, String, bool, bool);
 type TenantAutoInstallQuotaMap = HashMap<String, Vec<(Instant, TenantAutoInstallTuple)>>;
 
 #[derive(Debug, Default)]
@@ -932,7 +960,7 @@ struct RegistryInner {
     tenant_active_jobs: HashMap<String, usize>,
     tenant_active_since: HashMap<String, Instant>,
     tenant_queued_waiters: HashMap<String, usize>,
-    auto_install_history: HashMap<(String, String, String, bool), Instant>,
+    auto_install_history: HashMap<AutoInstallHistoryKey, Instant>,
     tenant_auto_install_quota: TenantAutoInstallQuotaMap,
     wait_queue: BTreeMap<u64, QueuedWaiter>,
     next_waiter_seq: u64,
@@ -1008,6 +1036,63 @@ pub struct AdminWorkersSnapshot {
     pub ready_occupied_slots: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinishedJobMeta {
+    pub worker_id: String,
+    pub namespace: String,
+    pub label: String,
+    pub kind: ActiveJobKindSnapshot,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinishedBitcodeTaskMeta {
+    pub worker_id: String,
+    pub namespace: String,
+    pub cgu_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveJobSnapshot {
+    pub job_id: String,
+    pub worker_id: String,
+    pub tenant_id: String,
+    pub label: String,
+    pub kind: ActiveJobKindSnapshot,
+    pub cpu_slots: u32,
+    pub started_at_unix_secs: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TenantAdminSummarySnapshot {
+    pub tenant_id: String,
+    pub active_jobs: u32,
+    pub queued_jobs: u32,
+    pub private_cas_bytes: u64,
+    pub suspended: bool,
+    pub quotas: Option<TenantQuotas>,
+    pub trial_active_compile_ms: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AdminOverviewSnapshot {
+    pub coordinator_started_at_unix_secs: u64,
+    pub cluster_cores: u32,
+    pub ready_occupied_slots: u64,
+    pub wait_queue_depth: u64,
+    pub dispatchable_wait_queue_depth: u64,
+    pub pool_wait_queue_depths: BTreeMap<String, u64>,
+    pub workers: Vec<AdminWorkerSnapshot>,
+    pub active_jobs: Vec<ActiveJobSnapshot>,
+    pub cas_bytes: u64,
+    pub cas_blobs: u64,
+    pub s3_cas_bytes: u64,
+    pub s3_cas_blobs: u64,
+    pub action_cache_hits: u64,
+    pub action_cache_misses: u64,
+    pub prewarm_queue_counts: PrewarmQueueCounts,
+    pub tenants: Vec<TenantAdminSummarySnapshot>,
+}
+
 #[derive(Debug, Clone)]
 pub struct DrainWorkerOutcome {
     pub found: bool,
@@ -1054,6 +1139,7 @@ pub struct CoordinatorState {
     pub prewarm_queue: Arc<PrewarmQueueStore>,
     pub live_uploads: Arc<LiveUploadRegistry>,
     pub s3_cas: Option<Arc<S3CasStore>>,
+    pub admin_events: Arc<AdminEventRingBuffer>,
     s3_spill_tx: Mutex<Option<mpsc::Sender<(String, u64)>>>,
     s3_spill_inflight: Arc<Mutex<HashSet<String>>>,
     pending_presigned_uploads: Mutex<HashMap<(String, String), PendingPresignedUpload>>,
@@ -1317,6 +1403,7 @@ impl CoordinatorState {
             prewarm_queue,
             live_uploads: Arc::new(LiveUploadRegistry::default()),
             s3_cas,
+            admin_events: Arc::new(AdminEventRingBuffer::default()),
             s3_spill_tx: Mutex::new(None),
             s3_spill_inflight: Arc::new(Mutex::new(HashSet::new())),
             pending_presigned_uploads: Mutex::new(HashMap::new()),
@@ -1415,6 +1502,10 @@ impl CoordinatorState {
 
     pub fn cache_misses(&self) -> u64 {
         self.action_cache_misses.load(Ordering::Relaxed)
+    }
+
+    pub fn started_at_unix_secs(&self) -> u64 {
+        self.started_at_unix_secs
     }
 
     pub fn is_tenant_suspended(&self, tenant_id: &str) -> bool {
@@ -1697,6 +1788,7 @@ impl CoordinatorState {
         let requires_workspace_layout = canonical_ws_rel_dir(req).is_some();
         let require_cranelift = request_requires_cranelift(req);
         let require_darwin_dsymutil = crate::action_key::request_requires_darwin_dsymutil(req);
+        let require_clippy = request_requires_clippy(req);
         let clamped_est_ms = req
             .estimated_duration_ms
             .min(self.config.max_estimated_duration_ms);
@@ -1716,6 +1808,7 @@ impl CoordinatorState {
             requires_workspace_layout,
             require_cranelift,
             require_darwin_dsymutil,
+            require_clippy,
         }));
         self.insert_waiter_entry_locked(inner, kind, exclude_worker_id, clamped_est_ms, access)
     }
@@ -1889,7 +1982,7 @@ impl CoordinatorState {
             };
         let returned_secret = direct_fetch_hmac_secret.clone();
 
-        let (orphaned_senders, orphaned_bitcode, old_shutdown_tx) = {
+        let (orphaned_senders, orphaned_bitcode, old_shutdown_tx, worker_id_for_event, replaced_info) = {
             let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
             if self.is_multi_tenant()
                 && let Some(existing) = inner.workers.get(&reg.worker_id)
@@ -1902,8 +1995,9 @@ impl CoordinatorState {
             }
             inner
                 .auto_install_history
-                .retain(|(wid, _, _, _), _| wid != &reg.worker_id);
+                .retain(|(wid, _, _, _, _), _| wid != &reg.worker_id);
             let connected_at_unix_secs = current_unix_secs();
+            let worker_id_for_event = reg.worker_id.clone();
             let new_entry = WorkerSessionEntry {
                 worker_id: reg.worker_id.clone(),
                 session_id,
@@ -1943,7 +2037,9 @@ impl CoordinatorState {
             let mut bitcode_orphans = Vec::new();
             let mut credits = Vec::new();
             let mut old_shutdown = None;
+            let mut replaced_info: Option<(String, usize)> = None;
             if let Some(mut old) = old_entry {
+                let replaced_pool = old.tenant_pool.clone();
                 old_shutdown = old.shutdown_tx.take();
                 drain_worker_orphans_locked(
                     &mut inner,
@@ -1952,18 +2048,40 @@ impl CoordinatorState {
                     &mut bitcode_orphans,
                     &mut credits,
                 );
+                let orphan_count = senders.len() + bitcode_orphans.len();
+                if orphan_count > 0 {
+                    replaced_info = Some((replaced_pool, orphan_count));
+                }
             }
             for (ns, ms) in credits {
                 self.credit_active_compile_ms(&ns, ms);
             }
             wake_eligible_waiters_locked(&mut inner);
-            (senders, bitcode_orphans, old_shutdown)
+            (
+                senders,
+                bitcode_orphans,
+                old_shutdown,
+                worker_id_for_event,
+                replaced_info,
+            )
         };
 
         if let Some(old_tx) = old_shutdown_tx {
             let _ = old_tx.send(());
         }
         notify_worker_orphans(orphaned_senders, orphaned_bitcode, "worker session replaced");
+        if let Some((replaced_pool, orphan_count)) = replaced_info {
+            self.admin_events.record(
+                AdminEventSeverity::Error,
+                AdminEventCategory::WorkerDisconnect,
+                Some(worker_id_for_event),
+                None,
+                None,
+                format!(
+                    "worker session replaced with {orphan_count} orphaned job(s) (pool={replaced_pool})"
+                ),
+            );
+        }
         Ok(returned_secret)
     }
 
@@ -2176,7 +2294,7 @@ impl CoordinatorState {
     }
 
     pub fn unregister_worker_session(&self, worker_id: &str, session_id: u64) {
-        let (orphaned_senders, orphaned_bitcode) = {
+        let (orphaned_senders, orphaned_bitcode, was_draining, pool, orphan_count, remaining_ready) = {
             let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
             let is_owner = inner
                 .workers
@@ -2186,9 +2304,11 @@ impl CoordinatorState {
                 return;
             }
             let old = inner.workers.remove(worker_id).expect("checked above");
+            let was_draining = old.draining;
+            let pool = old.tenant_pool.clone();
             inner
                 .auto_install_history
-                .retain(|(wid, _, _, _), _| wid != worker_id);
+                .retain(|(wid, _, _, _, _), _| wid != worker_id);
             let mut senders = Vec::new();
             let mut bitcode_orphans = Vec::new();
             let mut credits = Vec::new();
@@ -2199,14 +2319,45 @@ impl CoordinatorState {
                 &mut bitcode_orphans,
                 &mut credits,
             );
+            let orphan_count = senders.len() + bitcode_orphans.len();
+            let remaining_ready = inner.workers.values().filter(|w| !w.draining).count();
             for (ns, ms) in credits {
                 self.credit_active_compile_ms(&ns, ms);
             }
             wake_eligible_waiters_locked(&mut inner);
-            (senders, bitcode_orphans)
+            (
+                senders,
+                bitcode_orphans,
+                was_draining,
+                pool,
+                orphan_count,
+                remaining_ready,
+            )
         };
 
         notify_worker_orphans(orphaned_senders, orphaned_bitcode, "worker disconnected");
+        if !was_draining || orphan_count > 0 {
+            let severity = if remaining_ready == 0 {
+                AdminEventSeverity::Critical
+            } else {
+                AdminEventSeverity::Error
+            };
+            let message = if was_draining {
+                format!(
+                    "draining worker disconnected with {orphan_count} orphaned job(s) (pool={pool})"
+                )
+            } else {
+                format!("worker disconnected unexpectedly (pool={pool}, orphaned_jobs={orphan_count})")
+            };
+            self.admin_events.record(
+                severity,
+                AdminEventCategory::WorkerDisconnect,
+                Some(worker_id.to_string()),
+                None,
+                None,
+                message,
+            );
+        }
     }
 
     /// Updates worker liveness, metrics, and bounded `warm_tenants`.
@@ -2301,7 +2452,14 @@ impl CoordinatorState {
 
     pub fn expire_stale_workers(&self, now: Instant) -> Vec<String> {
         let lease_ttl = Duration::from_secs(self.config.lease_ttl_secs.max(1));
-        let (evicted_ids, shutdown_txs, orphaned_senders, orphaned_bitcode) = {
+        let (
+            evicted_ids,
+            shutdown_txs,
+            orphaned_senders,
+            orphaned_bitcode,
+            evicted_details,
+            remaining_ready,
+        ) = {
             let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
             let expired_ids: Vec<String> = inner
                 .workers
@@ -2314,8 +2472,11 @@ impl CoordinatorState {
             let mut senders = Vec::new();
             let mut bitcode_orphans = Vec::new();
             let mut credits = Vec::new();
+            let mut evicted_details: Vec<(String, String, usize)> = Vec::new();
             for worker_id in &expired_ids {
                 if let Some(mut old) = inner.workers.remove(worker_id) {
+                    let pool = old.tenant_pool.clone();
+                    let before_orphans = senders.len() + bitcode_orphans.len();
                     if let Some(stx) = old.shutdown_tx.take() {
                         shutdown_txs.push(stx);
                     }
@@ -2326,18 +2487,28 @@ impl CoordinatorState {
                         &mut bitcode_orphans,
                         &mut credits,
                     );
+                    let orphans = (senders.len() + bitcode_orphans.len()) - before_orphans;
+                    evicted_details.push((worker_id.clone(), pool, orphans));
                     inner
                         .auto_install_history
-                        .retain(|(wid, _, _, _), _| wid != worker_id);
+                        .retain(|(wid, _, _, _, _), _| wid != worker_id);
                 }
             }
+            let remaining_ready = inner.workers.values().filter(|w| !w.draining).count();
             for (ns, ms) in credits {
                 self.credit_active_compile_ms(&ns, ms);
             }
             if !expired_ids.is_empty() {
                 wake_eligible_waiters_locked(&mut inner);
             }
-            (expired_ids, shutdown_txs, senders, bitcode_orphans)
+            (
+                expired_ids,
+                shutdown_txs,
+                senders,
+                bitcode_orphans,
+                evicted_details,
+                remaining_ready,
+            )
         };
 
         for stx in shutdown_txs {
@@ -2348,6 +2519,23 @@ impl CoordinatorState {
             orphaned_bitcode,
             "worker heartbeat lease expired",
         );
+        if !evicted_details.is_empty() {
+            let severity = if remaining_ready == 0 {
+                AdminEventSeverity::Critical
+            } else {
+                AdminEventSeverity::Error
+            };
+            for (wid, pool, orphans) in evicted_details {
+                self.admin_events.record(
+                    severity,
+                    AdminEventCategory::WorkerDisconnect,
+                    Some(wid),
+                    None,
+                    None,
+                    format!("worker heartbeat lease expired (pool={pool}, orphaned_jobs={orphans})"),
+                );
+            }
+        }
         evicted_ids
     }
 
@@ -2394,6 +2582,7 @@ impl CoordinatorState {
         let requires_manifest_dir_mount = requested_manifest_dir_mount(req).is_some();
         let requires_workspace_layout = canonical_ws_rel_dir(req).is_some();
         let require_cranelift = request_requires_cranelift(req);
+        let require_clippy = request_requires_clippy(req);
 
         let clamped_est_ms = req
             .estimated_duration_ms
@@ -2513,6 +2702,7 @@ impl CoordinatorState {
                         req.rustc_commit_hash.clone(),
                         req.target_triple.clone(),
                         require_cranelift,
+                        require_clippy,
                     );
                     if !auto_install_history.contains_key(&key) {
                         candidate_workers.push((w.worker_id.clone(), w.tx.clone()));
@@ -2528,6 +2718,7 @@ impl CoordinatorState {
                                     req.rustc_commit_hash.clone(),
                                     req.target_triple.clone(),
                                     require_cranelift,
+                                    require_clippy,
                                 ),
                                 limit,
                                 now,
@@ -2552,6 +2743,7 @@ impl CoordinatorState {
                                 req.rustc_commit_hash.clone(),
                                 req.target_triple.clone(),
                                 require_cranelift,
+                                require_clippy,
                             );
                             if let Entry::Vacant(e) = auto_install_history.entry(key) {
                                 e.insert(now);
@@ -2737,6 +2929,9 @@ impl CoordinatorState {
                 worker_id: worker_id.clone(),
                 session_id,
                 namespace: access.namespace.clone(),
+                label: extract_crate_name_from_execute_request(req),
+                kind: ActiveJobKindSnapshot::Rust,
+                started_at_unix_secs: current_unix_secs(),
                 tenant_max_concurrent_jobs: access.max_concurrent_jobs,
                 event_tx,
                 pipelined_sent: 0,
@@ -2797,6 +2992,25 @@ impl CoordinatorState {
         access: &DispatchAccess,
         target_triple: &str,
         language: &str,
+        exclude_worker_id: Option<&str>,
+        waiter_guard: Option<&QueueWaiterGuard>,
+    ) -> AssignCJobOutcome {
+        self.try_assign_c_job_with_label(
+            access,
+            target_triple,
+            language,
+            "",
+            exclude_worker_id,
+            waiter_guard,
+        )
+    }
+
+    pub fn try_assign_c_job_with_label(
+        &self,
+        access: &DispatchAccess,
+        target_triple: &str,
+        language: &str,
+        label: &str,
         exclude_worker_id: Option<&str>,
         waiter_guard: Option<&QueueWaiterGuard>,
     ) -> AssignCJobOutcome {
@@ -2912,6 +3126,9 @@ impl CoordinatorState {
                 worker_id: worker_id.clone(),
                 session_id,
                 namespace: access.namespace.clone(),
+                label: label.to_string(),
+                kind: ActiveJobKindSnapshot::C,
+                started_at_unix_secs: current_unix_secs(),
                 tenant_max_concurrent_jobs: access.max_concurrent_jobs,
                 event_tx,
                 pipelined_sent: 0,
@@ -2950,6 +3167,9 @@ impl CoordinatorState {
         explicit_codegen_units: Option<u32>,
         access: &DispatchAccess,
     ) -> Option<ShardedAssignment> {
+        if req.driver_kind != crate::proto::DriverKind::Rustc as i32 {
+            return None;
+        }
         if req.rustc_commit_hash == "unknown" || req.rustc_commit_hash.is_empty() {
             return None;
         }
@@ -3014,6 +3234,8 @@ impl CoordinatorState {
             .collect();
 
         let parent_job_id = Uuid::new_v4().to_string();
+        let crate_label = extract_crate_name_from_execute_request(req);
+        let now_secs = current_unix_secs();
         let mut shards = Vec::with_capacity(best_k);
         for (idx, wid) in chosen_ids.into_iter().enumerate() {
             let job_id = if idx == 0 {
@@ -3036,6 +3258,9 @@ impl CoordinatorState {
                     worker_id: worker_id.clone(),
                     session_id,
                     namespace: access.namespace.clone(),
+                    label: crate_label.clone(),
+                    kind: ActiveJobKindSnapshot::Rust,
+                    started_at_unix_secs: now_secs,
                     tenant_max_concurrent_jobs: access.max_concurrent_jobs,
                     event_tx,
                     pipelined_sent: 0,
@@ -3087,6 +3312,9 @@ impl CoordinatorState {
         explicit_codegen_units: Option<u32>,
         access: &DispatchAccess,
     ) -> Option<ClientShardsAssignment> {
+        if req.driver_kind != crate::proto::DriverKind::Rustc as i32 {
+            return None;
+        }
         if req.rustc_commit_hash == "unknown"
             || req.rustc_commit_hash.is_empty()
             || max_remote_shards == 0
@@ -3157,6 +3385,8 @@ impl CoordinatorState {
             .collect();
 
         let parent_job_id = Uuid::new_v4().to_string();
+        let crate_label = extract_crate_name_from_execute_request(req);
+        let now_secs = current_unix_secs();
         let mut shards = Vec::with_capacity(best_m);
         for (idx, wid) in chosen_ids.into_iter().enumerate() {
             let shard_index = (idx + 1) as u32;
@@ -3176,6 +3406,9 @@ impl CoordinatorState {
                     worker_id: worker_id.clone(),
                     session_id,
                     namespace: access.namespace.clone(),
+                    label: crate_label.clone(),
+                    kind: ActiveJobKindSnapshot::Rust,
+                    started_at_unix_secs: now_secs,
                     tenant_max_concurrent_jobs: access.max_concurrent_jobs,
                     event_tx,
                     pipelined_sent: 0,
@@ -3212,6 +3445,9 @@ impl CoordinatorState {
         req: &ExecuteRequest,
         access: &DispatchAccess,
     ) -> Option<AssignedJob> {
+        if req.driver_kind != crate::proto::DriverKind::Rustc as i32 {
+            return None;
+        }
         if req.rustc_commit_hash.is_empty()
             || req.rustc_commit_hash == "unknown"
             || req.llvm_version.is_empty()
@@ -3275,6 +3511,7 @@ impl CoordinatorState {
                         Some(target_arch),
                         require_darwin_dsymutil,
                         require_darwin_llvm_ar,
+                        false,
                     ) && w.cpu_cores > 0
                     && w.max_concurrent_jobs > 0
                     && worker_active_load(w) < w.max_concurrent_jobs as usize
@@ -3353,6 +3590,9 @@ impl CoordinatorState {
                 worker_id: worker_id.clone(),
                 session_id,
                 namespace: access.namespace.clone(),
+                label: extract_crate_name_from_execute_request(req),
+                kind: ActiveJobKindSnapshot::Rust,
+                started_at_unix_secs: current_unix_secs(),
                 tenant_max_concurrent_jobs: access.max_concurrent_jobs,
                 event_tx,
                 pipelined_sent: 0,
@@ -3559,6 +3799,7 @@ impl CoordinatorState {
                 namespace: access.namespace.clone(),
                 parent_job_id: parent_job_id.to_string(),
                 cgu_id: cgu_id.to_string(),
+                started_at_unix_secs: current_unix_secs(),
                 done_tx,
             },
         );
@@ -3573,14 +3814,16 @@ impl CoordinatorState {
         })
     }
 
-    pub fn finish_bitcode_cgu_task(&self, session_id: u64, done: BitcodeCguDone) {
-        let done_tx = {
+    pub fn finish_bitcode_cgu_task(
+        &self,
+        session_id: u64,
+        done: BitcodeCguDone,
+    ) -> Option<FinishedBitcodeTaskMeta> {
+        let (done_tx, meta) = {
             let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
-            let Some(existing) = inner.bitcode_tasks.get(&done.task_id) else {
-                return;
-            };
+            let existing = inner.bitcode_tasks.get(&done.task_id)?;
             if existing.session_id != session_id {
-                return;
+                return None;
             }
             let task = inner.bitcode_tasks.remove(&done.task_id).expect("checked above");
             if let Some((ns, elapsed_ms)) = dec_tenant_active(&mut inner, &task.namespace, 1) {
@@ -3596,9 +3839,15 @@ impl CoordinatorState {
             }
             inner.last_cluster_activity_unix_secs = now_secs;
             wake_eligible_waiters_locked(&mut inner);
-            task.done_tx
+            let meta = FinishedBitcodeTaskMeta {
+                worker_id: task.worker_id,
+                namespace: task.namespace,
+                cgu_id: task.cgu_id,
+            };
+            (task.done_tx, meta)
         };
         let _ = done_tx.send(done);
+        Some(meta)
     }
 
     pub fn cancel_bitcode_cgu_task(&self, task_id: &str, reason: &str) {
@@ -3727,14 +3976,17 @@ impl CoordinatorState {
         let _ = event_tx.send(JobEvent::PipelinedMetadata(pm));
     }
 
-    pub fn finish_job(&self, session_id: u64, job_id: &str, event: JobEvent) {
-        let event_tx = {
+    pub fn finish_job(
+        &self,
+        session_id: u64,
+        job_id: &str,
+        event: JobEvent,
+    ) -> Option<FinishedJobMeta> {
+        let (event_tx, meta) = {
             let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
-            let Some(existing) = inner.in_flight_jobs.get(job_id) else {
-                return;
-            };
+            let existing = inner.in_flight_jobs.get(job_id)?;
             if existing.session_id != session_id {
-                return;
+                return None;
             }
             let job = inner.in_flight_jobs.remove(job_id).expect("checked above");
             if let Some((ns, elapsed_ms)) =
@@ -3753,10 +4005,17 @@ impl CoordinatorState {
             }
             inner.last_cluster_activity_unix_secs = now_secs;
             wake_eligible_waiters_locked(&mut inner);
-            job.event_tx
+            let meta = FinishedJobMeta {
+                worker_id: job.worker_id,
+                namespace: job.namespace,
+                label: job.label,
+                kind: job.kind,
+            };
+            (job.event_tx, meta)
         };
 
         let _ = event_tx.send(event);
+        Some(meta)
     }
 
     /// Synchronous job cancellation (non-async; `cancel_job` delegates to this)
@@ -3868,6 +4127,7 @@ impl CoordinatorState {
             (workers, cluster_cores, total_active_jobs)
         };
 
+        let supports_auto_install = workers.iter().any(|w| w.auto_install_toolchains);
         let cas_stats = self.cas.stats();
         let action_cache_entries = self.action_cache.entry_count()?;
 
@@ -3886,6 +4146,7 @@ impl CoordinatorState {
                 cluster_cores,
                 None,
             ),
+            supports_auto_install,
         })
     }
 
@@ -3926,6 +4187,7 @@ impl CoordinatorState {
                     llvm_targets: Vec<String>,
                     parallel_frontend_supported: bool,
                     cranelift_supported: bool,
+                    clippy_supported: bool,
                 }
 
                 impl CanonicalToolchainKey {
@@ -3948,6 +4210,7 @@ impl CoordinatorState {
                             llvm_targets,
                             parallel_frontend_supported: tc.parallel_frontend_supported,
                             cranelift_supported: tc.cranelift_supported,
+                            clippy_supported: tc.clippy_supported,
                         }
                     }
 
@@ -3966,6 +4229,7 @@ impl CoordinatorState {
                             llvm_targets: self.llvm_targets.clone(),
                             parallel_frontend_supported: self.parallel_frontend_supported,
                             cranelift_supported: self.cranelift_supported,
+                            clippy_supported: self.clippy_supported,
                         }
                     }
                 }
@@ -4021,13 +4285,15 @@ impl CoordinatorState {
                     Option<CanonicalClangKey>,
                 );
 
-                let grouped: BTreeMap<GroupKey, GroupAcc> = {
+                let (grouped, any_worker_auto_install): (BTreeMap<GroupKey, GroupAcc>, bool) = {
                     let inner = self.inner.lock().expect("coordinator state mutex poisoned");
                     let mut map: BTreeMap<GroupKey, GroupAcc> = BTreeMap::new();
+                    let mut any_auto_install = false;
                     for w in inner.workers.values() {
                         if w.draining || !worker_matches_access(w, &access) {
                             continue;
                         }
+                        any_auto_install |= w.auto_install_toolchains;
                         let mut canonical_toolchains: Vec<CanonicalToolchainKey> = w
                             .toolchains
                             .iter()
@@ -4056,8 +4322,9 @@ impl CoordinatorState {
                             acc.speed_score = w.last_speed_score;
                         }
                     }
-                    map
+                    (map, any_auto_install)
                 };
+                let supports_auto_install = access.allow_auto_install && any_worker_auto_install;
 
                 let mut raw_slots_per_group = Vec::with_capacity(grouped.len());
                 let mut raw_cores_per_group = Vec::with_capacity(grouped.len());
@@ -4223,6 +4490,7 @@ impl CoordinatorState {
                         cluster_cores,
                         slot_cap,
                     ),
+                    supports_auto_install,
                 })
             }
         }
@@ -4230,29 +4498,7 @@ impl CoordinatorState {
 
     pub fn list_workers_admin(&self) -> AdminWorkersSnapshot {
         let inner = self.inner.lock().expect("coordinator state mutex poisoned");
-        let mut workers = Vec::with_capacity(inner.workers.len());
-        let mut ready_occupied_slots = 0u64;
-        for w in inner.workers.values() {
-            let occupied = worker_active_load(w);
-            if !w.draining {
-                ready_occupied_slots = ready_occupied_slots.saturating_add(occupied as u64);
-            }
-            workers.push(AdminWorkerSnapshot {
-                worker_id: w.worker_id.clone(),
-                pool: w.tenant_pool.clone(),
-                sandbox_mode: w.sandbox_mode.clone(),
-                cpu_cores: w.cpu_cores,
-                max_concurrent_jobs: w.max_concurrent_jobs,
-                active_jobs: u32::try_from(w.active_jobs.len()).unwrap_or(u32::MAX),
-                active_bitcode_tasks: u32::try_from(w.active_bitcode_tasks.len())
-                    .unwrap_or(u32::MAX),
-                occupied_slots: u32::try_from(occupied).unwrap_or(u32::MAX),
-                draining: w.draining,
-                connected_at_unix_secs: w.connected_at_unix_secs,
-                idle_since_unix_secs: w.idle_since_unix_secs.unwrap_or(0),
-            });
-        }
-        workers.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
+        let (workers, ready_occupied_slots, _cluster_cores) = build_admin_workers_locked(&inner);
         AdminWorkersSnapshot {
             workers,
             wait_queue_depth: inner.wait_queue.len() as u64,
@@ -5051,6 +5297,198 @@ impl CoordinatorState {
         }
     }
 
+    /// Captures a point-in-time admin overview snapshot using strictly sequential,
+    /// non-nested lock acquisitions across `inner`, `cas`, `s3_cas`, `cas_visibility`,
+    /// `auth_store`, and `prewarm_queue`.
+    pub fn admin_overview_snapshot(&self) -> AdminOverviewSnapshot {
+        let (
+            workers,
+            ready_occupied_slots,
+            cluster_cores,
+            wait_queue_depth,
+            dispatchable_wait_queue_depth,
+            pool_wait_queue_depths,
+            active_jobs,
+            tenant_active_jobs,
+            tenant_queued_jobs,
+            tenant_live_compile_ms,
+        ) = {
+            let inner = self.inner.lock().expect("coordinator state mutex poisoned");
+            let (workers, ready_occupied_slots, cluster_cores) =
+                build_admin_workers_locked(&inner);
+            let wait_queue_depth = inner.wait_queue.len() as u64;
+            let dispatchable_wait_queue_depth =
+                compute_dispatchable_wait_queue_depth_locked(&inner) as u64;
+            let mut pool_wait_queue_depths: BTreeMap<String, u64> = BTreeMap::new();
+            for waiter in inner.wait_queue.values() {
+                let pool = waiter
+                    .access
+                    .allowed_pools
+                    .as_deref()
+                    .and_then(|p| p.first())
+                    .map(String::as_str)
+                    .unwrap_or(crate::config::DEFAULT_TENANT_POOL);
+                *pool_wait_queue_depths.entry(pool.to_string()).or_insert(0) += 1;
+            }
+            let mut active_jobs = Vec::with_capacity(
+                inner.in_flight_jobs.len() + inner.bitcode_tasks.len(),
+            );
+            for (job_id, job) in &inner.in_flight_jobs {
+                active_jobs.push(ActiveJobSnapshot {
+                    job_id: job_id.clone(),
+                    worker_id: job.worker_id.clone(),
+                    tenant_id: non_system_tenant(&job.namespace).unwrap_or_default(),
+                    label: job.label.clone(),
+                    kind: job.kind,
+                    cpu_slots: u32::try_from(job.reserved_slots).unwrap_or(u32::MAX),
+                    started_at_unix_secs: job.started_at_unix_secs,
+                });
+            }
+            for (task_id, task) in &inner.bitcode_tasks {
+                active_jobs.push(ActiveJobSnapshot {
+                    job_id: task_id.clone(),
+                    worker_id: task.worker_id.clone(),
+                    tenant_id: non_system_tenant(&task.namespace).unwrap_or_default(),
+                    label: task.cgu_id.clone(),
+                    kind: ActiveJobKindSnapshot::CguShard,
+                    cpu_slots: 1,
+                    started_at_unix_secs: task.started_at_unix_secs,
+                });
+            }
+            active_jobs.sort_by(|a, b| {
+                a.started_at_unix_secs
+                    .cmp(&b.started_at_unix_secs)
+                    .then_with(|| a.job_id.cmp(&b.job_id))
+            });
+            let tenant_live_compile_ms: HashMap<String, u64> = inner
+                .tenant_active_since
+                .iter()
+                .map(|(ns, since)| {
+                    (
+                        ns.clone(),
+                        u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    )
+                })
+                .collect();
+            (
+                workers,
+                ready_occupied_slots,
+                cluster_cores,
+                wait_queue_depth,
+                dispatchable_wait_queue_depth,
+                pool_wait_queue_depths,
+                active_jobs,
+                inner.tenant_active_jobs.clone(),
+                inner.tenant_queued_waiters.clone(),
+                tenant_live_compile_ms,
+            )
+        };
+
+        let cas_stats = self.cas.stats();
+        let (s3_cas_blobs, s3_cas_bytes) = self.s3_cas.as_ref().map_or((0, 0), |s| s.stats());
+        let tenant_private_cas_bytes: HashMap<String, u64> = self
+            .cas_visibility
+            .as_ref()
+            .map(|vis| {
+                vis.all_namespace_stats()
+                    .into_iter()
+                    .filter(|(ns, _)| {
+                        !ns.is_empty() && ns != PUBLIC_NAMESPACE && ns != LEGACY_NAMESPACE
+                    })
+                    .map(|(ns, (_count, bytes))| (ns, bytes))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let policies: HashMap<String, TenantPolicy> = self
+            .auth_store
+            .as_ref()
+            .map(|s| {
+                s.all_tenant_policies()
+                    .into_iter()
+                    .map(|p| (p.tenant_id.clone(), p))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let prewarm_queue_counts = self.prewarm_queue.snapshot_counts();
+
+        let mut all_tenant_ids = BTreeSet::new();
+        for k in policies.keys() {
+            if let Some(tid) = non_system_tenant(k) {
+                all_tenant_ids.insert(tid);
+            }
+        }
+        for k in tenant_active_jobs.keys() {
+            if let Some(tid) = non_system_tenant(k) {
+                all_tenant_ids.insert(tid);
+            }
+        }
+        for k in tenant_queued_jobs.keys() {
+            if let Some(tid) = non_system_tenant(k) {
+                all_tenant_ids.insert(tid);
+            }
+        }
+        for k in tenant_private_cas_bytes.keys() {
+            if let Some(tid) = non_system_tenant(k) {
+                all_tenant_ids.insert(tid);
+            }
+        }
+
+        let tenants = all_tenant_ids
+            .into_iter()
+            .map(|tid| {
+                let policy = policies.get(&tid);
+                let active_jobs =
+                    u32::try_from(tenant_active_jobs.get(&tid).copied().unwrap_or(0))
+                        .unwrap_or(u32::MAX);
+                let queued_jobs =
+                    u32::try_from(tenant_queued_jobs.get(&tid).copied().unwrap_or(0))
+                        .unwrap_or(u32::MAX);
+                let private_cas_bytes = tenant_private_cas_bytes.get(&tid).copied().unwrap_or(0);
+                let suspended = policy.is_some_and(|p| p.suspended);
+                let quotas = policy.map(|p| p.quotas);
+                let trial_active_compile_ms = match policy {
+                    Some(p)
+                        if p.quotas.max_active_compile_ms.is_some()
+                            || p.quotas.trial_expires_at_unix_secs.is_some() =>
+                    {
+                        p.trial_active_compile_ms
+                            .saturating_add(tenant_live_compile_ms.get(&tid).copied().unwrap_or(0))
+                    }
+                    Some(p) => p.trial_active_compile_ms,
+                    None => 0,
+                };
+                TenantAdminSummarySnapshot {
+                    tenant_id: tid,
+                    active_jobs,
+                    queued_jobs,
+                    private_cas_bytes,
+                    suspended,
+                    quotas,
+                    trial_active_compile_ms,
+                }
+            })
+            .collect();
+
+        AdminOverviewSnapshot {
+            coordinator_started_at_unix_secs: self.started_at_unix_secs,
+            cluster_cores,
+            ready_occupied_slots,
+            wait_queue_depth,
+            dispatchable_wait_queue_depth,
+            pool_wait_queue_depths,
+            workers,
+            active_jobs,
+            cas_bytes: cas_stats.total_bytes,
+            cas_blobs: cas_stats.blob_count,
+            s3_cas_bytes,
+            s3_cas_blobs,
+            action_cache_hits: self.cache_hits(),
+            action_cache_misses: self.cache_misses(),
+            prewarm_queue_counts,
+            tenants,
+        }
+    }
+
     pub fn is_session_s3_pinned(&self, digest: &str) -> bool {
         self.session_leases
             .lock()
@@ -5148,7 +5586,8 @@ impl CoordinatorState {
                 let cas = Arc::clone(&self.cas);
                 let s3 = Arc::clone(s3);
                 let inflight = Arc::clone(&self.s3_spill_inflight);
-                handle.spawn(run_s3_spill_dispatcher(rx, cas, s3, inflight));
+                let admin_events = Arc::clone(&self.admin_events);
+                handle.spawn(run_s3_spill_dispatcher(rx, cas, s3, inflight, admin_events));
                 *tx_guard = Some(tx.clone());
                 Some(tx)
             } else {
@@ -5169,6 +5608,74 @@ impl CoordinatorState {
                 .remove(&digest);
         }
     }
+}
+
+fn extract_crate_name_from_execute_request(req: &ExecuteRequest) -> String {
+    let mut args = req.normalized_args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--crate-name" {
+            if let Some(val) = args.next()
+                && !val.is_empty()
+            {
+                return val.clone();
+            }
+        } else if let Some(val) = arg.strip_prefix("--crate-name=")
+            && !val.is_empty()
+        {
+            return val.to_string();
+        }
+    }
+    for env in &req.normalized_env {
+        if env.key == "CARGO_CRATE_NAME" && !env.value.is_empty() {
+            return env.value.clone();
+        }
+    }
+    if let Some(name) = req.crates_io_hints.first().map(|h| h.crate_name.as_str())
+        && !name.is_empty()
+    {
+        return name.to_string();
+    }
+    String::new()
+}
+
+fn non_system_tenant(ns: &str) -> Option<String> {
+    if ns.is_empty() || ns == PUBLIC_NAMESPACE || ns == LEGACY_NAMESPACE {
+        None
+    } else {
+        Some(ns.to_string())
+    }
+}
+
+fn build_admin_workers_locked(inner: &RegistryInner) -> (Vec<AdminWorkerSnapshot>, u64, u32) {
+    let mut workers = Vec::with_capacity(inner.workers.len());
+    let mut ready_occupied_slots = 0u64;
+    let mut cluster_cores = 0u32;
+    for w in inner.workers.values() {
+        let occupied = worker_active_load(w);
+        if !w.draining {
+            ready_occupied_slots = ready_occupied_slots.saturating_add(occupied as u64);
+            cluster_cores = cluster_cores.saturating_add(w.max_concurrent_jobs);
+        }
+        workers.push(AdminWorkerSnapshot {
+            worker_id: w.worker_id.clone(),
+            pool: w.tenant_pool.clone(),
+            sandbox_mode: w.sandbox_mode.clone(),
+            cpu_cores: w.cpu_cores,
+            max_concurrent_jobs: w.max_concurrent_jobs,
+            active_jobs: u32::try_from(w.active_jobs.len()).unwrap_or(u32::MAX),
+            active_bitcode_tasks: u32::try_from(w.active_bitcode_tasks.len())
+                .unwrap_or(u32::MAX),
+            occupied_slots: u32::try_from(occupied).unwrap_or(u32::MAX),
+            draining: w.draining,
+            connected_at_unix_secs: w.connected_at_unix_secs,
+            idle_since_unix_secs: w.idle_since_unix_secs.unwrap_or(0),
+        });
+    }
+    workers.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
+    (workers, ready_occupied_slots, cluster_cores)
 }
 
 fn compute_dispatchable_wait_queue_depth_locked(inner: &RegistryInner) -> usize {
@@ -5519,6 +6026,7 @@ fn toolchain_matches_spec(
     require_cgu_sharding: bool,
     require_cranelift: bool,
     require_bitcode_target_arch: Option<&str>,
+    require_clippy: bool,
 ) -> bool {
     tc.commit_hash != "unknown"
         && tc.rustc_release == rustc_release
@@ -5536,6 +6044,7 @@ fn toolchain_matches_spec(
         && tc.target_triples.iter().any(|t| t == target_triple)
         && (!require_cgu_sharding || tc.cgu_sharding_supported)
         && (!require_cranelift || tc.cranelift_supported)
+        && (!require_clippy || tc.clippy_supported)
         && require_bitcode_target_arch.is_none_or(|arch| {
             tc.bitcode_sharding_supported && tc.llvm_targets.iter().any(|t| t == arch)
         })
@@ -5564,6 +6073,7 @@ fn worker_supports_parallel_frontend(
             false,
             require_cranelift,
             require_bitcode_target_arch,
+            false,
         )
     };
     // Prefer exact host_triple match when present; fall back to cross-host match when
@@ -5603,6 +6113,7 @@ fn worker_matches_spec(
     require_bitcode_target_arch: Option<&str>,
     require_darwin_dsymutil: bool,
     require_darwin_llvm_ar: bool,
+    require_clippy: bool,
 ) -> bool {
     if worker.max_concurrent_jobs == 0 {
         return false;
@@ -5665,6 +6176,7 @@ fn worker_matches_spec(
             require_cgu_sharding,
             require_cranelift,
             require_bitcode_target_arch,
+            require_clippy,
         )
     })
 }
@@ -5761,6 +6273,7 @@ fn matches_requirements(
     let requires_manifest_dir_mount = requested_manifest_dir_mount(req).is_some();
     let requires_workspace_layout = canonical_ws_rel_dir(req).is_some();
     let require_darwin_dsymutil = crate::action_key::request_requires_darwin_dsymutil(req);
+    let require_clippy = request_requires_clippy(req);
     worker_matches_spec(
         worker,
         &req.rustc_release,
@@ -5781,6 +6294,7 @@ fn matches_requirements(
         None,
         require_darwin_dsymutil,
         false,
+        require_clippy,
     )
 }
 
@@ -5855,6 +6369,7 @@ fn waiter_matches_worker(waiter: &QueuedWaiter, worker: &WorkerSessionEntry) -> 
             None,
             spec.require_darwin_dsymutil,
             false,
+            spec.require_clippy,
         ),
         WaiterKind::C {
             target_triple,
@@ -6321,6 +6836,7 @@ mod tests {
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            clippy_supported: false,
         }
     }
 
@@ -6358,6 +6874,8 @@ mod tests {
             source_bytes: 0,
             is_workspace_crate: false,
             parallel_frontend_threads: 0,
+            driver_kind: crate::proto::DriverKind::Rustc as i32,
+            rustdoc_merge_mode: crate::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         }
     }
 
@@ -7365,6 +7883,7 @@ mod tests {
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            clippy_supported: false,
         };
         let arm_tc = ToolchainInfo {
             rustc_release: "1.99.0".to_string(),
@@ -7380,6 +7899,7 @@ mod tests {
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            clippy_supported: false,
         };
 
         let mut req = sharding_request();
@@ -7998,6 +8518,7 @@ mod tests {
             parallel_frontend_supported: true,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            clippy_supported: false,
         };
         let exact_no_pf = ToolchainInfo {
             host_triple: "x86_64-unknown-linux-gnu".to_string(),
@@ -8879,6 +9400,7 @@ mod tests {
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            clippy_supported: false,
         };
 
         let register = |principal: &AuthPrincipal,
@@ -9141,6 +9663,7 @@ mod tests {
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            clippy_supported: false,
         };
 
         let register = |id: &str, sandbox_mode: &str| {
@@ -9865,6 +10388,7 @@ mod tests {
             parallel_frontend_supported: false,
             cranelift_supported,
             supports_darwin_lld_linking: false,
+            clippy_supported: false,
         };
         let register_worker_tc =
             |worker_id: &str, speed: f64, auto_install: bool, tc: ToolchainInfo| {
@@ -11003,6 +11527,7 @@ mod tests {
             llvm_targets: Vec::new(),
             parallel_frontend_supported: false,
             cranelift_supported: false,
+            clippy_supported: false,
         };
         let darwin_capable_tc = ToolchainInfo {
             supports_darwin_lld_linking: true,
@@ -11022,6 +11547,7 @@ mod tests {
             false,
             false,
             None,
+            false,
         ));
         assert!(toolchain_matches_spec(
             &darwin_capable_tc,
@@ -11035,6 +11561,7 @@ mod tests {
             false,
             false,
             None,
+            false,
         ));
 
         // Linux ClientVirtualSysroot accepts GNU-only lld as well as Darwin-capable lld.
@@ -11050,6 +11577,7 @@ mod tests {
             false,
             false,
             None,
+            false,
         ));
 
         // LinkMode::None does not require supports_darwin_lld_linking.
@@ -11065,6 +11593,7 @@ mod tests {
             false,
             false,
             None,
+            false,
         ));
 
         // 2. CanonicalToolchainKey preserves supports_darwin_lld_linking in multi-tenant GetClusterStatus.
@@ -11431,6 +11960,7 @@ mod tests {
             llvm_targets: vec!["x86_64".to_string(), "aarch64".to_string()],
             parallel_frontend_supported: false,
             cranelift_supported: false,
+            clippy_supported: false,
         };
 
         let register = |id: &str, dsymutil: bool, llvm_ar: bool| {
@@ -11619,6 +12149,7 @@ mod tests {
             parallel_frontend_supported: true,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            clippy_supported: false,
         };
         let clang = ClangToolchainInfo {
             clang_version: "19.1.7".to_string(),
@@ -11813,6 +12344,7 @@ mod tests {
             parallel_frontend_supported: true,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            clippy_supported: false,
         };
 
         let reg = |id: &str| {
@@ -12687,6 +13219,7 @@ mod tests {
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            clippy_supported: false,
         };
         let reg_worker = |id: &str| {
             let (tx, rx) = mpsc::channel(16);
@@ -12835,7 +13368,12 @@ mod tests {
             assert!(allow_tenant_auto_install_locked(
                 &mut quota_map,
                 "acme",
-                (format!("c{i}"), "x86_64-unknown-linux-gnu".to_string(), false),
+                (
+                    format!("c{i}"),
+                    "x86_64-unknown-linux-gnu".to_string(),
+                    false,
+                    false,
+                ),
                 5,
                 t0,
             ));
@@ -12844,14 +13382,24 @@ mod tests {
         assert!(allow_tenant_auto_install_locked(
             &mut quota_map,
             "acme",
-            ("c1".to_string(), "x86_64-unknown-linux-gnu".to_string(), false),
+            (
+                "c1".to_string(),
+                "x86_64-unknown-linux-gnu".to_string(),
+                false,
+                false,
+            ),
             5,
             t0 + Duration::from_secs(60),
         ));
         assert!(!allow_tenant_auto_install_locked(
             &mut quota_map,
             "acme",
-            ("c6".to_string(), "x86_64-unknown-linux-gnu".to_string(), false),
+            (
+                "c6".to_string(),
+                "x86_64-unknown-linux-gnu".to_string(),
+                false,
+                false,
+            ),
             5,
             t0 + TENANT_AUTO_INSTALL_WINDOW - Duration::from_secs(1),
         ));
@@ -12859,7 +13407,12 @@ mod tests {
         assert!(allow_tenant_auto_install_locked(
             &mut quota_map,
             "acme",
-            ("c6".to_string(), "x86_64-unknown-linux-gnu".to_string(), false),
+            (
+                "c6".to_string(),
+                "x86_64-unknown-linux-gnu".to_string(),
+                false,
+                false,
+            ),
             5,
             t0 + TENANT_AUTO_INSTALL_WINDOW,
         ));
@@ -12867,7 +13420,12 @@ mod tests {
         assert!(!allow_tenant_auto_install_locked(
             &mut quota_map,
             "zero",
-            ("c1".to_string(), "x86_64-unknown-linux-gnu".to_string(), false),
+            (
+                "c1".to_string(),
+                "x86_64-unknown-linux-gnu".to_string(),
+                false,
+                false,
+            ),
             0,
             t0,
         ));
@@ -13634,5 +14192,521 @@ mod tests {
             };
         assert_eq!(fast_cold.worker_id, "w-a");
         state.cancel_job_sync(&fast_cold.job_id, "cleanup");
+    }
+
+    #[test]
+    fn admin_overview_snapshot_tracks_workers_rust_c_bitcode_jobs_and_tenants() {
+        use crate::coordinator::auth::{TenantQuotas, TokenStore};
+
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+
+        {
+            let auth_store = TokenStore::open(&cfg.coordinator_auth_db_path()).unwrap();
+            auth_store
+                .update_tenant_quotas("acme", TenantQuotas::pro())
+                .unwrap();
+            auth_store.set_tenant_suspended("beta", true).unwrap();
+        }
+
+        let state = CoordinatorState::open(&cfg).unwrap();
+        let worker_tok = AuthPrincipal::Worker {
+            token_id: "tok-worker".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            worker_id_prefix: None,
+        };
+
+        let mut tc = sharding_toolchain(true);
+        tc.bitcode_sharding_supported = true;
+        tc.llvm_targets = vec!["aarch64".to_string()];
+        let clang = ClangToolchainInfo {
+            clang_version: "19.1.7".to_string(),
+            version_banner: "clang 19.1.7".to_string(),
+            supported_targets: vec!["aarch64-apple-darwin".to_string()],
+            supported_languages: vec!["c".to_string()],
+        };
+
+        let reg = |id: &str, with_clang: Option<ClangToolchainInfo>| {
+            let sid = state.alloc_session_id();
+            let (tx, _rx) = mpsc::channel(16);
+            let (sd_tx, _sd_rx) = oneshot::channel();
+            state
+                .register_worker_for_principal(
+                    &worker_tok,
+                    sid,
+                    WorkerRegister {
+                        worker_id: id.to_string(),
+                        cpu_cores: 8,
+                        max_concurrent_jobs: 8,
+                        toolchains: vec![tc.clone()],
+                        speed_score: 5.0,
+                        clang: with_clang,
+                        tenant_pool: "default".to_string(),
+                        sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
+                        ..Default::default()
+                    },
+                    tx,
+                    sd_tx,
+                )
+                .unwrap();
+            sid
+        };
+
+        let s_rust = reg("w-rust", None);
+        let s_c = reg("w-c", Some(clang));
+
+        let acme_access = state.dispatch_access_for_principal(&AuthPrincipal::Tenant {
+            token_id: "tok-acme".to_string(),
+            tenant_id: "acme".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            quotas: TenantQuotas::pro(),
+            suspended: false,
+        });
+
+        let mut req = sharding_request();
+        req.estimated_duration_ms = 100;
+        req.normalized_args = vec![
+            "--crate-name".to_string(),
+            "serde".to_string(),
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "/__shardc__/src/lib.rs".to_string(),
+        ];
+        let rust_job = match state.try_assign_job_for_waiter_with_access(
+            &req,
+            Some("w-c"),
+            None,
+            false,
+            &acme_access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned Rust job, got {other:?}"),
+        };
+
+        let c_job = match state.try_assign_c_job_with_label(
+            &acme_access,
+            "aarch64-apple-darwin",
+            "c",
+            "sqlite3.o",
+            None,
+            None,
+        ) {
+            AssignCJobOutcome::Assigned(j) => j,
+            other => panic!("expected Assigned C job, got {other:?}"),
+        };
+
+        let _emit_rx = state.register_bitcode_parent("bc-parent".to_string());
+        let bc_task = state
+            .try_assign_bitcode_cgu_task_with_access(
+                "bc-parent",
+                "serde.rcgu.0",
+                "w-rust",
+                None,
+                &req.rustc_commit_hash,
+                &req.llvm_version,
+                "aarch64",
+                &acme_access,
+            )
+            .expect("w-c should accept bitcode CGU task");
+
+        let snap = state.admin_overview_snapshot();
+        assert_eq!(snap.coordinator_started_at_unix_secs, state.started_at_unix_secs());
+        assert_eq!(snap.cluster_cores, 16);
+        assert_eq!(snap.workers.len(), 2);
+        assert_eq!(snap.active_jobs.len(), 3);
+
+        let rust_snap = snap
+            .active_jobs
+            .iter()
+            .find(|j| j.job_id == rust_job.job_id)
+            .unwrap();
+        assert_eq!(rust_snap.label, "serde");
+        assert_eq!(rust_snap.kind, ActiveJobKindSnapshot::Rust);
+        assert_eq!(rust_snap.tenant_id, "acme");
+        assert_eq!(rust_snap.worker_id, "w-rust");
+        assert_eq!(rust_snap.cpu_slots, rust_job.cpu_slots);
+        assert!(rust_snap.started_at_unix_secs > 0);
+
+        let c_snap = snap
+            .active_jobs
+            .iter()
+            .find(|j| j.job_id == c_job.job_id)
+            .unwrap();
+        assert_eq!(c_snap.label, "sqlite3.o");
+        assert_eq!(c_snap.kind, ActiveJobKindSnapshot::C);
+        assert_eq!(c_snap.tenant_id, "acme");
+        assert_eq!(c_snap.worker_id, "w-c");
+        assert_eq!(c_snap.cpu_slots, 1);
+
+        let bc_snap = snap
+            .active_jobs
+            .iter()
+            .find(|j| j.job_id == bc_task.task_id)
+            .unwrap();
+        assert_eq!(bc_snap.label, "serde.rcgu.0");
+        assert_eq!(bc_snap.kind, ActiveJobKindSnapshot::CguShard);
+        assert_eq!(bc_snap.tenant_id, "acme");
+        assert_eq!(bc_snap.worker_id, "w-c");
+        assert_eq!(bc_snap.cpu_slots, 1);
+
+        let acme_summary = snap.tenants.iter().find(|t| t.tenant_id == "acme").unwrap();
+        assert!(!acme_summary.suspended);
+        assert_eq!(acme_summary.quotas, Some(TenantQuotas::pro()));
+        assert_eq!(
+            acme_summary.active_jobs,
+            rust_job.cpu_slots + 2,
+        );
+
+        let beta_summary = snap.tenants.iter().find(|t| t.tenant_id == "beta").unwrap();
+        assert!(beta_summary.suspended);
+        assert_eq!(beta_summary.active_jobs, 0);
+
+        // Clean up in-flight state.
+        state.finish_job(s_rust, &rust_job.job_id, JobEvent::Failed("done".to_string()));
+        state.finish_job(s_c, &c_job.job_id, JobEvent::Failed("done".to_string()));
+        state.finish_bitcode_cgu_task(
+            s_c,
+            BitcodeCguDone {
+                task_id: bc_task.task_id,
+                parent_job_id: "bc-parent".to_string(),
+                cgu_id: "serde.rcgu.0".to_string(),
+                ok: true,
+                ..Default::default()
+            },
+        );
+        state.cleanup_bitcode_parent_and_tasks("bc-parent", "done");
+    }
+
+    #[test]
+    fn worker_disconnect_events_ignore_clean_drain_and_flag_unexpected_or_orphans() {
+        let (_dir, state) = test_state();
+
+        // (a) Draining worker with 0 active jobs unregisters cleanly with 0 events.
+        let (s_drain, _rx_drain) = register_test_worker(&state, "w-drain", 4, 4, 5.0, false);
+        assert!(state.mark_worker_draining("w-drain", s_drain));
+        state.unregister_worker_session("w-drain", s_drain);
+        assert_eq!(state.admin_events.list(None, None, 100).0.len(), 0);
+
+        // (b) Non-draining worker disconnect records WorkerDisconnect:
+        // Error when another ready worker remains, Critical when last ready worker drops.
+        let (s1, _rx1) = register_test_worker(&state, "w-1", 4, 4, 5.0, false);
+        let (s2, _rx2) = register_test_worker(&state, "w-2", 4, 4, 5.0, false);
+        state.unregister_worker_session("w-1", s1);
+        let (evs, _) = state.admin_events.list(None, None, 100);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].category, AdminEventCategory::WorkerDisconnect);
+        assert_eq!(evs[0].severity, AdminEventSeverity::Error);
+        assert_eq!(evs[0].worker_id.as_deref(), Some("w-1"));
+
+        state.unregister_worker_session("w-2", s2);
+        let (evs, latest_after_b) = state.admin_events.list(None, None, 100);
+        assert_eq!(evs.len(), 2);
+        assert_eq!(evs[1].category, AdminEventCategory::WorkerDisconnect);
+        assert_eq!(evs[1].severity, AdminEventSeverity::Critical);
+        assert_eq!(evs[1].worker_id.as_deref(), Some("w-2"));
+
+        // (c) expire_stale_workers records WorkerDisconnect.
+        let (_s3, _rx3) = register_test_worker(&state, "w-stale", 4, 4, 5.0, false);
+        let future = Instant::now() + Duration::from_secs(state.config.lease_ttl_secs.max(1) + 5);
+        let evicted = state.expire_stale_workers(future);
+        assert_eq!(evicted, vec!["w-stale".to_string()]);
+        let (evs_c, latest_after_c) = state.admin_events.list(Some(latest_after_b), None, 100);
+        assert_eq!(evs_c.len(), 1);
+        assert_eq!(evs_c[0].category, AdminEventCategory::WorkerDisconnect);
+        assert_eq!(evs_c[0].severity, AdminEventSeverity::Critical);
+        assert_eq!(evs_c[0].worker_id.as_deref(), Some("w-stale"));
+
+        // (d) register_worker_for_principal replacing a worker with an active job records WorkerDisconnect.
+        let (_s4, _rx4) = register_test_worker(&state, "w-repl", 4, 4, 5.0, false);
+        let mut req = sharding_request();
+        req.estimated_duration_ms = 100;
+        let _assigned = match state.try_assign_job(&req, None) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned, got {other:?}"),
+        };
+        let (_s4_new, _rx4_new) = register_test_worker(&state, "w-repl", 4, 4, 5.0, false);
+        let (evs_d, latest_after_d) = state.admin_events.list(Some(latest_after_c), None, 100);
+        assert_eq!(evs_d.len(), 1);
+        assert_eq!(evs_d[0].category, AdminEventCategory::WorkerDisconnect);
+        assert_eq!(evs_d[0].severity, AdminEventSeverity::Error);
+        assert_eq!(evs_d[0].worker_id.as_deref(), Some("w-repl"));
+
+        // (e) shutdown_all_workers records 0 events.
+        state.shutdown_all_workers();
+        let (evs_e, _) = state.admin_events.list(Some(latest_after_d), None, 100);
+        assert!(evs_e.is_empty());
+    }
+
+    #[test]
+    fn finish_job_returns_none_after_cancel_job_sync() {
+        let (_dir, state) = test_state();
+        let (sid, _rx) = register_test_worker(&state, "w-cancel", 4, 4, 5.0, false);
+        let mut req = sharding_request();
+        req.estimated_duration_ms = 100;
+        let job = match state.try_assign_job(&req, None) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned, got {other:?}"),
+        };
+
+        state.cancel_job_sync(&job.job_id, "client disconnected");
+        let meta = state.finish_job(
+            sid,
+            &job.job_id,
+            JobEvent::Failed("worker job cancelled".to_string()),
+        );
+        assert!(meta.is_none());
+    }
+
+    #[tokio::test]
+    async fn worker_matching_waiters_auto_install_and_anonymized_status_preserve_clippy_supported() {
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                require_sandboxed_workers: Some(false),
+                parallel_frontend_threads: 4,
+                cgu_shard_min_duration_ms: 0,
+                tenant_auto_install_max_per_day: 5,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+
+        let worker_tok = AuthPrincipal::Worker {
+            token_id: "tok_w".to_string(),
+            allowed_pools: vec![crate::config::DEFAULT_TENANT_POOL.to_string()],
+            worker_id_prefix: None,
+        };
+
+        let make_tc = |target: &str, clippy_supported: bool| ToolchainInfo {
+            rustc_release: "1.99.0-nightly".to_string(),
+            commit_hash: "deadbeefcafebabe".to_string(),
+            commit_date: "2026-11-03".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "21.1".to_string(),
+            target_triples: vec![target.to_string()],
+            cgu_sharding_supported: true,
+            supports_sysroot_lld_linking: true,
+            bitcode_sharding_supported: true,
+            llvm_targets: vec!["x86_64".to_string()],
+            parallel_frontend_supported: true,
+            cranelift_supported: false,
+            supports_darwin_lld_linking: false,
+            clippy_supported,
+        };
+
+        let register_w =
+            |st: &CoordinatorState, worker_id: &str, speed: f64, auto_install: bool, tc: ToolchainInfo| {
+                let sid = st.alloc_session_id();
+                let (tx, rx) = mpsc::channel(16);
+                let (sd_tx, _sd_rx) = oneshot::channel();
+                st.register_worker_for_principal(
+                    &worker_tok,
+                    sid,
+                    WorkerRegister {
+                        worker_id: worker_id.to_string(),
+                        cpu_cores: 8,
+                        max_concurrent_jobs: 1,
+                        toolchains: vec![tc],
+                        glibc_version: None,
+                        auto_install_toolchains: auto_install,
+                        speed_score: speed,
+                        rtt_ms: 0.0,
+                        supports_tree_bundles: true,
+                        supports_native_linking: false,
+                        cas_advertise_url: String::new(),
+                        supports_conditional_overlapped_upload: false,
+                        tenant_pool: crate::config::DEFAULT_TENANT_POOL.to_string(),
+                        ..Default::default()
+                    },
+                    tx,
+                    sd_tx,
+                )
+                .unwrap();
+                (sid, rx)
+            };
+
+        let mut rustc_req = sharding_request();
+        rustc_req.rustc_release = "1.99.0-nightly".to_string();
+        rustc_req.rustc_commit_hash = "deadbeefcafebabe".to_string();
+        rustc_req.host_triple = "x86_64-unknown-linux-gnu".to_string();
+        rustc_req.target_triple = "x86_64-unknown-linux-gnu".to_string();
+        rustc_req.llvm_version = "21.1".to_string();
+        rustc_req.parallel_frontend_threads = 4;
+
+        let mut clippy_req = rustc_req.clone();
+        clippy_req.driver_kind = crate::proto::DriverKind::Clippy as i32;
+
+        // 1. Register an auto-installable worker with clippy_supported = false and missing target
+        //    first to test auto_install_history separation between Rustc and Clippy.
+        let (sid_no_clippy, _rx_no_clippy) = register_w(
+            &state,
+            "w-no-clippy",
+            50.0,
+            true,
+            make_tc("aarch64-unknown-linux-gnu", false),
+        );
+
+        let mut rustc_x86 = rustc_req.clone();
+        rustc_x86.target_triple = "x86_64-unknown-linux-gnu".to_string();
+        // Rustc triggers auto-install for (w-no-clippy, commit, x86_64, false, false).
+        match state.try_assign_job(&rustc_x86, None) {
+            AssignDecision::NoEligibleWorker {
+                auto_install_targets,
+            } => assert_eq!(auto_install_targets.len(), 1),
+            other => panic!("expected NoEligibleWorker for rustc, got {other:?}"),
+        }
+        // Second Rustc request hits cooldown.
+        match state.try_assign_job(&rustc_x86, None) {
+            AssignDecision::NoEligibleWorker {
+                auto_install_targets,
+            } => assert!(auto_install_targets.is_empty()),
+            other => panic!("expected cooldown empty auto_install_targets, got {other:?}"),
+        }
+        // Clippy request on the SAME (worker, commit, target, require_cranelift=false)
+        // must NOT be blocked by the Rustc cooldown!
+        match state.try_assign_job(&clippy_req, None) {
+            AssignDecision::NoEligibleWorker {
+                auto_install_targets,
+            } => assert_eq!(
+                auto_install_targets.len(),
+                1,
+                "Clippy auto-install must use separate cooldown key from Rustc"
+            ),
+            other => panic!("expected NoEligibleWorker for clippy, got {other:?}"),
+        }
+
+        // Update w-no-clippy to have x86_64 target WITHOUT clippy_supported.
+        state.update_toolchains(
+            "w-no-clippy",
+            sid_no_clippy,
+            vec![make_tc("x86_64-unknown-linux-gnu", false)],
+        );
+
+        // Register slower clippy-capable worker w-clippy (auto_install = false).
+        let (sid_clippy, _rx_clippy) = register_w(
+            &state,
+            "w-clippy",
+            5.0,
+            false,
+            make_tc("x86_64-unknown-linux-gnu", true),
+        );
+
+        // 2. Sharding & -Z threads suppression for DriverKind::Clippy.
+        assert!(state.try_assign_sharded_job(&clippy_req, None).is_none());
+        assert!(
+            state
+                .try_assign_client_shards(&clippy_req, None, 2, None)
+                .is_none()
+        );
+        assert!(state.try_assign_bitcode_shard0(&clippy_req).is_none());
+        assert_eq!(
+            effective_requested_parallel_frontend_threads(&cfg.coordinator, &clippy_req),
+            0
+        );
+        assert!(!should_try_bitcode_sharding(&cfg.coordinator, &clippy_req));
+
+        // 3. Clippy request skips faster w-no-clippy and matches w-clippy with 0 -Z threads and 1 slot.
+        let clippy_job = match state.try_assign_job(&clippy_req, None) {
+            AssignDecision::Assigned(job) => job,
+            other => panic!("expected Assigned for clippy_req, got {other:?}"),
+        };
+        assert_eq!(clippy_job.worker_id, "w-clippy");
+        assert_eq!(clippy_job.parallel_frontend_threads, 0);
+        assert_eq!(clippy_job.cpu_slots, 1);
+
+        // 4. RustWaiterSpec wakes ONLY on clippy_supported worker.
+        let waiter = state.register_queue_waiter(&clippy_req, None);
+        let mut notified = Box::pin(waiter.notified_owned());
+        notified.as_mut().enable();
+
+        // Busy and free a non-clippy worker: must NOT wake clippy waiter.
+        let rustc_job = match state.try_assign_job(&rustc_req, None) {
+            AssignDecision::Assigned(job) => job,
+            other => panic!("expected Assigned for rustc_req on w-no-clippy, got {other:?}"),
+        };
+        assert_eq!(rustc_job.worker_id, "w-no-clippy");
+        state.finish_job(
+            sid_no_clippy,
+            &rustc_job.job_id,
+            JobEvent::Failed("done".to_string()),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), &mut notified)
+                .await
+                .is_err(),
+            "freeing non-clippy worker must not wake Clippy waiter"
+        );
+
+        // Freeing w-clippy MUST wake Clippy waiter.
+        state.finish_job(
+            sid_clippy,
+            &clippy_job.job_id,
+            JobEvent::Failed("done".to_string()),
+        );
+        tokio::time::timeout(Duration::from_secs(1), &mut notified)
+            .await
+            .expect("freeing clippy-capable worker must wake Clippy waiter");
+        drop(waiter);
+
+        // 5. CanonicalToolchainKey preserves clippy_supported, and ClusterStatus.supports_auto_install
+        //    reflects accessible auto_install workers & tenant allow_auto_install without leaking per-worker flags.
+        let tenant = AuthPrincipal::Tenant {
+            token_id: "tok_t1".to_string(),
+            tenant_id: "acme".to_string(),
+            allowed_pools: vec![crate::config::DEFAULT_TENANT_POOL.to_string()],
+            quotas: Default::default(),
+            suspended: false,
+        };
+        let status_auto = state.cluster_status_for_principal(&tenant, None).unwrap();
+        assert!(status_auto.supports_auto_install);
+        assert_eq!(status_auto.workers.len(), 2);
+        assert!(status_auto.workers.iter().all(|w| !w.auto_install_toolchains));
+        let clippy_flags: Vec<bool> = status_auto
+            .workers
+            .iter()
+            .flat_map(|w| w.toolchains.iter().map(|tc| tc.clippy_supported))
+            .collect();
+        assert!(clippy_flags.contains(&true));
+        assert!(clippy_flags.contains(&false));
+
+        let legacy_status = state.cluster_status(None).unwrap();
+        assert!(legacy_status.supports_auto_install);
+
+        // When tenant_auto_install_max_per_day == 0, tenant sees supports_auto_install == false
+        // even when a non-draining accessible worker has auto_install_toolchains == true.
+        let dir2 = TempDir::new().unwrap();
+        let cfg_no_auto = Config {
+            data_dir: Some(dir2.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                require_sandboxed_workers: Some(false),
+                tenant_auto_install_max_per_day: 0,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state_no_auto = CoordinatorState::open(&cfg_no_auto).unwrap();
+        let _r_no_auto = register_w(
+            &state_no_auto,
+            "w-auto",
+            10.0,
+            true,
+            make_tc("x86_64-unknown-linux-gnu", true),
+        );
+        let status_tenant_no_auto = state_no_auto
+            .cluster_status_for_principal(&tenant, None)
+            .unwrap();
+        assert!(!status_tenant_no_auto.supports_auto_install);
+        assert!(state_no_auto.cluster_status(None).unwrap().supports_auto_install);
     }
 }

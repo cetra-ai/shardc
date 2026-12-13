@@ -549,6 +549,12 @@ assert any(
 ), (
     "Dockerfile.worker runtime stage must invoke 'rustup target add'"
 )
+assert any(
+    l.startswith("RUN ") and "rustup component add" in l and "clippy" in l
+    for l in runtime_lines
+), (
+    "Dockerfile.worker runtime stage must invoke 'rustup component add ... clippy'"
+)
 assert any(re.match(r"^ARG\s+LLVM_VERSION\b", l) for l in runtime_lines), (
     "Dockerfile.worker must declare ARG LLVM_VERSION AFTER FROM ${RUNTIME_BASE_IMAGE}"
 )
@@ -588,6 +594,12 @@ assert any(
     for l in runtime_lines
 ), (
     "Dockerfile.worker runtime stage must invoke 'llvm-ar --version'"
+)
+assert any(
+    l.startswith("RUN ") and 'clippy-driver" -V' in l
+    for l in runtime_lines
+), (
+    "Dockerfile.worker runtime stage must verify 'clippy-driver -V'"
 )
 
 worker_env_lines = [l for l in runtime_lines if l.startswith("ENV ")]

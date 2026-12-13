@@ -329,6 +329,7 @@ fn sample_toolchain(bitcode_supported: bool) -> ToolchainInfo {
         parallel_frontend_supported: false,
         cranelift_supported: false,
         supports_darwin_lld_linking: false,
+        clippy_supported: false,
     }
 }
 
@@ -540,6 +541,8 @@ fn sample_rust_execute_request(
         source_bytes: 0,
         is_workspace_crate: false,
         parallel_frontend_threads: 0,
+        driver_kind: 0,
+        rustdoc_merge_mode: 0,
     }
 }
 
@@ -1798,6 +1801,8 @@ async fn b1_e2e_live_worker_debounced_warm_tenants_heartbeat_and_pressure_ack() 
         source_bytes: 0,
         is_workspace_crate: false,
         parallel_frontend_threads: 0,
+        driver_kind: 0,
+        rustdoc_merge_mode: 0,
     };
 
     let mut alpha_exec =
@@ -1860,6 +1865,8 @@ async fn b1_e2e_live_worker_debounced_warm_tenants_heartbeat_and_pressure_ack() 
         source_bytes: 0,
         is_workspace_crate: false,
         parallel_frontend_threads: 0,
+        driver_kind: 0,
+        rustdoc_merge_mode: 0,
     };
 
     let mut beta_exec =

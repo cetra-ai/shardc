@@ -331,6 +331,7 @@ fn run() -> anyhow::Result<i32> {
                     cas_advertise,
                     tls_ca_cert,
                     auth_token_file,
+                    auth_token_ssm_param,
                     tenant_pool,
                     sandbox_mode,
                     bwrap_path,
@@ -378,6 +379,15 @@ fn run() -> anyhow::Result<i32> {
                     if let Some(tf) = auth_token_file {
                         config.worker.auth_token_file = Some(tf);
                         config.worker.auth_token_env = None;
+                    }
+                    if let Some(param) = auth_token_ssm_param {
+                        let trimmed = param.trim().to_string();
+                        if trimmed.is_empty() {
+                            config.worker.auth_token_ssm_param = None;
+                        } else {
+                            config.worker.auth_token_ssm_param = Some(trimmed);
+                            config.worker.auth_token_env = None;
+                        }
                     }
                     if let Some(pool) = tenant_pool {
                         let trimmed = pool.trim().to_string();
@@ -470,6 +480,12 @@ fn run() -> anyhow::Result<i32> {
                         &config.worker.cas_listen,
                         &config.worker.cas_advertise,
                     )?;
+                    anyhow::ensure!(
+                        !(config.worker.auth_token_ssm_param.is_some()
+                            && (config.worker.auth_token_file.is_some()
+                                || config.worker.auth_token_env.is_some())),
+                        "worker --auth-token-ssm-param cannot be combined with --auth-token-file or SHARDC_AUTH_TOKEN"
+                    );
                     rt.block_on(run_worker(&config))?;
                     Ok(0)
                 }

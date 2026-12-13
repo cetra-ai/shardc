@@ -23,6 +23,131 @@ fn write_str(h: &mut blake3::Hasher, s: &str) {
 
 pub const CANONICAL_SRC_DIR: &str = "/__shardc__/src";
 pub const CANONICAL_WS_DIR: &str = "/__shardc__/ws";
+pub const CLIPPY_ARGS_DELIMITER: &str = "__CLIPPY_HACKERY__";
+
+pub fn request_driver_kind(req: &ExecuteRequest) -> crate::proto::DriverKind {
+    crate::proto::DriverKind::try_from(req.driver_kind)
+        .unwrap_or(crate::proto::DriverKind::Rustc)
+}
+
+pub fn request_requires_clippy(req: &ExecuteRequest) -> bool {
+    req.driver_kind == crate::proto::DriverKind::Clippy as i32
+}
+
+fn is_valid_lint_ident(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && s != "help"
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'-'))
+}
+
+/// Validates `__CLIPPY_HACKERY__`-delimited `CLIPPY_ARGS` using a strict stateful lint pair parser.
+/// Allowed tokens (ignoring empty segments around `__CLIPPY_HACKERY__`):
+/// - Standalone boolean: `--no-deps`
+/// - Lint-level flags (`-A`, `-W`, `-D`, `-F`, `--allow`, `--warn`, `--deny`, `--forbid`, `--force-warn`)
+///   paired with a lint ident (either next token or attached `-D<lint>` / `--deny=<lint>`)
+///   where `<lint>` is non-empty, does NOT start with `-`, is NOT `"help"`, and contains only
+///   ASCII alphanumeric, `_`, `:`, or `-` (after index 0).
+/// - `--cap-lints` (next token or `=<val>`) with `<val>` strictly in `allow | warn | deny | forbid`.
+pub fn validate_clippy_args(val: &str) -> Result<(), String> {
+    let tokens: Vec<&str> = val
+        .split(CLIPPY_ARGS_DELIMITER)
+        .filter(|s| !s.is_empty())
+        .collect();
+    for &tok in &tokens {
+        if tok.bytes().any(|b| b < 0x20 || b == 0x7f) || tok.chars().any(char::is_whitespace) {
+            return Err(format!(
+                "CLIPPY_ARGS token contains control byte or whitespace: {tok:?}"
+            ));
+        }
+    }
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if tok == "--no-deps" {
+            i += 1;
+            continue;
+        }
+        if matches!(
+            tok,
+            "-A" | "-W" | "-D" | "-F" | "--allow" | "--warn" | "--deny" | "--forbid" | "--force-warn"
+        ) {
+            let Some(&next) = tokens.get(i + 1) else {
+                return Err(format!("missing lint identifier after {tok:?}"));
+            };
+            if !is_valid_lint_ident(next) {
+                return Err(format!("invalid lint identifier {next:?} after {tok:?}"));
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(lint) = ["--allow=", "--warn=", "--deny=", "--forbid=", "--force-warn="]
+            .iter()
+            .find_map(|p| tok.strip_prefix(p))
+        {
+            if !is_valid_lint_ident(lint) {
+                return Err(format!("invalid lint identifier in {tok:?}"));
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(lint) = ["-A", "-W", "-D", "-F"]
+            .iter()
+            .find_map(|p| tok.strip_prefix(p))
+        {
+            if !is_valid_lint_ident(lint) {
+                return Err(format!("invalid lint identifier in {tok:?}"));
+            }
+            i += 1;
+            continue;
+        }
+        if tok == "--cap-lints" {
+            let Some(&next) = tokens.get(i + 1) else {
+                return Err("missing value after \"--cap-lints\"".to_string());
+            };
+            if !matches!(next, "allow" | "warn" | "deny" | "forbid") {
+                return Err(format!("invalid --cap-lints level: {next:?}"));
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(level) = tok.strip_prefix("--cap-lints=") {
+            if !matches!(level, "allow" | "warn" | "deny" | "forbid") {
+                return Err(format!("invalid --cap-lints level: {level:?}"));
+            }
+            i += 1;
+            continue;
+        }
+        return Err(format!("unsupported CLIPPY_ARGS token: {tok:?}"));
+    }
+    Ok(())
+}
+
+pub fn validate_clippy_disable_docs_links(val: &str) -> Result<(), String> {
+    if matches!(val, "0" | "1" | "true" | "false") {
+        Ok(())
+    } else {
+        Err(format!(
+            "unsupported CLIPPY_DISABLE_DOCS_LINKS value: {val:?}"
+        ))
+    }
+}
+
+pub fn validate_clippy_conf_dir_canonical(val: &str) -> Result<(), String> {
+    if matches!(val, "/__shardc__/src" | "/__shardc__/clippy_conf") {
+        Ok(())
+    } else {
+        Err(format!("unsupported canonical CLIPPY_CONF_DIR: {val:?}"))
+    }
+}
+
+pub fn is_valid_clippy_conf_canonical_path(canonical_path: &str) -> bool {
+    matches!(
+        canonical_path,
+        "clippy_conf/clippy.toml" | "clippy_conf/.clippy.toml"
+    )
+}
 
 /// Returns the canonical workspace-relative crate subdirectory (`""` for `/__shardc__/ws`,
 /// or `"crates/foo"` for `/__shardc__/ws/crates/foo`) when `normalized_env` sets
@@ -242,6 +367,15 @@ pub fn compute_action_key(req: &ExecuteRequest) -> String {
                     }
                 }
             }
+        }
+    }
+
+    if req.driver_kind != crate::proto::DriverKind::Rustc as i32 {
+        write_str(&mut h, "driver-kind");
+        write_i32(&mut h, req.driver_kind);
+        if req.driver_kind == crate::proto::DriverKind::RustdocTest as i32 {
+            write_str(&mut h, "rustdoc-merge-mode");
+            write_i32(&mut h, req.rustdoc_merge_mode);
         }
     }
 
@@ -491,7 +625,8 @@ pub fn analyze_cgu_sharding(req: &ExecuteRequest) -> CguShardingAnalysis {
         explicit_codegen_units: None,
     };
 
-    if !req.allow_cgu_sharding
+    if req.driver_kind != crate::proto::DriverKind::Rustc as i32
+        || !req.allow_cgu_sharding
         || !req.rustc_release.contains("-nightly")
         || req.link_mode != crate::proto::LinkMode::None as i32
     {
@@ -687,7 +822,8 @@ pub fn analyze_bitcode_sharding(req: &ExecuteRequest) -> BitcodeShardingAnalysis
 
     let link_mode_ok = req.link_mode == crate::proto::LinkMode::None as i32
         || req.link_mode == crate::proto::LinkMode::ClientVirtualSysroot as i32;
-    if !req.allow_cgu_sharding
+    if req.driver_kind != crate::proto::DriverKind::Rustc as i32
+        || !req.allow_cgu_sharding
         || !link_mode_ok
         || !(req.target_triple.contains("-linux-") || req.target_triple == "aarch64-apple-darwin")
         || req.rustc_commit_hash.is_empty()
@@ -1032,6 +1168,8 @@ mod tests {
             source_bytes: 0,
             is_workspace_crate: false,
             parallel_frontend_threads: 0,
+            driver_kind: crate::proto::DriverKind::Rustc as i32,
+            rustdoc_merge_mode: crate::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         }
     }
 
@@ -2654,5 +2792,161 @@ mod tests {
         let mut darwin_x86 = rlib_req.clone();
         darwin_x86.target_triple = "x86_64-apple-darwin".to_string();
         assert!(!analyze_bitcode_sharding(&darwin_x86).eligible);
+    }
+
+    #[test]
+    fn compute_action_key_separates_driver_kind_and_rustdoc_merge_mode_while_preserving_rustc() {
+        let rustc_req = sample_request();
+        let k_rustc = compute_action_key(&rustc_req);
+
+        // Verify DriverKind::Rustc preserves the exact pre-M14a ActionKey byte-for-byte.
+        let mut h = blake3::Hasher::new();
+        write_str(&mut h, "shardc-action-key-v2");
+        write_u32(&mut h, rustc_req.protocol_version);
+        write_str(&mut h, &rustc_req.rustc_release);
+        write_str(&mut h, &rustc_req.rustc_commit_hash);
+        let requires_host_abi = request_requires_host_abi(&rustc_req);
+        write_bool(&mut h, requires_host_abi);
+        if requires_host_abi {
+            write_str(&mut h, &rustc_req.host_triple);
+        }
+        write_str(&mut h, &rustc_req.target_triple);
+        write_str(&mut h, &rustc_req.llvm_version);
+        write_u64(&mut h, rustc_req.normalized_args.len() as u64);
+        for arg in &rustc_req.normalized_args {
+            write_str(&mut h, arg);
+        }
+        let mut env = rustc_req.normalized_env.clone();
+        env.sort_by(|a, b| a.key.cmp(&b.key).then_with(|| a.value.cmp(&b.value)));
+        write_u64(&mut h, env.len() as u64);
+        for entry in &env {
+            write_str(&mut h, &entry.key);
+            write_str(&mut h, &entry.value);
+        }
+        let mut manifest = rustc_req.input_manifest.clone();
+        manifest.sort_by(|a, b| {
+            a.canonical_path
+                .cmp(&b.canonical_path)
+                .then_with(|| a.kind.cmp(&b.kind))
+                .then_with(|| a.is_executable.cmp(&b.is_executable))
+                .then_with(|| a.digest.cmp(&b.digest))
+                .then_with(|| a.symlink_target.cmp(&b.symlink_target))
+        });
+        write_u64(&mut h, manifest.len() as u64);
+        for entry in &manifest {
+            write_str(&mut h, &entry.canonical_path);
+            write_i32(&mut h, entry.kind);
+            write_bool(&mut h, entry.is_executable);
+            write_str(&mut h, &entry.digest);
+            write_str(&mut h, &entry.symlink_target);
+        }
+        assert_eq!(k_rustc, h.finalize().to_hex().to_string());
+
+        let mut clippy_req = rustc_req.clone();
+        clippy_req.driver_kind = crate::proto::DriverKind::Clippy as i32;
+        let k_clippy = compute_action_key(&clippy_req);
+        assert_ne!(k_clippy, k_rustc);
+
+        // RustdocMergeMode is ignored for non-RustdocTest driver_kind.
+        let mut clippy_force = clippy_req.clone();
+        clippy_force.rustdoc_merge_mode =
+            crate::proto::RustdocMergeMode::RustdocMergeForceMerged as i32;
+        assert_eq!(compute_action_key(&clippy_force), k_clippy);
+
+        let mut rustdoc_default = rustc_req.clone();
+        rustdoc_default.driver_kind = crate::proto::DriverKind::RustdocTest as i32;
+        rustdoc_default.rustdoc_merge_mode =
+            crate::proto::RustdocMergeMode::RustdocMergeDefault as i32;
+        let k_rustdoc_default = compute_action_key(&rustdoc_default);
+        assert_ne!(k_rustdoc_default, k_rustc);
+        assert_ne!(k_rustdoc_default, k_clippy);
+
+        let mut rustdoc_merged = rustdoc_default.clone();
+        rustdoc_merged.rustdoc_merge_mode =
+            crate::proto::RustdocMergeMode::RustdocMergeForceMerged as i32;
+        let k_rustdoc_merged = compute_action_key(&rustdoc_merged);
+        assert_ne!(k_rustdoc_merged, k_rustdoc_default);
+        assert_ne!(k_rustdoc_merged, k_clippy);
+        assert_ne!(k_rustdoc_merged, k_rustc);
+    }
+
+    #[test]
+    fn sharding_analysis_rejects_non_rustc_driver_kind() {
+        let mut cgu_req = sample_request();
+        cgu_req.rustc_release = "1.101.0-nightly".to_string();
+        cgu_req.allow_cgu_sharding = true;
+        cgu_req.normalized_args = vec![
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "-O".to_string(),
+            "/__shardc__/src/lib.rs".to_string(),
+        ];
+        assert!(analyze_cgu_sharding(&cgu_req).eligible);
+        assert!(analyze_bitcode_sharding(&cgu_req).eligible);
+
+        for kind in [
+            crate::proto::DriverKind::Clippy as i32,
+            crate::proto::DriverKind::RustdocTest as i32,
+        ] {
+            let mut non_rustc = cgu_req.clone();
+            non_rustc.driver_kind = kind;
+            assert!(
+                !analyze_cgu_sharding(&non_rustc).eligible,
+                "CGU sharding must reject driver_kind={kind}"
+            );
+            assert!(
+                !analyze_bitcode_sharding(&non_rustc).eligible,
+                "Bitcode sharding must reject driver_kind={kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_clippy_args_enforces_stateful_lint_allowlist() {
+        let valid_cases = [
+            "",
+            "__CLIPPY_HACKERY__",
+            "--no-deps",
+            "-D__CLIPPY_HACKERY__warnings",
+            "-Dwarnings",
+            "--deny=clippy::eq-op",
+            "-W__CLIPPY_HACKERY__clippy::all",
+            "--cap-lints__CLIPPY_HACKERY__warn",
+            "--cap-lints=allow",
+            "__CLIPPY_HACKERY__-D__CLIPPY_HACKERY__warnings__CLIPPY_HACKERY__",
+            "--allow__CLIPPY_HACKERY__clippy::needless_return__CLIPPY_HACKERY__--forbid=unsafe_code__CLIPPY_HACKERY__--force-warn__CLIPPY_HACKERY__clippy::pedantic__CLIPPY_HACKERY__--no-deps",
+        ];
+        for case in valid_cases {
+            assert!(
+                validate_clippy_args(case).is_ok(),
+                "expected valid CLIPPY_ARGS {case:?}, got {:?}",
+                validate_clippy_args(case)
+            );
+        }
+
+        let invalid_cases = [
+            "-C__CLIPPY_HACKERY__linker=sh",
+            "-Z__CLIPPY_HACKERY__unstable-options",
+            "-L__CLIPPY_HACKERY__/etc",
+            "-o__CLIPPY_HACKERY__foo",
+            "@rsp",
+            "--rustc",
+            "--fix",
+            "-D__CLIPPY_HACKERY__-C",
+            "-D",
+            "-W__CLIPPY_HACKERY__help",
+            "--cap-lints=bogus",
+            "-D\x1fwarnings",
+            "-D__CLIPPY_HACKERY__warnings\x1f-A__CLIPPY_HACKERY__all",
+            "-D-warnings",
+            "--deny=",
+            "-D__CLIPPY_HACKERY__warnings foo",
+        ];
+        for case in invalid_cases {
+            assert!(
+                validate_clippy_args(case).is_err(),
+                "expected invalid CLIPPY_ARGS {case:?} to be rejected"
+            );
+        }
     }
 }

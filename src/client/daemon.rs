@@ -455,6 +455,8 @@ pub enum DaemonRequest {
         require_darwin_lld: bool,
         #[serde(default)]
         require_darwin_dsymutil: bool,
+        #[serde(default)]
+        require_clippy: bool,
     },
     CheckShadowNegative {
         coordinator_url: String,
@@ -753,6 +755,10 @@ pub enum DaemonResponse {
         has_manifest_dir_mount_worker: bool,
         #[serde(default)]
         has_workspace_layout_worker: bool,
+        #[serde(default)]
+        has_clippy_worker: bool,
+        #[serde(default)]
+        has_auto_install_worker: bool,
         #[serde(default)]
         probe_unavailable: bool,
     },
@@ -1136,6 +1142,8 @@ pub struct ClusterCapabilities {
     pub min_native_linking_glibc: Option<(u32, u32)>,
     pub has_manifest_dir_mount_worker: bool,
     pub has_workspace_layout_worker: bool,
+    pub has_clippy_worker: bool,
+    pub has_auto_install_worker: bool,
 }
 
 impl ClusterCapabilities {
@@ -1175,6 +1183,12 @@ impl ClusterCapabilities {
             .workers
             .iter()
             .any(|w| w.supports_workspace_layout);
+        let has_clippy_worker = status
+            .workers
+            .iter()
+            .any(|w| w.toolchains.iter().any(|tc| tc.clippy_supported));
+        let has_auto_install_worker = status.supports_auto_install
+            || status.workers.iter().any(|w| w.auto_install_toolchains);
         Self {
             has_tree_bundle_worker,
             supports_crates_io_fetch: status.supports_crates_io_fetch,
@@ -1185,6 +1199,8 @@ impl ClusterCapabilities {
             min_native_linking_glibc,
             has_manifest_dir_mount_worker,
             has_workspace_layout_worker,
+            has_clippy_worker,
+            has_auto_install_worker,
         }
     }
 }
@@ -1276,6 +1292,7 @@ impl ClusterHostSnapshot {
         let requires_workspace_layout =
             crate::action_key::canonical_ws_rel_dir(req).is_some();
         let require_cranelift = crate::action_key::request_requires_cranelift(req);
+        let require_clippy = crate::action_key::request_requires_clippy(req);
         let effective_min_glibc = req.min_worker_glibc.as_ref().or(req.client_glibc.as_ref());
 
         self.workers
@@ -1339,6 +1356,7 @@ impl ClusterHostSnapshot {
                         && tc.target_triples.iter().any(|t| t == &req.target_triple)
                         && (!require_cgu_sharding || tc.cgu_sharding_supported)
                         && (!require_cranelift || tc.cranelift_supported)
+                        && (!require_clippy || tc.clippy_supported)
                 })
             })
             .map(|w| {
@@ -4949,6 +4967,7 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
             target_triple,
             require_darwin_lld,
             require_darwin_dsymutil,
+            require_clippy,
         } => {
             let (worker_host_triple, min_native_linking_glibc, probe_unavailable) = match state
                 .resolve_cluster_host_snapshot(&coordinator_url)
@@ -4962,6 +4981,7 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                     &target_triple,
                     require_darwin_lld,
                     require_darwin_dsymutil,
+                    require_clippy,
                 ) {
                     Some(sel) => (
                         Some(sel.worker_host_triple),
@@ -5038,6 +5058,8 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                     min_native_linking_glibc: caps.min_native_linking_glibc,
                     has_manifest_dir_mount_worker: caps.has_manifest_dir_mount_worker,
                     has_workspace_layout_worker: caps.has_workspace_layout_worker,
+                    has_clippy_worker: caps.has_clippy_worker,
+                    has_auto_install_worker: caps.has_auto_install_worker,
                     probe_unavailable,
                 },
             )
@@ -11388,6 +11410,7 @@ impl DaemonClient {
             target_triple,
             false,
             false,
+            false,
         )
         .await
     }
@@ -11402,6 +11425,7 @@ impl DaemonClient {
         target_triple: &str,
         require_darwin_lld: bool,
         require_darwin_dsymutil: bool,
+        require_clippy: bool,
     ) -> anyhow::Result<Option<crate::client::shadow::ShadowHostSelection>> {
         let mut stream = UnixStream::connect(&self.socket_path)
             .await
@@ -11421,6 +11445,7 @@ impl DaemonClient {
                 target_triple: target_triple.to_string(),
                 require_darwin_lld,
                 require_darwin_dsymutil,
+                require_clippy,
             },
         )
         .await?;
@@ -11551,6 +11576,8 @@ impl DaemonClient {
                 min_native_linking_glibc,
                 has_manifest_dir_mount_worker,
                 has_workspace_layout_worker,
+                has_clippy_worker,
+                has_auto_install_worker,
                 probe_unavailable,
             } => Ok(if probe_unavailable {
                 None
@@ -11565,6 +11592,8 @@ impl DaemonClient {
                     min_native_linking_glibc,
                     has_manifest_dir_mount_worker,
                     has_workspace_layout_worker,
+                    has_clippy_worker,
+                    has_auto_install_worker,
                 })
             }),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
@@ -13229,6 +13258,7 @@ esac
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            clippy_supported: false,
         };
         worker_tx
             .send(WorkerToCoordinator {
@@ -13357,6 +13387,8 @@ esac
             source_bytes: 0,
             is_workspace_crate: false,
             parallel_frontend_threads: 0,
+            driver_kind: crate::proto::DriverKind::Rustc as i32,
+            rustdoc_merge_mode: crate::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         };
 
         // Run 1: dep_digest is unknown -> inlined and marked known on completion.
@@ -13515,6 +13547,7 @@ esac
                     parallel_frontend_supported: false,
                     cranelift_supported: false,
                     supports_darwin_lld_linking: false,
+                    clippy_supported: false,
                 }],
                 glibc_version: None,
                 speed_score: 4.0,
@@ -13539,6 +13572,7 @@ esac
             action_cache_misses: 0,
             supports_crates_io_fetch: false,
             advertised_burst_cores: 0,
+            supports_auto_install: false,
         };
 
         let snap = ClusterHostSnapshot::from_status(&linux_only);
@@ -13616,6 +13650,7 @@ esac
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            clippy_supported: false,
         };
         let x86_tc = ToolchainInfo {
             rustc_release: req_pure.rustc_release.clone(),
@@ -13631,6 +13666,7 @@ esac
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            clippy_supported: false,
         };
 
         let status = ClusterStatus {
@@ -13691,6 +13727,7 @@ esac
             action_cache_misses: 0,
             supports_crates_io_fetch: false,
             advertised_burst_cores: 0,
+            supports_auto_install: false,
         };
         let snap = ClusterHostSnapshot::from_status(&status);
 
@@ -13778,6 +13815,7 @@ esac
             parallel_frontend_supported: false,
             cranelift_supported,
             supports_darwin_lld_linking: false,
+            clippy_supported: false,
         };
         let make_worker = |id: &str, speed: f64, cranelift_supported: bool| WorkerSummary {
             worker_id: id.to_string(),
@@ -14235,6 +14273,8 @@ esac
             source_bytes: 0,
             is_workspace_crate: false,
             parallel_frontend_threads: 0,
+            driver_kind: crate::proto::DriverKind::Rustc as i32,
+            rustdoc_merge_mode: crate::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         }
     }
 
@@ -16173,6 +16213,7 @@ esac
                     action_cache_misses: 0,
                     supports_crates_io_fetch: self.supports_crates_io_fetch.load(Ordering::Acquire),
                     advertised_burst_cores: 0,
+                    supports_auto_install: false,
                 }))
             }
 
@@ -16289,6 +16330,8 @@ esac
                 min_native_linking_glibc: None,
                 has_manifest_dir_mount_worker: false,
                 has_workspace_layout_worker: false,
+                has_clippy_worker: false,
+                has_auto_install_worker: false,
             }
         );
         assert!(client.has_tree_bundle_worker(&coord_url).await.unwrap());
@@ -16314,6 +16357,8 @@ esac
                 min_native_linking_glibc: None,
                 has_manifest_dir_mount_worker: false,
                 has_workspace_layout_worker: false,
+                has_clippy_worker: false,
+                has_auto_install_worker: false,
             }
         );
         assert!(!client.has_tree_bundle_worker(&coord_url).await.unwrap());
@@ -18765,6 +18810,7 @@ esac
                     action_cache_misses: 0,
                     supports_crates_io_fetch: false,
                     advertised_burst_cores: 0,
+                    supports_auto_install: false,
                 }))
             }
 
@@ -19186,6 +19232,7 @@ esac
                 parallel_frontend_supported: false,
                 cranelift_supported: false,
                 supports_darwin_lld_linking: false,
+                clippy_supported: false,
             }
         }
 
@@ -19201,6 +19248,7 @@ esac
             action_cache_misses: 0,
             supports_crates_io_fetch: false,
             advertised_burst_cores: 0,
+            supports_auto_install: false,
         };
         assert_eq!(
             ClusterCapabilities::from_status(&empty),
@@ -19243,6 +19291,7 @@ esac
             action_cache_misses: 0,
             supports_crates_io_fetch: false,
             advertised_burst_cores: 0,
+            supports_auto_install: false,
         };
         assert_eq!(
             ClusterCapabilities::from_status(&gated_status),
@@ -19256,6 +19305,8 @@ esac
                 min_native_linking_glibc: None,
                 has_manifest_dir_mount_worker: false,
                 has_workspace_layout_worker: false,
+                has_clippy_worker: false,
+                has_auto_install_worker: false,
             }
         );
 
@@ -19340,6 +19391,7 @@ esac
             action_cache_misses: 0,
             supports_crates_io_fetch: true,
             advertised_burst_cores: 0,
+            supports_auto_install: false,
         };
         assert_eq!(
             ClusterCapabilities::from_status(&mixed_status),
@@ -19353,6 +19405,8 @@ esac
                 min_native_linking_glibc: Some((2, 35)),
                 has_manifest_dir_mount_worker: false,
                 has_workspace_layout_worker: false,
+                has_clippy_worker: false,
+                has_auto_install_worker: false,
             }
         );
 
@@ -19481,6 +19535,8 @@ esac
                 min_native_linking_glibc: Some((2, 35)),
                 has_manifest_dir_mount_worker: false,
                 has_workspace_layout_worker: false,
+                has_clippy_worker: false,
+                has_auto_install_worker: false,
             }
         );
 
@@ -19503,11 +19559,132 @@ esac
                 min_native_linking_glibc: None,
                 has_manifest_dir_mount_worker: false,
                 has_workspace_layout_worker: false,
+                has_clippy_worker: false,
+                has_auto_install_worker: false,
             }
         );
 
         accept_task.abort();
         server_task.abort();
+    }
+
+    #[test]
+    fn cluster_capabilities_and_best_speed_respect_clippy_supported() {
+        use crate::proto::{DriverKind, RustdocMergeMode, ToolchainInfo, WorkerSummary};
+
+        let make_tc = |clippy_supported: bool| ToolchainInfo {
+            rustc_release: "1.99.1".to_string(),
+            commit_hash: "deadbeef".to_string(),
+            commit_date: "2026-11-01".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "23.1.5".to_string(),
+            target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+            cgu_sharding_supported: true,
+            supports_sysroot_lld_linking: false,
+            bitcode_sharding_supported: false,
+            llvm_targets: Vec::new(),
+            parallel_frontend_supported: false,
+            cranelift_supported: false,
+            supports_darwin_lld_linking: false,
+            clippy_supported,
+        };
+
+        let make_worker = |id: &str, speed: f64, auto_install: bool, clippy_supported: bool| WorkerSummary {
+            worker_id: id.to_string(),
+            cpu_cores: 8,
+            max_concurrent_jobs: 8,
+            active_jobs: 0,
+            toolchains: vec![make_tc(clippy_supported)],
+            glibc_version: Some(GlibcVersion { major: 2, minor: 35 }),
+            speed_score: speed,
+            auto_install_toolchains: auto_install,
+            last_heartbeat_ms_ago: 0,
+            rtt_ms: 1.0,
+            supports_tree_bundles: true,
+            supports_native_linking: true,
+            supports_manifest_dir_mount: false,
+            supports_workspace_layout: false,
+            clang: None,
+            supports_darwin_dsymutil: false,
+            supports_darwin_llvm_ar: false,
+            sandbox_mode: String::new(),
+        };
+
+        let no_clippy_status = ClusterStatus {
+            workers: vec![make_worker("w-fast-no-clippy", 4.0, false, false)],
+            cluster_cores: 8,
+            total_active_jobs: 0,
+            cas_blob_count: 0,
+            cas_total_bytes: 0,
+            action_cache_entries: 0,
+            action_cache_hits: 0,
+            action_cache_misses: 0,
+            supports_crates_io_fetch: false,
+            advertised_burst_cores: 0,
+            supports_auto_install: false,
+        };
+        let caps_none = ClusterCapabilities::from_status(&no_clippy_status);
+        assert!(!caps_none.has_clippy_worker);
+        assert!(!caps_none.has_auto_install_worker);
+
+        // Anonymized status with supports_auto_install = true sets has_auto_install_worker even when
+        // worker-level auto_install_toolchains is false.
+        let mut anon_auto_status = no_clippy_status.clone();
+        anon_auto_status.supports_auto_install = true;
+        let caps_auto = ClusterCapabilities::from_status(&anon_auto_status);
+        assert!(!caps_auto.has_clippy_worker);
+        assert!(caps_auto.has_auto_install_worker);
+
+        let mixed_status = ClusterStatus {
+            workers: vec![
+                make_worker("w-fast-no-clippy", 4.0, false, false),
+                make_worker("w-clippy", 1.5, false, true),
+            ],
+            ..no_clippy_status
+        };
+        let caps_mixed = ClusterCapabilities::from_status(&mixed_status);
+        assert!(caps_mixed.has_clippy_worker);
+        assert!(!caps_mixed.has_auto_install_worker);
+
+        let snap = ClusterHostSnapshot::from_status(&mixed_status);
+        let mut req = ExecuteRequest {
+            protocol_version: crate::proto::PROTOCOL_VERSION,
+            rustc_release: "1.99.1".to_string(),
+            rustc_commit_hash: "deadbeef".to_string(),
+            rustc_commit_date: "2026-11-01".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "23.1.5".to_string(),
+            normalized_args: Vec::new(),
+            normalized_env: Vec::new(),
+            input_manifest: Vec::new(),
+            no_cache: false,
+            client_glibc: None,
+            local_idle_slots: 0,
+            rustup_toolchain_hint: None,
+            local_speed_score: 0.0,
+            inline_inputs: Vec::new(),
+            estimated_duration_ms: 0,
+            allow_cgu_sharding: false,
+            crates_io_hints: Vec::new(),
+            omit_output_blobs: false,
+            session_id: String::new(),
+            prefer_remote_queue: false,
+            link_mode: crate::proto::LinkMode::None as i32,
+            min_worker_glibc: None,
+            max_worker_glibc: None,
+            source_bytes: 0,
+            is_workspace_crate: true,
+            parallel_frontend_threads: 0,
+            driver_kind: DriverKind::Rustc as i32,
+            rustdoc_merge_mode: RustdocMergeMode::RustdocMergeDefault as i32,
+        };
+        assert_eq!(snap.best_eligible_worker_speed(&req, None, false), Some(4.0));
+        req.driver_kind = DriverKind::Clippy as i32;
+        assert_eq!(snap.best_eligible_worker_speed(&req, None, false), Some(1.5));
+
+        let snap_none = ClusterHostSnapshot::from_status(&anon_auto_status);
+        assert_eq!(snap_none.best_eligible_worker_speed(&req, None, false), None);
     }
 
     #[test]
@@ -21096,6 +21273,7 @@ esac
                             parallel_frontend_supported: false,
                             cranelift_supported: false,
                             supports_darwin_lld_linking: false,
+                            clippy_supported: false,
                         }],
                         glibc_version: Some(GlibcVersion {
                             major: 2,
@@ -21123,6 +21301,7 @@ esac
                     action_cache_misses: 0,
                     supports_crates_io_fetch: true,
                     advertised_burst_cores: 0,
+                    supports_auto_install: false,
                 }))
             }
 
@@ -21365,6 +21544,7 @@ esac
                             parallel_frontend_supported: false,
                             cranelift_supported: false,
                             supports_darwin_lld_linking: false,
+                            clippy_supported: false,
                         }],
                         glibc_version: Some(GlibcVersion {
                             major: 2,
@@ -21392,6 +21572,7 @@ esac
                     action_cache_misses: 0,
                     supports_crates_io_fetch: true,
                     advertised_burst_cores: 0,
+                    supports_auto_install: false,
                 }))
             }
 
@@ -21648,6 +21829,7 @@ esac
                     parallel_frontend_supported: false,
                     cranelift_supported: false,
                     supports_darwin_lld_linking: false,
+                    clippy_supported: false,
                 };
                 let make_w = |id: &str, host: &str, minor: u32| WorkerSummary {
                     worker_id: id.to_string(),
@@ -21684,6 +21866,7 @@ esac
                     action_cache_misses: 0,
                     supports_crates_io_fetch: true,
                     advertised_burst_cores: 0,
+                    supports_auto_install: false,
                 }))
             }
 
@@ -27735,6 +27918,7 @@ esac
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            clippy_supported: false,
         };
         let make_worker = |id: &str, speed: f64, supports_manifest_dir_mount: bool| WorkerSummary {
             worker_id: id.to_string(),
@@ -27819,6 +28003,7 @@ esac
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            clippy_supported: false,
         };
         let make_worker = |id: &str, speed: f64, supports_workspace_layout: bool| WorkerSummary {
             worker_id: id.to_string(),
@@ -27912,6 +28097,7 @@ esac
                 llvm_targets: Vec::new(),
                 parallel_frontend_supported: false,
                 cranelift_supported: false,
+                clippy_supported: false,
             }
         }
 
@@ -28362,6 +28548,7 @@ esac
                     parallel_frontend_supported: false,
                     cranelift_supported: false,
                     supports_darwin_lld_linking: darwin_lld,
+                    clippy_supported: false,
                 };
                 let make_w = |id: &str, host: &str, minor: u32, darwin_lld: bool| WorkerSummary {
                     worker_id: id.to_string(),
@@ -28397,6 +28584,7 @@ esac
                     action_cache_misses: 0,
                     supports_crates_io_fetch: true,
                     advertised_burst_cores: 0,
+                    supports_auto_install: false,
                 }))
             }
 
@@ -28473,6 +28661,7 @@ esac
                 "aarch64-apple-darwin",
                 false,
                 false,
+                false,
             )
             .await
             .unwrap()
@@ -28491,6 +28680,7 @@ esac
                 "22.1",
                 "aarch64-apple-darwin",
                 true,
+                false,
                 false,
             )
             .await

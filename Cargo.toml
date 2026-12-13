@@ -2,6 +2,7 @@
 name = "shardc"
 version = "0.1.0"
 edition = "2024"
+license = "FSL-1.1-ALv2"
 
 [dependencies]
 anyhow = "1.0.105"
