@@ -9,6 +9,7 @@ pub mod env;
 pub mod hydrate;
 pub mod linker_script;
 pub mod onboard;
+pub(crate) mod remote_exec;
 pub(crate) mod remote_link;
 pub mod rewrite;
 pub mod shadow;
