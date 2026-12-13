@@ -61,6 +61,7 @@ use crate::worker::sandbox::SandboxManager;
 use crate::worker::toolchain::{
     DiscoveredToolchain, detect_glibc_version, discover_toolchains, install_toolchain_blocking,
     merge_toolchain_into, probe_native_linker_available, try_install_rustc_dev_component,
+    uninstall_toolchain_blocking, validate_install_toolchain_request,
 };
 use crate::worker::tree_cache::{TreePinGuard, WorkerTreeCache};
 
@@ -78,6 +79,111 @@ impl ActiveJobGuard {
 impl Drop for ActiveJobGuard {
     fn drop(&mut self) {
         self.counter.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EvictionDecision {
+    NotNeeded,
+    Evict(String),
+    AllBusy,
+}
+
+struct DynamicToolchainTracker {
+    max_dynamic: usize,
+    baked_names: HashSet<String>,
+    lru: HashMap<String, Instant>,
+    active_uses: HashMap<String, usize>,
+}
+
+impl DynamicToolchainTracker {
+    fn new(max_dynamic: usize, initial_toolchains: &[DiscoveredToolchain]) -> Self {
+        let baked_names = initial_toolchains
+            .iter()
+            .filter_map(|tc| tc.rustup_toolchain_name.clone())
+            .collect();
+        Self {
+            max_dynamic,
+            baked_names,
+            lru: HashMap::new(),
+            active_uses: HashMap::new(),
+        }
+    }
+
+    fn record_dynamic_installed(&mut self, name: &str, now: Instant) {
+        if !self.baked_names.contains(name) {
+            self.lru.insert(name.to_string(), now);
+        }
+    }
+
+    fn touch_and_acquire(&mut self, name: Option<&str>, now: Instant) -> Option<String> {
+        let name = name?;
+        if self.lru.contains_key(name) {
+            self.lru.insert(name.to_string(), now);
+        }
+        *self.active_uses.entry(name.to_string()).or_insert(0) += 1;
+        Some(name.to_string())
+    }
+
+    fn release(&mut self, name: &str) {
+        if let Some(count) = self.active_uses.get_mut(name) {
+            if *count <= 1 {
+                self.active_uses.remove(name);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    fn select_eviction_victim(&self) -> EvictionDecision {
+        if self.max_dynamic == 0 || self.lru.len() < self.max_dynamic {
+            return EvictionDecision::NotNeeded;
+        }
+        self.lru
+            .iter()
+            .filter(|(name, _)| {
+                !self.baked_names.contains(name.as_str())
+                    && self.active_uses.get(name.as_str()).copied().unwrap_or(0) == 0
+            })
+            .min_by(|(a_name, a_ts), (b_name, b_ts)| {
+                a_ts.cmp(b_ts).then_with(|| a_name.cmp(b_name))
+            })
+            .map(|(name, _)| EvictionDecision::Evict(name.clone()))
+            .unwrap_or(EvictionDecision::AllBusy)
+    }
+
+    fn remove_dynamic(&mut self, name: &str) {
+        self.lru.remove(name);
+    }
+}
+
+struct ActiveToolchainUseGuard {
+    tracker: Option<Arc<Mutex<DynamicToolchainTracker>>>,
+    name: Option<String>,
+}
+
+impl ActiveToolchainUseGuard {
+    fn acquire(
+        tracker: Option<&Arc<Mutex<DynamicToolchainTracker>>>,
+        name: Option<&str>,
+    ) -> Self {
+        let acquired_name = tracker.and_then(|t| {
+            let mut guard = t.lock().unwrap_or_else(|e| e.into_inner());
+            guard.touch_and_acquire(name, Instant::now())
+        });
+        Self {
+            tracker: tracker.cloned(),
+            name: acquired_name,
+        }
+    }
+}
+
+impl Drop for ActiveToolchainUseGuard {
+    fn drop(&mut self) {
+        if let (Some(tracker), Some(name)) = (&self.tracker, &self.name) {
+            let mut guard = tracker.lock().unwrap_or_else(|e| e.into_inner());
+            guard.release(name);
+        }
     }
 }
 
@@ -2672,6 +2778,10 @@ async fn run_worker_inner(
             tc.darwin_lld_bin = None;
         }
     }
+    let dynamic_tracker = Arc::new(Mutex::new(DynamicToolchainTracker::new(
+        config.worker.max_auto_installed_toolchains,
+        &discovered,
+    )));
     let toolchains = Arc::new(RwLock::new(discovered));
     let toolchain_gen = Arc::new(AtomicU64::new(0));
     let glibc_version = detect_glibc_version();
@@ -2692,6 +2802,30 @@ async fn run_worker_inner(
         );
     } else {
         tracing::debug!("no LLVM 19+ clang toolchain discovered; remote C execution disabled");
+    }
+
+    let dsymutil_path_cfg = config.worker.dsymutil_path.clone();
+    let dsymutil_bin = tokio::task::spawn_blocking(move || {
+        crate::worker::toolchain::discover_darwin_dsymutil(dsymutil_path_cfg.as_deref())
+    })
+    .await
+    .unwrap_or(None);
+    if let Some(ref bin) = dsymutil_bin {
+        tracing::info!(dsymutil_bin = %bin.display(), "discovered darwin dsymutil");
+    } else {
+        tracing::debug!("no darwin dsymutil discovered; Darwin packed debuginfo links will fall back");
+    }
+
+    let llvm_ar_path_cfg = config.worker.llvm_ar_path.clone();
+    let llvm_ar_bin = tokio::task::spawn_blocking(move || {
+        crate::worker::toolchain::discover_darwin_llvm_ar(llvm_ar_path_cfg.as_deref())
+    })
+    .await
+    .unwrap_or(None);
+    if let Some(ref bin) = llvm_ar_bin {
+        tracing::info!(llvm_ar_bin = %bin.display(), "discovered darwin llvm-ar");
+    } else {
+        tracing::debug!("no darwin llvm-ar discovered; Darwin .rlib bitcode sharding disabled");
     }
 
     let base_score = tokio::task::spawn_blocking(measure_cpu_speed_score)
@@ -2978,6 +3112,8 @@ async fn run_worker_inner(
                 supports_manifest_dir_mount: is_linux_ns,
                 supports_workspace_layout: true,
                 clang: discovered_clang.as_ref().as_ref().map(|c| c.info.clone()),
+                supports_darwin_dsymutil: allow_sysroot_lld && dsymutil_bin.is_some(),
+                supports_darwin_llvm_ar: llvm_ar_bin.is_some(),
             })),
         };
         if out_tx.send(reg_msg).await.is_err() {
@@ -3353,6 +3489,7 @@ async fn run_worker_inner(
                                 let cas_pool_c = Arc::clone(&cas_pool);
                                 let sandbox_mgr_c = Arc::clone(&sandbox_mgr);
                                 let toolchains_c = Arc::clone(&toolchains);
+                                let dynamic_tracker_c = Arc::clone(&dynamic_tracker);
                                 let semaphore_c = Arc::clone(&semaphore);
                                 let jobserver_c = jobserver.clone();
                                 let active_jobs_c = Arc::clone(&active_jobs);
@@ -3361,6 +3498,8 @@ async fn run_worker_inner(
                                 let out_tx_c = out_tx.clone();
                                 let speed_score_c = Arc::clone(&speed_score);
                                 let driver_bin_c = driver_bin.clone();
+                                let dsymutil_bin_c = dsymutil_bin.clone();
+                                let llvm_ar_bin_c = llvm_ar_bin.clone();
                                 let bg_uploads_c = Arc::clone(&bg_uploads);
                                 let local_cas_c =
                                     direct_cas_auth.as_ref().map(|_| Arc::clone(&sandbox_mgr.cas));
@@ -3379,6 +3518,7 @@ async fn run_worker_inner(
                                         cas_pool_c,
                                         sandbox_mgr_c,
                                         toolchains_c,
+                                        Some(dynamic_tracker_c),
                                         semaphore_c,
                                         jobserver_c,
                                         active_jobs_c,
@@ -3390,6 +3530,8 @@ async fn run_worker_inner(
                                         base_score,
                                         glibc_version,
                                         driver_bin_c,
+                                        dsymutil_bin_c,
+                                        llvm_ar_bin_c,
                                         Some(bg_uploads_c),
                                         local_cas_c,
                                         max_cached_binary_bytes,
@@ -3483,6 +3625,7 @@ async fn run_worker_inner(
                                 let in_flight_c = Arc::clone(&in_flight_installs);
                                 let install_lock_c = Arc::clone(&install_lock);
                                 let toolchains_c = Arc::clone(&toolchains);
+                                let dynamic_tracker_c = Arc::clone(&dynamic_tracker);
                                 let toolchain_gen_c = Arc::clone(&toolchain_gen);
                                 let active_out_tx_c = Arc::clone(&active_out_tx);
                                 let plugins_dir_c = plugins_dir.clone();
@@ -3493,8 +3636,132 @@ async fn run_worker_inner(
                                         key,
                                     };
                                     let _lock = install_lock_c.lock().await;
+
+                                    let (
+                                        preferred_existing_name,
+                                        evicted_victims,
+                                        evicted_infos,
+                                        aborted_all_busy,
+                                    ) = {
+                                        let mut guard = toolchains_c
+                                            .write()
+                                            .expect("toolchains rwlock poisoned");
+                                        let preferred_existing_name = guard.iter().find_map(|tc| {
+                                            (tc.info.commit_hash == req.commit_hash
+                                                && (!req.requires_host_abi
+                                                    || tc.info.host_triple == req.host_triple))
+                                                .then(|| tc.rustup_toolchain_name.clone())
+                                                .flatten()
+                                        });
+
+                                        if !validate_install_toolchain_request(
+                                            &req,
+                                            preferred_existing_name.is_some(),
+                                        ) {
+                                            tracing::debug!(
+                                                commit_hash = %req.commit_hash,
+                                                target = %req.target_triple,
+                                                "ignoring invalid InstallToolchain request"
+                                            );
+                                            return;
+                                        }
+
+                                        let mut evicted_victims = Vec::new();
+                                        let mut aborted_all_busy = false;
+                                        if preferred_existing_name.is_none() {
+                                            let mut tracker = dynamic_tracker_c
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
+                                            loop {
+                                                match tracker.select_eviction_victim() {
+                                                    EvictionDecision::NotNeeded => break,
+                                                    EvictionDecision::Evict(victim) => {
+                                                        tracker.remove_dynamic(&victim);
+                                                        guard.retain(|tc| {
+                                                            tc.rustup_toolchain_name.as_deref()
+                                                                != Some(victim.as_str())
+                                                        });
+                                                        evicted_victims.push(victim);
+                                                    }
+                                                    EvictionDecision::AllBusy => {
+                                                        aborted_all_busy = true;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        let evicted_infos = if evicted_victims.is_empty() {
+                                            None
+                                        } else {
+                                            toolchain_gen_c.fetch_add(1, Ordering::SeqCst);
+                                            Some(aggregate_toolchain_infos(
+                                                &guard,
+                                                allow_sysroot_lld,
+                                            ))
+                                        };
+
+                                        (
+                                            preferred_existing_name,
+                                            evicted_victims,
+                                            evicted_infos,
+                                            aborted_all_busy,
+                                        )
+                                    };
+
+                                    if let Some(infos) = evicted_infos {
+                                        let maybe_tx = active_out_tx_c
+                                            .lock()
+                                            .expect("active_out_tx mutex poisoned")
+                                            .clone();
+                                        if let Some(tx) = maybe_tx {
+                                            let _ = tx
+                                                .send(WorkerToCoordinator {
+                                                    msg: Some(
+                                                        worker_to_coordinator::Msg::UpdateToolchains(
+                                                            UpdateToolchains { toolchains: infos },
+                                                        ),
+                                                    ),
+                                                })
+                                                .await;
+                                        }
+                                        let uninstall_res = tokio::task::spawn_blocking(move || {
+                                            for victim in evicted_victims {
+                                                if let Err(err) =
+                                                    uninstall_toolchain_blocking(&victim)
+                                                {
+                                                    tracing::warn!(
+                                                        toolchain = %victim,
+                                                        error = %err,
+                                                        "failed to uninstall evicted dynamic toolchain"
+                                                    );
+                                                }
+                                            }
+                                        })
+                                        .await;
+                                        if let Err(err) = uninstall_res {
+                                            tracing::warn!(
+                                                error = %err,
+                                                "evicted toolchain uninstall task panicked"
+                                            );
+                                        }
+                                    }
+
+                                    if aborted_all_busy {
+                                        tracing::warn!(
+                                            commit_hash = %req.commit_hash,
+                                            target = %req.target_triple,
+                                            "skipping InstallToolchain: all dynamic toolchains busy at cap"
+                                        );
+                                        return;
+                                    }
+
+                                    let preferred_for_blocking = preferred_existing_name.clone();
                                     let res = tokio::task::spawn_blocking(move || {
-                                        let maybe_tc = install_toolchain_blocking(&req)?;
+                                        let maybe_tc = install_toolchain_blocking(
+                                            &req,
+                                            preferred_for_blocking.as_deref(),
+                                        )?;
                                         let Some(mut tc) = maybe_tc else {
                                             return Ok(None);
                                         };
@@ -3566,7 +3833,17 @@ async fn run_worker_inner(
                                                 let mut guard = toolchains_c
                                                     .write()
                                                     .expect("toolchains rwlock poisoned");
-                                                merge_toolchain_into(&mut guard, tc);
+                                                let canonical_name =
+                                                    merge_toolchain_into(&mut guard, tc);
+                                                if let Some(ref name) = canonical_name {
+                                                    let mut tracker = dynamic_tracker_c
+                                                        .lock()
+                                                        .unwrap_or_else(|e| e.into_inner());
+                                                    tracker.record_dynamic_installed(
+                                                        name,
+                                                        Instant::now(),
+                                                    );
+                                                }
                                                 toolchain_gen_c.fetch_add(1, Ordering::SeqCst);
                                                 aggregate_toolchain_infos(&guard, allow_sysroot_lld)
                                             };
@@ -3658,6 +3935,7 @@ async fn run_worker_inner(
                                         key: task.task_id.clone(),
                                     };
                                     let toolchains_c = Arc::clone(&toolchains);
+                                    let dynamic_tracker_c = Arc::clone(&dynamic_tracker);
                                     let cas_pool_c = Arc::clone(&cas_pool);
                                     let cas_c = Arc::clone(&sandbox_mgr.cas);
                                     let semaphore_c = Arc::clone(&semaphore);
@@ -3668,6 +3946,7 @@ async fn run_worker_inner(
                                         run_bitcode_cgu_task(
                                             task,
                                             toolchains_c,
+                                            Some(dynamic_tracker_c),
                                             cas_pool_c,
                                             cas_c,
                                             semaphore_c,
@@ -4514,6 +4793,7 @@ async fn send_bitcode_cgu_done_err(
 async fn run_bitcode_cgu_task(
     task: BitcodeCguTask,
     toolchains: Arc<RwLock<Vec<DiscoveredToolchain>>>,
+    dynamic_tracker: Option<Arc<Mutex<DynamicToolchainTracker>>>,
     cas_pool: Arc<WorkerCasPool>,
     cas: Arc<CasStore>,
     semaphore: Arc<Semaphore>,
@@ -4546,14 +4826,19 @@ async fn run_bitcode_cgu_task(
     let _active_guard = ActiveJobGuard::new(active_jobs);
 
     let target_arch = crate::worker::bitcode::target_arch_from_triple(&task.target_triple);
-    let llvm_lib_path = {
+    let (llvm_lib_path, _tc_use_guard) = {
         let guard = toolchains.read().expect("toolchains rwlock poisoned");
-        find_llvm_lib_for_bitcode_task(
+        let found = find_llvm_lib_for_bitcode_task(
             &guard,
             &task.rustc_commit_hash,
             &task.llvm_version,
             target_arch,
-        )
+        );
+        let use_guard = ActiveToolchainUseGuard::acquire(
+            dynamic_tracker.as_ref(),
+            found.as_ref().and_then(|(_, name)| name.as_deref()),
+        );
+        (found.map(|(path, _)| path), use_guard)
     };
     let Some(llvm_lib_path) = llvm_lib_path else {
         send_bitcode_cgu_done_err(
@@ -4739,6 +5024,7 @@ async fn run_bitcode_cgu_task(
             bc_bytes,
             spec,
             job_timeout,
+            (!task.target_triple.is_empty()).then_some(task.target_triple.as_str()),
         ) => res,
     };
     let obj_bytes = match compile_res {
@@ -5196,6 +5482,7 @@ async fn run_assigned_job(
     cas_pool: Arc<WorkerCasPool>,
     sandbox_mgr: Arc<SandboxManager>,
     toolchains: Arc<RwLock<Vec<DiscoveredToolchain>>>,
+    dynamic_tracker: Option<Arc<Mutex<DynamicToolchainTracker>>>,
     semaphore: Arc<Semaphore>,
     jobserver: EpochJobserver,
     active_jobs: Arc<AtomicU32>,
@@ -5207,6 +5494,8 @@ async fn run_assigned_job(
     base_score: f64,
     glibc_version: Option<GlibcVersion>,
     driver_bin: Option<PathBuf>,
+    dsymutil_bin: Option<PathBuf>,
+    llvm_ar_bin: Option<PathBuf>,
     bg_uploads: Option<Arc<BackgroundUploadSupervisor>>,
     local_cas_for_direct_fetch: Option<Arc<CasStore>>,
     max_cached_binary_bytes: Option<u64>,
@@ -5221,6 +5510,22 @@ async fn run_assigned_job(
     if let Err(reason) = crate::coordinator::validate::validate_execute_request_args_and_env(&req) {
         remove_cancel(&active_cancels, &job_id);
         send_job_error(&out_tx, job_id, reason).await;
+        return;
+    }
+    let requires_darwin_dsymutil = crate::action_key::request_requires_darwin_dsymutil(&req);
+    if requires_darwin_dsymutil && dsymutil_bin.is_none() {
+        remove_cancel(&active_cancels, &job_id);
+        let _ = out_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobLinkFallback(
+                    JobLinkFallback {
+                        job_id,
+                        reason: "worker does not have darwin dsymutil installed".to_string(),
+                        missing_native_libs: Vec::new(),
+                    },
+                )),
+            })
+            .await;
         return;
     }
     if !is_linux_ns && crate::action_key::requested_manifest_dir_mount(&req).is_some() {
@@ -5341,14 +5646,21 @@ async fn run_assigned_job(
 
     let require_cgu_plugin = validated_shard.is_some();
     let is_bitcode_shard0 = validated_bitcode.is_some();
-    let matched = {
+    let (matched, _tc_use_guard) = {
         let guard = toolchains.read().expect("toolchains rwlock poisoned");
-        if is_bitcode_shard0 {
+        let matched = if is_bitcode_shard0 {
             let target_arch = crate::worker::bitcode::target_arch_from_triple(&req.target_triple);
             find_matching_toolchain_for_bitcode_shard0(&guard, &req, target_arch)
         } else {
             find_matching_toolchain(&guard, &req, require_cgu_plugin)
-        }
+        };
+        let use_guard = ActiveToolchainUseGuard::acquire(
+            dynamic_tracker.as_ref(),
+            matched
+                .as_ref()
+                .and_then(|m| m.rustup_toolchain_name.as_deref()),
+        );
+        (matched, use_guard)
     };
     let Some(matched) = matched else {
         remove_cancel(&active_cancels, &job_id);
@@ -5377,6 +5689,7 @@ async fn run_assigned_job(
         lld_bin: matched_lld_bin,
         llvm_lib_path: matched_llvm_lib_path,
         parallel_frontend_supported: matched_parallel_frontend_supported,
+        rustup_toolchain_name: _,
     } = matched;
     let plugin_path = if require_cgu_plugin {
         match cgu_plugin_path {
@@ -5756,7 +6069,9 @@ async fn run_assigned_job(
         (
             Some(BitcodeShardExecutionConfig {
                 parent_job_id: job_id.clone(),
+                target_triple: req.target_triple.clone(),
                 llvm_lib_path,
+                llvm_ar_bin: llvm_ar_bin.clone(),
                 codegen_spec: bc_spec.codegen_spec,
                 explicit_codegen_units: bc_spec.explicit_codegen_units,
                 emit_tx,
@@ -5936,6 +6251,11 @@ async fn run_assigned_job(
                             lld_bin,
                             driver_bin,
                             target_triple: req.target_triple.clone(),
+                            dsymutil_bin: if requires_darwin_dsymutil {
+                                dsymutil_bin.clone()
+                            } else {
+                                None
+                            },
                         }
                     })
                 } else {
@@ -6148,6 +6468,7 @@ struct MatchedToolchain {
     lld_bin: Option<PathBuf>,
     llvm_lib_path: Option<PathBuf>,
     parallel_frontend_supported: bool,
+    rustup_toolchain_name: Option<String>,
 }
 
 fn find_matching_toolchain(
@@ -6252,6 +6573,7 @@ fn find_matching_toolchain_inner(
             },
             llvm_lib_path: tc.llvm_lib_path.clone(),
             parallel_frontend_supported: tc.info.parallel_frontend_supported,
+            rustup_toolchain_name: tc.rustup_toolchain_name.clone(),
         })
 }
 
@@ -6260,7 +6582,7 @@ fn find_llvm_lib_for_bitcode_task(
     commit_hash: &str,
     llvm_version: &str,
     target_arch: &str,
-) -> Option<PathBuf> {
+) -> Option<(PathBuf, Option<String>)> {
     if commit_hash.is_empty()
         || commit_hash == "unknown"
         || llvm_version.is_empty()
@@ -6275,7 +6597,11 @@ fn find_llvm_lib_for_bitcode_task(
             && tc.info.llvm_version == llvm_version
             && tc.info.llvm_targets.iter().any(|t| t == target_arch)
         {
-            tc.llvm_lib_path.as_ref().filter(|p| p.is_file()).cloned()
+            tc.llvm_lib_path
+                .as_ref()
+                .filter(|p| p.is_file())
+                .cloned()
+                .map(|p| (p, tc.rustup_toolchain_name.clone()))
         } else {
             None
         }
@@ -8064,6 +8390,7 @@ mod tests {
                 lld_bin: None,
                 llvm_lib_path: None,
                 parallel_frontend_supported: false,
+                rustup_toolchain_name: None,
             })
         );
 
@@ -8080,6 +8407,7 @@ mod tests {
                 lld_bin: None,
                 llvm_lib_path: None,
                 parallel_frontend_supported: false,
+                rustup_toolchain_name: None,
             })
         );
 
@@ -8160,6 +8488,7 @@ mod tests {
                 lld_bin: None,
                 llvm_lib_path: None,
                 parallel_frontend_supported: false,
+                rustup_toolchain_name: None,
             })
         );
 
@@ -8205,6 +8534,7 @@ mod tests {
                 lld_bin: None,
                 llvm_lib_path: None,
                 parallel_frontend_supported: false,
+                rustup_toolchain_name: None,
             })
         );
 
@@ -8801,6 +9131,7 @@ mod tests {
                 lld_bin: None,
                 llvm_lib_path: None,
                 parallel_frontend_supported: false,
+                rustup_toolchain_name: None,
             })
         );
 
@@ -8814,6 +9145,7 @@ mod tests {
                 lld_bin: None,
                 llvm_lib_path: None,
                 parallel_frontend_supported: false,
+                rustup_toolchain_name: None,
             })
         );
 
@@ -9804,6 +10136,7 @@ mod tests {
                 lld_bin: None,
                 llvm_lib_path: None,
                 parallel_frontend_supported: false,
+                rustup_toolchain_name: None,
             })
         );
 
@@ -9853,6 +10186,7 @@ mod tests {
                 lld_bin: Some(real_lld),
                 llvm_lib_path: None,
                 parallel_frontend_supported: false,
+                rustup_toolchain_name: None,
             })
         );
         vsys_toolchains[0].lld_bin = Some(lld_dir.path().join("missing-lld"));
@@ -9974,6 +10308,7 @@ mod tests {
             cas_pool,
             sandbox_mgr,
             toolchains,
+            None,
             semaphore,
             jobserver,
             active_jobs,
@@ -9987,6 +10322,8 @@ mod tests {
                 major: 2,
                 minor: 35,
             }),
+            None,
+            None,
             None,
             None,
             None,
@@ -10156,6 +10493,7 @@ mod tests {
             Arc::clone(&cas_pool),
             Arc::clone(&sandbox_mgr),
             Arc::clone(&toolchains),
+            None,
             Arc::clone(&semaphore),
             jobserver.clone(),
             Arc::clone(&active_jobs),
@@ -10168,6 +10506,8 @@ mod tests {
             Duration::from_secs(10),
             Arc::clone(&speed_score),
             5.0,
+            None,
+            None,
             None,
             None,
             None,
@@ -10231,6 +10571,7 @@ mod tests {
             cas_pool,
             sandbox_mgr,
             toolchains,
+            None,
             semaphore,
             jobserver.clone(),
             active_jobs,
@@ -10243,6 +10584,8 @@ mod tests {
             Duration::from_secs(10),
             speed_score,
             5.0,
+            None,
+            None,
             None,
             None,
             None,
@@ -11119,7 +11462,7 @@ mod tests {
 
         assert_eq!(
             find_llvm_lib_for_bitcode_task(&toolchains, &"a".repeat(40), "20.1.0", "x86_64"),
-            Some(llvm_lib)
+            Some((llvm_lib, None))
         );
         assert_eq!(
             find_llvm_lib_for_bitcode_task(&toolchains, &"b".repeat(40), "20.1.0", "x86_64"),
@@ -11241,6 +11584,7 @@ mod tests {
         run_bitcode_cgu_task(
             valid_task,
             Arc::clone(&toolchains),
+            None,
             Arc::clone(&cas_pool),
             Arc::clone(&cas),
             Arc::clone(&semaphore),
@@ -11292,6 +11636,7 @@ mod tests {
         run_bitcode_cgu_task(
             missing_tc_task,
             Arc::clone(&toolchains),
+            None,
             Arc::clone(&cas_pool),
             Arc::clone(&cas),
             Arc::clone(&semaphore),
@@ -11333,6 +11678,7 @@ mod tests {
         run_bitcode_cgu_task(
             bad_digest_task,
             Arc::clone(&toolchains),
+            None,
             Arc::clone(&cas_pool),
             Arc::clone(&cas),
             Arc::clone(&semaphore),
@@ -11377,6 +11723,7 @@ mod tests {
         run_bitcode_cgu_task(
             cancel_task,
             toolchains,
+            None,
             cas_pool,
             cas,
             semaphore,
@@ -12122,6 +12469,7 @@ mod tests {
                 lld_bin: Some(lld_path),
                 llvm_lib_path: Some(llvm_path),
                 parallel_frontend_supported: false,
+                rustup_toolchain_name: None,
             })
         );
     }
@@ -14253,5 +14601,107 @@ mod tests {
 
         grpc_task.abort();
         http_task.abort();
+    }
+
+    #[test]
+    fn dynamic_toolchain_tracker_protects_baked_evicts_idle_lru_and_skips_active() {
+        let make_tc = |name: Option<&str>| DiscoveredToolchain {
+            info: ToolchainInfo {
+                rustc_release: "1.99.1".to_string(),
+                commit_hash: "a".repeat(40),
+                commit_date: "2026-09-01".to_string(),
+                host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                llvm_version: "22.0.0".to_string(),
+                target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+                cgu_sharding_supported: false,
+                supports_sysroot_lld_linking: false,
+                bitcode_sharding_supported: false,
+                llvm_targets: Vec::new(),
+                parallel_frontend_supported: false,
+                cranelift_supported: false,
+                supports_darwin_lld_linking: false,
+            },
+            rustc_bin: PathBuf::from("/opt/rustup/bin/rustc"),
+            cgu_plugin_path: None,
+            lld_bin: None,
+            darwin_lld_bin: None,
+            llvm_lib_path: None,
+            rustup_toolchain_name: name.map(ToString::to_string),
+        };
+
+        let baked = [
+            make_tc(Some("stable-x86_64-unknown-linux-gnu")),
+            make_tc(Some("nightly-x86_64-unknown-linux-gnu")),
+        ];
+        let t0 = Instant::now();
+        let tracker = Arc::new(Mutex::new(DynamicToolchainTracker::new(2, &baked)));
+
+        // Baked toolchains are never added to dynamic LRU and never selected for eviction.
+        {
+            let mut tr = tracker.lock().unwrap();
+            tr.record_dynamic_installed("stable-x86_64-unknown-linux-gnu", t0);
+            assert!(tr.lru.is_empty());
+            assert_eq!(tr.select_eviction_victim(), EvictionDecision::NotNeeded);
+
+            // Install 2 dynamic toolchains to reach cap=2.
+            tr.record_dynamic_installed("1.98.0-x86_64-unknown-linux-gnu", t0 + Duration::from_secs(1));
+            assert_eq!(tr.select_eviction_victim(), EvictionDecision::NotNeeded);
+            tr.record_dynamic_installed("1.97.0-x86_64-unknown-linux-gnu", t0 + Duration::from_secs(2));
+            // Oldest idle dynamic toolchain is 1.98.0.
+            assert_eq!(
+                tr.select_eviction_victim(),
+                EvictionDecision::Evict("1.98.0-x86_64-unknown-linux-gnu".to_string())
+            );
+
+            // Touching 1.98.0 makes 1.97.0 the oldest; active guard on 1.97.0 skips it and picks 1.98.0.
+            tr.touch_and_acquire(
+                Some("1.98.0-x86_64-unknown-linux-gnu"),
+                t0 + Duration::from_secs(3),
+            );
+            tr.release("1.98.0-x86_64-unknown-linux-gnu");
+            assert_eq!(
+                tr.select_eviction_victim(),
+                EvictionDecision::Evict("1.97.0-x86_64-unknown-linux-gnu".to_string())
+            );
+        }
+
+        // Active-use guard blocks eviction until dropped; when all dynamic are busy -> AllBusy.
+        let guard_197 = ActiveToolchainUseGuard::acquire(
+            Some(&tracker),
+            Some("1.97.0-x86_64-unknown-linux-gnu"),
+        );
+        assert_eq!(
+            tracker.lock().unwrap().select_eviction_victim(),
+            EvictionDecision::Evict("1.98.0-x86_64-unknown-linux-gnu".to_string())
+        );
+
+        let guard_198 = ActiveToolchainUseGuard::acquire(
+            Some(&tracker),
+            Some("1.98.0-x86_64-unknown-linux-gnu"),
+        );
+        assert_eq!(
+            tracker.lock().unwrap().select_eviction_victim(),
+            EvictionDecision::AllBusy
+        );
+
+        drop(guard_197);
+        assert_eq!(
+            tracker.lock().unwrap().select_eviction_victim(),
+            EvictionDecision::Evict("1.97.0-x86_64-unknown-linux-gnu".to_string())
+        );
+        drop(guard_198);
+
+        // Removing evicted dynamic toolchain clears it from LRU.
+        {
+            let mut tr = tracker.lock().unwrap();
+            tr.remove_dynamic("1.97.0-x86_64-unknown-linux-gnu");
+            assert_eq!(tr.select_eviction_victim(), EvictionDecision::NotNeeded);
+        }
+
+        // max_dynamic == 0 (unlimited) never evicts.
+        let mut unlimited = DynamicToolchainTracker::new(0, &baked);
+        unlimited.record_dynamic_installed("1.98.0-x86_64-unknown-linux-gnu", t0);
+        unlimited.record_dynamic_installed("1.97.0-x86_64-unknown-linux-gnu", t0 + Duration::from_secs(1));
+        assert_eq!(unlimited.select_eviction_victim(), EvictionDecision::NotNeeded);
     }
 }

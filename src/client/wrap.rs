@@ -32,8 +32,8 @@ use crate::client::daemon::{
 };
 use crate::client::dag::{
     ArtifactKind, BUILD_RECIPE_VERSION, BuildRecipe, DagStore, DepEntry, NativeLibKind,
-    NativeLibSpec, RecipeExtern, filter_native_libs_for_dag_record,
-    is_standard_os_runtime_lib_for_target,
+    NativeLibSpec, RecipeExtern, SHADOW_TAINT_RECORD_VERSION, ShadowTaintRecord,
+    filter_native_libs_for_dag_record, is_standard_os_runtime_lib_for_target,
 };
 use crate::client::shadow::{
     ShadowResolveContext, apply_shadow_substitutions_to_resolved_deps, resolve_shadow_proc_macros,
@@ -310,7 +310,7 @@ fn build_crate_span_wire(
     } else {
         CrateKindProto::CrateKindLib
     } as i32;
-    let outcome = if out.exit_code != 0 {
+    let outcome_enum = if out.exit_code != 0 {
         CrateOutcomeProto::CrateOutcomeCompileError
     } else {
         match trace.outcome() {
@@ -319,7 +319,8 @@ fn build_crate_span_wire(
             "sharded" => CrateOutcomeProto::CrateOutcomeSharded,
             _ => CrateOutcomeProto::CrateOutcomeLocalFallback,
         }
-    } as i32;
+    };
+    let outcome = outcome_enum as i32;
     let cwd_norm = lexical_normalize(cwd);
     let cwd_str = cwd_norm.to_string_lossy();
     let home_str = client_env.get("HOME").map(String::as_str).unwrap_or("");
@@ -355,6 +356,32 @@ fn build_crate_span_wire(
             .unwrap_or(1),
     )
     .unwrap_or(u32::MAX);
+    let target_triple = trace.target_triple().unwrap_or_default();
+    let link_mode = trace.link_mode().unwrap_or_default();
+    let shadow_proc_macro_count = trace.shadow_proc_macro_count();
+    let is_remote_success = matches!(
+        outcome_enum,
+        CrateOutcomeProto::CrateOutcomeRemoteHit
+            | CrateOutcomeProto::CrateOutcomeRemoteMiss
+            | CrateOutcomeProto::CrateOutcomeSharded
+    );
+    let offload_category = if outcome_enum == CrateOutcomeProto::CrateOutcomeCompileError {
+        ""
+    } else if !is_remote_success {
+        "local_fallback"
+    } else if link_mode == "client_virtual_sysroot"
+        && crate::worker::toolchain::is_darwin_target(target_triple)
+    {
+        if trace.debuginfo_enabled() {
+            "remote_macho_link_dsym"
+        } else {
+            "remote_macho_link"
+        }
+    } else if shadow_proc_macro_count > 0 {
+        "shadow_proc_macro"
+    } else {
+        "pure_rust"
+    };
 
     CrateSpanWire {
         crate_name: meta.crate_name.unwrap_or_else(|| "unknown".to_string()),
@@ -368,6 +395,10 @@ fn build_crate_span_wire(
         fallback_reason,
         stderr_snippet,
         local_cores,
+        target_triple: target_triple.to_string(),
+        link_mode: link_mode.to_string(),
+        shadow_proc_macro_count,
+        offload_category: offload_category.to_string(),
     }
 }
 
@@ -718,14 +749,16 @@ impl SysrootManifestDigests {
 
 /// Checks whether a `bin`/`--test`/`proc-macro` linking invocation is eligible for remote linking.
 /// - Linux glibc: native `target == host`, `client_glibc.is_some()`, non-musl Linux.
-/// - Apple Silicon macOS (Option B): native `aarch64-apple-darwin`, NOT `proc-macro`,
-///   and `debuginfo_enabled == false` (`--release` / `-C debuginfo=0`).
+/// - Apple Silicon macOS: native `aarch64-apple-darwin`, NOT `proc-macro`, and either
+///   `debuginfo_enabled == false` OR (`split_debuginfo != Some("off")` && `has_darwin_dsymutil_worker`).
 fn is_remote_link_target_eligible(
     host_triple: &str,
     target_triple: &str,
     client_glibc: Option<GlibcVersion>,
     is_proc_macro_crate: bool,
     debuginfo_enabled: bool,
+    split_debuginfo: Option<&str>,
+    has_darwin_dsymutil_worker: bool,
 ) -> Result<(), &'static str> {
     if crate::worker::toolchain::is_darwin_target(target_triple) {
         if target_triple != "aarch64-apple-darwin" || host_triple != "aarch64-apple-darwin" {
@@ -734,7 +767,7 @@ fn is_remote_link_target_eligible(
         if is_proc_macro_crate {
             return Err("ineligible_remote_link_target");
         }
-        if debuginfo_enabled {
+        if debuginfo_enabled && (split_debuginfo == Some("off") || !has_darwin_dsymutil_worker) {
             return Err("darwin_debuginfo_local_link");
         }
         return Ok(());
@@ -1643,6 +1676,10 @@ async fn run_wrap_traced(
         }
     };
 
+    if let Some(t) = trace.as_mut() {
+        t.set_debuginfo_enabled(classified.debuginfo_enabled);
+    }
+
     let is_workspace_crate = detect_is_workspace_crate(manifest_dir, client_env);
     let real_manifest_mount_eligible =
         can_use_real_manifest_dir_mount(manifest_dir, client_env);
@@ -1918,10 +1955,20 @@ async fn run_wrap_traced(
         .await;
     }
 
+    let daemon_caps: Option<ClusterCapabilities> = if let Some(dc) = daemon {
+        dc.cluster_capabilities(&config.client.coordinator_url)
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
     let client_glibc = match daemon_glibc {
         Some(g) => g,
         None => detect_glibc_version(),
     };
+    let has_darwin_dsymutil_worker =
+        daemon_caps.map_or(daemon.is_none(), |c| c.has_darwin_dsymutil_worker);
     if is_remote_link
         && let Err(reason) = is_remote_link_target_eligible(
             &toolchain.host_triple,
@@ -1929,6 +1976,8 @@ async fn run_wrap_traced(
             client_glibc,
             classified.is_proc_macro_crate,
             classified.debuginfo_enabled,
+            classified.split_debuginfo.as_deref(),
+            has_darwin_dsymutil_worker,
         )
     {
         tracing::debug!(
@@ -2091,6 +2140,7 @@ async fn run_wrap_traced(
     let mut effective_host_triple = toolchain.host_triple.clone();
     let mut shadow_so_to_macos: HashMap<String, String> = HashMap::new();
     let mut shadow_worker_host: Option<String> = None;
+    let mut shadow_fallback_reason: Option<String> = None;
 
     if resolved_deps.has_dylib_inputs
         && (!is_remote_link
@@ -2110,6 +2160,9 @@ async fn run_wrap_traced(
                 &toolchain.llvm_version,
                 &target_triple,
                 is_remote_link && crate::worker::toolchain::is_darwin_target(&target_triple),
+                is_remote_link
+                    && crate::worker::toolchain::is_darwin_target(&target_triple)
+                    && classified.debuginfo_enabled,
             )
             .await
     {
@@ -2129,6 +2182,9 @@ async fn run_wrap_traced(
                     &substitutions,
                 ) {
                     Ok(entries) => {
+                        if let Some(t) = trace.as_mut() {
+                            t.set_shadow_proc_macro_count(entries.len() as u32);
+                        }
                         for entry in entries {
                             shadow_so_to_macos
                                 .insert(entry.shadow_so_digest, entry.macos_digest);
@@ -2141,6 +2197,7 @@ async fn run_wrap_traced(
                             reason,
                             "shadow dependency substitution failed; falling back locally"
                         );
+                        shadow_fallback_reason = Some(format!("shadow_proc_macro:{reason}"));
                     }
                 }
             }
@@ -2149,9 +2206,51 @@ async fn run_wrap_traced(
                     reason,
                     "shadow proc-macro resolution failed; falling back locally"
                 );
+                shadow_fallback_reason = Some(format!("shadow_proc_macro:{reason}"));
             }
         }
     }
+
+    let is_shadow_tainted = !shadow_so_to_macos.is_empty() || resolved_deps.has_shadow_tainted_inputs;
+    let shadow_taint_record = if is_shadow_tainted && !is_remote_link {
+        let raw_args = expand_response_files(args, cwd).unwrap_or_else(|_| args.to_vec());
+        let mut filtered_env_map: HashMap<String, String> = if inherit_os_env {
+            let mut m: HashMap<String, String> = std::env::vars().collect();
+            for (k, v) in client_env {
+                m.insert(k.clone(), v.clone());
+            }
+            m
+        } else {
+            client_env.clone()
+        };
+        for excluded in [
+            "SHARDC_AUTH_TOKEN",
+            "RUSTC_WRAPPER",
+            "RUSTC_WORKSPACE_WRAPPER",
+            "MAKEFLAGS",
+            "CARGO_MAKEFLAGS",
+            "MFLAGS",
+        ] {
+            filtered_env_map.remove(excluded);
+        }
+        let mut filtered_env: Vec<(String, String)> = filtered_env_map.into_iter().collect();
+        filtered_env.sort_by(|a, b| a.0.cmp(&b.0));
+        let emit_root = lexical_normalize(&classified.client_out_dir);
+        Some(ShadowTaintRecord {
+            version: SHADOW_TAINT_RECORD_VERSION,
+            crate_name: classified
+                .crate_name
+                .clone()
+                .unwrap_or_else(|| "unknown".to_string()),
+            rustc_path: rustc_path.to_path_buf(),
+            raw_args,
+            cwd: cwd.to_path_buf(),
+            emit_root,
+            client_env: filtered_env,
+        })
+    } else {
+        None
+    };
 
     let min_worker_glibc = if resolved_deps.has_so_inputs {
         let Some(g) = resolved_deps.min_worker_glibc(client_glibc) else {
@@ -2198,8 +2297,11 @@ async fn run_wrap_traced(
             host_triple = %effective_host_triple,
             "proc-macro host-dylib input has no matching-host online worker; short-circuiting locally"
         );
+        let fallback_reason = shadow_fallback_reason
+            .as_deref()
+            .unwrap_or("no_matching_host_worker");
         if let Some(t) = trace.as_mut() {
-            t.set_fallback("no_matching_host_worker");
+            t.set_fallback(fallback_reason);
         }
         return run_shardable_or_local_fallback(
             shardable_fallback,
@@ -2217,7 +2319,7 @@ async fn run_wrap_traced(
             out_dir_env,
             None,
             None,
-            Some("no_matching_host_worker"),
+            Some(fallback_reason),
             host_build_recipe.as_ref(),
             trace.as_mut(),
         )
@@ -2230,14 +2332,6 @@ async fn run_wrap_traced(
         .map(|d| d.path.clone())
         .collect();
 
-    let daemon_caps: Option<ClusterCapabilities> = if let Some(dc) = daemon {
-        dc.cluster_capabilities(&config.client.coordinator_url)
-            .await
-            .ok()
-            .flatten()
-    } else {
-        None
-    };
     let daemon_can_mount_real_manifest = daemon_caps
         .is_some_and(|c| real_manifest_mount_eligible && c.has_manifest_dir_mount_worker);
     let daemon_can_mount_real_manifest_any_crate = daemon_caps
@@ -2510,8 +2604,12 @@ async fn run_wrap_traced(
     let allow_cgu_sharding = (!is_remote_link
         || (selected_link_mode == Some(LinkMode::ClientVirtualSysroot)
             && !classified.is_proc_macro_crate
-            && !crate::worker::toolchain::is_darwin_target(&target_triple)))
+            && (!crate::worker::toolchain::is_darwin_target(&target_triple)
+                || !classified.debuginfo_enabled)))
         && should_allow_cgu_sharding(config.client.cgu_sharding, classified.is_metadata_only);
+    let force_darwin_packed_split_debuginfo = is_remote_link
+        && crate::worker::toolchain::is_darwin_target(&target_triple)
+        && classified.debuginfo_enabled;
 
     let rustup_toolchain_hint = client_env
         .get("RUSTUP_TOOLCHAIN")
@@ -2713,6 +2811,7 @@ async fn run_wrap_traced(
                 ws_rel.as_deref(),
                 &remap_args,
                 &extra_dep_args,
+                force_darwin_packed_split_debuginfo,
             );
 
             let mut req = ExecuteRequest {
@@ -2775,6 +2874,7 @@ async fn run_wrap_traced(
                 let mut stream_closed = false;
 
                 let allow_speculative_hedge = !is_remote_link
+                    && !is_shadow_tainted
                     && pipelined_emitted.is_none()
                     && !resolved_deps.has_stub_inputs()
                     && should_allow_speculative_hedge(
@@ -2848,6 +2948,7 @@ async fn run_wrap_traced(
                                                 &resolved_deps.direct_dep_entries,
                                                 &dag_native_libs,
                                                 host_build_recipe.as_ref(),
+                                                shadow_taint_record.as_ref(),
                                                 stream_stdio,
                                             )
                                         {
@@ -2901,6 +3002,8 @@ async fn run_wrap_traced(
                                     reject_manifest_path_env_dep,
                                     !preserve_manifest_env_paths,
                                     host_build_recipe.as_ref(),
+                                    shadow_taint_record.as_ref(),
+                                    resolved_deps.has_shadow_tainted_inputs,
                                     &shadow_so_to_macos,
                                     shadow_worker_host.as_deref(),
                                     trace.as_mut(),
@@ -3201,6 +3304,7 @@ async fn run_wrap_traced(
                                                 &resolved_deps.direct_dep_entries,
                                                 &dag_native_libs,
                                                 host_build_recipe.as_ref(),
+                                                shadow_taint_record.as_ref(),
                                                 stream_stdio,
                                             )
                                         {
@@ -3232,6 +3336,8 @@ async fn run_wrap_traced(
                                     reject_manifest_path_env_dep,
                                     !preserve_manifest_env_paths,
                                     host_build_recipe.as_ref(),
+                                    shadow_taint_record.as_ref(),
+                                    resolved_deps.has_shadow_tainted_inputs,
                                     &shadow_so_to_macos,
                                     shadow_worker_host.as_deref(),
                                     trace.as_mut(),
@@ -3351,6 +3457,7 @@ async fn run_wrap_traced(
                                 None,
                                 &remap_args,
                                 &extra_dep_args,
+                                force_darwin_packed_split_debuginfo,
                             );
                             mapping.canonical_manifest_dir = None;
                             mapping.canonical_ws_root = None;
@@ -3421,6 +3528,7 @@ async fn run_wrap_traced(
                                 None,
                                 &remap_args,
                                 &extra_dep_args,
+                                force_darwin_packed_split_debuginfo,
                             );
                             mapping.canonical_manifest_dir = None;
                             mapping.canonical_ws_root = None;
@@ -3703,6 +3811,7 @@ async fn run_wrap_traced(
         None,
         &initial_direct_remap_args,
         &extra_dep_args,
+        force_darwin_packed_split_debuginfo,
     );
 
     let req = ExecuteRequest {
@@ -3760,6 +3869,7 @@ async fn run_wrap_traced(
         input_rs_is_relative: classified.input_rs_is_relative,
         is_workspace_crate,
         has_user_src_remap: classified.has_user_src_remap,
+        force_darwin_packed_split_debuginfo,
     };
 
     match try_remote_execute(
@@ -3771,6 +3881,7 @@ async fn run_wrap_traced(
         is_remote_link,
         is_proc_macro_crate,
         is_test_crate,
+        classified.debuginfo_enabled,
         &direct_manifest_env_ctx,
         &classified.external_native_search_dirs,
         &classified.external_framework_search_dirs,
@@ -3786,6 +3897,8 @@ async fn run_wrap_traced(
         &dag_store,
         &resolved_deps.direct_dep_entries,
         host_build_recipe.as_ref(),
+        shadow_taint_record.as_ref(),
+        resolved_deps.has_shadow_tainted_inputs,
     )
     .await
     {
@@ -4238,7 +4351,7 @@ impl<T> Drop for AbortTaskGuard<T> {
     }
 }
 
-fn resolve_local_program(
+pub(crate) fn resolve_local_program(
     rustc_path: &Path,
     cwd: &Path,
     client_env: &HashMap<String, String>,
@@ -4259,7 +4372,7 @@ fn resolve_local_program(
     }
 }
 
-fn rewrite_args_for_staging_out_dir(
+pub(crate) fn rewrite_args_for_staging_out_dir(
     args: &[String],
     cwd: &Path,
     staging_out_dir: &Path,
@@ -4816,6 +4929,7 @@ fn is_matching_metadata_artifact_line(
     !artifact_str.is_empty() && lexical_normalize(&cwd.join(artifact_str)) == suppressed_norm
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_pipelined_metadata(
     delivery: PipelinedMetadataDelivery,
     mapping: &PathMapping,
@@ -4823,6 +4937,7 @@ fn handle_pipelined_metadata(
     direct_dep_entries: &[DepEntry],
     dag_native_libs: &[NativeLibSpec],
     host_build_recipe: Option<&BuildRecipe>,
+    shadow_taint_record: Option<&ShadowTaintRecord>,
     stream_stdio: bool,
 ) -> Option<EmittedPipelinedMetadata> {
     let rel_path = validate_output_rel_path(&delivery.rel_path).ok()?;
@@ -4841,6 +4956,17 @@ fn handle_pipelined_metadata(
     let dest = mapping.emit_root.join(&rel_path);
     let dest_parent = dest.parent()?;
     fs::create_dir_all(dest_parent).ok()?;
+
+    if let Some(taint) = shadow_taint_record
+        && let Err(err) = dag_store.record_shadow_taint(&delivery.digest, taint)
+    {
+        tracing::warn!(
+            error = %err,
+            output = %rel_path.display(),
+            digest = %delivery.digest,
+            "failed to record pipelined remote shadow taint"
+        );
+    }
 
     if delivery.is_stub {
         let meta = StubMetadata {
@@ -4975,6 +5101,16 @@ enum FinalizeRemoteOutcome {
     },
 }
 
+pub(crate) fn stderr_indicates_crate_svh_mismatch(stderr: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(stderr);
+    text.contains("error[E0460]")
+        || text.contains("found possibly newer version of crate")
+        || text.contains("error[E0463]")
+        || text.contains("can't find crate for")
+        || text.contains("error[E0786]")
+        || text.contains("found invalid metadata files for crate")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_finalize_remote(
     remote_res: anyhow::Result<RemoteDaemonOutcome>,
@@ -4993,11 +5129,14 @@ fn try_finalize_remote(
     reject_manifest_path_env_dep: bool,
     reject_canonical_src_path_leak: bool,
     host_build_recipe: Option<&BuildRecipe>,
+    shadow_taint_record: Option<&ShadowTaintRecord>,
+    has_shadow_tainted_inputs: bool,
     shadow_so_to_macos: &HashMap<String, String>,
     shadow_worker_host: Option<&str>,
     mut trace: Option<&mut TraceSession>,
 ) -> FinalizeRemoteOutcome {
     let mut fallback_missing_env_keys = Vec::new();
+    let mut fallback_disable_shardable = false;
     let fallback_reason: Option<String>;
     match remote_res {
         Ok(RemoteDaemonOutcome::Completed {
@@ -5031,6 +5170,7 @@ fn try_finalize_remote(
                     reject_canonical_src_path_leak,
                     dag_native_libs,
                     host_build_recipe,
+                    shadow_taint_record,
                 );
                 drop(uds_claim_guard);
                 match mat_res {
@@ -5161,6 +5301,19 @@ fn try_finalize_remote(
                         t.set_fallback(reason.clone());
                     }
                     fallback_reason = Some(reason);
+                } else if (!shadow_so_to_macos.is_empty() || has_shadow_tainted_inputs)
+                    && stderr_indicates_crate_svh_mismatch(&stderr)
+                {
+                    tracing::debug!(
+                        exit_code = result.exit_code,
+                        "remote shadow-tainted compile failed with crate SVH mismatch; falling back locally"
+                    );
+                    fallback_disable_shardable = true;
+                    let reason = "shadow_svh_mismatch_local_fallback".to_string();
+                    if let Some(t) = trace {
+                        t.set_fallback(reason.clone());
+                    }
+                    fallback_reason = Some(reason);
                 } else {
                     if stream_stdio
                         && let Some(pm) = pipelined_emitted
@@ -5276,7 +5429,7 @@ fn try_finalize_remote(
         missing_native_libs: Vec::new(),
         missing_env_keys: fallback_missing_env_keys,
         manifest_env_key: None,
-        disable_shardable_fallback: false,
+        disable_shardable_fallback: fallback_disable_shardable,
         canonical_src_path_leak: false,
         reason: fallback_reason,
         user_notice: None,
@@ -6073,6 +6226,52 @@ fn portable_canonical_remap_args(
     args
 }
 
+fn is_split_debuginfo_codegen_kv(val: &str) -> bool {
+    let key = match val.split_once('=') {
+        Some((k, _)) => k,
+        None => val,
+    };
+    key.replace('_', "-") == "split-debuginfo"
+}
+
+fn ensure_darwin_packed_split_debuginfo(args: &mut Vec<String>) {
+    let mut cleaned = Vec::with_capacity(args.len() + 2);
+    let mut i = 0;
+    let mut dashdash_pos: Option<usize> = None;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            dashdash_pos = Some(cleaned.len());
+            cleaned.extend(args[i..].iter().cloned());
+            break;
+        }
+        if (arg == "-C" || arg == "--codegen")
+            && let Some(val) = args.get(i + 1)
+            && is_split_debuginfo_codegen_kv(val)
+        {
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg
+            .strip_prefix("--codegen=")
+            .or_else(|| arg.strip_prefix("-C"))
+            && !val.is_empty()
+            && is_split_debuginfo_codegen_kv(val)
+        {
+            i += 1;
+            continue;
+        }
+        cleaned.push(args[i].clone());
+        i += 1;
+    }
+    let insert_at = dashdash_pos.unwrap_or(cleaned.len());
+    cleaned.splice(
+        insert_at..insert_at,
+        ["-C".to_string(), "split-debuginfo=packed".to_string()],
+    );
+    *args = cleaned;
+}
+
 /// Builds remote `normalized_args` in the required index order:
 /// 1. Rewrite `input_rs_arg_idx` to:
 ///    - If `ws_layout_rel == Some("")`: `rel_rs_canonical.to_string()`
@@ -6080,6 +6279,8 @@ fn portable_canonical_remap_args(
 ///    - If `ws_layout_rel == None`: `format!("{CANONICAL_PREFIX}/src/{rel_rs_canonical}")`
 /// 2. Prepend `remap_args` at index `0` (before user `--remap-path-prefix` flags).
 /// 3. Splice `extra_dep_args` before `--` (or at `0`).
+/// 4. When `force_darwin_packed_split_debuginfo` is true, strip any `split-debuginfo` codegen
+///    flags before `--` and insert `-C split-debuginfo=packed` immediately before `--` (or at end).
 fn finalize_remote_normalized_args(
     mut normalized_args: Vec<String>,
     input_rs_arg_idx: usize,
@@ -6087,6 +6288,7 @@ fn finalize_remote_normalized_args(
     ws_layout_rel: Option<&str>,
     remap_args: &[String],
     extra_dep_args: &[String],
+    force_darwin_packed_split_debuginfo: bool,
 ) -> Vec<String> {
     normalized_args[input_rs_arg_idx] = match ws_layout_rel {
         Some("") => rel_rs_canonical.to_string(),
@@ -6102,6 +6304,9 @@ fn finalize_remote_normalized_args(
             .position(|a| a == "--")
             .unwrap_or(0);
         normalized_args.splice(insert_at..insert_at, extra_dep_args.iter().cloned());
+    }
+    if force_darwin_packed_split_debuginfo {
+        ensure_darwin_packed_split_debuginfo(&mut normalized_args);
     }
     normalized_args
 }
@@ -7478,6 +7683,7 @@ struct DirectManifestEnvCtx<'a> {
     input_rs_is_relative: bool,
     is_workspace_crate: bool,
     has_user_src_remap: bool,
+    force_darwin_packed_split_debuginfo: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7538,6 +7744,7 @@ fn apply_direct_layout_and_env(
         ws_rel.as_deref(),
         &remap_args,
         manifest_env_ctx.extra_dep_args,
+        manifest_env_ctx.force_darwin_packed_split_debuginfo,
     );
     mapping.canonical_manifest_dir = canon_mdir;
     mapping.canonical_ws_root = ws_rel.map(|_| lexical_normalize(cwd));
@@ -7553,6 +7760,7 @@ async fn try_remote_execute(
     is_remote_link: bool,
     is_proc_macro_crate: bool,
     is_test_crate: bool,
+    debuginfo_enabled: bool,
     manifest_env_ctx: &DirectManifestEnvCtx<'_>,
     external_search_dirs: &[PathBuf],
     external_framework_search_dirs: &[PathBuf],
@@ -7568,6 +7776,8 @@ async fn try_remote_execute(
     dag_store: &DagStore,
     direct_dep_entries: &[DepEntry],
     host_build_recipe: Option<&BuildRecipe>,
+    shadow_taint_record: Option<&ShadowTaintRecord>,
+    has_shadow_tainted_inputs: bool,
 ) -> anyhow::Result<RemoteExecuteOutcome> {
     let transport = CoordinatorClientTransport::from_client_config(&config.client)?;
     let connect_timeout = if crate::transport::is_https_url(&config.client.coordinator_url) {
@@ -7651,6 +7861,17 @@ async fn try_remote_execute(
     } else {
         ClusterCapabilities::default()
     };
+
+    if is_remote_link
+        && crate::worker::toolchain::is_darwin_target(&req.target_triple)
+        && debuginfo_enabled
+        && !caps.has_darwin_dsymutil_worker
+    {
+        return Ok(RemoteExecuteOutcome::Fallback {
+            disable_shardable_fallback: false,
+            reason: Some("darwin_debuginfo_local_link".to_string()),
+        });
+    }
 
     let can_mount_real_manifest =
         manifest_env_ctx.real_manifest_mount_eligible && caps.has_manifest_dir_mount_worker;
@@ -7794,7 +8015,8 @@ async fn try_remote_execute(
         };
         if selected == LinkMode::ClientVirtualSysroot {
             if !is_proc_macro_crate
-                && !crate::worker::toolchain::is_darwin_target(&req.target_triple)
+                && (!crate::worker::toolchain::is_darwin_target(&req.target_triple)
+                    || !debuginfo_enabled)
             {
                 req.allow_cgu_sharding =
                     should_allow_cgu_sharding(config.client.cgu_sharding, false);
@@ -7869,6 +8091,7 @@ async fn try_remote_execute(
                     !preserve_manifest_env_paths,
                     dag_native_libs,
                     host_build_recipe,
+                    shadow_taint_record,
                 )
                 .await
                 {
@@ -8040,6 +8263,7 @@ async fn try_remote_execute(
                                 !preserve_manifest_env_paths,
                                 dag_native_libs,
                                 host_build_recipe,
+                                shadow_taint_record,
                             )
                             .await
                             {
@@ -8153,6 +8377,17 @@ async fn try_remote_execute(
                                 return Ok(RemoteExecuteOutcome::Fallback {
                                     disable_shardable_fallback: preserve_manifest_env_paths,
                                     reason: Some("compile_error_local_fallback".to_string()),
+                                });
+                            } else if has_shadow_tainted_inputs
+                                && stderr_indicates_crate_svh_mismatch(&stderr)
+                            {
+                                tracing::debug!(
+                                    exit_code = result.exit_code,
+                                    "direct remote shadow-tainted compile failed with crate SVH mismatch; falling back locally"
+                                );
+                                return Ok(RemoteExecuteOutcome::Fallback {
+                                    disable_shardable_fallback: true,
+                                    reason: Some("shadow_svh_mismatch_local_fallback".to_string()),
                                 });
                             }
                             return Ok(RemoteExecuteOutcome::Completed(WrapOutput {
@@ -8509,17 +8744,23 @@ where
         return Ok(false);
     }
     let mut file = fs::File::open(path)?;
-    let mut magic = [0u8; 4];
+    let mut header = [0u8; 16];
     let mut read = 0usize;
-    while read < magic.len() {
-        match file.read(&mut magic[read..]) {
+    while read < header.len() {
+        match file.read(&mut header[read..]) {
             Ok(0) => return Ok(false),
             Ok(n) => read += n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e.into()),
         }
     }
-    if magic != [0xcf, 0xfa, 0xed, 0xfe] {
+    const MH_MAGIC_64: [u8; 4] = [0xcf, 0xfa, 0xed, 0xfe];
+    const MH_EXECUTE: u32 = 2;
+    if header[0..4] != MH_MAGIC_64 {
+        return Ok(false);
+    }
+    let filetype = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
+    if filetype != MH_EXECUTE {
         return Ok(false);
     }
     run_codesign(path)?;
@@ -8527,8 +8768,10 @@ where
 }
 
 /// Runs `codesign --force --sign - <path>` on a staged executable file BEFORE atomic
-/// `persist`/`rename` when `is_executable` is true and the file starts with `MH_MAGIC_64`
-/// (`[0xcf, 0xfa, 0xed, 0xfe]`). Zero-cost no-op on non-macOS hosts.
+/// `persist`/`rename` when `is_executable` is true and the file starts with a 16+ byte
+/// Mach-O 64-bit header having `MH_MAGIC_64` (`[0xcf, 0xfa, 0xed, 0xfe]`) and
+/// `filetype == MH_EXECUTE` (`2`), skipping `.dSYM` DWARF bundles (`MH_DSYM = 10`),
+/// objects (`MH_OBJECT = 1`), and dylibs (`MH_DYLIB = 6`). Zero-cost no-op on non-macOS hosts.
 fn maybe_codesign_staged_macho(path: &Path, is_executable: bool) -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
     {
@@ -8613,6 +8856,7 @@ fn materialize_remote_outputs(
     reject_canonical_src_path_leak: bool,
     dag_native_libs: &[NativeLibSpec],
     host_build_recipe: Option<&BuildRecipe>,
+    shadow_taint_record: Option<&ShadowTaintRecord>,
 ) -> Result<WrapOutput, MaterializeError> {
     enum StagedContent<'a> {
         Stub(StubMetadata),
@@ -8740,7 +8984,56 @@ fn materialize_remote_outputs(
         return Err(MaterializeError::CanonicalSrcPathLeak);
     }
 
+    let _taint_lock = if let (Some(taint), Some(pm)) = (shadow_taint_record, pipelined_emitted) {
+        let lock_key = crate::client::hydrate::shadow_taint_lock_key(
+            taint,
+            &mapping.emit_root.join(&pm.rel_path),
+        );
+        let lock_path = dag_store
+            .shadow_taint_lock_path(&lock_key)
+            .map_err(MaterializeError::Other)?;
+        Some(
+            crate::client::shadow::ShadowFileLock::acquire(&lock_path)
+                .map_err(MaterializeError::Other)?,
+        )
+    } else {
+        None
+    };
+
+    let skip_tainted_rlib_rmeta_overwrite =
+        if let (Some(_taint), Some(pm)) = (shadow_taint_record, pipelined_emitted) {
+            let pm_path = mapping.emit_root.join(&pm.rel_path);
+            match crate::client::cache::inspect_dep_file_uncached(&pm_path) {
+                Ok(cur) => cur.digest != pm.digest && !dag_store.is_shadow_tainted(&cur.digest),
+                Err(_) => false,
+            }
+        } else {
+            false
+        };
+
+    if let Some(taint) = shadow_taint_record
+        && !skip_tainted_rlib_rmeta_overwrite
+    {
+        for entry in &staged {
+            if matches!(entry.kind, ArtifactKind::Rlib | ArtifactKind::Rmeta)
+                && let Err(err) = dag_store.record_shadow_taint(entry.digest, taint)
+            {
+                tracing::warn!(
+                    error = %err,
+                    output = %entry.rel_path.display(),
+                    digest = %entry.digest,
+                    "failed to record remote shadow taint"
+                );
+            }
+        }
+    }
+
     for entry in &staged {
+        if skip_tainted_rlib_rmeta_overwrite
+            && matches!(entry.kind, ArtifactKind::Rlib | ArtifactKind::Rmeta)
+        {
+            continue;
+        }
         if let Some(pm) = pipelined_emitted
             && entry.rel_path == pm.rel_path
             && entry.digest == pm.digest
@@ -8816,6 +9109,11 @@ fn materialize_remote_outputs(
     // Best-effort DAG recording before returning stdout/stderr to Cargo.
     let mut emitted = Vec::new();
     for entry in &staged {
+        if skip_tainted_rlib_rmeta_overwrite
+            && matches!(entry.kind, ArtifactKind::Rlib | ArtifactKind::Rmeta)
+        {
+            continue;
+        }
         if matches!(entry.kind, ArtifactKind::Rmeta | ArtifactKind::Rlib) {
             emitted.push((
                 entry.rel_path.clone(),
@@ -8881,6 +9179,11 @@ fn materialize_remote_outputs(
     record_emitted_rmeta_pairs(dag_store, &emitted);
     if let Some(recipe) = host_build_recipe {
         for entry in &staged {
+            if skip_tainted_rlib_rmeta_overwrite
+                && matches!(entry.kind, ArtifactKind::Rlib | ArtifactKind::Rmeta)
+            {
+                continue;
+            }
             if matches!(
                 entry.kind,
                 ArtifactKind::Rlib | ArtifactKind::Rmeta | ArtifactKind::Dylib
@@ -8895,6 +9198,7 @@ fn materialize_remote_outputs(
             }
         }
     }
+    drop(_taint_lock);
 
     let mut stderr = rewrite_stderr(&result.stderr, mapping);
     if stream_stdio
@@ -8924,6 +9228,7 @@ async fn finalize_remote_success(
     reject_canonical_src_path_leak: bool,
     dag_native_libs: &[NativeLibSpec],
     host_build_recipe: Option<&BuildRecipe>,
+    shadow_taint_record: Option<&ShadowTaintRecord>,
 ) -> Result<WrapOutput, MaterializeError> {
     let mut preloaded: HashMap<String, Vec<u8>> = HashMap::with_capacity(inline_blobs.len());
     for blob in inline_blobs {
@@ -8981,6 +9286,7 @@ async fn finalize_remote_success(
         reject_canonical_src_path_leak,
         dag_native_libs,
         host_build_recipe,
+        shadow_taint_record,
     )
 }
 
@@ -9229,6 +9535,7 @@ mod tests {
             has_dylib_inputs: false,
             stub_bytes_to_hydrate: 0,
             native_libs: Vec::new(),
+            has_shadow_tainted_inputs: false,
         };
 
         let Classification::RemoteEligible(classified) = classify_rustc_args(
@@ -9650,6 +9957,7 @@ mod tests {
             false,
             &[],
             None,
+            None,
         )
         .await;
         assert!(matches!(fin_res, Err(MaterializeError::EnvDepMismatch(_))));
@@ -9765,6 +10073,8 @@ mod tests {
                     supports_manifest_dir_mount: false,
                     supports_workspace_layout: false,
                     clang: None,
+                    supports_darwin_dsymutil: false,
+                    supports_darwin_llvm_ar: false,
                 },
                 WorkerSummary {
                     worker_id: "w-slow".to_string(),
@@ -9782,6 +10092,8 @@ mod tests {
                     supports_manifest_dir_mount: false,
                     supports_workspace_layout: false,
                     clang: None,
+                    supports_darwin_dsymutil: false,
+                    supports_darwin_llvm_ar: false,
                 },
             ],
             cluster_cores: 12,
@@ -9823,6 +10135,8 @@ mod tests {
                 supports_manifest_dir_mount: false,
                 supports_workspace_layout: false,
                 clang: None,
+                supports_darwin_dsymutil: false,
+                supports_darwin_llvm_ar: false,
             }],
             cluster_cores: 16,
             total_active_jobs: 0,
@@ -10161,6 +10475,8 @@ mod tests {
                     supports_manifest_dir_mount: false,
                     supports_workspace_layout: false,
                     clang: None,
+                    supports_darwin_dsymutil: false,
+                    supports_darwin_llvm_ar: false,
                 },
                 WorkerSummary {
                     worker_id: "w-host-only".to_string(),
@@ -10192,6 +10508,8 @@ mod tests {
                     supports_manifest_dir_mount: false,
                     supports_workspace_layout: false,
                     clang: None,
+                    supports_darwin_dsymutil: false,
+                    supports_darwin_llvm_ar: false,
                 },
             ],
             cluster_cores: 24,
@@ -10246,6 +10564,8 @@ mod tests {
                     supports_manifest_dir_mount: false,
                     supports_workspace_layout: false,
                     clang: None,
+                    supports_darwin_dsymutil: false,
+                    supports_darwin_llvm_ar: false,
                 },
                 WorkerSummary {
                     worker_id: "w-nightly-cross".to_string(),
@@ -10280,6 +10600,8 @@ mod tests {
                     supports_manifest_dir_mount: false,
                     supports_workspace_layout: false,
                     clang: None,
+                    supports_darwin_dsymutil: false,
+                    supports_darwin_llvm_ar: false,
                 },
                 WorkerSummary {
                     worker_id: "w-stable".to_string(),
@@ -10311,6 +10633,8 @@ mod tests {
                     supports_manifest_dir_mount: false,
                     supports_workspace_layout: false,
                     clang: None,
+                    supports_darwin_dsymutil: false,
+                    supports_darwin_llvm_ar: false,
                 },
                 WorkerSummary {
                     worker_id: "w-stable-bc".to_string(),
@@ -10342,6 +10666,8 @@ mod tests {
                     supports_manifest_dir_mount: false,
                     supports_workspace_layout: false,
                     clang: None,
+                    supports_darwin_dsymutil: false,
+                    supports_darwin_llvm_ar: false,
                 },
             ],
             cluster_cores: 32,
@@ -10402,6 +10728,8 @@ mod tests {
                     supports_manifest_dir_mount: false,
                     supports_workspace_layout: false,
                     clang: None,
+                    supports_darwin_dsymutil: false,
+                    supports_darwin_llvm_ar: false,
                 },
                 WorkerSummary {
                     worker_id: "w-clif".to_string(),
@@ -10436,6 +10764,8 @@ mod tests {
                     supports_manifest_dir_mount: false,
                     supports_workspace_layout: false,
                     clang: None,
+                    supports_darwin_dsymutil: false,
+                    supports_darwin_llvm_ar: false,
                 },
             ],
             ..Default::default()
@@ -10603,6 +10933,8 @@ mod tests {
                         supports_manifest_dir_mount: false,
                         supports_workspace_layout: false,
                         clang: None,
+                        supports_darwin_dsymutil: false,
+                        supports_darwin_llvm_ar: false,
                     }],
                     cluster_cores: 4,
                     total_active_jobs: 0,
@@ -11109,6 +11441,7 @@ mod tests {
             false,
             &[],
             None,
+            None,
         );
         assert!(matches!(err_res, Err(MaterializeError::EnvDepMismatch(_))));
         assert!(!emit_root.join("libbwob_dep.rlib").exists());
@@ -11133,6 +11466,7 @@ mod tests {
             false,
             false,
             &[],
+            None,
             None,
         )
         .unwrap_or_else(|_| panic!("materialize_remote_outputs should succeed"));
@@ -11434,6 +11768,7 @@ mod tests {
             false,
             &[],
             None,
+            None,
         )
         .unwrap_or_else(|_| panic!("stub proc-macro materialization should succeed"));
         assert_eq!(out_stub.exit_code, 0);
@@ -11476,6 +11811,7 @@ mod tests {
             false,
             false,
             &[],
+            None,
             None,
         )
         .unwrap_or_else(|_| panic!("real proc-macro materialization should succeed"));
@@ -11557,6 +11893,7 @@ mod tests {
             false,
             &[],
             None,
+            None,
         )
         .unwrap_or_else(|_| panic!("bin materialization should succeed"));
         assert_eq!(out.exit_code, 0);
@@ -11584,6 +11921,7 @@ mod tests {
             has_native_linking_worker: true,
             has_sysroot_lld_worker: true,
             has_darwin_lld_worker: false,
+            has_darwin_dsymutil_worker: false,
             min_native_linking_glibc: Some((2, 35)),
             has_manifest_dir_mount_worker: false,
             has_workspace_layout_worker: false,
@@ -12512,6 +12850,7 @@ mod tests {
             false,
             &[],
             None,
+            None,
         )
         .unwrap_or_else(|_| panic!("staged materialization should succeed"));
         assert_eq!(out.exit_code, 0);
@@ -12735,6 +13074,8 @@ mod tests {
             false,
             false,
             None,
+            None,
+            false,
             &HashMap::new(),
             None,
             None,
@@ -12795,6 +13136,8 @@ mod tests {
             false,
             false,
             None,
+            None,
+            false,
             &HashMap::new(),
             None,
             None,
@@ -12877,6 +13220,7 @@ mod tests {
             false,
             &[],
             None,
+            None,
         );
         assert!(matches!(
             mat_reject,
@@ -12910,6 +13254,8 @@ mod tests {
             true,
             false,
             None,
+            None,
+            false,
             &HashMap::new(),
             None,
             None,
@@ -12962,6 +13308,8 @@ mod tests {
             true,
             false,
             None,
+            None,
+            false,
             &HashMap::new(),
             None,
             None,
@@ -13062,6 +13410,7 @@ mod tests {
             false,
             &[],
             None,
+            None,
         );
         assert!(matches!(
             err,
@@ -13116,6 +13465,7 @@ mod tests {
             false,
             false,
             &[],
+            None,
             None,
         )
         .unwrap_or_else(|_| {
@@ -13213,6 +13563,7 @@ mod tests {
             true,
             &[],
             None,
+            None,
         );
         assert!(matches!(
             res_manifest,
@@ -13239,6 +13590,7 @@ mod tests {
             true,
             &[],
             None,
+            None,
         );
         assert!(matches!(res_out, Err(MaterializeError::CanonicalOutPathLeak)));
         assert!(!emit_root.join("libleak.rlib").exists());
@@ -13260,6 +13612,7 @@ mod tests {
             false,
             true,
             &[],
+            None,
             None,
         );
         assert!(matches!(res_src, Err(MaterializeError::CanonicalSrcPathLeak)));
@@ -13291,6 +13644,8 @@ mod tests {
             false,
             true,
             None,
+            None,
+            false,
             &HashMap::new(),
             None,
             None,
@@ -13336,6 +13691,8 @@ mod tests {
             false,
             true,
             None,
+            None,
+            false,
             &HashMap::new(),
             None,
             None,
@@ -13374,6 +13731,7 @@ mod tests {
             false,
             &[],
             None,
+            None,
         );
         assert!(matches!(
             out_still_rejected,
@@ -13395,6 +13753,7 @@ mod tests {
             false,
             false,
             &[],
+            None,
             None,
         )
         .unwrap_or_else(|_| {
@@ -13821,6 +14180,7 @@ mod tests {
             None,
             &legacy_remap,
             &extra,
+            false,
         );
         assert_eq!(
             with_remap_and_dd,
@@ -13864,6 +14224,7 @@ mod tests {
             Some("testing"),
             &ws_remap,
             &extra,
+            false,
         );
         assert_eq!(
             ws_member_args,
@@ -13901,6 +14262,7 @@ mod tests {
             Some(""),
             &ws_remap,
             &[],
+            false,
         );
         assert_eq!(ws_root_args.last().unwrap(), "src/lib.rs");
 
@@ -13929,6 +14291,7 @@ mod tests {
             None,
             &reg_remap,
             &[],
+            false,
         );
 
         for (final_args, mdir) in [
@@ -14178,6 +14541,8 @@ mod tests {
             false,
             false,
             None,
+            None,
+            false,
             &shadow_so_to_macos,
             Some(worker_host),
             trace.as_mut(),
@@ -14484,17 +14849,46 @@ mod tests {
 
         // Native Apple Silicon bin/--test with debuginfo=0 is eligible (no glibc needed).
         assert_eq!(
-            is_remote_link_target_eligible(darwin, darwin, None, false, false),
+            is_remote_link_target_eligible(darwin, darwin, None, false, false, None, false),
             Ok(())
         );
-        // Option B: debuginfo enabled falls back locally with darwin_debuginfo_local_link.
+        // Debuginfo enabled without dsymutil worker falls back locally with darwin_debuginfo_local_link.
         assert_eq!(
-            is_remote_link_target_eligible(darwin, darwin, None, false, true),
+            is_remote_link_target_eligible(darwin, darwin, None, false, true, None, false),
+            Err("darwin_debuginfo_local_link")
+        );
+        // Debuginfo enabled WITH dsymutil worker is eligible unless split-debuginfo=off.
+        assert_eq!(
+            is_remote_link_target_eligible(darwin, darwin, None, false, true, None, true),
+            Ok(())
+        );
+        assert_eq!(
+            is_remote_link_target_eligible(
+                darwin,
+                darwin,
+                None,
+                false,
+                true,
+                Some("unpacked"),
+                true
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            is_remote_link_target_eligible(
+                darwin,
+                darwin,
+                None,
+                false,
+                true,
+                Some("off"),
+                true
+            ),
             Err("darwin_debuginfo_local_link")
         );
         // Proc-macros on Darwin remain ineligible for remote linking.
         assert_eq!(
-            is_remote_link_target_eligible(darwin, darwin, None, true, false),
+            is_remote_link_target_eligible(darwin, darwin, None, true, false, None, true),
             Err("ineligible_remote_link_target")
         );
         // Non-arm64 Darwin and cross-host Darwin targets are ineligible.
@@ -14504,35 +14898,173 @@ mod tests {
                 "x86_64-apple-darwin",
                 None,
                 false,
-                false
+                false,
+                None,
+                true,
             ),
             Err("ineligible_remote_link_target")
         );
         assert_eq!(
-            is_remote_link_target_eligible(linux, darwin, glibc, false, false),
+            is_remote_link_target_eligible(linux, darwin, glibc, false, false, None, true),
             Err("ineligible_remote_link_target")
         );
 
         // Linux glibc behavior unchanged (both bin and proc-macro eligible, debuginfo allowed).
         assert_eq!(
-            is_remote_link_target_eligible(linux, linux, glibc, false, true),
+            is_remote_link_target_eligible(linux, linux, glibc, false, true, None, false),
             Ok(())
         );
         assert_eq!(
-            is_remote_link_target_eligible(linux, linux, glibc, true, true),
+            is_remote_link_target_eligible(linux, linux, glibc, true, true, None, false),
             Ok(())
         );
         assert_eq!(
-            is_remote_link_target_eligible(linux, linux, None, false, false),
+            is_remote_link_target_eligible(linux, linux, None, false, false, None, false),
             Err("ineligible_remote_link_target")
         );
         assert_eq!(
-            is_remote_link_target_eligible(musl, musl, glibc, false, false),
+            is_remote_link_target_eligible(musl, musl, glibc, false, false, None, false),
             Err("ineligible_remote_link_target")
         );
         assert_eq!(
-            is_remote_link_target_eligible(linux, "aarch64-unknown-linux-gnu", glibc, false, false),
+            is_remote_link_target_eligible(
+                linux,
+                "aarch64-unknown-linux-gnu",
+                glibc,
+                false,
+                false,
+                None,
+                false,
+            ),
             Err("ineligible_remote_link_target")
+        );
+    }
+
+    #[test]
+    fn wrap_darwin_debug_link_eligibility_and_packed_split_debuginfo_rewrite() {
+        let darwin = "aarch64-apple-darwin";
+        assert_eq!(
+            is_remote_link_target_eligible(
+                darwin,
+                darwin,
+                None,
+                false,
+                true,
+                Some("unpacked"),
+                true,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            is_remote_link_target_eligible(
+                darwin,
+                darwin,
+                None,
+                false,
+                true,
+                Some("packed"),
+                true,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            is_remote_link_target_eligible(
+                darwin,
+                darwin,
+                None,
+                false,
+                true,
+                Some("unpacked"),
+                false,
+            ),
+            Err("darwin_debuginfo_local_link")
+        );
+        assert_eq!(
+            is_remote_link_target_eligible(
+                darwin,
+                darwin,
+                None,
+                false,
+                true,
+                Some("off"),
+                true,
+            ),
+            Err("darwin_debuginfo_local_link")
+        );
+
+        // Verify finalize_remote_normalized_args keeps input_rs_arg_idx intact (pointing at src/main.rs
+        // after "--"), strips all split-debuginfo variants before "--" (leaving post-"--" untouched),
+        // and inserts "-C", "split-debuginfo=packed" immediately before "--".
+        let remap = vec![
+            "--remap-path-prefix".to_string(),
+            "/__shardc__/src=.".to_string(),
+        ];
+        let extra = vec!["-L".to_string(), "dependency=/__shardc__/deps/0".to_string()];
+        let args = vec![
+            "--crate-name".to_string(),
+            "my_bin".to_string(),
+            "-C".to_string(),
+            "debuginfo=2".to_string(),
+            "-C".to_string(),
+            "split-debuginfo=unpacked".to_string(),
+            "--codegen".to_string(),
+            "split_debuginfo=off".to_string(),
+            "--codegen=split-debuginfo=unpacked".to_string(),
+            "-Csplit_debuginfo=off".to_string(),
+            "--".to_string(),
+            "src/main.rs".to_string(),
+        ];
+        let rewritten = finalize_remote_normalized_args(
+            args,
+            11,
+            "src/main.rs",
+            None,
+            &remap,
+            &extra,
+            true,
+        );
+        assert_eq!(
+            rewritten,
+            vec![
+                "--remap-path-prefix",
+                "/__shardc__/src=.",
+                "--crate-name",
+                "my_bin",
+                "-C",
+                "debuginfo=2",
+                "-L",
+                "dependency=/__shardc__/deps/0",
+                "-C",
+                "split-debuginfo=packed",
+                "--",
+                "/__shardc__/src/src/main.rs",
+            ]
+        );
+
+        // Without "--", inserts "-C", "split-debuginfo=packed" at the end after input_rs_arg_idx rewrite.
+        let no_dashdash = finalize_remote_normalized_args(
+            vec![
+                "--crate-name".to_string(),
+                "my_bin".to_string(),
+                "-Csplit-debuginfo=unpacked".to_string(),
+                "src/main.rs".to_string(),
+            ],
+            3,
+            "src/main.rs",
+            Some(""),
+            &[],
+            &[],
+            true,
+        );
+        assert_eq!(
+            no_dashdash,
+            vec![
+                "--crate-name",
+                "my_bin",
+                "src/main.rs",
+                "-C",
+                "split-debuginfo=packed",
+            ]
         );
     }
 
@@ -14675,14 +15207,16 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let macho = dir.path().join("app");
         let mut macho_bytes = vec![0xcf, 0xfa, 0xed, 0xfe];
-        macho_bytes.extend_from_slice(&[0u8; 28]);
+        macho_bytes.extend_from_slice(&[0u8; 8]);
+        macho_bytes.extend_from_slice(&2u32.to_le_bytes()); // MH_EXECUTE
+        macho_bytes.extend_from_slice(&[0u8; 16]);
         fs::write(&macho, &macho_bytes).unwrap();
 
         let elf = dir.path().join("linux_bin");
-        fs::write(&elf, b"\x7fELF\x02\x01\x01\x00").unwrap();
+        fs::write(&elf, b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x02\x00\x00\x00").unwrap();
 
         let tiny = dir.path().join("tiny");
-        fs::write(&tiny, [0xcf, 0xfa, 0xed]).unwrap();
+        fs::write(&tiny, [0xcf, 0xfa, 0xed, 0xfe, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0]).unwrap();
 
         // Non-executable Mach-O skips runner.
         let mut called = false;
@@ -14695,7 +15229,7 @@ mod tests {
         );
         assert!(!called);
 
-        // < 4-byte executable skips runner cleanly (no UnexpectedEof).
+        // < 16-byte executable skips runner cleanly (no UnexpectedEof).
         assert!(
             !codesign_macho_file_with_runner(&tiny, true, |_| {
                 called = true;
@@ -14715,7 +15249,7 @@ mod tests {
         );
         assert!(!called);
 
-        // Executable MH_MAGIC_64 invokes runner and returns Ok(true).
+        // Executable MH_MAGIC_64 with MH_EXECUTE invokes runner and returns Ok(true).
         let mut signed_path: Option<PathBuf> = None;
         assert!(
             codesign_macho_file_with_runner(&macho, true, |p| {
@@ -14732,5 +15266,476 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.to_string().contains("codesign failed"));
+    }
+
+    #[test]
+    fn codesign_macho_file_with_runner_signs_only_mh_execute_and_skips_mh_dsym() {
+        let dir = TempDir::new().unwrap();
+        let make_macho = |name: &str, filetype: u32| {
+            let path = dir.path().join(name);
+            let mut bytes = vec![0xcf, 0xfa, 0xed, 0xfe];
+            bytes.extend_from_slice(&[0u8; 8]);
+            bytes.extend_from_slice(&filetype.to_le_bytes());
+            bytes.extend_from_slice(&[0u8; 16]);
+            fs::write(&path, &bytes).unwrap();
+            path
+        };
+
+        let mh_execute = make_macho("app", 2);
+        let mh_dsym = make_macho("app.dSYM_dwarf", 10);
+        let mh_object = make_macho("obj.o", 1);
+        let mh_dylib = make_macho("lib.dylib", 6);
+
+        for skip_path in [&mh_dsym, &mh_object, &mh_dylib] {
+            let mut ran = false;
+            assert!(
+                !codesign_macho_file_with_runner(skip_path, true, |_| {
+                    ran = true;
+                    Ok(())
+                })
+                .unwrap(),
+                "expected {} to be skipped",
+                skip_path.display()
+            );
+            assert!(!ran);
+        }
+
+        let mut signed = false;
+        assert!(
+            codesign_macho_file_with_runner(&mh_execute, true, |_| {
+                signed = true;
+                Ok(())
+            })
+            .unwrap()
+        );
+        assert!(signed);
+    }
+
+    #[test]
+    fn build_crate_span_wire_classifies_mac_offload_categories() {
+        let cwd = Path::new("/ws");
+        let env = HashMap::new();
+        let ok_out = WrapOutput {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        };
+        let err_out = WrapOutput {
+            exit_code: 1,
+            stdout: Vec::new(),
+            stderr: b"error[E0425]: cannot find value\n".to_vec(),
+        };
+
+        let mut pure = TraceSession::start(
+            None,
+            &[
+                "--crate-name".to_string(),
+                "dep".to_string(),
+                "--target".to_string(),
+                "aarch64-apple-darwin".to_string(),
+            ],
+        );
+        pure.set_outcome("remote_hit", None);
+        let pure_span = build_crate_span_wire(&pure, &ok_out, cwd, &env);
+        assert_eq!(pure_span.offload_category, "pure_rust");
+        assert_eq!(pure_span.target_triple, "aarch64-apple-darwin");
+        assert_eq!(pure_span.link_mode, "");
+        assert_eq!(pure_span.shadow_proc_macro_count, 0);
+
+        let mut shadow = TraceSession::start(
+            None,
+            &[
+                "--crate-name".to_string(),
+                "uses_pm".to_string(),
+                "--target".to_string(),
+                "aarch64-apple-darwin".to_string(),
+            ],
+        );
+        shadow.set_shadow_proc_macro_count(2);
+        shadow.set_outcome("remote_miss", None);
+        let shadow_span = build_crate_span_wire(&shadow, &ok_out, cwd, &env);
+        assert_eq!(shadow_span.offload_category, "shadow_proc_macro");
+        assert_eq!(shadow_span.shadow_proc_macro_count, 2);
+
+        let mut link_nodbg = TraceSession::start(
+            None,
+            &[
+                "--crate-name".to_string(),
+                "app".to_string(),
+                "--crate-type".to_string(),
+                "bin".to_string(),
+                "--target".to_string(),
+                "aarch64-apple-darwin".to_string(),
+            ],
+        );
+        link_nodbg.set_link_mode(Some("client_virtual_sysroot"));
+        link_nodbg.set_debuginfo_enabled(false);
+        link_nodbg.set_outcome("remote_miss", None);
+        let link_nodbg_span = build_crate_span_wire(&link_nodbg, &ok_out, cwd, &env);
+        assert_eq!(link_nodbg_span.offload_category, "remote_macho_link");
+        assert_eq!(link_nodbg_span.link_mode, "client_virtual_sysroot");
+
+        let mut link_dsym = TraceSession::start(
+            None,
+            &[
+                "--crate-name".to_string(),
+                "app_dbg".to_string(),
+                "--crate-type".to_string(),
+                "bin".to_string(),
+                "--target".to_string(),
+                "aarch64-apple-darwin".to_string(),
+            ],
+        );
+        link_dsym.set_link_mode(Some("client_virtual_sysroot"));
+        link_dsym.set_debuginfo_enabled(true);
+        link_dsym.set_shadow_proc_macro_count(1);
+        link_dsym.set_outcome("remote_hit", None);
+        let link_dsym_span = build_crate_span_wire(&link_dsym, &ok_out, cwd, &env);
+        assert_eq!(link_dsym_span.offload_category, "remote_macho_link_dsym");
+
+        let mut fallback = TraceSession::start(None, &["--crate-name".to_string(), "fb".to_string()]);
+        fallback.set_fallback("darwin_debuginfo_local_link");
+        let fb_span = build_crate_span_wire(&fallback, &ok_out, cwd, &env);
+        assert_eq!(fb_span.offload_category, "local_fallback");
+        assert_eq!(fb_span.fallback_reason, "darwin_debuginfo_local_link");
+
+        let err_span = build_crate_span_wire(&fallback, &err_out, cwd, &env);
+        assert_eq!(err_span.offload_category, "");
+    }
+
+    #[test]
+    fn stderr_indicates_crate_svh_mismatch_matches_e0460_e0463_and_e0786() {
+        assert!(stderr_indicates_crate_svh_mismatch(
+            b"error[E0460]: found possibly newer version of crate `foo` which `bar` depends on"
+        ));
+        assert!(stderr_indicates_crate_svh_mismatch(
+            b"error[E0463]: can't find crate for `foo` which `bar` depends on"
+        ));
+        assert!(stderr_indicates_crate_svh_mismatch(
+            b"error[E0786]: found invalid metadata files for crate `foo`"
+        ));
+        assert!(stderr_indicates_crate_svh_mismatch(
+            b"found possibly newer version of crate `baz`"
+        ));
+        assert!(stderr_indicates_crate_svh_mismatch(
+            b"can't find crate for `baz`"
+        ));
+        assert!(stderr_indicates_crate_svh_mismatch(
+            b"found invalid metadata files for crate `baz`"
+        ));
+        assert!(!stderr_indicates_crate_svh_mismatch(
+            b"error[E0308]: mismatched types"
+        ));
+    }
+
+    #[test]
+    fn try_finalize_remote_falls_back_on_svh_mismatch_only_when_shadow_tainted() {
+        let tmp = TempDir::new().unwrap();
+        let src_root = tmp.path().join("src");
+        let emit_root = tmp.path().join("emit");
+        fs::create_dir_all(&src_root).unwrap();
+        fs::create_dir_all(&emit_root).unwrap();
+        let dag_store = DagStore::new(tmp.path().join("dag"));
+        let mapping = PathMapping {
+            src_root: src_root.clone(),
+            out_dir_root: None,
+            emit_root,
+            dep_dirs: Vec::new(),
+            native_dirs: Vec::new(),
+            canonical_manifest_dir: None,
+            canonical_ws_root: None,
+        };
+        let client_env = HashMap::new();
+
+        for (code, stderr) in [
+            (
+                "E0460",
+                b"error[E0460]: found possibly newer version of crate `dep_a`\n".to_vec(),
+            ),
+            (
+                "E0463",
+                b"error[E0463]: can't find crate for `dep_a`\n".to_vec(),
+            ),
+            (
+                "E0786",
+                b"error[E0786]: found invalid metadata files for crate `dep_a`\n".to_vec(),
+            ),
+        ] {
+            let make_outcome = || {
+                Ok(RemoteDaemonOutcome::Completed {
+                    result: ActionResult {
+                        exit_code: 1,
+                        stdout: Vec::new(),
+                        stderr: stderr.clone(),
+                        outputs: Vec::new(),
+                        linked_glibc: None,
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
+                        embeds_canonical_src_path: false,
+                        embeds_canonical_out_path: false,
+                    },
+                    output_blobs: HashMap::new(),
+                    staged_output_files: HashMap::new(),
+                    uds_claim_guard: None,
+                    from_action_cache: false,
+                    was_sharded: false,
+                    stats: Default::default(),
+                })
+            };
+
+            let tainted_outcome = try_finalize_remote(
+                make_outcome(),
+                &mapping,
+                Some(&src_root),
+                &src_root,
+                &client_env,
+                &dag_store,
+                &[],
+                &[],
+                None,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                None,
+                None,
+                true,
+                &HashMap::new(),
+                None,
+                None,
+            );
+            match tainted_outcome {
+                FinalizeRemoteOutcome::Fallback {
+                    disable_shardable_fallback,
+                    reason,
+                    ..
+                } => {
+                    assert!(
+                        disable_shardable_fallback,
+                        "{code} should disable shardable fallback"
+                    );
+                    assert_eq!(
+                        reason.as_deref(),
+                        Some("shadow_svh_mismatch_local_fallback"),
+                        "{code} reason"
+                    );
+                }
+                _ => panic!("expected Fallback for {code} when has_shadow_tainted_inputs=true"),
+            }
+
+            let mut shadow_map = HashMap::new();
+            shadow_map.insert(
+                blake3::hash(b"shadow_so").to_hex().to_string(),
+                blake3::hash(b"macos_dylib").to_hex().to_string(),
+            );
+            let direct_shadow_outcome = try_finalize_remote(
+                make_outcome(),
+                &mapping,
+                Some(&src_root),
+                &src_root,
+                &client_env,
+                &dag_store,
+                &[],
+                &[],
+                None,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                None,
+                None,
+                false,
+                &shadow_map,
+                None,
+                None,
+            );
+            match direct_shadow_outcome {
+                FinalizeRemoteOutcome::Fallback {
+                    disable_shardable_fallback,
+                    reason,
+                    ..
+                } => {
+                    assert!(
+                        disable_shardable_fallback,
+                        "{code} should disable shardable fallback when shadow_so_to_macos is non-empty"
+                    );
+                    assert_eq!(
+                        reason.as_deref(),
+                        Some("shadow_svh_mismatch_local_fallback"),
+                        "{code} reason"
+                    );
+                }
+                _ => panic!(
+                    "expected Fallback for {code} when shadow_so_to_macos is non-empty and has_shadow_tainted_inputs=false"
+                ),
+            }
+
+            let untainted_outcome = try_finalize_remote(
+                make_outcome(),
+                &mapping,
+                Some(&src_root),
+                &src_root,
+                &client_env,
+                &dag_store,
+                &[],
+                &[],
+                None,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                None,
+                None,
+                false,
+                &HashMap::new(),
+                None,
+                None,
+            );
+            match untainted_outcome {
+                FinalizeRemoteOutcome::Completed(out) => {
+                    assert_eq!(out.exit_code, 1, "{code} untainted should return Completed");
+                }
+                _ => panic!("expected Completed for {code} when untainted"),
+            }
+        }
+    }
+
+    #[test]
+    fn materialize_remote_outputs_skips_overwriting_locally_healed_pipelined_crate() {
+        use crate::client::dag::SHADOW_TAINT_RECORD_VERSION;
+
+        let tmp = TempDir::new().unwrap();
+        let src_root = tmp.path().join("src");
+        let emit_root = tmp.path().join("emit");
+        fs::create_dir_all(&src_root).unwrap();
+        fs::create_dir_all(&emit_root).unwrap();
+
+        let dag_store = DagStore::new(tmp.path().join("dag"));
+        let clean_rmeta_bytes = b"clean-healed-rmeta-bytes";
+        let clean_rlib_bytes = b"clean-healed-rlib-bytes";
+        let clean_rmeta_path = emit_root.join("liba.rmeta");
+        let clean_rlib_path = emit_root.join("liba.rlib");
+        fs::write(&clean_rmeta_path, clean_rmeta_bytes).unwrap();
+        fs::write(&clean_rlib_path, clean_rlib_bytes).unwrap();
+        let clean_rmeta_digest = blake3::hash(clean_rmeta_bytes).to_hex().to_string();
+        let clean_rlib_digest = blake3::hash(clean_rlib_bytes).to_hex().to_string();
+        dag_store.record(&clean_rmeta_digest, &[]).unwrap();
+        dag_store.record(&clean_rlib_digest, &[]).unwrap();
+
+        let stale_rmeta_bytes = b"stale-tainted-rmeta-bytes".to_vec();
+        let stale_rlib_bytes = b"stale-tainted-rlib-bytes".to_vec();
+        let dep_bytes = b"/__shardc__/emit/liba.rlib: /__shardc__/src/lib.rs\n".to_vec();
+        let stale_rmeta_digest = blake3::hash(&stale_rmeta_bytes).to_hex().to_string();
+        let stale_rlib_digest = blake3::hash(&stale_rlib_bytes).to_hex().to_string();
+        let dep_digest = blake3::hash(&dep_bytes).to_hex().to_string();
+
+        let mut output_blobs = HashMap::new();
+        output_blobs.insert(stale_rmeta_digest.clone(), stale_rmeta_bytes.clone());
+        output_blobs.insert(stale_rlib_digest.clone(), stale_rlib_bytes.clone());
+        output_blobs.insert(dep_digest.clone(), dep_bytes.clone());
+
+        let result = ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: vec![
+                OutputFile {
+                    rel_path: "liba.rmeta".to_string(),
+                    digest: stale_rmeta_digest.clone(),
+                    size_bytes: stale_rmeta_bytes.len() as u64,
+                    is_executable: false,
+                },
+                OutputFile {
+                    rel_path: "liba.rlib".to_string(),
+                    digest: stale_rlib_digest.clone(),
+                    size_bytes: stale_rlib_bytes.len() as u64,
+                    is_executable: false,
+                },
+                OutputFile {
+                    rel_path: "a.d".to_string(),
+                    digest: dep_digest,
+                    size_bytes: dep_bytes.len() as u64,
+                    is_executable: false,
+                },
+            ],
+            linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
+        };
+
+        let mapping = PathMapping {
+            src_root: src_root.clone(),
+            out_dir_root: None,
+            emit_root: emit_root.clone(),
+            dep_dirs: Vec::new(),
+            native_dirs: Vec::new(),
+            canonical_manifest_dir: None,
+            canonical_ws_root: None,
+        };
+        let pipelined_emitted = EmittedPipelinedMetadata {
+            rel_path: PathBuf::from("liba.rmeta"),
+            digest: stale_rmeta_digest.clone(),
+            rewritten_artifact_path: emit_root.join("liba.rmeta").display().to_string(),
+        };
+        let taint = ShadowTaintRecord {
+            version: SHADOW_TAINT_RECORD_VERSION,
+            crate_name: "a".to_string(),
+            rustc_path: PathBuf::from("rustc"),
+            raw_args: vec![
+                "--crate-name".to_string(),
+                "a".to_string(),
+                "--out-dir".to_string(),
+                emit_root.display().to_string(),
+            ],
+            cwd: tmp.path().to_path_buf(),
+            emit_root: emit_root.clone(),
+            client_env: Vec::new(),
+        };
+        let client_env = HashMap::new();
+        let empty_staged = HashMap::new();
+
+        let out = materialize_remote_outputs(
+            &result,
+            &output_blobs,
+            &empty_staged,
+            &mapping,
+            &client_env,
+            &dag_store,
+            &[],
+            Some(&pipelined_emitted),
+            false,
+            false,
+            false,
+            false,
+            false,
+            &[],
+            None,
+            Some(&taint),
+        )
+        .unwrap_or_else(|_| {
+            panic!("materialize_remote_outputs should succeed while preserving healed crate")
+        });
+        assert_eq!(out.exit_code, 0);
+
+        // Clean on-disk .rmeta and .rlib must be preserved, NOT overwritten by stale tainted outputs.
+        assert_eq!(fs::read(&clean_rmeta_path).unwrap(), clean_rmeta_bytes);
+        assert_eq!(fs::read(&clean_rlib_path).unwrap(), clean_rlib_bytes);
+        // Non-rlib/rmeta output (.d) must still be written.
+        assert!(emit_root.join("a.d").is_file());
+        // Stale tainted DAG / pair / taint entries must NOT be recorded.
+        assert!(!dag_store.is_shadow_tainted(&stale_rmeta_digest));
+        assert!(!dag_store.is_shadow_tainted(&stale_rlib_digest));
+        assert!(dag_store.load(&stale_rmeta_digest).unwrap().is_none());
+        assert!(dag_store.load(&stale_rlib_digest).unwrap().is_none());
+        assert!(dag_store.load_rmeta_pair(&stale_rlib_digest).unwrap().is_none());
+        assert!(dag_store.load_rlib_pair(&stale_rmeta_digest).unwrap().is_none());
     }
 }

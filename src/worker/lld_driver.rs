@@ -399,6 +399,18 @@ fn is_two_token_lto_flag(tok: &str) -> bool {
     matches!(tok, "-plugin-opt" | "--plugin-opt")
 }
 
+fn is_darwin_single_token_lto_flag(tok: &str) -> bool {
+    is_single_token_lto_flag(tok)
+}
+
+fn is_darwin_two_token_lto_flag(tok: &str) -> bool {
+    is_two_token_lto_flag(tok)
+        || matches!(
+            tok,
+            "-lto_library" | "-object_path_lto" | "-cache_path_lto" | "-mllvm"
+        )
+}
+
 fn is_valid_darwin_ident(ident: &str) -> bool {
     let bytes = ident.as_bytes();
     if bytes.is_empty() || bytes.len() > 128 {
@@ -491,8 +503,17 @@ fn handle_darwin_raw_token(
     cwd: Option<&Path>,
     sandbox_root: &Path,
     rustlib_root: &Path,
+    strip_lto_flags: bool,
     translated_args: &mut Vec<String>,
 ) -> Result<usize, LldDriverError> {
+    if strip_lto_flags {
+        if is_darwin_single_token_lto_flag(tok) {
+            return Ok(1);
+        }
+        if is_darwin_two_token_lto_flag(tok) {
+            return Ok(if next.is_some() { 2 } else { 1 });
+        }
+    }
     let confine_to_sandbox = |raw: &str, err_tok: &str| -> Result<String, LldDriverError> {
         let norm = absolutize_darwin_path(raw, cwd, err_tok)?;
         if norm.starts_with(sandbox_root) {
@@ -686,6 +707,7 @@ fn translate_darwin_cc_args_to_lld(
     sysroot_dir: &Path,
     rustc_sysroot: &Path,
     meta: &crate::client::sysroot::SysrootMetadata,
+    strip_lto_flags: bool,
     cwd: Option<&Path>,
 ) -> Result<(Vec<String>, Vec<String>), LldDriverError> {
     let sdk_version = meta
@@ -750,6 +772,21 @@ fn translate_darwin_cc_args_to_lld(
     while i < expanded.len() {
         let arg = &expanded[i];
 
+        if strip_lto_flags {
+            if is_darwin_single_token_lto_flag(arg) {
+                i += 1;
+                continue;
+            }
+            if is_darwin_two_token_lto_flag(arg) {
+                if i + 1 < expanded.len() {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+
         if matches!(
             arg.as_str(),
             "-nodefaultlibs" | "-m64" | "-m32" | "-static-libgcc" | "-shared-libgcc"
@@ -806,6 +843,22 @@ fn translate_darwin_cc_args_to_lld(
             let Some(next) = expanded.get(i + 1) else {
                 return Err(LldDriverError::UnsupportedFlag("-Xlinker".to_string()));
             };
+            if strip_lto_flags {
+                if is_darwin_single_token_lto_flag(next) {
+                    i += 2;
+                    continue;
+                }
+                if is_darwin_two_token_lto_flag(next) {
+                    if expanded.get(i + 2).map(String::as_str) == Some("-Xlinker")
+                        && expanded.get(i + 3).is_some()
+                    {
+                        i += 4;
+                    } else {
+                        i += 2;
+                    }
+                    continue;
+                }
+            }
             if is_darwin_paired_flag(next) {
                 if expanded.get(i + 2).map(String::as_str) != Some("-Xlinker") {
                     return Err(LldDriverError::UnsupportedFlag(next.clone()));
@@ -819,6 +872,7 @@ fn translate_darwin_cc_args_to_lld(
                     cwd,
                     &sandbox_root,
                     &rustlib_root,
+                    strip_lto_flags,
                     &mut translated_args,
                 )?;
                 i += 4;
@@ -830,6 +884,7 @@ fn translate_darwin_cc_args_to_lld(
                 cwd,
                 &sandbox_root,
                 &rustlib_root,
+                strip_lto_flags,
                 &mut translated_args,
             )?;
             i += 2;
@@ -848,6 +903,7 @@ fn translate_darwin_cc_args_to_lld(
                     cwd,
                     &sandbox_root,
                     &rustlib_root,
+                    strip_lto_flags,
                     &mut translated_args,
                 )?;
                 j += consumed;
@@ -862,6 +918,7 @@ fn translate_darwin_cc_args_to_lld(
             cwd,
             &sandbox_root,
             &rustlib_root,
+            strip_lto_flags,
             &mut translated_args,
         )?;
         i += consumed;
@@ -963,6 +1020,7 @@ pub fn translate_cc_args_to_lld_with_cwd(
                 sysroot_dir,
                 rustc_sysroot,
                 meta,
+                strip_lto_flags,
                 cwd,
             );
         }
@@ -1338,6 +1396,16 @@ fn is_value_taking_lld_flag(arg: &str) -> bool {
             | "--library"
             | "-Map"
             | "--Map"
+            | "-arch"
+            | "-syslibroot"
+            | "-F"
+            | "-framework"
+            | "-weak_framework"
+            | "-undefined"
+            | "-exported_symbols_list"
+            | "-object_path_lto"
+            | "-cache_path_lto"
+            | "-force_load"
     )
 }
 
@@ -1346,6 +1414,10 @@ fn collect_bitcode_object_arg_indices(lld_args: &[String], cwd: &Path) -> Vec<(u
     let mut i = 0;
     while i < lld_args.len() {
         let arg = &lld_args[i];
+        if arg == "-platform_version" {
+            i += 4;
+            continue;
+        }
         if is_value_taking_lld_flag(arg) {
             i += 2;
             continue;
@@ -1363,10 +1435,20 @@ fn collect_bitcode_object_arg_indices(lld_args: &[String], cwd: &Path) -> Vec<(u
                     path.to_path_buf()
                 };
                 if let Ok(mut file) = File::open(&abs_path) {
-                    let mut magic = [0u8; 4];
-                    if file.read_exact(&mut magic).is_ok()
-                        && magic == crate::worker::bitcode::LLVM_BITCODE_MAGIC
-                    {
+                    let mut header = [0u8; 32];
+                    let mut read = 0usize;
+                    while read < header.len() {
+                        match file.read(&mut header[read..]) {
+                            Ok(0) => break,
+                            Ok(n) => read += n,
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => {
+                                read = 0;
+                                break;
+                            }
+                        }
+                    }
+                    if crate::worker::bitcode::is_llvm_bitcode_bytes(&header[..read]) {
                         out.push((i, abs_path));
                     }
                 }
@@ -3178,6 +3260,164 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&rsp_dir_entries_file).unwrap().trim(),
             "args.rsp"
+        );
+    }
+
+    #[test]
+    fn translate_darwin_strips_lto_flags_including_xlinker_and_plugin_opt_and_collect_bitcode_skips_darwin_flags(
+    ) {
+        let dir = TempDir::new().unwrap();
+        let sandbox_dir = dir.path().join("sandbox");
+        let sysroot_dir = sandbox_dir.join("sysroot");
+        let sdk_dir = sysroot_dir.join("sdk");
+        let emit_dir = sandbox_dir.join("emit");
+        let work_dir = sandbox_dir.join("src");
+        let rustc_sysroot = dir.path().join("rustc-sysroot");
+        std::fs::create_dir_all(&sdk_dir).unwrap();
+        std::fs::create_dir_all(&emit_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::create_dir_all(rustc_sysroot.join("lib/rustlib")).unwrap();
+
+        let meta = crate::client::sysroot::SysrootMetadata {
+            version: crate::client::sysroot::SYSROOT_METADATA_VERSION,
+            flavor: crate::client::sysroot::SysrootFlavor::Darwin,
+            target_triple: "aarch64-apple-darwin".to_string(),
+            client_glibc: None,
+            pt_interp: None,
+            has_pie_crt: false,
+            has_non_pie_crt: false,
+            sdk_version: Some("15.2".to_string()),
+            min_macos_version: Some("11.0".to_string()),
+            arch: Some("arm64".to_string()),
+            ext_dirs: Vec::new(),
+            framework_dirs: Vec::new(),
+        };
+        let rust_lld = dir.path().join("rust-lld");
+
+        let bc_obj = emit_dir.join("cgu0.rcgu.o");
+        let wrapped_bc_obj = emit_dir.join("cgu1.rcgu.o");
+        let fake_o_named_arg = emit_dir.join("exported.o");
+        let macho_obj = emit_dir.join("native.o");
+        std::fs::write(&bc_obj, b"BC\xc0\xde_bitcode_payload").unwrap();
+        let mut wrapped_bc = vec![0u8; 28];
+        wrapped_bc[0..4].copy_from_slice(&crate::worker::bitcode::LLVM_BITCODE_WRAPPER_MAGIC);
+        wrapped_bc[8..12].copy_from_slice(&20u32.to_le_bytes());
+        wrapped_bc[20..24].copy_from_slice(&crate::worker::bitcode::LLVM_BITCODE_MAGIC);
+        std::fs::write(&wrapped_bc_obj, &wrapped_bc).unwrap();
+        std::fs::write(&fake_o_named_arg, b"BC\xc0\xde_should_not_be_collected").unwrap();
+        let mut macho_hdr = vec![0u8; 32];
+        macho_hdr[0..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
+        std::fs::write(&macho_obj, &macho_hdr).unwrap();
+
+        let out_bin = emit_dir.join("app");
+        let cc_args = vec![
+            "-arch".to_string(),
+            "arm64".to_string(),
+            "-isysroot".to_string(),
+            sdk_dir.to_string_lossy().into_owned(),
+            "-flto=thin".to_string(),
+            "-plugin-opt=O2".to_string(),
+            "--plugin-opt".to_string(),
+            "mcpu=apple-m1".to_string(),
+            "-lto-O2".to_string(),
+            "--lto-partitions=4".to_string(),
+            "-Xlinker".to_string(),
+            "-flto=thin".to_string(),
+            "-Xlinker".to_string(),
+            "-object_path_lto".to_string(),
+            "-Xlinker".to_string(),
+            emit_dir.join("app.lto.o").to_string_lossy().into_owned(),
+            "-Xlinker".to_string(),
+            "-mllvm".to_string(),
+            "-Xlinker".to_string(),
+            "-threads=2".to_string(),
+            "-Wl,-lto_library,/opt/libLTO.dylib".to_string(),
+            "-Wl,-cache_path_lto,/tmp/outside_cache".to_string(),
+            "-Wl,-plugin-opt,-O3".to_string(),
+            "-Wl,-dead_strip".to_string(),
+            "-Xlinker".to_string(),
+            "-exported_symbols_list".to_string(),
+            "-Xlinker".to_string(),
+            fake_o_named_arg.to_string_lossy().into_owned(),
+            "-framework".to_string(),
+            "Security".to_string(),
+            bc_obj.to_string_lossy().into_owned(),
+            wrapped_bc_obj.to_string_lossy().into_owned(),
+            macho_obj.to_string_lossy().into_owned(),
+            "-o".to_string(),
+            out_bin.to_string_lossy().into_owned(),
+        ];
+
+        // With strip_lto_flags = false, -Wl,-lto_library,/opt/libLTO.dylib is rejected.
+        assert!(
+            translate_cc_args_to_lld_with_cwd(
+                &cc_args,
+                &rust_lld,
+                &sysroot_dir,
+                &rustc_sysroot,
+                &meta,
+                false,
+                Some(&work_dir),
+            )
+            .is_err()
+        );
+
+        let (prefix_args, lld_args) = translate_cc_args_to_lld_with_cwd(
+            &cc_args,
+            &rust_lld,
+            &sysroot_dir,
+            &rustc_sysroot,
+            &meta,
+            true,
+            Some(&work_dir),
+        )
+        .expect("translate_cc_args_to_lld_with_cwd with strip_lto_flags=true must succeed");
+
+        assert_eq!(prefix_args, vec!["-flavor", "darwin"]);
+        for forbidden in [
+            "-flto=thin",
+            "-plugin-opt=O2",
+            "--plugin-opt",
+            "mcpu=apple-m1",
+            "-lto-O2",
+            "--lto-partitions=4",
+            "-object_path_lto",
+            "-mllvm",
+            "-threads=2",
+            "-lto_library",
+            "-cache_path_lto",
+            "-plugin-opt",
+            "-O3",
+        ] {
+            assert!(
+                !lld_args.iter().any(|a| a == forbidden),
+                "unexpected LTO flag {forbidden:?} remaining in {lld_args:?}"
+            );
+        }
+        assert!(lld_args.iter().any(|a| a == "-dead_strip"));
+        assert!(lld_args.windows(2).any(|w| w == ["-framework", "Security"]));
+
+        // Also test collect_bitcode_object_arg_indices skips -platform_version <plat> <min> <sdk>
+        // (even if one of its tokens happens to look like *.o) and all Darwin value-taking flags.
+        let mut synthetic_lld_args = vec![
+            "-platform_version".to_string(),
+            "macos".to_string(),
+            "11.0".to_string(),
+            bc_obj.to_string_lossy().into_owned(), // skipped as 4th token of -platform_version
+        ];
+        synthetic_lld_args.extend(lld_args.clone());
+        let collected = collect_bitcode_object_arg_indices(&synthetic_lld_args, &work_dir);
+        assert_eq!(
+            collected.len(),
+            2,
+            "expected cgu0.rcgu.o and wrapped cgu1.rcgu.o, got {collected:?}"
+        );
+        assert_eq!(collected[0].1, bc_obj);
+        assert_eq!(synthetic_lld_args[collected[0].0], bc_obj.to_string_lossy());
+        assert_eq!(collected[1].1, wrapped_bc_obj);
+        assert_eq!(
+            synthetic_lld_args[collected[1].0],
+            wrapped_bc_obj.to_string_lossy()
         );
     }
 }

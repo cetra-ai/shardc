@@ -10,8 +10,9 @@ use std::process::Stdio;
 use anyhow::Context;
 
 use crate::client::classify::lexical_normalize;
-use crate::client::daemon::{CObjectGetOutcome, DaemonClient, ExecuteCRemoteOutcome};
+use crate::client::daemon::{CObjectGetOutcome, CrateSpanWire, DaemonClient, ExecuteCRemoteOutcome};
 use crate::config::{Config, MAX_C_OBJECT_STDIO_BYTES};
+use crate::proto::{BuildSourceProto, CrateKindProto, CrateOutcomeProto};
 use crate::worker::codegen_plugin::is_safe_filename;
 
 const CC_CACHE_KEY_DOMAIN: &str = "shardc-cc-key-v1";
@@ -1337,6 +1338,116 @@ async fn run_local_compile_captured(
         .with_context(|| format!("failed to execute {}", real_compiler.display()))
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn maybe_record_c_telemetry_span(
+    config: &Config,
+    dc: &DaemonClient,
+    cwd: &Path,
+    env: &HashMap<String, String>,
+    inv: &CcInvocation,
+    target_triple: &str,
+    start_unix_ms: u64,
+    start_instant: std::time::Instant,
+    outcome: CrateOutcomeProto,
+    offload_category: &str,
+    fallback_reason: Option<&str>,
+    exit_code: i32,
+    stderr: &[u8],
+) {
+    if !config.client.upload_build_telemetry || config.client.disable {
+        return;
+    }
+    let Some(build_id) = env
+        .get("SHARDC_BUILD_ID")
+        .filter(|s| !s.is_empty())
+        .cloned()
+    else {
+        return;
+    };
+
+    let crate_name = env
+        .get("CARGO_PKG_NAME")
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .or_else(|| {
+            inv.input_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        })
+        .unwrap_or_else(|| "c_object".to_string());
+
+    let cwd_norm = lexical_normalize(cwd);
+    let cwd_str = cwd_norm.to_string_lossy();
+    let home_str = env.get("HOME").map(String::as_str).unwrap_or("");
+    let prefixes = [(cwd_str.as_ref(), "<workspace>"), (home_str, "<home>")];
+
+    let fallback_reason_str = fallback_reason
+        .map(|r| {
+            crate::telemetry::scrub_secrets_and_paths(
+                r,
+                &prefixes,
+                crate::telemetry::MAX_REASON_STR_BYTES,
+            )
+        })
+        .unwrap_or_default();
+
+    let stderr_snippet = if exit_code != 0 {
+        let diag = crate::telemetry::extract_diagnostic_stderr(stderr);
+        crate::telemetry::scrub_secrets_and_paths(
+            &diag,
+            &prefixes,
+            crate::telemetry::MAX_STDERR_SNIPPET_BYTES,
+        )
+    } else {
+        String::new()
+    };
+
+    let local_cores = u32::try_from(
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1),
+    )
+    .unwrap_or(u32::MAX);
+
+    let span = CrateSpanWire {
+        crate_name,
+        kind: CrateKindProto::CrateKindCObject as i32,
+        outcome: outcome as i32,
+        start_unix_ms,
+        duration_ms: (start_instant.elapsed().as_millis() as u64).max(1),
+        orig_compile_ms: 0,
+        orig_worker_speed_score: 0.0,
+        bwob_bytes_avoided: 0,
+        fallback_reason: fallback_reason_str,
+        stderr_snippet,
+        local_cores,
+        target_triple: target_triple.to_string(),
+        link_mode: String::new(),
+        shadow_proc_macro_count: 0,
+        offload_category: offload_category.to_string(),
+    };
+
+    let source = if env.get("GITHUB_ACTIONS").map(String::as_str) == Some("true") {
+        BuildSourceProto::BuildSourceGithubActions as i32
+    } else {
+        BuildSourceProto::BuildSourceLaptop as i32
+    };
+
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        dc.record_crate_span(
+            Some(build_id),
+            config.client.coordinator_url.clone(),
+            cwd_norm,
+            source,
+            span,
+        ),
+    )
+    .await;
+}
+
 /// Entry point for `shardc-cc` and `shardc-cxx` compiler wrapper shims.
 pub async fn run_cc_wrapper(
     config: &Config,
@@ -1375,6 +1486,11 @@ pub async fn run_cc_wrapper(
             return exec_local_passthrough(&real_compiler, args, cwd).await;
         }
     };
+    let start_unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let start_instant = std::time::Instant::now();
 
     let identity = match probe_compiler_identity(config, &real_compiler, &inv.language_mode, cwd)
         .await
@@ -1433,6 +1549,26 @@ pub async fn run_cc_wrapper(
                 drop(hit.uds_claim_guard);
                 match move_res {
                     Ok(()) => {
+                        let target_for_span = inv
+                            .explicit_target
+                            .as_deref()
+                            .unwrap_or(&identity.target_triple);
+                        maybe_record_c_telemetry_span(
+                            config,
+                            &dc,
+                            cwd,
+                            &env,
+                            &inv,
+                            target_for_span,
+                            start_unix_ms,
+                            start_instant,
+                            CrateOutcomeProto::CrateOutcomeRemoteHit,
+                            "remote_c_obj",
+                            None,
+                            hit.exit_code,
+                            &hit.stderr,
+                        )
+                        .await;
                         let _ = write_stdio(&hit.stdout, &hit.stderr);
                         return Ok(hit.exit_code);
                     }
@@ -1456,18 +1592,21 @@ pub async fn run_cc_wrapper(
         }
     }
 
-    if allow_remote_c
-        && let Some(remote_req) = build_remote_c_request(
-            args,
-            &inv,
-            &identity,
-            &roots,
-            &env,
-            &normalized_pp,
-            rel_path,
-            config.client.no_cache,
-        )
-        && dc
+    let mut remote_target: Option<String> = None;
+    let c_fallback_reason: Option<String> = if !allow_remote_c {
+        Some("remote_c_disabled".to_string())
+    } else if let Some(remote_req) = build_remote_c_request(
+        args,
+        &inv,
+        &identity,
+        &roots,
+        &env,
+        &normalized_pp,
+        rel_path,
+        config.client.no_cache,
+    ) {
+        remote_target = Some(remote_req.target_triple.clone());
+        if dc
             .has_clang_worker(
                 &config.client.coordinator_url,
                 &remote_req.target_triple,
@@ -1475,53 +1614,123 @@ pub async fn run_cc_wrapper(
             )
             .await
             .unwrap_or(false)
-    {
-        match dc
-            .execute_c_remote(
-                &config.client.coordinator_url,
-                &remote_req,
-                &normalized_pp,
-                staging_dir,
-            )
-            .await
         {
-            Ok(ExecuteCRemoteOutcome::Completed { hit, .. }) => {
-                let move_res = move_staged_object_to_dest(&hit.staged_path, &abs_obj_path);
-                drop(hit.uds_claim_guard);
-                match move_res {
-                    Ok(()) => {
-                        let _ = write_stdio(&hit.stdout, &hit.stderr);
-                        return Ok(hit.exit_code);
-                    }
-                    Err(err) => {
-                        tracing::debug!(
-                            error = %err,
-                            dest = %abs_obj_path.display(),
-                            "failed to move remote clang object into place; falling back locally"
-                        );
+            match dc
+                .execute_c_remote(
+                    &config.client.coordinator_url,
+                    &remote_req,
+                    &normalized_pp,
+                    staging_dir,
+                )
+                .await
+            {
+                Ok(ExecuteCRemoteOutcome::Completed { hit, cache_hit }) => {
+                    let move_res = move_staged_object_to_dest(&hit.staged_path, &abs_obj_path);
+                    drop(hit.uds_claim_guard);
+                    match move_res {
+                        Ok(()) => {
+                            let outcome = if cache_hit {
+                                CrateOutcomeProto::CrateOutcomeRemoteHit
+                            } else {
+                                CrateOutcomeProto::CrateOutcomeRemoteMiss
+                            };
+                            maybe_record_c_telemetry_span(
+                                config,
+                                &dc,
+                                cwd,
+                                &env,
+                                &inv,
+                                &remote_req.target_triple,
+                                start_unix_ms,
+                                start_instant,
+                                outcome,
+                                "remote_c_obj",
+                                None,
+                                hit.exit_code,
+                                &hit.stderr,
+                            )
+                            .await;
+                            let _ = write_stdio(&hit.stdout, &hit.stderr);
+                            return Ok(hit.exit_code);
+                        }
+                        Err(err) => {
+                            tracing::debug!(
+                                error = %err,
+                                dest = %abs_obj_path.display(),
+                                "failed to move remote clang object into place; falling back locally"
+                            );
+                            Some("remote_c_stage_error".to_string())
+                        }
                     }
                 }
+                Ok(ExecuteCRemoteOutcome::Fallback(reason)) => {
+                    tracing::debug!(reason, "remote clang compile fell back to local compiler");
+                    Some(format!("remote_c_fallback:{reason}"))
+                }
+                Ok(ExecuteCRemoteOutcome::FallbackWithNotice {
+                    reason,
+                    user_notice,
+                }) => {
+                    eprintln!("shardc: {user_notice}");
+                    tracing::debug!(reason, "remote clang compile fell back to local compiler");
+                    Some(format!("remote_c_fallback:{reason}"))
+                }
+                Err(err) => {
+                    tracing::debug!(error = %err, "remote clang compile failed; falling back to local compiler");
+                    Some("remote_c_rpc_error".to_string())
+                }
             }
-            Ok(ExecuteCRemoteOutcome::Fallback(reason)) => {
-                tracing::debug!(reason, "remote clang compile fell back to local compiler");
-            }
-            Ok(ExecuteCRemoteOutcome::FallbackWithNotice {
-                reason,
-                user_notice,
-            }) => {
-                eprintln!("shardc: {user_notice}");
-                tracing::debug!(reason, "remote clang compile fell back to local compiler");
-            }
-            Err(err) => {
-                tracing::debug!(error = %err, "remote clang compile failed; falling back to local compiler");
-            }
+        } else {
+            Some("no_clang_worker".to_string())
         }
-    }
+    } else {
+        Some("remote_c_ineligible".to_string())
+    };
 
     let local_args = build_local_compile_args(args, inv.debuginfo_enabled, &roots);
     let out = run_local_compile_captured(&real_compiler, &local_args, cwd).await?;
     let _ = write_stdio(&out.stdout, &out.stderr);
     let code = exit_code_from_status(out.status);
+
+    let target_for_span = remote_target
+        .as_deref()
+        .or(inv.explicit_target.as_deref())
+        .unwrap_or(&identity.target_triple);
+    if code == 0 {
+        maybe_record_c_telemetry_span(
+            config,
+            &dc,
+            cwd,
+            &env,
+            &inv,
+            target_for_span,
+            start_unix_ms,
+            start_instant,
+            CrateOutcomeProto::CrateOutcomeLocalFallback,
+            "local_fallback",
+            c_fallback_reason.as_deref(),
+            code,
+            &out.stderr,
+        )
+        .await;
+    } else {
+        maybe_record_c_telemetry_span(
+            config,
+            &dc,
+            cwd,
+            &env,
+            &inv,
+            target_for_span,
+            start_unix_ms,
+            start_instant,
+            CrateOutcomeProto::CrateOutcomeCompileError,
+            "",
+            None,
+            code,
+            &out.stderr,
+        )
+        .await;
+    }
 
     if code == 0
         && let Some(ref local_cache_key) = cache_key
@@ -2449,5 +2658,162 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn cc_wrap_records_c_object_telemetry_span_when_build_id_present() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(
+            Option<String>,
+            i32,
+            CrateSpanWire,
+        )>::new()));
+        let recorded_srv = std::sync::Arc::clone(&recorded);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let recorded_conn = std::sync::Arc::clone(&recorded_srv);
+                tokio::spawn(async move {
+                    let mut len_buf = [0u8; 4];
+                    if stream.read_exact(&mut len_buf).await.is_err() {
+                        return;
+                    }
+                    let len = u32::from_be_bytes(len_buf) as usize;
+                    let mut payload = vec![0u8; len];
+                    if stream.read_exact(&mut payload).await.is_err() {
+                        return;
+                    }
+                    if let Ok(crate::client::daemon::DaemonRequest::RecordCrateSpan {
+                        build_id,
+                        source,
+                        span,
+                        ..
+                    }) = serde_json::from_slice::<crate::client::daemon::DaemonRequest>(&payload)
+                    {
+                        recorded_conn.lock().unwrap().push((build_id, source, span));
+                    }
+                    let ack = serde_json::to_vec(&crate::client::daemon::DaemonResponse::Ack)
+                        .unwrap();
+                    let _ = stream
+                        .write_all(&(ack.len() as u32).to_be_bytes())
+                        .await;
+                    let _ = stream.write_all(&ack).await;
+                });
+            }
+        });
+
+        let dc = DaemonClient::for_socket(&sock_path);
+        let mut cfg = Config::default();
+        cfg.client.coordinator_url = "https://coord.example:9876".to_string();
+        cfg.client.upload_build_telemetry = true;
+        cfg.client.disable = false;
+
+        let inv = CcInvocation {
+            input_path: PathBuf::from("vendor/zstd/decompress.c"),
+            output_path: PathBuf::from("decompress.o"),
+            language_mode: "c".to_string(),
+            depfile_path: None,
+            has_mt_or_mq: false,
+            debuginfo_enabled: false,
+            explicit_target: Some("aarch64-apple-darwin".to_string()),
+            explicit_arch: None,
+            deployment_target: None,
+        };
+        let cwd = dir.path();
+        let started_at = std::time::Instant::now();
+
+        // 1. Without SHARDC_BUILD_ID, nothing is recorded.
+        let env_no_id = HashMap::new();
+        maybe_record_c_telemetry_span(
+            &cfg,
+            &dc,
+            cwd,
+            &env_no_id,
+            &inv,
+            "aarch64-apple-darwin",
+            1_700_000_000_000,
+            started_at,
+            CrateOutcomeProto::CrateOutcomeRemoteHit,
+            "remote_c_obj",
+            None,
+            0,
+            b"",
+        )
+        .await;
+        assert!(recorded.lock().unwrap().is_empty());
+
+        // 2. With SHARDC_BUILD_ID and GITHUB_ACTIONS=true, records CRATE_KIND_C_OBJECT span.
+        let mut env_with_id = HashMap::new();
+        env_with_id.insert("SHARDC_BUILD_ID".to_string(), "bld-mac-1".to_string());
+        env_with_id.insert("CARGO_PKG_NAME".to_string(), "zstd-sys".to_string());
+        env_with_id.insert("GITHUB_ACTIONS".to_string(), "true".to_string());
+
+        maybe_record_c_telemetry_span(
+            &cfg,
+            &dc,
+            cwd,
+            &env_with_id,
+            &inv,
+            "aarch64-apple-darwin",
+            1_700_000_000_000,
+            started_at,
+            CrateOutcomeProto::CrateOutcomeRemoteMiss,
+            "remote_c_obj",
+            None,
+            0,
+            b"",
+        )
+        .await;
+
+        maybe_record_c_telemetry_span(
+            &cfg,
+            &dc,
+            cwd,
+            &env_with_id,
+            &inv,
+            "aarch64-apple-darwin",
+            1_700_000_000_010,
+            started_at,
+            CrateOutcomeProto::CrateOutcomeLocalFallback,
+            "local_fallback",
+            Some("no_clang_worker"),
+            0,
+            b"",
+        )
+        .await;
+
+        let got = recorded.lock().unwrap().clone();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].0.as_deref(), Some("bld-mac-1"));
+        assert_eq!(
+            got[0].1,
+            BuildSourceProto::BuildSourceGithubActions as i32
+        );
+        assert_eq!(got[0].2.crate_name, "zstd-sys");
+        assert_eq!(got[0].2.kind, CrateKindProto::CrateKindCObject as i32);
+        assert_eq!(
+            got[0].2.outcome,
+            CrateOutcomeProto::CrateOutcomeRemoteMiss as i32
+        );
+        assert_eq!(got[0].2.target_triple, "aarch64-apple-darwin");
+        assert_eq!(got[0].2.link_mode, "");
+        assert_eq!(got[0].2.shadow_proc_macro_count, 0);
+        assert_eq!(got[0].2.offload_category, "remote_c_obj");
+
+        assert_eq!(
+            got[1].2.outcome,
+            CrateOutcomeProto::CrateOutcomeLocalFallback as i32
+        );
+        assert_eq!(got[1].2.offload_category, "local_fallback");
+        assert_eq!(got[1].2.fallback_reason, "no_clang_worker");
+
+        srv.abort();
     }
 }

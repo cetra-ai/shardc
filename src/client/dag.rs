@@ -192,6 +192,7 @@ pub struct ResolvedDeps {
     pub has_dylib_inputs: bool,
     pub stub_bytes_to_hydrate: u64,
     pub native_libs: Vec<NativeLibSpec>,
+    pub has_shadow_tainted_inputs: bool,
 }
 
 impl ResolvedDeps {
@@ -240,6 +241,25 @@ struct LinkedGlibcRecord {
 
 pub const BUILD_RECIPE_VERSION: u32 = 1;
 pub const SHADOW_MAPPING_VERSION: u32 = 1;
+pub const SHADOW_TAINT_RECORD_VERSION: u32 = 1;
+
+/// Durable local-rebuild recipe written ONLY for remote `.rlib`/`.rmeta` artifacts
+/// compiled with a shadow proc-macro `.so` (or transitively depending on one).
+/// Stored at `<dag_root>/<ab>/<cd>/<digest>.taint.json` with `0o600` permissions on Unix
+/// (auto-pruned by `prune_expired_dag_files`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ShadowTaintRecord {
+    pub version: u32,
+    pub crate_name: String,
+    pub rustc_path: PathBuf,
+    /// Pre-expanded local `rustc` arguments (`@response_file` already expanded).
+    pub raw_args: Vec<String>,
+    pub cwd: PathBuf,
+    pub emit_root: PathBuf,
+    /// Filtered local environment (`SHARDC_AUTH_TOKEN`, `RUSTC_WRAPPER`,
+    /// `RUSTC_WORKSPACE_WRAPPER`, `MAKEFLAGS`, `CARGO_MAKEFLAGS`, `MFLAGS` stripped).
+    pub client_env: Vec<(String, String)>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RecipeExtern {
@@ -314,6 +334,7 @@ struct ResolvedDepAccum {
     has_dylib_inputs: bool,
     native_libs: Vec<NativeLibSpec>,
     seen_native_libs: HashSet<NativeLibSpec>,
+    has_shadow_tainted_inputs: bool,
 }
 
 impl ResolvedDepAccum {
@@ -325,6 +346,7 @@ impl ResolvedDepAccum {
             has_dylib_inputs: false,
             native_libs: Vec::new(),
             seen_native_libs: HashSet::new(),
+            has_shadow_tainted_inputs: false,
         }
     }
 
@@ -388,6 +410,26 @@ impl ResolvedDepAccum {
                         if self.seen_native_libs.insert(spec.clone()) {
                             self.native_libs.push(spec);
                         }
+                    }
+                }
+                if !self.has_shadow_tainted_inputs {
+                    let direct_tainted = dag_store.is_shadow_tainted(&info.digest);
+                    let paired_tainted = !direct_tainted
+                        && match kind {
+                            ArtifactKind::Rlib => dag_store
+                                .load_rmeta_pair(&info.digest)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|pair| dag_store.is_shadow_tainted(&pair.digest)),
+                            ArtifactKind::Rmeta => dag_store
+                                .load_rlib_pair(&info.digest)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|pair| dag_store.is_shadow_tainted(&pair.digest)),
+                            ArtifactKind::So | ArtifactKind::Dylib | ArtifactKind::Other => false,
+                        };
+                    if direct_tainted || paired_tainted {
+                        self.has_shadow_tainted_inputs = true;
                     }
                 }
             }
@@ -458,6 +500,26 @@ impl DagStore {
 
         let json_bytes = serde_json::to_vec(val)?;
         let mut tmp = NamedTempFile::new_in(parent)?;
+        tmp.write_all(&json_bytes)?;
+        tmp.as_file_mut().flush()?;
+        tmp.persist(final_path).map_err(|e| e.error)?;
+        Ok(())
+    }
+
+    fn write_json_atomic_private<T: Serialize>(final_path: &Path, val: &T) -> anyhow::Result<()> {
+        let parent = final_path
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("dag path missing parent: {}", final_path.display()))?;
+        fs::create_dir_all(parent)?;
+
+        let json_bytes = serde_json::to_vec(val)?;
+        let mut tmp = NamedTempFile::new_in(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tmp.as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
         tmp.write_all(&json_bytes)?;
         tmp.as_file_mut().flush()?;
         tmp.persist(final_path).map_err(|e| e.error)?;
@@ -767,6 +829,81 @@ impl DagStore {
             .join(ab)
             .join(cd)
             .join(format!("{macos_digest}.shadow.{worker_host_triple}.lock")))
+    }
+
+    fn shadow_taint_path(&self, artifact_digest: &str) -> anyhow::Result<PathBuf> {
+        CasStore::validate_digest(artifact_digest)?;
+        let ab = &artifact_digest[0..2];
+        let cd = &artifact_digest[2..4];
+        Ok(self
+            .root
+            .join(ab)
+            .join(cd)
+            .join(format!("{artifact_digest}.taint.json")))
+    }
+
+    /// Atomically persists `<artifact_digest>.taint.json` with `0o600` permissions on Unix.
+    pub fn record_shadow_taint(
+        &self,
+        artifact_digest: &str,
+        record: &ShadowTaintRecord,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            record.version == SHADOW_TAINT_RECORD_VERSION,
+            "unexpected ShadowTaintRecord version: {}",
+            record.version
+        );
+        let final_path = self.shadow_taint_path(artifact_digest)?;
+        Self::write_json_atomic_private(&final_path, record)
+    }
+
+    /// Loads persisted `ShadowTaintRecord` for `artifact_digest`, returning `Ok(None)` on
+    /// missing file, corrupted JSON, or mismatched `version`.
+    pub fn load_shadow_taint(
+        &self,
+        artifact_digest: &str,
+    ) -> anyhow::Result<Option<ShadowTaintRecord>> {
+        let path = self.shadow_taint_path(artifact_digest)?;
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let Ok(record) = serde_json::from_slice::<ShadowTaintRecord>(&bytes) else {
+            return Ok(None);
+        };
+        if record.version != SHADOW_TAINT_RECORD_VERSION {
+            return Ok(None);
+        }
+        Ok(Some(record))
+    }
+
+    /// Fast check returning `true` iff `<digest>.taint.json` exists and parses with
+    /// `version == SHADOW_TAINT_RECORD_VERSION` (returns `false` on invalid digest / missing / corrupt).
+    pub fn is_shadow_tainted(&self, artifact_digest: &str) -> bool {
+        let Ok(path) = self.shadow_taint_path(artifact_digest) else {
+            return false;
+        };
+        if !path.is_file() {
+            return false;
+        }
+        self.load_shadow_taint(artifact_digest)
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    /// Returns `<dag_root>/<ab>/<cd>/<digest>.rebuild.lock` (validating `artifact_digest`),
+    /// used with `ShadowFileLock::acquire` to serialize concurrent local rebuilds.
+    pub fn shadow_taint_lock_path(&self, artifact_digest: &str) -> anyhow::Result<PathBuf> {
+        CasStore::validate_digest(artifact_digest)?;
+        let ab = &artifact_digest[0..2];
+        let cd = &artifact_digest[2..4];
+        Ok(self
+            .root
+            .join(ab)
+            .join(cd)
+            .join(format!("{artifact_digest}.rebuild.lock")))
     }
 
     pub fn record_bidirectional_pair(
@@ -1100,6 +1237,7 @@ impl DagStore {
             has_dylib_inputs: accum.has_dylib_inputs,
             stub_bytes_to_hydrate,
             native_libs: accum.native_libs,
+            has_shadow_tainted_inputs: accum.has_shadow_tainted_inputs,
         })
     }
 
@@ -1555,6 +1693,7 @@ impl DagStore {
             has_dylib_inputs: accum.has_dylib_inputs,
             stub_bytes_to_hydrate,
             native_libs: accum.native_libs,
+            has_shadow_tainted_inputs: accum.has_shadow_tainted_inputs,
         })
     }
 }
@@ -3381,6 +3520,194 @@ mod tests {
             assert_eq!(
                 resolved.native_libs,
                 vec![sec_fw.clone(), cf_fw.clone()],
+                "prefer_rmeta={prefer_rmeta}"
+            );
+        }
+    }
+
+    #[test]
+    fn shadow_taint_record_roundtrip_0600_perms_and_lock_path() {
+        let tmp = TempDir::new().unwrap();
+        let dag = DagStore::new(tmp.path().join("dag"));
+        let digest = blake3::hash(b"tainted-rlib").to_hex().to_string();
+
+        assert!(!dag.is_shadow_tainted(&digest));
+        assert!(!dag.is_shadow_tainted("not-a-valid-digest"));
+        assert!(dag.load_shadow_taint(&digest).unwrap().is_none());
+        assert!(dag.load_shadow_taint("invalid").is_err());
+
+        let record = ShadowTaintRecord {
+            version: SHADOW_TAINT_RECORD_VERSION,
+            crate_name: "my_crate".to_string(),
+            rustc_path: PathBuf::from("/usr/bin/rustc"),
+            raw_args: vec![
+                "--crate-name".to_string(),
+                "my_crate".to_string(),
+                "--emit=dep-info,metadata,link".to_string(),
+            ],
+            cwd: PathBuf::from("/workspace/pkg"),
+            emit_root: PathBuf::from("/workspace/target/debug/deps"),
+            client_env: vec![("CARGO_PKG_NAME".to_string(), "my_crate".to_string())],
+        };
+
+        dag.record_shadow_taint(&digest, &record).unwrap();
+        assert!(dag.is_shadow_tainted(&digest));
+        assert_eq!(dag.load_shadow_taint(&digest).unwrap(), Some(record.clone()));
+
+        let taint_path = dag.shadow_taint_path(&digest).unwrap();
+        assert_eq!(
+            taint_path,
+            tmp.path()
+                .join("dag")
+                .join(&digest[0..2])
+                .join(&digest[2..4])
+                .join(format!("{digest}.taint.json"))
+        );
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&taint_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "taint sidecar must be private 0o600");
+        }
+
+        let lock_path = dag.shadow_taint_lock_path(&digest).unwrap();
+        assert_eq!(
+            lock_path,
+            tmp.path()
+                .join("dag")
+                .join(&digest[0..2])
+                .join(&digest[2..4])
+                .join(format!("{digest}.rebuild.lock"))
+        );
+        assert!(dag.shadow_taint_lock_path("bad").is_err());
+
+        // Recording an unsupported version fails closed.
+        let mut wrong_ver = record.clone();
+        wrong_ver.version = SHADOW_TAINT_RECORD_VERSION + 1;
+        assert!(dag.record_shadow_taint(&digest, &wrong_ver).is_err());
+
+        // Persisted JSON with wrong version or corruption returns Ok(None) / false.
+        let wrong_json = serde_json::to_vec(&wrong_ver).unwrap();
+        fs::write(&taint_path, wrong_json).unwrap();
+        assert!(!dag.is_shadow_tainted(&digest));
+        assert_eq!(dag.load_shadow_taint(&digest).unwrap(), None);
+
+        fs::write(&taint_path, b"{not valid json").unwrap();
+        assert!(!dag.is_shadow_tainted(&digest));
+        assert_eq!(dag.load_shadow_taint(&digest).unwrap(), None);
+    }
+
+    #[test]
+    fn resolve_transitive_closure_propagates_has_shadow_tainted_inputs() {
+        let tmp = TempDir::new().unwrap();
+        let dag = DagStore::new(tmp.path().join("dag"));
+        let deps = tmp.path().join("deps");
+
+        let make_taint = |crate_name: &str| ShadowTaintRecord {
+            version: SHADOW_TAINT_RECORD_VERSION,
+            crate_name: crate_name.to_string(),
+            rustc_path: PathBuf::from("/usr/bin/rustc"),
+            raw_args: vec!["--crate-name".to_string(), crate_name.to_string()],
+            cwd: tmp.path().to_path_buf(),
+            emit_root: deps.clone(),
+            client_env: Vec::new(),
+        };
+
+        // 1. Untainted crate -> has_shadow_tainted_inputs == false
+        let clean_rlib = deps.join("libclean-111.rlib");
+        let clean_digest = write_and_hash(&clean_rlib, b"clean rlib");
+        dag.record(&clean_digest, &[]).unwrap();
+
+        let search_dirs = vec![SearchDir {
+            path: deps.clone(),
+            idx: 0,
+        }];
+        let clean_externs = vec![DirectExtern {
+            arg_idx: 0,
+            attached_eq: false,
+            prefix_with_eq: "clean=".to_string(),
+            crate_name: "clean".to_string(),
+            path: clean_rlib.clone(),
+        }];
+        for prefer_rmeta in [false, true] {
+            let resolved = dag
+                .resolve_transitive_closure_with_mode(&clean_externs, &search_dirs, prefer_rmeta)
+                .unwrap();
+            assert!(!resolved.has_shadow_tainted_inputs);
+        }
+
+        // 2. Direct tainted .rlib -> has_shadow_tainted_inputs == true
+        let direct_rlib = deps.join("libdirect-222.rlib");
+        let direct_digest = write_and_hash(&direct_rlib, b"direct tainted");
+        dag.record(&direct_digest, &[]).unwrap();
+        dag.record_shadow_taint(&direct_digest, &make_taint("direct"))
+            .unwrap();
+
+        let direct_externs = vec![DirectExtern {
+            arg_idx: 0,
+            attached_eq: false,
+            prefix_with_eq: "direct=".to_string(),
+            crate_name: "direct".to_string(),
+            path: direct_rlib.clone(),
+        }];
+        let resolved = dag
+            .resolve_transitive_closure_with_mode(&direct_externs, &search_dirs, false)
+            .unwrap();
+        assert!(resolved.has_shadow_tainted_inputs);
+
+        // 3. Transitive .rlib -> .rlib -> has_shadow_tainted_inputs == true
+        let mid_rlib = deps.join("libmid-333.rlib");
+        let mid_digest = write_and_hash(&mid_rlib, b"mid untainted directly");
+        dag.record(
+            &mid_digest,
+            &[DepEntry {
+                filename: "libdirect-222.rlib".to_string(),
+                digest: direct_digest.clone(),
+                artifact_kind: ArtifactKind::Rlib,
+            }],
+        )
+        .unwrap();
+        let mid_externs = vec![DirectExtern {
+            arg_idx: 0,
+            attached_eq: false,
+            prefix_with_eq: "mid=".to_string(),
+            crate_name: "mid".to_string(),
+            path: mid_rlib,
+        }];
+        let resolved = dag
+            .resolve_transitive_closure_with_mode(&mid_externs, &search_dirs, false)
+            .unwrap();
+        assert!(resolved.has_shadow_tainted_inputs);
+
+        // 4. Paired .rmeta-only taint (rlib itself has no .taint.json, only its paired .rmeta does)
+        let paired_rlib = deps.join("libpaired-444.rlib");
+        let paired_rmeta = deps.join("libpaired-444.rmeta");
+        let paired_rlib_digest = write_and_hash(&paired_rlib, b"paired rlib");
+        let paired_rmeta_digest = write_and_hash(&paired_rmeta, b"paired rmeta");
+        dag.record(&paired_rlib_digest, &[]).unwrap();
+        dag.record(&paired_rmeta_digest, &[]).unwrap();
+        dag.record_bidirectional_pair(
+            "libpaired-444.rlib",
+            &paired_rlib_digest,
+            "libpaired-444.rmeta",
+            &paired_rmeta_digest,
+        )
+        .unwrap();
+        dag.record_shadow_taint(&paired_rmeta_digest, &make_taint("paired"))
+            .unwrap();
+
+        let paired_externs = vec![DirectExtern {
+            arg_idx: 0,
+            attached_eq: false,
+            prefix_with_eq: "paired=".to_string(),
+            crate_name: "paired".to_string(),
+            path: paired_rlib,
+        }];
+        for prefer_rmeta in [false, true] {
+            let resolved = dag
+                .resolve_transitive_closure_with_mode(&paired_externs, &search_dirs, prefer_rmeta)
+                .unwrap();
+            assert!(
+                resolved.has_shadow_tainted_inputs,
                 "prefer_rmeta={prefer_rmeta}"
             );
         }

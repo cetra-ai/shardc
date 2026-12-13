@@ -17,6 +17,7 @@ const MAX_AR_STDERR_BYTES: usize = 16 * 1024;
 pub const BITCODE_INLINE_MAX_COMPRESSED_BYTES: usize = 512 * 1024;
 pub const BITCODE_INLINE_MAX_RAW_BYTES: usize = 16 * 1024 * 1024;
 pub const LLVM_BITCODE_MAGIC: [u8; 4] = [0x42, 0x43, 0xc0, 0xde]; // "BC\xc0\xde"
+pub const LLVM_BITCODE_WRAPPER_MAGIC: [u8; 4] = [0xde, 0xc0, 0x17, 0x0b]; // Darwin 0x0B17C0DE wrapper
 pub const BITCODE_ZSTD_LEVEL: i32 = 1;
 
 const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
@@ -106,9 +107,40 @@ impl BitcodeCodeGenSpec {
     }
 }
 
-/// Returns true iff `bytes` begins with raw LLVM bitcode magic (`42 43 c0 de`).
+/// Returns true iff `bytes` begins with raw LLVM bitcode magic (`42 43 c0 de`) or a
+/// Darwin/LLVM bitcode wrapper (`de c0 17 0b` with `42 43 c0 de` at its header offset).
 pub fn is_llvm_bitcode_bytes(bytes: &[u8]) -> bool {
-    bytes.starts_with(&LLVM_BITCODE_MAGIC)
+    if bytes.starts_with(&LLVM_BITCODE_MAGIC) {
+        return true;
+    }
+    if bytes.len() >= 24 && bytes.starts_with(&LLVM_BITCODE_WRAPPER_MAGIC) {
+        let offset = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+        return offset >= 20
+            && offset
+                .checked_add(4)
+                .and_then(|end| bytes.get(offset..end))
+                .is_some_and(|magic| magic == LLVM_BITCODE_MAGIC);
+    }
+    false
+}
+
+/// Validates a compiled bitcode object buffer for `target_triple`:
+/// - `Some(t)` where `is_darwin_target(t)`: delegates to
+///   `crate::worker::clang::is_valid_object_for_target(bytes, t)` (ARM64 Mach-O `MH_OBJECT`).
+/// - `Some(_)` (non-Darwin): delegates to `crate::elf::is_elf_bytes(bytes)`.
+/// - `None` (peer `CompileBitcodeCgu` worker without full triple):
+///   `crate::elf::is_elf_bytes(bytes) || crate::worker::clang::is_valid_object_for_target(bytes, "aarch64-apple-darwin")`.
+pub fn is_valid_bitcode_object_bytes(bytes: &[u8], target_triple: Option<&str>) -> bool {
+    match target_triple {
+        Some(t) if crate::worker::toolchain::is_darwin_target(t) => {
+            crate::worker::clang::is_valid_object_for_target(bytes, t)
+        }
+        Some(_) => crate::elf::is_elf_bytes(bytes),
+        None => {
+            crate::elf::is_elf_bytes(bytes)
+                || crate::worker::clang::is_valid_object_for_target(bytes, "aarch64-apple-darwin")
+        }
+    }
 }
 
 /// Compresses a non-empty `.bc` or `.o` payload at `BITCODE_ZSTD_LEVEL` (`1`).
@@ -506,10 +538,11 @@ fn read_file_bounded(path: &Path, max_bytes: usize, label: &str) -> anyhow::Resu
 const MAX_AR_LIST_STDOUT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_AR_REPACK_STDOUT_BYTES: usize = 1024 * 1024;
 
-/// Runs `ar` with the given arguments while draining stderr concurrently (capped at
+/// Runs `ar_bin` with the given arguments while draining stderr concurrently (capped at
 /// `max_stderr_bytes`) and bounding stdout to `max_stdout_bytes`, killing and reaping the
 /// child process if stdout exceeds `max_stdout_bytes` or reading fails.
 fn run_ar_bounded(
+    ar_bin: &Path,
     args: &[&std::ffi::OsStr],
     max_stdout_bytes: usize,
     max_stderr_bytes: usize,
@@ -517,13 +550,13 @@ fn run_ar_bounded(
     use std::io::Read as _;
     use std::process::Stdio;
 
-    let mut child = Command::new("ar")
+    let mut child = Command::new(ar_bin)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .context("failed to execute ar")?;
+        .with_context(|| format!("failed to execute {}", ar_bin.display()))?;
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
 
@@ -541,29 +574,38 @@ fn run_ar_bounded(
         Err(err) => {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(err).context("failed reading stdout from ar");
+            return Err(err).with_context(|| format!("failed reading stdout from {}", ar_bin.display()));
         }
     };
 
     if out_buf.len() > max_stdout_bytes {
         let _ = child.kill();
         let _ = child.wait();
-        anyhow::bail!("ar stdout exceeds max size of {max_stdout_bytes} bytes");
+        anyhow::bail!(
+            "{} stdout exceeds max size of {max_stdout_bytes} bytes",
+            ar_bin.display()
+        );
     }
 
-    let status = child.wait().context("failed waiting for ar")?;
+    let status = child
+        .wait()
+        .with_context(|| format!("failed waiting for {}", ar_bin.display()))?;
     anyhow::ensure!(
         status.success(),
-        "ar failed (status={}): {}",
+        "{} failed (status={}): {}",
+        ar_bin.display(),
         status,
         String::from_utf8_lossy(&stderr_bytes).trim()
     );
     Ok(out_buf)
 }
 
-/// Lists member names of an archive via `ar t <rlib_path>` (asserting standard `!<arch>\n` magic
-/// and exit status 0 with stderr context).
-pub fn list_rlib_members(rlib_path: &Path) -> anyhow::Result<Vec<String>> {
+/// Lists archive member names using `ar_bin` (or `"ar"` when `None`).
+pub fn list_rlib_members_with_ar(
+    rlib_path: &Path,
+    ar_bin: Option<&Path>,
+) -> anyhow::Result<Vec<String>> {
+    let resolved_ar = ar_bin.unwrap_or_else(|| Path::new("ar"));
     let mut rlib_file = std::fs::File::open(rlib_path)
         .with_context(|| format!("failed to open rlib {}", rlib_path.display()))?;
     verify_standard_ar_magic(&mut rlib_file)
@@ -571,10 +613,20 @@ pub fn list_rlib_members(rlib_path: &Path) -> anyhow::Result<Vec<String>> {
     drop(rlib_file);
 
     let args = [std::ffi::OsStr::new("t"), rlib_path.as_os_str()];
-    let stdout_bytes = run_ar_bounded(&args, MAX_AR_LIST_STDOUT_BYTES, MAX_AR_STDERR_BYTES)
-        .with_context(|| format!("ar t {} failed", rlib_path.display()))?;
-    let stdout = String::from_utf8(stdout_bytes)
-        .with_context(|| format!("non-UTF-8 member list from ar t {}", rlib_path.display()))?;
+    let stdout_bytes = run_ar_bounded(
+        resolved_ar,
+        &args,
+        MAX_AR_LIST_STDOUT_BYTES,
+        MAX_AR_STDERR_BYTES,
+    )
+    .with_context(|| format!("{} t {} failed", resolved_ar.display(), rlib_path.display()))?;
+    let stdout = String::from_utf8(stdout_bytes).with_context(|| {
+        format!(
+            "non-UTF-8 member list from {} t {}",
+            resolved_ar.display(),
+            rlib_path.display()
+        )
+    })?;
     Ok(stdout
         .lines()
         .map(|l| l.trim_end_matches('\r'))
@@ -583,11 +635,20 @@ pub fn list_rlib_members(rlib_path: &Path) -> anyhow::Result<Vec<String>> {
         .collect())
 }
 
-/// Extracts a single named member from `<rlib_path>` via `ar p <rlib_path> <member_name>`,
-/// verifying `!<arch>\n` magic, draining stderr concurrently (capped at 16 KiB), and bounding
-/// stdout to `MAX_BITCODE_INPUT_BYTES`.
-pub fn extract_rlib_member(rlib_path: &Path, member_name: &str) -> anyhow::Result<Vec<u8>> {
+/// Lists member names of an archive via `ar t <rlib_path>` (asserting standard `!<arch>\n` magic
+/// and exit status 0 with stderr context).
+pub fn list_rlib_members(rlib_path: &Path) -> anyhow::Result<Vec<String>> {
+    list_rlib_members_with_ar(rlib_path, None)
+}
+
+/// Extracts a single archive member using `ar_bin` (or `"ar"` when `None`).
+pub fn extract_rlib_member_with_ar(
+    rlib_path: &Path,
+    member_name: &str,
+    ar_bin: Option<&Path>,
+) -> anyhow::Result<Vec<u8>> {
     validate_rlib_member_name(member_name)?;
+    let resolved_ar = ar_bin.unwrap_or_else(|| Path::new("ar"));
     let mut rlib_file = std::fs::File::open(rlib_path)
         .with_context(|| format!("failed to open rlib {}", rlib_path.display()))?;
     verify_standard_ar_magic(&mut rlib_file)
@@ -599,16 +660,47 @@ pub fn extract_rlib_member(rlib_path: &Path, member_name: &str) -> anyhow::Resul
         rlib_path.as_os_str(),
         std::ffi::OsStr::new(member_name),
     ];
-    run_ar_bounded(&args, MAX_BITCODE_INPUT_BYTES, MAX_AR_STDERR_BYTES)
-        .with_context(|| format!("ar p {} {member_name} failed", rlib_path.display()))
+    run_ar_bounded(
+        resolved_ar,
+        &args,
+        MAX_BITCODE_INPUT_BYTES,
+        MAX_AR_STDERR_BYTES,
+    )
+    .with_context(|| {
+        format!(
+            "{} p {} {member_name} failed",
+            resolved_ar.display(),
+            rlib_path.display()
+        )
+    })
 }
 
-/// Replaces `.rcgu.o` members in `rlib_path` deterministically via `ar rcsD` and verifies zero
-/// `*.rcgu.o` members start with `LLVM_BITCODE_MAGIC` (`42 43 c0 de`).
-pub fn repack_rlib_with_objects(
+/// Extracts a single named member from `<rlib_path>` via `ar p <rlib_path> <member_name>`,
+/// verifying `!<arch>\n` magic, draining stderr concurrently (capped at 16 KiB), and bounding
+/// stdout to `MAX_BITCODE_INPUT_BYTES`.
+pub fn extract_rlib_member(rlib_path: &Path, member_name: &str) -> anyhow::Result<Vec<u8>> {
+    extract_rlib_member_with_ar(rlib_path, member_name, None)
+}
+
+/// Archive repacking accepting an optional custom `ar` binary and Darwin format flag:
+/// - When `use_darwin_format` is `true`, fails closed if `ar_bin` is `None`, uses `ar_bin` for
+///   `list_rlib_members_with_ar`, `extract_rlib_member_with_ar`, and repacks via
+///   `<ar_bin> --format=darwin rcsD <tmp_rlib> <objs...>`.
+/// - When `use_darwin_format` is `false`, uses `ar_bin.unwrap_or(Path::new("ar"))` with `rcsD`.
+pub fn repack_rlib_with_objects_for_target(
     rlib_path: &Path,
     replacements: &HashMap<String, PathBuf>,
+    ar_bin: Option<&Path>,
+    use_darwin_format: bool,
 ) -> anyhow::Result<()> {
+    let resolved_ar: &Path = if use_darwin_format {
+        ar_bin.ok_or_else(|| {
+            anyhow::anyhow!("Darwin .rlib repacking requires llvm-ar binary (fail-closed)")
+        })?
+    } else {
+        ar_bin.unwrap_or_else(|| Path::new("ar"))
+    };
+
     let mut rlib_file = std::fs::File::open(rlib_path)
         .with_context(|| format!("failed to open rlib {}", rlib_path.display()))?;
     verify_standard_ar_magic(&mut rlib_file)
@@ -619,7 +711,10 @@ pub fn repack_rlib_with_objects(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let existing_members: HashSet<String> = list_rlib_members(rlib_path)?.into_iter().collect();
+    let existing_members: HashSet<String> =
+        list_rlib_members_with_ar(rlib_path, Some(resolved_ar))?
+            .into_iter()
+            .collect();
 
     for member_name in replacements.keys() {
         validate_rlib_member_name(member_name)?;
@@ -663,20 +758,35 @@ pub fn repack_rlib_with_objects(
             staged_paths.push(dst);
         }
 
-        let mut ar_args: Vec<&std::ffi::OsStr> = Vec::with_capacity(2 + staged_paths.len());
+        let mut ar_args: Vec<&std::ffi::OsStr> =
+            Vec::with_capacity(3 + staged_paths.len());
+        if use_darwin_format {
+            ar_args.push(std::ffi::OsStr::new("--format=darwin"));
+        }
         ar_args.push(std::ffi::OsStr::new("rcsD"));
         ar_args.push(tmp_rlib_path.as_os_str());
         for p in &staged_paths {
             ar_args.push(p.as_os_str());
         }
-        run_ar_bounded(&ar_args, MAX_AR_REPACK_STDOUT_BYTES, MAX_AR_STDERR_BYTES)
-            .with_context(|| format!("ar rcsD {} failed", tmp_rlib_path.display()))?;
+        run_ar_bounded(
+            resolved_ar,
+            &ar_args,
+            MAX_AR_REPACK_STDOUT_BYTES,
+            MAX_AR_STDERR_BYTES,
+        )
+        .with_context(|| {
+            format!(
+                "{} rcsD {} failed",
+                resolved_ar.display(),
+                tmp_rlib_path.display()
+            )
+        })?;
     }
 
     // Unconditional bitcode-leak check, even when `replacements` is empty.
-    for member in list_rlib_members(&tmp_rlib_path)? {
+    for member in list_rlib_members_with_ar(&tmp_rlib_path, Some(resolved_ar))? {
         if member.ends_with(".rcgu.o") {
-            let bytes = extract_rlib_member(&tmp_rlib_path, &member)?;
+            let bytes = extract_rlib_member_with_ar(&tmp_rlib_path, &member, Some(resolved_ar))?;
             anyhow::ensure!(
                 !is_llvm_bitcode_bytes(&bytes),
                 "unreplaced LLVM bitcode detected in rlib {} member {member}",
@@ -698,6 +808,15 @@ pub fn repack_rlib_with_objects(
     Ok(())
 }
 
+/// Replaces `.rcgu.o` members in `rlib_path` deterministically via `ar rcsD` and verifies zero
+/// `*.rcgu.o` members start with `LLVM_BITCODE_MAGIC` (`42 43 c0 de`).
+pub fn repack_rlib_with_objects(
+    rlib_path: &Path,
+    replacements: &HashMap<String, PathBuf>,
+) -> anyhow::Result<()> {
+    repack_rlib_with_objects_for_target(rlib_path, replacements, None, false)
+}
+
 #[cfg(target_os = "linux")]
 mod linux_impl {
     use super::*;
@@ -708,6 +827,13 @@ mod linux_impl {
     use std::sync::{Mutex, OnceLock};
 
     type LLVMBool = libc::c_int;
+    const LLVM_APPENDING_LINKAGE: u32 = 7;
+    const LLVM_PRIVATE_LINKAGE: u32 = 9;
+    const LLVM_ARRAY_TYPE_KIND: u32 = 11;
+
+    fn is_darwin_module_triple(triple: &str) -> bool {
+        triple.contains("-darwin") || triple.contains("-apple-")
+    }
 
     #[allow(non_snake_case)]
     struct LlvmRuntime {
@@ -768,6 +894,30 @@ mod linux_impl {
         LLVMGetBufferSize: unsafe extern "C" fn(mem_buf: *mut c_void) -> usize,
         LLVMGetErrorMessage: unsafe extern "C" fn(err: *mut c_void) -> *mut libc::c_char,
         LLVMDisposeErrorMessage: unsafe extern "C" fn(err_msg: *mut libc::c_char),
+        LLVMWriteBitcodeToMemoryBuffer: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+        LLVMInt8TypeInContext: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+        LLVMPointerTypeInContext: unsafe extern "C" fn(*mut c_void, u32) -> *mut c_void,
+        LLVMArrayType: unsafe extern "C" fn(*mut c_void, u32) -> *mut c_void,
+        LLVMConstStringInContext:
+            unsafe extern "C" fn(*mut c_void, *const libc::c_char, u32, i32) -> *mut c_void,
+        LLVMConstArray:
+            unsafe extern "C" fn(*mut c_void, *mut *mut c_void, u32) -> *mut c_void,
+        LLVMAddGlobal:
+            unsafe extern "C" fn(*mut c_void, *mut c_void, *const libc::c_char) -> *mut c_void,
+        LLVMGetNamedGlobal:
+            unsafe extern "C" fn(*mut c_void, *const libc::c_char) -> *mut c_void,
+        LLVMGetInitializer: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+        LLVMSetInitializer: unsafe extern "C" fn(*mut c_void, *mut c_void),
+        LLVMSetGlobalConstant: unsafe extern "C" fn(*mut c_void, i32),
+        LLVMSetLinkage: unsafe extern "C" fn(*mut c_void, u32),
+        LLVMSetSection: unsafe extern "C" fn(*mut c_void, *const libc::c_char),
+        LLVMSetAlignment: unsafe extern "C" fn(*mut c_void, u32),
+        LLVMDeleteGlobal: unsafe extern "C" fn(*mut c_void),
+        LLVMTypeOf: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+        LLVMGetTypeKind: unsafe extern "C" fn(*mut c_void) -> u32,
+        LLVMGetFirstUse: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+        LLVMGetArrayLength: unsafe extern "C" fn(*mut c_void) -> u32,
+        LLVMGetAggregateElement: unsafe extern "C" fn(*mut c_void, u32) -> *mut c_void,
     }
 
     static LLVM_RUNTIMES: OnceLock<Mutex<HashMap<PathBuf, Arc<LlvmRuntime>>>> = OnceLock::new();
@@ -871,6 +1021,29 @@ mod linux_impl {
                 LLVMGetBufferSize: dlsym_req(handle, c"LLVMGetBufferSize")?,
                 LLVMGetErrorMessage: dlsym_req(handle, c"LLVMGetErrorMessage")?,
                 LLVMDisposeErrorMessage: dlsym_req(handle, c"LLVMDisposeErrorMessage")?,
+                LLVMWriteBitcodeToMemoryBuffer: dlsym_req(
+                    handle,
+                    c"LLVMWriteBitcodeToMemoryBuffer",
+                )?,
+                LLVMInt8TypeInContext: dlsym_req(handle, c"LLVMInt8TypeInContext")?,
+                LLVMPointerTypeInContext: dlsym_req(handle, c"LLVMPointerTypeInContext")?,
+                LLVMArrayType: dlsym_req(handle, c"LLVMArrayType")?,
+                LLVMConstStringInContext: dlsym_req(handle, c"LLVMConstStringInContext")?,
+                LLVMConstArray: dlsym_req(handle, c"LLVMConstArray")?,
+                LLVMAddGlobal: dlsym_req(handle, c"LLVMAddGlobal")?,
+                LLVMGetNamedGlobal: dlsym_req(handle, c"LLVMGetNamedGlobal")?,
+                LLVMGetInitializer: dlsym_req(handle, c"LLVMGetInitializer")?,
+                LLVMSetInitializer: dlsym_req(handle, c"LLVMSetInitializer")?,
+                LLVMSetGlobalConstant: dlsym_req(handle, c"LLVMSetGlobalConstant")?,
+                LLVMSetLinkage: dlsym_req(handle, c"LLVMSetLinkage")?,
+                LLVMSetSection: dlsym_req(handle, c"LLVMSetSection")?,
+                LLVMSetAlignment: dlsym_req(handle, c"LLVMSetAlignment")?,
+                LLVMDeleteGlobal: dlsym_req(handle, c"LLVMDeleteGlobal")?,
+                LLVMTypeOf: dlsym_req(handle, c"LLVMTypeOf")?,
+                LLVMGetTypeKind: dlsym_req(handle, c"LLVMGetTypeKind")?,
+                LLVMGetFirstUse: dlsym_req(handle, c"LLVMGetFirstUse")?,
+                LLVMGetArrayLength: dlsym_req(handle, c"LLVMGetArrayLength")?,
+                LLVMGetAggregateElement: dlsym_req(handle, c"LLVMGetAggregateElement")?,
             }
         };
 
@@ -1142,7 +1315,127 @@ mod linux_impl {
             dispose: rt.LLVMDisposePassBuilderOptions,
         };
 
-        if spec.embed_bitcode {
+        let is_darwin_module = is_darwin_module_triple(&triple_cstr.to_string_lossy());
+        if spec.embed_bitcode && is_darwin_module {
+            if let Err(msg) =
+                run_llvm_passes_once(&rt, module.ptr, tm.ptr, pb_opts.ptr, opt_pass)?
+            {
+                anyhow::bail!("LLVMRunPasses({opt_pass}) failed: {msg}");
+            }
+            let bc_buf_ptr = unsafe { (rt.LLVMWriteBitcodeToMemoryBuffer)(module.ptr) };
+            anyhow::ensure!(
+                !bc_buf_ptr.is_null(),
+                "LLVMWriteBitcodeToMemoryBuffer returned null"
+            );
+            let bc_mem_buf = DisposeGuard {
+                ptr: bc_buf_ptr,
+                dispose: rt.LLVMDisposeMemoryBuffer,
+            };
+            let bc_ptr = unsafe { (rt.LLVMGetBufferStart)(bc_mem_buf.ptr) };
+            let bc_len = unsafe { (rt.LLVMGetBufferSize)(bc_mem_buf.ptr) };
+            anyhow::ensure!(
+                !bc_ptr.is_null() && bc_len > 0 && bc_len <= u32::MAX as usize,
+                "invalid Darwin bitcode memory buffer size ({bc_len} bytes)"
+            );
+            let bc_len_u32 = bc_len as u32;
+
+            unsafe {
+                let i8_ty = (rt.LLVMInt8TypeInContext)(ctx.ptr);
+                let bc_arr_ty = (rt.LLVMArrayType)(i8_ty, bc_len_u32);
+                let bc_const = (rt.LLVMConstStringInContext)(ctx.ptr, bc_ptr, bc_len_u32, 1);
+                anyhow::ensure!(
+                    !bc_const.is_null(),
+                    "LLVMConstStringInContext(llvm.embedded.module) returned null"
+                );
+                let bc_global =
+                    (rt.LLVMAddGlobal)(module.ptr, bc_arr_ty, c"llvm.embedded.module".as_ptr());
+                anyhow::ensure!(
+                    !bc_global.is_null(),
+                    "LLVMAddGlobal(llvm.embedded.module) returned null"
+                );
+                (rt.LLVMSetInitializer)(bc_global, bc_const);
+                (rt.LLVMSetGlobalConstant)(bc_global, 1);
+                (rt.LLVMSetLinkage)(bc_global, LLVM_PRIVATE_LINKAGE);
+                (rt.LLVMSetSection)(bc_global, c"__LLVM,__bitcode".as_ptr());
+                (rt.LLVMSetAlignment)(bc_global, 1);
+
+                let cmdline_arr_ty = (rt.LLVMArrayType)(i8_ty, 1);
+                let cmdline_const = (rt.LLVMConstStringInContext)(ctx.ptr, c"".as_ptr(), 1, 1);
+                anyhow::ensure!(
+                    !cmdline_const.is_null(),
+                    "LLVMConstStringInContext(llvm.cmdline) returned null"
+                );
+                let cmdline_global =
+                    (rt.LLVMAddGlobal)(module.ptr, cmdline_arr_ty, c"llvm.cmdline".as_ptr());
+                anyhow::ensure!(
+                    !cmdline_global.is_null(),
+                    "LLVMAddGlobal(llvm.cmdline) returned null"
+                );
+                (rt.LLVMSetInitializer)(cmdline_global, cmdline_const);
+                (rt.LLVMSetGlobalConstant)(cmdline_global, 1);
+                (rt.LLVMSetLinkage)(cmdline_global, LLVM_PRIVATE_LINKAGE);
+                (rt.LLVMSetSection)(cmdline_global, c"__LLVM,__cmdline".as_ptr());
+                (rt.LLVMSetAlignment)(cmdline_global, 1);
+
+                let ptr_ty = (rt.LLVMPointerTypeInContext)(ctx.ptr, 0);
+                anyhow::ensure!(!ptr_ty.is_null(), "LLVMPointerTypeInContext returned null");
+
+                let mut elems: Vec<*mut c_void> = Vec::new();
+                let existing_used =
+                    (rt.LLVMGetNamedGlobal)(module.ptr, c"llvm.compiler.used".as_ptr());
+                if !existing_used.is_null() {
+                    anyhow::ensure!(
+                        (rt.LLVMGetFirstUse)(existing_used).is_null(),
+                        "existing @llvm.compiler.used has active uses; refusing to replace"
+                    );
+                    let init_ptr = (rt.LLVMGetInitializer)(existing_used);
+                    if !init_ptr.is_null() {
+                        let init_ty = (rt.LLVMTypeOf)(init_ptr);
+                        anyhow::ensure!(
+                            !init_ty.is_null()
+                                && (rt.LLVMGetTypeKind)(init_ty) == LLVM_ARRAY_TYPE_KIND,
+                            "existing @llvm.compiler.used initializer is not an LLVM array"
+                        );
+                        let len = (rt.LLVMGetArrayLength)(init_ty);
+                        for idx in 0..len {
+                            let el = (rt.LLVMGetAggregateElement)(init_ptr, idx);
+                            if !el.is_null() {
+                                anyhow::ensure!(
+                                    (rt.LLVMTypeOf)(el) == ptr_ty,
+                                    "existing @llvm.compiler.used element type mismatch"
+                                );
+                                elems.push(el);
+                            }
+                        }
+                    }
+                    (rt.LLVMDeleteGlobal)(existing_used);
+                }
+                elems.push(bc_global);
+                elems.push(cmdline_global);
+
+                let elem_count =
+                    u32::try_from(elems.len()).context("llvm.compiler.used length overflow")?;
+                let arr_ty = (rt.LLVMArrayType)(ptr_ty, elem_count);
+                anyhow::ensure!(
+                    !arr_ty.is_null(),
+                    "LLVMArrayType(llvm.compiler.used) returned null"
+                );
+                let arr_init = (rt.LLVMConstArray)(ptr_ty, elems.as_mut_ptr(), elem_count);
+                anyhow::ensure!(
+                    !arr_init.is_null(),
+                    "LLVMConstArray(llvm.compiler.used) returned null"
+                );
+                let used_global =
+                    (rt.LLVMAddGlobal)(module.ptr, arr_ty, c"llvm.compiler.used".as_ptr());
+                anyhow::ensure!(
+                    !used_global.is_null(),
+                    "LLVMAddGlobal(llvm.compiler.used) returned null"
+                );
+                (rt.LLVMSetInitializer)(used_global, arr_init);
+                (rt.LLVMSetLinkage)(used_global, LLVM_APPENDING_LINKAGE);
+                (rt.LLVMSetSection)(used_global, c"llvm.metadata".as_ptr());
+            }
+        } else if spec.embed_bitcode {
             // LLVM 23 `embed-bitcode<thinlto>` requires `!guid` metadata on every function definition;
             // running `assign-guid` before it populates missing GUIDs without altering existing ones.
             // LLVM 18-22 lacks `assign-guid` and rejects it during pipeline parsing before mutating
@@ -1205,7 +1498,7 @@ mod linux_impl {
         }
         let mut obj_bytes = unsafe { std::slice::from_raw_parts(start.cast::<u8>(), len) }.to_vec();
 
-        if spec.embed_bitcode {
+        if spec.embed_bitcode && !is_darwin_module {
             let _ = rename_llvm_lto_to_llvmbc(&mut obj_bytes)?;
         }
         Ok(obj_bytes)
@@ -1439,11 +1732,19 @@ pub async fn compile_bc_to_obj_in_sandbox(
     bc_bytes: Vec<u8>,
     spec: BitcodeCodeGenSpec,
     timeout: std::time::Duration,
+    target_triple: Option<&str>,
 ) -> anyhow::Result<Vec<u8>> {
     match sandbox_mode {
         crate::worker::bwrap::WorkerSandboxMode::None => {
+            let target_triple_owned = target_triple.map(str::to_owned);
             let task = tokio::task::spawn_blocking(move || {
-                compile_bc_to_obj(&llvm_lib_path, &bc_bytes, &spec)
+                let obj_bytes = compile_bc_to_obj(&llvm_lib_path, &bc_bytes, &spec)?;
+                anyhow::ensure!(
+                    is_valid_bitcode_object_bytes(&obj_bytes, target_triple_owned.as_deref()),
+                    "compile_bc_to_obj output is empty or not a valid ELF/Mach-O object ({} bytes)",
+                    obj_bytes.len()
+                );
+                Ok(obj_bytes)
             });
             match tokio::time::timeout(timeout, task).await {
                 Ok(Ok(res)) => res,
@@ -1473,6 +1774,7 @@ pub async fn compile_bc_to_obj_in_sandbox(
                 timeout,
                 cgroup_cpu,
                 *seccomp_mode,
+                target_triple,
             )
             .await
         }
@@ -2523,5 +2825,268 @@ fn main() {
             emitted2.insert(path);
         }
         assert_eq!(emitted2.len(), MAX_WATCHED_BITCODE_CGUS);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn find_macho64_section<'a>(
+        obj_bytes: &'a [u8],
+        segname_target: &str,
+        sectname_target: &str,
+    ) -> Option<&'a [u8]> {
+        if obj_bytes.len() < 32 || obj_bytes[0..4] != [0xcf, 0xfa, 0xed, 0xfe] {
+            return None;
+        }
+        let ncmds = u32::from_le_bytes(obj_bytes[16..20].try_into().ok()?) as usize;
+        let mut off = 32usize;
+        for _ in 0..ncmds {
+            let cmd = u32::from_le_bytes(obj_bytes.get(off..off + 4)?.try_into().ok()?);
+            let cmdsize = u32::from_le_bytes(obj_bytes.get(off + 4..off + 8)?.try_into().ok()?) as usize;
+            if cmdsize < 8 || off + cmdsize > obj_bytes.len() {
+                return None;
+            }
+            if cmd == 0x19 {
+                let nsects =
+                    u32::from_le_bytes(obj_bytes.get(off + 64..off + 68)?.try_into().ok()?) as usize;
+                let mut sec_off = off + 72;
+                for _ in 0..nsects {
+                    if sec_off + 80 > off + cmdsize {
+                        return None;
+                    }
+                    let sect_raw = &obj_bytes[sec_off..sec_off + 16];
+                    let seg_raw = &obj_bytes[sec_off + 16..sec_off + 32];
+                    fn trim_nul(b: &[u8]) -> Option<&str> {
+                        let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+                        std::str::from_utf8(&b[..end]).ok()
+                    }
+                    if trim_nul(seg_raw) == Some(segname_target)
+                        && trim_nul(sect_raw) == Some(sectname_target)
+                    {
+                        let size = u64::from_le_bytes(
+                            obj_bytes[sec_off + 40..sec_off + 48].try_into().ok()?,
+                        ) as usize;
+                        let fileoff = u32::from_le_bytes(
+                            obj_bytes[sec_off + 48..sec_off + 52].try_into().ok()?,
+                        ) as usize;
+                        return obj_bytes.get(fileoff..fileoff.checked_add(size)?);
+                    }
+                    sec_off += 80;
+                }
+            }
+            off += cmdsize;
+        }
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn compile_bc_to_obj_darwin_embed_bitcode_emits_macho_llvm_bitcode_section() {
+        let toolchains = crate::worker::toolchain::discover_toolchains();
+        let tc = toolchains
+            .into_iter()
+            .find(|t| {
+                t.llvm_lib_path.is_some()
+                    && t.info
+                        .llvm_targets
+                        .iter()
+                        .any(|arch| arch == "aarch64")
+                    && t.info
+                        .target_triples
+                        .iter()
+                        .any(|tr| tr == "aarch64-apple-darwin")
+            })
+            .expect("expected Linux toolchain with aarch64-apple-darwin target and libLLVM.so");
+        let llvm_lib_path = tc.llvm_lib_path.unwrap();
+
+        let dir = TempDir::new().unwrap();
+        let lib_rs = dir.path().join("darwin_bc_test.rs");
+        std::fs::write(
+            &lib_rs,
+            "#[inline(never)]\npub fn darwin_add(a: i32, b: i32) -> i32 { a.wrapping_add(b) }\n",
+        )
+        .unwrap();
+        let emit_dir = dir.path().join("emit");
+        std::fs::create_dir_all(&emit_dir).unwrap();
+        let rustc_out = Command::new(&tc.rustc_bin)
+            .args([
+                "--crate-name",
+                "darwin_bc_test",
+                "--crate-type",
+                "rlib",
+                "--target",
+                "aarch64-apple-darwin",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "codegen-units=1",
+                "--emit=llvm-bc",
+                "-C",
+                "linker-plugin-lto",
+                "-C",
+                "no-prepopulate-passes",
+                "-C",
+                "lto=no",
+                "-C",
+                "embed-bitcode=yes",
+            ])
+            .arg("--out-dir")
+            .arg(&emit_dir)
+            .arg(&lib_rs)
+            .output()
+            .unwrap();
+        assert!(
+            rustc_out.status.success(),
+            "rustc --target aarch64-apple-darwin --emit=llvm-bc failed: {}",
+            String::from_utf8_lossy(&rustc_out.stderr)
+        );
+        let bc_path = std::fs::read_dir(&emit_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|e| e.to_str()) == Some("bc"))
+            .expect("expected emitted .bc file");
+        let bc_bytes = std::fs::read(&bc_path).unwrap();
+        assert!(is_llvm_bitcode_bytes(&bc_bytes));
+
+        let spec = BitcodeCodeGenSpec {
+            opt_level: "2".to_string(),
+            embed_bitcode: true,
+            ..Default::default()
+        };
+        let obj_bytes = compile_bc_to_obj(&llvm_lib_path, &bc_bytes, &spec)
+            .expect("compile_bc_to_obj on aarch64-apple-darwin must succeed");
+        assert!(
+            is_valid_bitcode_object_bytes(&obj_bytes, Some("aarch64-apple-darwin")),
+            "expected valid ARM64 Mach-O MH_OBJECT"
+        );
+        let bitcode_sec = find_macho64_section(&obj_bytes, "__LLVM", "__bitcode")
+            .expect("expected __LLVM,__bitcode section in Darwin Mach-O object");
+        assert!(
+            is_llvm_bitcode_bytes(bitcode_sec),
+            "expected __LLVM,__bitcode section to start with LLVM bitcode magic"
+        );
+        let cmdline_sec = find_macho64_section(&obj_bytes, "__LLVM", "__cmdline")
+            .expect("expected __LLVM,__cmdline section in Darwin Mach-O object");
+        assert_eq!(cmdline_sec, &[0u8]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn repack_rlib_with_objects_for_target_darwin_produces_bsd_archive_with_llvm_ar() {
+        let llvm_ar = crate::worker::toolchain::discover_darwin_llvm_ar(None)
+            .expect("expected llvm-ar installed on Linux test host");
+        let tc = crate::worker::toolchain::discover_toolchains()
+            .into_iter()
+            .find(|t| {
+                t.llvm_lib_path.is_some()
+                    && t.info.llvm_targets.iter().any(|arch| arch == "aarch64")
+                    && t.info
+                        .target_triples
+                        .iter()
+                        .any(|tr| tr == "aarch64-apple-darwin")
+            })
+            .expect("expected Linux toolchain with aarch64-apple-darwin target and libLLVM.so");
+        let llvm_lib_path = tc.llvm_lib_path.unwrap();
+
+        let dir = TempDir::new().unwrap();
+        let lib_rs = dir.path().join("demo.rs");
+        std::fs::write(
+            &lib_rs,
+            "#[inline(never)]\npub fn darwin_demo(x: i32) -> i32 { x.wrapping_mul(3) }\n",
+        )
+        .unwrap();
+        let out_dir = dir.path().join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let rustc_out = Command::new(&tc.rustc_bin)
+            .args([
+                "--crate-name",
+                "demo",
+                "--crate-type",
+                "rlib",
+                "--target",
+                "aarch64-apple-darwin",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "codegen-units=1",
+                "--emit=metadata,link,llvm-bc",
+                "-C",
+                "linker-plugin-lto",
+                "-C",
+                "no-prepopulate-passes",
+                "-C",
+                "lto=no",
+                "-C",
+                "embed-bitcode=yes",
+            ])
+            .arg("--out-dir")
+            .arg(&out_dir)
+            .arg(&lib_rs)
+            .output()
+            .unwrap();
+        assert!(
+            rustc_out.status.success(),
+            "rustc --target aarch64-apple-darwin failed: {}",
+            String::from_utf8_lossy(&rustc_out.stderr)
+        );
+
+        let rlib_path = out_dir.join("libdemo.rlib");
+        let members_before = list_rlib_members_with_ar(&rlib_path, Some(&llvm_ar))
+            .expect("list_rlib_members_with_ar before repack must succeed");
+        let rcgu_member = members_before
+            .iter()
+            .find(|m| m.ends_with(".rcgu.o"))
+            .cloned()
+            .expect("expected .rcgu.o member in Darwin rlib");
+        let orig_member_bytes =
+            extract_rlib_member_with_ar(&rlib_path, &rcgu_member, Some(&llvm_ar))
+                .expect("extract_rlib_member_with_ar of bitcode member must succeed");
+        assert!(
+            is_llvm_bitcode_bytes(&orig_member_bytes),
+            "expected Darwin-wrapped LLVM bitcode in original .rcgu.o"
+        );
+
+        let compiled_obj_bytes = compile_bc_to_obj(
+            &llvm_lib_path,
+            &orig_member_bytes,
+            &BitcodeCodeGenSpec {
+                opt_level: "2".to_string(),
+                embed_bitcode: true,
+                ..Default::default()
+            },
+        )
+        .expect("compile_bc_to_obj on extracted Darwin bitcode must succeed");
+        assert!(is_valid_bitcode_object_bytes(
+            &compiled_obj_bytes,
+            Some("aarch64-apple-darwin")
+        ));
+        let replacement_obj = dir.path().join("compiled_cgu0.o");
+        std::fs::write(&replacement_obj, &compiled_obj_bytes).unwrap();
+
+        let mut replacements = HashMap::new();
+        replacements.insert(rcgu_member.clone(), replacement_obj);
+
+        // Fail closed when use_darwin_format == true and ar_bin == None.
+        let err = repack_rlib_with_objects_for_target(&rlib_path, &replacements, None, true)
+            .expect_err("use_darwin_format without llvm-ar must fail closed");
+        assert!(
+            err.to_string().contains("requires llvm-ar"),
+            "unexpected error: {err:#}"
+        );
+
+        repack_rlib_with_objects_for_target(&rlib_path, &replacements, Some(&llvm_ar), true)
+            .expect("darwin repack with llvm-ar must succeed");
+
+        let members = list_rlib_members_with_ar(&rlib_path, Some(&llvm_ar))
+            .expect("list_rlib_members_with_ar must succeed");
+        assert!(members.contains(&rcgu_member));
+        assert!(members.contains(&"lib.rmeta".to_string()));
+        assert!(
+            members.iter().all(|m| !m.ends_with('/')),
+            "BSD/Darwin archive member names must not have GNU '/' suffix: {members:?}"
+        );
+
+        let extracted = extract_rlib_member_with_ar(&rlib_path, &rcgu_member, Some(&llvm_ar))
+            .expect("extract_rlib_member_with_ar must succeed");
+        assert_eq!(extracted, compiled_obj_bytes);
     }
 }

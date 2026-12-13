@@ -558,11 +558,36 @@ assert any("apt.llvm.org/bookworm" in l for l in runtime_lines), (
 assert any("clang-${LLVM_VERSION}" in l for l in runtime_lines), (
     "Dockerfile.worker runtime stage must install clang-${LLVM_VERSION}"
 )
+assert any("llvm-${LLVM_VERSION}" in l for l in runtime_lines), (
+    "Dockerfile.worker runtime stage must install llvm-${LLVM_VERSION}"
+)
+assert any(
+    "/usr/bin/dsymutil-${LLVM_VERSION} /usr/bin/dsymutil" in l for l in runtime_lines
+), (
+    "Dockerfile.worker runtime stage must symlink /usr/bin/dsymutil"
+)
+assert any(
+    "/usr/bin/llvm-ar-${LLVM_VERSION} /usr/bin/llvm-ar" in l for l in runtime_lines
+), (
+    "Dockerfile.worker runtime stage must symlink /usr/bin/llvm-ar"
+)
 assert any(
     l.startswith("RUN ") and "clang --version" in l
     for l in runtime_lines
 ), (
     "Dockerfile.worker runtime stage must invoke 'clang --version'"
+)
+assert any(
+    l.startswith("RUN ") and "dsymutil --version" in l
+    for l in runtime_lines
+), (
+    "Dockerfile.worker runtime stage must invoke 'dsymutil --version'"
+)
+assert any(
+    l.startswith("RUN ") and "llvm-ar --version" in l
+    for l in runtime_lines
+), (
+    "Dockerfile.worker runtime stage must invoke 'llvm-ar --version'"
 )
 
 worker_env_lines = [l for l in runtime_lines if l.startswith("ENV ")]

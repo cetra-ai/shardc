@@ -803,6 +803,8 @@ async fn connect_mock_worker(
             supports_manifest_dir_mount: false,
             supports_workspace_layout: false,
             clang: None,
+            supports_darwin_dsymutil: false,
+            supports_darwin_llvm_ar: false,
         })),
     })
     .await
@@ -1524,6 +1526,7 @@ async fn m9b1_e2e_require_sandboxed_workers_pool_isolation_and_no_tenant_auto_in
             // Leave require_sandboxed_workers = None so multi_tenant defaults it to true.
             assert_eq!(cfg.coordinator.require_sandboxed_workers, None);
             cfg.coordinator.queue_wait_ms = 200;
+            cfg.coordinator.tenant_auto_install_max_per_day = 0;
         },
     )
     .await;

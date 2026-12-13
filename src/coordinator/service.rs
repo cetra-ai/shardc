@@ -18158,6 +18158,8 @@ mod tests {
                 supports_manifest_dir_mount: false,
                 supports_workspace_layout: false,
                 clang: None,
+                supports_darwin_dsymutil: false,
+                supports_darwin_llvm_ar: false,
             })),
         })
         .await
@@ -18894,6 +18896,8 @@ mod tests {
                     supports_manifest_dir_mount: false,
                     supports_workspace_layout: false,
                     clang: None,
+                    supports_darwin_dsymutil: false,
+                    supports_darwin_llvm_ar: false,
                 })),
             })
             .await
@@ -19172,6 +19176,8 @@ mod tests {
                     supports_manifest_dir_mount: false,
                     supports_workspace_layout: false,
                     clang: None,
+                    supports_darwin_dsymutil: false,
+                    supports_darwin_llvm_ar: false,
                 })),
             })
             .await
@@ -19394,6 +19400,7 @@ mod tests {
         let coord = spawn_test_coordinator_with_config(|cfg| {
             cfg.coordinator.multi_tenant = true;
             cfg.coordinator.queue_wait_ms = 50;
+            cfg.coordinator.tenant_auto_install_max_per_day = 0;
         })
         .await;
         let store = coord.state.auth_store.as_ref().unwrap();
@@ -20509,7 +20516,13 @@ mod tests {
                 fallback_reason: String::new(),
                 stderr_snippet: String::new(),
                 fix_hint: String::new(),
+                target_triple: String::new(),
+                link_mode: String::new(),
+                shadow_proc_macro_count: 0,
+                offload_category: String::new(),
             }],
+            offload_category_counts: std::collections::HashMap::new(),
+            fallback_reason_counts: std::collections::HashMap::new(),
         };
 
         // 1. Role checks: Worker & Prewarmer denied on all 3 RPCs; Admin denied on ReportBuild.
@@ -21011,6 +21024,8 @@ mod tests {
                     supports_manifest_dir_mount: false,
                     supports_workspace_layout: false,
                     clang: None,
+                    supports_darwin_dsymutil: false,
+                    supports_darwin_llvm_ar: false,
                 })),
             })
             .await
@@ -21876,6 +21891,8 @@ mod tests {
                     supports_manifest_dir_mount: false,
                     supports_workspace_layout: false,
                     clang: Some(worker_clang.clone()),
+                    supports_darwin_dsymutil: false,
+                    supports_darwin_llvm_ar: false,
                 },
             )),
         })
@@ -22151,6 +22168,8 @@ mod tests {
                         supported_targets: vec!["aarch64-apple-darwin".to_string()],
                         supported_languages: vec!["c".to_string()],
                     }),
+                    supports_darwin_dsymutil: false,
+                    supports_darwin_llvm_ar: false,
                 },
             )),
         })
@@ -22568,6 +22587,8 @@ mod tests {
                         supported_targets: vec!["aarch64-apple-darwin".to_string()],
                         supported_languages: vec!["c".to_string()],
                     }),
+                    supports_darwin_dsymutil: false,
+                    supports_darwin_llvm_ar: false,
                 },
             )),
         })

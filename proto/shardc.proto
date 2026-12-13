@@ -243,6 +243,8 @@ message WorkerSummary {
   bool supports_manifest_dir_mount = 13;
   bool supports_workspace_layout = 14;
   optional ClangToolchainInfo clang = 15;
+  bool supports_darwin_dsymutil = 16;
+  bool supports_darwin_llvm_ar = 17;
 }
 
 message ClusterStatus {
@@ -496,6 +498,8 @@ message WorkerRegister {
   bool supports_manifest_dir_mount = 15;
   bool supports_workspace_layout = 16;
   optional ClangToolchainInfo clang = 17;
+  bool supports_darwin_dsymutil = 18;
+  bool supports_darwin_llvm_ar = 19;
 }
 
 message WorkerHeartbeat {
@@ -993,6 +997,7 @@ enum CrateKindProto {
   CRATE_KIND_BIN = 2;
   CRATE_KIND_TEST = 3;
   CRATE_KIND_PROC_MACRO = 4;
+  CRATE_KIND_C_OBJECT = 5;
 }
 
 enum CrateOutcomeProto {
@@ -1014,6 +1019,10 @@ message CrateSpanProto {
   string fallback_reason = 7;
   string stderr_snippet = 8;
   string fix_hint = 9;
+  string target_triple = 10;
+  string link_mode = 11;
+  uint32 shadow_proc_macro_count = 12;
+  string offload_category = 13;
 }
 
 message ReportBuildRequest {
@@ -1031,6 +1040,8 @@ message ReportBuildRequest {
   uint64 bwob_bytes_skipped = 12;
   uint32 peak_cores = 13;
   repeated CrateSpanProto spans = 14;
+  map<string, uint32> offload_category_counts = 15;
+  map<string, uint32> fallback_reason_counts = 16;
 }
 
 message ReportBuildResponse {
@@ -1053,6 +1064,8 @@ message BuildSummaryProto {
   uint32 total_crates = 13;
   uint64 bwob_bytes_skipped = 14;
   uint32 peak_cores = 15;
+  map<string, uint32> offload_category_counts = 16;
+  map<string, uint32> fallback_reason_counts = 17;
 }
 
 message BuildAggregatesProto {

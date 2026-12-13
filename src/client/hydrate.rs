@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -8,14 +8,16 @@ use std::process::Stdio;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
+use tempfile::NamedTempFile;
 use tokio::net::UnixStream;
 use walkdir::WalkDir;
 
 use crate::client::cache::{DepFileInfo, inspect_dep_file_uncached};
 use crate::client::cargo_cmd::{is_rustdoc_wrapper_path, resolve_cargo_bwob_target_dir};
 use crate::client::classify::{expand_response_files, lexical_normalize};
-use crate::client::dag::{ArtifactKind, DagStore, RmetaPair};
+use crate::client::dag::{ArtifactKind, DagStore, DepEntry, RlibPair, RmetaPair, ShadowTaintRecord};
 use crate::client::daemon::{DaemonClient, HydrateOutcome, HydrateTarget};
+use crate::client::shadow::ShadowFileLock;
 use crate::config::Config;
 use crate::stub::{StubArtifactKind, StubMetadata, read_stub_file};
 
@@ -404,6 +406,175 @@ pub enum LocalHydrationResult {
     MissingStubs {
         missing: Vec<(String, PathBuf)>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ShadowTaintRebuildOutcome {
+    Completed {
+        hydrated_count: usize,
+        hydrated_bytes: u64,
+        rebuilt_count: usize,
+    },
+    MissingStubs {
+        missing: Vec<(String, PathBuf)>,
+    },
+}
+
+fn strip_json_and_error_format_flags(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            out.extend(args[i..].iter().cloned());
+            break;
+        }
+        if arg == "--json" || arg == "--error-format" {
+            if i + 1 < args.len() && args[i + 1] != "--" {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if arg.starts_with("--json=") || arg.starts_with("--error-format=") {
+            i += 1;
+            continue;
+        }
+        if is_two_arg_local_flag(arg)
+            || matches!(
+                arg.as_str(),
+                "--extern" | "-L" | "--crate-type" | "--emit" | "-C" | "--codegen"
+            )
+        {
+            out.push(arg.clone());
+            if i + 1 < args.len() {
+                out.push(args[i + 1].clone());
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        out.push(arg.clone());
+        i += 1;
+    }
+    out
+}
+
+fn is_stub_shadow_tainted(dag_store: &DagStore, stub_digest: &str, path: &Path) -> bool {
+    if dag_store.is_shadow_tainted(stub_digest) {
+        return true;
+    }
+    match ArtifactKind::from_path(path) {
+        ArtifactKind::Rlib => dag_store
+            .load_rmeta_pair(stub_digest)
+            .ok()
+            .flatten()
+            .is_some_and(|pair| dag_store.is_shadow_tainted(&pair.digest)),
+        ArtifactKind::Rmeta => dag_store
+            .load_rlib_pair(stub_digest)
+            .ok()
+            .flatten()
+            .is_some_and(|pair| dag_store.is_shadow_tainted(&pair.digest)),
+        _ => false,
+    }
+}
+
+fn tainted_digest_for_info(
+    dag_store: &DagStore,
+    info: &DepFileInfo,
+    path: &Path,
+) -> Option<String> {
+    let kind = ArtifactKind::from_path(path);
+    if !matches!(kind, ArtifactKind::Rlib | ArtifactKind::Rmeta) {
+        return None;
+    }
+    if dag_store.is_shadow_tainted(&info.digest) {
+        return Some(info.digest.clone());
+    }
+    match kind {
+        ArtifactKind::Rlib => dag_store
+            .load_rmeta_pair(&info.digest)
+            .ok()
+            .flatten()
+            .filter(|pair| dag_store.is_shadow_tainted(&pair.digest))
+            .map(|pair| pair.digest),
+        ArtifactKind::Rmeta => dag_store
+            .load_rlib_pair(&info.digest)
+            .ok()
+            .flatten()
+            .filter(|pair| dag_store.is_shadow_tainted(&pair.digest))
+            .map(|pair| pair.digest),
+        _ => None,
+    }
+}
+
+fn update_extra_filename(val: &str, extra_filename: &mut Option<String>) {
+    if let Some((raw_key, rhs)) = val.split_once('=')
+        && raw_key.replace('_', "-") == "extra-filename"
+    {
+        *extra_filename = Some(rhs.to_string());
+    }
+}
+
+fn canonical_crate_stem(record: &ShadowTaintRecord, path: &Path) -> String {
+    let mut extra_filename: Option<String> = None;
+    let mut i = 0;
+    while i < record.raw_args.len() {
+        let arg = &record.raw_args[i];
+        if arg == "--" {
+            break;
+        }
+        if arg == "-C" || arg == "--codegen" {
+            let Some(val) = record.raw_args.get(i + 1) else {
+                break;
+            };
+            update_extra_filename(val, &mut extra_filename);
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--codegen=") {
+            update_extra_filename(val, &mut extra_filename);
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("-C") {
+            if !val.is_empty() {
+                update_extra_filename(val, &mut extra_filename);
+            }
+            i += 1;
+            continue;
+        }
+        if is_two_arg_local_flag(arg)
+            || matches!(arg.as_str(), "--extern" | "-L" | "--crate-type" | "--emit")
+        {
+            i += if i + 1 < record.raw_args.len() { 2 } else { 1 };
+        } else {
+            i += 1;
+        }
+    }
+    if record.crate_name != "unknown" && !record.crate_name.is_empty() {
+        format!(
+            "lib{}{}",
+            record.crate_name.replace('-', "_"),
+            extra_filename.unwrap_or_default()
+        )
+    } else {
+        path.file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("unknown")
+            .to_string()
+    }
+}
+
+pub(crate) fn shadow_taint_lock_key(record: &ShadowTaintRecord, path_fallback: &Path) -> String {
+    let key = format!(
+        "{}/{}",
+        lexical_normalize(&record.emit_root).display(),
+        canonical_crate_stem(record, path_fallback)
+    );
+    blake3::hash(key.as_bytes()).to_hex().to_string()
 }
 
 fn exit_code_from_status(status: std::process::ExitStatus) -> i32 {
@@ -1260,6 +1431,868 @@ async fn hydrate_targets_with_daemon_or_direct(
     }
 }
 
+struct TaintedArtifact {
+    path: PathBuf,
+    info: DepFileInfo,
+    tainted_digest: String,
+}
+
+struct TaintedCrateNode {
+    emit_root: PathBuf,
+    canonical_digest: String,
+    canonical_is_rlib: bool,
+    record: ShadowTaintRecord,
+    tainted_paths: Vec<PathBuf>,
+    alias_paths: Vec<(PathBuf, ArtifactKind)>,
+    tainted_dep_keys: Vec<String>,
+    walked_raw_args: bool,
+}
+
+fn atomic_copy_preserving_mtime(src: &Path, dest: &Path) -> anyhow::Result<()> {
+    let orig_mtime = std::fs::metadata(dest).ok().and_then(|m| m.modified().ok());
+    let dest_parent = dest
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("alias path {} has no parent", dest.display()))?;
+    std::fs::create_dir_all(dest_parent)?;
+    let mut src_file = std::fs::File::open(src)?;
+    let mut tmp = NamedTempFile::new_in(dest_parent)?;
+    std::io::copy(&mut src_file, &mut tmp)?;
+    tmp.as_file_mut().flush()?;
+    #[cfg(unix)]
+    tmp.as_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o644))?;
+    if let Some(mt) = orig_mtime {
+        tmp.as_file()
+            .set_times(std::fs::FileTimes::new().set_modified(mt))?;
+    }
+    tmp.persist(dest).map_err(|e| e.error)?;
+    Ok(())
+}
+
+fn enqueue_dag_digest_or_pair(
+    dag_store: &DagStore,
+    digest: &str,
+    rmeta_pair: Option<&RmetaPair>,
+    rlib_pair: Option<&RlibPair>,
+    visited_digests: &mut HashSet<String>,
+    frontier: &mut Vec<String>,
+) -> bool {
+    if dag_store.load(digest).ok().flatten().is_some() {
+        if visited_digests.insert(digest.to_string()) {
+            frontier.push(digest.to_string());
+        }
+        return true;
+    }
+    if let Some(pair) = rmeta_pair
+        && dag_store.load(&pair.digest).ok().flatten().is_some()
+    {
+        if visited_digests.insert(pair.digest.clone()) {
+            frontier.push(pair.digest.clone());
+        }
+        return true;
+    }
+    if let Some(pair) = rlib_pair
+        && dag_store.load(&pair.digest).ok().flatten().is_some()
+    {
+        if visited_digests.insert(pair.digest.clone()) {
+            frontier.push(pair.digest.clone());
+        }
+        return true;
+    }
+    false
+}
+
+struct DiscoveredTainted {
+    exact: Vec<TaintedArtifact>,
+    scanned: Vec<TaintedArtifact>,
+}
+
+async fn discover_tainted_deps_for_parsed(
+    parsed: &ParsedLocalInputs,
+    dag_store: &DagStore,
+    daemon: Option<&DaemonClient>,
+    info_memo: &mut HashMap<PathBuf, Option<DepFileInfo>>,
+) -> DiscoveredTainted {
+    let mut effective_search_dirs = Vec::new();
+    for dir in &parsed.search_dirs {
+        push_unique_dir(&mut effective_search_dirs, dir.clone());
+    }
+    for ext in &parsed.direct_externs {
+        if let Some(parent) = ext.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            push_unique_dir(&mut effective_search_dirs, parent.to_path_buf());
+        }
+    }
+
+    let mut closure_complete = !parsed.has_untracked_externs;
+    let mut exact: Vec<TaintedArtifact> = Vec::new();
+    let mut scanned: Vec<TaintedArtifact> = Vec::new();
+    let mut seen_tainted_paths: HashSet<PathBuf> = HashSet::new();
+    let mut visited_digests: HashSet<String> = HashSet::new();
+    let mut frontier: Vec<String> = Vec::new();
+
+    let mut record_if_tainted = |path: &Path, info: &DepFileInfo, is_scanned: bool| {
+        if let Some(tainted_digest) = tainted_digest_for_info(dag_store, info, path) {
+            let norm = lexical_normalize(path);
+            if seen_tainted_paths.insert(norm.clone()) {
+                let target = if is_scanned { &mut scanned } else { &mut exact };
+                target.push(TaintedArtifact {
+                    path: norm,
+                    info: info.clone(),
+                    tainted_digest,
+                });
+            }
+        }
+    };
+
+    batch_inspect_dep_paths(info_memo, &parsed.direct_externs, daemon).await;
+
+    let mut direct_companion_candidates: Vec<Option<(String, PathBuf)>> =
+        vec![None; parsed.direct_externs.len()];
+    let mut companion_batch = Vec::new();
+    let mut seen_comp = HashSet::new();
+    for (idx, ext_path) in parsed.direct_externs.iter().enumerate() {
+        let kind = ArtifactKind::from_path(ext_path);
+        if !matches!(kind, ArtifactKind::Rlib | ArtifactKind::Rmeta) {
+            continue;
+        }
+        let Some(parent) = ext_path.parent() else {
+            continue;
+        };
+        let Some(Some(orig_info)) = info_memo.get(ext_path) else {
+            continue;
+        };
+        let pair_opt: Option<(String, String)> = match kind {
+            ArtifactKind::Rlib => dag_store
+                .load_rmeta_pair(&orig_info.digest)
+                .ok()
+                .flatten()
+                .map(|p| (p.filename, p.digest)),
+            ArtifactKind::Rmeta => dag_store
+                .load_rlib_pair(&orig_info.digest)
+                .ok()
+                .flatten()
+                .map(|p| (p.filename, p.digest)),
+            _ => None,
+        };
+        if let Some((pair_filename, pair_digest)) = pair_opt {
+            let companion_path = parent.join(&pair_filename);
+            if !info_memo.contains_key(&companion_path) && seen_comp.insert(companion_path.clone())
+            {
+                companion_batch.push(companion_path.clone());
+            }
+            direct_companion_candidates[idx] = Some((pair_digest, companion_path));
+        }
+    }
+    batch_inspect_dep_paths(info_memo, &companion_batch, daemon).await;
+
+    for (idx, ext_path) in parsed.direct_externs.iter().enumerate() {
+        let Some(Some(orig_info)) = info_memo.get(ext_path).cloned() else {
+            closure_complete = false;
+            continue;
+        };
+        record_if_tainted(ext_path, &orig_info, false);
+
+        if let Some((pair_digest, companion_path)) = direct_companion_candidates[idx].take()
+            && let Some(Some(companion_info)) = info_memo.get(&companion_path)
+        {
+            record_if_tainted(&companion_path, companion_info, false);
+            if companion_info.digest != pair_digest {
+                closure_complete = false;
+            }
+        }
+
+        if !ArtifactKind::from_path(ext_path).is_host_dylib() {
+            let rmeta_pair = dag_store.load_rmeta_pair(&orig_info.digest).ok().flatten();
+            let rlib_pair = dag_store.load_rlib_pair(&orig_info.digest).ok().flatten();
+            if !enqueue_dag_digest_or_pair(
+                dag_store,
+                &orig_info.digest,
+                rmeta_pair.as_ref(),
+                rlib_pair.as_ref(),
+                &mut visited_digests,
+                &mut frontier,
+            ) {
+                closure_complete = false;
+            }
+        }
+    }
+
+    let mut scanned_fallback_done = false;
+    loop {
+        while !frontier.is_empty() {
+            struct LevelEntry {
+                entry: DepEntry,
+                rmeta_pair: Option<RmetaPair>,
+                rlib_pair: Option<RlibPair>,
+            }
+            let mut level_entries = Vec::new();
+            let mut first_batch = Vec::new();
+            let mut seen_first = HashSet::new();
+
+            for digest in frontier {
+                let Ok(Some(entries)) = dag_store.load(&digest) else {
+                    closure_complete = false;
+                    continue;
+                };
+                for entry in entries {
+                    if !is_valid_dep_filename(&entry.filename) {
+                        closure_complete = false;
+                        continue;
+                    }
+                    if entry.artifact_kind.is_host_dylib() {
+                        continue;
+                    }
+                    let rmeta_pair = if entry.artifact_kind == ArtifactKind::Rlib {
+                        dag_store.load_rmeta_pair(&entry.digest).ok().flatten()
+                    } else {
+                        None
+                    };
+                    let rlib_pair = if entry.artifact_kind == ArtifactKind::Rmeta {
+                        dag_store.load_rlib_pair(&entry.digest).ok().flatten()
+                    } else {
+                        None
+                    };
+
+                    for dir in &effective_search_dirs {
+                        for candidate_name in std::iter::once(entry.filename.as_str())
+                            .chain(rmeta_pair.as_ref().map(|p| p.filename.as_str()))
+                            .chain(rlib_pair.as_ref().map(|p| p.filename.as_str()))
+                        {
+                            let candidate = dir.join(candidate_name);
+                            if !info_memo.contains_key(&candidate)
+                                && candidate.is_file()
+                                && seen_first.insert(candidate.clone())
+                            {
+                                first_batch.push(candidate);
+                            }
+                        }
+                    }
+                    level_entries.push(LevelEntry {
+                        entry,
+                        rmeta_pair,
+                        rlib_pair,
+                    });
+                }
+            }
+
+            batch_inspect_dep_paths(info_memo, &first_batch, daemon).await;
+
+            let mut next_frontier = Vec::new();
+            for item in level_entries {
+                let mut matched_any = false;
+                if let Some((matched_path, info)) = find_matching_dep_in_dirs(
+                    info_memo,
+                    &effective_search_dirs,
+                    &item.entry.filename,
+                    &item.entry.digest,
+                ) {
+                    matched_any = true;
+                    record_if_tainted(&matched_path, info, scanned_fallback_done);
+                }
+                for (pair_filename, pair_digest) in item
+                    .rmeta_pair
+                    .as_ref()
+                    .map(|p| (p.filename.as_str(), p.digest.as_str()))
+                    .into_iter()
+                    .chain(
+                        item.rlib_pair
+                            .as_ref()
+                            .map(|p| (p.filename.as_str(), p.digest.as_str())),
+                    )
+                {
+                    if let Some((pair_path, pair_info)) = find_matching_dep_in_dirs(
+                        info_memo,
+                        &effective_search_dirs,
+                        pair_filename,
+                        pair_digest,
+                    ) {
+                        matched_any = true;
+                        record_if_tainted(&pair_path, pair_info, scanned_fallback_done);
+                    } else {
+                        for dir in &effective_search_dirs {
+                            let candidate = dir.join(pair_filename);
+                            if let Some(Some(info)) = info_memo.get(&candidate) {
+                                record_if_tainted(&candidate, info, scanned_fallback_done);
+                                closure_complete = false;
+                            }
+                        }
+                    }
+                }
+
+                if !matched_any {
+                    closure_complete = false;
+                    continue;
+                }
+
+                if !enqueue_dag_digest_or_pair(
+                    dag_store,
+                    &item.entry.digest,
+                    item.rmeta_pair.as_ref(),
+                    item.rlib_pair.as_ref(),
+                    &mut visited_digests,
+                    &mut next_frontier,
+                ) {
+                    closure_complete = false;
+                }
+            }
+            frontier = next_frontier;
+        }
+
+        if !closure_complete && !scanned_fallback_done {
+            scanned_fallback_done = true;
+            let dirs_owned = effective_search_dirs.clone();
+            let candidate_paths = tokio::task::spawn_blocking(move || {
+                let mut found = Vec::new();
+                for dir in dirs_owned {
+                    let Ok(read_dir) = std::fs::read_dir(&dir) else {
+                        continue;
+                    };
+                    let mut paths: Vec<PathBuf> = read_dir
+                        .filter_map(Result::ok)
+                        .map(|entry| entry.path())
+                        .collect();
+                    paths.sort();
+                    for p in paths {
+                        if p.is_file()
+                            && matches!(
+                                ArtifactKind::from_path(&p),
+                                ArtifactKind::Rlib | ArtifactKind::Rmeta
+                            )
+                        {
+                            found.push(p);
+                        }
+                    }
+                }
+                found
+            })
+            .await
+            .unwrap_or_default();
+
+            batch_inspect_dep_paths(info_memo, &candidate_paths, daemon).await;
+            for p in candidate_paths {
+                if let Some(Some(info)) = info_memo.get(&p).cloned()
+                    && tainted_digest_for_info(dag_store, &info, &p).is_some()
+                {
+                    record_if_tainted(&p, &info, scanned_fallback_done);
+                    let rmeta_pair = dag_store.load_rmeta_pair(&info.digest).ok().flatten();
+                    let rlib_pair = dag_store.load_rlib_pair(&info.digest).ok().flatten();
+                    enqueue_dag_digest_or_pair(
+                        dag_store,
+                        &info.digest,
+                        rmeta_pair.as_ref(),
+                        rlib_pair.as_ref(),
+                        &mut visited_digests,
+                        &mut frontier,
+                    );
+                }
+            }
+            if !frontier.is_empty() {
+                continue;
+            }
+        }
+        break;
+    }
+
+    DiscoveredTainted { exact, scanned }
+}
+
+async fn upsert_tainted_artifact(
+    nodes: &mut BTreeMap<String, TaintedCrateNode>,
+    tainted_path_set: &mut HashSet<PathBuf>,
+    artifact: TaintedArtifact,
+    dag_store: &DagStore,
+    daemon: Option<&DaemonClient>,
+    info_memo: &mut HashMap<PathBuf, Option<DepFileInfo>>,
+) -> anyhow::Result<String> {
+    let TaintedArtifact {
+        path,
+        info,
+        tainted_digest,
+    } = artifact;
+    let Some(record) = dag_store.load_shadow_taint(&tainted_digest)? else {
+        anyhow::bail!(
+            "shadow-tainted artifact {} ({}) is missing its rebuild recipe; run cargo clean",
+            path.display(),
+            tainted_digest
+        );
+    };
+    let emit_root = lexical_normalize(&record.emit_root);
+    let crate_stem = canonical_crate_stem(&record, &path);
+    let node_key = format!("{}/{}", emit_root.display(), crate_stem);
+    let artifact_kind = ArtifactKind::from_path(&path);
+
+    let node = nodes.entry(node_key.clone()).or_insert_with(|| TaintedCrateNode {
+        emit_root: emit_root.clone(),
+        canonical_digest: tainted_digest.clone(),
+        canonical_is_rlib: artifact_kind == ArtifactKind::Rlib,
+        record: record.clone(),
+        tainted_paths: Vec::new(),
+        alias_paths: Vec::new(),
+        tainted_dep_keys: Vec::new(),
+        walked_raw_args: false,
+    });
+    if artifact_kind == ArtifactKind::Rlib && !node.canonical_is_rlib {
+        node.record = record;
+        node.canonical_digest = tainted_digest;
+        node.canonical_is_rlib = true;
+        node.walked_raw_args = false;
+    }
+
+    let norm_path = lexical_normalize(&path);
+    tainted_path_set.insert(norm_path.clone());
+    if norm_path.parent() == Some(emit_root.as_path()) {
+        if !node.tainted_paths.contains(&norm_path) {
+            node.tainted_paths.push(norm_path);
+        }
+    } else if !node.alias_paths.iter().any(|(p, _)| p == &norm_path) {
+        node.alias_paths.push((norm_path, artifact_kind));
+    }
+
+    let rlib_sibling = lexical_normalize(&emit_root.join(format!("{crate_stem}.rlib")));
+    let rmeta_sibling = lexical_normalize(&emit_root.join(format!("{crate_stem}.rmeta")));
+    let mut sibling_candidates = Vec::new();
+    if rlib_sibling.is_file() {
+        sibling_candidates.push(rlib_sibling.clone());
+    }
+    if rmeta_sibling.is_file() {
+        sibling_candidates.push(rmeta_sibling);
+    }
+    if let Ok(Some(pair)) = dag_store.load_rlib_pair(&info.digest) {
+        sibling_candidates.push(lexical_normalize(&emit_root.join(&pair.filename)));
+    }
+    if let Ok(Some(pair)) = dag_store.load_rmeta_pair(&info.digest) {
+        sibling_candidates.push(lexical_normalize(&emit_root.join(&pair.filename)));
+    }
+    for sib in sibling_candidates {
+        tainted_path_set.insert(sib.clone());
+        if !node.tainted_paths.contains(&sib) {
+            node.tainted_paths.push(sib);
+        }
+    }
+
+    if !node.canonical_is_rlib && rlib_sibling.is_file() {
+        batch_inspect_dep_paths(info_memo, std::slice::from_ref(&rlib_sibling), daemon).await;
+        if let Some(Some(rlib_info)) = info_memo.get(&rlib_sibling).cloned()
+            && let Some(rlib_td) = tainted_digest_for_info(dag_store, &rlib_info, &rlib_sibling)
+            && let Some(rlib_record) = dag_store.load_shadow_taint(&rlib_td)?
+        {
+            node.record = rlib_record;
+            node.canonical_digest = rlib_td;
+            node.canonical_is_rlib = true;
+            node.walked_raw_args = false;
+        }
+    }
+
+    Ok(node_key)
+}
+
+fn topological_sort_tainted_nodes(
+    nodes: &BTreeMap<String, TaintedCrateNode>,
+) -> anyhow::Result<Vec<String>> {
+    let mut in_degree: HashMap<String, usize> = HashMap::with_capacity(nodes.len());
+    let mut dependents: HashMap<String, Vec<String>> = HashMap::with_capacity(nodes.len());
+    let mut ready: BTreeSet<String> = BTreeSet::new();
+
+    for (key, node) in nodes {
+        in_degree.insert(key.clone(), node.tainted_dep_keys.len());
+        if node.tainted_dep_keys.is_empty() {
+            ready.insert(key.clone());
+        }
+        for dep in &node.tainted_dep_keys {
+            dependents.entry(dep.clone()).or_default().push(key.clone());
+        }
+    }
+
+    let mut order = Vec::with_capacity(nodes.len());
+    while let Some(key) = ready.pop_first() {
+        order.push(key.clone());
+        if let Some(users) = dependents.get(&key) {
+            for user in users {
+                if let Some(deg) = in_degree.get_mut(user) {
+                    *deg -= 1;
+                    if *deg == 0 {
+                        ready.insert(user.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    if order.len() != nodes.len() {
+        let remaining: Vec<String> = in_degree
+            .into_iter()
+            .filter_map(|(k, d)| (d > 0).then_some(k))
+            .collect();
+        anyhow::bail!(
+            "cycle detected in shadow-tainted crate dependency graph: {}",
+            remaining.join(", ")
+        );
+    }
+
+    Ok(order)
+}
+
+async fn rebuild_shadow_tainted_closure_for_parsed(
+    config: &Config,
+    parsed: &ParsedLocalInputs,
+    dag_store: &DagStore,
+    daemon: Option<&DaemonClient>,
+) -> anyhow::Result<ShadowTaintRebuildOutcome> {
+    let mut info_memo: HashMap<PathBuf, Option<DepFileInfo>> = HashMap::new();
+    let initial_tainted =
+        discover_tainted_deps_for_parsed(parsed, dag_store, daemon, &mut info_memo).await;
+    if initial_tainted.exact.is_empty() && initial_tainted.scanned.is_empty() {
+        return Ok(ShadowTaintRebuildOutcome::Completed {
+            hydrated_count: 0,
+            hydrated_bytes: 0,
+            rebuilt_count: 0,
+        });
+    }
+
+    let mut nodes: BTreeMap<String, TaintedCrateNode> = BTreeMap::new();
+    let mut tainted_path_set: HashSet<PathBuf> = HashSet::new();
+    for artifact in initial_tainted
+        .exact
+        .into_iter()
+        .chain(initial_tainted.scanned)
+    {
+        upsert_tainted_artifact(
+            &mut nodes,
+            &mut tainted_path_set,
+            artifact,
+            dag_store,
+            daemon,
+            &mut info_memo,
+        )
+        .await?;
+    }
+
+    while let Some(pending_key) = nodes
+        .iter()
+        .find(|(_, n)| !n.walked_raw_args)
+        .map(|(k, _)| k.clone())
+    {
+        let (raw_args, cwd) = {
+            let node = nodes.get_mut(&pending_key).expect("pending key exists");
+            node.walked_raw_args = true;
+            (node.record.raw_args.clone(), node.record.cwd.clone())
+        };
+        let dep_parsed = parse_local_invocation_inputs(LocalInvocationKind::Rustc, &raw_args, &cwd);
+        let upstream_tainted =
+            discover_tainted_deps_for_parsed(&dep_parsed, dag_store, daemon, &mut info_memo).await;
+        for artifact in upstream_tainted.exact {
+            let dep_key = upsert_tainted_artifact(
+                &mut nodes,
+                &mut tainted_path_set,
+                artifact,
+                dag_store,
+                daemon,
+                &mut info_memo,
+            )
+            .await?;
+            if dep_key != pending_key
+                && let Some(node) = nodes.get_mut(&pending_key)
+                && !node.tainted_dep_keys.contains(&dep_key)
+            {
+                node.tainted_dep_keys.push(dep_key);
+            }
+        }
+        for artifact in upstream_tainted.scanned {
+            upsert_tainted_artifact(
+                &mut nodes,
+                &mut tainted_path_set,
+                artifact,
+                dag_store,
+                daemon,
+                &mut info_memo,
+            )
+            .await?;
+        }
+    }
+
+    let topo_order = topological_sort_tainted_nodes(&nodes)?;
+
+    // Step C: Hydrate ONLY non-tainted stubs required by tainted crates' raw_args.
+    let mut non_tainted_targets: Vec<HydrateTarget> = Vec::new();
+    let mut seen_target_paths: HashSet<PathBuf> = HashSet::new();
+    for key in &topo_order {
+        let node = &nodes[key];
+        let dep_parsed = parse_local_invocation_inputs(
+            LocalInvocationKind::Rustc,
+            &node.record.raw_args,
+            &node.record.cwd,
+        );
+        let plan = plan_local_hydration(&dep_parsed, dag_store, daemon).await;
+        for target in plan.targets {
+            let norm = lexical_normalize(&target.path);
+            if !tainted_path_set.contains(&norm)
+                && !is_stub_shadow_tainted(dag_store, &target.stub.digest, &target.path)
+                && seen_target_paths.insert(norm)
+            {
+                non_tainted_targets.push(target);
+            }
+        }
+    }
+    let (step_c_hydrated_count, step_c_hydrated_bytes) =
+        match hydrate_targets_with_daemon_or_direct(config, &non_tainted_targets, daemon).await? {
+            LocalHydrationResult::Hydrated {
+                hydrated_count,
+                hydrated_bytes,
+            } => (hydrated_count, hydrated_bytes),
+            LocalHydrationResult::MissingStubs { missing } => {
+                return Ok(ShadowTaintRebuildOutcome::MissingStubs { missing });
+            }
+        };
+
+    // Step D: Locked bottom-up local rustc rebuild with 0o644 + mtime preservation.
+    let permit = match daemon {
+        Some(dc) => dc.acquire_local_permit().await.ok(),
+        None => None,
+    };
+    let mut any_signal_killed = false;
+    let rebuild_res: anyhow::Result<usize> = async {
+        let mut rebuilt_count = 0usize;
+        for key in &topo_order {
+            let node = &nodes[key];
+            let path_fallback = node
+                .tainted_paths
+                .first()
+                .map(PathBuf::as_path)
+                .or_else(|| node.alias_paths.first().map(|(p, _)| p.as_path()))
+                .unwrap_or_else(|| Path::new(""));
+            let lock_key = shadow_taint_lock_key(&node.record, path_fallback);
+            let lock_path = dag_store.shadow_taint_lock_path(&lock_key)?;
+            let _lock = tokio::task::spawn_blocking(move || ShadowFileLock::acquire(&lock_path))
+                .await
+                .map_err(|e| anyhow::anyhow!("shadow taint lock task panicked: {e}"))??;
+
+            let mut any_existing_in_emit_root = false;
+            let mut any_tainted_in_emit_root = false;
+            let mut old_digests: HashMap<PathBuf, String> = HashMap::new();
+            for p in &node.tainted_paths {
+                if let Ok(info) = inspect_dep_file_uncached(p) {
+                    any_existing_in_emit_root = true;
+                    if tainted_digest_for_info(dag_store, &info, p).is_some() {
+                        any_tainted_in_emit_root = true;
+                    }
+                    old_digests.insert(p.clone(), info.digest);
+                }
+            }
+            if any_existing_in_emit_root && !any_tainted_in_emit_root {
+                for (alias_path, alias_kind) in &node.alias_paths {
+                    if let Ok(alias_info) = inspect_dep_file_uncached(alias_path)
+                        && tainted_digest_for_info(dag_store, &alias_info, alias_path).is_some()
+                        && let Some(clean_src) = node.tainted_paths.iter().find(|p| {
+                            ArtifactKind::from_path(p) == *alias_kind && p.is_file()
+                        })
+                    {
+                        atomic_copy_preserving_mtime(clean_src, alias_path)?;
+                    }
+                }
+                drop(_lock);
+                continue;
+            }
+
+            std::fs::create_dir_all(&node.emit_root)?;
+            let staging_dir = tempfile::TempDir::new_in(&node.emit_root)?;
+            let rewritten = crate::client::wrap::rewrite_args_for_staging_out_dir(
+                &node.record.raw_args,
+                &node.record.cwd,
+                staging_dir.path(),
+            )
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "cannot rewrite --out-dir for shadow-tainted crate {}",
+                    node.record.crate_name
+                )
+            })?;
+            let staged_args = strip_json_and_error_format_flags(&rewritten);
+
+            let env_map: HashMap<String, String> =
+                node.record.client_env.iter().cloned().collect();
+            let program = crate::client::wrap::resolve_local_program(
+                &node.record.rustc_path,
+                &node.record.cwd,
+                &env_map,
+                false,
+            );
+            let mut cmd = tokio::process::Command::new(&program);
+            cmd.args(&staged_args)
+                .current_dir(&node.record.cwd)
+                .env_clear()
+                .envs(&env_map)
+                .env_remove("SHARDC_AUTH_TOKEN")
+                .env_remove("RUSTC_WRAPPER")
+                .env_remove("RUSTC_WORKSPACE_WRAPPER")
+                .env_remove("MAKEFLAGS")
+                .env_remove("CARGO_MAKEFLAGS")
+                .env_remove("MFLAGS")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            if let Some(ref p) = permit {
+                cmd.env(
+                    "CARGO_MAKEFLAGS",
+                    format!("--jobserver-auth=fifo:{}", p.fifo_path().display()),
+                );
+            }
+
+            let output = cmd.output().await.with_context(|| {
+                format!(
+                    "failed to spawn local rustc {} for shadow-tainted crate {}",
+                    program.display(),
+                    node.record.crate_name
+                )
+            })?;
+            #[cfg(unix)]
+            if output.status.signal().is_some() {
+                any_signal_killed = true;
+            }
+            if !output.status.success() {
+                let stderr_str = String::from_utf8_lossy(&output.stderr);
+                let snippet: String = stderr_str.trim().chars().take(1024).collect();
+                anyhow::bail!(
+                    "local rebuild of shadow-tainted crate {} failed (status {}): {}",
+                    node.record.crate_name,
+                    output.status,
+                    snippet
+                );
+            }
+
+            let mut staged_files: Vec<(String, PathBuf)> = Vec::new();
+            for entry in std::fs::read_dir(staging_dir.path())? {
+                let entry = entry?;
+                if !entry.file_type()?.is_file() {
+                    continue;
+                }
+                let staged_path = entry.path();
+                if !matches!(
+                    ArtifactKind::from_path(&staged_path),
+                    ArtifactKind::Rlib | ArtifactKind::Rmeta
+                ) {
+                    continue;
+                }
+                if let Some(fname) = entry.file_name().to_str() {
+                    staged_files.push((fname.to_string(), staged_path));
+                }
+            }
+            staged_files.sort_by(|a, b| a.0.cmp(&b.0));
+            anyhow::ensure!(
+                !staged_files.is_empty(),
+                "local rebuild of shadow-tainted crate {} produced zero .rlib/.rmeta outputs",
+                node.record.crate_name
+            );
+
+            let mut emitted: Vec<(String, PathBuf, String, ArtifactKind)> =
+                Vec::with_capacity(staged_files.len());
+            for (fname, staged_path) in staged_files {
+                let dest = lexical_normalize(&node.emit_root.join(&fname));
+                let artifact_kind = ArtifactKind::from_path(&dest);
+                let orig_mtime = std::fs::metadata(&dest).ok().and_then(|m| m.modified().ok());
+                let new_digest = DagStore::hash_file(&staged_path)?;
+                #[cfg(unix)]
+                std::fs::set_permissions(&staged_path, std::fs::Permissions::from_mode(0o644))?;
+                if let Some(mt) = orig_mtime {
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&staged_path)?
+                        .set_times(std::fs::FileTimes::new().set_modified(mt))?;
+                }
+                std::fs::rename(&staged_path, &dest)?;
+                for (alias_path, alias_kind) in &node.alias_paths {
+                    if *alias_kind == artifact_kind {
+                        atomic_copy_preserving_mtime(&dest, alias_path)?;
+                    }
+                }
+                emitted.push((fname, dest, new_digest, artifact_kind));
+            }
+
+            let dep_parsed = parse_local_invocation_inputs(
+                LocalInvocationKind::Rustc,
+                &node.record.raw_args,
+                &node.record.cwd,
+            );
+            let mut updated_dep_entries: Vec<DepEntry> = Vec::new();
+            let mut seen_entries: HashSet<(String, String)> = HashSet::new();
+            let mut filename_to_digest: HashMap<String, String> = HashMap::new();
+            for ext_path in &dep_parsed.direct_externs {
+                let Some(filename) = ext_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(ToOwned::to_owned)
+                else {
+                    continue;
+                };
+                let Ok(ext_info) = inspect_dep_file_uncached(ext_path) else {
+                    continue;
+                };
+                let ext_kind = ArtifactKind::from_path(ext_path);
+                if seen_entries.insert((filename.clone(), ext_info.digest.clone())) {
+                    filename_to_digest.insert(filename.clone(), ext_info.digest.clone());
+                    updated_dep_entries.push(DepEntry {
+                        filename,
+                        digest: ext_info.digest,
+                        artifact_kind: ext_kind,
+                    });
+                }
+            }
+
+            for (_fname, dest, new_digest, _artifact_kind) in &emitted {
+                let old_digest = old_digests
+                    .get(dest)
+                    .map(String::as_str)
+                    .unwrap_or(&node.canonical_digest);
+                dag_store.record(new_digest, &updated_dep_entries)?;
+                if let Ok(Some(libs)) = dag_store.load_native_libs(old_digest) {
+                    let _ = dag_store.record_native_libs(new_digest, &libs);
+                }
+                if let Ok(Some(mut recipe)) = dag_store.load_build_recipe(old_digest) {
+                    for ext in &mut recipe.direct_externs {
+                        if let Some(d) = filename_to_digest.get(&ext.filename) {
+                            ext.digest = d.clone();
+                        }
+                    }
+                    let _ = dag_store.record_build_recipe(new_digest, &recipe);
+                }
+            }
+            if let (
+                Some((rlib_fname, _, rlib_digest, _)),
+                Some((rmeta_fname, _, rmeta_digest, _)),
+            ) = (
+                emitted.iter().find(|(_, _, _, k)| *k == ArtifactKind::Rlib),
+                emitted.iter().find(|(_, _, _, k)| *k == ArtifactKind::Rmeta),
+            ) {
+                let _ = dag_store.record_bidirectional_pair(
+                    rlib_fname,
+                    rlib_digest,
+                    rmeta_fname,
+                    rmeta_digest,
+                );
+            }
+
+            rebuilt_count += 1;
+            drop(_lock);
+            drop(staging_dir);
+        }
+        Ok(rebuilt_count)
+    }
+    .await;
+
+    if let Some(p) = permit {
+        p.release(any_signal_killed).await;
+    }
+
+    let rebuilt_count = rebuild_res?;
+    Ok(ShadowTaintRebuildOutcome::Completed {
+        hydrated_count: step_c_hydrated_count,
+        hydrated_bytes: step_c_hydrated_bytes,
+        rebuilt_count,
+    })
+}
+
 /// Unconditional pre-local hydration entry point for `rustc`, `clippy-driver`, Milestone 5b,
 /// and `rustdoc`. Plans required stubs; if `plan.targets` is non-empty, downloads & hydrates
 /// atomically via `daemon.hydrate_stubs` (falling back to `hydrate_stubs_direct` if daemon is
@@ -1274,8 +2307,36 @@ pub async fn hydrate_for_local_invocation(
     daemon: Option<&DaemonClient>,
 ) -> anyhow::Result<LocalHydrationResult> {
     let parsed = parse_local_invocation_inputs(kind, args, cwd);
+    let (pre_count, pre_bytes) = match rebuild_shadow_tainted_closure_for_parsed(
+        config,
+        &parsed,
+        dag_store,
+        daemon,
+    )
+    .await?
+    {
+        ShadowTaintRebuildOutcome::MissingStubs { missing } => {
+            return Ok(LocalHydrationResult::MissingStubs { missing });
+        }
+        ShadowTaintRebuildOutcome::Completed {
+            hydrated_count,
+            hydrated_bytes,
+            ..
+        } => (hydrated_count, hydrated_bytes),
+    };
     let plan = plan_local_hydration(&parsed, dag_store, daemon).await;
-    hydrate_targets_with_daemon_or_direct(config, &plan.targets, daemon).await
+    match hydrate_targets_with_daemon_or_direct(config, &plan.targets, daemon).await? {
+        LocalHydrationResult::Hydrated {
+            hydrated_count,
+            hydrated_bytes,
+        } => Ok(LocalHydrationResult::Hydrated {
+            hydrated_count: pre_count + hydrated_count,
+            hydrated_bytes: pre_bytes + hydrated_bytes,
+        }),
+        LocalHydrationResult::MissingStubs { missing } => {
+            Ok(LocalHydrationResult::MissingStubs { missing })
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1625,13 +2686,45 @@ async fn resolve_hydrate_target_root(path: Option<&Path>, cwd: &Path) -> (PathBu
     (lexical_normalize(&cwd.join("target/bwob")), false)
 }
 
-async fn discover_stubs_recursively(mut root: PathBuf) -> Vec<HydrateTarget> {
+fn resolve_walk_root(mut root: PathBuf) -> PathBuf {
+    if std::fs::symlink_metadata(&root).is_ok_and(|m| m.file_type().is_symlink())
+        && root.is_dir()
+    {
+        root = std::fs::canonicalize(&root).unwrap_or(root);
+    }
+    root
+}
+
+async fn collect_rlib_rmeta_recursively(root: PathBuf) -> Vec<PathBuf> {
     tokio::task::spawn_blocking(move || {
-        if std::fs::symlink_metadata(&root).is_ok_and(|m| m.file_type().is_symlink())
-            && root.is_dir()
+        let root = resolve_walk_root(root);
+        let mut paths = Vec::new();
+        for entry in WalkDir::new(&root)
+            .follow_links(false)
+            .into_iter()
+            .filter_map(Result::ok)
         {
-            root = std::fs::canonicalize(&root).unwrap_or(root);
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            if matches!(
+                ArtifactKind::from_path(entry.path()),
+                ArtifactKind::Rlib | ArtifactKind::Rmeta
+            ) {
+                paths.push(lexical_normalize(entry.path()));
+            }
         }
+        paths.sort();
+        paths.dedup();
+        paths
+    })
+    .await
+    .unwrap_or_default()
+}
+
+async fn discover_stubs_recursively(root: PathBuf) -> Vec<HydrateTarget> {
+    tokio::task::spawn_blocking(move || {
+        let root = resolve_walk_root(root);
         let mut targets = Vec::new();
         for entry in WalkDir::new(&root)
             .follow_links(false)
@@ -1711,8 +2804,60 @@ pub async fn run_hydrate(
         return Ok(0);
     }
 
+    let dag_store = DagStore::new(config.client_dag_dir());
+    let daemon = connect_running_daemon(config).await;
+
+    let artifact_paths = collect_rlib_rmeta_recursively(target_root.clone()).await;
+    let mut info_memo = HashMap::new();
+    batch_inspect_dep_paths(&mut info_memo, &artifact_paths, daemon.as_ref()).await;
+
+    let mut tainted_paths = Vec::new();
+    let mut unique_parent_dirs = Vec::new();
+    for path in &artifact_paths {
+        if let Some(Some(info)) = info_memo.get(path)
+            && tainted_digest_for_info(&dag_store, info, path).is_some()
+        {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                push_unique_dir(&mut unique_parent_dirs, lexical_normalize(parent));
+            }
+            tainted_paths.push(path.clone());
+        }
+    }
+
+    let (pre_count, pre_bytes, rebuilt_count) = if !tainted_paths.is_empty() {
+        let synthetic_parsed = ParsedLocalInputs {
+            direct_externs: tainted_paths,
+            search_dirs: unique_parent_dirs,
+            is_linking: true,
+            has_untracked_externs: false,
+        };
+        match rebuild_shadow_tainted_closure_for_parsed(
+            config,
+            &synthetic_parsed,
+            &dag_store,
+            daemon.as_ref(),
+        )
+        .await?
+        {
+            ShadowTaintRebuildOutcome::MissingStubs { missing } => {
+                let cleanup = cleanup_stale_stubs(&missing, &dag_store);
+                eprintln!("{}", format_evicted_stubs_error(&missing, &cleanup));
+                return Ok(1);
+            }
+            ShadowTaintRebuildOutcome::Completed {
+                hydrated_count,
+                hydrated_bytes,
+                rebuilt_count,
+            } => (hydrated_count, hydrated_bytes, rebuilt_count),
+        }
+    } else {
+        (0usize, 0u64, 0usize)
+    };
+
     let targets = discover_stubs_recursively(target_root.clone()).await;
-    if targets.is_empty() {
+    if targets.is_empty() && pre_count == 0 && rebuilt_count == 0 {
         println!(
             "shardc hydrate: 0 stubs found under {}",
             target_root.display()
@@ -1720,20 +2865,27 @@ pub async fn run_hydrate(
         return Ok(0);
     }
 
-    let daemon = connect_running_daemon(config).await;
     match hydrate_targets_with_daemon_or_direct(config, &targets, daemon.as_ref()).await? {
         LocalHydrationResult::Hydrated {
             hydrated_count,
             hydrated_bytes,
         } => {
-            println!(
-                "shardc hydrate: hydrated {hydrated_count} stub(s) ({hydrated_bytes} bytes) under {}",
-                target_root.display()
-            );
+            let total_count = pre_count + hydrated_count;
+            let total_bytes = pre_bytes + hydrated_bytes;
+            if rebuilt_count > 0 {
+                println!(
+                    "shardc hydrate: hydrated {total_count} stub(s) ({total_bytes} bytes), rebuilt {rebuilt_count} shadow-tainted crate(s) under {}",
+                    target_root.display()
+                );
+            } else {
+                println!(
+                    "shardc hydrate: hydrated {total_count} stub(s) ({total_bytes} bytes) under {}",
+                    target_root.display()
+                );
+            }
             Ok(0)
         }
         LocalHydrationResult::MissingStubs { missing } => {
-            let dag_store = DagStore::new(config.client_dag_dir());
             let cleanup = cleanup_stale_stubs(&missing, &dag_store);
             eprintln!("{}", format_evicted_stubs_error(&missing, &cleanup));
             Ok(1)
@@ -2877,5 +4029,1091 @@ mod tests {
             resolve_hydration_log_target_root(None, Some(&uninit_bwob)),
             Some(dir.path().join("other/bwob"))
         );
+    }
+
+    #[test]
+    fn strip_json_and_error_format_flags_removes_cargo_json_flags_before_dashdash() {
+        let input = vec_args(&[
+            "--crate-name",
+            "dep_a",
+            "--json=artifacts",
+            "--json",
+            "diagnostic-short",
+            "--error-format=json",
+            "--error-format",
+            "json",
+            "--extern",
+            "foo=--json",
+            "-C",
+            "extra-filename=-123",
+            "--",
+            "--json",
+            "--error-format=json",
+        ]);
+        let stripped = strip_json_and_error_format_flags(&input);
+        assert_eq!(
+            stripped,
+            vec_args(&[
+                "--crate-name",
+                "dep_a",
+                "--extern",
+                "foo=--json",
+                "-C",
+                "extra-filename=-123",
+                "--",
+                "--json",
+                "--error-format=json",
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn rebuild_shadow_tainted_closure_fast_paths_when_no_tainted_deps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let deps = tmp.path().join("deps");
+        let clean_rlib = deps.join("libclean-111.rlib");
+        let clean_digest = write_real_file(&clean_rlib, b"clean-rlib-bytes");
+        let clean_mtime = UNIX_EPOCH + Duration::from_secs(1_700_000_123);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&clean_rlib)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(clean_mtime))
+            .unwrap();
+
+        let dag_store = DagStore::new(tmp.path().join("dag"));
+        dag_store.record(&clean_digest, &[]).unwrap();
+
+        let config = Config {
+            data_dir: Some(tmp.path().join("data")),
+            client: crate::config::ClientConfig {
+                daemon_socket: Some(tmp.path().join("no-daemon.sock")),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let args = vec_args(&[
+            "--crate-name",
+            "app",
+            "--extern",
+            &format!("clean={}", clean_rlib.display()),
+            "-L",
+            &format!("dependency={}", deps.display()),
+            "src/main.rs",
+        ]);
+        let parsed = parse_local_invocation_inputs(LocalInvocationKind::Rustc, &args, tmp.path());
+        let outcome =
+            rebuild_shadow_tainted_closure_for_parsed(&config, &parsed, &dag_store, None)
+                .await
+                .unwrap();
+        assert_eq!(
+            outcome,
+            ShadowTaintRebuildOutcome::Completed {
+                hydrated_count: 0,
+                hydrated_bytes: 0,
+                rebuilt_count: 0,
+            }
+        );
+        assert_eq!(fs::read(&clean_rlib).unwrap(), b"clean-rlib-bytes");
+        assert_eq!(
+            fs::metadata(&clean_rlib).unwrap().modified().unwrap(),
+            clean_mtime
+        );
+    }
+
+    #[tokio::test]
+    async fn rebuild_shadow_tainted_closure_rebuilds_transitive_chain_bottom_up_and_preserves_mtime()
+    {
+        use crate::client::dag::SHADOW_TAINT_RECORD_VERSION;
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        let deps_dir = tmp.path().join("target/debug/deps");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&deps_dir).unwrap();
+
+        let pm_name = format!(
+            "{}pm{}",
+            std::env::consts::DLL_PREFIX,
+            std::env::consts::DLL_SUFFIX
+        );
+        let pm_path = deps_dir.join(&pm_name);
+
+        let pm_v1_rs = src_dir.join("pm_v1.rs");
+        fs::write(
+            &pm_v1_rs,
+            r#"extern crate proc_macro;
+use proc_macro::TokenStream;
+#[proc_macro]
+pub fn magic_val(_input: TokenStream) -> TokenStream {
+    "41u32".parse().unwrap()
+}
+"#,
+        )
+        .unwrap();
+        let pm_v2_rs = src_dir.join("pm_v2.rs");
+        fs::write(
+            &pm_v2_rs,
+            r#"extern crate proc_macro;
+use proc_macro::TokenStream;
+#[proc_macro]
+pub fn magic_val(_input: TokenStream) -> TokenStream {
+    "42u32".parse().unwrap()
+}
+#[proc_macro]
+pub fn extra_marker_for_svh_diff(_input: TokenStream) -> TokenStream {
+    TokenStream::new()
+}
+"#,
+        )
+        .unwrap();
+
+        let run_rustc = |args: &[String]| -> std::process::Output {
+            std::process::Command::new("rustc")
+                .args(args)
+                .current_dir(tmp.path())
+                .output()
+                .expect("spawn rustc")
+        };
+
+        // Compile pm v1
+        let out = run_rustc(&vec_args(&[
+            "--edition=2021",
+            "--crate-name",
+            "pm",
+            "--crate-type",
+            "proc-macro",
+            "-o",
+            pm_path.to_str().unwrap(),
+            pm_v1_rs.to_str().unwrap(),
+        ]));
+        assert!(
+            out.status.success(),
+            "pm_v1 failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let dep_a_rs = src_dir.join("dep_a.rs");
+        fs::write(
+            &dep_a_rs,
+            r#"pub use pm::magic_val;
+pub fn val_a() -> u32 {
+    pm::magic_val!()
+}
+"#,
+        )
+        .unwrap();
+        let dep_a_args = vec_args(&[
+            "--edition=2021",
+            "--crate-name",
+            "dep_a",
+            "--crate-type",
+            "lib",
+            "--emit=dep-info,metadata,link",
+            "-C",
+            "extra-filename=-111",
+            "--json=artifacts",
+            "--error-format=json",
+            "--out-dir",
+            deps_dir.to_str().unwrap(),
+            "-L",
+            &format!("dependency={}", deps_dir.display()),
+            "--extern",
+            &format!("pm={}", pm_path.display()),
+            dep_a_rs.to_str().unwrap(),
+        ]);
+        let out = run_rustc(&dep_a_args);
+        assert!(
+            out.status.success(),
+            "dep_a failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let dep_a_rlib = deps_dir.join("libdep_a-111.rlib");
+        let dep_a_rmeta = deps_dir.join("libdep_a-111.rmeta");
+        assert!(dep_a_rlib.is_file() && dep_a_rmeta.is_file());
+
+        let dep_b_rs = src_dir.join("dep_b.rs");
+        fs::write(
+            &dep_b_rs,
+            r#"pub fn val_b() -> u32 {
+    dep_a::val_a() + dep_a::magic_val!()
+}
+"#,
+        )
+        .unwrap();
+        let dep_b_args = vec_args(&[
+            "--edition=2021",
+            "--crate-name",
+            "dep_b",
+            "--crate-type",
+            "lib",
+            "--emit=dep-info,metadata,link",
+            "-C",
+            "extra-filename=-222",
+            "--json=artifacts",
+            "--error-format=json",
+            "--out-dir",
+            deps_dir.to_str().unwrap(),
+            "-L",
+            &format!("dependency={}", deps_dir.display()),
+            "--extern",
+            &format!("dep_a={}", dep_a_rlib.display()),
+            dep_b_rs.to_str().unwrap(),
+        ]);
+        let out = run_rustc(&dep_b_args);
+        assert!(
+            out.status.success(),
+            "dep_b failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let dep_b_rlib = deps_dir.join("libdep_b-222.rlib");
+        let dep_b_rmeta = deps_dir.join("libdep_b-222.rmeta");
+        assert!(dep_b_rlib.is_file() && dep_b_rmeta.is_file());
+
+        // Set deterministic distinct mtimes on dep_a and dep_b outputs.
+        let mtime_a_rlib = UNIX_EPOCH + Duration::from_secs(1_700_000_100);
+        let mtime_a_rmeta = UNIX_EPOCH + Duration::from_secs(1_700_000_110);
+        let mtime_b_rlib = UNIX_EPOCH + Duration::from_secs(1_700_000_200);
+        let mtime_b_rmeta = UNIX_EPOCH + Duration::from_secs(1_700_000_210);
+        for (p, mt) in [
+            (&dep_a_rlib, mtime_a_rlib),
+            (&dep_a_rmeta, mtime_a_rmeta),
+            (&dep_b_rlib, mtime_b_rlib),
+            (&dep_b_rmeta, mtime_b_rmeta),
+        ] {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(mt))
+                .unwrap();
+        }
+
+        // Record DAG entries + ShadowTaintRecord for dep_a and dep_b in isolated DagStore.
+        let config = Config {
+            data_dir: Some(tmp.path().join("data")),
+            client: crate::config::ClientConfig {
+                daemon_socket: Some(tmp.path().join("no-daemon.sock")),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let dag_store = DagStore::new(config.client_dag_dir());
+        let env_vec = vec![(
+            "PATH".to_string(),
+            std::env::var("PATH").unwrap_or_default(),
+        )];
+
+        let dep_a_rlib_digest = DagStore::hash_file(&dep_a_rlib).unwrap();
+        let dep_a_rmeta_digest = DagStore::hash_file(&dep_a_rmeta).unwrap();
+        dag_store.record(&dep_a_rlib_digest, &[]).unwrap();
+        dag_store.record(&dep_a_rmeta_digest, &[]).unwrap();
+        dag_store
+            .record_bidirectional_pair(
+                "libdep_a-111.rlib",
+                &dep_a_rlib_digest,
+                "libdep_a-111.rmeta",
+                &dep_a_rmeta_digest,
+            )
+            .unwrap();
+        let taint_a = ShadowTaintRecord {
+            version: SHADOW_TAINT_RECORD_VERSION,
+            crate_name: "dep_a".to_string(),
+            rustc_path: PathBuf::from("rustc"),
+            raw_args: dep_a_args,
+            cwd: tmp.path().to_path_buf(),
+            emit_root: deps_dir.clone(),
+            client_env: env_vec.clone(),
+        };
+        dag_store
+            .record_shadow_taint(&dep_a_rlib_digest, &taint_a)
+            .unwrap();
+        dag_store
+            .record_shadow_taint(&dep_a_rmeta_digest, &taint_a)
+            .unwrap();
+
+        let dep_b_rlib_digest = DagStore::hash_file(&dep_b_rlib).unwrap();
+        let dep_b_rmeta_digest = DagStore::hash_file(&dep_b_rmeta).unwrap();
+        let dep_b_edges = vec![DepEntry {
+            filename: "libdep_a-111.rlib".to_string(),
+            digest: dep_a_rlib_digest.clone(),
+            artifact_kind: ArtifactKind::Rlib,
+        }];
+        dag_store.record(&dep_b_rlib_digest, &dep_b_edges).unwrap();
+        dag_store
+            .record(&dep_b_rmeta_digest, &dep_b_edges)
+            .unwrap();
+        dag_store
+            .record_bidirectional_pair(
+                "libdep_b-222.rlib",
+                &dep_b_rlib_digest,
+                "libdep_b-222.rmeta",
+                &dep_b_rmeta_digest,
+            )
+            .unwrap();
+        let taint_b = ShadowTaintRecord {
+            version: SHADOW_TAINT_RECORD_VERSION,
+            crate_name: "dep_b".to_string(),
+            rustc_path: PathBuf::from("rustc"),
+            raw_args: dep_b_args,
+            cwd: tmp.path().to_path_buf(),
+            emit_root: deps_dir.clone(),
+            client_env: env_vec,
+        };
+        dag_store
+            .record_shadow_taint(&dep_b_rlib_digest, &taint_b)
+            .unwrap();
+        dag_store
+            .record_shadow_taint(&dep_b_rmeta_digest, &taint_b)
+            .unwrap();
+
+        // Replace pm on disk with pm_v2 (different SVH).
+        let out = run_rustc(&vec_args(&[
+            "--edition=2021",
+            "--crate-name",
+            "pm",
+            "--crate-type",
+            "proc-macro",
+            "-o",
+            pm_path.to_str().unwrap(),
+            pm_v2_rs.to_str().unwrap(),
+        ]));
+        assert!(
+            out.status.success(),
+            "pm_v2 failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let app_rs = src_dir.join("app.rs");
+        fs::write(
+            &app_rs,
+            r#"fn main() {
+    println!("{}", dep_b::val_b());
+}
+"#,
+        )
+        .unwrap();
+        let app_bin = tmp.path().join("app");
+        let app_args = vec_args(&[
+            "--edition=2021",
+            "--crate-name",
+            "app",
+            "--crate-type",
+            "bin",
+            "-o",
+            app_bin.to_str().unwrap(),
+            "-L",
+            &format!("dependency={}", deps_dir.display()),
+            "--extern",
+            &format!("dep_b={}", dep_b_rlib.display()),
+            app_rs.to_str().unwrap(),
+        ]);
+
+        // Pre-check: direct local rustc fails with SVH mismatch before hydration.
+        let pre_out = run_rustc(&app_args);
+        assert!(!pre_out.status.success(), "expected SVH mismatch before rebuild");
+        let pre_stderr = String::from_utf8_lossy(&pre_out.stderr);
+        assert!(
+            pre_stderr.contains("E0460") || pre_stderr.contains("E0463"),
+            "unexpected pre-rebuild stderr: {pre_stderr}"
+        );
+
+        // Run hydrate_for_local_invocation: must rebuild dep_a then dep_b bottom-up.
+        let hyd = hydrate_for_local_invocation(
+            &config,
+            LocalInvocationKind::Rustc,
+            &app_args,
+            tmp.path(),
+            &dag_store,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            hyd,
+            LocalHydrationResult::Hydrated {
+                hydrated_count: 0,
+                hydrated_bytes: 0,
+            }
+        );
+
+        // Check preserved mtimes, 0o644 perms, and cleared taint.
+        for (p, expected_mt) in [
+            (&dep_a_rlib, mtime_a_rlib),
+            (&dep_a_rmeta, mtime_a_rmeta),
+            (&dep_b_rlib, mtime_b_rlib),
+            (&dep_b_rmeta, mtime_b_rmeta),
+        ] {
+            let meta = fs::metadata(p).unwrap();
+            assert_eq!(meta.modified().unwrap(), expected_mt, "mtime for {}", p.display());
+            assert_eq!(meta.permissions().mode() & 0o777, 0o644);
+            let new_digest = DagStore::hash_file(p).unwrap();
+            assert!(!dag_store.is_shadow_tainted(&new_digest));
+            assert!(dag_store.load(&new_digest).unwrap().is_some());
+        }
+
+        // Now local rustc on app succeeds and runs with pm_v2's output (42 + 42 = 84)!
+        let post_out = run_rustc(&app_args);
+        assert!(
+            post_out.status.success(),
+            "post-rebuild rustc failed: {}",
+            String::from_utf8_lossy(&post_out.stderr)
+        );
+        let run_out = std::process::Command::new(&app_bin).output().unwrap();
+        assert!(run_out.status.success());
+        assert_eq!(String::from_utf8_lossy(&run_out.stdout).trim(), "84");
+    }
+
+    #[tokio::test]
+    async fn rebuild_shadow_tainted_closure_handles_incomplete_closure_with_dependent_in_same_deps_dir()
+    {
+        use crate::client::dag::SHADOW_TAINT_RECORD_VERSION;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        let deps_dir = tmp.path().join("target/debug/deps");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&deps_dir).unwrap();
+
+        let pm_name = format!(
+            "{}pm{}",
+            std::env::consts::DLL_PREFIX,
+            std::env::consts::DLL_SUFFIX
+        );
+        let pm_path = deps_dir.join(&pm_name);
+        let pm_v1_rs = src_dir.join("pm_v1.rs");
+        fs::write(
+            &pm_v1_rs,
+            r#"extern crate proc_macro;
+use proc_macro::TokenStream;
+#[proc_macro]
+pub fn magic_val(_input: TokenStream) -> TokenStream {
+    "41u32".parse().unwrap()
+}
+"#,
+        )
+        .unwrap();
+        let pm_v2_rs = src_dir.join("pm_v2.rs");
+        fs::write(
+            &pm_v2_rs,
+            r#"extern crate proc_macro;
+use proc_macro::TokenStream;
+#[proc_macro]
+pub fn magic_val(_input: TokenStream) -> TokenStream {
+    "42u32".parse().unwrap()
+}
+#[proc_macro]
+pub fn extra_marker_for_svh_diff(_input: TokenStream) -> TokenStream {
+    TokenStream::new()
+}
+"#,
+        )
+        .unwrap();
+
+        let run_rustc = |args: &[String]| -> std::process::Output {
+            std::process::Command::new("rustc")
+                .args(args)
+                .current_dir(tmp.path())
+                .output()
+                .expect("spawn rustc")
+        };
+
+        let out = run_rustc(&vec_args(&[
+            "--edition=2021",
+            "--crate-name",
+            "pm",
+            "--crate-type",
+            "proc-macro",
+            "-o",
+            pm_path.to_str().unwrap(),
+            pm_v1_rs.to_str().unwrap(),
+        ]));
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+        // Non-tainted crate with NO entry in dag_store (forces !closure_complete when walking dep_a).
+        let unrecorded_rs = src_dir.join("unrecorded_clean.rs");
+        fs::write(&unrecorded_rs, "pub fn offset() -> u32 { 10 }\n").unwrap();
+        let out = run_rustc(&vec_args(&[
+            "--edition=2021",
+            "--crate-name",
+            "unrecorded_clean",
+            "--crate-type",
+            "lib",
+            "--emit=dep-info,metadata,link",
+            "-C",
+            "extra-filename=-000",
+            "--out-dir",
+            deps_dir.to_str().unwrap(),
+            unrecorded_rs.to_str().unwrap(),
+        ]));
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let unrecorded_rlib = deps_dir.join("libunrecorded_clean-000.rlib");
+
+        let dep_a_rs = src_dir.join("dep_a.rs");
+        fs::write(
+            &dep_a_rs,
+            r#"pub use pm::magic_val;
+pub fn val_a() -> u32 {
+    pm::magic_val!() + unrecorded_clean::offset()
+}
+"#,
+        )
+        .unwrap();
+        let dep_a_args = vec_args(&[
+            "--edition=2021",
+            "--crate-name",
+            "dep_a",
+            "--crate-type",
+            "lib",
+            "--emit=dep-info,metadata,link",
+            "-C",
+            "extra-filename=-111",
+            "--out-dir",
+            deps_dir.to_str().unwrap(),
+            "-L",
+            &format!("dependency={}", deps_dir.display()),
+            "--extern",
+            &format!("pm={}", pm_path.display()),
+            "--extern",
+            &format!("unrecorded_clean={}", unrecorded_rlib.display()),
+            dep_a_rs.to_str().unwrap(),
+        ]);
+        let out = run_rustc(&dep_a_args);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let dep_a_rlib = deps_dir.join("libdep_a-111.rlib");
+        let dep_a_rmeta = deps_dir.join("libdep_a-111.rmeta");
+
+        let dep_b_rs = src_dir.join("dep_b.rs");
+        fs::write(
+            &dep_b_rs,
+            r#"pub fn val_b() -> u32 {
+    dep_a::val_a() + dep_a::magic_val!()
+}
+"#,
+        )
+        .unwrap();
+        let dep_b_args = vec_args(&[
+            "--edition=2021",
+            "--crate-name",
+            "dep_b",
+            "--crate-type",
+            "lib",
+            "--emit=dep-info,metadata,link",
+            "-C",
+            "extra-filename=-222",
+            "--out-dir",
+            deps_dir.to_str().unwrap(),
+            "-L",
+            &format!("dependency={}", deps_dir.display()),
+            "--extern",
+            &format!("dep_a={}", dep_a_rlib.display()),
+            dep_b_rs.to_str().unwrap(),
+        ]);
+        let out = run_rustc(&dep_b_args);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let dep_b_rlib = deps_dir.join("libdep_b-222.rlib");
+        let dep_b_rmeta = deps_dir.join("libdep_b-222.rmeta");
+
+        let config = Config {
+            data_dir: Some(tmp.path().join("data")),
+            client: crate::config::ClientConfig {
+                daemon_socket: Some(tmp.path().join("no-daemon.sock")),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let dag_store = DagStore::new(config.client_dag_dir());
+        let env_vec = vec![(
+            "PATH".to_string(),
+            std::env::var("PATH").unwrap_or_default(),
+        )];
+
+        // Record dep_a with unrecorded_clean's digest (which has NO DAG entry in dag_store),
+        // so walking dep_a triggers !closure_complete and scans deps_dir (finding dep_b!).
+        let unrecorded_digest = DagStore::hash_file(&unrecorded_rlib).unwrap();
+        let dep_a_rlib_digest = DagStore::hash_file(&dep_a_rlib).unwrap();
+        let dep_a_rmeta_digest = DagStore::hash_file(&dep_a_rmeta).unwrap();
+        let dep_a_edges = vec![DepEntry {
+            filename: "libunrecorded_clean-000.rlib".to_string(),
+            digest: unrecorded_digest,
+            artifact_kind: ArtifactKind::Rlib,
+        }];
+        dag_store.record(&dep_a_rlib_digest, &dep_a_edges).unwrap();
+        dag_store.record(&dep_a_rmeta_digest, &dep_a_edges).unwrap();
+        dag_store
+            .record_bidirectional_pair(
+                "libdep_a-111.rlib",
+                &dep_a_rlib_digest,
+                "libdep_a-111.rmeta",
+                &dep_a_rmeta_digest,
+            )
+            .unwrap();
+        let taint_a = ShadowTaintRecord {
+            version: SHADOW_TAINT_RECORD_VERSION,
+            crate_name: "dep_a".to_string(),
+            rustc_path: PathBuf::from("rustc"),
+            raw_args: dep_a_args,
+            cwd: tmp.path().to_path_buf(),
+            emit_root: deps_dir.clone(),
+            client_env: env_vec.clone(),
+        };
+        dag_store
+            .record_shadow_taint(&dep_a_rlib_digest, &taint_a)
+            .unwrap();
+        dag_store
+            .record_shadow_taint(&dep_a_rmeta_digest, &taint_a)
+            .unwrap();
+
+        let dep_b_rlib_digest = DagStore::hash_file(&dep_b_rlib).unwrap();
+        let dep_b_rmeta_digest = DagStore::hash_file(&dep_b_rmeta).unwrap();
+        let dep_b_edges = vec![DepEntry {
+            filename: "libdep_a-111.rlib".to_string(),
+            digest: dep_a_rlib_digest.clone(),
+            artifact_kind: ArtifactKind::Rlib,
+        }];
+        dag_store.record(&dep_b_rlib_digest, &dep_b_edges).unwrap();
+        dag_store.record(&dep_b_rmeta_digest, &dep_b_edges).unwrap();
+        dag_store
+            .record_bidirectional_pair(
+                "libdep_b-222.rlib",
+                &dep_b_rlib_digest,
+                "libdep_b-222.rmeta",
+                &dep_b_rmeta_digest,
+            )
+            .unwrap();
+        let taint_b = ShadowTaintRecord {
+            version: SHADOW_TAINT_RECORD_VERSION,
+            crate_name: "dep_b".to_string(),
+            rustc_path: PathBuf::from("rustc"),
+            raw_args: dep_b_args,
+            cwd: tmp.path().to_path_buf(),
+            emit_root: deps_dir.clone(),
+            client_env: env_vec,
+        };
+        dag_store
+            .record_shadow_taint(&dep_b_rlib_digest, &taint_b)
+            .unwrap();
+        dag_store
+            .record_shadow_taint(&dep_b_rmeta_digest, &taint_b)
+            .unwrap();
+
+        // Replace pm with pm_v2 (new SVH).
+        let out = run_rustc(&vec_args(&[
+            "--edition=2021",
+            "--crate-name",
+            "pm",
+            "--crate-type",
+            "proc-macro",
+            "-o",
+            pm_path.to_str().unwrap(),
+            pm_v2_rs.to_str().unwrap(),
+        ]));
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+        let app_rs = src_dir.join("app.rs");
+        fs::write(
+            &app_rs,
+            "fn main() { println!(\"{}\", dep_b::val_b()); }\n",
+        )
+        .unwrap();
+        let app_bin = tmp.path().join("app");
+        let app_args = vec_args(&[
+            "--edition=2021",
+            "--crate-name",
+            "app",
+            "--crate-type",
+            "bin",
+            "-o",
+            app_bin.to_str().unwrap(),
+            "-L",
+            &format!("dependency={}", deps_dir.display()),
+            "--extern",
+            &format!("dep_b={}", dep_b_rlib.display()),
+            app_rs.to_str().unwrap(),
+        ]);
+
+        // Must NOT fail with cycle error; must rebuild dep_a then dep_b cleanly.
+        let hyd = hydrate_for_local_invocation(
+            &config,
+            LocalInvocationKind::Rustc,
+            &app_args,
+            tmp.path(),
+            &dag_store,
+            None,
+        )
+        .await
+        .expect("incomplete closure with dependent in same deps dir must not fail with cycle");
+        assert_eq!(
+            hyd,
+            LocalHydrationResult::Hydrated {
+                hydrated_count: 0,
+                hydrated_bytes: 0,
+            }
+        );
+
+        for p in [&dep_a_rlib, &dep_a_rmeta, &dep_b_rlib, &dep_b_rmeta] {
+            let d = DagStore::hash_file(p).unwrap();
+            assert!(!dag_store.is_shadow_tainted(&d));
+            assert!(dag_store.load(&d).unwrap().is_some());
+        }
+
+        let post_out = run_rustc(&app_args);
+        assert!(
+            post_out.status.success(),
+            "post-rebuild rustc failed: {}",
+            String::from_utf8_lossy(&post_out.stderr)
+        );
+        let run_out = std::process::Command::new(&app_bin).output().unwrap();
+        assert!(run_out.status.success());
+        assert_eq!(String::from_utf8_lossy(&run_out.stdout).trim(), "94");
+    }
+
+    #[tokio::test]
+    async fn rebuild_shadow_tainted_closure_prefers_rlib_recipe_over_metadata_only_rmeta() {
+        use crate::client::dag::SHADOW_TAINT_RECORD_VERSION;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        let deps_dir = tmp.path().join("target/debug/deps");
+        let rlib_stage_dir = tmp.path().join("rlib_stage");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&deps_dir).unwrap();
+        fs::create_dir_all(&rlib_stage_dir).unwrap();
+
+        let pm_name = format!(
+            "{}pm{}",
+            std::env::consts::DLL_PREFIX,
+            std::env::consts::DLL_SUFFIX
+        );
+        let pm_path = deps_dir.join(&pm_name);
+        let pm_v1_rs = src_dir.join("pm_v1.rs");
+        fs::write(
+            &pm_v1_rs,
+            r#"extern crate proc_macro;
+use proc_macro::TokenStream;
+#[proc_macro]
+pub fn magic_val(_input: TokenStream) -> TokenStream {
+    "41u32".parse().unwrap()
+}
+"#,
+        )
+        .unwrap();
+        let pm_v2_rs = src_dir.join("pm_v2.rs");
+        fs::write(
+            &pm_v2_rs,
+            r#"extern crate proc_macro;
+use proc_macro::TokenStream;
+#[proc_macro]
+pub fn magic_val(_input: TokenStream) -> TokenStream {
+    "42u32".parse().unwrap()
+}
+#[proc_macro]
+pub fn extra_marker_for_svh_diff(_input: TokenStream) -> TokenStream {
+    TokenStream::new()
+}
+"#,
+        )
+        .unwrap();
+
+        let run_rustc = |args: &[String]| -> std::process::Output {
+            std::process::Command::new("rustc")
+                .args(args)
+                .current_dir(tmp.path())
+                .output()
+                .expect("spawn rustc")
+        };
+
+        let out = run_rustc(&vec_args(&[
+            "--edition=2021",
+            "--crate-name",
+            "pm",
+            "--crate-type",
+            "proc-macro",
+            "-o",
+            pm_path.to_str().unwrap(),
+            pm_v1_rs.to_str().unwrap(),
+        ]));
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+        let dep_a_rs = src_dir.join("dep_a.rs");
+        fs::write(
+            &dep_a_rs,
+            "pub fn val_a() -> u32 { pm::magic_val!() }\n",
+        )
+        .unwrap();
+
+        // Metadata-only invocation producing libdep_a-111.rmeta in deps_dir.
+        let rmeta_only_args = vec_args(&[
+            "--edition=2021",
+            "--crate-name",
+            "dep_a",
+            "--crate-type",
+            "lib",
+            "--emit=metadata",
+            "-C",
+            "extra-filename=-111",
+            "--out-dir",
+            deps_dir.to_str().unwrap(),
+            "-L",
+            &format!("dependency={}", deps_dir.display()),
+            "--extern",
+            &format!("pm={}", pm_path.display()),
+            dep_a_rs.to_str().unwrap(),
+        ]);
+        let out = run_rustc(&rmeta_only_args);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let dep_a_rmeta = deps_dir.join("libdep_a-111.rmeta");
+
+        // Full link invocation producing libdep_a-111.rlib (staged first so .rmeta retains its own digest).
+        let stage_rlib_args = vec_args(&[
+            "--edition=2021",
+            "--crate-name",
+            "dep_a",
+            "--crate-type",
+            "lib",
+            "--emit=dep-info,metadata,link",
+            "-C",
+            "extra-filename=-111",
+            "--out-dir",
+            rlib_stage_dir.to_str().unwrap(),
+            "-L",
+            &format!("dependency={}", deps_dir.display()),
+            "--extern",
+            &format!("pm={}", pm_path.display()),
+            dep_a_rs.to_str().unwrap(),
+        ]);
+        let out = run_rustc(&stage_rlib_args);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let dep_a_rlib = deps_dir.join("libdep_a-111.rlib");
+        fs::copy(rlib_stage_dir.join("libdep_a-111.rlib"), &dep_a_rlib).unwrap();
+
+        let full_rlib_args = vec_args(&[
+            "--edition=2021",
+            "--crate-name",
+            "dep_a",
+            "--crate-type",
+            "lib",
+            "--emit=dep-info,metadata,link",
+            "-C",
+            "extra-filename=-111",
+            "--out-dir",
+            deps_dir.to_str().unwrap(),
+            "-L",
+            &format!("dependency={}", deps_dir.display()),
+            "--extern",
+            &format!("pm={}", pm_path.display()),
+            dep_a_rs.to_str().unwrap(),
+        ]);
+
+        let config = Config {
+            data_dir: Some(tmp.path().join("data")),
+            client: crate::config::ClientConfig {
+                daemon_socket: Some(tmp.path().join("no-daemon.sock")),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let dag_store = DagStore::new(config.client_dag_dir());
+        let env_vec = vec![(
+            "PATH".to_string(),
+            std::env::var("PATH").unwrap_or_default(),
+        )];
+
+        let rmeta_digest = DagStore::hash_file(&dep_a_rmeta).unwrap();
+        let rlib_digest = DagStore::hash_file(&dep_a_rlib).unwrap();
+        dag_store.record(&rmeta_digest, &[]).unwrap();
+        dag_store.record(&rlib_digest, &[]).unwrap();
+        dag_store
+            .record_bidirectional_pair(
+                "libdep_a-111.rlib",
+                &rlib_digest,
+                "libdep_a-111.rmeta",
+                &rmeta_digest,
+            )
+            .unwrap();
+        let taint_rmeta = ShadowTaintRecord {
+            version: SHADOW_TAINT_RECORD_VERSION,
+            crate_name: "dep_a".to_string(),
+            rustc_path: PathBuf::from("rustc"),
+            raw_args: rmeta_only_args,
+            cwd: tmp.path().to_path_buf(),
+            emit_root: deps_dir.clone(),
+            client_env: env_vec.clone(),
+        };
+        let taint_rlib = ShadowTaintRecord {
+            version: SHADOW_TAINT_RECORD_VERSION,
+            crate_name: "dep_a".to_string(),
+            rustc_path: PathBuf::from("rustc"),
+            raw_args: full_rlib_args,
+            cwd: tmp.path().to_path_buf(),
+            emit_root: deps_dir.clone(),
+            client_env: env_vec,
+        };
+        dag_store
+            .record_shadow_taint(&rmeta_digest, &taint_rmeta)
+            .unwrap();
+        dag_store
+            .record_shadow_taint(&rlib_digest, &taint_rlib)
+            .unwrap();
+
+        // Replace pm with pm_v2 (new SVH).
+        let out = run_rustc(&vec_args(&[
+            "--edition=2021",
+            "--crate-name",
+            "pm",
+            "--crate-type",
+            "proc-macro",
+            "-o",
+            pm_path.to_str().unwrap(),
+            pm_v2_rs.to_str().unwrap(),
+        ]));
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+        // Visit .rmeta FIRST via direct_externs!
+        let app_rs = src_dir.join("app.rs");
+        fs::write(&app_rs, "fn main() { println!(\"{}\", dep_a::val_a()); }\n").unwrap();
+        let app_bin = tmp.path().join("app");
+        let app_rmeta_first_args = vec_args(&[
+            "--edition=2021",
+            "--crate-name",
+            "app",
+            "--crate-type",
+            "bin",
+            "-o",
+            app_bin.to_str().unwrap(),
+            "-L",
+            &format!("dependency={}", deps_dir.display()),
+            "--extern",
+            &format!("dep_a={}", dep_a_rmeta.display()),
+            app_rs.to_str().unwrap(),
+        ]);
+
+        hydrate_for_local_invocation(
+            &config,
+            LocalInvocationKind::Rustc,
+            &app_rmeta_first_args,
+            tmp.path(),
+            &dag_store,
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Both .rlib and .rmeta must have been rebuilt by the full .rlib recipe (not metadata-only!).
+        let new_rlib_digest = DagStore::hash_file(&dep_a_rlib).unwrap();
+        let new_rmeta_digest = DagStore::hash_file(&dep_a_rmeta).unwrap();
+        assert_ne!(new_rlib_digest, rlib_digest, ".rlib must be rebuilt");
+        assert_ne!(new_rmeta_digest, rmeta_digest, ".rmeta must be rebuilt");
+        assert!(!dag_store.is_shadow_tainted(&new_rlib_digest));
+        assert!(!dag_store.is_shadow_tainted(&new_rmeta_digest));
+
+        let app_link_args = vec_args(&[
+            "--edition=2021",
+            "--crate-name",
+            "app",
+            "--crate-type",
+            "bin",
+            "-o",
+            app_bin.to_str().unwrap(),
+            "-L",
+            &format!("dependency={}", deps_dir.display()),
+            "--extern",
+            &format!("dep_a={}", dep_a_rlib.display()),
+            app_rs.to_str().unwrap(),
+        ]);
+        let post_out = run_rustc(&app_link_args);
+        assert!(
+            post_out.status.success(),
+            "post-rebuild rustc failed: {}",
+            String::from_utf8_lossy(&post_out.stderr)
+        );
+        let run_out = std::process::Command::new(&app_bin).output().unwrap();
+        assert!(run_out.status.success());
+        assert_eq!(String::from_utf8_lossy(&run_out.stdout).trim(), "42");
+    }
+
+    #[tokio::test]
+    async fn rebuild_shadow_tainted_closure_fails_closed_when_taint_recipe_missing() {
+        use crate::client::dag::SHADOW_TAINT_RECORD_VERSION;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let deps = tmp.path().join("deps");
+        let rlib_path = deps.join("libmissing_recipe-111.rlib");
+        let digest = write_real_file(&rlib_path, b"tainted-rlib-bytes");
+        let info = inspect_dep_file_uncached(&rlib_path).unwrap();
+        let dag_store = DagStore::new(tmp.path().join("dag"));
+
+        // 1. Missing .taint.json fails closed with a clear message mentioning cargo clean.
+        let mut nodes = BTreeMap::new();
+        let mut tainted_path_set = HashSet::new();
+        let mut info_memo = HashMap::new();
+        let err = upsert_tainted_artifact(
+            &mut nodes,
+            &mut tainted_path_set,
+            TaintedArtifact {
+                path: rlib_path.clone(),
+                info: info.clone(),
+                tainted_digest: digest.clone(),
+            },
+            &dag_store,
+            None,
+            &mut info_memo,
+        )
+        .await
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("missing its rebuild recipe") && msg.contains("cargo clean"),
+            "unexpected missing-recipe error: {msg}"
+        );
+
+        // 2. Unreadable .taint.json also fails closed (non-root unix).
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+
+            let taint = ShadowTaintRecord {
+                version: SHADOW_TAINT_RECORD_VERSION,
+                crate_name: "missing_recipe".to_string(),
+                rustc_path: PathBuf::from("rustc"),
+                raw_args: vec![],
+                cwd: tmp.path().to_path_buf(),
+                emit_root: deps.clone(),
+                client_env: vec![],
+            };
+            dag_store.record_shadow_taint(&digest, &taint).unwrap();
+            let ab = &digest[0..2];
+            let cd = &digest[2..4];
+            let taint_file = tmp
+                .path()
+                .join("dag")
+                .join(ab)
+                .join(cd)
+                .join(format!("{digest}.taint.json"));
+            fs::set_permissions(&taint_file, fs::Permissions::from_mode(0o000)).unwrap();
+
+            let err = upsert_tainted_artifact(
+                &mut nodes,
+                &mut tainted_path_set,
+                TaintedArtifact {
+                    path: rlib_path,
+                    info,
+                    tainted_digest: digest,
+                },
+                &dag_store,
+                None,
+                &mut info_memo,
+            )
+            .await
+            .unwrap_err();
+            fs::set_permissions(&taint_file, fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(
+                err.chain().any(|c| c
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|ioe| ioe.kind() == std::io::ErrorKind::PermissionDenied)),
+                "expected permission denied error, got: {err:#}"
+            );
+        }
     }
 }

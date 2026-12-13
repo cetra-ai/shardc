@@ -47,6 +47,7 @@ pub const CGROUP_CPU_MODE_OFF: &str = "off";
 pub const DEFAULT_WORKER_DRAIN_TIMEOUT_SECS: u64 = 110;
 pub const MIN_WORKER_DRAIN_TIMEOUT_SECS: u64 = 1;
 pub const MAX_WORKER_DRAIN_TIMEOUT_SECS: u64 = 3600;
+pub const DEFAULT_MAX_AUTO_INSTALLED_TOOLCHAINS: usize = 12;
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
@@ -165,6 +166,7 @@ pub const DEFAULT_S3_TIER_THRESHOLD_BYTES: u64 = 128 * 1024; // 128 KiB
 pub const DEFAULT_S3_PRESIGN_TTL_SECS: u64 = 300;
 pub const MIN_S3_PRESIGN_TTL_SECS: u64 = 30;
 pub const MAX_S3_PRESIGN_TTL_SECS: u64 = 3600;
+pub const DEFAULT_TENANT_AUTO_INSTALL_MAX_PER_DAY: u32 = 5;
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
@@ -225,6 +227,7 @@ pub struct CoordinatorConfig {
     pub s3_secret_access_key: Option<crate::transport::AuthTokenSecret>,
     #[serde(skip)]
     pub s3_session_token: Option<crate::transport::AuthTokenSecret>,
+    pub tenant_auto_install_max_per_day: u32,
 }
 
 impl Default for CoordinatorConfig {
@@ -283,6 +286,7 @@ impl Default for CoordinatorConfig {
             s3_access_key_id: None,
             s3_secret_access_key: None,
             s3_session_token: None,
+            tenant_auto_install_max_per_day: DEFAULT_TENANT_AUTO_INSTALL_MAX_PER_DAY,
         }
     }
 }
@@ -311,6 +315,7 @@ pub struct WorkerConfig {
     pub job_timeout_secs: u64,
     pub allow_root: bool,
     pub auto_install_toolchains: bool,
+    pub max_auto_installed_toolchains: usize,
     pub enable_cgu_sharding: bool,
     pub cas_listen: Option<String>,
     pub cas_advertise: Option<String>,
@@ -324,6 +329,8 @@ pub struct WorkerConfig {
     pub seccomp_mode: String,
     pub bwrap_path: Option<PathBuf>,
     pub clang_path: Option<PathBuf>,
+    pub dsymutil_path: Option<PathBuf>,
+    pub llvm_ar_path: Option<PathBuf>,
     pub max_job_fsize_bytes: u64,
     pub job_memory_base_bytes: u64,
     pub job_memory_per_slot_bytes: u64,
@@ -351,6 +358,7 @@ impl Default for WorkerConfig {
             job_timeout_secs: 600,
             allow_root: false,
             auto_install_toolchains: false,
+            max_auto_installed_toolchains: DEFAULT_MAX_AUTO_INSTALLED_TOOLCHAINS,
             enable_cgu_sharding: true,
             cas_listen: None,
             cas_advertise: None,
@@ -363,6 +371,8 @@ impl Default for WorkerConfig {
             seccomp_mode: SECCOMP_MODE_ENFORCE.to_string(),
             bwrap_path: None,
             clang_path: None,
+            dsymutil_path: None,
+            llvm_ar_path: None,
             max_job_fsize_bytes: DEFAULT_MAX_JOB_FSIZE_BYTES,
             job_memory_base_bytes: DEFAULT_JOB_MEMORY_BASE_BYTES,
             job_memory_per_slot_bytes: DEFAULT_JOB_MEMORY_PER_SLOT_BYTES,
@@ -539,6 +549,12 @@ impl Config {
         if let Some(val) = env("SHARDC_WORKER_AUTO_INSTALL") {
             config.worker.auto_install_toolchains =
                 parse_env_bool("SHARDC_WORKER_AUTO_INSTALL", &val)?;
+        }
+        if let Some(val) = env("SHARDC_WORKER_MAX_AUTO_INSTALLED_TOOLCHAINS") {
+            config.worker.max_auto_installed_toolchains = parse_env_int(
+                "SHARDC_WORKER_MAX_AUTO_INSTALLED_TOOLCHAINS",
+                &val,
+            )?;
         }
         if let Some(val) = env("SHARDC_CGU_SHARDING") {
             config.client.cgu_sharding = parse_env_bool("SHARDC_CGU_SHARDING", &val)?;
@@ -770,6 +786,18 @@ impl Config {
         {
             config.worker.clang_path = Some(val);
         }
+        if let Some(val) = env("SHARDC_WORKER_DSYMUTIL_PATH")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+        {
+            config.worker.dsymutil_path = Some(val);
+        }
+        if let Some(val) = env("SHARDC_WORKER_LLVM_AR_PATH")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+        {
+            config.worker.llvm_ar_path = Some(val);
+        }
         if let Some(val) = env("SHARDC_WORKER_MAX_JOB_FSIZE_BYTES") {
             config.worker.max_job_fsize_bytes =
                 parse_env_int("SHARDC_WORKER_MAX_JOB_FSIZE_BYTES", &val)?;
@@ -817,6 +845,12 @@ impl Config {
         if let Some(val) = env("SHARDC_COORDINATOR_ADVERTISED_BURST_CORES") {
             config.coordinator.advertised_burst_cores =
                 parse_env_int("SHARDC_COORDINATOR_ADVERTISED_BURST_CORES", &val)?;
+        }
+        if let Some(val) = env("SHARDC_COORDINATOR_TENANT_AUTO_INSTALL_MAX_PER_DAY") {
+            config.coordinator.tenant_auto_install_max_per_day = parse_env_int(
+                "SHARDC_COORDINATOR_TENANT_AUTO_INSTALL_MAX_PER_DAY",
+                &val,
+            )?;
         }
         if let Some(val) = env("SHARDC_COORDINATOR_S3_BUCKET") {
             config.coordinator.s3_bucket = Some(val);
@@ -951,6 +985,22 @@ impl Config {
             .is_some_and(|p| p.as_os_str().is_empty())
         {
             config.worker.clang_path = None;
+        }
+        if config
+            .worker
+            .dsymutil_path
+            .as_ref()
+            .is_some_and(|p| p.as_os_str().is_empty())
+        {
+            config.worker.dsymutil_path = None;
+        }
+        if config
+            .worker
+            .llvm_ar_path
+            .as_ref()
+            .is_some_and(|p| p.as_os_str().is_empty())
+        {
+            config.worker.llvm_ar_path = None;
         }
         config.worker.cgroup_cpu_mode =
             normalize_and_validate_cgroup_cpu_mode(&config.worker.cgroup_cpu_mode)?;
@@ -4098,6 +4148,67 @@ async_c_cache_puts = false
     }
 
     #[test]
+    fn config_loads_worker_dsymutil_and_llvm_ar_paths_from_toml_and_env() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert!(default_cfg.worker.dsymutil_path.is_none());
+        assert!(default_cfg.worker.llvm_ar_path.is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("darwin_tools.toml");
+        std::fs::write(
+            &cfg_path,
+            "[worker]\n\
+             dsymutil_path = \"/usr/bin/dsymutil-19\"\n\
+             llvm_ar_path = \"/usr/bin/llvm-ar-19\"\n",
+        )
+        .unwrap();
+
+        let toml_cfg = Config::load_with_env(Some(&cfg_path), &|_| None).unwrap();
+        assert_eq!(
+            toml_cfg.worker.dsymutil_path.as_deref(),
+            Some(Path::new("/usr/bin/dsymutil-19"))
+        );
+        assert_eq!(
+            toml_cfg.worker.llvm_ar_path.as_deref(),
+            Some(Path::new("/usr/bin/llvm-ar-19"))
+        );
+
+        let mut vars = HashMap::new();
+        vars.insert("SHARDC_WORKER_DSYMUTIL_PATH", "/opt/llvm-21/bin/dsymutil");
+        vars.insert("SHARDC_WORKER_LLVM_AR_PATH", "/opt/llvm-21/bin/llvm-ar");
+        let env_cfg = Config::load_with_env(Some(&cfg_path), &|k| {
+            vars.get(k).map(|v| (*v).to_string())
+        })
+        .unwrap();
+        assert_eq!(
+            env_cfg.worker.dsymutil_path.as_deref(),
+            Some(Path::new("/opt/llvm-21/bin/dsymutil"))
+        );
+        assert_eq!(
+            env_cfg.worker.llvm_ar_path.as_deref(),
+            Some(Path::new("/opt/llvm-21/bin/llvm-ar"))
+        );
+
+        let empty_cfg_path = dir.path().join("darwin_tools_empty.toml");
+        std::fs::write(
+            &empty_cfg_path,
+            "[worker]\n\
+             dsymutil_path = \"\"\n\
+             llvm_ar_path = \"\"\n",
+        )
+        .unwrap();
+        let mut empty_vars = HashMap::new();
+        empty_vars.insert("SHARDC_WORKER_DSYMUTIL_PATH", "");
+        empty_vars.insert("SHARDC_WORKER_LLVM_AR_PATH", "");
+        let env_cfg2 = Config::load_with_env(Some(&empty_cfg_path), &|k| {
+            empty_vars.get(k).map(|v| (*v).to_string())
+        })
+        .unwrap();
+        assert!(env_cfg2.worker.dsymutil_path.is_none());
+        assert!(env_cfg2.worker.llvm_ar_path.is_none());
+    }
+
+    #[test]
     fn config_m11a_defaults_toml_env_and_validation() {
         let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
         assert_eq!(default_cfg.coordinator.advertised_burst_cores, 0);
@@ -4317,5 +4428,81 @@ async_c_cache_puts = false
                 "unexpected error for endpoint={bad_ep:?}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn config_m11d_tenant_auto_install_max_per_day_default_and_env() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert_eq!(
+            default_cfg.coordinator.tenant_auto_install_max_per_day,
+            DEFAULT_TENANT_AUTO_INSTALL_MAX_PER_DAY
+        );
+        assert_eq!(default_cfg.coordinator.tenant_auto_install_max_per_day, 5);
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("m11d.toml");
+        std::fs::write(
+            &cfg_path,
+            "[coordinator]\n\
+             tenant_auto_install_max_per_day = 10\n",
+        )
+        .unwrap();
+        let toml_cfg = Config::load_with_env(Some(&cfg_path), &|_| None).unwrap();
+        assert_eq!(toml_cfg.coordinator.tenant_auto_install_max_per_day, 10);
+
+        let env_cfg = Config::load_with_env(Some(&cfg_path), &|k| {
+            (k == "SHARDC_COORDINATOR_TENANT_AUTO_INSTALL_MAX_PER_DAY").then(|| "0".to_string())
+        })
+        .unwrap();
+        assert_eq!(env_cfg.coordinator.tenant_auto_install_max_per_day, 0);
+
+        let err = Config::load_with_env(None, &|k| {
+            (k == "SHARDC_COORDINATOR_TENANT_AUTO_INSTALL_MAX_PER_DAY")
+                .then(|| "not-a-num".to_string())
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("SHARDC_COORDINATOR_TENANT_AUTO_INSTALL_MAX_PER_DAY"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn config_m11d_worker_max_auto_installed_toolchains_default_and_env() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert_eq!(
+            default_cfg.worker.max_auto_installed_toolchains,
+            DEFAULT_MAX_AUTO_INSTALLED_TOOLCHAINS
+        );
+        assert_eq!(default_cfg.worker.max_auto_installed_toolchains, 12);
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("m11d_worker.toml");
+        std::fs::write(
+            &cfg_path,
+            "[worker]\n\
+             max_auto_installed_toolchains = 20\n",
+        )
+        .unwrap();
+        let toml_cfg = Config::load_with_env(Some(&cfg_path), &|_| None).unwrap();
+        assert_eq!(toml_cfg.worker.max_auto_installed_toolchains, 20);
+
+        let env_cfg = Config::load_with_env(Some(&cfg_path), &|k| {
+            (k == "SHARDC_WORKER_MAX_AUTO_INSTALLED_TOOLCHAINS").then(|| "0".to_string())
+        })
+        .unwrap();
+        assert_eq!(env_cfg.worker.max_auto_installed_toolchains, 0);
+
+        let err = Config::load_with_env(None, &|k| {
+            (k == "SHARDC_WORKER_MAX_AUTO_INSTALLED_TOOLCHAINS")
+                .then(|| "not-a-num".to_string())
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("SHARDC_WORKER_MAX_AUTO_INSTALLED_TOOLCHAINS"),
+            "unexpected error: {err}"
+        );
     }
 }

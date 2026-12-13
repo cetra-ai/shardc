@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -9,6 +9,159 @@ use crate::proto::{GlibcVersion, ToolchainInfo};
 /// Returns `true` iff `target_triple` targets Apple macOS Darwin (`*-apple-darwin`).
 pub fn is_darwin_target(target_triple: &str) -> bool {
     target_triple.ends_with("-apple-darwin")
+}
+
+const DEFAULT_DARWIN_DSYMUTIL_NAMES: &[&str] = &[
+    "dsymutil",
+    "llvm-dsymutil",
+    "dsymutil-23",
+    "dsymutil-22",
+    "dsymutil-21",
+    "dsymutil-20",
+    "dsymutil-19",
+];
+const DEFAULT_DARWIN_LLVM_AR_NAMES: &[&str] = &[
+    "llvm-ar",
+    "llvm-ar-23",
+    "llvm-ar-22",
+    "llvm-ar-21",
+    "llvm-ar-20",
+    "llvm-ar-19",
+];
+const DEFAULT_LLVM_TOOL_DIRS: &[&str] = &["/usr/bin", "/usr/local/bin"];
+
+fn is_executable_tool_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn find_tool_in_path(name: &Path) -> Option<PathBuf> {
+    let path_env = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_env) {
+        let candidate = dir.join(name);
+        if is_executable_tool_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn verify_tool_version_within_5s(bin: &Path) -> bool {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let Ok(mut child) = Command::new(bin)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+fn discover_llvm_tool(configured: Option<&Path>, candidate_names: &[&str]) -> Option<PathBuf> {
+    if let Some(path) = configured {
+        if path.as_os_str().is_empty() {
+            return None;
+        }
+        let resolved = if path.components().count() == 1 && !path.is_absolute() {
+            find_tool_in_path(path)?
+        } else {
+            path.to_path_buf()
+        };
+        if !is_executable_tool_file(&resolved) || !verify_tool_version_within_5s(&resolved) {
+            return None;
+        }
+        return std::fs::canonicalize(&resolved).ok();
+    }
+
+    let mut seen_canonical = std::collections::HashSet::new();
+    let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+
+    for &name in candidate_names {
+        for dir in path_dirs
+            .iter()
+            .map(PathBuf::as_path)
+            .chain(DEFAULT_LLVM_TOOL_DIRS.iter().map(Path::new))
+        {
+            let candidate = dir.join(name);
+            if !is_executable_tool_file(&candidate) {
+                continue;
+            }
+            let Ok(canon) = std::fs::canonicalize(&candidate) else {
+                continue;
+            };
+            if !seen_canonical.insert(canon.clone()) {
+                continue;
+            }
+            if verify_tool_version_within_5s(&canon) {
+                return Some(canon);
+            }
+        }
+    }
+
+    None
+}
+
+/// Discovers a working `dsymutil` executable for Darwin `-C split-debuginfo=packed`.
+/// Explicit-path fail-closed semantics (mirroring `discover_clang`):
+/// - When `configured` is `Some(path)`, ONLY `path` is probed (no fallback to `PATH`/`/usr/bin`);
+///   returns `None` if `path` does not exist or `<path> --version` fails.
+/// - When `configured` is `None`, probes in order: `"dsymutil"`, `"llvm-dsymutil"`,
+///   `"dsymutil-23"`, `"dsymutil-22"`, `"dsymutil-21"`, `"dsymutil-20"`, `"dsymutil-19"`
+///   via `PATH`, `/usr/bin`, and `/usr/local/bin`.
+///
+/// Verifies `<bin> --version` exits 0 within 5s. Returns canonicalized `PathBuf`.
+pub fn discover_darwin_dsymutil(configured: Option<&Path>) -> Option<PathBuf> {
+    discover_llvm_tool(configured, DEFAULT_DARWIN_DSYMUTIL_NAMES)
+}
+
+/// Discovers a working `llvm-ar` executable supporting `--format=darwin` for Mach-O `.rlib` repacking.
+/// Same explicit-path fail-closed semantics as `discover_darwin_dsymutil`:
+/// - When `configured` is `Some(path)`, ONLY `path` is probed (no fallback).
+/// - When `configured` is `None`, probes in order: `"llvm-ar"`, `"llvm-ar-23"`, `"llvm-ar-22"`,
+///   `"llvm-ar-21"`, `"llvm-ar-20"`, `"llvm-ar-19"` via `PATH`, `/usr/bin`, and `/usr/local/bin`.
+///
+/// Verifies `<bin> --version` exits 0 within 5s. Returns canonicalized `PathBuf`.
+pub fn discover_darwin_llvm_ar(configured: Option<&Path>) -> Option<PathBuf> {
+    discover_llvm_tool(configured, DEFAULT_DARWIN_LLVM_AR_NAMES)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -513,9 +666,106 @@ pub fn candidate_toolchain_specs(
     out
 }
 
+/// Parses `rustup toolchain list` stdout into the set of canonical toolchain names,
+/// skipping empty lines and `"no installed toolchains"` and stripping `(default)`/`(override)` suffixes.
+pub(crate) fn parse_rustup_toolchain_list_output(stdout: &str) -> HashSet<String> {
+    stdout
+        .lines()
+        .filter(|line| !line.contains("no installed toolchains"))
+        .filter_map(|line| line.split_whitespace().next())
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// Lists installed `rustup` toolchain names. Returns `None` if `rustup` fails to execute
+/// or exits non-zero (fail-safe: callers must never treat failure as an empty set).
+pub fn list_installed_rustup_toolchain_names() -> Option<HashSet<String>> {
+    let out = Command::new("rustup")
+        .args(["toolchain", "list"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(parse_rustup_toolchain_list_output(
+        &String::from_utf8_lossy(&out.stdout),
+    ))
+}
+
+/// Validates `spec` and runs `rustup toolchain uninstall <spec>`.
+pub fn uninstall_toolchain_blocking(spec: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        validate_toolchain_spec(spec),
+        "invalid rustup toolchain spec for uninstall: {spec:?}"
+    );
+    let out = Command::new("rustup")
+        .args(["toolchain", "uninstall", spec])
+        .output()
+        .with_context(|| format!("failed to execute rustup toolchain uninstall {spec}"))?;
+    anyhow::ensure!(
+        out.status.success(),
+        "rustup toolchain uninstall {spec} failed (status {:?}): {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(())
+}
+
+/// Returns `true` for floating rustup channel specs that `rustup toolchain install`
+/// would overwrite in place (`stable`, `beta`, `nightly`, `stable-*`, or `beta-*`/`nightly-*`
+/// where the suffix does not start with an ASCII digit).
+pub(crate) fn is_floating_channel_spec(spec: &str) -> bool {
+    if matches!(spec, "stable" | "beta" | "nightly") || spec.starts_with("stable-") {
+        return true;
+    }
+    if let Some(rest) = spec
+        .strip_prefix("beta-")
+        .or_else(|| spec.strip_prefix("nightly-"))
+    {
+        return !rest.bytes().next().is_some_and(|b| b.is_ascii_digit());
+    }
+    false
+}
+
+fn install_candidate_specs(req: &crate::proto::InstallToolchain) -> Vec<String> {
+    let hint = if req.requires_host_abi {
+        req.rustup_toolchain_hint.as_deref()
+    } else {
+        req.rustup_toolchain_hint
+            .as_deref()
+            .map(|h| strip_host_triple_suffix(h, &req.host_triple))
+    };
+    candidate_toolchain_specs(&req.rustc_release, &req.commit_date, hint)
+}
+
+/// Validates whether an `InstallToolchain` request has safe inputs and (when installing a new
+/// dynamic toolchain rather than reusing an existing one) at least one non-floating candidate spec.
+pub fn validate_install_toolchain_request(
+    req: &crate::proto::InstallToolchain,
+    has_preferred_existing: bool,
+) -> bool {
+    if req.commit_hash.is_empty()
+        || req.commit_hash == "unknown"
+        || !validate_toolchain_spec(&req.host_triple)
+        || !validate_toolchain_spec(&req.target_triple)
+    {
+        return false;
+    }
+    if !has_preferred_existing {
+        let candidates = install_candidate_specs(req);
+        if !candidates.iter().any(|spec| !is_floating_channel_spec(spec)) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Merges `tc` into `list` in place, deduplicating by `(rustc_release, commit_hash, host_triple, llvm_version, rustc_bin)`
-/// and unioning `target_triples`.
-pub fn merge_toolchain_into(list: &mut Vec<DiscoveredToolchain>, tc: DiscoveredToolchain) {
+/// and unioning `target_triples`, returning the resulting entry's `rustup_toolchain_name`.
+pub fn merge_toolchain_into(
+    list: &mut Vec<DiscoveredToolchain>,
+    tc: DiscoveredToolchain,
+) -> Option<String> {
     if let Some(existing) = list.iter_mut().find(|item| {
         item.info.rustc_release == tc.info.rustc_release
             && item.info.commit_hash == tc.info.commit_hash
@@ -524,8 +774,11 @@ pub fn merge_toolchain_into(list: &mut Vec<DiscoveredToolchain>, tc: DiscoveredT
             && item.rustc_bin == tc.rustc_bin
     }) {
         merge_into_existing(existing, tc);
+        existing.rustup_toolchain_name.clone()
     } else {
+        let name = tc.rustup_toolchain_name.clone();
         list.push(tc);
+        name
     }
 }
 
@@ -543,43 +796,132 @@ fn strip_host_triple_suffix<'a>(hint: &'a str, host_triple: &str) -> &'a str {
     hint
 }
 
-/// Blocking background installation via `rustup` (called from `spawn_blocking`).
-/// 1. Validates untrusted fields up front: returns `Ok(None)` immediately if `req.commit_hash.is_empty()
-///    || req.commit_hash == "unknown"`, `!validate_toolchain_spec(&req.host_triple)`, or
-///    `!validate_toolchain_spec(&req.target_triple)`.
-/// 2. Iterates `candidate_toolchain_specs(&req.rustc_release, &req.commit_date, hint)` where `hint`
-///    strips any `-<req.host_triple>` suffix when `!req.requires_host_abi`:
-///    - Runs `rustup toolchain install <spec> --profile minimal --no-self-update`; skips candidate on non-zero exit.
-///    - Resolves `rustup which --toolchain <spec> rustc`, probes with `probe_rustc_binary`.
-///    - Verifies `tc.info.commit_hash == req.commit_hash` and (when `req.requires_host_abi` is true)
-///      `tc.info.host_triple == req.host_triple`; skips candidate on mismatch.
-///    - If `req.target_triple != tc.info.host_triple`: runs `rustup target add --toolchain <spec> <req.target_triple>`
-///      and requires success (skips candidate on non-zero exit).
-///    - Refreshes `tc.info.target_triples` via `rustup target list --installed --toolchain <spec>` (ensuring
-///      `tc.info.host_triple` is included, matching `discover_toolchains`) and verifies
-///      `tc.info.target_triples.contains(&req.target_triple)` before returning `Ok(Some(tc))`.
-/// 3. Returns `Ok(None)` if no candidate matched.
-pub fn install_toolchain_blocking(
+struct ProbeInstallGuard {
+    newly_installed: Vec<String>,
+    armed: bool,
+}
+
+impl Drop for ProbeInstallGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            for name in &self.newly_installed {
+                let _ = uninstall_toolchain_blocking(name);
+            }
+        }
+    }
+}
+
+fn probe_rustup_toolchain_matching(
+    spec: &str,
     req: &crate::proto::InstallToolchain,
 ) -> anyhow::Result<Option<DiscoveredToolchain>> {
-    if req.commit_hash.is_empty()
-        || req.commit_hash == "unknown"
-        || !validate_toolchain_spec(&req.host_triple)
-        || !validate_toolchain_spec(&req.target_triple)
-    {
+    let which_out = Command::new("rustup")
+        .args(["which", "--toolchain", spec, "rustc"])
+        .output()
+        .with_context(|| format!("failed to execute rustup which --toolchain {spec} rustc"))?;
+    if !which_out.status.success() {
+        return Ok(None);
+    }
+    let bin_path_str = String::from_utf8_lossy(&which_out.stdout)
+        .trim()
+        .to_string();
+    if bin_path_str.is_empty() {
         return Ok(None);
     }
 
-    let hint = if req.requires_host_abi {
-        req.rustup_toolchain_hint.as_deref()
-    } else {
-        req.rustup_toolchain_hint
-            .as_deref()
-            .map(|h| strip_host_triple_suffix(h, &req.host_triple))
+    let Ok(Some(tc)) = probe_rustc_binary(Path::new(&bin_path_str)) else {
+        return Ok(None);
     };
-    let candidates = candidate_toolchain_specs(&req.rustc_release, &req.commit_date, hint);
+    if tc.info.commit_hash != req.commit_hash
+        || (req.requires_host_abi && tc.info.host_triple != req.host_triple)
+    {
+        return Ok(None);
+    }
+    Ok(Some(tc))
+}
+
+fn ensure_target_and_cranelift(
+    tc: &mut DiscoveredToolchain,
+    spec: &str,
+    req: &crate::proto::InstallToolchain,
+) -> anyhow::Result<bool> {
+    if req.target_triple != tc.info.host_triple {
+        let target_out = Command::new("rustup")
+            .args([
+                "target",
+                "add",
+                "--toolchain",
+                spec,
+                &req.target_triple,
+            ])
+            .output()
+            .with_context(|| {
+                format!(
+                    "failed to execute rustup target add --toolchain {spec} {}",
+                    req.target_triple
+                )
+            })?;
+        if !target_out.status.success() {
+            return Ok(false);
+        }
+    }
+
+    populate_installed_targets(tc, spec);
+    if !tc.info.target_triples.contains(&req.target_triple) {
+        return Ok(false);
+    }
+    if req.require_cranelift && !tc.info.cranelift_supported {
+        let _ = try_install_cranelift_component(spec);
+        let sysroot_path = tc.rustc_bin.parent().and_then(Path::parent);
+        tc.info.cranelift_supported = sysroot_path
+            .is_some_and(|s| probe_cranelift_for_toolchain(s, &tc.info.host_triple));
+    }
+    Ok(!req.require_cranelift || tc.info.cranelift_supported)
+}
+
+/// Blocking background installation via `rustup` (called from `spawn_blocking`).
+/// - When `preferred_existing_name` is `Some(existing_name)`: adds the missing target/cranelift
+///   component in place without running `rustup toolchain install` or falling through to a new install.
+/// - When `preferred_existing_name` is `None`: skips floating channel aliases and already-present
+///   toolchain directories, installs a pinned candidate, cleans up any newly installed unmatched
+///   probe candidates via `ProbeInstallGuard`, and returns the canonical rustup toolchain name.
+pub fn install_toolchain_blocking(
+    req: &crate::proto::InstallToolchain,
+    preferred_existing_name: Option<&str>,
+) -> anyhow::Result<Option<DiscoveredToolchain>> {
+    if !validate_install_toolchain_request(req, preferred_existing_name.is_some()) {
+        return Ok(None);
+    }
+
+    if let Some(existing_name) = preferred_existing_name {
+        if !validate_toolchain_spec(existing_name) {
+            return Ok(None);
+        }
+        let Some(mut tc) = probe_rustup_toolchain_matching(existing_name, req)? else {
+            return Ok(None);
+        };
+        if ensure_target_and_cranelift(&mut tc, existing_name, req)? {
+            tc.rustup_toolchain_name = Some(existing_name.to_string());
+            return Ok(Some(tc));
+        }
+        return Ok(None);
+    }
+
+    let candidates = install_candidate_specs(req);
 
     for spec in candidates {
+        if is_floating_channel_spec(&spec) {
+            continue;
+        }
+        let already_exists = Command::new("rustup")
+            .args(["which", "--toolchain", &spec, "rustc"])
+            .output()
+            .is_ok_and(|out| out.status.success());
+        if already_exists {
+            continue;
+        }
+
+        let before = list_installed_rustup_toolchain_names();
         let install_out = Command::new("rustup")
             .args([
                 "toolchain",
@@ -591,66 +933,36 @@ pub fn install_toolchain_blocking(
             ])
             .output()
             .with_context(|| format!("failed to execute rustup toolchain install {spec}"))?;
+        let after = list_installed_rustup_toolchain_names();
+        let newly_installed = match (&before, &after) {
+            (Some(b), Some(a)) => a.difference(b).cloned().collect(),
+            _ => Vec::new(),
+        };
+        let mut probe_guard = ProbeInstallGuard {
+            newly_installed,
+            armed: true,
+        };
+
         if !install_out.status.success() {
             continue;
         }
 
-        let which_out = Command::new("rustup")
-            .args(["which", "--toolchain", &spec, "rustc"])
-            .output()
-            .with_context(|| format!("failed to execute rustup which --toolchain {spec} rustc"))?;
-        if !which_out.status.success() {
-            continue;
-        }
-        let bin_path_str = String::from_utf8_lossy(&which_out.stdout)
-            .trim()
-            .to_string();
-        if bin_path_str.is_empty() {
-            continue;
-        }
-
-        let Ok(Some(mut tc)) = probe_rustc_binary(Path::new(&bin_path_str)) else {
+        let Some(mut tc) = probe_rustup_toolchain_matching(&spec, req)? else {
             continue;
         };
-        if tc.info.commit_hash != req.commit_hash
-            || (req.requires_host_abi && tc.info.host_triple != req.host_triple)
-        {
-            continue;
-        }
-
-        if req.target_triple != tc.info.host_triple {
-            let target_out = Command::new("rustup")
-                .args([
-                    "target",
-                    "add",
-                    "--toolchain",
-                    &spec,
-                    &req.target_triple,
-                ])
-                .output()
-                .with_context(|| {
-                    format!(
-                        "failed to execute rustup target add --toolchain {spec} {}",
-                        req.target_triple
-                    )
-                })?;
-            if !target_out.status.success() {
-                continue;
-            }
-        }
-
-        populate_installed_targets(&mut tc, &spec);
-        if tc.info.target_triples.contains(&req.target_triple) {
-            if req.require_cranelift && !tc.info.cranelift_supported {
-                let _ = try_install_cranelift_component(&spec);
-                let sysroot_path = tc.rustc_bin.parent().and_then(Path::parent);
-                tc.info.cranelift_supported = sysroot_path
-                    .is_some_and(|s| probe_cranelift_for_toolchain(s, &tc.info.host_triple));
-            }
-            if !req.require_cranelift || tc.info.cranelift_supported {
-                tc.rustup_toolchain_name = Some(spec.clone());
-                return Ok(Some(tc));
-            }
+        if ensure_target_and_cranelift(&mut tc, &spec, req)? {
+            let canonical_name = tc
+                .rustc_bin
+                .parent()
+                .and_then(Path::parent)
+                .and_then(Path::file_name)
+                .and_then(|s| s.to_str())
+                .filter(|name| after.as_ref().is_some_and(|names| names.contains(*name)))
+                .map(ToString::to_string)
+                .unwrap_or_else(|| spec.clone());
+            probe_guard.armed = false;
+            tc.rustup_toolchain_name = Some(canonical_name);
+            return Ok(Some(tc));
         }
     }
 
@@ -1141,7 +1453,7 @@ release: 1.88.0
             requires_host_abi: false,
             require_cranelift: false,
         };
-        assert!(install_toolchain_blocking(&bad_commit).unwrap().is_none());
+        assert!(install_toolchain_blocking(&bad_commit, None).unwrap().is_none());
 
         let bad_target = crate::proto::InstallToolchain {
             rustc_release: "1.88.0".to_string(),
@@ -1153,7 +1465,7 @@ release: 1.88.0
             requires_host_abi: false,
             require_cranelift: false,
         };
-        assert!(install_toolchain_blocking(&bad_target).unwrap().is_none());
+        assert!(install_toolchain_blocking(&bad_target, None).unwrap().is_none());
     }
 
     #[test]
@@ -1803,5 +2115,136 @@ Available unstable options:
         assert!(!try_install_cranelift_component("../nightly-2026-11-03"));
         assert!(!try_install_cranelift_component("nightly;echo"));
         assert!(!try_install_cranelift_component("nightly&&id"));
+    }
+
+    #[test]
+    fn discover_darwin_dsymutil_and_llvm_ar_find_installed_and_fail_closed_on_missing_configured_path()
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Empty explicit path must fail closed without falling back to system PATH.
+        assert_eq!(discover_darwin_dsymutil(Some(Path::new(""))), None);
+        assert_eq!(discover_darwin_llvm_ar(Some(Path::new(""))), None);
+
+        // Missing explicit path must fail closed without falling back to system tools.
+        let missing = dir.path().join("does-not-exist-tool");
+        assert_eq!(discover_darwin_dsymutil(Some(&missing)), None);
+        assert_eq!(discover_darwin_llvm_ar(Some(&missing)), None);
+
+        // Failing explicit executable (--version exits 1) must fail closed.
+        let failing_bin = dir.path().join("failing-tool");
+        std::fs::write(&failing_bin, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&failing_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(discover_darwin_dsymutil(Some(&failing_bin)), None);
+        assert_eq!(discover_darwin_llvm_ar(Some(&failing_bin)), None);
+
+        // Working explicit executable succeeds and returns canonicalized path via symlink.
+        let ok_real = dir.path().join("ok-tool-real");
+        std::fs::write(&ok_real, "#!/bin/sh\necho 'LLVM version 21.0'\nexit 0\n").unwrap();
+        std::fs::set_permissions(&ok_real, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ok_link = dir.path().join("ok-tool-link");
+        std::os::unix::fs::symlink(&ok_real, &ok_link).unwrap();
+        let canon_real = std::fs::canonicalize(&ok_real).unwrap();
+        assert_eq!(
+            discover_darwin_dsymutil(Some(&ok_link)).as_deref(),
+            Some(canon_real.as_path())
+        );
+        assert_eq!(
+            discover_darwin_llvm_ar(Some(&ok_link)).as_deref(),
+            Some(canon_real.as_path())
+        );
+
+        // Auto-discovery on Linux test host finds installed dsymutil / llvm-ar if present.
+        let found_dsymutil = discover_darwin_dsymutil(None);
+        if std::path::Path::new("/usr/bin/dsymutil-21").exists()
+            || std::path::Path::new("/usr/bin/dsymutil").exists()
+        {
+            assert!(
+                found_dsymutil.is_some(),
+                "expected discover_darwin_dsymutil(None) to find installed dsymutil"
+            );
+        }
+        let found_llvm_ar = discover_darwin_llvm_ar(None);
+        if std::path::Path::new("/usr/bin/llvm-ar-21").exists()
+            || std::path::Path::new("/usr/bin/llvm-ar").exists()
+        {
+            assert!(
+                found_llvm_ar.is_some(),
+                "expected discover_darwin_llvm_ar(None) to find installed llvm-ar"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_rustup_toolchain_list_floating_specs_and_uninstall_validation() {
+        assert!(parse_rustup_toolchain_list_output("no installed toolchains\n\n").is_empty());
+
+        let list_out = "\
+stable-x86_64-unknown-linux-gnu (default)
+1.99.1-x86_64-unknown-linux-gnu (override)
+nightly-2026-11-03-x86_64-unknown-linux-gnu
+
+";
+        let parsed = parse_rustup_toolchain_list_output(list_out);
+        assert_eq!(
+            parsed,
+            HashSet::from([
+                "stable-x86_64-unknown-linux-gnu".to_string(),
+                "1.99.1-x86_64-unknown-linux-gnu".to_string(),
+                "nightly-2026-11-03-x86_64-unknown-linux-gnu".to_string(),
+            ])
+        );
+
+        assert!(is_floating_channel_spec("stable"));
+        assert!(is_floating_channel_spec("beta"));
+        assert!(is_floating_channel_spec("nightly"));
+        assert!(is_floating_channel_spec("stable-x86_64-unknown-linux-gnu"));
+        assert!(is_floating_channel_spec("beta-x86_64-unknown-linux-gnu"));
+        assert!(is_floating_channel_spec("nightly-x86_64-unknown-linux-gnu"));
+        assert!(!is_floating_channel_spec("nightly-2026-11-03"));
+        assert!(!is_floating_channel_spec("nightly-2026-11-03-x86_64-unknown-linux-gnu"));
+        assert!(!is_floating_channel_spec("beta-2026-11-03"));
+        assert!(!is_floating_channel_spec("1.99.1"));
+        assert!(!is_floating_channel_spec("1.99.1-x86_64-unknown-linux-gnu"));
+
+        let floating_only_req = crate::proto::InstallToolchain {
+            rustc_release: "1.101.0-nightly".to_string(),
+            commit_hash: "1c3a6506966e21845b31de0b075d2527660db132".to_string(),
+            commit_date: "not-a-date".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            rustup_toolchain_hint: Some("nightly".to_string()),
+            requires_host_abi: false,
+            require_cranelift: false,
+        };
+        assert!(!validate_install_toolchain_request(&floating_only_req, false));
+        assert!(validate_install_toolchain_request(&floating_only_req, true));
+
+        let valid_req = crate::proto::InstallToolchain {
+            rustc_release: "1.99.1".to_string(),
+            commit_date: "2026-09-01".to_string(),
+            rustup_toolchain_hint: Some("stable".to_string()),
+            ..floating_only_req.clone()
+        };
+        assert!(validate_install_toolchain_request(&valid_req, false));
+
+        let unknown_commit_req = crate::proto::InstallToolchain {
+            commit_hash: "unknown".to_string(),
+            ..valid_req.clone()
+        };
+        assert!(!validate_install_toolchain_request(&unknown_commit_req, false));
+        assert!(!validate_install_toolchain_request(&unknown_commit_req, true));
+
+        let bad_target_req = crate::proto::InstallToolchain {
+            target_triple: "--bad-flag".to_string(),
+            ..valid_req
+        };
+        assert!(!validate_install_toolchain_request(&bad_target_req, false));
+
+        assert!(uninstall_toolchain_blocking("--bad-flag").is_err());
+        assert!(uninstall_toolchain_blocking("1.99..1").is_err());
+        assert!(uninstall_toolchain_blocking("").is_err());
     }
 }

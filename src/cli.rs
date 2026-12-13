@@ -83,6 +83,8 @@ pub enum Command {
         s3_tier_threshold_bytes: Option<u64>,
         #[arg(long)]
         s3_presign_ttl_secs: Option<u64>,
+        #[arg(long)]
+        tenant_auto_install_max_per_day: Option<u32>,
     },
     Worker {
         #[arg(long)]
@@ -99,6 +101,8 @@ pub enum Command {
         allow_root: bool,
         #[arg(long)]
         auto_install_toolchains: bool,
+        #[arg(long)]
+        max_auto_installed_toolchains: Option<usize>,
         #[arg(long)]
         cas_listen: Option<String>,
         #[arg(long)]
@@ -267,6 +271,8 @@ pub enum PrewarmCommand {
         profiles: String,
         #[arg(long)]
         toolchain: Option<String>,
+        #[arg(long)]
+        target: Option<String>,
         #[arg(long, default_value_t = 25)]
         batch_size: usize,
         #[arg(long)]
@@ -795,6 +801,7 @@ mod tests {
                     worker_id,
                     allow_root,
                     auto_install_toolchains,
+                    max_auto_installed_toolchains,
                     cas_listen,
                     cas_advertise,
                     tls_ca_cert,
@@ -815,6 +822,7 @@ mod tests {
                     assert_eq!(worker_id.as_deref(), Some("rig-01"));
                     assert!(!allow_root);
                     assert!(auto_install_toolchains);
+                    assert!(max_auto_installed_toolchains.is_none());
                     assert_eq!(cas_listen.as_deref(), Some("0.0.0.0:9900"));
                     assert_eq!(cas_advertise.as_deref(), Some("http://10.0.0.5:9900"));
                     assert!(tls_ca_cert.is_none());
@@ -1066,6 +1074,7 @@ mod tests {
                     s3_prefix,
                     s3_tier_threshold_bytes,
                     s3_presign_ttl_secs,
+                    tenant_auto_install_max_per_day,
                 } => {
                     assert_eq!(listen.as_deref(), Some("0.0.0.0:9443"));
                     assert!(data_dir.is_none());
@@ -1083,6 +1092,7 @@ mod tests {
                     assert!(s3_prefix.is_none());
                     assert!(s3_tier_threshold_bytes.is_none());
                     assert!(s3_presign_ttl_secs.is_none());
+                    assert!(tenant_auto_install_max_per_day.is_none());
                 }
                 other => panic!("expected Coordinator, got {other:?}"),
             },
@@ -1945,6 +1955,7 @@ mod tests {
                             manifest,
                             profiles,
                             toolchain,
+                            target,
                             batch_size,
                             coordinator,
                             tls_ca_cert,
@@ -1955,6 +1966,7 @@ mod tests {
                     assert_eq!(manifest, PathBuf::from("/tmp/seed.json"));
                     assert_eq!(profiles, "dev,release-abort");
                     assert_eq!(toolchain.as_deref(), Some("1.99.1"));
+                    assert!(target.is_none());
                     assert_eq!(batch_size, 10);
                     assert_eq!(coordinator.as_deref(), Some("https://coord.example:9443"));
                     assert_eq!(tls_ca_cert, Some(PathBuf::from("/etc/mr/ca.pem")));
@@ -2200,6 +2212,47 @@ mod tests {
     }
 
     #[test]
+    fn cli_prewarm_seed_parses_target_flag() {
+        let with_target = parse_invocation(
+            &args(&[
+                "shardc",
+                "prewarm",
+                "seed",
+                "--manifest",
+                "/tmp/seed.json",
+                "--target",
+                "aarch64-apple-darwin",
+            ]),
+            false,
+        )
+        .unwrap();
+        match with_target {
+            Invocation::Command(cli) => match cli.command {
+                Command::Prewarm {
+                    action: PrewarmCommand::Seed { target, .. },
+                } => assert_eq!(target.as_deref(), Some("aarch64-apple-darwin")),
+                other => panic!("expected Prewarm Seed, got {other:?}"),
+            },
+            other => panic!("expected Command, got {other:?}"),
+        }
+
+        let without_target = parse_invocation(
+            &args(&["shardc", "prewarm", "seed", "--manifest", "/tmp/seed.json"]),
+            false,
+        )
+        .unwrap();
+        match without_target {
+            Invocation::Command(cli) => match cli.command {
+                Command::Prewarm {
+                    action: PrewarmCommand::Seed { target, .. },
+                } => assert!(target.is_none()),
+                other => panic!("expected Prewarm Seed, got {other:?}"),
+            },
+            other => panic!("expected Command, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn cli_parses_m11a_coordinator_and_worker_flags() {
         let coord_inv = parse_invocation(
             &args(&["shardc", "coordinator", "--advertised-burst-cores", "128"]),
@@ -2269,6 +2322,55 @@ mod tests {
             Invocation::Command(cli) => match cli.command {
                 Command::Worker { seccomp_mode, .. } => {
                     assert_eq!(seccomp_mode.as_deref(), Some("enforce"));
+                }
+                other => panic!("expected Command::Worker, got {other:?}"),
+            },
+            other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_m11d_coordinator_flags() {
+        let coord_inv = parse_invocation(
+            &args(&[
+                "shardc",
+                "coordinator",
+                "--tenant-auto-install-max-per-day",
+                "7",
+            ]),
+            false,
+        )
+        .unwrap();
+        match coord_inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Coordinator {
+                    tenant_auto_install_max_per_day,
+                    ..
+                } => {
+                    assert_eq!(tenant_auto_install_max_per_day, Some(7));
+                }
+                other => panic!("expected Command::Coordinator, got {other:?}"),
+            },
+            other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+
+        let worker_inv = parse_invocation(
+            &args(&[
+                "shardc",
+                "worker",
+                "--max-auto-installed-toolchains",
+                "12",
+            ]),
+            false,
+        )
+        .unwrap();
+        match worker_inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Worker {
+                    max_auto_installed_toolchains,
+                    ..
+                } => {
+                    assert_eq!(max_auto_installed_toolchains, Some(12));
                 }
                 other => panic!("expected Command::Worker, got {other:?}"),
             },

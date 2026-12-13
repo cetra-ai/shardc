@@ -205,7 +205,7 @@ pub fn extract_prewarm_spec_from_request(
     }
     if !matches!(
         req.target_triple.as_str(),
-        "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu"
+        "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu" | "aarch64-apple-darwin"
     ) {
         return None;
     }
@@ -396,6 +396,11 @@ pub fn extract_prewarm_spec_from_request(
         || !crate_types
             .iter()
             .all(|ct| matches!(*ct, "lib" | "rlib" | "proc-macro"))
+    {
+        return None;
+    }
+    if crate::worker::toolchain::is_darwin_target(&req.target_triple)
+        && crate_types.contains(&"proc-macro")
     {
         return None;
     }
@@ -1270,5 +1275,66 @@ mod tests {
         assert_eq!(final_stats.completed_count, 1);
         assert_eq!(final_stats.failed_count, 2);
         assert_eq!(final_stats.total_demand_events, 7);
+    }
+
+    #[test]
+    fn extract_prewarm_spec_accepts_aarch64_apple_darwin_rlib_and_rejects_darwin_proc_macro() {
+        let digest = sample_digest("darwin-prewarm");
+
+        // 1. aarch64-apple-darwin rlib/lib is accepted.
+        let mut darwin_lib = base_crates_io_req(&digest);
+        darwin_lib.host_triple = "aarch64-apple-darwin".to_string();
+        darwin_lib.target_triple = "aarch64-apple-darwin".to_string();
+        darwin_lib.normalized_args = vec![
+            "--crate-name".to_string(),
+            "serde_json".to_string(),
+            "--edition".to_string(),
+            "2021".to_string(),
+            "/__shardc__/src/lib.rs".to_string(),
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "--emit=metadata,link".to_string(),
+            "--out-dir".to_string(),
+            "/__shardc__/emit".to_string(),
+        ];
+        let spec = extract_prewarm_spec_from_request(&darwin_lib, None)
+            .expect("aarch64-apple-darwin rlib should be accepted");
+        assert_eq!(spec.target_triple, "aarch64-apple-darwin");
+        assert_eq!(spec.crate_name, "serde_json");
+        assert_eq!(spec.profile_preset, "dev");
+
+        // 2. aarch64-apple-darwin proc-macro is rejected (host-mode Mac prewarming deferred).
+        let mut darwin_pm = darwin_lib.clone();
+        darwin_pm.normalized_args = vec![
+            "--crate-name".to_string(),
+            "serde_derive".to_string(),
+            "--edition".to_string(),
+            "2021".to_string(),
+            "/__shardc__/src/lib.rs".to_string(),
+            "--crate-type=proc-macro".to_string(),
+            "--emit=metadata,link".to_string(),
+            "--out-dir".to_string(),
+            "/__shardc__/emit".to_string(),
+        ];
+        assert!(
+            extract_prewarm_spec_from_request(&darwin_pm, None).is_none(),
+            "aarch64-apple-darwin proc-macro must be rejected"
+        );
+
+        // 3. Mixed crate-type containing proc-macro on Darwin is also rejected.
+        let mut darwin_mixed = darwin_lib;
+        darwin_mixed.normalized_args = vec![
+            "--crate-name".to_string(),
+            "mixed".to_string(),
+            "/__shardc__/src/lib.rs".to_string(),
+            "--crate-type".to_string(),
+            "rlib,proc-macro".to_string(),
+        ];
+        assert!(extract_prewarm_spec_from_request(&darwin_mixed, None).is_none());
+
+        // 4. x86_64-apple-darwin remains rejected.
+        let mut intel_darwin = base_crates_io_req(&digest);
+        intel_darwin.target_triple = "x86_64-apple-darwin".to_string();
+        assert!(extract_prewarm_spec_from_request(&intel_darwin, None).is_none());
     }
 }

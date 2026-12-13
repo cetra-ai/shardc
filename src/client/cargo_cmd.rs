@@ -1487,6 +1487,8 @@ mod tests {
             supports_manifest_dir_mount: false,
             supports_workspace_layout: false,
             clang: None,
+            supports_darwin_dsymutil: false,
+            supports_darwin_llvm_ar: false,
         };
 
         let status = ClusterStatus {
@@ -1683,6 +1685,8 @@ mod tests {
             supports_manifest_dir_mount: false,
             supports_workspace_layout: false,
             clang: None,
+            supports_darwin_dsymutil: false,
+            supports_darwin_llvm_ar: false,
         };
         let linux_only_worker = WorkerSummary {
             worker_id: "w-linux-only".to_string(),
@@ -1714,6 +1718,8 @@ mod tests {
             supports_manifest_dir_mount: false,
             supports_workspace_layout: false,
             clang: None,
+            supports_darwin_dsymutil: false,
+            supports_darwin_llvm_ar: false,
         };
         let status = ClusterStatus {
             workers: vec![linux_cross_worker, linux_only_worker],
