@@ -7,9 +7,13 @@ IMAGE_TAG="${SHARDC_KERNEL_BUILDER_IMAGE:-shardc-kernel-builder:6.12.121}"
 ARCH=""
 OUT_DIR=""
 CONFIG_ONLY=0
-JOBS="${KBUILD_JOBS:-$(nproc --ignore=4 2>/dev/null || nproc)}"
-if [[ -z "${JOBS}" || "${JOBS}" -lt 1 ]]; then
-    JOBS=1
+if [[ -n "${KBUILD_JOBS+x}" && -n "${KBUILD_JOBS}" ]]; then
+    JOBS="${KBUILD_JOBS}"
+else
+    JOBS="$(nproc --ignore=4 2>/dev/null || nproc)"
+    if [[ -z "${JOBS}" || ! "${JOBS}" =~ ^[0-9]+$ || "${JOBS}" -lt 1 ]]; then
+        JOBS=1
+    fi
 fi
 
 usage() {

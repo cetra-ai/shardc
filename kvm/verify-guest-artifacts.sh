@@ -227,12 +227,12 @@ if [[ "${CHECK_ROOTFS}" -eq 1 ]]; then
         command -v dump.erofs >/dev/null 2>&1 || return 1
         command -v python3 >/dev/null 2>&1 || return 1
         local ver
-        ver="$({ dump.erofs --help 2>&1 || dump.erofs --version 2>&1 || true; } | grep -Eo '[0-9]+\.[0-9]+' | head -n1 || true)"
+        ver="$({ dump.erofs --version 2>&1 || dump.erofs -V 2>&1 || true; } | grep -Eo '[0-9]+\.[0-9]+' | head -n1 || true)"
         [[ -n "${ver}" ]] || return 1
         local major minor
         major="${ver%%.*}"
         minor="${ver#*.}"
-        if [[ "${major}" -gt 1 ]] || [[ "${major}" -eq 1 && "${minor}" -ge 5 ]]; then
+        if (( 10#${major} > 1 || (10#${major} == 1 && 10#${minor} >= 5) )); then
             return 0
         fi
         return 1
@@ -359,7 +359,7 @@ if [[ -f "${DIR}/SHA256SUMS" ]]; then
         sha256sum -c SHA256SUMS
     )
     for name in "${EXPECTED_SUMS[@]}"; do
-        if ! grep -Eq "^[0-9a-f]{64}  ${name}$" "${DIR}/SHA256SUMS"; then
+        if ! awk -v name="${name}" '$1 ~ /^[0-9a-f]{64}$/ && $2 == name { found = 1 } END { exit !found }' "${DIR}/SHA256SUMS"; then
             echo "ERROR: ${name} is missing from ${DIR}/SHA256SUMS" >&2
             exit 1
         fi
