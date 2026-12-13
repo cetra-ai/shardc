@@ -903,6 +903,7 @@ pub fn classify_rustc_args(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn classify_rustc_args_for_host(
     args: &[String],
     cwd: &Path,
@@ -912,12 +913,35 @@ pub fn classify_rustc_args_for_host(
     exclude_crates: &[String],
     default_target_triple: Option<&str>,
 ) -> Classification {
+    classify_driver_args_for_host(
+        args,
+        cwd,
+        manifest_dir,
+        out_dir_env,
+        cargo_target_dir_env,
+        exclude_crates,
+        default_target_triple,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn classify_driver_args_for_host(
+    args: &[String],
+    cwd: &Path,
+    manifest_dir: Option<&Path>,
+    out_dir_env: Option<&Path>,
+    cargo_target_dir_env: Option<&Path>,
+    exclude_crates: &[String],
+    default_target_triple: Option<&str>,
+    is_clippy: bool,
+) -> Classification {
     let manifest_dir_norm = manifest_dir.map(|p| lexical_normalize(&cwd.join(p)));
     let out_dir_env_norm = out_dir_env.map(|p| lexical_normalize(&cwd.join(p)));
     let cargo_target_dir_norm = cargo_target_dir_env.map(|p| lexical_normalize(&cwd.join(p)));
 
     // Pass 1: @<file> expansion and DAG local context extraction.
-    let expanded = match expand_response_files(args, cwd) {
+    let mut expanded = match expand_response_files(args, cwd) {
         Ok(exp) => exp,
         Err(reason) => {
             let mut dag_ctx = extract_dag_context(args, cwd).0;
@@ -925,6 +949,17 @@ pub fn classify_rustc_args_for_host(
             return Classification::LocalOnly { reason, dag_ctx };
         }
     };
+
+    if is_clippy
+        && expanded.first().is_some_and(|first| {
+            !first.is_empty()
+                && !first.starts_with('-')
+                && !first.starts_with('@')
+                && !first.ends_with(".rs")
+        })
+    {
+        expanded.remove(0);
+    }
 
     let (dag_ctx, explicit_out_dir) = extract_dag_context(&expanded, cwd);
     let pre_target_triple = extract_target_triple_pass1(&expanded);
@@ -1728,7 +1763,16 @@ pub fn classify_rustc_args_for_host(
             .all(|k| matches!(k.as_str(), "dep-info" | "metadata" | "link"))
             && emit_kinds.iter().any(|k| k == "link"));
 
-    if !is_test_crate
+    if is_clippy
+        && (emit_kinds.is_empty()
+            || !emit_kinds
+                .iter()
+                .all(|k| k == "metadata" || k == "dep-info"))
+    {
+        local_only!("clippy linking invocation");
+    }
+
+    if (is_clippy || !is_test_crate)
         && !emit_kinds.is_empty()
         && emit_kinds.iter().all(|k| k == "metadata" || k == "dep-info")
     {
@@ -4723,5 +4767,97 @@ mod tests {
         assert_debuginfo(&["-g", "-C", "debuginfo=0"], false);
         assert_debuginfo(&["-C", "debuginfo=2", "-C", "debuginfo=none"], false);
         assert_debuginfo(&["-C", "debuginfo=0", "-g"], true);
+    }
+
+    #[test]
+    fn classify_clippy_strips_shifted_rustc_allows_test_metadata_and_rejects_link() {
+        let dir = TempDir::new().unwrap();
+        let cwd = dir.path();
+        fs::create_dir_all(cwd.join("src")).unwrap();
+        fs::create_dir_all(cwd.join("tests")).unwrap();
+        fs::write(cwd.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+        fs::write(cwd.join("tests/it.rs"), "#[test] fn t() {}\n").unwrap();
+
+        // 1. Shifted leading `/usr/bin/rustc` arg is stripped and metadata-only clippy is RemoteEligible.
+        let lib_args = s(&[
+            "/usr/bin/rustc",
+            "--crate-name",
+            "demo",
+            "--crate-type",
+            "lib",
+            "--emit=dep-info,metadata",
+            "src/lib.rs",
+        ]);
+        match classify_driver_args_for_host(&lib_args, cwd, Some(cwd), None, None, &[], None, true)
+        {
+            Classification::RemoteEligible(remote) => {
+                assert!(remote.is_metadata_only);
+                assert_eq!(remote.normalized_args[remote.input_rs_arg_idx], "src/lib.rs");
+                assert!(!remote.normalized_args.iter().any(|a| a == "/usr/bin/rustc"));
+            }
+            other => panic!("expected RemoteEligible for clippy lib metadata, got {other:?}"),
+        }
+
+        // 2. `--test --emit=dep-info,metadata` is RemoteEligible for clippy, LocalOnly for rustc.
+        let test_args = s(&[
+            "rustc",
+            "--crate-name",
+            "it",
+            "--test",
+            "--emit=dep-info,metadata",
+            "tests/it.rs",
+        ]);
+        match classify_driver_args_for_host(&test_args, cwd, Some(cwd), None, None, &[], None, true)
+        {
+            Classification::RemoteEligible(remote) => {
+                assert!(remote.is_metadata_only);
+                assert_eq!(remote.normalized_args[remote.input_rs_arg_idx], "tests/it.rs");
+                assert!(!remote.normalized_args.iter().any(|a| a == "rustc"));
+            }
+            other => panic!("expected RemoteEligible for clippy --test metadata, got {other:?}"),
+        }
+
+        let rustc_test_args = s(&["--test", "--emit=dep-info,metadata", "tests/it.rs"]);
+        assert!(matches!(
+            classify_driver_args_for_host(
+                &rustc_test_args,
+                cwd,
+                Some(cwd),
+                None,
+                None,
+                &[],
+                None,
+                false
+            ),
+            Classification::LocalOnly { .. }
+        ));
+
+        // 3. `--emit=link` (or empty emit) is rejected as LocalOnly("clippy linking invocation").
+        for link_args in [
+            s(&[
+                "/usr/bin/rustc",
+                "--crate-type",
+                "bin",
+                "--emit=dep-info,link",
+                "src/lib.rs",
+            ]),
+            s(&["/usr/bin/rustc", "--crate-type", "lib", "src/lib.rs"]),
+        ] {
+            match classify_driver_args_for_host(
+                &link_args,
+                cwd,
+                Some(cwd),
+                None,
+                None,
+                &[],
+                None,
+                true,
+            ) {
+                Classification::LocalOnly { reason, .. } => {
+                    assert_eq!(reason, "clippy linking invocation");
+                }
+                other => panic!("expected LocalOnly for clippy link {link_args:?}, got {other:?}"),
+            }
+        }
     }
 }
