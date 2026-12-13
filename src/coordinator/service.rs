@@ -19400,6 +19400,7 @@ mod tests {
         let coord = spawn_test_coordinator_with_config(|cfg| {
             cfg.coordinator.multi_tenant = true;
             cfg.coordinator.queue_wait_ms = 50;
+            cfg.coordinator.tenant_auto_install_max_per_day = 0;
         })
         .await;
         let store = coord.state.auth_store.as_ref().unwrap();

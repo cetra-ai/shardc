@@ -238,6 +238,7 @@ fn run() -> anyhow::Result<i32> {
                     s3_prefix,
                     s3_tier_threshold_bytes,
                     s3_presign_ttl_secs,
+                    tenant_auto_install_max_per_day,
                 } => {
                     if let Some(l) = listen {
                         config.coordinator.listen_addr = l;
@@ -299,6 +300,9 @@ fn run() -> anyhow::Result<i32> {
                     if let Some(ttl) = s3_presign_ttl_secs {
                         config.coordinator.s3_presign_ttl_secs = ttl;
                     }
+                    if let Some(limit) = tenant_auto_install_max_per_day {
+                        config.coordinator.tenant_auto_install_max_per_day = limit;
+                    }
                     shardc::config::validate_and_normalize_coordinator_s3_config(
                         &mut config.coordinator,
                     )?;
@@ -318,6 +322,7 @@ fn run() -> anyhow::Result<i32> {
                     worker_id,
                     allow_root,
                     auto_install_toolchains,
+                    max_auto_installed_toolchains,
                     cas_listen,
                     cas_advertise,
                     tls_ca_cert,
@@ -350,6 +355,9 @@ fn run() -> anyhow::Result<i32> {
                     }
                     if auto_install_toolchains {
                         config.worker.auto_install_toolchains = true;
+                    }
+                    if let Some(limit) = max_auto_installed_toolchains {
+                        config.worker.max_auto_installed_toolchains = limit;
                     }
                     if let Some(listen) = cas_listen {
                         config.worker.cas_listen = Some(listen);

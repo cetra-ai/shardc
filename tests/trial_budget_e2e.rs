@@ -1198,6 +1198,8 @@ async fn e2e_trial_compile_cap_gates_compile_cache_cas_and_allows_status_usage_t
             bwob_bytes_skipped: 0,
             peak_cores: 1,
             spans: Vec::new(),
+            offload_category_counts: Default::default(),
+            fallback_reason_counts: Default::default(),
         })
         .await
         .unwrap()

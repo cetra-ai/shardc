@@ -39,6 +39,7 @@ use crate::s3_cas::{S3CasConfig, S3CasStore};
 use crate::stub::is_stub_eligible_output;
 
 const AUTO_INSTALL_COOLDOWN: Duration = Duration::from_secs(300);
+pub const TENANT_AUTO_INSTALL_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_PIPELINED_EVENTS_PER_JOB: u8 = 8;
 pub(crate) const CAS_PIN_GRACE: Duration = Duration::from_secs(60);
 const MAX_SESSION_ID_LEN: usize = 128;
@@ -590,6 +591,7 @@ pub struct DispatchAccess {
     pub allowed_pools: Option<Vec<String>>,
     pub require_sandboxed: bool,
     pub allow_auto_install: bool,
+    pub auto_install_daily_limit: Option<u32>,
     pub namespace: String,
     pub fair_share_weight: u32,
     pub max_concurrent_jobs: Option<u32>,
@@ -916,6 +918,9 @@ impl Drop for QueueWaiterGuard {
     }
 }
 
+type TenantAutoInstallTuple = (String, String, bool);
+type TenantAutoInstallQuotaMap = HashMap<String, Vec<(Instant, TenantAutoInstallTuple)>>;
+
 #[derive(Debug, Default)]
 struct RegistryInner {
     workers: HashMap<String, WorkerSessionEntry>,
@@ -926,6 +931,7 @@ struct RegistryInner {
     tenant_active_since: HashMap<String, Instant>,
     tenant_queued_waiters: HashMap<String, usize>,
     auto_install_history: HashMap<(String, String, String, bool), Instant>,
+    tenant_auto_install_quota: TenantAutoInstallQuotaMap,
     wait_queue: BTreeMap<u64, QueuedWaiter>,
     next_waiter_seq: u64,
     last_cluster_activity_unix_secs: u64,
@@ -1577,6 +1583,7 @@ impl CoordinatorState {
                 allowed_pools: None,
                 require_sandboxed,
                 allow_auto_install: true,
+                auto_install_daily_limit: None,
                 namespace: LEGACY_NAMESPACE.to_string(),
                 fair_share_weight: 1,
                 max_concurrent_jobs: None,
@@ -1589,7 +1596,8 @@ impl CoordinatorState {
             } => DispatchAccess {
                 allowed_pools: Some(allowed_pools.clone()),
                 require_sandboxed,
-                allow_auto_install: false, // Tenants NEVER trigger InstallToolchain!
+                allow_auto_install: self.config.tenant_auto_install_max_per_day > 0,
+                auto_install_daily_limit: Some(self.config.tenant_auto_install_max_per_day),
                 namespace: tenant_id.clone(),
                 fair_share_weight: quotas.fair_share_weight.max(1),
                 max_concurrent_jobs: Some(quotas.max_concurrent_jobs),
@@ -1598,6 +1606,7 @@ impl CoordinatorState {
                 allowed_pools: Some(allowed_pools.clone()),
                 require_sandboxed,
                 allow_auto_install: true,
+                auto_install_daily_limit: None,
                 namespace: PUBLIC_NAMESPACE.to_string(),
                 fair_share_weight: 1,
                 max_concurrent_jobs: None,
@@ -1606,6 +1615,7 @@ impl CoordinatorState {
                 allowed_pools: Some(Vec::new()),
                 require_sandboxed: true,
                 allow_auto_install: false,
+                auto_install_daily_limit: None,
                 namespace: String::new(),
                 fair_share_weight: 1,
                 max_concurrent_jobs: Some(0),
@@ -1618,6 +1628,7 @@ impl CoordinatorState {
             allowed_pools: None,
             require_sandboxed: self.config.resolved_require_sandboxed_workers(),
             allow_auto_install: true,
+            auto_install_daily_limit: None,
             namespace: LEGACY_NAMESPACE.to_string(),
             fair_share_weight: 1,
             max_concurrent_jobs: None,
@@ -2361,6 +2372,7 @@ impl CoordinatorState {
                 let RegistryInner {
                     workers,
                     auto_install_history,
+                    tenant_auto_install_quota,
                     ..
                 } = &mut *inner;
                 auto_install_history
@@ -2368,6 +2380,7 @@ impl CoordinatorState {
                 let effective_min_glibc = req.min_worker_glibc.as_ref().or(req.client_glibc.as_ref());
                 let requires_darwin_dsymutil =
                     crate::action_key::request_requires_darwin_dsymutil(req);
+                let mut candidate_workers = Vec::new();
                 for w in workers.values() {
                     if w.draining || !w.auto_install_toolchains || !worker_matches_access(w, access) {
                         continue;
@@ -2441,9 +2454,50 @@ impl CoordinatorState {
                         req.target_triple.clone(),
                         require_cranelift,
                     );
-                    if let Entry::Vacant(e) = auto_install_history.entry(key) {
-                        e.insert(now);
-                        auto_install_targets.push(w.tx.clone());
+                    if !auto_install_history.contains_key(&key) {
+                        candidate_workers.push((w.worker_id.clone(), w.tx.clone()));
+                    }
+                }
+                if !candidate_workers.is_empty() {
+                    let quota_allowed = match access.auto_install_daily_limit {
+                        Some(limit) => {
+                            let allowed = allow_tenant_auto_install_locked(
+                                tenant_auto_install_quota,
+                                &access.namespace,
+                                (
+                                    req.rustc_commit_hash.clone(),
+                                    req.target_triple.clone(),
+                                    require_cranelift,
+                                ),
+                                limit,
+                                now,
+                            );
+                            if !allowed {
+                                tracing::warn!(
+                                    tenant = %access.namespace,
+                                    limit,
+                                    commit_hash = %req.rustc_commit_hash,
+                                    target = %req.target_triple,
+                                    "tenant daily toolchain auto-install limit reached"
+                                );
+                            }
+                            allowed
+                        }
+                        None => true,
+                    };
+                    if quota_allowed {
+                        for (worker_id, tx) in candidate_workers {
+                            let key = (
+                                worker_id,
+                                req.rustc_commit_hash.clone(),
+                                req.target_triple.clone(),
+                                require_cranelift,
+                            );
+                            if let Entry::Vacant(e) = auto_install_history.entry(key) {
+                                e.insert(now);
+                                auto_install_targets.push(tx);
+                            }
+                        }
                     }
                 }
             }
@@ -5632,6 +5686,28 @@ fn worker_supports_c_job(w: &WorkerSessionEntry, target_triple: &str, language: 
         })
 }
 
+fn allow_tenant_auto_install_locked(
+    quota_map: &mut TenantAutoInstallQuotaMap,
+    tenant_id: &str,
+    tuple: TenantAutoInstallTuple,
+    limit: u32,
+    now: Instant,
+) -> bool {
+    if limit == 0 {
+        return false;
+    }
+    let entries = quota_map.entry(tenant_id.to_string()).or_default();
+    entries.retain(|(ts, _)| now.saturating_duration_since(*ts) < TENANT_AUTO_INSTALL_WINDOW);
+    if entries.iter().any(|(_, k)| k == &tuple) {
+        return true;
+    }
+    if entries.len() >= limit as usize {
+        return false;
+    }
+    entries.push((now, tuple));
+    true
+}
+
 fn worker_matches_access(w: &WorkerSessionEntry, access: &DispatchAccess) -> bool {
     (!access.require_sandboxed || w.sandbox_mode == SANDBOX_MODE_LINUX_NS)
         && access
@@ -8656,6 +8732,7 @@ mod tests {
             coordinator: CoordinatorConfig {
                 multi_tenant: true,
                 cgu_max_shards: 4,
+                tenant_auto_install_max_per_day: 0,
                 ..CoordinatorConfig::default()
             },
             ..Config::default()
@@ -9170,6 +9247,7 @@ mod tests {
             allowed_pools: Some(vec!["default".to_string()]),
             require_sandboxed: true,
             allow_auto_install: false,
+            auto_install_daily_limit: None,
             namespace: "filler".to_string(),
             fair_share_weight: 1,
             max_concurrent_jobs: Some(32),
@@ -9381,6 +9459,7 @@ mod tests {
             allowed_pools: Some(vec!["default".to_string()]),
             require_sandboxed: true,
             allow_auto_install: false,
+            auto_install_daily_limit: None,
             namespace: "cap2-tenant".to_string(),
             fair_share_weight: 1,
             max_concurrent_jobs: Some(3),
@@ -10219,6 +10298,7 @@ mod tests {
             allowed_pools: Some(vec!["default".to_string()]),
             require_sandboxed: true,
             allow_auto_install: false,
+            auto_install_daily_limit: None,
             namespace: "tenant-a".to_string(),
             fair_share_weight: 1,
             max_concurrent_jobs: Some(16),
@@ -10227,6 +10307,7 @@ mod tests {
             allowed_pools: Some(vec!["default".to_string()]),
             require_sandboxed: true,
             allow_auto_install: false,
+            auto_install_daily_limit: None,
             namespace: "tenant-b".to_string(),
             fair_share_weight: 1,
             max_concurrent_jobs: Some(1),
@@ -10370,6 +10451,7 @@ mod tests {
             allowed_pools: Some(vec!["default".to_string()]),
             require_sandboxed: true,
             allow_auto_install: false,
+            auto_install_daily_limit: None,
             namespace: "rg-tenant".to_string(),
             fair_share_weight: 1,
             max_concurrent_jobs: Some(5),
@@ -10506,6 +10588,7 @@ mod tests {
             allowed_pools: Some(vec!["default".to_string()]),
             require_sandboxed: true,
             allow_auto_install: false,
+            auto_install_daily_limit: None,
             namespace: "sym-tenant".to_string(),
             fair_share_weight: 1,
             max_concurrent_jobs: Some(32),
@@ -12352,6 +12435,7 @@ mod tests {
             allowed_pools: Some(vec!["default".to_string()]),
             require_sandboxed: true,
             allow_auto_install: false,
+            auto_install_daily_limit: None,
             namespace: "acme".to_string(),
             fair_share_weight: 1,
             max_concurrent_jobs: Some(8),
@@ -12443,5 +12527,227 @@ mod tests {
         assert_eq!(totals.active_compile_ms, final_trial_ms);
 
         state.unregister_worker_session("w-union", sid);
+    }
+
+    #[test]
+    fn tenant_auto_install_rate_limit_enforces_daily_cap_and_deduplicates_across_workers() {
+        use crate::coordinator::auth::TenantQuotas;
+
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                cgu_max_shards: 4,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        assert_eq!(cfg.coordinator.tenant_auto_install_max_per_day, 5);
+        let state = CoordinatorState::open(&cfg).unwrap();
+
+        let w_tok = AuthPrincipal::Worker {
+            token_id: "tok_w".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            worker_id_prefix: None,
+        };
+        let make_tc = |commit: &str| ToolchainInfo {
+            rustc_release: "1.99.0-nightly".to_string(),
+            commit_hash: commit.to_string(),
+            commit_date: "2026-11-03".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "21.1".to_string(),
+            target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+            cgu_sharding_supported: true,
+            supports_sysroot_lld_linking: false,
+            bitcode_sharding_supported: true,
+            llvm_targets: vec!["x86_64".to_string()],
+            parallel_frontend_supported: false,
+            cranelift_supported: false,
+            supports_darwin_lld_linking: false,
+        };
+        let reg_worker = |id: &str| {
+            let (tx, rx) = mpsc::channel(16);
+            let (sd_tx, _sd_rx) = oneshot::channel();
+            state
+                .register_worker_for_principal(
+                    &w_tok,
+                    state.alloc_session_id(),
+                    WorkerRegister {
+                        worker_id: id.to_string(),
+                        cpu_cores: 4,
+                        max_concurrent_jobs: 4,
+                        toolchains: vec![make_tc("c-baked")],
+                        auto_install_toolchains: true,
+                        speed_score: 5.0,
+                        tenant_pool: "default".to_string(),
+                        sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
+                        ..Default::default()
+                    },
+                    tx,
+                    sd_tx,
+                )
+                .unwrap();
+            rx
+        };
+
+        let acme = AuthPrincipal::Tenant {
+            tenant_id: "acme".to_string(),
+            token_id: "tok_acme".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            quotas: TenantQuotas::starter(),
+            suspended: false,
+        };
+        let beta = AuthPrincipal::Tenant {
+            tenant_id: "beta".to_string(),
+            token_id: "tok_beta".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            quotas: TenantQuotas::starter(),
+            suspended: false,
+        };
+        let prewarmer = AuthPrincipal::Prewarmer {
+            token_id: "tok_pw".to_string(),
+            allowed_pools: vec!["default".to_string()],
+        };
+        let acme_access = state.dispatch_access_for_principal(&acme);
+        let beta_access = state.dispatch_access_for_principal(&beta);
+        let pw_access = state.dispatch_access_for_principal(&prewarmer);
+        let legacy_access = state.dispatch_access_for_principal(&AuthPrincipal::Legacy);
+
+        assert!(acme_access.allow_auto_install);
+        assert_eq!(acme_access.auto_install_daily_limit, Some(5));
+        assert!(pw_access.allow_auto_install);
+        assert_eq!(pw_access.auto_install_daily_limit, None);
+        assert!(legacy_access.allow_auto_install);
+        assert_eq!(legacy_access.auto_install_daily_limit, None);
+
+        // 0 eligible workers -> must NOT burn a daily slot.
+        let mut req_no_workers = sharding_request();
+        req_no_workers.rustc_commit_hash = "c-no-worker".to_string();
+        req_no_workers.host_triple = "x86_64-unknown-linux-gnu".to_string();
+        req_no_workers.target_triple = "x86_64-unknown-linux-gnu".to_string();
+        match state.try_assign_job_for_waiter_with_access(
+            &req_no_workers,
+            None,
+            None,
+            true,
+            &acme_access,
+        ) {
+            AssignDecision::NoEligibleWorker { auto_install_targets } => {
+                assert!(auto_install_targets.is_empty());
+            }
+            other => panic!("expected NoEligibleWorker, got {other:?}"),
+        }
+
+        // Register 2 matching workers.
+        let _rx1 = reg_worker("w-1");
+        let _rx2 = reg_worker("w-2");
+
+        // 1. Distinct commits c1..=c5 each trigger InstallToolchain across BOTH workers (1 slot each).
+        for i in 1..=5 {
+            let mut req = sharding_request();
+            req.rustc_commit_hash = format!("c{i}");
+            req.host_triple = "x86_64-unknown-linux-gnu".to_string();
+            req.target_triple = "x86_64-unknown-linux-gnu".to_string();
+            match state.try_assign_job_for_waiter_with_access(&req, None, None, true, &acme_access)
+            {
+                AssignDecision::NoEligibleWorker { auto_install_targets } => {
+                    assert_eq!(
+                        auto_install_targets.len(),
+                        2,
+                        "commit c{i} should fan out to both workers"
+                    );
+                }
+                other => panic!("expected NoEligibleWorker for c{i}, got {other:?}"),
+            }
+        }
+
+        // 2. A 3rd worker joining for already-approved c1 gets InstallToolchain without burning a 6th slot.
+        let _rx3 = reg_worker("w-3");
+        let mut req_c1 = sharding_request();
+        req_c1.rustc_commit_hash = "c1".to_string();
+        req_c1.host_triple = "x86_64-unknown-linux-gnu".to_string();
+        req_c1.target_triple = "x86_64-unknown-linux-gnu".to_string();
+        match state.try_assign_job_for_waiter_with_access(&req_c1, None, None, true, &acme_access) {
+            AssignDecision::NoEligibleWorker { auto_install_targets } => {
+                assert_eq!(
+                    auto_install_targets.len(),
+                    1,
+                    "burst worker w-3 must receive InstallToolchain for already-approved c1"
+                );
+            }
+            other => panic!("expected NoEligibleWorker for c1 burst worker, got {other:?}"),
+        }
+
+        // 3. Distinct commit c6 is denied for acme and does NOT pollute auto_install_history.
+        let mut req_c6 = sharding_request();
+        req_c6.rustc_commit_hash = "c6".to_string();
+        req_c6.host_triple = "x86_64-unknown-linux-gnu".to_string();
+        req_c6.target_triple = "x86_64-unknown-linux-gnu".to_string();
+        match state.try_assign_job_for_waiter_with_access(&req_c6, None, None, true, &acme_access) {
+            AssignDecision::NoEligibleWorker { auto_install_targets } => {
+                assert!(
+                    auto_install_targets.is_empty(),
+                    "6th distinct commit c6 must be denied for acme"
+                );
+            }
+            other => panic!("expected NoEligibleWorker for c6, got {other:?}"),
+        }
+
+        // 4. Tenant beta has its own independent 5/day quota and CAN install c6 on all 3 workers.
+        match state.try_assign_job_for_waiter_with_access(&req_c6, None, None, true, &beta_access) {
+            AssignDecision::NoEligibleWorker { auto_install_targets } => {
+                assert_eq!(
+                    auto_install_targets.len(),
+                    3,
+                    "beta must still install c6 across all 3 workers because acme denial did not pollute auto_install_history"
+                );
+            }
+            other => panic!("expected NoEligibleWorker for beta c6, got {other:?}"),
+        }
+
+        // 5. Verify 24h rolling window expiry directly by advancing time forward.
+        let mut quota_map = HashMap::new();
+        let t0 = Instant::now();
+        for i in 1..=5 {
+            assert!(allow_tenant_auto_install_locked(
+                &mut quota_map,
+                "acme",
+                (format!("c{i}"), "x86_64-unknown-linux-gnu".to_string(), false),
+                5,
+                t0,
+            ));
+        }
+        // Same tuple still allowed, 6th distinct tuple denied before 24h expires.
+        assert!(allow_tenant_auto_install_locked(
+            &mut quota_map,
+            "acme",
+            ("c1".to_string(), "x86_64-unknown-linux-gnu".to_string(), false),
+            5,
+            t0 + Duration::from_secs(60),
+        ));
+        assert!(!allow_tenant_auto_install_locked(
+            &mut quota_map,
+            "acme",
+            ("c6".to_string(), "x86_64-unknown-linux-gnu".to_string(), false),
+            5,
+            t0 + TENANT_AUTO_INSTALL_WINDOW - Duration::from_secs(1),
+        ));
+        // At t0 + TENANT_AUTO_INSTALL_WINDOW, old entries expire and c6 succeeds.
+        assert!(allow_tenant_auto_install_locked(
+            &mut quota_map,
+            "acme",
+            ("c6".to_string(), "x86_64-unknown-linux-gnu".to_string(), false),
+            5,
+            t0 + TENANT_AUTO_INSTALL_WINDOW,
+        ));
+        // limit == 0 always denies.
+        assert!(!allow_tenant_auto_install_locked(
+            &mut quota_map,
+            "zero",
+            ("c1".to_string(), "x86_64-unknown-linux-gnu".to_string(), false),
+            0,
+            t0,
+        ));
     }
 }
