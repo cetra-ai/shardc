@@ -1,6 +1,13 @@
 use std::fs::File;
 use std::io::{self, Read as _, Seek as _};
 use std::path::{Component, Path, PathBuf};
+#[cfg(unix)]
+use std::sync::atomic::AtomicU64;
+
+const MAX_REMOVE_DEPTH: usize = 64;
+
+#[cfg(unix)]
+static HARDLINK_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn validate_rel_components(rel_path: &Path) -> io::Result<Vec<&std::ffi::OsStr>> {
     if rel_path.as_os_str().is_empty() {
@@ -35,12 +42,13 @@ fn validate_rel_components(rel_path: &Path) -> io::Result<Vec<&std::ffi::OsStr>>
 
 #[cfg(unix)]
 mod imp {
-    use std::ffi::{CString, OsStr};
+    use std::ffi::{CStr, CString, OsStr};
     use std::fs::File;
     use std::io;
     use std::os::unix::ffi::OsStrExt as _;
-    use std::os::unix::io::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::io::{AsRawFd as _, FromRawFd as _, IntoRawFd as _, OwnedFd, RawFd};
     use std::path::Path;
+    use std::sync::atomic::Ordering;
 
     fn os_str_to_cstr(s: &OsStr) -> io::Result<CString> {
         CString::new(s.as_bytes()).map_err(|_| {
@@ -112,6 +120,357 @@ mod imp {
 
         Ok(File::from(file_fd))
     }
+
+    pub(super) fn open_confined_dir_nofollow(
+        root_dir: &Path,
+        parts: &[&OsStr],
+    ) -> io::Result<OwnedFd> {
+        let root_c = os_str_to_cstr(root_dir.as_os_str())?;
+        let mut dir_fd = open_with_retry(|| unsafe {
+            libc::open(
+                root_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        })?;
+
+        for seg in parts {
+            let seg_c = os_str_to_cstr(seg)?;
+            dir_fd = open_with_retry(|| unsafe {
+                libc::openat(
+                    dir_fd.as_raw_fd(),
+                    seg_c.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            })?;
+        }
+
+        Ok(dir_fd)
+    }
+
+    pub(super) fn hardlink_confined_regular_file(
+        src_root: &Path,
+        src_rel: &Path,
+        src_parts: &[&OsStr],
+        dst_root: &Path,
+        dst_parts: &[&OsStr],
+        replace_existing: bool,
+        enforce_readonly_0444: bool,
+    ) -> io::Result<()> {
+        let (dst_leaf, dst_parents) = dst_parts
+            .split_last()
+            .expect("validated dst_rel has >= 1 component");
+        let dst_dir_fd = open_confined_dir_nofollow(dst_root, dst_parents)?;
+        let src_file = open_confined_regular_file(src_root, src_rel, src_parts)?;
+
+        let mut src_st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(src_file.as_raw_fd(), &mut src_st) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut dst_st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(dst_dir_fd.as_raw_fd(), &mut dst_st) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if src_st.st_dev != dst_st.st_dev {
+            return Err(io::Error::from_raw_os_error(libc::EXDEV));
+        }
+
+        if enforce_readonly_0444 {
+            loop {
+                let rc = unsafe { libc::fchmod(src_file.as_raw_fd(), 0o444 as libc::mode_t) };
+                if rc == 0 {
+                    break;
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+
+        let dst_dir_raw = dst_dir_fd.as_raw_fd();
+
+        #[cfg(target_os = "linux")]
+        let link_to = {
+            let proc_fd_c = CString::new(format!("/proc/self/fd/{}", src_file.as_raw_fd()))
+                .expect("numeric fd path has no NUL");
+            move |target_c: &CStr| -> io::Result<()> {
+                let rc = unsafe {
+                    libc::linkat(
+                        libc::AT_FDCWD,
+                        proc_fd_c.as_ptr(),
+                        dst_dir_raw,
+                        target_c.as_ptr(),
+                        libc::AT_SYMLINK_FOLLOW,
+                    )
+                };
+                if rc != 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            }
+        };
+
+        #[cfg(not(target_os = "linux"))]
+        let link_to = {
+            let (src_leaf, src_parents) = src_parts
+                .split_last()
+                .expect("validated src_rel has >= 1 component");
+            let src_parent_fd = open_confined_dir_nofollow(src_root, src_parents)?;
+            let src_leaf_c = os_str_to_cstr(src_leaf)?;
+            move |target_c: &CStr| -> io::Result<()> {
+                let rc = unsafe {
+                    libc::linkat(
+                        src_parent_fd.as_raw_fd(),
+                        src_leaf_c.as_ptr(),
+                        dst_dir_raw,
+                        target_c.as_ptr(),
+                        0,
+                    )
+                };
+                if rc != 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            }
+        };
+
+        let dst_leaf_c = os_str_to_cstr(dst_leaf)?;
+        if replace_existing {
+            let seq = super::HARDLINK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_name = format!(".tmp.{}.{}", std::process::id(), seq);
+            let tmp_c = CString::new(tmp_name).expect("ascii tmp name has no NUL");
+            link_to(&tmp_c)?;
+            if unsafe {
+                libc::renameat(
+                    dst_dir_raw,
+                    tmp_c.as_ptr(),
+                    dst_dir_raw,
+                    dst_leaf_c.as_ptr(),
+                )
+            } != 0
+            {
+                let err = io::Error::last_os_error();
+                unsafe {
+                    libc::unlinkat(dst_dir_raw, tmp_c.as_ptr(), 0);
+                }
+                return Err(err);
+            }
+        } else {
+            link_to(&dst_leaf_c)?;
+        }
+        drop(dst_dir_fd);
+
+        Ok(())
+    }
+
+    struct DirGuard(*mut libc::DIR);
+
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    libc::closedir(self.0);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn clear_errno() {
+        #[cfg(target_os = "linux")]
+        unsafe {
+            *libc::__errno_location() = 0;
+        }
+        #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "ios"))]
+        unsafe {
+            *libc::__error() = 0;
+        }
+    }
+
+    fn remove_dir_children_and_self(
+        parent_fd: RawFd,
+        name_c: &CStr,
+        dir_fd: OwnedFd,
+        depth: usize,
+    ) -> io::Result<()> {
+        if depth >= super::MAX_REMOVE_DEPTH {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "confined directory removal exceeded maximum recursion depth",
+            ));
+        }
+
+        let raw_dir_fd = dir_fd.into_raw_fd();
+        let dir_ptr = unsafe { libc::fdopendir(raw_dir_fd) };
+        if dir_ptr.is_null() {
+            let err = io::Error::last_os_error();
+            unsafe {
+                libc::close(raw_dir_fd);
+            }
+            return Err(err);
+        }
+        let dir_guard = DirGuard(dir_ptr);
+
+        let mut children: Vec<CString> = Vec::new();
+        loop {
+            unsafe { clear_errno() };
+            let entry = unsafe { libc::readdir(dir_guard.0) };
+            if entry.is_null() {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error().unwrap_or(0) != 0 {
+                    return Err(err);
+                }
+                break;
+            }
+            let entry_name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+            let bytes = entry_name.to_bytes();
+            if bytes == b"." || bytes == b".." {
+                continue;
+            }
+            children.push(entry_name.to_owned());
+        }
+
+        let sub_fd = open_with_retry(|| unsafe {
+            libc::fcntl(libc::dirfd(dir_guard.0), libc::F_DUPFD_CLOEXEC, 0)
+        })?;
+        drop(dir_guard);
+
+        for child in &children {
+            remove_entry_at(sub_fd.as_raw_fd(), child, depth + 1)?;
+        }
+        drop(sub_fd);
+
+        if unsafe { libc::unlinkat(parent_fd, name_c.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::ENOENT) {
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_entry_at(parent_fd: RawFd, name_c: &CStr, depth: usize) -> io::Result<()> {
+        match open_with_retry(|| unsafe {
+            libc::openat(
+                parent_fd,
+                name_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        }) {
+            Ok(dir_fd) => remove_dir_children_and_self(parent_fd, name_c, dir_fd, depth),
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(()),
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::ENOTDIR) | Some(libc::ELOOP)
+                ) =>
+            {
+                if unsafe { libc::unlinkat(parent_fd, name_c.as_ptr(), 0) } != 0 {
+                    let uerr = io::Error::last_os_error();
+                    if uerr.raw_os_error() == Some(libc::ENOENT) {
+                        return Ok(());
+                    }
+                    if matches!(
+                        uerr.raw_os_error(),
+                        Some(libc::EISDIR) | Some(libc::EPERM)
+                    ) {
+                        // Entry raced into a directory between openat and unlinkat.
+                        let dir_fd = open_with_retry(|| unsafe {
+                            libc::openat(
+                                parent_fd,
+                                name_c.as_ptr(),
+                                libc::O_RDONLY
+                                    | libc::O_DIRECTORY
+                                    | libc::O_NOFOLLOW
+                                    | libc::O_CLOEXEC,
+                            )
+                        })?;
+                        return remove_dir_children_and_self(parent_fd, name_c, dir_fd, depth);
+                    }
+                    return Err(uerr);
+                }
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(super) fn remove_dir_all_confined(root_dir: &Path, parts: &[&OsStr]) -> io::Result<()> {
+        let (leaf, parents) = parts
+            .split_last()
+            .expect("validated rel_path has >= 1 component");
+        let parent_fd = match open_confined_dir_nofollow(root_dir, parents) {
+            Ok(fd) => fd,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let leaf_c = os_str_to_cstr(leaf)?;
+        remove_entry_at(parent_fd.as_raw_fd(), &leaf_c, 0)
+    }
+
+    pub(super) fn connect_confined_unix_stream(
+        root_dir: &Path,
+        rel_path: &Path,
+        parts: &[&OsStr],
+    ) -> io::Result<std::os::unix::net::UnixStream> {
+        let (leaf, parents) = parts
+            .split_last()
+            .expect("validated rel_path has >= 1 component");
+        let parent_fd = open_confined_dir_nofollow(root_dir, parents)?;
+
+        #[cfg(target_os = "linux")]
+        {
+            let leaf_c = os_str_to_cstr(leaf)?;
+            let path_fd = open_with_retry(|| unsafe {
+                libc::openat(
+                    parent_fd.as_raw_fd(),
+                    leaf_c.as_ptr(),
+                    libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            })?;
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(path_fd.as_raw_fd(), &mut st) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFSOCK {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("confined path {} is not a Unix socket", rel_path.display()),
+                ));
+            }
+            let proc_path = format!("/proc/self/fd/{}", path_fd.as_raw_fd());
+            std::os::unix::net::UnixStream::connect(proc_path)
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            use std::os::unix::fs::FileTypeExt as _;
+            let _ = leaf;
+            drop(parent_fd);
+            let mut cur = root_dir.to_path_buf();
+            for seg in parts {
+                cur.push(seg);
+                let meta = std::fs::symlink_metadata(&cur)?;
+                if meta.file_type().is_symlink() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("confined path {} traverses symlink", rel_path.display()),
+                    ));
+                }
+            }
+            let leaf_meta = std::fs::symlink_metadata(&cur)?;
+            if !leaf_meta.file_type().is_socket() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("confined path {} is not a Unix socket", rel_path.display()),
+                ));
+            }
+            std::os::unix::net::UnixStream::connect(cur)
+        }
+    }
 }
 
 #[cfg(not(unix))]
@@ -152,6 +511,89 @@ mod imp {
         }
         Ok(file)
     }
+
+    pub(super) fn hardlink_confined_regular_file(
+        _src_root: &Path,
+        _src_rel: &Path,
+        _src_parts: &[&OsStr],
+        _dst_root: &Path,
+        _dst_parts: &[&OsStr],
+        _replace_existing: bool,
+        _enforce_readonly_0444: bool,
+    ) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "hardlink_confined_regular_file is only supported on Unix",
+        ))
+    }
+
+    pub(super) fn remove_dir_all_confined(_root_dir: &Path, _parts: &[&OsStr]) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "remove_dir_all_confined is only supported on Unix",
+        ))
+    }
+}
+
+/// Opens `rel_path` strictly beneath `root_dir` as a directory fd using
+/// `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` at every component.
+/// Supports `rel_path == Path::new("")` (opening `root_dir` itself with `O_DIRECTORY | O_NOFOLLOW`).
+#[cfg(unix)]
+pub fn open_confined_dir_nofollow(
+    root_dir: &Path,
+    rel_path: &Path,
+) -> io::Result<std::os::fd::OwnedFd> {
+    if rel_path.as_os_str().is_empty() {
+        return imp::open_confined_dir_nofollow(root_dir, &[]);
+    }
+    let parts = validate_rel_components(rel_path)?;
+    imp::open_confined_dir_nofollow(root_dir, &parts)
+}
+
+/// Verifies `src_rel` under `src_root` is a regular file (`open_confined_regular_file`: `O_NOFOLLOW`, `S_IFREG`)
+/// on the exact same filesystem (`st_dev`) as `dst_root`'s parent dir (returning `EXDEV` if mismatched).
+/// Parent directory of `dst_rel` under `dst_root` MUST already exist (opened via `open_confined_dir_nofollow`).
+/// If `enforce_readonly_0444`, calls `fchmod(src_fd, 0o444)` on the verified open fd.
+/// Atomically installs a hardlink at `dst_rel` under `dst_root`.
+pub fn hardlink_confined_regular_file(
+    src_root: &Path,
+    src_rel: &Path,
+    dst_root: &Path,
+    dst_rel: &Path,
+    replace_existing: bool,
+    enforce_readonly_0444: bool,
+) -> io::Result<()> {
+    let src_parts = validate_rel_components(src_rel)?;
+    let dst_parts = validate_rel_components(dst_rel)?;
+    imp::hardlink_confined_regular_file(
+        src_root,
+        src_rel,
+        &src_parts,
+        dst_root,
+        &dst_parts,
+        replace_existing,
+        enforce_readonly_0444,
+    )
+}
+
+/// Symlink-safely removes `rel_path` (directory tree or single non-directory entry/symlink) strictly
+/// beneath `root_dir` using `openat(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` + `fdopendir` +
+/// `readdir` + `unlinkat(0 | AT_REMOVEDIR)` with a hard recursion cap (`MAX_REMOVE_DEPTH = 64`).
+/// Rejects empty `rel_path` (never removes `root_dir` itself) or non-`Normal` components.
+/// Returns `Ok(())` if `rel_path` does not exist (`ENOENT`).
+pub fn remove_dir_all_confined(root_dir: &Path, rel_path: &Path) -> io::Result<()> {
+    let parts = validate_rel_components(rel_path)?;
+    imp::remove_dir_all_confined(root_dir, &parts)
+}
+
+/// Race-free, symlink-proof Unix Domain Socket connect strictly beneath `root_dir`.
+#[cfg(unix)]
+pub fn connect_confined_unix_stream(
+    root_dir: &Path,
+    rel_path: &Path,
+) -> io::Result<std::os::unix::net::UnixStream> {
+    let parts = validate_rel_components(rel_path)?;
+    imp::connect_confined_unix_stream(root_dir, rel_path, &parts)
 }
 
 /// Safely opens a regular file strictly beneath `root_dir` at relative path `rel_path`,
@@ -371,5 +813,181 @@ mod tests {
             resolve_rel_under_root(root, "/__shardc__/emit", Path::new("/etc/passwd")),
             None
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hardlink_connect_and_remove_dir_all_confined_reject_symlink_escapes() {
+        use std::io::Write as _;
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::Builder::new()
+            .prefix("sfs-")
+            .tempdir_in("/tmp")
+            .expect("tempdir");
+        let root = dir.path();
+
+        let src_dir = root.join("src");
+        let dst_dir = root.join("dst");
+        let outside_dir = tempfile::Builder::new()
+            .prefix("sfs-out-")
+            .tempdir_in("/tmp")
+            .expect("outside tempdir");
+        std::fs::create_dir_all(src_dir.join("sub")).unwrap();
+        std::fs::create_dir_all(dst_dir.join("drives")).unwrap();
+
+        let tc1 = src_dir.join("sub/tc1.erofs");
+        let tc2 = src_dir.join("sub/tc2.erofs");
+        std::fs::write(&tc1, b"erofs-v1").unwrap();
+        std::fs::write(&tc2, b"erofs-v2").unwrap();
+
+        // 1. hardlink_confined_regular_file enforces 0444 and rejects EEXIST when replace_existing = false.
+        hardlink_confined_regular_file(
+            &src_dir,
+            Path::new("sub/tc1.erofs"),
+            &dst_dir,
+            Path::new("drives/tc0.erofs"),
+            false,
+            true,
+        )
+        .expect("initial hardlink");
+
+        let linked_meta = std::fs::symlink_metadata(dst_dir.join("drives/tc0.erofs")).unwrap();
+        assert_eq!(linked_meta.permissions().mode() & 0o777, 0o444);
+        assert_eq!(
+            linked_meta.ino(),
+            std::fs::symlink_metadata(&tc1).unwrap().ino()
+        );
+
+        let eexist = hardlink_confined_regular_file(
+            &src_dir,
+            Path::new("sub/tc2.erofs"),
+            &dst_dir,
+            Path::new("drives/tc0.erofs"),
+            false,
+            true,
+        )
+        .expect_err("duplicate without replace_existing must fail");
+        assert_eq!(eexist.kind(), io::ErrorKind::AlreadyExists);
+
+        // 2. Atomic replace_existing = true swaps inode cleanly.
+        hardlink_confined_regular_file(
+            &src_dir,
+            Path::new("sub/tc2.erofs"),
+            &dst_dir,
+            Path::new("drives/tc0.erofs"),
+            true,
+            true,
+        )
+        .expect("atomic replace");
+        assert_eq!(
+            std::fs::read(dst_dir.join("drives/tc0.erofs")).unwrap(),
+            b"erofs-v2"
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(dst_dir.join("drives/tc0.erofs"))
+                .unwrap()
+                .ino(),
+            std::fs::symlink_metadata(&tc2).unwrap().ino()
+        );
+
+        // 3. Symlink src and symlink dst parent dir are rejected.
+        std::fs::write(outside_dir.path().join("outside.erofs"), b"outside").unwrap();
+        symlink(
+            outside_dir.path().join("outside.erofs"),
+            src_dir.join("sub/sym.erofs"),
+        )
+        .unwrap();
+        assert!(
+            hardlink_confined_regular_file(
+                &src_dir,
+                Path::new("sub/sym.erofs"),
+                &dst_dir,
+                Path::new("drives/sym.erofs"),
+                false,
+                true,
+            )
+            .is_err()
+        );
+        symlink(outside_dir.path(), dst_dir.join("sym_dir")).unwrap();
+        assert!(
+            hardlink_confined_regular_file(
+                &src_dir,
+                Path::new("sub/tc1.erofs"),
+                &dst_dir,
+                Path::new("sym_dir/escape.erofs"),
+                false,
+                true,
+            )
+            .is_err()
+        );
+
+        // 4. connect_confined_unix_stream connects to a confined socket and rejects a symlink to an outside listener.
+        let run_dir = dst_dir.join("run");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let sock_path = run_dir.join("api.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let accept_thread = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            conn.write_all(b"pong").unwrap();
+        });
+        let mut client =
+            connect_confined_unix_stream(&dst_dir, Path::new("run/api.sock")).expect("connect UDS");
+        let mut buf = [0u8; 4];
+        client.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"pong");
+        accept_thread.join().unwrap();
+
+        let outside_sock_path = outside_dir.path().join("outside.sock");
+        let _outside_listener = UnixListener::bind(&outside_sock_path).unwrap();
+        symlink(&outside_sock_path, run_dir.join("escape.sock")).unwrap();
+        let sym_sock_err = connect_confined_unix_stream(&dst_dir, Path::new("run/escape.sock"))
+            .expect_err("symlinked UDS must be rejected");
+        assert_eq!(sym_sock_err.kind(), io::ErrorKind::InvalidInput);
+
+        // Regular file is also rejected by connect_confined_unix_stream.
+        std::fs::write(run_dir.join("not_a_sock"), b"hi").unwrap();
+        let reg_sock_err = connect_confined_unix_stream(&dst_dir, Path::new("run/not_a_sock"))
+            .expect_err("regular file must be rejected as UDS");
+        assert_eq!(reg_sock_err.kind(), io::ErrorKind::InvalidInput);
+
+        // 5. remove_dir_all_confined rejects empty/traversal, handles ENOENT, removes single non-dir/symlink,
+        // and removes nested tree containing symlink to outside dir WITHOUT touching outside canary!
+        assert_eq!(
+            remove_dir_all_confined(&dst_dir, Path::new(""))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            remove_dir_all_confined(&dst_dir, Path::new("../outside"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        remove_dir_all_confined(&dst_dir, Path::new("does_not_exist"))
+            .expect("ENOENT returns Ok(())");
+
+        let canary = outside_dir.path().join("canary.txt");
+        std::fs::write(&canary, b"keep-me").unwrap();
+        let tree = dst_dir.join("vm_tree/nested");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(tree.join("state"), b"abc").unwrap();
+        symlink(outside_dir.path(), tree.join("escape_link")).unwrap();
+        symlink(&canary, dst_dir.join("vm_tree/canary_link")).unwrap();
+
+        remove_dir_all_confined(&dst_dir, Path::new("vm_tree")).expect("remove tree");
+        assert!(!dst_dir.join("vm_tree").exists());
+        assert_eq!(std::fs::read(&canary).unwrap(), b"keep-me");
+
+        // Single file and single symlink removal.
+        std::fs::write(dst_dir.join("single.txt"), b"x").unwrap();
+        symlink(&canary, dst_dir.join("single_sym")).unwrap();
+        remove_dir_all_confined(&dst_dir, Path::new("single.txt")).unwrap();
+        remove_dir_all_confined(&dst_dir, Path::new("single_sym")).unwrap();
+        assert!(!dst_dir.join("single.txt").exists());
+        assert!(!dst_dir.join("single_sym").exists());
+        assert_eq!(std::fs::read(&canary).unwrap(), b"keep-me");
     }
 }

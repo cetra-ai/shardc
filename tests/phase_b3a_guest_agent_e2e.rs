@@ -506,6 +506,9 @@ fn build_rustc_job_req(
         rustc_release: tc.info.rustc_release.clone(),
         parallel_frontend_threads: 1,
         cpu_slots: 1,
+        enable_pipelining: false,
+        enable_slot_control: false,
+        bitcode_shard_spec: None,
     }
 }
 
@@ -1479,6 +1482,9 @@ fn dummy_rustc_job_req(job_id: &str) -> RunRustcJobRequest {
         rustc_release: "1.99.0".to_string(),
         parallel_frontend_threads: 1,
         cpu_slots: 1,
+        enable_pipelining: false,
+        enable_slot_control: false,
+        bitcode_shard_spec: None,
     }
 }
 

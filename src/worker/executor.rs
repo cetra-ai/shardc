@@ -28,8 +28,8 @@ const RSP_ARG_THRESHOLD_BYTES: usize = 128 * 1024;
 pub(crate) const MAX_MISSING_NATIVE_LIBS: usize = 64;
 pub(crate) const MAX_MISSING_NATIVE_LIB_NAME_BYTES: usize = 128;
 const MAX_DEPFILE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_PIPELINED_RMETA_BYTES: usize = 64 * 1024 * 1024;
-const MAX_PIPELINED_METADATA_EVENTS: usize = 32;
+pub(crate) const MAX_PIPELINED_RMETA_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_PIPELINED_METADATA_EVENTS: usize = 32;
 const MAX_SENTINEL_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_RUSTC_STDIO_BYTES: usize = 16 * 1024 * 1024; // 16 MiB per stream
 pub(crate) const MAX_STDERR_LINE_BYTES: usize = 1024 * 1024; // 1 MiB max buffered line for JSON artifact scanning
@@ -96,6 +96,15 @@ pub trait OutputUploader: Send + Sync {
         entries: Vec<OutputUploadEntry>,
     ) -> anyhow::Result<()> {
         self.upload_blob_entries(entries).await
+    }
+
+    async fn upload_pipelined_blob(&self, digest: &str, data: Vec<u8>) -> anyhow::Result<()> {
+        self.upload_blob_entries(vec![OutputUploadEntry {
+            digest: digest.to_string(),
+            is_executable: false,
+            payload: OutputUploadPayload::Bytes(data),
+        }])
+        .await
     }
 
     async fn download_blob_bytes(
@@ -3097,14 +3106,7 @@ impl Executor for LocalProcessExecutor {
                     let inline_blob = if data.len() <= MAX_INLINE_OUTPUT_FILE_BYTES {
                         Some(encode_inline_blob(digest.clone(), data))
                     } else {
-                        if let Err(e) = uploader_c
-                            .upload_blob_entries(vec![OutputUploadEntry {
-                                digest: digest.clone(),
-                                is_executable: false,
-                                payload: OutputUploadPayload::Bytes(data),
-                            }])
-                            .await
-                        {
+                        if let Err(e) = uploader_c.upload_pipelined_blob(&digest, data).await {
                             tracing::debug!(
                                 %digest,
                                 error = %e,
