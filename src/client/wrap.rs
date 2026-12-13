@@ -25,18 +25,16 @@ use crate::client::classify::{
 use crate::client::collect::{
     ClippyConfigSource, CollectOptions, append_in_target_native_so_stubs_daemon,
     append_in_target_native_so_stubs_sync, collect_cargo_inputs_with_daemon_options,
-    collect_cargo_inputs_with_options, detect_crates_io_hint, detect_is_workspace_crate,
-    discover_clippy_config,
+    collect_cargo_inputs_with_options, detect_is_workspace_crate, discover_clippy_config,
 };
 use crate::client::daemon::{
-    CachedBaseSysrootMeta, ClientShardsEvent, ClusterCapabilities, DaemonClient,
-    ExecuteRemoteStreamEvent, LocalPermitHandle, PipelinedMetadataDelivery, RemoteDaemonOutcome,
-    WireRemapOverride,
+    ClientShardsEvent, ClusterCapabilities, DaemonClient, ExecuteRemoteStreamEvent,
+    LocalPermitHandle, PipelinedMetadataDelivery, RemoteDaemonOutcome, WireRemapOverride,
 };
 use crate::client::dag::{
-    ArtifactKind, BUILD_RECIPE_VERSION, BuildRecipe, DagStore, DepEntry, NativeLibKind,
-    NativeLibSpec, RecipeExtern, SHADOW_TAINT_RECORD_VERSION, ShadowTaintRecord,
-    filter_native_libs_for_dag_record, is_standard_os_runtime_lib_for_target,
+    ArtifactKind, BUILD_RECIPE_VERSION, BuildRecipe, DagStore, DepEntry, NativeLibSpec,
+    RecipeExtern, SHADOW_TAINT_RECORD_VERSION, ShadowTaintRecord,
+    filter_native_libs_for_dag_record,
 };
 use crate::client::shadow::{
     ShadowResolveContext, apply_shadow_substitutions_to_resolved_deps, resolve_shadow_proc_macros,
@@ -59,8 +57,7 @@ use crate::client::rewrite::{
     verify_env_dep_lines,
 };
 use crate::client::sysroot::{
-    AugmentedSysrootRequest, BaseSysrootCacheData, ElfStubCache, ExternalLibKind,
-    ExternalLibRequest, SysrootFlavor, build_augmented_sysroot,
+    BaseSysrootCacheData, ElfStubCache, ExternalLibRequest, SysrootFlavor,
     build_client_base_sysroot_with_data,
 };
 use crate::client::trace::TraceSession;
@@ -69,11 +66,11 @@ use crate::proto::cas_service_client::CasServiceClient;
 use crate::proto::execution_service_client::ExecutionServiceClient;
 use crate::proto::identity_service_client::IdentityServiceClient;
 use crate::proto::{
-    ActionResult, BlobChunk, CANONICAL_PREFIX, ClusterStatus, CratesIoHint, DownloadBlobRequest,
-    DriverKind, ExecuteRequest, FindMissingBlobsRequest, GetActionResultRequest,
-    GetClusterStatusRequest, GlibcVersion, HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES,
-    InlineBlob, InputFile, InputKind, LinkMode, MAX_GRPC_MESSAGE_BYTES,
-    MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile, PROTOCOL_VERSION, WhoAmIRequest, execute_event,
+    ActionResult, BlobChunk, CANONICAL_PREFIX, ClusterStatus, DownloadBlobRequest, DriverKind,
+    ExecuteRequest, FindMissingBlobsRequest, GetActionResultRequest, GetClusterStatusRequest,
+    GlibcVersion, HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputFile,
+    InputKind, LinkMode, MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile,
+    PROTOCOL_VERSION, WhoAmIRequest, execute_event,
 };
 use crate::stub::{
     StubArtifactKind, StubMetadata, is_stub_eligible_output, read_stub_file, write_stub_atomic,
@@ -90,6 +87,17 @@ use crate::worker::toolchain::detect_glibc_version;
 
 pub use crate::client::wrap_common::WrapOutput;
 pub(crate) use crate::client::wrap_common::resolve_local_program;
+use crate::client::remote_link::{
+    DaemonSysrootRequest, SysrootManifestDigests, build_augmented_sysroot_direct,
+    build_extra_dep_args, build_proactive_external_lib_requests, collect_crates_io_hints,
+    collect_mapping_dep_dirs, compute_needs_external_sysroot, has_non_portable_local_so_dep,
+    insert_sysroot_bundle_blobs, is_remote_link_target_eligible,
+    is_split_debuginfo_remote_supported, merge_reactive_lib_requests,
+    prepare_daemon_remote_link_sysroot, resolve_transitive_deps, rewrite_direct_extern_args,
+    select_remote_link_mode, should_allow_cgu_sharding, should_prepare_base_sysroot,
+    should_prefer_remote_queue, should_set_no_cache_for_remote_link,
+    try_reactive_daemon_sysroot_upgrade, upsert_sysroot_manifest_entries,
+};
 use crate::client::wrap_common::{
     MaterializeError, ProbedToolchain, copy_staged_to_dest_atomic, error_wrap_output,
     exit_code_from_status, finish_trace_and_upload_span, maybe_codesign_staged_macho,
@@ -394,42 +402,6 @@ pub async fn run_wrap_captured(
     run_wrap_with_env(config, rustc_path, args, cwd, &client_env).await
 }
 
-fn should_allow_cgu_sharding(client_cgu_sharding: bool, is_metadata_only: bool) -> bool {
-    client_cgu_sharding && !is_metadata_only
-}
-
-/// Returns whether Action Cache lookup/writes should be disabled (`ExecuteRequest.no_cache`)
-/// for an invocation, enabling caching for `LinkMode::ClientVirtualSysroot` non-`proc-macro`
-/// executables when `cache_linked_binaries` is enabled.
-fn should_set_no_cache_for_remote_link(
-    is_remote_link: bool,
-    is_proc_macro_crate: bool,
-    selected_link_mode: Option<LinkMode>,
-    client_no_cache: bool,
-    cache_linked_binaries: bool,
-) -> bool {
-    if is_remote_link && !is_proc_macro_crate {
-        if selected_link_mode == Some(LinkMode::ClientVirtualSysroot) && cache_linked_binaries {
-            client_no_cache
-        } else {
-            true
-        }
-    } else {
-        client_no_cache
-    }
-}
-
-/// Returns whether remote execution should wait in the extended BwoB remote queue rather than
-/// overflowing to local execution (`thin-client` mode or stub hydration above the local threshold).
-fn should_prefer_remote_queue(
-    bwob_enabled: bool,
-    bwob_local_overflow: bool,
-    stub_bytes_to_hydrate: u64,
-    bwob_max_local_hydrate_bytes: u64,
-) -> bool {
-    bwob_enabled && (!bwob_local_overflow || stub_bytes_to_hydrate > bwob_max_local_hydrate_bytes)
-}
-
 /// Returns whether speculative local hedging is permitted for a remote-eligible invocation.
 fn should_allow_speculative_hedge(
     colocated_worker: bool,
@@ -516,441 +488,6 @@ fn dag_context_from_classified(classified: &ClassifiedRemote) -> DagLocalContext
         out_dir: classified.client_out_dir.clone(),
         has_untracked_externs: false,
         cli_native_libs: classified.cli_native_libs.clone(),
-    }
-}
-
-fn is_split_debuginfo_remote_supported(
-    mode: Option<&str>,
-    target_triple: &str,
-    is_metadata_only: bool,
-) -> bool {
-    match mode {
-        None | Some("off") => true,
-        Some("packed" | "unpacked") => is_metadata_only || target_triple.contains("-apple-"),
-        Some(_) => false,
-    }
-}
-
-fn collect_crates_io_hints(
-    manifest_dir: Option<&Path>,
-    input_manifest: &[InputFile],
-    client_env: &HashMap<String, String>,
-    max_source_bytes: u64,
-    enabled: bool,
-) -> Vec<CratesIoHint> {
-    if !enabled {
-        return Vec::new();
-    }
-    let Some(mdir) = manifest_dir else {
-        return Vec::new();
-    };
-    let Some(entry) = input_manifest
-        .iter()
-        .find(|f| f.kind == InputKind::TreeBundle as i32 && f.canonical_path == "src")
-    else {
-        return Vec::new();
-    };
-    match detect_crates_io_hint(mdir, &entry.digest, client_env, max_source_bytes) {
-        Some(hint) => vec![hint],
-        None => Vec::new(),
-    }
-}
-
-/// Tracks the active sysroot manifest digests across initial setup and reactive retry.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct SysrootManifestDigests {
-    /// `"sysroot"` on Linux, `"sysroot/sdk"` on Darwin.
-    primary: String,
-    /// Darwin-only `"sysroot/metadata.json"` digest.
-    metadata: Option<String>,
-    /// Darwin-only optional `"sysroot/ext"` digest.
-    ext: Option<String>,
-}
-
-impl SysrootManifestDigests {
-    fn from_cached_meta(meta: &CachedBaseSysrootMeta) -> Self {
-        Self {
-            primary: meta.digest.clone(),
-            metadata: meta.metadata_digest.clone(),
-            ext: meta.ext_digest.clone(),
-        }
-    }
-
-    fn from_bundle(bundle: &crate::client::sysroot::BaseSysrootBundle) -> Self {
-        Self {
-            primary: bundle.digest.clone(),
-            metadata: bundle.metadata_digest.clone(),
-            ext: bundle.ext_digest.clone(),
-        }
-    }
-}
-
-/// Checks whether a `bin`/`--test`/`proc-macro` linking invocation is eligible for remote linking.
-/// - Linux glibc: native `target == host`, `client_glibc.is_some()`, non-musl Linux.
-/// - Apple Silicon macOS: native `aarch64-apple-darwin`, NOT `proc-macro`, and either
-///   `debuginfo_enabled == false` OR (`split_debuginfo != Some("off")` && `has_darwin_dsymutil_worker`).
-fn is_remote_link_target_eligible(
-    host_triple: &str,
-    target_triple: &str,
-    client_glibc: Option<GlibcVersion>,
-    is_proc_macro_crate: bool,
-    debuginfo_enabled: bool,
-    split_debuginfo: Option<&str>,
-    has_darwin_dsymutil_worker: bool,
-) -> Result<(), &'static str> {
-    if crate::worker::toolchain::is_darwin_target(target_triple) {
-        if target_triple != "aarch64-apple-darwin" || host_triple != "aarch64-apple-darwin" {
-            return Err("ineligible_remote_link_target");
-        }
-        if is_proc_macro_crate {
-            return Err("ineligible_remote_link_target");
-        }
-        if debuginfo_enabled && (split_debuginfo == Some("off") || !has_darwin_dsymutil_worker) {
-            return Err("darwin_debuginfo_local_link");
-        }
-        return Ok(());
-    }
-    if target_triple == host_triple
-        && client_glibc.is_some()
-        && target_triple.contains("linux")
-        && !target_triple.contains("musl")
-    {
-        Ok(())
-    } else {
-        Err("ineligible_remote_link_target")
-    }
-}
-
-fn is_native_worker_glibc_compatible(
-    client_glibc: Option<GlibcVersion>,
-    caps: ClusterCapabilities,
-) -> bool {
-    let Some(cg) = client_glibc else {
-        return false;
-    };
-    let client_ver = (cg.major, cg.minor);
-    caps.has_native_linking_worker
-        && caps.min_native_linking_glibc.is_some_and(|w| w <= client_ver)
-}
-
-fn should_prepare_base_sysroot(
-    is_proc_macro: bool,
-    target_triple: &str,
-    client_glibc: Option<GlibcVersion>,
-    caps: ClusterCapabilities,
-    requires_virtual_sysroot: bool,
-) -> bool {
-    let is_darwin = crate::worker::toolchain::is_darwin_target(target_triple);
-    let has_lld = if is_darwin {
-        caps.has_darwin_lld_worker
-    } else {
-        caps.has_sysroot_lld_worker
-    };
-    if !caps.has_tree_bundle_worker || !has_lld {
-        return false;
-    }
-    if is_darwin {
-        return !is_proc_macro;
-    }
-    client_glibc.is_some()
-        && (requires_virtual_sysroot
-            || !is_proc_macro
-            || !is_native_worker_glibc_compatible(client_glibc, caps))
-}
-
-fn select_remote_link_mode(
-    is_proc_macro: bool,
-    target_triple: &str,
-    client_glibc: Option<GlibcVersion>,
-    caps: ClusterCapabilities,
-    has_base_sysroot: bool,
-    requires_virtual_sysroot: bool,
-) -> Option<LinkMode> {
-    let is_darwin = crate::worker::toolchain::is_darwin_target(target_triple);
-    let has_lld = if is_darwin {
-        caps.has_darwin_lld_worker
-    } else {
-        caps.has_sysroot_lld_worker
-    };
-    let sysroot_compatible = caps.has_tree_bundle_worker && has_lld && has_base_sysroot;
-    if is_darwin {
-        return (!is_proc_macro && sysroot_compatible).then_some(LinkMode::ClientVirtualSysroot);
-    }
-    if requires_virtual_sysroot {
-        return (client_glibc.is_some() && sysroot_compatible)
-            .then_some(LinkMode::ClientVirtualSysroot);
-    }
-    let native_compatible = is_native_worker_glibc_compatible(client_glibc, caps);
-    if is_proc_macro {
-        if native_compatible {
-            Some(LinkMode::WorkerNativeLibc)
-        } else if client_glibc.is_some() && sysroot_compatible {
-            Some(LinkMode::ClientVirtualSysroot)
-        } else {
-            None
-        }
-    } else if client_glibc.is_some() && sysroot_compatible {
-        Some(LinkMode::ClientVirtualSysroot)
-    } else if native_compatible {
-        Some(LinkMode::WorkerNativeLibc)
-    } else {
-        None
-    }
-}
-
-fn should_prepare_base_sysroot_opt(
-    is_proc_macro: bool,
-    target_triple: &str,
-    client_glibc: Option<GlibcVersion>,
-    caps: Option<ClusterCapabilities>,
-    requires_virtual_sysroot: bool,
-) -> bool {
-    match caps {
-        Some(c) => should_prepare_base_sysroot(
-            is_proc_macro,
-            target_triple,
-            client_glibc,
-            c,
-            requires_virtual_sysroot,
-        ),
-        None => {
-            if crate::worker::toolchain::is_darwin_target(target_triple) {
-                !is_proc_macro
-            } else {
-                client_glibc.is_some()
-            }
-        }
-    }
-}
-
-fn select_remote_link_mode_opt(
-    is_proc_macro: bool,
-    target_triple: &str,
-    client_glibc: Option<GlibcVersion>,
-    caps: Option<ClusterCapabilities>,
-    has_base_sysroot: bool,
-    requires_virtual_sysroot: bool,
-) -> Option<LinkMode> {
-    match caps {
-        Some(c) => select_remote_link_mode(
-            is_proc_macro,
-            target_triple,
-            client_glibc,
-            c,
-            has_base_sysroot,
-            requires_virtual_sysroot,
-        ),
-        None => {
-            let is_darwin = crate::worker::toolchain::is_darwin_target(target_triple);
-            if has_base_sysroot && (is_darwin || client_glibc.is_some()) && (!is_darwin || !is_proc_macro) {
-                Some(LinkMode::ClientVirtualSysroot)
-            } else if !is_darwin && !requires_virtual_sysroot && client_glibc.is_some() {
-                Some(LinkMode::WorkerNativeLibc)
-            } else {
-                None
-            }
-        }
-    }
-}
-
-fn build_proactive_external_lib_requests(
-    cli_libs: &[NativeLibSpec],
-    dag_libs: &[NativeLibSpec],
-) -> Vec<ExternalLibRequest> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    for spec in cli_libs.iter().chain(dag_libs.iter()) {
-        let kind = match spec.kind {
-            NativeLibKind::Dylib => ExternalLibKind::Dylib,
-            NativeLibKind::Static => ExternalLibKind::Static,
-            NativeLibKind::Framework => ExternalLibKind::Framework,
-        };
-        let req = ExternalLibRequest {
-            kind,
-            name: spec.name.clone(),
-            verbatim: spec.verbatim,
-        };
-        if seen.insert(req.clone()) {
-            out.push(req);
-        }
-    }
-    out
-}
-
-fn compute_needs_external_sysroot(
-    classified: &ClassifiedRemote,
-    proactive_libs: &[ExternalLibRequest],
-    target_triple: &str,
-) -> (bool, bool) {
-    let proc_macro_has_external_dylib = classified.is_proc_macro_crate
-        && proactive_libs.iter().any(|l| match l.kind {
-            ExternalLibKind::Dylib => {
-                l.verbatim || !is_standard_os_runtime_lib_for_target(&l.name, target_triple)
-            }
-            ExternalLibKind::Framework => true,
-            ExternalLibKind::Static | ExternalLibKind::AnyHint => false,
-        });
-    let needs_external = classified.requires_external_native_linking
-        || proactive_libs.iter().any(|l| match l.kind {
-            ExternalLibKind::Dylib => {
-                l.verbatim || !is_standard_os_runtime_lib_for_target(&l.name, target_triple)
-            }
-            ExternalLibKind::Static => {
-                let filename = if l.verbatim {
-                    l.name.clone()
-                } else {
-                    format!("lib{}.a", l.name)
-                };
-                !classified
-                    .native_search_dirs
-                    .iter()
-                    .any(|d| d.path.join(&filename).is_file())
-            }
-            ExternalLibKind::Framework => {
-                !crate::worker::toolchain::is_darwin_target(target_triple)
-                    || !classified.external_framework_search_dirs.is_empty()
-            }
-            ExternalLibKind::AnyHint => true,
-        });
-    (needs_external, proc_macro_has_external_dylib)
-}
-
-/// Returns `true` if any local non-stub `.so` dependency in `resolved_deps.files`
-/// links a non-OS-runtime `DT_NEEDED` library (e.g. `libsqlite3.so.0` or a local
-/// `TempDir` `.so`). Such proc-macro `.so`s cannot be `dlopen`ed on remote workers
-/// (and `rustc 1.99+` collapses the OS `dlopen` failure into `E0463: can't find crate`),
-/// so downstream crates depending on them must fall back locally cleanly.
-fn has_non_portable_local_so_dep(files: &[crate::client::dag::ResolvedDepFile]) -> bool {
-    for dep in files {
-        if !dep.is_so || dep.is_stub {
-            continue;
-        }
-        let Ok(bytes) = fs::read(&dep.local_path) else {
-            continue;
-        };
-        if !crate::elf::is_elf_bytes(&bytes) {
-            continue;
-        }
-        match crate::elf::check_native_elf_dt_needed(&bytes) {
-            Ok(disallowed) if !disallowed.is_empty() => {
-                tracing::debug!(
-                    path = %dep.local_path.display(),
-                    disallowed = ?disallowed,
-                    "local proc-macro .so links non-OS-runtime DT_NEEDED; falling back locally"
-                );
-                return true;
-            }
-            Ok(_) => {}
-            Err(err) => {
-                tracing::debug!(
-                    path = %dep.local_path.display(),
-                    error = %err,
-                    "failed checking DT_NEEDED on local .so; falling back locally"
-                );
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn missing_lib_token_to_request(token: &str) -> ExternalLibRequest {
-    if let Some(name) = token.strip_prefix("framework:").filter(|s| !s.is_empty()) {
-        ExternalLibRequest {
-            kind: ExternalLibKind::Framework,
-            name: name.to_string(),
-            verbatim: false,
-        }
-    } else if let Some(v) = token.strip_prefix(':') {
-        ExternalLibRequest {
-            kind: ExternalLibKind::AnyHint,
-            name: v.to_string(),
-            verbatim: true,
-        }
-    } else {
-        ExternalLibRequest {
-            kind: ExternalLibKind::AnyHint,
-            name: token.to_string(),
-            verbatim: false,
-        }
-    }
-}
-
-fn merge_reactive_lib_requests(
-    effective_libs: &mut Vec<ExternalLibRequest>,
-    missing_tokens: &[String],
-) -> bool {
-    let mut added_any = false;
-    for token in missing_tokens {
-        let req = missing_lib_token_to_request(token);
-        if !effective_libs.contains(&req) {
-            effective_libs.push(req);
-            added_any = true;
-        }
-    }
-    added_any
-}
-
-/// Upserts either Linux single-mount `"sysroot"` (when `digests.metadata.is_none()`)
-/// or Darwin two-mount `"sysroot/sdk"` + `"sysroot/metadata.json"` + optional `"sysroot/ext"`
-/// into `input_manifest`, removing any stale conflicting entries and keeping `input_manifest`
-/// sorted by `canonical_path`.
-fn upsert_sysroot_manifest_entries(
-    input_manifest: &mut Vec<InputFile>,
-    digests: &SysrootManifestDigests,
-) {
-    input_manifest.retain(|e| {
-        !matches!(
-            e.canonical_path.as_str(),
-            "sysroot" | "sysroot/sdk" | "sysroot/metadata.json" | "sysroot/ext"
-        )
-    });
-    if let Some(meta_digest) = &digests.metadata {
-        input_manifest.push(InputFile {
-            canonical_path: "sysroot/sdk".to_string(),
-            kind: InputKind::TreeBundle as i32,
-            is_executable: false,
-            digest: digests.primary.clone(),
-            symlink_target: String::new(),
-        });
-        input_manifest.push(InputFile {
-            canonical_path: "sysroot/metadata.json".to_string(),
-            kind: InputKind::Regular as i32,
-            is_executable: false,
-            digest: meta_digest.clone(),
-            symlink_target: String::new(),
-        });
-        if let Some(ext_digest) = &digests.ext {
-            input_manifest.push(InputFile {
-                canonical_path: "sysroot/ext".to_string(),
-                kind: InputKind::TreeBundle as i32,
-                is_executable: false,
-                digest: ext_digest.clone(),
-                symlink_target: String::new(),
-            });
-        }
-    } else {
-        input_manifest.push(InputFile {
-            canonical_path: "sysroot".to_string(),
-            kind: InputKind::TreeBundle as i32,
-            is_executable: false,
-            digest: digests.primary.clone(),
-            symlink_target: String::new(),
-        });
-    }
-    input_manifest.sort_by(|a, b| a.canonical_path.cmp(&b.canonical_path));
-}
-
-fn insert_sysroot_bundle_blobs(
-    blobs: &mut HashMap<String, Vec<u8>>,
-    bundle: crate::client::sysroot::BaseSysrootBundle,
-) {
-    blobs.insert(bundle.digest, bundle.bytes);
-    if let (Some(md), Some(mb)) = (bundle.metadata_digest, bundle.metadata_bytes) {
-        blobs.insert(md, mb);
-    }
-    if let (Some(ed), Some(eb)) = (bundle.ext_digest, bundle.ext_bytes) {
-        blobs.insert(ed, eb);
     }
 }
 
@@ -1872,22 +1409,14 @@ async fn run_wrap_traced(
         };
 
     let prefer_rmeta = !is_remote_link;
-    let resolved_deps_opt = if let Some(dc) = daemon {
-        dag_store
-            .resolve_transitive_closure_with_daemon_mode(
-                &classified.direct_externs,
-                &classified.dep_search_dirs,
-                dc,
-                prefer_rmeta,
-            )
-            .await
-    } else {
-        dag_store.resolve_transitive_closure_with_mode(
-            &classified.direct_externs,
-            &classified.dep_search_dirs,
-            prefer_rmeta,
-        )
-    };
+    let resolved_deps_opt = resolve_transitive_deps(
+        &dag_store,
+        daemon,
+        &classified.direct_externs,
+        &classified.dep_search_dirs,
+        prefer_rmeta,
+    )
+    .await;
     let Some(mut resolved_deps) = resolved_deps_opt else {
         tracing::debug!("transitive DAG closure incomplete; falling back to local rustc");
         if let Some(t) = trace.as_mut() {
@@ -2220,71 +1749,21 @@ async fn run_wrap_traced(
     let (base_sysroot_meta, selected_link_mode) = if is_remote_link
         && let Some(dc) = daemon
     {
-        let sysroot_meta = if should_prepare_base_sysroot_opt(
-            classified.is_proc_macro_crate,
-            &target_triple,
+        let sysroot_req = DaemonSysrootRequest {
+            daemon: dc,
+            caps: daemon_caps,
             client_glibc,
-            daemon_caps,
+            is_proc_macro_crate: classified.is_proc_macro_crate,
+            target_triple: &target_triple,
+            external_native_search_dirs: &classified.external_native_search_dirs,
+            external_framework_search_dirs: &classified.external_framework_search_dirs,
+            in_target_native_dirs: &in_target_native_dirs,
             needs_external_sysroot,
-        ) {
-            if needs_external_sysroot {
-                match dc
-                    .build_augmented_sysroot_with_options(
-                        &target_triple,
-                        classified.external_native_search_dirs.clone(),
-                        classified.external_framework_search_dirs.clone(),
-                        in_target_native_dirs.clone(),
-                        proactive_libs.clone(),
-                        !classified.is_proc_macro_crate,
-                        config.client.bwob_max_external_static_bytes,
-                        min_macos_version_override.clone(),
-                    )
-                    .await
-                {
-                    Ok(Ok(meta)) => Some(meta),
-                    Ok(Err(reason)) => {
-                        tracing::debug!(
-                            %reason,
-                            "daemon build_augmented_sysroot failed; falling back"
-                        );
-                        None
-                    }
-                    Err(err) => {
-                        tracing::debug!(
-                            error = %err,
-                            "daemon build_augmented_sysroot RPC failed; falling back"
-                        );
-                        None
-                    }
-                }
-            } else {
-                dc.get_base_sysroot_with_options(
-                    &target_triple,
-                    min_macos_version_override.clone(),
-                )
-                .await
-                .ok()
-                .flatten()
-            }
-        } else {
-            None
+            proactive_libs: &proactive_libs,
+            max_external_static_bytes: config.client.bwob_max_external_static_bytes,
+            min_macos_version_override: min_macos_version_override.as_deref(),
         };
-        let selected = select_remote_link_mode_opt(
-            classified.is_proc_macro_crate,
-            &target_triple,
-            client_glibc,
-            daemon_caps,
-            sysroot_meta.is_some(),
-            needs_external_sysroot,
-        );
-        let Some(mode) = selected else {
-            tracing::debug!(
-                is_proc_macro = classified.is_proc_macro_crate,
-                needs_external_sysroot,
-                caps = ?daemon_caps,
-                has_base_sysroot = sysroot_meta.is_some(),
-                "cluster has no compatible remote link worker for target; falling back"
-            );
+        let Some(prepared) = prepare_daemon_remote_link_sysroot(&sysroot_req).await else {
             if let Some(t) = trace.as_mut() {
                 t.set_fallback("no_compatible_link_worker");
             }
@@ -2310,56 +1789,44 @@ async fn run_wrap_traced(
             )
             .await;
         };
-        (sysroot_meta, Some(mode))
+        (prepared.base_sysroot_meta, Some(prepared.link_mode))
     } else {
         (None, None)
     };
 
     let mut base_normalized_args = classified.normalized_args.clone();
-    for ext in &classified.direct_externs {
-        let Some(canon_path) = resolved_deps.direct_extern_canonical.get(&ext.path) else {
-            if let Some(t) = trace.as_mut() {
-                t.set_fallback("missing_direct_extern_canonical");
-            }
-            return run_shardable_or_local_fallback(
-                shardable_fallback,
-                fallback_dag_ctx,
-                daemon,
-                config,
-                rustc_path,
-                args,
-                cwd,
-                client_env,
-                inherit_os_env,
-                stream_stdio,
-                &dag_store,
-                manifest_dir,
-                out_dir_env,
-                None,
-                None,
-                Some("missing_direct_extern_canonical"),
-                host_build_recipe.as_ref(),
-                trace.as_mut(),
-            )
-            .await;
-        };
-        base_normalized_args[ext.arg_idx] = if ext.attached_eq {
-            format!("--extern={}{}", ext.prefix_with_eq, canon_path)
-        } else {
-            format!("{}{}", ext.prefix_with_eq, canon_path)
-        };
+    if !rewrite_direct_extern_args(
+        &mut base_normalized_args,
+        &classified.direct_externs,
+        &resolved_deps.direct_extern_canonical,
+    ) {
+        if let Some(t) = trace.as_mut() {
+            t.set_fallback("missing_direct_extern_canonical");
+        }
+        return run_shardable_or_local_fallback(
+            shardable_fallback,
+            fallback_dag_ctx,
+            daemon,
+            config,
+            rustc_path,
+            args,
+            cwd,
+            client_env,
+            inherit_os_env,
+            stream_stdio,
+            &dag_store,
+            manifest_dir,
+            out_dir_env,
+            None,
+            None,
+            Some("missing_direct_extern_canonical"),
+            host_build_recipe.as_ref(),
+            trace.as_mut(),
+        )
+        .await;
     }
 
-    let extra_dep_args: Vec<String> = if !resolved_deps.extra_dep_dirs.is_empty() {
-        let mut extra_args = Vec::with_capacity(resolved_deps.extra_dep_dirs.len() * 2);
-        for dir in &resolved_deps.extra_dep_dirs {
-            extra_args.push("-L".to_string());
-            extra_args.push(format!("dependency={CANONICAL_PREFIX}/deps/{}", dir.idx));
-        }
-        extra_args
-    } else {
-        Vec::new()
-    };
+    let extra_dep_args = build_extra_dep_args(&resolved_deps.extra_dep_dirs);
 
     let direct_extern_crates: Vec<&str> = classified
         .direct_externs
@@ -2521,17 +1988,8 @@ async fn run_wrap_traced(
         .filter(|s| !s.is_empty())
         .cloned();
 
-    let mut dep_dirs: Vec<(usize, PathBuf)> = classified
-        .dep_search_dirs
-        .iter()
-        .map(|d| (d.idx, d.path.clone()))
-        .collect();
-    dep_dirs.extend(
-        resolved_deps
-            .extra_dep_dirs
-            .iter()
-            .map(|d| (d.idx, d.path.clone())),
-    );
+    let dep_dirs =
+        collect_mapping_dep_dirs(&classified.dep_search_dirs, &resolved_deps.extra_dep_dirs);
     let native_dirs: Vec<(usize, PathBuf)> = classified
         .native_search_dirs
         .iter()
@@ -3555,53 +3013,35 @@ async fn run_wrap_traced(
                         if selected_link_mode == Some(LinkMode::ClientVirtualSysroot)
                             && !missing_native_libs.is_empty()
                             && reactive_retry_count == 0
-                            && merge_reactive_lib_requests(&mut effective_libs, &missing_native_libs)
+                            && try_reactive_daemon_sysroot_upgrade(
+                                &DaemonSysrootRequest {
+                                    daemon: dc,
+                                    caps: daemon_caps,
+                                    client_glibc,
+                                    is_proc_macro_crate: classified.is_proc_macro_crate,
+                                    target_triple: &target_triple,
+                                    external_native_search_dirs: &classified
+                                        .external_native_search_dirs,
+                                    external_framework_search_dirs: &classified
+                                        .external_framework_search_dirs,
+                                    in_target_native_dirs: &in_target_native_dirs,
+                                    needs_external_sysroot,
+                                    proactive_libs: &proactive_libs,
+                                    max_external_static_bytes: config
+                                        .client
+                                        .bwob_max_external_static_bytes,
+                                    min_macos_version_override: min_macos_version_override
+                                        .as_deref(),
+                                },
+                                &mut effective_libs,
+                                &missing_native_libs,
+                                &mut req.input_manifest,
+                                &mut current_sysroot_digests,
+                            )
+                            .await
                         {
-                            match dc
-                                .build_augmented_sysroot_with_options(
-                                    &target_triple,
-                                    classified.external_native_search_dirs.clone(),
-                                    classified.external_framework_search_dirs.clone(),
-                                    in_target_native_dirs.clone(),
-                                    effective_libs.clone(),
-                                    !classified.is_proc_macro_crate,
-                                    config.client.bwob_max_external_static_bytes,
-                                    min_macos_version_override.clone(),
-                                )
-                                .await
-                            {
-                                Ok(Ok(new_meta)) => {
-                                    let new_digests =
-                                        SysrootManifestDigests::from_cached_meta(&new_meta);
-                                    if current_sysroot_digests.as_ref() != Some(&new_digests) {
-                                        upsert_sysroot_manifest_entries(
-                                            &mut req.input_manifest,
-                                            &new_digests,
-                                        );
-                                        current_sysroot_digests = Some(new_digests);
-                                        reactive_retry_count = 1;
-                                        continue 'reactive;
-                                    }
-                                    tracing::debug!(
-                                        ?missing_native_libs,
-                                        "reactive augmented sysroot digest unchanged; falling back locally"
-                                    );
-                                }
-                                Ok(Err(reason)) => {
-                                    tracing::debug!(
-                                        %reason,
-                                        ?missing_native_libs,
-                                        "reactive augmented sysroot build rejected; falling back locally"
-                                    );
-                                }
-                                Err(err) => {
-                                    tracing::debug!(
-                                        error = %err,
-                                        ?missing_native_libs,
-                                        "reactive augmented sysroot RPC failed; falling back locally"
-                                    );
-                                }
-                            }
+                            reactive_retry_count = 1;
+                            continue 'reactive;
                         }
                         break 'reactive AttemptOutcome::Fallback {
                             missing_native_libs,
@@ -6328,13 +5768,14 @@ async fn try_client_assembler_sharding(
     }
 
     // 2. Resolve transitive DAG dependencies.
-    let Some(resolved_deps) = dag_store
-        .resolve_transitive_closure_with_daemon(
-            &local_link.remote_shard.direct_externs,
-            &local_link.remote_shard.dep_search_dirs,
-            dc,
-        )
-        .await
+    let Some(resolved_deps) = resolve_transitive_deps(
+        dag_store,
+        Some(dc),
+        &local_link.remote_shard.direct_externs,
+        &local_link.remote_shard.dep_search_dirs,
+        false,
+    )
+    .await
     else {
         tracing::debug!("transitive DAG closure incomplete for ShardableLocalLink; falling back");
         return Ok(None);
@@ -6381,38 +5822,18 @@ async fn try_client_assembler_sharding(
         .flatten();
     let cwd_norm = lexical_normalize(cwd);
     let mut base_normalized_args = local_link.remote_shard.normalized_args.clone();
-    for ext in &local_link.remote_shard.direct_externs {
-        let Some(canon_path) = resolved_deps.direct_extern_canonical.get(&ext.path) else {
-            return Ok(None);
-        };
-        base_normalized_args[ext.arg_idx] = if ext.attached_eq {
-            format!("--extern={}{}", ext.prefix_with_eq, canon_path)
-        } else {
-            format!("{}{}", ext.prefix_with_eq, canon_path)
-        };
+    if !rewrite_direct_extern_args(
+        &mut base_normalized_args,
+        &local_link.remote_shard.direct_externs,
+        &resolved_deps.direct_extern_canonical,
+    ) {
+        return Ok(None);
     }
-    let extra_dep_args: Vec<String> = if !resolved_deps.extra_dep_dirs.is_empty() {
-        let mut extra_args = Vec::with_capacity(resolved_deps.extra_dep_dirs.len() * 2);
-        for dir in &resolved_deps.extra_dep_dirs {
-            extra_args.push("-L".to_string());
-            extra_args.push(format!("dependency={CANONICAL_PREFIX}/deps/{}", dir.idx));
-        }
-        extra_args
-    } else {
-        Vec::new()
-    };
+    let extra_dep_args = build_extra_dep_args(&resolved_deps.extra_dep_dirs);
 
-    let mut dep_dirs: Vec<(usize, PathBuf)> = local_link
-        .remote_shard
-        .dep_search_dirs
-        .iter()
-        .map(|d| (d.idx, d.path.clone()))
-        .collect();
-    dep_dirs.extend(
-        resolved_deps
-            .extra_dep_dirs
-            .iter()
-            .map(|d| (d.idx, d.path.clone())),
+    let dep_dirs = collect_mapping_dep_dirs(
+        &local_link.remote_shard.dep_search_dirs,
+        &resolved_deps.extra_dep_dirs,
     );
 
     let exclude_worker_id = if config.client.colocated_worker {
@@ -7443,51 +6864,6 @@ fn find_missing_stubs_direct(
         }
     }
     by_digest.into_iter().collect()
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn build_augmented_sysroot_direct(
-    base_data: &Arc<BaseSysrootCacheData>,
-    external_search_dirs: &[PathBuf],
-    external_framework_search_dirs: &[PathBuf],
-    in_target_native_dirs: &[PathBuf],
-    libs: &[ExternalLibRequest],
-    allow_external_dylibs: bool,
-    max_external_static_bytes: u64,
-    min_macos_version: Option<&str>,
-    stub_cache: &mut ElfStubCache,
-) -> anyhow::Result<
-    Result<
-        crate::client::sysroot::BaseSysrootBundle,
-        crate::client::sysroot::ExternalSysrootError,
-    >,
-> {
-    let bd = Arc::clone(base_data);
-    let ext_dirs = external_search_dirs.to_vec();
-    let ext_fw_dirs = external_framework_search_dirs.to_vec();
-    let in_target = in_target_native_dirs.to_vec();
-    let libs_owned = libs.to_vec();
-    let min_macos = min_macos_version.map(str::to_string);
-    let mut moved_cache = std::mem::take(stub_cache);
-    let (res, returned_cache) = tokio::task::spawn_blocking(move || {
-        let r = build_augmented_sysroot(
-            &bd,
-            &AugmentedSysrootRequest {
-                external_search_dirs: &ext_dirs,
-                external_framework_search_dirs: &ext_fw_dirs,
-                in_target_native_dirs: &in_target,
-                libs: &libs_owned,
-                allow_external_dylibs,
-                max_external_static_bytes,
-                min_macos_version: min_macos.as_deref(),
-            },
-            &mut moved_cache,
-        );
-        (r, moved_cache)
-    })
-    .await?;
-    *stub_cache = returned_cache;
-    Ok(res)
 }
 
 struct DirectManifestEnvCtx<'a> {
@@ -8986,8 +8362,13 @@ mod tests {
     use std::time::Instant;
 
     use crate::client::classify::classify_rustc_args;
-
-    use crate::client::dag::ResolvedDeps;
+    use crate::client::daemon::CachedBaseSysrootMeta;
+    use crate::client::dag::{NativeLibKind, ResolvedDeps};
+    use crate::client::remote_link::{
+        missing_lib_token_to_request, select_remote_link_mode_opt,
+        should_prepare_base_sysroot_opt,
+    };
+    use crate::client::sysroot::ExternalLibKind;
     use crate::client::wrap_common::{build_crate_span_wire, codesign_macho_file_with_runner};
     use crate::coordinator::{CoordinatorState, serve_coordinator_on_listener};
     use crate::proto::{CrateKindProto, CrateOutcomeProto, InputKind, OutputFile};
