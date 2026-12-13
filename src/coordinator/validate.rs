@@ -156,9 +156,11 @@ const FORBIDDEN_ENV_KEYS_UPPER: &[&str] = &[
     "NLSPATH",
     "ENV",
     "BASH_ENV",
+    "RUSTDOC",
+    "RUSTDOCFLAGS",
 ];
 
-const FORBIDDEN_ENV_PREFIXES_UPPER: &[&str] = &["LD_", "DYLD_", "SHARDC_"];
+const FORBIDDEN_ENV_PREFIXES_UPPER: &[&str] = &["LD_", "DYLD_", "SHARDC_", "RUSTDOC_"];
 
 const FORBIDDEN_CODEGEN_KEYS: &[&str] = &[
     "linker",
@@ -184,10 +186,9 @@ pub fn validate_execute_request_args_and_env(req: &ExecuteRequest) -> Result<(),
         .map_err(|_| format!("unsupported driver_kind: {}", req.driver_kind))?;
     let merge_mode = RustdocMergeMode::try_from(req.rustdoc_merge_mode)
         .map_err(|_| format!("unsupported rustdoc_merge_mode: {}", req.rustdoc_merge_mode))?;
-    if driver_kind == DriverKind::RustdocTest {
-        return Err("driver_kind DRIVER_KIND_RUSTDOC_TEST is not yet supported".to_string());
-    }
-    if merge_mode != RustdocMergeMode::RustdocMergeDefault {
+    if merge_mode != RustdocMergeMode::RustdocMergeDefault
+        && driver_kind != DriverKind::RustdocTest
+    {
         return Err("rustdoc_merge_mode is only allowed for DRIVER_KIND_RUSTDOC_TEST".to_string());
     }
 
@@ -195,6 +196,9 @@ pub fn validate_execute_request_args_and_env(req: &ExecuteRequest) -> Result<(),
         .map_err(|_| format!("invalid link_mode: {}", req.link_mode))?;
     if driver_kind == DriverKind::Clippy && link_mode != LinkMode::None {
         return Err("DRIVER_KIND_CLIPPY requires LINK_MODE_NONE".to_string());
+    }
+    if driver_kind == DriverKind::RustdocTest && link_mode == LinkMode::None {
+        return Err("DRIVER_KIND_RUSTDOC_TEST requires link_mode != LINK_MODE_NONE".to_string());
     }
 
     if !crate::worker::toolchain::validate_toolchain_spec(&req.target_triple)
@@ -204,7 +208,16 @@ pub fn validate_execute_request_args_and_env(req: &ExecuteRequest) -> Result<(),
     }
 
     validate_clippy_conf_manifest(&req.input_manifest, driver_kind)?;
-    validate_normalized_args(&req.normalized_args, link_mode, &req.target_triple)?;
+    if driver_kind == DriverKind::RustdocTest {
+        validate_rustdoc_normalized_args(
+            &req.normalized_args,
+            &req.rustc_release,
+            link_mode,
+            &req.target_triple,
+        )?;
+    } else {
+        validate_normalized_args(&req.normalized_args, link_mode, &req.target_triple)?;
+    }
     validate_normalized_env(&req.normalized_env, driver_kind)?;
     Ok(())
 }
@@ -937,6 +950,41 @@ fn validate_positional_arg(arg: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_extern_value(val: &str) -> Result<(), String> {
+    if val.is_empty() {
+        return Err("empty --extern value".to_string());
+    }
+    if let Some((lhs, path)) = val.split_once('=') {
+        if lhs.is_empty()
+            || lhs.contains('/')
+            || lhs.contains('\\')
+            || lhs.contains("..")
+            || !is_under_canonical_root(path)
+        {
+            return Err(format!("invalid --extern mapping: {val:?}"));
+        }
+    } else if val.starts_with('-')
+        || val.contains('/')
+        || val.contains('\\')
+        || val.contains("..")
+    {
+        return Err(format!("invalid bare --extern value: {val:?}"));
+    }
+    Ok(())
+}
+
+fn validate_remap_path_prefix_value(val: &str) -> Result<(), String> {
+    let Some((from, _to)) = val.rsplit_once('=') else {
+        return Err(format!("malformed --remap-path-prefix: {val:?}"));
+    };
+    if !is_under_canonical_root(from) {
+        return Err(format!(
+            "--remap-path-prefix source outside canonical root: {from:?}"
+        ));
+    }
+    Ok(())
+}
+
 fn validate_normalized_args(
     args: &[String],
     link_mode: LinkMode,
@@ -1064,25 +1112,7 @@ fn validate_normalized_args(
         // --extern
         if let Some(res) = take_long_flag_val(args, i, "--extern") {
             let (val, step) = res?;
-            if val.is_empty() {
-                return Err("empty --extern value".to_string());
-            }
-            if let Some((lhs, path)) = val.split_once('=') {
-                if lhs.is_empty()
-                    || lhs.contains('/')
-                    || lhs.contains('\\')
-                    || lhs.contains("..")
-                    || !is_under_canonical_root(path)
-                {
-                    return Err(format!("invalid --extern mapping: {val:?}"));
-                }
-            } else if val.starts_with('-')
-                || val.contains('/')
-                || val.contains('\\')
-                || val.contains("..")
-            {
-                return Err(format!("invalid bare --extern value: {val:?}"));
-            }
+            validate_extern_value(val)?;
             i += step;
             continue;
         }
@@ -1090,14 +1120,7 @@ fn validate_normalized_args(
         // --remap-path-prefix
         if let Some(res) = take_long_flag_val(args, i, "--remap-path-prefix") {
             let (val, step) = res?;
-            let Some((from, _to)) = val.rsplit_once('=') else {
-                return Err(format!("malformed --remap-path-prefix: {val:?}"));
-            };
-            if !is_under_canonical_root(from) {
-                return Err(format!(
-                    "--remap-path-prefix source outside canonical root: {from:?}"
-                ));
-            }
+            validate_remap_path_prefix_value(val)?;
             i += step;
             continue;
         }
@@ -1157,6 +1180,182 @@ fn validate_normalized_args(
     Ok(())
 }
 
+/// Validates normalized `rustdoc --test` arguments using a strict allowlist.
+pub fn validate_rustdoc_normalized_args(
+    args: &[String],
+    rustc_release: &str,
+    link_mode: LinkMode,
+    target_triple: &str,
+) -> Result<(), String> {
+    for arg in args {
+        if has_forbidden_control_chars(arg) {
+            return Err("argument contains forbidden NUL/CR/LF".to_string());
+        }
+        if arg.starts_with('@') {
+            return Err(format!("response file argument '@' not allowed: {arg:?}"));
+        }
+    }
+
+    let is_darwin = crate::worker::toolchain::is_darwin_target(target_triple);
+    let mut darwin_link_arg_state = DarwinLinkArgValidator::default();
+    let mut after_double_dash = false;
+    let mut saw_test = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+            i += 1;
+            continue;
+        }
+
+        if after_double_dash || !arg.starts_with('-') {
+            validate_positional_arg(arg)?;
+            i += 1;
+            continue;
+        }
+
+        if arg == "--test" {
+            saw_test = true;
+            i += 1;
+            continue;
+        }
+        if matches!(
+            arg.as_str(),
+            "--display-doctest-warnings"
+                | "--document-private-items"
+                | "--document-hidden-items"
+        ) {
+            i += 1;
+            continue;
+        }
+
+        if let Some(res) = take_short_flag_val(args, i, "-C")
+            .or_else(|| take_long_flag_val(args, i, "--codegen"))
+        {
+            let (val, step) = res?;
+            validate_codegen_value(val, link_mode, is_darwin, &mut darwin_link_arg_state)?;
+            i += step;
+            continue;
+        }
+
+        if let Some(res) = take_short_flag_val(args, i, "-L")
+            .or_else(|| take_long_flag_val(args, i, "--library-path"))
+        {
+            let (val, step) = res?;
+            validate_l_search_path(val, link_mode, is_darwin)?;
+            i += step;
+            continue;
+        }
+
+        if let Some(res) = take_long_flag_val(args, i, "--extern") {
+            let (val, step) = res?;
+            validate_extern_value(val)?;
+            i += step;
+            continue;
+        }
+
+        if let Some(res) = take_long_flag_val(args, i, "--remap-path-prefix") {
+            let (val, step) = res?;
+            if !crate::action_key::rustdoc_supports_remap_path_prefix(rustc_release) {
+                return Err(format!(
+                    "--remap-path-prefix requires rustc >= 1.98 for DRIVER_KIND_RUSTDOC_TEST, got {rustc_release:?}"
+                ));
+            }
+            validate_remap_path_prefix_value(val)?;
+            i += step;
+            continue;
+        }
+
+        if let Some(res) = take_long_flag_val(args, i, "--test-args") {
+            let (val, step) = res?;
+            crate::action_key::validate_rustdoc_test_args(val)?;
+            i += step;
+            continue;
+        }
+
+        if let Some(res) = take_short_flag_val(args, i, "-W")
+            .or_else(|| take_short_flag_val(args, i, "-A"))
+            .or_else(|| take_short_flag_val(args, i, "-D"))
+            .or_else(|| take_short_flag_val(args, i, "-F"))
+            .or_else(|| take_long_flag_val(args, i, "--warn"))
+            .or_else(|| take_long_flag_val(args, i, "--allow"))
+            .or_else(|| take_long_flag_val(args, i, "--deny"))
+            .or_else(|| take_long_flag_val(args, i, "--forbid"))
+            .or_else(|| take_long_flag_val(args, i, "--force-warn"))
+        {
+            let (val, step) = res?;
+            if val.is_empty() || val == "help" || val == "=help" {
+                return Err(format!("invalid lint flag value in {arg:?}: {val:?}"));
+            }
+            i += step;
+            continue;
+        }
+
+        if let Some(res) = take_long_flag_val(args, i, "--cap-lints") {
+            let (val, step) = res?;
+            if !matches!(val, "allow" | "warn" | "deny" | "forbid") {
+                return Err(format!("invalid --cap-lints value: {val:?}"));
+            }
+            i += step;
+            continue;
+        }
+
+        if let Some(res) = take_long_flag_val(args, i, "--diagnostic-width") {
+            let (val, step) = res?;
+            if val.is_empty()
+                || !val.bytes().all(|b| b.is_ascii_digit())
+                || !val.parse::<u32>().is_ok_and(|n| n > 0)
+            {
+                return Err(format!("invalid --diagnostic-width value: {val:?}"));
+            }
+            i += step;
+            continue;
+        }
+
+        let mut matched_other_long = false;
+        for flag in [
+            "--crate-name",
+            "--crate-type",
+            "--edition",
+            "--crate-version",
+            "--cfg",
+            "--check-cfg",
+            "--error-format",
+            "--json",
+            "--color",
+        ] {
+            if let Some(res) = take_long_flag_val(args, i, flag) {
+                let (val, step) = res?;
+                if val.is_empty() {
+                    return Err(format!("empty value for {flag}"));
+                }
+                if flag == "--crate-type" && val.split(',').any(str::is_empty) {
+                    return Err(format!("empty item in --crate-type: {val:?}"));
+                }
+                i += step;
+                matched_other_long = true;
+                break;
+            }
+        }
+        if matched_other_long {
+            continue;
+        }
+
+        return Err(format!("disallowed rustdoc argument: {arg:?}"));
+    }
+
+    if !saw_test {
+        return Err("DRIVER_KIND_RUSTDOC_TEST requires --test".to_string());
+    }
+    if is_darwin && link_mode == LinkMode::ClientVirtualSysroot {
+        darwin_link_arg_state.finish()?;
+    }
+
+    Ok(())
+}
+
 fn validate_normalized_env(env: &[EnvVar], driver_kind: DriverKind) -> Result<(), String> {
     let mut seen_manifest_dir = false;
     let mut seen_clippy_args = false;
@@ -1182,6 +1381,12 @@ fn validate_normalized_env(env: &[EnvVar], driver_kind: DriverKind) -> Result<()
                 .any(|p| upper.starts_with(p))
         {
             return Err(format!("forbidden environment variable: {key:?}"));
+        }
+        if driver_kind == DriverKind::RustdocTest && key.eq_ignore_ascii_case("RUSTC_BOOTSTRAP") {
+            return Err(
+                "RUSTC_BOOTSTRAP is not allowed in DRIVER_KIND_RUSTDOC_TEST normalized_env"
+                    .to_string(),
+            );
         }
         if upper.starts_with("CLIPPY_") {
             if driver_kind != DriverKind::Clippy {
@@ -2697,7 +2902,8 @@ mod tests {
             assert!(validate_execute_request_args_and_env(&req).is_err());
         }
 
-        // 7. Reject DriverKind::RustdocTest, non-default RustdocMergeMode, and unknown driver_kind.
+        // 7. Reject DriverKind::RustdocTest with LINK_MODE_NONE, non-default RustdocMergeMode on
+        //    non-RustdocTest, and unknown driver_kind.
         let mut rustdoc_req = base_valid_request();
         rustdoc_req.driver_kind = DriverKind::RustdocTest as i32;
         assert!(validate_execute_request_args_and_env(&rustdoc_req).is_err());
@@ -2716,5 +2922,159 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_execute_shards_request(&shards_clippy).is_err());
+    }
+
+    #[test]
+    fn validate_execute_request_rustdoc_test_rules_and_security_guards() {
+        let mut valid_rustdoc = base_valid_request();
+        valid_rustdoc.driver_kind = DriverKind::RustdocTest as i32;
+        valid_rustdoc.link_mode = LinkMode::ClientVirtualSysroot as i32;
+        valid_rustdoc.rustc_release = "1.98.0".to_string();
+        valid_rustdoc.rustdoc_merge_mode = RustdocMergeMode::RustdocMergeForceMerged as i32;
+        valid_rustdoc.normalized_args = vec![
+            "--test".to_string(),
+            "--edition".to_string(),
+            "2024".to_string(),
+            "--crate-name".to_string(),
+            "my_crate".to_string(),
+            "--crate-type".to_string(),
+            "lib".to_string(),
+            "--crate-version".to_string(),
+            "0.1.0".to_string(),
+            "--display-doctest-warnings".to_string(),
+            "--document-private-items".to_string(),
+            "--document-hidden-items".to_string(),
+            "--extern".to_string(),
+            "dep=/__shardc__/deps/libdep.rlib".to_string(),
+            "-L".to_string(),
+            "dependency=/__shardc__/deps".to_string(),
+            "--library-path".to_string(),
+            "native=/__shardc__/native".to_string(),
+            "-C".to_string(),
+            "opt-level=2".to_string(),
+            "--test-args".to_string(),
+            "--nocapture my_test".to_string(),
+            "--remap-path-prefix".to_string(),
+            "/__shardc__/src=/src".to_string(),
+            "-W".to_string(),
+            "unused".to_string(),
+            "--deny=warnings".to_string(),
+            "--cap-lints=warn".to_string(),
+            "--diagnostic-width=120".to_string(),
+            "--".to_string(),
+            "/__shardc__/src/lib.rs".to_string(),
+        ];
+        assert_eq!(
+            validate_execute_request_args_and_env(&valid_rustdoc),
+            Ok(())
+        );
+
+        let mut nightly_remap = valid_rustdoc.clone();
+        nightly_remap.rustc_release = "1.100.0-nightly".to_string();
+        assert_eq!(
+            validate_execute_request_args_and_env(&nightly_remap),
+            Ok(())
+        );
+
+        // Missing --test and --test after "--".
+        let mut missing_test = valid_rustdoc.clone();
+        missing_test.normalized_args = vec!["/__shardc__/src/lib.rs".to_string()];
+        assert!(validate_execute_request_args_and_env(&missing_test).is_err());
+
+        let mut test_after_dd = valid_rustdoc.clone();
+        test_after_dd.normalized_args = vec!["--".to_string(), "--test".to_string()];
+        assert!(validate_execute_request_args_and_env(&test_after_dd).is_err());
+
+        // LinkMode::None rejected.
+        let mut none_link = valid_rustdoc.clone();
+        none_link.link_mode = LinkMode::None as i32;
+        assert!(validate_execute_request_args_and_env(&none_link).is_err());
+
+        // Disallowed rustdoc flags.
+        let bad_arg_lists: &[&[&str]] = &[
+            &["--test", "--target", "x86_64-unknown-linux-gnu", "/__shardc__/src/lib.rs"],
+            &["--test", "-Z", "unstable-options", "/__shardc__/src/lib.rs"],
+            &["--test", "--merge-doctests=yes", "/__shardc__/src/lib.rs"],
+            &["--test", "--persist-doctests", "/__shardc__/emit", "/__shardc__/src/lib.rs"],
+            &["--test", "--no-run", "/__shardc__/src/lib.rs"],
+            &["--test", "--test-runtool", "/bin/sh", "/__shardc__/src/lib.rs"],
+            &["--test", "--test-builder", "/bin/sh", "/__shardc__/src/lib.rs"],
+            &["--test", "--test-run-directory", "/tmp", "/__shardc__/src/lib.rs"],
+            &["--test", "--remap-path-scope=macro", "/__shardc__/src/lib.rs"],
+            &["--test", "--html-in-header", "/__shardc__/src/h.html", "/__shardc__/src/lib.rs"],
+            &["--test", "--out-dir", "/__shardc__/emit", "/__shardc__/src/lib.rs"],
+            &["--test", "--emit", "link", "/__shardc__/src/lib.rs"],
+            &["--test", "-l", "c", "/__shardc__/src/lib.rs"],
+            &["--test", "--cap-lints=bogus", "/__shardc__/src/lib.rs"],
+            &["--test", "--diagnostic-width=0", "/__shardc__/src/lib.rs"],
+            &["--test", "--test-args", "--logfile=/tmp/x", "/__shardc__/src/lib.rs"],
+            &["--test", "--test-args", "foo\u{3000}--nocapture", "/__shardc__/src/lib.rs"],
+        ];
+        for bad_args in bad_arg_lists {
+            let mut req = valid_rustdoc.clone();
+            req.normalized_args = bad_args.iter().map(|s| (*s).to_string()).collect();
+            assert!(
+                validate_execute_request_args_and_env(&req).is_err(),
+                "expected rejection for args {bad_args:?}"
+            );
+        }
+
+        // --remap-path-prefix rejected on rustc < 1.98 (both stable and nightly).
+        for old_rel in ["1.95.0", "1.95.0-nightly", "1.97.9"] {
+            let mut req = valid_rustdoc.clone();
+            req.rustc_release = old_rel.to_string();
+            assert!(
+                validate_execute_request_args_and_env(&req).is_err(),
+                "expected --remap-path-prefix rejection on {old_rel}"
+            );
+        }
+
+        // Forbidden env vars on RustdocTest.
+        for key in [
+            "RUSTDOC_DOCTEST_BIN_PATH",
+            "RUSTDOC",
+            "RUSTDOCFLAGS",
+            "RUSTC_BOOTSTRAP",
+            "CLIPPY_ARGS",
+        ] {
+            let mut req = valid_rustdoc.clone();
+            req.normalized_env.push(EnvVar {
+                key: key.to_string(),
+                value: "1".to_string(),
+            });
+            assert!(
+                validate_execute_request_args_and_env(&req).is_err(),
+                "expected rejection for env {key}"
+            );
+        }
+
+        // RUSTDOC* env vars are also forbidden on DriverKind::Rustc, while RUSTC_BOOTSTRAP stays allowed.
+        for key in ["RUSTDOC_DOCTEST_BIN_PATH", "RUSTDOC", "RUSTDOCFLAGS"] {
+            let mut req = base_valid_request();
+            req.normalized_env.push(EnvVar {
+                key: key.to_string(),
+                value: "1".to_string(),
+            });
+            assert!(
+                validate_execute_request_args_and_env(&req).is_err(),
+                "expected Rustc to reject {key}"
+            );
+        }
+        let mut rustc_bootstrap = base_valid_request();
+        rustc_bootstrap.normalized_env.push(EnvVar {
+            key: "RUSTC_BOOTSTRAP".to_string(),
+            value: "1".to_string(),
+        });
+        assert_eq!(
+            validate_execute_request_args_and_env(&rustc_bootstrap),
+            Ok(())
+        );
+
+        // ExecuteShards with DriverKind::RustdocTest must be rejected.
+        let shards_rustdoc = ExecuteShardsRequest {
+            base_request: Some(valid_rustdoc),
+            ..Default::default()
+        };
+        assert!(validate_execute_shards_request(&shards_rustdoc).is_err());
     }
 }

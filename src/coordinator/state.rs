@@ -13,7 +13,7 @@ use crate::action_cache::{ActionCache, LEGACY_NAMESPACE, PUBLIC_NAMESPACE};
 use crate::action_key::{
     canonical_ws_rel_dir, request_has_tree_bundles, request_needs_glibc,
     request_requires_clippy, request_requires_cranelift, request_requires_host_abi,
-    requested_manifest_dir_mount,
+    request_requires_rustdoc, requested_manifest_dir_mount,
 };
 use crate::cas::{CasBlobKey, CasError, CasKeyMode, CasStore, HotChunkCache, PinGuard};
 use crate::config::{
@@ -874,6 +874,7 @@ struct RustWaiterSpec {
     require_cranelift: bool,
     require_darwin_dsymutil: bool,
     require_clippy: bool,
+    require_rustdoc: bool,
 }
 
 #[derive(Debug)]
@@ -1698,6 +1699,7 @@ impl CoordinatorState {
         let require_cranelift = request_requires_cranelift(req);
         let require_darwin_dsymutil = crate::action_key::request_requires_darwin_dsymutil(req);
         let require_clippy = request_requires_clippy(req);
+        let require_rustdoc = request_requires_rustdoc(req);
         let clamped_est_ms = req
             .estimated_duration_ms
             .min(self.config.max_estimated_duration_ms);
@@ -1718,6 +1720,7 @@ impl CoordinatorState {
             require_cranelift,
             require_darwin_dsymutil,
             require_clippy,
+            require_rustdoc,
         }));
         self.insert_waiter_entry_locked(inner, kind, exclude_worker_id, clamped_est_ms, access)
     }
@@ -2346,6 +2349,7 @@ impl CoordinatorState {
         let requires_workspace_layout = canonical_ws_rel_dir(req).is_some();
         let require_cranelift = request_requires_cranelift(req);
         let require_clippy = request_requires_clippy(req);
+        let require_rustdoc = request_requires_rustdoc(req);
 
         let clamped_est_ms = req
             .estimated_duration_ms
@@ -2457,6 +2461,12 @@ impl CoordinatorState {
                     if requires_host_abi
                         && !w.toolchains.is_empty()
                         && !w.toolchains.iter().any(|tc| tc.host_triple == req.host_triple)
+                    {
+                        continue;
+                    }
+                    if require_rustdoc
+                        && !w.toolchains.is_empty()
+                        && !w.toolchains.iter().any(|tc| tc.rustdoc_supported)
                     {
                         continue;
                     }
@@ -3226,6 +3236,7 @@ impl CoordinatorState {
                         require_darwin_dsymutil,
                         require_darwin_llvm_ar,
                         false,
+                        false,
                     ) && w.cpu_cores > 0
                     && w.max_concurrent_jobs > 0
                     && worker_active_load(w) < w.max_concurrent_jobs as usize
@@ -3868,6 +3879,7 @@ impl CoordinatorState {
                     parallel_frontend_supported: bool,
                     cranelift_supported: bool,
                     clippy_supported: bool,
+                    rustdoc_supported: bool,
                 }
 
                 impl CanonicalToolchainKey {
@@ -3891,6 +3903,7 @@ impl CoordinatorState {
                             parallel_frontend_supported: tc.parallel_frontend_supported,
                             cranelift_supported: tc.cranelift_supported,
                             clippy_supported: tc.clippy_supported,
+                            rustdoc_supported: tc.rustdoc_supported,
                         }
                     }
 
@@ -3910,7 +3923,7 @@ impl CoordinatorState {
                             parallel_frontend_supported: self.parallel_frontend_supported,
                             cranelift_supported: self.cranelift_supported,
                             clippy_supported: self.clippy_supported,
-                            rustdoc_supported: false,
+                            rustdoc_supported: self.rustdoc_supported,
                         }
                     }
                 }
@@ -5449,6 +5462,7 @@ fn toolchain_matches_spec(
     require_cranelift: bool,
     require_bitcode_target_arch: Option<&str>,
     require_clippy: bool,
+    require_rustdoc: bool,
 ) -> bool {
     tc.commit_hash != "unknown"
         && tc.rustc_release == rustc_release
@@ -5467,6 +5481,7 @@ fn toolchain_matches_spec(
         && (!require_cgu_sharding || tc.cgu_sharding_supported)
         && (!require_cranelift || tc.cranelift_supported)
         && (!require_clippy || tc.clippy_supported)
+        && (!require_rustdoc || tc.rustdoc_supported)
         && require_bitcode_target_arch.is_none_or(|arch| {
             tc.bitcode_sharding_supported && tc.llvm_targets.iter().any(|t| t == arch)
         })
@@ -5495,6 +5510,7 @@ fn worker_supports_parallel_frontend(
             false,
             require_cranelift,
             require_bitcode_target_arch,
+            false,
             false,
         )
     };
@@ -5536,6 +5552,7 @@ fn worker_matches_spec(
     require_darwin_dsymutil: bool,
     require_darwin_llvm_ar: bool,
     require_clippy: bool,
+    require_rustdoc: bool,
 ) -> bool {
     if worker.max_concurrent_jobs == 0 {
         return false;
@@ -5599,6 +5616,7 @@ fn worker_matches_spec(
             require_cranelift,
             require_bitcode_target_arch,
             require_clippy,
+            require_rustdoc,
         )
     })
 }
@@ -5696,6 +5714,7 @@ fn matches_requirements(
     let requires_workspace_layout = canonical_ws_rel_dir(req).is_some();
     let require_darwin_dsymutil = crate::action_key::request_requires_darwin_dsymutil(req);
     let require_clippy = request_requires_clippy(req);
+    let require_rustdoc = request_requires_rustdoc(req);
     worker_matches_spec(
         worker,
         &req.rustc_release,
@@ -5717,6 +5736,7 @@ fn matches_requirements(
         require_darwin_dsymutil,
         false,
         require_clippy,
+        require_rustdoc,
     )
 }
 
@@ -5791,6 +5811,7 @@ fn waiter_matches_worker(waiter: &QueuedWaiter, worker: &WorkerSessionEntry) -> 
             spec.require_darwin_dsymutil,
             false,
             spec.require_clippy,
+            spec.require_rustdoc,
         ),
         WaiterKind::C {
             target_triple,
@@ -10963,6 +10984,7 @@ mod tests {
             false,
             None,
             false,
+            false,
         ));
         assert!(toolchain_matches_spec(
             &darwin_capable_tc,
@@ -10976,6 +10998,7 @@ mod tests {
             false,
             false,
             None,
+            false,
             false,
         ));
 
@@ -10993,6 +11016,7 @@ mod tests {
             false,
             None,
             false,
+            false,
         ));
 
         // LinkMode::None does not require supports_darwin_lld_linking.
@@ -11008,6 +11032,7 @@ mod tests {
             false,
             false,
             None,
+            false,
             false,
         ));
 
@@ -13094,5 +13119,234 @@ mod tests {
             .unwrap();
         assert!(!status_tenant_no_auto.supports_auto_install);
         assert!(state_no_auto.cluster_status(None).unwrap().supports_auto_install);
+    }
+
+    #[tokio::test]
+    async fn worker_matching_waiters_auto_install_and_anonymized_status_preserve_rustdoc_supported() {
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                require_sandboxed_workers: Some(false),
+                parallel_frontend_threads: 4,
+                cgu_shard_min_duration_ms: 0,
+                tenant_auto_install_max_per_day: 5,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+
+        let worker_tok = AuthPrincipal::Worker {
+            token_id: "tok_w".to_string(),
+            allowed_pools: vec![crate::config::DEFAULT_TENANT_POOL.to_string()],
+            worker_id_prefix: None,
+        };
+
+        let make_tc = |target: &str, rustdoc_supported: bool| ToolchainInfo {
+            rustc_release: "1.99.0-nightly".to_string(),
+            commit_hash: "deadbeefcafebabe".to_string(),
+            commit_date: "2026-11-03".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "21.1".to_string(),
+            target_triples: vec![target.to_string()],
+            cgu_sharding_supported: true,
+            supports_sysroot_lld_linking: true,
+            bitcode_sharding_supported: true,
+            llvm_targets: vec!["x86_64".to_string()],
+            parallel_frontend_supported: true,
+            cranelift_supported: false,
+            supports_darwin_lld_linking: false,
+            clippy_supported: false,
+            rustdoc_supported,
+        };
+
+        let register_w = |st: &CoordinatorState,
+                          worker_id: &str,
+                          speed: f64,
+                          auto_install: bool,
+                          native_linking: bool,
+                          tc: ToolchainInfo| {
+            let sid = st.alloc_session_id();
+            let (tx, rx) = mpsc::channel(16);
+            let (sd_tx, _sd_rx) = oneshot::channel();
+            st.register_worker_for_principal(
+                &worker_tok,
+                sid,
+                WorkerRegister {
+                    worker_id: worker_id.to_string(),
+                    cpu_cores: 8,
+                    max_concurrent_jobs: 1,
+                    toolchains: vec![tc],
+                    glibc_version: Some(GlibcVersion { major: 2, minor: 31 }),
+                    auto_install_toolchains: auto_install,
+                    speed_score: speed,
+                    rtt_ms: 0.0,
+                    supports_tree_bundles: true,
+                    supports_native_linking: native_linking,
+                    cas_advertise_url: String::new(),
+                    supports_conditional_overlapped_upload: false,
+                    tenant_pool: crate::config::DEFAULT_TENANT_POOL.to_string(),
+                    ..Default::default()
+                },
+                tx,
+                sd_tx,
+            )
+            .unwrap();
+            (sid, rx)
+        };
+
+        let mut rustc_req = sharding_request();
+        rustc_req.rustc_release = "1.99.0-nightly".to_string();
+        rustc_req.rustc_commit_hash = "deadbeefcafebabe".to_string();
+        rustc_req.host_triple = "x86_64-unknown-linux-gnu".to_string();
+        rustc_req.target_triple = "x86_64-unknown-linux-gnu".to_string();
+        rustc_req.llvm_version = "21.1".to_string();
+        rustc_req.parallel_frontend_threads = 4;
+
+        let mut rustdoc_sysroot_req = rustc_req.clone();
+        rustdoc_sysroot_req.driver_kind = crate::proto::DriverKind::RustdocTest as i32;
+        rustdoc_sysroot_req.link_mode = crate::proto::LinkMode::ClientVirtualSysroot as i32;
+
+        let mut rustdoc_native_req = rustdoc_sysroot_req.clone();
+        rustdoc_native_req.link_mode = crate::proto::LinkMode::WorkerNativeLibc as i32;
+
+        // 1. Pre-M14b-2 auto-installable worker (non-empty toolchains, all rustdoc_supported = false)
+        //    must be skipped for DriverKind::RustdocTest under BOTH ClientVirtualSysroot and WorkerNativeLibc.
+        let (sid_no_rustdoc, _rx_no_rustdoc) = register_w(
+            &state,
+            "w-no-rustdoc",
+            50.0,
+            true,
+            true,
+            make_tc("aarch64-unknown-linux-gnu", false),
+        );
+
+        match state.try_assign_job(&rustdoc_sysroot_req, None) {
+            AssignDecision::NoEligibleWorker {
+                auto_install_targets,
+            } => assert!(
+                auto_install_targets.is_empty(),
+                "pre-M14b-2 non-rustdoc worker must be skipped under ClientVirtualSysroot"
+            ),
+            other => panic!("expected NoEligibleWorker, got {other:?}"),
+        }
+        match state.try_assign_job(&rustdoc_native_req, None) {
+            AssignDecision::NoEligibleWorker {
+                auto_install_targets,
+            } => assert!(
+                auto_install_targets.is_empty(),
+                "pre-M14b-2 non-rustdoc worker must be skipped under WorkerNativeLibc"
+            ),
+            other => panic!("expected NoEligibleWorker, got {other:?}"),
+        }
+
+        // Update w-no-rustdoc to have x86_64 target WITHOUT rustdoc_supported.
+        state.update_toolchains(
+            "w-no-rustdoc",
+            sid_no_rustdoc,
+            vec![make_tc("x86_64-unknown-linux-gnu", false)],
+        );
+
+        // Register slower rustdoc-capable worker w-rustdoc (initially only aarch64 target, auto_install = true)
+        // and verify it IS selected for auto-install, then update it to have x86_64 target.
+        let (sid_rustdoc, _rx_rustdoc) = register_w(
+            &state,
+            "w-rustdoc",
+            5.0,
+            true,
+            true,
+            make_tc("aarch64-unknown-linux-gnu", true),
+        );
+        match state.try_assign_job(&rustdoc_sysroot_req, None) {
+            AssignDecision::NoEligibleWorker {
+                auto_install_targets,
+            } => {
+                assert_eq!(auto_install_targets.len(), 1);
+            }
+            other => panic!("expected w-rustdoc auto-install target, got {other:?}"),
+        }
+        state.update_toolchains(
+            "w-rustdoc",
+            sid_rustdoc,
+            vec![make_tc("x86_64-unknown-linux-gnu", true)],
+        );
+
+        // 2. Sharding & -Z threads suppression for DriverKind::RustdocTest.
+        assert!(state.try_assign_sharded_job(&rustdoc_sysroot_req, None).is_none());
+        assert!(
+            state
+                .try_assign_client_shards(&rustdoc_sysroot_req, None, 2, None)
+                .is_none()
+        );
+        assert!(state.try_assign_bitcode_shard0(&rustdoc_sysroot_req).is_none());
+        assert_eq!(
+            effective_requested_parallel_frontend_threads(&cfg.coordinator, &rustdoc_sysroot_req),
+            0
+        );
+        assert!(!should_try_bitcode_sharding(
+            &cfg.coordinator,
+            &rustdoc_sysroot_req
+        ));
+
+        // 3. RustdocTest skips faster w-no-rustdoc and matches w-rustdoc.
+        let rustdoc_job = match state.try_assign_job(&rustdoc_sysroot_req, None) {
+            AssignDecision::Assigned(job) => job,
+            other => panic!("expected Assigned for rustdoc_sysroot_req, got {other:?}"),
+        };
+        assert_eq!(rustdoc_job.worker_id, "w-rustdoc");
+        assert_eq!(rustdoc_job.parallel_frontend_threads, 0);
+        assert_eq!(rustdoc_job.cpu_slots, 1);
+
+        // 4. RustWaiterSpec wakes ONLY on rustdoc_supported worker.
+        let waiter = state.register_queue_waiter(&rustdoc_sysroot_req, None);
+        let mut notified = Box::pin(waiter.notified_owned());
+        notified.as_mut().enable();
+
+        let rustc_job = match state.try_assign_job(&rustc_req, None) {
+            AssignDecision::Assigned(job) => job,
+            other => panic!("expected Assigned for rustc_req on w-no-rustdoc, got {other:?}"),
+        };
+        assert_eq!(rustc_job.worker_id, "w-no-rustdoc");
+        state.finish_job(
+            sid_no_rustdoc,
+            &rustc_job.job_id,
+            JobEvent::Failed("done".to_string()),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), &mut notified)
+                .await
+                .is_err(),
+            "freeing non-rustdoc worker must not wake RustdocTest waiter"
+        );
+
+        state.finish_job(
+            sid_rustdoc,
+            &rustdoc_job.job_id,
+            JobEvent::Failed("done".to_string()),
+        );
+        tokio::time::timeout(Duration::from_secs(1), &mut notified)
+            .await
+            .expect("freeing rustdoc-capable worker must wake RustdocTest waiter");
+        drop(waiter);
+
+        // 5. CanonicalToolchainKey preserves rustdoc_supported in anonymized ClusterStatus.
+        let tenant = AuthPrincipal::Tenant {
+            token_id: "tok_t1".to_string(),
+            tenant_id: "acme".to_string(),
+            allowed_pools: vec![crate::config::DEFAULT_TENANT_POOL.to_string()],
+            quotas: Default::default(),
+            suspended: false,
+        };
+        let status = state.cluster_status_for_principal(&tenant, None).unwrap();
+        assert_eq!(status.workers.len(), 2);
+        let rustdoc_flags: Vec<bool> = status
+            .workers
+            .iter()
+            .flat_map(|w| w.toolchains.iter().map(|tc| tc.rustdoc_supported))
+            .collect();
+        assert!(rustdoc_flags.contains(&true));
+        assert!(rustdoc_flags.contains(&false));
     }
 }
