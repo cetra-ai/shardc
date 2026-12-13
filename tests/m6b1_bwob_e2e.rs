@@ -67,6 +67,8 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_BWOB",
     "SHARDC_BWOB_LOCAL_OVERFLOW",
     "SHARDC_HYDRATE_CRATES",
+    "SHARDC_REMOTE_RUSTDOC_TESTS",
+    "SHARDC_REMOTE_RUSTDOC_MERGE_BOOTSTRAP",
     "RUSTDOC",
     "SHARDC_REAL_RUSTDOC",
     "RUSTC_WRAPPER",
@@ -1297,8 +1299,9 @@ pub fn compute() -> i32 {
         assert_is_real_artifact(p);
     }
 
-    // Step C: Build .rlibs as MRSTUB01 stubs first, then run cargo test --doc to exercise
-    // shardc-rustdoc --test linking hydration (including transitive ext_lib_a).
+    // Step C: Build .rlibs as MRSTUB01 stubs first, then run cargo test --doc with
+    // SHARDC_REMOTE_RUSTDOC_TESTS=0 to exercise local-rustdoc BwoB .rlib hydration
+    // fallback (including transitive ext_lib_a).
     let lib_build_out = env
         .shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--lib"])
         .output()
@@ -1323,6 +1326,7 @@ pub fn compute() -> i32 {
 
     let doctest_out = env
         .shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "test", "--doc"])
+        .env("SHARDC_REMOTE_RUSTDOC_TESTS", "0")
         .output()
         .await
         .unwrap();

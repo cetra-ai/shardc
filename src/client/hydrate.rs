@@ -116,6 +116,17 @@ pub fn format_hydration_reason(raw_reason: &str) -> String {
         "compile_error_local_fallback" => "compile error local retry".to_string(),
         "out_dir_path_baked_in_output" => "compiled output embeds OUT_DIR path".to_string(),
         "src_dir_path_baked_in_output" => "compiled output embeds CARGO_MANIFEST_DIR path".to_string(),
+        "unmerged_should_panic_doctest" => {
+            "unmerged should_panic doctest (runs locally)".to_string()
+        }
+        "unmerged_special_test_args" => {
+            "unmerged doctest with special --test-args".to_string()
+        }
+        "doctest_manifest_env_dep" => {
+            "doctest uses env!(\"CARGO_MANIFEST_DIR\")".to_string()
+        }
+        "darwin_rustdoc_deferred_m14c" => "macOS rustdoc --test (runs locally)".to_string(),
+        "no_rustdoc_worker" => "no rustdoc-capable worker online".to_string(),
         "" => "local fallback".to_string(),
         other => other.to_string(),
     }
@@ -2539,7 +2550,7 @@ fn resolve_real_rustdoc_with_env(
     PathBuf::from("rustdoc")
 }
 
-fn resolve_real_rustdoc(config: &Config, cwd: &Path) -> PathBuf {
+pub(crate) fn resolve_real_rustdoc(config: &Config, cwd: &Path) -> PathBuf {
     let real_rustdoc_env = std::env::var_os("SHARDC_REAL_RUSTDOC");
     let path_env = std::env::var_os("PATH");
     let self_exe = std::env::current_exe().unwrap_or_default();
@@ -2579,22 +2590,11 @@ fn is_rustdoc_fast_probe(args: &[String]) -> bool {
     false
 }
 
-/// Executes the `shardc-rustdoc` wrapper: resolves real `rustdoc` (honoring non-wrapper
-/// `SHARDC_REAL_RUSTDOC` or scanning `PATH` skipping wrapper symlink/`current_exe`),
-/// and for non-probe invocations (when `!config.client.disable`) probes an *already-running*
-/// daemon via the shared non-spawning helper `connect_running_daemon(config)` (NEVER calling
-/// `connect_or_spawn`), calls `hydrate_for_local_invocation(config, LocalInvocationKind::Rustdoc,
-/// args, cwd, &dag_store, daemon.as_ref())`:
-/// - on `Ok(LocalHydrationResult::MissingStubs { missing })`: cleans up stale stubs via
-///   `cleanup_stale_stubs(&missing, &dag_store)`, prints
-///   `format_evicted_stubs_error(&missing, &cleanup)` to stderr, and returns `Ok(1)` (NEVER spawns `real_rustdoc`!).
-/// - on `Err(err)`: prints a clear hydration error to stderr and returns `Ok(1)` (NEVER spawns `real_rustdoc`!).
-/// - on `Ok(LocalHydrationResult::Hydrated { .. })` (or fast probe / disabled): spawns real
-///   `rustdoc` with inherited stdio/env and returns its exit code.
-pub async fn run_rustdoc_wrapper(
+pub(crate) async fn run_local_rustdoc_with_hydration(
     config: &Config,
     args: &[String],
     cwd: &Path,
+    hydration_reason: &str,
 ) -> anyhow::Result<i32> {
     if !config.client.disable && !is_rustdoc_fast_probe(args) {
         let daemon = connect_running_daemon(config).await;
@@ -2636,7 +2636,7 @@ pub async fn run_rustdoc_wrapper(
                                 run_id,
                                 crate_name: extract_rustdoc_crate_name(args, cwd),
                                 crate_kind: "rustdoc".to_string(),
-                                reason: format_hydration_reason("rustdoc"),
+                                reason: format_hydration_reason(hydration_reason),
                                 hydrated_count: hydrated_count as u64,
                                 hydrated_bytes,
                             },
@@ -2668,6 +2668,25 @@ pub async fn run_rustdoc_wrapper(
         .await
         .with_context(|| format!("failed to execute rustdoc at {}", real_rustdoc.display()))?;
     Ok(exit_code_from_status(status))
+}
+
+/// Executes the `shardc-rustdoc` wrapper: routes eligible `rustdoc --test` invocations through
+/// remote execution + local doctest binary execution, and routes everything else (or fallbacks)
+/// through `run_local_rustdoc_with_hydration`.
+pub async fn run_rustdoc_wrapper(
+    config: &Config,
+    args: &[String],
+    cwd: &Path,
+) -> anyhow::Result<i32> {
+    if !config.client.disable
+        && !is_rustdoc_fast_probe(args)
+        && config.client.remote_rustdoc_tests
+        && crate::client::rustdoc_wrap::args_has_test_flag(args, cwd)
+    {
+        return crate::client::rustdoc_wrap::run_rustdoc_test_wrapper(config, args, cwd).await;
+    }
+
+    run_local_rustdoc_with_hydration(config, args, cwd, "rustdoc").await
 }
 
 async fn resolve_hydrate_target_root(path: Option<&Path>, cwd: &Path) -> (PathBuf, bool) {

@@ -12,6 +12,7 @@ pub mod onboard;
 pub(crate) mod remote_exec;
 pub(crate) mod remote_link;
 pub mod rewrite;
+pub(crate) mod rustdoc_wrap;
 pub mod shadow;
 pub mod sysroot;
 pub mod trace;
