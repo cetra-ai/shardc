@@ -32,8 +32,8 @@ use crate::client::daemon::{
 };
 use crate::client::dag::{
     ArtifactKind, BUILD_RECIPE_VERSION, BuildRecipe, DagStore, DepEntry, NativeLibKind,
-    NativeLibSpec, RecipeExtern, filter_native_libs_for_dag_record,
-    is_standard_os_runtime_lib_for_target,
+    NativeLibSpec, RecipeExtern, SHADOW_TAINT_RECORD_VERSION, ShadowTaintRecord,
+    filter_native_libs_for_dag_record, is_standard_os_runtime_lib_for_target,
 };
 use crate::client::shadow::{
     ShadowResolveContext, apply_shadow_substitutions_to_resolved_deps, resolve_shadow_proc_macros,
@@ -2210,6 +2210,47 @@ async fn run_wrap_traced(
         }
     }
 
+    let is_shadow_tainted = !shadow_so_to_macos.is_empty() || resolved_deps.has_shadow_tainted_inputs;
+    let shadow_taint_record = if is_shadow_tainted && !is_remote_link {
+        let raw_args = expand_response_files(args, cwd).unwrap_or_else(|_| args.to_vec());
+        let mut filtered_env_map: HashMap<String, String> = if inherit_os_env {
+            let mut m: HashMap<String, String> = std::env::vars().collect();
+            for (k, v) in client_env {
+                m.insert(k.clone(), v.clone());
+            }
+            m
+        } else {
+            client_env.clone()
+        };
+        for excluded in [
+            "SHARDC_AUTH_TOKEN",
+            "RUSTC_WRAPPER",
+            "RUSTC_WORKSPACE_WRAPPER",
+            "MAKEFLAGS",
+            "CARGO_MAKEFLAGS",
+            "MFLAGS",
+        ] {
+            filtered_env_map.remove(excluded);
+        }
+        let mut filtered_env: Vec<(String, String)> = filtered_env_map.into_iter().collect();
+        filtered_env.sort_by(|a, b| a.0.cmp(&b.0));
+        let emit_root = lexical_normalize(&classified.client_out_dir);
+        Some(ShadowTaintRecord {
+            version: SHADOW_TAINT_RECORD_VERSION,
+            crate_name: classified
+                .crate_name
+                .clone()
+                .unwrap_or_else(|| "unknown".to_string()),
+            rustc_path: rustc_path.to_path_buf(),
+            raw_args,
+            cwd: cwd.to_path_buf(),
+            emit_root,
+            client_env: filtered_env,
+        })
+    } else {
+        None
+    };
+
     let min_worker_glibc = if resolved_deps.has_so_inputs {
         let Some(g) = resolved_deps.min_worker_glibc(client_glibc) else {
             tracing::debug!("proc-macro .so inputs require glibc detection; falling back locally");
@@ -2831,6 +2872,7 @@ async fn run_wrap_traced(
                 let mut stream_closed = false;
 
                 let allow_speculative_hedge = !is_remote_link
+                    && !is_shadow_tainted
                     && pipelined_emitted.is_none()
                     && !resolved_deps.has_stub_inputs()
                     && should_allow_speculative_hedge(
@@ -2904,6 +2946,7 @@ async fn run_wrap_traced(
                                                 &resolved_deps.direct_dep_entries,
                                                 &dag_native_libs,
                                                 host_build_recipe.as_ref(),
+                                                shadow_taint_record.as_ref(),
                                                 stream_stdio,
                                             )
                                         {
@@ -2957,6 +3000,8 @@ async fn run_wrap_traced(
                                     reject_manifest_path_env_dep,
                                     !preserve_manifest_env_paths,
                                     host_build_recipe.as_ref(),
+                                    shadow_taint_record.as_ref(),
+                                    resolved_deps.has_shadow_tainted_inputs,
                                     &shadow_so_to_macos,
                                     shadow_worker_host.as_deref(),
                                     trace.as_mut(),
@@ -3244,6 +3289,7 @@ async fn run_wrap_traced(
                                                 &resolved_deps.direct_dep_entries,
                                                 &dag_native_libs,
                                                 host_build_recipe.as_ref(),
+                                                shadow_taint_record.as_ref(),
                                                 stream_stdio,
                                             )
                                         {
@@ -3275,6 +3321,8 @@ async fn run_wrap_traced(
                                     reject_manifest_path_env_dep,
                                     !preserve_manifest_env_paths,
                                     host_build_recipe.as_ref(),
+                                    shadow_taint_record.as_ref(),
+                                    resolved_deps.has_shadow_tainted_inputs,
                                     &shadow_so_to_macos,
                                     shadow_worker_host.as_deref(),
                                     trace.as_mut(),
@@ -3819,6 +3867,8 @@ async fn run_wrap_traced(
         &dag_store,
         &resolved_deps.direct_dep_entries,
         host_build_recipe.as_ref(),
+        shadow_taint_record.as_ref(),
+        resolved_deps.has_shadow_tainted_inputs,
     )
     .await
     {
@@ -4236,7 +4286,7 @@ impl<T> Drop for AbortTaskGuard<T> {
     }
 }
 
-fn resolve_local_program(
+pub(crate) fn resolve_local_program(
     rustc_path: &Path,
     cwd: &Path,
     client_env: &HashMap<String, String>,
@@ -4257,7 +4307,7 @@ fn resolve_local_program(
     }
 }
 
-fn rewrite_args_for_staging_out_dir(
+pub(crate) fn rewrite_args_for_staging_out_dir(
     args: &[String],
     cwd: &Path,
     staging_out_dir: &Path,
@@ -4814,6 +4864,7 @@ fn is_matching_metadata_artifact_line(
     !artifact_str.is_empty() && lexical_normalize(&cwd.join(artifact_str)) == suppressed_norm
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_pipelined_metadata(
     delivery: PipelinedMetadataDelivery,
     mapping: &PathMapping,
@@ -4821,6 +4872,7 @@ fn handle_pipelined_metadata(
     direct_dep_entries: &[DepEntry],
     dag_native_libs: &[NativeLibSpec],
     host_build_recipe: Option<&BuildRecipe>,
+    shadow_taint_record: Option<&ShadowTaintRecord>,
     stream_stdio: bool,
 ) -> Option<EmittedPipelinedMetadata> {
     let rel_path = validate_output_rel_path(&delivery.rel_path).ok()?;
@@ -4884,6 +4936,9 @@ fn handle_pipelined_metadata(
             digest = %delivery.digest,
             "failed to record pipelined remote host BuildRecipe"
         );
+    }
+    if let Some(taint) = shadow_taint_record {
+        let _ = dag_store.record_shadow_taint(&delivery.digest, taint);
     }
 
     if stream_stdio {
@@ -4972,6 +5027,16 @@ enum FinalizeRemoteOutcome {
     },
 }
 
+pub(crate) fn stderr_indicates_crate_svh_mismatch(stderr: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(stderr);
+    text.contains("error[E0460]")
+        || text.contains("found possibly newer version of crate")
+        || text.contains("error[E0463]")
+        || text.contains("can't find crate for")
+        || text.contains("error[E0786]")
+        || text.contains("found invalid metadata files for crate")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_finalize_remote(
     remote_res: anyhow::Result<RemoteDaemonOutcome>,
@@ -4990,11 +5055,14 @@ fn try_finalize_remote(
     reject_manifest_path_env_dep: bool,
     reject_canonical_src_path_leak: bool,
     host_build_recipe: Option<&BuildRecipe>,
+    shadow_taint_record: Option<&ShadowTaintRecord>,
+    has_shadow_tainted_inputs: bool,
     shadow_so_to_macos: &HashMap<String, String>,
     shadow_worker_host: Option<&str>,
     mut trace: Option<&mut TraceSession>,
 ) -> FinalizeRemoteOutcome {
     let mut fallback_missing_env_keys = Vec::new();
+    let mut fallback_disable_shardable = false;
     let fallback_reason: Option<String>;
     match remote_res {
         Ok(RemoteDaemonOutcome::Completed {
@@ -5028,6 +5096,7 @@ fn try_finalize_remote(
                     reject_canonical_src_path_leak,
                     dag_native_libs,
                     host_build_recipe,
+                    shadow_taint_record,
                 );
                 drop(uds_claim_guard);
                 match mat_res {
@@ -5155,6 +5224,19 @@ fn try_finalize_remote(
                         t.set_fallback(reason.clone());
                     }
                     fallback_reason = Some(reason);
+                } else if (!shadow_so_to_macos.is_empty() || has_shadow_tainted_inputs)
+                    && stderr_indicates_crate_svh_mismatch(&stderr)
+                {
+                    tracing::debug!(
+                        exit_code = result.exit_code,
+                        "remote shadow-tainted compile failed with crate SVH mismatch; falling back locally"
+                    );
+                    fallback_disable_shardable = true;
+                    let reason = "shadow_svh_mismatch_local_fallback".to_string();
+                    if let Some(t) = trace {
+                        t.set_fallback(reason.clone());
+                    }
+                    fallback_reason = Some(reason);
                 } else {
                     if stream_stdio
                         && let Some(pm) = pipelined_emitted
@@ -5266,7 +5348,7 @@ fn try_finalize_remote(
         missing_native_libs: Vec::new(),
         missing_env_keys: fallback_missing_env_keys,
         manifest_env_key: None,
-        disable_shardable_fallback: false,
+        disable_shardable_fallback: fallback_disable_shardable,
         canonical_src_path_leak: false,
         reason: fallback_reason,
     }
@@ -7601,6 +7683,8 @@ async fn try_remote_execute(
     dag_store: &DagStore,
     direct_dep_entries: &[DepEntry],
     host_build_recipe: Option<&BuildRecipe>,
+    shadow_taint_record: Option<&ShadowTaintRecord>,
+    has_shadow_tainted_inputs: bool,
 ) -> anyhow::Result<RemoteExecuteOutcome> {
     let transport = CoordinatorClientTransport::from_client_config(&config.client)?;
     let connect_timeout = if crate::transport::is_https_url(&config.client.coordinator_url) {
@@ -7914,6 +7998,7 @@ async fn try_remote_execute(
                     !preserve_manifest_env_paths,
                     dag_native_libs,
                     host_build_recipe,
+                    shadow_taint_record,
                 )
                 .await
                 {
@@ -8085,6 +8170,7 @@ async fn try_remote_execute(
                                 !preserve_manifest_env_paths,
                                 dag_native_libs,
                                 host_build_recipe,
+                                shadow_taint_record,
                             )
                             .await
                             {
@@ -8198,6 +8284,17 @@ async fn try_remote_execute(
                                 return Ok(RemoteExecuteOutcome::Fallback {
                                     disable_shardable_fallback: preserve_manifest_env_paths,
                                     reason: Some("compile_error_local_fallback".to_string()),
+                                });
+                            } else if has_shadow_tainted_inputs
+                                && stderr_indicates_crate_svh_mismatch(&stderr)
+                            {
+                                tracing::debug!(
+                                    exit_code = result.exit_code,
+                                    "direct remote shadow-tainted compile failed with crate SVH mismatch; falling back locally"
+                                );
+                                return Ok(RemoteExecuteOutcome::Fallback {
+                                    disable_shardable_fallback: true,
+                                    reason: Some("shadow_svh_mismatch_local_fallback".to_string()),
                                 });
                             }
                             return Ok(RemoteExecuteOutcome::Completed(WrapOutput {
@@ -8666,6 +8763,7 @@ fn materialize_remote_outputs(
     reject_canonical_src_path_leak: bool,
     dag_native_libs: &[NativeLibSpec],
     host_build_recipe: Option<&BuildRecipe>,
+    shadow_taint_record: Option<&ShadowTaintRecord>,
 ) -> Result<WrapOutput, MaterializeError> {
     enum StagedContent<'a> {
         Stub(StubMetadata),
@@ -8948,6 +9046,13 @@ fn materialize_remote_outputs(
             }
         }
     }
+    if let Some(taint) = shadow_taint_record {
+        for entry in &staged {
+            if matches!(entry.kind, ArtifactKind::Rlib | ArtifactKind::Rmeta) {
+                let _ = dag_store.record_shadow_taint(entry.digest, taint);
+            }
+        }
+    }
 
     let mut stderr = rewrite_stderr(&result.stderr, mapping);
     if stream_stdio
@@ -8977,6 +9082,7 @@ async fn finalize_remote_success(
     reject_canonical_src_path_leak: bool,
     dag_native_libs: &[NativeLibSpec],
     host_build_recipe: Option<&BuildRecipe>,
+    shadow_taint_record: Option<&ShadowTaintRecord>,
 ) -> Result<WrapOutput, MaterializeError> {
     let mut preloaded: HashMap<String, Vec<u8>> = HashMap::with_capacity(inline_blobs.len());
     for blob in inline_blobs {
@@ -9034,6 +9140,7 @@ async fn finalize_remote_success(
         reject_canonical_src_path_leak,
         dag_native_libs,
         host_build_recipe,
+        shadow_taint_record,
     )
 }
 
@@ -9703,6 +9810,7 @@ mod tests {
             false,
             false,
             &[],
+            None,
             None,
         )
         .await;
@@ -11145,6 +11253,7 @@ mod tests {
             false,
             &[],
             None,
+            None,
         );
         assert!(matches!(err_res, Err(MaterializeError::EnvDepMismatch(_))));
         assert!(!emit_root.join("libbwob_dep.rlib").exists());
@@ -11169,6 +11278,7 @@ mod tests {
             false,
             false,
             &[],
+            None,
             None,
         )
         .unwrap_or_else(|_| panic!("materialize_remote_outputs should succeed"));
@@ -11470,6 +11580,7 @@ mod tests {
             false,
             &[],
             None,
+            None,
         )
         .unwrap_or_else(|_| panic!("stub proc-macro materialization should succeed"));
         assert_eq!(out_stub.exit_code, 0);
@@ -11512,6 +11623,7 @@ mod tests {
             false,
             false,
             &[],
+            None,
             None,
         )
         .unwrap_or_else(|_| panic!("real proc-macro materialization should succeed"));
@@ -11592,6 +11704,7 @@ mod tests {
             false,
             false,
             &[],
+            None,
             None,
         )
         .unwrap_or_else(|_| panic!("bin materialization should succeed"));
@@ -12549,6 +12662,7 @@ mod tests {
             false,
             &[],
             None,
+            None,
         )
         .unwrap_or_else(|_| panic!("staged materialization should succeed"));
         assert_eq!(out.exit_code, 0);
@@ -12772,6 +12886,8 @@ mod tests {
             false,
             false,
             None,
+            None,
+            false,
             &HashMap::new(),
             None,
             None,
@@ -12831,6 +12947,8 @@ mod tests {
             false,
             false,
             None,
+            None,
+            false,
             &HashMap::new(),
             None,
             None,
@@ -12912,6 +13030,7 @@ mod tests {
             false,
             &[],
             None,
+            None,
         );
         assert!(matches!(
             mat_reject,
@@ -12945,6 +13064,8 @@ mod tests {
             true,
             false,
             None,
+            None,
+            false,
             &HashMap::new(),
             None,
             None,
@@ -12996,6 +13117,8 @@ mod tests {
             true,
             false,
             None,
+            None,
+            false,
             &HashMap::new(),
             None,
             None,
@@ -13095,6 +13218,7 @@ mod tests {
             false,
             &[],
             None,
+            None,
         );
         assert!(matches!(
             err,
@@ -13149,6 +13273,7 @@ mod tests {
             false,
             false,
             &[],
+            None,
             None,
         )
         .unwrap_or_else(|_| {
@@ -13246,6 +13371,7 @@ mod tests {
             true,
             &[],
             None,
+            None,
         );
         assert!(matches!(
             res_manifest,
@@ -13272,6 +13398,7 @@ mod tests {
             true,
             &[],
             None,
+            None,
         );
         assert!(matches!(res_out, Err(MaterializeError::CanonicalOutPathLeak)));
         assert!(!emit_root.join("libleak.rlib").exists());
@@ -13293,6 +13420,7 @@ mod tests {
             false,
             true,
             &[],
+            None,
             None,
         );
         assert!(matches!(res_src, Err(MaterializeError::CanonicalSrcPathLeak)));
@@ -13324,6 +13452,8 @@ mod tests {
             false,
             true,
             None,
+            None,
+            false,
             &HashMap::new(),
             None,
             None,
@@ -13369,6 +13499,8 @@ mod tests {
             false,
             true,
             None,
+            None,
+            false,
             &HashMap::new(),
             None,
             None,
@@ -13407,6 +13539,7 @@ mod tests {
             false,
             &[],
             None,
+            None,
         );
         assert!(matches!(
             out_still_rejected,
@@ -13428,6 +13561,7 @@ mod tests {
             false,
             false,
             &[],
+            None,
             None,
         )
         .unwrap_or_else(|_| {
@@ -14215,6 +14349,8 @@ mod tests {
             false,
             false,
             None,
+            None,
+            false,
             &shadow_so_to_macos,
             Some(worker_host),
             trace.as_mut(),
@@ -15073,5 +15209,155 @@ mod tests {
 
         let err_span = build_crate_span_wire(&fallback, &err_out, cwd, &env);
         assert_eq!(err_span.offload_category, "");
+    }
+
+    #[test]
+    fn stderr_indicates_crate_svh_mismatch_matches_e0460_e0463_and_e0786() {
+        assert!(stderr_indicates_crate_svh_mismatch(
+            b"error[E0460]: found possibly newer version of crate `foo` which `bar` depends on"
+        ));
+        assert!(stderr_indicates_crate_svh_mismatch(
+            b"error[E0463]: can't find crate for `foo` which `bar` depends on"
+        ));
+        assert!(stderr_indicates_crate_svh_mismatch(
+            b"error[E0786]: found invalid metadata files for crate `foo`"
+        ));
+        assert!(stderr_indicates_crate_svh_mismatch(
+            b"found possibly newer version of crate `baz`"
+        ));
+        assert!(stderr_indicates_crate_svh_mismatch(
+            b"can't find crate for `baz`"
+        ));
+        assert!(stderr_indicates_crate_svh_mismatch(
+            b"found invalid metadata files for crate `baz`"
+        ));
+        assert!(!stderr_indicates_crate_svh_mismatch(
+            b"error[E0308]: mismatched types"
+        ));
+    }
+
+    #[test]
+    fn try_finalize_remote_falls_back_on_svh_mismatch_only_when_shadow_tainted() {
+        let tmp = TempDir::new().unwrap();
+        let src_root = tmp.path().join("src");
+        let emit_root = tmp.path().join("emit");
+        fs::create_dir_all(&src_root).unwrap();
+        fs::create_dir_all(&emit_root).unwrap();
+        let dag_store = DagStore::new(tmp.path().join("dag"));
+        let mapping = PathMapping {
+            src_root: src_root.clone(),
+            out_dir_root: None,
+            emit_root,
+            dep_dirs: Vec::new(),
+            native_dirs: Vec::new(),
+            canonical_manifest_dir: None,
+            canonical_ws_root: None,
+        };
+        let client_env = HashMap::new();
+
+        for (code, stderr) in [
+            (
+                "E0460",
+                b"error[E0460]: found possibly newer version of crate `dep_a`\n".to_vec(),
+            ),
+            (
+                "E0463",
+                b"error[E0463]: can't find crate for `dep_a`\n".to_vec(),
+            ),
+        ] {
+            let make_outcome = || {
+                Ok(RemoteDaemonOutcome::Completed {
+                    result: ActionResult {
+                        exit_code: 1,
+                        stdout: Vec::new(),
+                        stderr: stderr.clone(),
+                        outputs: Vec::new(),
+                        linked_glibc: None,
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
+                        embeds_canonical_src_path: false,
+                        embeds_canonical_out_path: false,
+                    },
+                    output_blobs: HashMap::new(),
+                    staged_output_files: HashMap::new(),
+                    uds_claim_guard: None,
+                    from_action_cache: false,
+                    was_sharded: false,
+                    stats: Default::default(),
+                })
+            };
+
+            let tainted_outcome = try_finalize_remote(
+                make_outcome(),
+                &mapping,
+                Some(&src_root),
+                &src_root,
+                &client_env,
+                &dag_store,
+                &[],
+                &[],
+                None,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                None,
+                None,
+                true,
+                &HashMap::new(),
+                None,
+                None,
+            );
+            match tainted_outcome {
+                FinalizeRemoteOutcome::Fallback {
+                    disable_shardable_fallback,
+                    reason,
+                    ..
+                } => {
+                    assert!(
+                        disable_shardable_fallback,
+                        "{code} should disable shardable fallback"
+                    );
+                    assert_eq!(
+                        reason.as_deref(),
+                        Some("shadow_svh_mismatch_local_fallback"),
+                        "{code} reason"
+                    );
+                }
+                _ => panic!("expected Fallback for {code} when has_shadow_tainted_inputs=true"),
+            }
+
+            let untainted_outcome = try_finalize_remote(
+                make_outcome(),
+                &mapping,
+                Some(&src_root),
+                &src_root,
+                &client_env,
+                &dag_store,
+                &[],
+                &[],
+                None,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                None,
+                None,
+                false,
+                &HashMap::new(),
+                None,
+                None,
+            );
+            match untainted_outcome {
+                FinalizeRemoteOutcome::Completed(out) => {
+                    assert_eq!(out.exit_code, 1, "{code} untainted should return Completed");
+                }
+                _ => panic!("expected Completed for {code} when untainted"),
+            }
+        }
     }
 }
