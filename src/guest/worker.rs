@@ -3984,68 +3984,16 @@ mod tests {
         .await
         .unwrap();
 
-        // 4. Non-bitcode payload with matching digest -> BitcodeCguJobDone { ok: false }.
-        write_frame(
-            &mut client,
-            &DataRequest {
-                stream_id: 4,
-                payload: Some(data_request::Payload::RunBitcodeCguJob(
-                    RunBitcodeCguJobRequest {
-                        task_id: "t4".to_string(),
-                        parent_job_id: "j1".to_string(),
-                        cgu_id: "cgu0".to_string(),
-                        toolchain_slot: 0,
-                        toolchain_dir_override: String::new(),
-                        target_triple: "x86_64-unknown-linux-gnu".to_string(),
-                        codegen_spec: valid_spec.clone(),
-                        bc_digest: not_bc_digest.clone(),
-                        bc_raw_size: not_bc.len() as u64,
-                        timeout_ms: 5000,
-                    },
-                )),
-            },
-        )
-        .await
-        .unwrap();
-        let r_non_bc = send_data(
-            &mut client,
-            DataRequest {
-                stream_id: 4,
-                payload: Some(data_request::Payload::RunBitcodeCguInputChunk(
-                    RunBitcodeCguInputChunk {
-                        data: not_bc.clone(),
-                        is_last: true,
-                    },
-                )),
-            },
-        )
-        .await;
-        match r_non_bc.payload {
-            Some(data_response::Payload::BitcodeCguJobDone(done)) => {
-                assert!(!done.ok);
-                assert!(
-                    done.error.contains("not valid LLVM bitcode"),
-                    "unexpected error: {}",
-                    done.error
-                );
-            }
-            other => panic!("expected BitcodeCguJobDone, got {other:?}"),
-        }
-
-        // 5. CancelStream frees pending_bitcode_inputs slot cleanly across MAX_PENDING_CHUNK_STREAMS + 5 iterations.
-        let mut next_sid = 10u64;
-        for i in 0..(MAX_PENDING_CHUNK_STREAMS + 5) {
-            let bc_sid = next_sid;
-            let cancel_sid = next_sid + 1;
-            next_sid += 2;
-
+        #[cfg(target_os = "linux")]
+        {
+            // 4. Non-bitcode payload with matching digest -> BitcodeCguJobDone { ok: false }.
             write_frame(
                 &mut client,
                 &DataRequest {
-                    stream_id: bc_sid,
+                    stream_id: 4,
                     payload: Some(data_request::Payload::RunBitcodeCguJob(
                         RunBitcodeCguJobRequest {
-                            task_id: format!("t-cancel-{i}"),
+                            task_id: "t4".to_string(),
                             parent_job_id: "j1".to_string(),
                             cgu_id: "cgu0".to_string(),
                             toolchain_slot: 0,
@@ -4061,75 +4009,181 @@ mod tests {
             )
             .await
             .unwrap();
-            let cancel_resp = send_data(
+            let r_non_bc = send_data(
                 &mut client,
                 DataRequest {
-                    stream_id: cancel_sid,
-                    payload: Some(data_request::Payload::CancelStream(CancelStreamRequest {
-                        target_stream_id: bc_sid,
-                        reason: "abort".to_string(),
-                    })),
+                    stream_id: 4,
+                    payload: Some(data_request::Payload::RunBitcodeCguInputChunk(
+                        RunBitcodeCguInputChunk {
+                            data: not_bc.clone(),
+                            is_last: true,
+                        },
+                    )),
                 },
             )
             .await;
-            assert_eq!(cancel_resp.stream_id, bc_sid);
-            match cancel_resp.payload {
+            match r_non_bc.payload {
                 Some(data_response::Payload::BitcodeCguJobDone(done)) => {
                     assert!(!done.ok);
-                    assert_eq!(done.error, "cancelled");
+                    assert!(
+                        done.error.contains("not valid LLVM bitcode"),
+                        "unexpected error: {}",
+                        done.error
+                    );
                 }
-                other => panic!("expected BitcodeCguJobDone cancelled, got {other:?}"),
+                other => panic!("expected BitcodeCguJobDone, got {other:?}"),
+            }
+
+            // 5. CancelStream frees pending_bitcode_inputs slot cleanly across MAX_PENDING_CHUNK_STREAMS + 5 iterations.
+            let mut next_sid = 10u64;
+            for i in 0..(MAX_PENDING_CHUNK_STREAMS + 5) {
+                let bc_sid = next_sid;
+                let cancel_sid = next_sid + 1;
+                next_sid += 2;
+
+                write_frame(
+                    &mut client,
+                    &DataRequest {
+                        stream_id: bc_sid,
+                        payload: Some(data_request::Payload::RunBitcodeCguJob(
+                            RunBitcodeCguJobRequest {
+                                task_id: format!("t-cancel-{i}"),
+                                parent_job_id: "j1".to_string(),
+                                cgu_id: "cgu0".to_string(),
+                                toolchain_slot: 0,
+                                toolchain_dir_override: String::new(),
+                                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                                codegen_spec: valid_spec.clone(),
+                                bc_digest: not_bc_digest.clone(),
+                                bc_raw_size: not_bc.len() as u64,
+                                timeout_ms: 5000,
+                            },
+                        )),
+                    },
+                )
+                .await
+                .unwrap();
+                let cancel_resp = send_data(
+                    &mut client,
+                    DataRequest {
+                        stream_id: cancel_sid,
+                        payload: Some(data_request::Payload::CancelStream(CancelStreamRequest {
+                            target_stream_id: bc_sid,
+                            reason: "abort".to_string(),
+                        })),
+                    },
+                )
+                .await;
+                assert_eq!(cancel_resp.stream_id, bc_sid);
+                match cancel_resp.payload {
+                    Some(data_response::Payload::BitcodeCguJobDone(done)) => {
+                        assert!(!done.ok);
+                        assert_eq!(done.error, "cancelled");
+                    }
+                    other => panic!("expected BitcodeCguJobDone cancelled, got {other:?}"),
+                }
+            }
+
+            // 6. A subsequent RunBitcodeCguJob must NOT hit pending chunk stream limit.
+            let final_sid = next_sid;
+            write_frame(
+                &mut client,
+                &DataRequest {
+                    stream_id: final_sid,
+                    payload: Some(data_request::Payload::RunBitcodeCguJob(
+                        RunBitcodeCguJobRequest {
+                            task_id: "t-after-cancel".to_string(),
+                            parent_job_id: "j1".to_string(),
+                            cgu_id: "cgu0".to_string(),
+                            toolchain_slot: 0,
+                            toolchain_dir_override: String::new(),
+                            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                            codegen_spec: valid_spec,
+                            bc_digest: not_bc_digest,
+                            bc_raw_size: not_bc.len() as u64,
+                            timeout_ms: 5000,
+                        },
+                    )),
+                },
+            )
+            .await
+            .unwrap();
+            let final_resp = send_data(
+                &mut client,
+                DataRequest {
+                    stream_id: final_sid,
+                    payload: Some(data_request::Payload::RunBitcodeCguInputChunk(
+                        RunBitcodeCguInputChunk {
+                            data: not_bc,
+                            is_last: true,
+                        },
+                    )),
+                },
+            )
+            .await;
+            assert_eq!(final_resp.stream_id, final_sid);
+            match final_resp.payload {
+                Some(data_response::Payload::BitcodeCguJobDone(done)) => {
+                    assert!(!done.ok);
+                    assert!(
+                        done.error.contains("not valid LLVM bitcode"),
+                        "expected payload error (not cap error), got: {}",
+                        done.error
+                    );
+                }
+                other => panic!("expected BitcodeCguJobDone, got {other:?}"),
             }
         }
 
-        // A subsequent RunBitcodeCguJob must NOT hit pending chunk stream limit.
-        let final_sid = next_sid;
-        write_frame(
-            &mut client,
-            &DataRequest {
-                stream_id: final_sid,
-                payload: Some(data_request::Payload::RunBitcodeCguJob(
-                    RunBitcodeCguJobRequest {
-                        task_id: "t-after-cancel".to_string(),
-                        parent_job_id: "j1".to_string(),
-                        cgu_id: "cgu0".to_string(),
-                        toolchain_slot: 0,
-                        toolchain_dir_override: String::new(),
-                        target_triple: "x86_64-unknown-linux-gnu".to_string(),
-                        codegen_spec: valid_spec,
-                        bc_digest: not_bc_digest,
-                        bc_raw_size: not_bc.len() as u64,
-                        timeout_ms: 5000,
-                    },
-                )),
-            },
-        )
-        .await
-        .unwrap();
-        let final_resp = send_data(
-            &mut client,
-            DataRequest {
-                stream_id: final_sid,
-                payload: Some(data_request::Payload::RunBitcodeCguInputChunk(
-                    RunBitcodeCguInputChunk {
-                        data: not_bc,
-                        is_last: true,
-                    },
-                )),
-            },
-        )
-        .await;
-        assert_eq!(final_resp.stream_id, final_sid);
-        match final_resp.payload {
-            Some(data_response::Payload::BitcodeCguJobDone(done)) => {
-                assert!(!done.ok);
-                assert!(
-                    done.error.contains("not valid LLVM bitcode"),
-                    "expected payload error (not cap error), got: {}",
-                    done.error
-                );
+        #[cfg(not(target_os = "linux"))]
+        {
+            // On non-Linux hosts, find_llvm_lib_path_for_toolchain returns None before accepting chunks.
+            let r_non_linux = send_data(
+                &mut client,
+                DataRequest {
+                    stream_id: 4,
+                    payload: Some(data_request::Payload::RunBitcodeCguJob(
+                        RunBitcodeCguJobRequest {
+                            task_id: "t4".to_string(),
+                            parent_job_id: "j1".to_string(),
+                            cgu_id: "cgu0".to_string(),
+                            toolchain_slot: 0,
+                            toolchain_dir_override: String::new(),
+                            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                            codegen_spec: valid_spec,
+                            bc_digest: not_bc_digest,
+                            bc_raw_size: not_bc.len() as u64,
+                            timeout_ms: 5000,
+                        },
+                    )),
+                },
+            )
+            .await;
+            match r_non_linux.payload {
+                Some(data_response::Payload::BitcodeCguJobDone(done)) => {
+                    assert!(!done.ok);
+                    assert!(
+                        done.error.contains("libLLVM.so not found"),
+                        "unexpected error: {}",
+                        done.error
+                    );
+                }
+                other => panic!("expected BitcodeCguJobDone, got {other:?}"),
             }
-            other => panic!("expected BitcodeCguJobDone, got {other:?}"),
+            write_frame(
+                &mut client,
+                &DataRequest {
+                    stream_id: 4,
+                    payload: Some(data_request::Payload::RunBitcodeCguInputChunk(
+                        RunBitcodeCguInputChunk {
+                            data: not_bc,
+                            is_last: true,
+                        },
+                    )),
+                },
+            )
+            .await
+            .unwrap();
         }
 
         drop(client);

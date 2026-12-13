@@ -343,6 +343,25 @@ fn spawn_pipelined_metadata_task(
     }
 }
 
+fn handle_pipelined_task_join(
+    maybe_pipe: Option<Result<PipelinedTaskOutcome, tokio::task::JoinError>>,
+    receiver: &mut HostOutputBlobReceiver,
+    failed_pipelined_uploads: &mut HashMap<String, String>,
+    pipelined_task_panic_err: &mut Option<String>,
+) {
+    match maybe_pipe {
+        Some(Ok(Ok(Some((d, sz))))) => receiver.confirm_pipelined_upload(d, sz),
+        Some(Ok(Ok(None))) => {}
+        Some(Ok(Err((d, err)))) => {
+            failed_pipelined_uploads.insert(d, err);
+        }
+        Some(Err(join_err)) if pipelined_task_panic_err.is_none() => {
+            *pipelined_task_panic_err = Some(join_err.to_string());
+        }
+        Some(Err(_)) | None => {}
+    }
+}
+
 fn spawn_bitcode_emit_upload_task(
     bg_tasks: &mut tokio::task::JoinSet<()>,
     cgu_read_sem: &Arc<tokio::sync::Semaphore>,
@@ -1368,6 +1387,7 @@ impl GuestDataClient {
         let mut pipelined_tasks: tokio::task::JoinSet<PipelinedTaskOutcome> =
             tokio::task::JoinSet::new();
         let mut failed_pipelined_uploads: HashMap<String, String> = HashMap::new();
+        let mut pipelined_task_panic_err: Option<String> = None;
         let mut bg_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
         let cgu_read_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_BITCODE_CGU_READS));
         let mut boost_guard: Option<BoostGrantRollbackGuard> = None;
@@ -1420,15 +1440,12 @@ impl GuestDataClient {
                     continue;
                 }
                 maybe_pipe = pipelined_tasks.join_next(), if !pipelined_tasks.is_empty() => {
-                    if let Some(Ok(res)) = maybe_pipe {
-                        match res {
-                            Ok(Some((d, sz))) => receiver.confirm_pipelined_upload(d, sz),
-                            Ok(None) => {}
-                            Err((d, err)) => {
-                                failed_pipelined_uploads.insert(d, err);
-                            }
-                        }
-                    }
+                    handle_pipelined_task_join(
+                        maybe_pipe,
+                        &mut receiver,
+                        &mut failed_pipelined_uploads,
+                        &mut pipelined_task_panic_err,
+                    );
                     continue;
                 }
                 _ = bg_tasks.join_next(), if !bg_tasks.is_empty() => {
@@ -1687,17 +1704,20 @@ impl GuestDataClient {
                         ));
                     }
                     maybe_pipe = pipelined_tasks.join_next() => {
-                        if let Some(Ok(res)) = maybe_pipe {
-                            match res {
-                                Ok(Some((d, sz))) => receiver.confirm_pipelined_upload(d, sz),
-                                Ok(None) => {}
-                                Err((d, err)) => {
-                                    failed_pipelined_uploads.insert(d, err);
-                                }
-                            }
-                        }
+                        handle_pipelined_task_join(
+                            maybe_pipe,
+                            &mut receiver,
+                            &mut failed_pipelined_uploads,
+                            &mut pipelined_task_panic_err,
+                        );
                     }
                 }
+            }
+
+            if let Some(err) = pipelined_task_panic_err {
+                return Ok(ExecutionOutcome::ExecutionError(format!(
+                    "host pipelined .rmeta upload task failed: {err}"
+                )));
             }
 
             for o in &done.outputs {
@@ -3078,6 +3098,117 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, GuestProtocolViolation::Policy(_)));
         assert!(data_client.is_tainted());
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pipelined_upload_task_panic_returns_execution_error_without_tainting() {
+        struct PanickingUploader;
+
+        #[async_trait::async_trait]
+        impl OutputUploader for PanickingUploader {
+            async fn upload_blob(&self, _digest: &str, _data: Vec<u8>) -> anyhow::Result<()> {
+                panic!("simulated host uploader panic");
+            }
+
+            async fn upload_blob_entries(
+                &self,
+                _entries: Vec<crate::worker::executor::OutputUploadEntry>,
+            ) -> anyhow::Result<()> {
+                panic!("simulated host uploader panic");
+            }
+        }
+
+        let payload = vec![b'R'; crate::proto::MAX_INLINE_OUTPUT_FILE_BYTES + 16];
+        let digest = blake3::hash(&payload).to_hex().to_string();
+        let total_size = payload.len() as u64;
+
+        let (client_end, server_end) = tokio::net::UnixStream::pair().unwrap();
+        let digest_srv = digest.clone();
+        let server_task = tokio::spawn(async move {
+            let mut s = GuestStream::Unix(server_end);
+            let req: DataRequest = read_frame(&mut s).await.unwrap().unwrap();
+            let sid = req.stream_id;
+
+            write_frame(
+                &mut s,
+                &DataResponse {
+                    stream_id: sid,
+                    payload: Some(data_response::Payload::RustcPipelinedMetadataHeader(
+                        crate::guest_proto::RustcPipelinedMetadataHeader {
+                            rel_path: "libfoo.rmeta".to_string(),
+                            digest: digest_srv.clone(),
+                            total_size_bytes: total_size,
+                            json_artifact_line: b"{\"artifact\":\"libfoo.rmeta\"}".to_vec(),
+                        },
+                    )),
+                },
+            )
+            .await
+            .unwrap();
+            write_frame(
+                &mut s,
+                &DataResponse {
+                    stream_id: sid,
+                    payload: Some(data_response::Payload::RustcPipelinedMetadataChunk(
+                        crate::guest_proto::RustcPipelinedMetadataChunk {
+                            data: payload,
+                            is_last: true,
+                        },
+                    )),
+                },
+            )
+            .await
+            .unwrap();
+            write_frame(
+                &mut s,
+                &DataResponse {
+                    stream_id: sid,
+                    payload: Some(data_response::Payload::RustcJobDone(RustcJobDone {
+                        outcome_kind: RustcOutcomeKind::Completed as i32,
+                        exit_code: 0,
+                        outputs: vec![crate::proto::OutputFile {
+                            rel_path: "libfoo.rmeta".to_string(),
+                            digest: digest_srv,
+                            size_bytes: total_size,
+                            is_executable: false,
+                        }],
+                        error_or_fallback_reason: String::new(),
+                        missing_native_libs: Vec::new(),
+                        duration_ms: 1,
+                    })),
+                },
+            )
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+
+        let data_client = GuestDataClient::from_stream(GuestStream::Unix(client_end), None);
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let mut req = base_rustc_req("job-pipelined-panic", 1, false);
+        req.enable_pipelining = true;
+        let outcome = data_client
+            .run_rustc_job_with_hooks(
+                req,
+                &base_verify_spec(),
+                Arc::new(PanickingUploader),
+                RunRustcGuestHooks::default(),
+                cancel_rx,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        match outcome {
+            ExecutionOutcome::ExecutionError(msg) => {
+                assert!(
+                    msg.contains("host pipelined .rmeta upload task failed:"),
+                    "unexpected error message: {msg}"
+                );
+            }
+            other => panic!("expected ExecutionError, got {other:?}"),
+        }
+        assert!(!data_client.is_tainted());
         server_task.await.unwrap();
     }
 }
