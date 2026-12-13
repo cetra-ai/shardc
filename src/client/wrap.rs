@@ -1527,6 +1527,7 @@ async fn run_wrap_traced(
                     && crate::worker::toolchain::is_darwin_target(&target_triple)
                     && classified.debuginfo_enabled,
                 is_clippy,
+                false,
             )
             .await
     {
@@ -6893,6 +6894,7 @@ mod tests {
                         cranelift_supported: false,
                         supports_darwin_lld_linking: false,
                         clippy_supported: false,
+                        rustdoc_supported: false,
                     }],
                     glibc_version: Some(GlibcVersion {
                         major: 2,
@@ -7301,6 +7303,7 @@ mod tests {
                         cranelift_supported: false,
                         supports_darwin_lld_linking: false,
                         clippy_supported: false,
+                        rustdoc_supported: false,
                     }],
                     glibc_version: None,
                     speed_score: 2.0,
@@ -7335,6 +7338,7 @@ mod tests {
                         cranelift_supported: false,
                         supports_darwin_lld_linking: false,
                         clippy_supported: false,
+                        rustdoc_supported: false,
                     }],
                     glibc_version: None,
                     speed_score: 1.5,
@@ -7393,6 +7397,7 @@ mod tests {
                         cranelift_supported: false,
                         supports_darwin_lld_linking: false,
                         clippy_supported: false,
+                        rustdoc_supported: false,
                     }],
                     glibc_version: None,
                     speed_score: 2.0,
@@ -7430,6 +7435,7 @@ mod tests {
                         cranelift_supported: false,
                         supports_darwin_lld_linking: false,
                         clippy_supported: false,
+                        rustdoc_supported: false,
                     }],
                     glibc_version: None,
                     speed_score: 3.0,
@@ -7464,6 +7470,7 @@ mod tests {
                         cranelift_supported: false,
                         supports_darwin_lld_linking: false,
                         clippy_supported: false,
+                        rustdoc_supported: false,
                     }],
                     glibc_version: None,
                     speed_score: 1.0,
@@ -7498,6 +7505,7 @@ mod tests {
                         cranelift_supported: false,
                         supports_darwin_lld_linking: false,
                         clippy_supported: false,
+                        rustdoc_supported: false,
                     }],
                     glibc_version: None,
                     speed_score: 1.0,
@@ -7562,6 +7570,7 @@ mod tests {
                         cranelift_supported: false,
                         supports_darwin_lld_linking: false,
                         clippy_supported: false,
+                        rustdoc_supported: false,
                     }],
                     glibc_version: None,
                     speed_score: 2.0,
@@ -7599,6 +7608,7 @@ mod tests {
                         cranelift_supported: true,
                         supports_darwin_lld_linking: false,
                         clippy_supported: false,
+                        rustdoc_supported: false,
                     }],
                     glibc_version: None,
                     speed_score: 3.0,
@@ -8779,6 +8789,7 @@ mod tests {
             has_manifest_dir_mount_worker: false,
             has_workspace_layout_worker: false,
             has_clippy_worker: false,
+            has_rustdoc_worker: false,
             has_auto_install_worker: false,
         };
         let newer_worker_caps = ClusterCapabilities {

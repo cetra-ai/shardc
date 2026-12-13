@@ -175,6 +175,14 @@ pub struct BitcodeShardExecutionConfig {
     pub result_rx: tokio::sync::mpsc::UnboundedReceiver<crate::proto::BitcodeCguResult>,
 }
 
+#[derive(Debug, Clone)]
+pub struct RustdocTestExecConfig {
+    pub merge_mode: crate::proto::RustdocMergeMode,
+    pub rustc_release: String,
+    pub target_triple: String,
+    pub capture_bin: PathBuf,
+}
+
 pub struct ExecutionContext {
     pub job_id: String,
     pub rustc_bin: PathBuf,
@@ -192,6 +200,7 @@ pub struct ExecutionContext {
     pub parallel_frontend_threads: u32,
     pub cpu_slots: u32,
     pub slot_control_tx: Option<tokio::sync::mpsc::UnboundedSender<SlotControlMsg>>,
+    pub rustdoc_test: Option<RustdocTestExecConfig>,
 }
 
 #[derive(Debug)]
@@ -2136,6 +2145,15 @@ enum CollectedEmitFile {
     },
 }
 
+fn should_filter_worker_env_key(key: &str, is_rustdoc_test: bool) -> bool {
+    let upper = key.to_ascii_uppercase();
+    upper == crate::doctest::ENV_DOCTEST_CAPTURE_DIR
+        || upper == "RUSTDOC"
+        || upper == "RUSTDOCFLAGS"
+        || upper.starts_with("RUSTDOC_")
+        || (is_rustdoc_test && upper == "RUSTC_BOOTSTRAP")
+}
+
 #[allow(clippy::result_large_err)]
 fn inspect_opened_elf(
     file: &std::fs::File,
@@ -2242,7 +2260,8 @@ impl Executor for LocalProcessExecutor {
                     .to_string(),
             );
         }
-        let bc_cfg_opt = ctx.bitcode_shard.take();
+        let mut bc_cfg_opt = ctx.bitcode_shard.take();
+        let mut pipelined_tx_opt = ctx.pipelined_tx.take();
 
         struct SysrootLldEnv {
             driver_arg: String,
@@ -2356,73 +2375,6 @@ impl Executor for LocalProcessExecutor {
             None => (expanded_args, false),
         };
 
-        let override_args = ctx
-            .shard_execution
-            .as_ref()
-            .map_or(0, |s| s.remap_overrides.len() * 2);
-        let parallel_frontend_args =
-            usize::from(ctx.parallel_frontend_threads >= 2 && ctx.shard_execution.is_none()) * 2;
-        let mut final_args =
-            Vec::with_capacity(expanded_args.len() + 8 + override_args + parallel_frontend_args);
-        if !is_linux_ns {
-            final_args.push("--remap-path-prefix".to_string());
-            final_args.push(format!("{sandbox_root_str}={CANONICAL_PREFIX}"));
-        }
-        if let Some(ref shard_cfg) = ctx.shard_execution {
-            for (from_canonical, to) in &shard_cfg.remap_overrides {
-                let expanded_from = from_canonical.replace(CANONICAL_PREFIX, sandbox_root_str);
-                final_args.push("--remap-path-prefix".to_string());
-                final_args.push(format!("{expanded_from}={to}"));
-            }
-            final_args.push("-Z".to_string());
-            final_args.push(format!("codegen-backend={}", shard_cfg.plugin_path.display()));
-            if shard_cfg.inject_lto_off {
-                final_args.push("-C".to_string());
-                final_args.push("lto=off".to_string());
-            }
-        }
-        if ctx.parallel_frontend_threads >= 2 && ctx.shard_execution.is_none() {
-            final_args.push("-Z".to_string());
-            final_args.push(format!("threads={}", ctx.parallel_frontend_threads));
-        }
-        final_args.extend(expanded_args);
-        if let Some(ref lld_env) = sysroot_lld_env {
-            let pos = final_args
-                .iter()
-                .position(|a| a == "--")
-                .unwrap_or(final_args.len());
-            final_args.splice(
-                pos..pos,
-                [
-                    "-C".to_string(),
-                    format!("linker={}", lld_env.driver_arg),
-                ],
-            );
-        }
-
-        let total_arg_bytes: usize = final_args.iter().map(String::len).sum();
-        let spawn_args = if total_arg_bytes > RSP_ARG_THRESHOLD_BYTES
-            && final_args
-                .iter()
-                .all(|arg| !arg.contains('\n') && !arg.contains('\r'))
-        {
-            let rsp_path = ctx.sandbox.ctl_dir.join("args.rsp");
-            let rsp_body = final_args.join("\n");
-            if let Err(e) = tokio::fs::write(&rsp_path, rsp_body).await {
-                return ExecutionOutcome::ExecutionError(format!(
-                    "failed to write args.rsp {}: {e}",
-                    rsp_path.display()
-                ));
-            }
-            if is_linux_ns {
-                vec![format!("@{CANONICAL_PREFIX}/ctl/args.rsp")]
-            } else {
-                vec![format!("@{}", rsp_path.display())]
-            }
-        } else {
-            final_args
-        };
-
         let bc_obj_dir_opt = if is_bitcode_shard {
             let dir = ctx.sandbox.job_dir.join("bc_objs");
             if let Err(e) = std::fs::create_dir_all(&dir) {
@@ -2523,148 +2475,15 @@ impl Executor for LocalProcessExecutor {
                     .to_string(),
             );
         }
-        let effective_cpu_slots = ctx.cpu_slots.max(1);
-
-        let (mut cmd, private_fifo, cgroup_guard, seccomp_guard) =
-            if let Some((bwrap_bin, max_job_fsize_bytes, cgroup_cpu, seccomp_mode)) = bwrap_cfg {
-            let private_fifo = match crate::jobserver::PrivateJobserverFifo::create(
-                ctx.sandbox.ctl_dir.join("jobserver.fifo"),
-                effective_cpu_slots,
-            ) {
-                Ok(f) => f,
-                Err(e) => {
-                    return ExecutionOutcome::ExecutionError(format!(
-                        "failed creating private jobserver FIFO: {e:#}"
-                    ));
-                }
-            };
-            let in_sandbox_fifo = format!("{CANONICAL_PREFIX}/ctl/jobserver.fifo");
-            let derived_sysroot = sysroot_lld_env
-                .as_ref()
-                .map(|e| e.rustc_sysroot.clone())
-                .or_else(|| {
-                    let bin_dir = ctx.rustc_bin.parent()?;
-                    if bin_dir.file_name() == Some(std::ffi::OsStr::new("bin")) {
-                        bin_dir
-                            .parent()
-                            .filter(|p| *p != Path::new("/"))
-                            .map(Path::to_path_buf)
-                    } else {
-                        Some(bin_dir.to_path_buf())
-                    }
-                })
-                .unwrap_or_else(|| {
-                    ctx.rustc_bin
-                        .parent()
-                        .unwrap_or(Path::new("/usr"))
-                        .to_path_buf()
-                });
-            let is_darwin_sysroot = sysroot_lld_env.as_ref().is_some_and(|e| e.is_darwin);
-            let mut env_vars: Vec<(String, String)> = ctx
-                .normalized_env
-                .iter()
-                .filter(|e| {
-                    e.key != crate::worker::lld_driver::ENV_LLD_THREADS
-                        && e.key != crate::worker::lld_driver::ENV_LLD_BOOST_IPC_SOCKET
-                        && (!is_darwin_sysroot || e.key != "SDKROOT")
-                })
-                .map(|e| (e.key.clone(), e.value.clone()))
-                .collect();
-            if let Some(ref lld_env) = sysroot_lld_env {
-                env_vars.push((
-                    crate::worker::lld_driver::ENV_LLD_BIN.to_string(),
-                    lld_env.lld_bin.to_string_lossy().into_owned(),
-                ));
-                env_vars.push((
-                    crate::worker::lld_driver::ENV_SYSROOT_DIR.to_string(),
-                    lld_env.env_sysroot_dir.clone(),
-                ));
-                env_vars.push((
-                    crate::worker::lld_driver::ENV_RUSTC_SYSROOT.to_string(),
-                    lld_env.rustc_sysroot.to_string_lossy().into_owned(),
-                ));
-                env_vars.push((
-                    crate::worker::lld_driver::ENV_LLD_FALLBACK_FILE.to_string(),
-                    lld_env.env_fallback_file.clone(),
-                ));
-                env_vars.push((
-                    crate::worker::lld_driver::ENV_LLD_THREADS.to_string(),
-                    effective_cpu_slots.to_string(),
-                ));
-                if lld_env.is_darwin {
-                    env_vars.push((
-                        "SDKROOT".to_string(),
-                        format!("{}/sdk", lld_env.env_sysroot_dir),
-                    ));
-                }
-            }
-            if bc_lld_sock_path.is_some() && bc_lld_err_path.is_some() {
-                env_vars.push((
-                    crate::worker::lld_driver::ENV_LLD_BITCODE_IPC_SOCKET.to_string(),
-                    format!("{CANONICAL_PREFIX}/bc_lld.sock"),
-                ));
-                env_vars.push((
-                    crate::worker::lld_driver::ENV_LLD_BITCODE_ERROR_FILE.to_string(),
-                    format!("{CANONICAL_PREFIX}/ctl/bc_lld_err.txt"),
-                ));
-            }
-            if lld_boost_sock_path.is_some() {
-                env_vars.push((
-                    crate::worker::lld_driver::ENV_LLD_BOOST_IPC_SOCKET.to_string(),
-                    format!("{CANONICAL_PREFIX}/lld_boost.sock"),
-                ));
-            }
-            let in_sandbox_cwd = if canonical_ws_rel_dir.is_some() {
-                format!("{CANONICAL_PREFIX}/ws")
-            } else {
-                format!("{CANONICAL_PREFIX}/src")
-            };
-            let spec = BwrapMountSpec {
-                bwrap_bin,
-                job_dir: &ctx.sandbox.job_dir,
-                ctl_dir: &ctx.sandbox.ctl_dir,
-                rustc_bin: &ctx.rustc_bin,
-                rustc_sysroot: &derived_sysroot,
-                lld_driver_host_exe: sysroot_lld_env
-                    .as_ref()
-                    .and_then(|e| e.host_driver_exe.as_deref()),
-                lld_bin_host: sysroot_lld_env.as_ref().map(|e| e.lld_bin.as_path()),
-                dsymutil_bin_host: sysroot_lld_env
-                    .as_ref()
-                    .and_then(|e| e.dsymutil_bin.as_deref()),
-                bc_objs_host_dir: bc_obj_dir_opt.as_deref(),
-                bc_lld_sock_host_path: bc_lld_sock_path.as_deref(),
-                lld_boost_sock_host_path: lld_boost_sock_path.as_deref(),
-                env_vars: &env_vars,
-                jobserver_fifo_in_sandbox: Some(&in_sandbox_fifo),
-                in_sandbox_cwd: &in_sandbox_cwd,
-                in_sandbox_args: &spawn_args,
-                max_job_fsize_bytes,
-                real_manifest_dir_mount,
-                canonical_ws_rel_dir,
-                cpu_slots: effective_cpu_slots,
-                cgroup_cpu,
-                seccomp_mode,
-            };
-            match build_bwrap_rustc_command(&spec) {
-                Ok((c, cg_guard, seccomp_guard)) => {
-                    (c, Some(private_fifo), cg_guard, seccomp_guard)
-                }
-                Err(e) => {
-                    return ExecutionOutcome::ExecutionError(format!(
-                        "failed constructing bwrap command: {e}"
-                    ));
-                }
-            }
-        } else {
+        let non_ns_child_cwd = if !is_linux_ns {
             if real_manifest_dir_mount.is_some() {
                 return ExecutionOutcome::ExecutionError(
                     "real manifest dir mount requires linux-ns sandbox mode".to_string(),
                 );
             }
-            let child_cwd = if let Some(ws_rel) = canonical_ws_rel_dir {
+            if let Some(ws_rel) = canonical_ws_rel_dir {
                 match setup_non_ns_workspace_layout(&ctx.sandbox.job_dir, ws_rel) {
-                    Ok(ws_dir) => ws_dir,
+                    Ok(ws_dir) => Some(ws_dir),
                     Err(e) => {
                         return ExecutionOutcome::ExecutionError(format!(
                             "failed setting up non-ns workspace layout: {e:#}"
@@ -2672,135 +2491,461 @@ impl Executor for LocalProcessExecutor {
                     }
                 }
             } else {
-                ctx.sandbox.src_dir.clone()
-            };
-            let mut cmd = tokio::process::Command::new(&ctx.rustc_bin);
-            cmd.args(&spawn_args)
-                .env_clear()
-                .current_dir(&child_cwd);
-            let is_darwin_sysroot = sysroot_lld_env.as_ref().is_some_and(|e| e.is_darwin);
-            for env in &ctx.normalized_env {
-                if is_darwin_sysroot && env.key == "SDKROOT" {
-                    continue;
-                }
-                cmd.env(&env.key, env.value.replace(CANONICAL_PREFIX, sandbox_root_str));
+                Some(ctx.sandbox.src_dir.clone())
             }
-            let non_ns_path = if let Some(dsym_bin) = sysroot_lld_env
-                .as_ref()
-                .and_then(|e| e.dsymutil_bin.as_deref())
-            {
-                let bin_dir = ctx.sandbox.tmp_dir.join("bin");
-                if let Err(e) = std::fs::create_dir_all(&bin_dir) {
-                    return ExecutionOutcome::ExecutionError(format!(
-                        "failed creating non-ns dsymutil bin dir {}: {e}",
-                        bin_dir.display()
-                    ));
-                }
-                let link_path = bin_dir.join("dsymutil");
-                let _ = std::fs::remove_file(&link_path);
-                #[cfg(unix)]
-                if let Err(e) = std::os::unix::fs::symlink(dsym_bin, &link_path) {
-                    return ExecutionOutcome::ExecutionError(format!(
-                        "failed symlinking non-ns dsymutil {} -> {}: {e}",
-                        link_path.display(),
-                        dsym_bin.display()
-                    ));
-                }
-                format!("{}:/usr/bin:/bin", bin_dir.display())
-            } else {
-                "/usr/bin:/bin".to_string()
-            };
-            cmd.env("TMPDIR", &ctx.sandbox.tmp_dir)
-                .env("PATH", non_ns_path)
-                .env_remove("LD_LIBRARY_PATH")
-                .env_remove("MAKEFLAGS")
-                .env_remove("MFLAGS")
-                .env_remove("CARGO_MAKEFLAGS")
-                .env_remove(crate::worker::lld_driver::ENV_LLD_THREADS)
-                .env_remove(crate::worker::lld_driver::ENV_LLD_BOOST_IPC_SOCKET);
-            if let Some(sysroot_lib) = sysroot_lld_env
-                .as_ref()
-                .map(|e| e.rustc_sysroot.join("lib"))
-                .or_else(|| {
-                    let bin_dir = ctx.rustc_bin.parent()?;
-                    if bin_dir.file_name() == Some(std::ffi::OsStr::new("bin")) {
-                        bin_dir
-                            .parent()
-                            .filter(|p| *p != Path::new("/"))
-                            .map(|p| p.join("lib"))
+        } else {
+            None
+        };
+        let capture_dir = ctx.sandbox.job_dir.join("capture");
+        let effective_cpu_slots = ctx.cpu_slots.max(1);
+        let sleep = tokio::time::sleep(ctx.timeout);
+        tokio::pin!(sleep);
+        let cancel_fut = recv_cancel(cancel);
+        tokio::pin!(cancel_fut);
+
+        let mut current_held_slots: u32 = effective_cpu_slots;
+        let mut lld_boost_handled = false;
+        let mut lld_boost_accepts: usize = 0;
+        let mut lld_swap_handled = false;
+        let mut attempt = 0u8;
+
+        let (stdout, stderr, mut bc_driver, pipelined_uploaded_digests) = 'attempt_loop: loop {
+            if ctx.rustdoc_test.is_some() {
+                if let Ok(meta) = std::fs::symlink_metadata(&capture_dir) {
+                    let rm_res = if meta.file_type().is_symlink() || !meta.is_dir() {
+                        std::fs::remove_file(&capture_dir)
                     } else {
-                        None
+                        std::fs::remove_dir_all(&capture_dir)
+                    };
+                    if let Err(e) = rm_res {
+                        return ExecutionOutcome::ExecutionError(format!(
+                            "failed wiping doctest capture dir {}: {e}",
+                            capture_dir.display()
+                        ));
                     }
-                })
-                .filter(|p| p.is_dir())
-            {
-                cmd.env("LD_LIBRARY_PATH", sysroot_lib);
+                }
+                if let Err(e) = std::fs::create_dir_all(&capture_dir) {
+                    return ExecutionOutcome::ExecutionError(format!(
+                        "failed creating doctest capture dir {}: {e}",
+                        capture_dir.display()
+                    ));
+                }
+                #[cfg(unix)]
+                if let Err(e) =
+                    std::fs::set_permissions(&capture_dir, std::fs::Permissions::from_mode(0o700))
+                {
+                    return ExecutionOutcome::ExecutionError(format!(
+                        "failed setting permissions on doctest capture dir {}: {e}",
+                        capture_dir.display()
+                    ));
+                }
+                let lld_fallback_path = ctx.sandbox.ctl_dir.join("lld_fallback.txt");
+                if let Err(e) = std::fs::remove_file(&lld_fallback_path)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    return ExecutionOutcome::ExecutionError(format!(
+                        "failed clearing {}: {e}",
+                        lld_fallback_path.display()
+                    ));
+                }
             }
-            if let Some(fifo) = &ctx.jobserver_fifo {
-                let mut makeflags = std::ffi::OsString::from("--jobserver-auth=fifo:");
-                makeflags.push(fifo);
-                cmd.env("CARGO_MAKEFLAGS", makeflags);
+
+            let override_args = ctx
+                .shard_execution
+                .as_ref()
+                .map_or(0, |s| s.remap_overrides.len() * 2);
+            let parallel_frontend_args =
+                usize::from(ctx.parallel_frontend_threads >= 2 && ctx.shard_execution.is_none())
+                    * 2;
+            let mut final_args = Vec::with_capacity(
+                expanded_args.len() + 12 + override_args + parallel_frontend_args,
+            );
+            if !is_linux_ns && ctx.rustdoc_test.is_none() {
+                final_args.push("--remap-path-prefix".to_string());
+                final_args.push(format!("{sandbox_root_str}={CANONICAL_PREFIX}"));
             }
             if let Some(ref shard_cfg) = ctx.shard_execution {
-                let (mode, shard_dir, ipc_socket_path) = match &shard_cfg.role {
-                    ShardExecutionRole::Shard { shard_dir } => ("shard", shard_dir.as_path(), None),
-                    ShardExecutionRole::Assemble {
-                        shard_dir,
-                        ipc_socket_path,
-                    } => ("assemble", shard_dir.as_path(), Some(ipc_socket_path.as_path())),
-                };
-                cmd.env(ENV_CGU_MODE, mode)
-                    .env(
-                        ENV_CGU_SHARD,
-                        format!("{}/{}", shard_cfg.shard_index, shard_cfg.shard_total),
-                    )
-                    .env(ENV_CGU_SHARD_DIR, shard_dir)
-                    .env(ENV_CGU_SENTINEL, &shard_cfg.sentinel_path);
-                if let Some(socket_path) = ipc_socket_path {
-                    cmd.env(ENV_CGU_IPC_SOCKET, socket_path);
+                for (from_canonical, to) in &shard_cfg.remap_overrides {
+                    let expanded_from = from_canonical.replace(CANONICAL_PREFIX, sandbox_root_str);
+                    final_args.push("--remap-path-prefix".to_string());
+                    final_args.push(format!("{expanded_from}={to}"));
+                }
+                final_args.push("-Z".to_string());
+                final_args.push(format!("codegen-backend={}", shard_cfg.plugin_path.display()));
+                if shard_cfg.inject_lto_off {
+                    final_args.push("-C".to_string());
+                    final_args.push("lto=off".to_string());
                 }
             }
+            if ctx.parallel_frontend_threads >= 2
+                && ctx.shard_execution.is_none()
+                && ctx.rustdoc_test.is_none()
+            {
+                final_args.push("-Z".to_string());
+                final_args.push(format!("threads={}", ctx.parallel_frontend_threads));
+            }
+            final_args.extend(expanded_args.iter().cloned());
             if let Some(ref lld_env) = sysroot_lld_env {
-                cmd.env(crate::worker::lld_driver::ENV_LLD_BIN, &lld_env.lld_bin)
-                    .env(
-                        crate::worker::lld_driver::ENV_SYSROOT_DIR,
-                        &lld_env.env_sysroot_dir,
-                    )
-                    .env(
-                        crate::worker::lld_driver::ENV_RUSTC_SYSROOT,
-                        &lld_env.rustc_sysroot,
-                    )
-                    .env(
-                        crate::worker::lld_driver::ENV_LLD_FALLBACK_FILE,
-                        &lld_env.env_fallback_file,
-                    )
-                    .env(
-                        crate::worker::lld_driver::ENV_LLD_THREADS,
-                        effective_cpu_slots.to_string(),
-                    );
-                if lld_env.is_darwin {
-                    cmd.env("SDKROOT", format!("{}/sdk", lld_env.env_sysroot_dir));
-                }
-            }
-            if let (Some(sock_path), Some(err_path)) = (&bc_lld_sock_path, &bc_lld_err_path) {
-                cmd.env(
-                    crate::worker::lld_driver::ENV_LLD_BITCODE_IPC_SOCKET,
-                    sock_path,
-                )
-                .env(
-                    crate::worker::lld_driver::ENV_LLD_BITCODE_ERROR_FILE,
-                    err_path,
+                let pos = final_args
+                    .iter()
+                    .position(|a| a == "--")
+                    .unwrap_or(final_args.len());
+                final_args.splice(
+                    pos..pos,
+                    [
+                        "-C".to_string(),
+                        format!("linker={}", lld_env.driver_arg),
+                    ],
                 );
             }
-            (cmd, None, None, None)
-        };
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0);
+            let inject_force_merged = if let Some(ref rustdoc_cfg) = ctx.rustdoc_test {
+                let capture_bin_arg = if is_linux_ns {
+                    format!(
+                        "{CANONICAL_PREFIX}/bin/{}",
+                        crate::doctest::DOCTEST_CAPTURE_BIN_NAME
+                    )
+                } else {
+                    rustdoc_cfg.capture_bin.to_string_lossy().into_owned()
+                };
+                let mut extra_rustdoc_args =
+                    vec!["--test-runtool".to_string(), capture_bin_arg];
+                let force_merged = attempt == 0
+                    && rustdoc_cfg.merge_mode
+                        == crate::proto::RustdocMergeMode::RustdocMergeForceMerged;
+                if force_merged {
+                    extra_rustdoc_args.push("-Z".to_string());
+                    extra_rustdoc_args.push("unstable-options".to_string());
+                    extra_rustdoc_args.push("--merge-doctests=yes".to_string());
+                }
+                let pos = final_args
+                    .iter()
+                    .position(|a| a == "--")
+                    .unwrap_or(final_args.len());
+                final_args.splice(pos..pos, extra_rustdoc_args);
+                force_merged
+            } else {
+                false
+            };
 
-        let mut bc_driver = if let Some(bc_cfg) = bc_cfg_opt {
-            let bc_obj_dir = bc_obj_dir_opt.expect("created above when is_bitcode_shard");
+            let total_arg_bytes: usize = final_args.iter().map(String::len).sum();
+            let spawn_args = if total_arg_bytes > RSP_ARG_THRESHOLD_BYTES
+                && final_args
+                    .iter()
+                    .all(|arg| !arg.contains('\n') && !arg.contains('\r'))
+            {
+                let rsp_path = ctx.sandbox.ctl_dir.join("args.rsp");
+                let rsp_body = final_args.join("\n");
+                if let Err(e) = tokio::fs::write(&rsp_path, rsp_body).await {
+                    return ExecutionOutcome::ExecutionError(format!(
+                        "failed to write args.rsp {}: {e}",
+                        rsp_path.display()
+                    ));
+                }
+                if is_linux_ns {
+                    vec![format!("@{CANONICAL_PREFIX}/ctl/args.rsp")]
+                } else {
+                    vec![format!("@{}", rsp_path.display())]
+                }
+            } else {
+                final_args
+            };
+
+            let (mut cmd, private_fifo, cgroup_guard, seccomp_guard) = if let Some((
+                bwrap_bin,
+                max_job_fsize_bytes,
+                cgroup_cpu,
+                seccomp_mode,
+            )) = bwrap_cfg
+            {
+                let private_fifo = match crate::jobserver::PrivateJobserverFifo::create(
+                    ctx.sandbox.ctl_dir.join("jobserver.fifo"),
+                    current_held_slots,
+                ) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        return ExecutionOutcome::ExecutionError(format!(
+                            "failed creating private jobserver FIFO: {e:#}"
+                        ));
+                    }
+                };
+                let in_sandbox_fifo = format!("{CANONICAL_PREFIX}/ctl/jobserver.fifo");
+                let derived_sysroot = sysroot_lld_env
+                    .as_ref()
+                    .map(|e| e.rustc_sysroot.clone())
+                    .or_else(|| {
+                        let bin_dir = ctx.rustc_bin.parent()?;
+                        if bin_dir.file_name() == Some(std::ffi::OsStr::new("bin")) {
+                            bin_dir
+                                .parent()
+                                .filter(|p| *p != Path::new("/"))
+                                .map(Path::to_path_buf)
+                        } else {
+                            Some(bin_dir.to_path_buf())
+                        }
+                    })
+                    .unwrap_or_else(|| {
+                        ctx.rustc_bin
+                            .parent()
+                            .unwrap_or(Path::new("/usr"))
+                            .to_path_buf()
+                    });
+                let is_darwin_sysroot = sysroot_lld_env.as_ref().is_some_and(|e| e.is_darwin);
+                let is_rustdoc_test = ctx.rustdoc_test.is_some();
+                let mut env_vars: Vec<(String, String)> = ctx
+                    .normalized_env
+                    .iter()
+                    .filter(|e| {
+                        e.key != crate::worker::lld_driver::ENV_LLD_THREADS
+                            && e.key != crate::worker::lld_driver::ENV_LLD_BOOST_IPC_SOCKET
+                            && (!is_darwin_sysroot || e.key != "SDKROOT")
+                            && !should_filter_worker_env_key(&e.key, is_rustdoc_test)
+                    })
+                    .map(|e| (e.key.clone(), e.value.clone()))
+                    .collect();
+                if let Some(ref rustdoc_cfg) = ctx.rustdoc_test {
+                    env_vars.push((
+                        crate::doctest::ENV_DOCTEST_CAPTURE_DIR.to_string(),
+                        format!("{CANONICAL_PREFIX}/capture"),
+                    ));
+                    if inject_force_merged && !rustdoc_cfg.rustc_release.contains("-nightly") {
+                        env_vars.push(("RUSTC_BOOTSTRAP".to_string(), "1".to_string()));
+                    }
+                }
+                if let Some(ref lld_env) = sysroot_lld_env {
+                    env_vars.push((
+                        crate::worker::lld_driver::ENV_LLD_BIN.to_string(),
+                        lld_env.lld_bin.to_string_lossy().into_owned(),
+                    ));
+                    env_vars.push((
+                        crate::worker::lld_driver::ENV_SYSROOT_DIR.to_string(),
+                        lld_env.env_sysroot_dir.clone(),
+                    ));
+                    env_vars.push((
+                        crate::worker::lld_driver::ENV_RUSTC_SYSROOT.to_string(),
+                        lld_env.rustc_sysroot.to_string_lossy().into_owned(),
+                    ));
+                    env_vars.push((
+                        crate::worker::lld_driver::ENV_LLD_FALLBACK_FILE.to_string(),
+                        lld_env.env_fallback_file.clone(),
+                    ));
+                    env_vars.push((
+                        crate::worker::lld_driver::ENV_LLD_THREADS.to_string(),
+                        current_held_slots.to_string(),
+                    ));
+                    if lld_env.is_darwin {
+                        env_vars.push((
+                            "SDKROOT".to_string(),
+                            format!("{}/sdk", lld_env.env_sysroot_dir),
+                        ));
+                    }
+                }
+                if bc_lld_sock_path.is_some() && bc_lld_err_path.is_some() {
+                    env_vars.push((
+                        crate::worker::lld_driver::ENV_LLD_BITCODE_IPC_SOCKET.to_string(),
+                        format!("{CANONICAL_PREFIX}/bc_lld.sock"),
+                    ));
+                    env_vars.push((
+                        crate::worker::lld_driver::ENV_LLD_BITCODE_ERROR_FILE.to_string(),
+                        format!("{CANONICAL_PREFIX}/ctl/bc_lld_err.txt"),
+                    ));
+                }
+                if lld_boost_sock_path.is_some() {
+                    env_vars.push((
+                        crate::worker::lld_driver::ENV_LLD_BOOST_IPC_SOCKET.to_string(),
+                        format!("{CANONICAL_PREFIX}/lld_boost.sock"),
+                    ));
+                }
+                let in_sandbox_cwd = if canonical_ws_rel_dir.is_some() {
+                    format!("{CANONICAL_PREFIX}/ws")
+                } else {
+                    format!("{CANONICAL_PREFIX}/src")
+                };
+                let spec = BwrapMountSpec {
+                    bwrap_bin,
+                    job_dir: &ctx.sandbox.job_dir,
+                    ctl_dir: &ctx.sandbox.ctl_dir,
+                    rustc_bin: &ctx.rustc_bin,
+                    rustc_sysroot: &derived_sysroot,
+                    lld_driver_host_exe: sysroot_lld_env
+                        .as_ref()
+                        .and_then(|e| e.host_driver_exe.as_deref()),
+                    lld_bin_host: sysroot_lld_env.as_ref().map(|e| e.lld_bin.as_path()),
+                    dsymutil_bin_host: sysroot_lld_env
+                        .as_ref()
+                        .and_then(|e| e.dsymutil_bin.as_deref()),
+                    bc_objs_host_dir: bc_obj_dir_opt.as_deref(),
+                    bc_lld_sock_host_path: bc_lld_sock_path.as_deref(),
+                    lld_boost_sock_host_path: lld_boost_sock_path.as_deref(),
+                    mount_emit_dir: ctx.rustdoc_test.is_none(),
+                    doctest_capture_host_exe: ctx
+                        .rustdoc_test
+                        .as_ref()
+                        .map(|c| c.capture_bin.as_path()),
+                    doctest_capture_host_dir: ctx
+                        .rustdoc_test
+                        .as_ref()
+                        .map(|_| capture_dir.as_path()),
+                    env_vars: &env_vars,
+                    jobserver_fifo_in_sandbox: Some(&in_sandbox_fifo),
+                    in_sandbox_cwd: &in_sandbox_cwd,
+                    in_sandbox_args: &spawn_args,
+                    max_job_fsize_bytes,
+                    real_manifest_dir_mount,
+                    canonical_ws_rel_dir,
+                    cpu_slots: current_held_slots,
+                    cgroup_cpu,
+                    seccomp_mode,
+                };
+                match build_bwrap_rustc_command(&spec) {
+                    Ok((c, cg_guard, seccomp_guard)) => {
+                        (c, Some(private_fifo), cg_guard, seccomp_guard)
+                    }
+                    Err(e) => {
+                        return ExecutionOutcome::ExecutionError(format!(
+                            "failed constructing bwrap command: {e}"
+                        ));
+                    }
+                }
+            } else {
+                let child_cwd = non_ns_child_cwd
+                    .as_deref()
+                    .expect("non_ns_child_cwd initialized when !is_linux_ns");
+                let mut cmd = tokio::process::Command::new(&ctx.rustc_bin);
+                cmd.args(&spawn_args).env_clear().current_dir(child_cwd);
+                let is_darwin_sysroot = sysroot_lld_env.as_ref().is_some_and(|e| e.is_darwin);
+                let is_rustdoc_test = ctx.rustdoc_test.is_some();
+                for env in &ctx.normalized_env {
+                    if (is_darwin_sysroot && env.key == "SDKROOT")
+                        || should_filter_worker_env_key(&env.key, is_rustdoc_test)
+                    {
+                        continue;
+                    }
+                    cmd.env(&env.key, env.value.replace(CANONICAL_PREFIX, sandbox_root_str));
+                }
+                let non_ns_path = if let Some(dsym_bin) = sysroot_lld_env
+                    .as_ref()
+                    .and_then(|e| e.dsymutil_bin.as_deref())
+                {
+                    let bin_dir = ctx.sandbox.tmp_dir.join("bin");
+                    if let Err(e) = std::fs::create_dir_all(&bin_dir) {
+                        return ExecutionOutcome::ExecutionError(format!(
+                            "failed creating non-ns dsymutil bin dir {}: {e}",
+                            bin_dir.display()
+                        ));
+                    }
+                    let link_path = bin_dir.join("dsymutil");
+                    let _ = std::fs::remove_file(&link_path);
+                    #[cfg(unix)]
+                    if let Err(e) = std::os::unix::fs::symlink(dsym_bin, &link_path) {
+                        return ExecutionOutcome::ExecutionError(format!(
+                            "failed symlinking non-ns dsymutil {} -> {}: {e}",
+                            link_path.display(),
+                            dsym_bin.display()
+                        ));
+                    }
+                    format!("{}:/usr/bin:/bin", bin_dir.display())
+                } else {
+                    "/usr/bin:/bin".to_string()
+                };
+                cmd.env("TMPDIR", &ctx.sandbox.tmp_dir)
+                    .env("PATH", non_ns_path)
+                    .env_remove("LD_LIBRARY_PATH")
+                    .env_remove("MAKEFLAGS")
+                    .env_remove("MFLAGS")
+                    .env_remove("CARGO_MAKEFLAGS")
+                    .env_remove(crate::worker::lld_driver::ENV_LLD_THREADS)
+                    .env_remove(crate::worker::lld_driver::ENV_LLD_BOOST_IPC_SOCKET);
+                if let Some(ref rustdoc_cfg) = ctx.rustdoc_test {
+                    cmd.env(crate::doctest::ENV_DOCTEST_CAPTURE_DIR, &capture_dir);
+                    if inject_force_merged && !rustdoc_cfg.rustc_release.contains("-nightly") {
+                        cmd.env("RUSTC_BOOTSTRAP", "1");
+                    }
+                }
+                if let Some(sysroot_lib) = sysroot_lld_env
+                    .as_ref()
+                    .map(|e| e.rustc_sysroot.join("lib"))
+                    .or_else(|| {
+                        let bin_dir = ctx.rustc_bin.parent()?;
+                        if bin_dir.file_name() == Some(std::ffi::OsStr::new("bin")) {
+                            bin_dir
+                                .parent()
+                                .filter(|p| *p != Path::new("/"))
+                                .map(|p| p.join("lib"))
+                        } else {
+                            None
+                        }
+                    })
+                    .filter(|p| p.is_dir())
+                {
+                    cmd.env("LD_LIBRARY_PATH", sysroot_lib);
+                }
+                if let Some(fifo) = &ctx.jobserver_fifo {
+                    let mut makeflags = std::ffi::OsString::from("--jobserver-auth=fifo:");
+                    makeflags.push(fifo);
+                    cmd.env("CARGO_MAKEFLAGS", makeflags);
+                }
+                if let Some(ref shard_cfg) = ctx.shard_execution {
+                    let (mode, shard_dir, ipc_socket_path) = match &shard_cfg.role {
+                        ShardExecutionRole::Shard { shard_dir } => ("shard", shard_dir.as_path(), None),
+                        ShardExecutionRole::Assemble {
+                            shard_dir,
+                            ipc_socket_path,
+                        } => ("assemble", shard_dir.as_path(), Some(ipc_socket_path.as_path())),
+                    };
+                    cmd.env(ENV_CGU_MODE, mode)
+                        .env(
+                            ENV_CGU_SHARD,
+                            format!("{}/{}", shard_cfg.shard_index, shard_cfg.shard_total),
+                        )
+                        .env(ENV_CGU_SHARD_DIR, shard_dir)
+                        .env(ENV_CGU_SENTINEL, &shard_cfg.sentinel_path);
+                    if let Some(socket_path) = ipc_socket_path {
+                        cmd.env(ENV_CGU_IPC_SOCKET, socket_path);
+                    }
+                }
+                if let Some(ref lld_env) = sysroot_lld_env {
+                    cmd.env(crate::worker::lld_driver::ENV_LLD_BIN, &lld_env.lld_bin)
+                        .env(
+                            crate::worker::lld_driver::ENV_SYSROOT_DIR,
+                            &lld_env.env_sysroot_dir,
+                        )
+                        .env(
+                            crate::worker::lld_driver::ENV_RUSTC_SYSROOT,
+                            &lld_env.rustc_sysroot,
+                        )
+                        .env(
+                            crate::worker::lld_driver::ENV_LLD_FALLBACK_FILE,
+                            &lld_env.env_fallback_file,
+                        )
+                        .env(
+                            crate::worker::lld_driver::ENV_LLD_THREADS,
+                            current_held_slots.to_string(),
+                        );
+                    if lld_env.is_darwin {
+                        cmd.env("SDKROOT", format!("{}/sdk", lld_env.env_sysroot_dir));
+                    }
+                }
+                if let (Some(sock_path), Some(err_path)) = (&bc_lld_sock_path, &bc_lld_err_path) {
+                    cmd.env(
+                        crate::worker::lld_driver::ENV_LLD_BITCODE_IPC_SOCKET,
+                        sock_path,
+                    )
+                    .env(
+                        crate::worker::lld_driver::ENV_LLD_BITCODE_ERROR_FILE,
+                        err_path,
+                    );
+                }
+                (cmd, None, None, None)
+            };
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .process_group(0);
+
+            let mut bc_driver = if let Some(bc_cfg) = bc_cfg_opt.take() {
+            let bc_obj_dir = bc_obj_dir_opt
+                .clone()
+                .expect("created above when is_bitcode_shard");
             let watcher_stop = Arc::new(AtomicBool::new(false));
             let watcher_stop_guard = WatcherStopGuard(Arc::clone(&watcher_stop));
             let (bc_path_tx, bc_path_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2861,11 +3006,12 @@ impl Executor for LocalProcessExecutor {
         let pipelined_tx = if ctx.link_mode == LinkMode::None
             && ctx.shard_execution.is_none()
             && !is_bitcode_shard
+            && ctx.rustdoc_test.is_none()
             && should_pipeline_rmeta(&ctx.normalized_args)
         {
-            ctx.pipelined_tx
+            pipelined_tx_opt.take()
         } else {
-            drop(ctx.pipelined_tx);
+            drop(pipelined_tx_opt.take());
             None
         };
         let pipelined_uploaded_digests: Arc<std::sync::Mutex<HashSet<String>>> =
@@ -3000,16 +3146,8 @@ impl Executor for LocalProcessExecutor {
             stderr_task.abort_handle(),
         );
 
-        let sleep = tokio::time::sleep(ctx.timeout);
-        tokio::pin!(sleep);
-        let cancel_fut = recv_cancel(cancel);
-        tokio::pin!(cancel_fut);
-
         let mut bc_lld_swap_err: Option<String> = None;
-        let mut lld_swap_handled = false;
-        let mut current_held_slots: u32 = effective_cpu_slots;
-        let mut last_cgroup_slots: u32 = effective_cpu_slots;
-        let mut lld_boost_handled = false;
+        let mut last_cgroup_slots: u32 = current_held_slots;
 
         let status = if let Some(ref mut drv) = bc_driver {
             'rustc_wait: loop {
@@ -3493,7 +3631,7 @@ impl Executor for LocalProcessExecutor {
             }
         } else {
             let reclaim_enabled = is_linux_ns
-                && effective_cpu_slots >= 2
+                && current_held_slots >= 2
                 && !is_bitcode_shard
                 && ctx.shard_execution.is_none()
                 && ctx.slot_control_tx.is_some()
@@ -3586,9 +3724,15 @@ impl Executor for LocalProcessExecutor {
                             }
                         }
                     }
-                    boost_accept_res = async { lld_boost_listener.as_ref().expect("checked").accept().await }, if lld_boost_listener.is_some() && !lld_boost_handled => {
+                    boost_accept_res = async { lld_boost_listener.as_ref().expect("checked").accept().await }, if lld_boost_listener.is_some() => {
                         lld_boost_handled = true;
-                        let _ = lld_boost_listener.take();
+                        lld_boost_accepts = lld_boost_accepts.saturating_add(1);
+                        if ctx.rustdoc_test.is_none()
+                            || lld_boost_accepts >= 1024
+                            || boost_accept_res.is_err()
+                        {
+                            let _ = lld_boost_listener.take();
+                        }
                         if let Ok((stream, _)) = boost_accept_res {
                             tokio::select! {
                                 biased;
@@ -3674,6 +3818,11 @@ impl Executor for LocalProcessExecutor {
                 drv.bg_tasks.abort_all();
                 while drv.bg_tasks.join_next().await.is_some() {}
             }
+            let stdout = if ctx.rustdoc_test.is_some() {
+                normalize_worker_stderr(&stdout, sandbox_root_str)
+            } else {
+                stdout
+            };
             let mut stderr = normalize_worker_stderr(&stderr_raw, sandbox_root_str);
             if is_bitcode_shard && !original_requested_llvm_bc {
                 stderr = filter_synthetic_llvm_bc_stderr(&stderr);
@@ -3760,6 +3909,11 @@ impl Executor for LocalProcessExecutor {
             return ExecutionOutcome::ExecutionError(format!("bitcode lld swap failed: {msg}"));
         }
 
+        let stdout = if ctx.rustdoc_test.is_some() {
+            normalize_worker_stderr(&stdout, sandbox_root_str)
+        } else {
+            stdout
+        };
         let mut stderr = normalize_worker_stderr(&stderr_raw, sandbox_root_str);
         if is_bitcode_shard && !original_requested_llvm_bc {
             stderr = filter_synthetic_llvm_bc_stderr(&stderr);
@@ -3770,6 +3924,14 @@ impl Executor for LocalProcessExecutor {
                 drv.watcher_stop.store(true, Ordering::Release);
                 drv.bg_tasks.abort_all();
                 while drv.bg_tasks.join_next().await.is_some() {}
+            }
+            if attempt == 0
+                && let Some(ref rustdoc_cfg) = ctx.rustdoc_test
+                && rustdoc_cfg.merge_mode == crate::proto::RustdocMergeMode::RustdocMergeForceMerged
+                && crate::doctest::output_indicates_merge_doctests_error(&stdout, &stderr)
+            {
+                attempt = 1;
+                continue 'attempt_loop;
             }
             if ctx.link_mode == LinkMode::ClientVirtualSysroot {
                 if has_lld_fallback_sentinel {
@@ -3809,11 +3971,23 @@ impl Executor for LocalProcessExecutor {
                     }
                 }
                 let stderr_lossy = String::from_utf8_lossy(&stderr);
-                if stderr_lossy
+                let stdout_lossy = String::from_utf8_lossy(&stdout);
+                let linking_failed = stderr_lossy
                     .lines()
                     .any(|line| line.contains("linking with ") && line.contains("failed"))
-                {
-                    let missing_native_libs = parse_lld_missing_native_libs(&stderr);
+                    || (ctx.rustdoc_test.is_some()
+                        && stdout_lossy
+                            .lines()
+                            .any(|line| line.contains("linking with ") && line.contains("failed")));
+                if linking_failed {
+                    let mut missing_native_libs = parse_lld_missing_native_libs(&stderr);
+                    if ctx.rustdoc_test.is_some() {
+                        for lib in parse_lld_missing_native_libs(&stdout) {
+                            if !missing_native_libs.contains(&lib) {
+                                missing_native_libs.push(lib);
+                            }
+                        }
+                    }
                     tracing::debug!(
                         job_id = %ctx.job_id,
                         missing_native_libs = ?missing_native_libs,
@@ -3825,6 +3999,14 @@ impl Executor for LocalProcessExecutor {
                         missing_native_libs,
                     };
                 }
+            }
+            if ctx.rustdoc_test.is_some()
+                && crate::doctest::output_indicates_unmerged_should_panic(&stdout, &stderr)
+            {
+                return ExecutionOutcome::LinkFallback {
+                    reason: crate::doctest::UNMERGED_SHOULD_PANIC_FALLBACK_REASON.to_string(),
+                    missing_native_libs: Vec::new(),
+                };
             }
             if let Some(ref shard_cfg) = ctx.shard_execution {
                 if let (Some(parent), Some(file_name)) = (
@@ -3881,6 +4063,9 @@ impl Executor for LocalProcessExecutor {
                 inline_outputs: Vec::new(),
             };
         }
+
+        break 'attempt_loop (stdout, stderr, bc_driver, pipelined_uploaded_digests);
+        };
 
         if let Some(mut drv) = bc_driver.take() {
             drv.watcher_stop.store(true, Ordering::Release);
@@ -4192,6 +4377,45 @@ impl Executor for LocalProcessExecutor {
             };
         }
 
+        if let Some(ref rustdoc_cfg) = ctx.rustdoc_test {
+            let cap_dir = capture_dir.clone();
+            let emit_dir = ctx.sandbox.emit_dir.clone();
+            let target_triple = rustdoc_cfg.target_triple.clone();
+            let consolidate_fut = tokio::task::spawn_blocking(move || {
+                crate::worker::doctest_capture::consolidate_captured_doctests(
+                    &cap_dir,
+                    &emit_dir,
+                    &target_triple,
+                )
+            });
+            let consolidate_res = tokio::select! {
+                biased;
+                _ = &mut cancel_fut => {
+                    return ExecutionOutcome::ExecutionError(format!("job {} cancelled", ctx.job_id));
+                }
+                _ = &mut sleep => {
+                    return ExecutionOutcome::ExecutionError(format!(
+                        "job {} timed out after {:?}",
+                        ctx.job_id, ctx.timeout
+                    ));
+                }
+                res = consolidate_fut => res,
+            };
+            match consolidate_res {
+                Ok(Ok(_manifest)) => {}
+                Ok(Err(e)) => {
+                    return ExecutionOutcome::ExecutionError(format!(
+                        "failed consolidating captured doctests: {e:#}"
+                    ));
+                }
+                Err(e) => {
+                    return ExecutionOutcome::ExecutionError(format!(
+                        "doctest consolidation task failed: {e}"
+                    ));
+                }
+            }
+        }
+
         let emitted = match collect_emit_dir_entries(
             &ctx.sandbox.emit_dir,
             MAX_EMIT_DIR_FILES,
@@ -4211,6 +4435,7 @@ impl Executor for LocalProcessExecutor {
         let mut inline_total_bytes = 0usize;
         let enforce_os_dt_needed = ctx.link_mode == LinkMode::WorkerNativeLibc
             || (ctx.link_mode == LinkMode::ClientVirtualSysroot
+                && ctx.rustdoc_test.is_none()
                 && crate::action_key::args_are_proc_macro(&ctx.normalized_args));
         let leak_needles = Arc::new(if is_linux_ns {
             crate::path_leak::PathLeakNeedles::canonical_bwrap()
@@ -4679,6 +4904,7 @@ mod tests {
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     slot_control_tx: None,
+                    rustdoc_test: None,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -4779,6 +5005,7 @@ mod tests {
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     slot_control_tx: None,
+                    rustdoc_test: None,
                 },
                 cancel_rx2,
                 err_uploader.clone(),
@@ -4851,6 +5078,7 @@ mod tests {
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     slot_control_tx: None,
+                    rustdoc_test: None,
                 },
                 cancel_rx,
                 uploader,
@@ -4924,6 +5152,7 @@ mod tests {
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     slot_control_tx: None,
+                    rustdoc_test: None,
                 },
                 cancel_rx,
                 uploader,
@@ -5074,6 +5303,7 @@ mod tests {
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     slot_control_tx: None,
+                    rustdoc_test: None,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -5156,6 +5386,7 @@ mod tests {
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     slot_control_tx: None,
+                    rustdoc_test: None,
                 },
                 cancel_rx1,
                 uploader_small.clone(),
@@ -5217,6 +5448,7 @@ mod tests {
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     slot_control_tx: None,
+                    rustdoc_test: None,
                 },
                 cancel_rx2,
                 uploader_mixed.clone(),
@@ -5351,6 +5583,7 @@ mod tests {
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     slot_control_tx: None,
+                    rustdoc_test: None,
                 },
                 cancel_rx,
                 uploader,
@@ -5461,6 +5694,7 @@ mod tests {
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     slot_control_tx: None,
+                    rustdoc_test: None,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -5583,6 +5817,7 @@ mod tests {
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     slot_control_tx: None,
+                    rustdoc_test: None,
                 },
                 rx1,
                 Arc::new(BatchTrackingUploader::default()),
@@ -5635,6 +5870,7 @@ mod tests {
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     slot_control_tx: None,
+                    rustdoc_test: None,
                 },
                 rx2,
                 Arc::new(BatchTrackingUploader::default()),
@@ -5688,6 +5924,7 @@ mod tests {
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     slot_control_tx: None,
+                    rustdoc_test: None,
                 },
                 rx3,
                 Arc::new(BatchTrackingUploader::default()),
@@ -5751,6 +5988,7 @@ mod tests {
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     slot_control_tx: None,
+                    rustdoc_test: None,
                 },
                 rx4,
                 uploader_4.clone(),
@@ -5913,6 +6151,7 @@ mod tests {
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     slot_control_tx: None,
+                    rustdoc_test: None,
                 },
                 rx,
                 uploader,
@@ -6004,6 +6243,7 @@ mod tests {
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     slot_control_tx: None,
+                    rustdoc_test: None,
                 },
                 rx2,
                 Arc::new(BatchTrackingUploader::default()),
@@ -6161,6 +6401,7 @@ mod tests {
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     slot_control_tx: None,
+                    rustdoc_test: None,
                 },
                 cancel_rx1,
                 real_uploader,
@@ -6234,6 +6475,7 @@ mod tests {
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     slot_control_tx: None,
+                    rustdoc_test: None,
                 },
                 cancel_rx2,
                 bad_uploader.clone(),
@@ -6282,6 +6524,7 @@ mod tests {
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     slot_control_tx: None,
+                    rustdoc_test: None,
                 },
                 cancel_rx3,
                 no_glibc_uploader.clone(),
@@ -6468,6 +6711,7 @@ exec "$SHARDC_LLD_BIN" "$@"
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     slot_control_tx: None,
+                    rustdoc_test: None,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -6584,6 +6828,7 @@ exec "$SHARDC_LLD_BIN" "$@"
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     slot_control_tx: None,
+                    rustdoc_test: None,
                 },
                 rx2,
                 fb_uploader.clone(),
@@ -6665,6 +6910,7 @@ exec "$SHARDC_LLD_BIN" "$@"
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     slot_control_tx: None,
+                    rustdoc_test: None,
                 },
                 rx3,
                 Arc::new(BatchTrackingUploader::default()),
@@ -6702,6 +6948,7 @@ exec "$SHARDC_LLD_BIN" "$@"
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     slot_control_tx: None,
+                    rustdoc_test: None,
                 },
                 rx4,
                 Arc::new(BatchTrackingUploader::default()),
@@ -6893,6 +7140,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     slot_control_tx: None,
+                    rustdoc_test: None,
                 },
                 rx1,
                 uploader1.clone(),
@@ -6959,6 +7207,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     slot_control_tx: None,
+                    rustdoc_test: None,
                 },
                 rx2,
                 Arc::new(BatchTrackingUploader::default()),
@@ -7076,6 +7325,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                             parallel_frontend_threads: 0,
                             cpu_slots: 1,
                             slot_control_tx: None,
+                            rustdoc_test: None,
                         },
                         rx,
                         uploader.clone(),
@@ -7239,6 +7489,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     slot_control_tx: None,
+                    rustdoc_test: None,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -7357,6 +7608,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     slot_control_tx: None,
+                    rustdoc_test: None,
                 },
                 cancel_rx1,
                 uploader_vsys.clone(),
@@ -7422,6 +7674,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     slot_control_tx: None,
+                    rustdoc_test: None,
                 },
                 cancel_rx2,
                 uploader_native.clone(),
@@ -7537,6 +7790,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     slot_control_tx: None,
+                    rustdoc_test: None,
                 },
                 cancel_rx1,
                 up_live.clone(),
@@ -7590,6 +7844,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     slot_control_tx: None,
+                    rustdoc_test: None,
                 },
                 cancel_rx2,
                 up_sync.clone(),
@@ -7832,6 +8087,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     slot_control_tx: None,
+                    rustdoc_test: None,
                 },
                 cancel_rx,
                 uploader,
@@ -8020,6 +8276,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     parallel_frontend_threads: 4,
                     cpu_slots: 1,
                     slot_control_tx: None,
+                    rustdoc_test: None,
                 },
                 rx1,
                 Arc::new(MockUploader::default()),
@@ -8082,6 +8339,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     parallel_frontend_threads: 4,
                     cpu_slots: 1,
                     slot_control_tx: None,
+                    rustdoc_test: None,
                 },
                 rx2,
                 Arc::new(MockUploader::default()),
@@ -8121,6 +8379,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     slot_control_tx: None,
+                    rustdoc_test: None,
                 },
                 rx3,
                 Arc::new(MockUploader::default()),
@@ -8173,6 +8432,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     parallel_frontend_threads: 4,
                     cpu_slots: 1,
                     slot_control_tx: None,
+                    rustdoc_test: None,
                 },
                 rx4,
                 Arc::new(MockUploader::default()),
@@ -8403,6 +8663,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     slot_control_tx: None,
+                    rustdoc_test: None,
                 },
                 cancel_rx,
                 Arc::new(MockUploader::default()),
@@ -8537,6 +8798,7 @@ sleep 1.5
                         parallel_frontend_threads: 0,
                         cpu_slots: 4,
                         slot_control_tx: Some(slot_tx),
+                        rustdoc_test: None,
                     },
                     cancel_rx,
                     uploader,
@@ -8905,6 +9167,7 @@ fn main() {
                         parallel_frontend_threads: 0,
                         cpu_slots: 4,
                         slot_control_tx: Some(slot_tx),
+                        rustdoc_test: None,
                     },
                     cancel_rx,
                     uploader,
@@ -9039,6 +9302,7 @@ fn main() {
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     slot_control_tx: None,
+                    rustdoc_test: None,
                 },
                 cancel_rx,
                 Arc::new(MockUploader::default()),
@@ -9171,6 +9435,7 @@ print("FORK_CONTAINED")
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     slot_control_tx: None,
+                    rustdoc_test: None,
                 },
                 cancel_rx,
                 Arc::new(MockUploader::default()),
@@ -9343,6 +9608,7 @@ print("FORK_CONTAINED")
                         parallel_frontend_threads: 0,
                         cpu_slots: 1,
                         slot_control_tx: None,
+                        rustdoc_test: None,
                     },
                     cancel_rx,
                     uploader.clone(),
@@ -9852,6 +10118,7 @@ rust-lld: error: framework not found for -framework ../Evil\n\
                             parallel_frontend_threads: 0,
                             cpu_slots: 1,
                             slot_control_tx: None,
+                            rustdoc_test: None,
                         },
                         rx,
                         uploader,
@@ -10309,6 +10576,7 @@ rust-lld: error: framework not found for -framework ../Evil\n\
                             parallel_frontend_threads: 0,
                             cpu_slots: 1,
                             slot_control_tx: None,
+                            rustdoc_test: None,
                         },
                         rx,
                         Arc::new(MockUploader::default()),
@@ -10340,6 +10608,547 @@ rust-lld: error: framework not found for -framework ../Evil\n\
                 );
             }
             other => panic!("expected LinkFallback, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_rustdoc_test_arg_splicing_force_merge_retry_should_panic_and_stdout_missing_libs()
+    {
+        use crate::cas::decode_inline_blob;
+        use crate::doctest::{
+            DOCTEST_MANIFEST_FILENAME, DoctestManifest, ENV_DOCTEST_CAPTURE_DIR,
+            UNMERGED_SHOULD_PANIC_FALLBACK_REASON,
+        };
+        use crate::proto::RustdocMergeMode;
+
+        let dir = TempDir::new().unwrap();
+        let mgr = SandboxManager::new(
+            dir.path().join("cas"),
+            dir.path().join("work"),
+            16 * 1024 * 1024,
+            true,
+        )
+        .unwrap();
+
+        let elf_bytes = build_synthetic_elf64_with_dt_needed(&["libc.so.6"], 0);
+        let elf_fixture = dir.path().join("synthetic_rust_out");
+        std::fs::write(&elf_fixture, &elf_bytes).unwrap();
+        std::fs::set_permissions(&elf_fixture, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let capture_script = dir.path().join("fake-doctest-capture.sh");
+        std::fs::write(
+            &capture_script,
+            "#!/bin/sh\nset -e\ncp \"$1\" \"$SHARDC_DOCTEST_CAPTURE_DIR/bin-captured-$$\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&capture_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let make_sysroot = |sb: &crate::worker::sandbox::MaterializedSandbox| {
+            let sysroot_dir = sb.job_dir.join("sysroot");
+            std::fs::create_dir_all(&sysroot_dir).unwrap();
+            let meta = crate::client::sysroot::SysrootMetadata {
+                version: crate::client::sysroot::SYSROOT_METADATA_VERSION,
+                flavor: crate::client::sysroot::SysrootFlavor::Linux,
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                client_glibc: Some((2, 35)),
+                pt_interp: Some("/lib64/ld-linux-x86-64.so.2".to_string()),
+                has_pie_crt: true,
+                has_non_pie_crt: false,
+                sdk_version: None,
+                min_macos_version: None,
+                arch: None,
+                ext_dirs: Vec::new(),
+                framework_dirs: Vec::new(),
+            };
+            std::fs::write(
+                sysroot_dir.join("metadata.json"),
+                serde_json::to_vec(&meta).unwrap(),
+            )
+            .unwrap();
+        };
+
+        let make_vsys = || SysrootLldConfig {
+            lld_bin: PathBuf::from("/usr/bin/rust-lld"),
+            driver_bin: PathBuf::from("/usr/bin/false"),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            dsymutil_bin: None,
+        };
+
+        // 1. Default mode: verifies no --remap-path-prefix, no -Z threads, env stripping of
+        //    RUSTDOC*/RUSTC_BOOTSTRAP/SHARDC_DOCTEST_CAPTURE_DIR, non-ns stdout normalization,
+        //    and host-side consolidation into emit/doctest-manifest.json + emit/doctests/0/rust_out.
+        let env_log_1 = dir.path().join("env1.log");
+        let args_log_1 = dir.path().join("args1.log");
+        let fake_rustdoc_ok = dir.path().join("fake-rustdoc-ok.sh");
+        std::fs::write(
+            &fake_rustdoc_ok,
+            format!(
+                r#"#!/bin/sh
+set -e
+printf '%s\n' "$@" > "{args_log}"
+{{
+  echo "RUSTDOC=${{RUSTDOC-<unset>}}"
+  echo "RUSTDOCFLAGS=${{RUSTDOCFLAGS-<unset>}}"
+  echo "RUSTDOC_CUSTOM=${{RUSTDOC_CUSTOM-<unset>}}"
+  echo "RUSTC_BOOTSTRAP=${{RUSTC_BOOTSTRAP-<unset>}}"
+  echo "CAPTURE_DIR=${{{cap_env}-<unset>}}"
+}} > "{env_log}"
+runtool=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--test-runtool" ]; then
+    runtool="$a"
+    break
+  fi
+  prev="$a"
+done
+"$runtool" "{elf}"
+echo "running 1 test from $PWD/lib.rs"
+"#,
+                args_log = args_log_1.display(),
+                env_log = env_log_1.display(),
+                cap_env = ENV_DOCTEST_CAPTURE_DIR,
+                elf = elf_fixture.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_rustdoc_ok, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+
+        let sb1 = mgr.materialize("job_rd_ok", &[]).unwrap();
+        let sb1_root = sb1.job_dir.to_string_lossy().into_owned();
+        make_sysroot(&sb1);
+        let (_tx1, rx1) = tokio::sync::oneshot::channel();
+        let out1 = LocalProcessExecutor::new()
+            .execute(
+                ExecutionContext {
+                    job_id: "job_rd_ok".to_string(),
+                    rustc_bin: fake_rustdoc_ok,
+                    sandbox: sb1,
+                    normalized_args: vec![
+                        "--test".to_string(),
+                        "--".to_string(),
+                        format!("{CANONICAL_PREFIX}/src/lib.rs"),
+                    ],
+                    normalized_env: vec![
+                        EnvVar {
+                            key: "RUSTDOC".to_string(),
+                            value: "/evil/rustdoc".to_string(),
+                        },
+                        EnvVar {
+                            key: "RUSTDOCFLAGS".to_string(),
+                            value: "--evil".to_string(),
+                        },
+                        EnvVar {
+                            key: "RUSTDOC_CUSTOM".to_string(),
+                            value: "evil".to_string(),
+                        },
+                        EnvVar {
+                            key: "RUSTC_BOOTSTRAP".to_string(),
+                            value: "1".to_string(),
+                        },
+                        EnvVar {
+                            key: ENV_DOCTEST_CAPTURE_DIR.to_string(),
+                            value: "/tmp/spoof-cap".to_string(),
+                        },
+                    ],
+                    timeout: Duration::from_secs(10),
+                    jobserver_fifo: None,
+                    pipelined_tx: None,
+                    shard_execution: None,
+                    link_mode: LinkMode::ClientVirtualSysroot,
+                    worker_glibc: None,
+                    sysroot_lld: Some(make_vsys()),
+                    bitcode_shard: None,
+                    parallel_frontend_threads: 4,
+                    cpu_slots: 1,
+                    slot_control_tx: None,
+                    rustdoc_test: Some(RustdocTestExecConfig {
+                        merge_mode: RustdocMergeMode::RustdocMergeDefault,
+                        rustc_release: "1.99.1".to_string(),
+                        target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                        capture_bin: capture_script.clone(),
+                    }),
+                },
+                rx1,
+                Arc::new(MockUploader::default()),
+            )
+            .await;
+        match out1 {
+            ExecutionOutcome::Completed {
+                result,
+                inline_outputs,
+            } => {
+                assert_eq!(result.exit_code, 0);
+                let stdout_str = String::from_utf8_lossy(&result.stdout);
+                assert!(
+                    stdout_str.contains("/__shardc__/src/lib.rs")
+                        && !stdout_str.contains(&sb1_root),
+                    "expected normalized stdout, got: {stdout_str:?}"
+                );
+                let args_logged = std::fs::read_to_string(&args_log_1).unwrap();
+                assert!(!args_logged.contains("--remap-path-prefix"), "args: {args_logged}");
+                assert!(!args_logged.contains("threads="), "args: {args_logged}");
+                let pos_runtool = args_logged.find("--test-runtool").unwrap();
+                let pos_dd = args_logged.find("\n--\n").unwrap();
+                assert!(pos_runtool < pos_dd, "runtool must be spliced before --");
+                let env_logged = std::fs::read_to_string(&env_log_1).unwrap();
+                assert!(env_logged.contains("RUSTDOC=<unset>\n"), "{env_logged}");
+                assert!(env_logged.contains("RUSTDOCFLAGS=<unset>\n"), "{env_logged}");
+                assert!(env_logged.contains("RUSTDOC_CUSTOM=<unset>\n"), "{env_logged}");
+                assert!(env_logged.contains("RUSTC_BOOTSTRAP=<unset>\n"), "{env_logged}");
+                assert!(!env_logged.contains("/tmp/spoof-cap"), "{env_logged}");
+
+                let manifest_out = result
+                    .outputs
+                    .iter()
+                    .find(|o| o.rel_path == DOCTEST_MANIFEST_FILENAME)
+                    .expect("doctest-manifest.json output");
+                let bin_out = result
+                    .outputs
+                    .iter()
+                    .find(|o| o.rel_path == "doctests/0/rust_out")
+                    .expect("doctests/0/rust_out output");
+                let (_, manifest_bytes) = inline_outputs
+                    .iter()
+                    .map(|b| decode_inline_blob(b.clone(), MAX_INLINE_OUTPUT_TOTAL_BYTES).unwrap())
+                    .find(|(d, _)| d == &manifest_out.digest)
+                    .unwrap();
+                let manifest: DoctestManifest =
+                    serde_json::from_slice(&manifest_bytes).unwrap();
+                assert_eq!(manifest.executables.len(), 1);
+                assert_eq!(manifest.executables[0].digest, bin_out.digest);
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+
+        // 2. DriverKind::Rustc keeps RUSTC_BOOTSTRAP in env.
+        let env_log_rustc = dir.path().join("env_rustc.log");
+        let fake_rustc_env = dir.path().join("fake-rustc-env.sh");
+        std::fs::write(
+            &fake_rustc_env,
+            format!(
+                "#!/bin/sh\necho \"RUSTC_BOOTSTRAP=${{RUSTC_BOOTSTRAP-<unset>}}\" > \"{}\"\n",
+                env_log_rustc.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_rustc_env, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sb_rustc = mgr.materialize("job_rustc_bootstrap_ok", &[]).unwrap();
+        let (_tx_r, rx_r) = tokio::sync::oneshot::channel();
+        let out_r = LocalProcessExecutor::new()
+            .execute(
+                ExecutionContext {
+                    job_id: "job_rustc_bootstrap_ok".to_string(),
+                    rustc_bin: fake_rustc_env,
+                    sandbox: sb_rustc,
+                    normalized_args: Vec::new(),
+                    normalized_env: vec![EnvVar {
+                        key: "RUSTC_BOOTSTRAP".to_string(),
+                        value: "1".to_string(),
+                    }],
+                    timeout: Duration::from_secs(10),
+                    jobserver_fifo: None,
+                    pipelined_tx: None,
+                    shard_execution: None,
+                    link_mode: LinkMode::None,
+                    worker_glibc: None,
+                    sysroot_lld: None,
+                    bitcode_shard: None,
+                    parallel_frontend_threads: 0,
+                    cpu_slots: 1,
+                    slot_control_tx: None,
+                    rustdoc_test: None,
+                },
+                rx_r,
+                Arc::new(MockUploader::default()),
+            )
+            .await;
+        assert!(matches!(
+            out_r,
+            ExecutionOutcome::Completed { ref result, .. } if result.exit_code == 0
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&env_log_rustc).unwrap().trim(),
+            "RUSTC_BOOTSTRAP=1"
+        );
+
+        // 3. ForceMerged: stable injects RUSTC_BOOTSTRAP=1 & --merge-doctests=yes on attempt 0,
+        //    then retries once in default mode on merge error while wiping capture/ & lld_fallback.txt;
+        //    nightly omits RUSTC_BOOTSTRAP=1 even on attempt 0.
+        let attempt_log_stable = dir.path().join("force_stable.log");
+        let sb_force_stable = mgr.materialize("job_rd_force_stable", &[]).unwrap();
+        make_sysroot(&sb_force_stable);
+        let fallback_file_stable = sb_force_stable.ctl_dir.join("lld_fallback.txt");
+        let fake_rustdoc_force_stable = dir.path().join("fake-rustdoc-force-stable.sh");
+        std::fs::write(
+            &fake_rustdoc_force_stable,
+            format!(
+                r#"#!/bin/sh
+set -e
+echo "ARGS=$* BOOTSTRAP=${{RUSTC_BOOTSTRAP-<unset>}}" >> "{attempt_log}"
+case " $* " in
+  *" --merge-doctests=yes "*)
+    cp "{elf}" "${cap_env}/bin-stale"
+    echo "stale fallback" > "{fb_file}"
+    echo "error: Unrecognized option: 'merge-doctests'" >&2
+    exit 1
+    ;;
+esac
+if [ -e "{fb_file}" ]; then
+  echo "lld_fallback.txt was not wiped!" >&2
+  exit 2
+fi
+if ls "${cap_env}"/bin-* >/dev/null 2>&1; then
+  echo "capture_dir was not wiped!" >&2
+  exit 3
+fi
+runtool=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--test-runtool" ]; then
+    runtool="$a"
+    break
+  fi
+  prev="$a"
+done
+"$runtool" "{elf}"
+"#,
+                attempt_log = attempt_log_stable.display(),
+                elf = elf_fixture.display(),
+                cap_env = ENV_DOCTEST_CAPTURE_DIR,
+                fb_file = fallback_file_stable.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            &fake_rustdoc_force_stable,
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+
+        let (_tx_fs, rx_fs) = tokio::sync::oneshot::channel();
+        let out_fs = LocalProcessExecutor::new()
+            .execute(
+                ExecutionContext {
+                    job_id: "job_rd_force_stable".to_string(),
+                    rustc_bin: fake_rustdoc_force_stable,
+                    sandbox: sb_force_stable,
+                    normalized_args: vec![
+                        "--test".to_string(),
+                        "--".to_string(),
+                        format!("{CANONICAL_PREFIX}/src/lib.rs"),
+                    ],
+                    normalized_env: Vec::new(),
+                    timeout: Duration::from_secs(10),
+                    jobserver_fifo: None,
+                    pipelined_tx: None,
+                    shard_execution: None,
+                    link_mode: LinkMode::ClientVirtualSysroot,
+                    worker_glibc: None,
+                    sysroot_lld: Some(make_vsys()),
+                    bitcode_shard: None,
+                    parallel_frontend_threads: 0,
+                    cpu_slots: 1,
+                    slot_control_tx: None,
+                    rustdoc_test: Some(RustdocTestExecConfig {
+                        merge_mode: RustdocMergeMode::RustdocMergeForceMerged,
+                        rustc_release: "1.94.0".to_string(),
+                        target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                        capture_bin: capture_script.clone(),
+                    }),
+                },
+                rx_fs,
+                Arc::new(MockUploader::default()),
+            )
+            .await;
+        match out_fs {
+            ExecutionOutcome::Completed { result, .. } => {
+                assert_eq!(result.exit_code, 0);
+                assert!(result
+                    .outputs
+                    .iter()
+                    .any(|o| o.rel_path == "doctests/0/rust_out"));
+                assert!(!result.outputs.iter().any(|o| o.rel_path.contains("stale")));
+            }
+            other => panic!("expected Completed after retry, got {other:?}"),
+        }
+        let log_lines: Vec<String> = std::fs::read_to_string(&attempt_log_stable)
+            .unwrap()
+            .lines()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(log_lines.len(), 2, "expected 2 attempts: {log_lines:?}");
+        assert!(log_lines[0].contains("--merge-doctests=yes"));
+        assert!(log_lines[0].contains("BOOTSTRAP=1"));
+        assert!(!log_lines[1].contains("--merge-doctests=yes"));
+        assert!(log_lines[1].contains("BOOTSTRAP=<unset>"));
+
+        // ForceMerged on nightly omits RUSTC_BOOTSTRAP=1.
+        let attempt_log_nightly = dir.path().join("force_nightly.log");
+        let fake_rustdoc_nightly = dir.path().join("fake-rustdoc-force-nightly.sh");
+        std::fs::write(
+            &fake_rustdoc_nightly,
+            format!(
+                "#!/bin/sh\necho \"BOOTSTRAP=${{RUSTC_BOOTSTRAP-<unset>}} ARGS=$*\" > \"{}\"\n",
+                attempt_log_nightly.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            &fake_rustdoc_nightly,
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let sb_nightly = mgr.materialize("job_rd_force_nightly", &[]).unwrap();
+        let (_tx_fn, rx_fn) = tokio::sync::oneshot::channel();
+        let out_fn = LocalProcessExecutor::new()
+            .execute(
+                ExecutionContext {
+                    job_id: "job_rd_force_nightly".to_string(),
+                    rustc_bin: fake_rustdoc_nightly,
+                    sandbox: sb_nightly,
+                    normalized_args: vec!["--test".to_string()],
+                    normalized_env: Vec::new(),
+                    timeout: Duration::from_secs(10),
+                    jobserver_fifo: None,
+                    pipelined_tx: None,
+                    shard_execution: None,
+                    link_mode: LinkMode::None,
+                    worker_glibc: None,
+                    sysroot_lld: None,
+                    bitcode_shard: None,
+                    parallel_frontend_threads: 0,
+                    cpu_slots: 1,
+                    slot_control_tx: None,
+                    rustdoc_test: Some(RustdocTestExecConfig {
+                        merge_mode: RustdocMergeMode::RustdocMergeForceMerged,
+                        rustc_release: "1.100.0-nightly".to_string(),
+                        target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                        capture_bin: capture_script.clone(),
+                    }),
+                },
+                rx_fn,
+                Arc::new(MockUploader::default()),
+            )
+            .await;
+        assert!(matches!(
+            out_fn,
+            ExecutionOutcome::Completed { ref result, .. } if result.exit_code == 0
+        ));
+        let nightly_log = std::fs::read_to_string(&attempt_log_nightly).unwrap();
+        assert!(nightly_log.contains("BOOTSTRAP=<unset>"), "{nightly_log}");
+        assert!(nightly_log.contains("--merge-doctests=yes"), "{nightly_log}");
+
+        // 4. Unmerged should_panic returns non-retryable LinkFallback across LinkModes.
+        let fake_rustdoc_panic = dir.path().join("fake-rustdoc-panic.sh");
+        std::fs::write(
+            &fake_rustdoc_panic,
+            "#!/bin/sh\nprintf '%s\\n' \"Test executable succeeded, but it's marked \\`should_panic\\`\"\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_rustdoc_panic, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let sb_panic = mgr.materialize("job_rd_should_panic", &[]).unwrap();
+        let (_tx_sp, rx_sp) = tokio::sync::oneshot::channel();
+        let out_sp = LocalProcessExecutor::new()
+            .execute(
+                ExecutionContext {
+                    job_id: "job_rd_should_panic".to_string(),
+                    rustc_bin: fake_rustdoc_panic,
+                    sandbox: sb_panic,
+                    normalized_args: vec!["--test".to_string()],
+                    normalized_env: Vec::new(),
+                    timeout: Duration::from_secs(10),
+                    jobserver_fifo: None,
+                    pipelined_tx: None,
+                    shard_execution: None,
+                    link_mode: LinkMode::WorkerNativeLibc,
+                    worker_glibc: Some(GlibcVersion {
+                        major: 2,
+                        minor: 35,
+                    }),
+                    sysroot_lld: None,
+                    bitcode_shard: None,
+                    parallel_frontend_threads: 0,
+                    cpu_slots: 1,
+                    slot_control_tx: None,
+                    rustdoc_test: Some(RustdocTestExecConfig {
+                        merge_mode: RustdocMergeMode::RustdocMergeDefault,
+                        rustc_release: "1.99.1".to_string(),
+                        target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                        capture_bin: capture_script.clone(),
+                    }),
+                },
+                rx_sp,
+                Arc::new(MockUploader::default()),
+            )
+            .await;
+        match out_sp {
+            ExecutionOutcome::LinkFallback {
+                reason,
+                missing_native_libs,
+            } => {
+                assert_eq!(reason, UNMERGED_SHOULD_PANIC_FALLBACK_REASON);
+                assert!(missing_native_libs.is_empty());
+            }
+            other => panic!("expected LinkFallback, got {other:?}"),
+        }
+
+        // 5. Missing native lib emitted to stdout (rustdoc doctest compile output) triggers
+        //    LinkFallback with deduplicated missing_native_libs under ClientVirtualSysroot.
+        let fake_rustdoc_missing_lib = dir.path().join("fake-rustdoc-missing-lib.sh");
+        std::fs::write(
+            &fake_rustdoc_missing_lib,
+            "#!/bin/sh\necho \"error: linking with \\`shardc-lld-driver\\` failed: exit status: 1\"\necho \"  = note: rust-lld: error: unable to find library -lfoo\"\necho \"  = note: rust-lld: error: unable to find library -lbar\" >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            &fake_rustdoc_missing_lib,
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let sb_ml = mgr.materialize("job_rd_missing_lib", &[]).unwrap();
+        make_sysroot(&sb_ml);
+        let (_tx_ml, rx_ml) = tokio::sync::oneshot::channel();
+        let out_ml = LocalProcessExecutor::new()
+            .execute(
+                ExecutionContext {
+                    job_id: "job_rd_missing_lib".to_string(),
+                    rustc_bin: fake_rustdoc_missing_lib,
+                    sandbox: sb_ml,
+                    normalized_args: vec!["--test".to_string()],
+                    normalized_env: Vec::new(),
+                    timeout: Duration::from_secs(10),
+                    jobserver_fifo: None,
+                    pipelined_tx: None,
+                    shard_execution: None,
+                    link_mode: LinkMode::ClientVirtualSysroot,
+                    worker_glibc: None,
+                    sysroot_lld: Some(make_vsys()),
+                    bitcode_shard: None,
+                    parallel_frontend_threads: 0,
+                    cpu_slots: 1,
+                    slot_control_tx: None,
+                    rustdoc_test: Some(RustdocTestExecConfig {
+                        merge_mode: RustdocMergeMode::RustdocMergeDefault,
+                        rustc_release: "1.99.1".to_string(),
+                        target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                        capture_bin: capture_script,
+                    }),
+                },
+                rx_ml,
+                Arc::new(MockUploader::default()),
+            )
+            .await;
+        match out_ml {
+            ExecutionOutcome::LinkFallback {
+                missing_native_libs,
+                ..
+            } => {
+                assert_eq!(missing_native_libs, vec!["bar".to_string(), "foo".to_string()]);
+            }
+            other => panic!("expected LinkFallback with missing libs, got {other:?}"),
         }
     }
 }

@@ -301,6 +301,7 @@ fn toolchain_with_lld(
         cranelift_supported: false,
         supports_darwin_lld_linking,
         clippy_supported: false,
+        rustdoc_supported: false,
     }
 }
 

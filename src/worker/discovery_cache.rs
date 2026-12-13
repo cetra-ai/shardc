@@ -12,7 +12,7 @@ use crate::worker::toolchain::{
     is_executable_tool_file,
 };
 
-pub const DISCOVERY_CACHE_SCHEMA_VERSION: u32 = 2;
+pub const DISCOVERY_CACHE_SCHEMA_VERSION: u32 = 3;
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -71,6 +71,7 @@ struct CachedToolchainInfo {
     cranelift_supported: bool,
     supports_darwin_lld_linking: bool,
     clippy_supported: bool,
+    rustdoc_supported: bool,
 }
 
 impl From<&ToolchainInfo> for CachedToolchainInfo {
@@ -90,6 +91,7 @@ impl From<&ToolchainInfo> for CachedToolchainInfo {
             cranelift_supported: info.cranelift_supported,
             supports_darwin_lld_linking: info.supports_darwin_lld_linking,
             clippy_supported: info.clippy_supported,
+            rustdoc_supported: info.rustdoc_supported,
         }
     }
 }
@@ -111,6 +113,7 @@ impl From<CachedToolchainInfo> for ToolchainInfo {
             cranelift_supported: info.cranelift_supported,
             supports_darwin_lld_linking: info.supports_darwin_lld_linking,
             clippy_supported: info.clippy_supported,
+            rustdoc_supported: info.rustdoc_supported,
         }
     }
 }
@@ -120,12 +123,14 @@ struct CachedToolchainEntry {
     info: CachedToolchainInfo,
     rustc_bin: PathBuf,
     clippy_bin: Option<PathBuf>,
+    rustdoc_bin: Option<PathBuf>,
     lld_bin: Option<PathBuf>,
     darwin_lld_bin: Option<PathBuf>,
     llvm_lib_path: Option<PathBuf>,
     rustup_toolchain_name: Option<String>,
     rustc_bin_fp: PathFingerprint,
     clippy_bin_fp: PathFingerprint,
+    rustdoc_bin_fp: PathFingerprint,
     llvm_lib_fp: Option<PathFingerprint>,
     sysroot_llvm_libs: Vec<PathFingerprint>,
     lld_candidates: Vec<PathFingerprint>,
@@ -194,6 +199,7 @@ struct DiscoveryCacheFile {
 
 struct SysrootFingerprints {
     clippy_bin_fp: PathFingerprint,
+    rustdoc_bin_fp: PathFingerprint,
     sysroot_llvm_libs: Vec<PathFingerprint>,
     lld_candidates: Vec<PathFingerprint>,
     rustlib_targets: Vec<String>,
@@ -392,9 +398,11 @@ fn snapshot_sysroot_fingerprints(
     codegen_backends.sort();
 
     let clippy_bin_fp = path_fingerprint(&sysroot.join("bin").join("clippy-driver"));
+    let rustdoc_bin_fp = path_fingerprint(&sysroot.join("bin").join("rustdoc"));
 
     Some(SysrootFingerprints {
         clippy_bin_fp,
+        rustdoc_bin_fp,
         sysroot_llvm_libs,
         lld_candidates,
         rustlib_targets,
@@ -638,6 +646,20 @@ fn try_load_valid_cache(
                 bin.display()
             ));
         }
+        if entry.rustdoc_bin_fp != sysroot_fp.rustdoc_bin_fp {
+            return Err(format!(
+                "sysroot rustdoc changed for {}",
+                entry.rustc_bin.display()
+            ));
+        }
+        if let Some(ref bin) = entry.rustdoc_bin
+            && !is_executable_tool_file(bin)
+        {
+            return Err(format!(
+                "cached rustdoc binary is no longer executable: {}",
+                bin.display()
+            ));
+        }
         if entry.codegen_backends != sysroot_fp.codegen_backends {
             return Err(format!(
                 "codegen-backends changed for {}",
@@ -649,6 +671,7 @@ fn try_load_valid_cache(
             info: entry.info.into(),
             rustc_bin: entry.rustc_bin,
             clippy_bin: entry.clippy_bin,
+            rustdoc_bin: entry.rustdoc_bin,
             cgu_plugin_path: None,
             lld_bin: entry.lld_bin,
             darwin_lld_bin: entry.darwin_lld_bin,
@@ -750,12 +773,14 @@ fn build_cache_file(
             info: CachedToolchainInfo::from(&tc.info),
             rustc_bin: tc.rustc_bin.clone(),
             clippy_bin: tc.clippy_bin.clone(),
+            rustdoc_bin: tc.rustdoc_bin.clone(),
             lld_bin: tc.lld_bin.clone(),
             darwin_lld_bin: tc.darwin_lld_bin.clone(),
             llvm_lib_path: tc.llvm_lib_path.clone(),
             rustup_toolchain_name: tc.rustup_toolchain_name.clone(),
             rustc_bin_fp,
             clippy_bin_fp: sysroot_fp.clippy_bin_fp,
+            rustdoc_bin_fp: sysroot_fp.rustdoc_bin_fp,
             llvm_lib_fp,
             sysroot_llvm_libs: sysroot_fp.sysroot_llvm_libs,
             lld_candidates: sysroot_fp.lld_candidates,
@@ -1075,9 +1100,11 @@ mod tests {
                     cranelift_supported: false,
                     supports_darwin_lld_linking: false,
                     clippy_supported: false,
+                    rustdoc_supported: false,
                 },
                 rustc_bin: self.rustc_bin.clone(),
                 clippy_bin: None,
+                rustdoc_bin: None,
                 cgu_plugin_path: None,
                 lld_bin: Some(self.lld_bin.clone()),
                 darwin_lld_bin: None,
@@ -1755,5 +1782,95 @@ mod tests {
         );
         let err = try_load_valid_cache(&fix.cache_path, &snap).unwrap_err();
         assert!(err.contains("llvm_lib_fp"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn rustdoc_bin_fingerprint_invalidates_cache() {
+        let fix = FakeEnvFixture::new();
+        let env = fix.env_map();
+        let counters = ProbeCounters::new();
+
+        // Populate rustdoc binary inside sysroot and warm the cache.
+        let rustdoc_bin = fix.sysroot.join("bin").join("rustdoc");
+        write_exec_file(&rustdoc_bin, b"rustdoc-v1");
+
+        let mut tc = fix.sample_toolchain();
+        tc.info.rustdoc_supported = true;
+        tc.rustdoc_bin = Some(rustdoc_bin.clone());
+        let cl = fix.sample_clang();
+        let dsym = fix.dsymutil_bin.clone();
+        let ar = fix.llvm_ar_bin.clone();
+        let probes = DiscoveryProbes {
+            rustc_toolchains: &|| {
+                counters.tc.fetch_add(1, Ordering::SeqCst);
+                vec![tc.clone()]
+            },
+            clang: &|_| {
+                counters.clang.fetch_add(1, Ordering::SeqCst);
+                Some(cl.clone())
+            },
+            dsymutil: &|_| {
+                counters.dsymutil.fetch_add(1, Ordering::SeqCst);
+                Some(dsym.clone())
+            },
+            llvm_ar: &|_| {
+                counters.llvm_ar.fetch_add(1, Ordering::SeqCst);
+                Some(ar.clone())
+            },
+        };
+
+        let first = discover_worker_capabilities_with_probes(
+            Some(&fix.cache_path),
+            Some(&fix.clang_bin),
+            Some(&fix.dsymutil_bin),
+            Some(&fix.llvm_ar_bin),
+            false,
+            true,
+            &|k| env.get(k).cloned(),
+            Some(&fix.shardc_exe),
+            &probes,
+        )
+        .unwrap();
+        assert!(!first.cache_hit);
+        assert_eq!(first.toolchains[0].rustdoc_bin.as_ref(), Some(&rustdoc_bin));
+
+        let hit = discover_worker_capabilities_with_probes(
+            Some(&fix.cache_path),
+            Some(&fix.clang_bin),
+            Some(&fix.dsymutil_bin),
+            Some(&fix.llvm_ar_bin),
+            false,
+            true,
+            &|k| env.get(k).cloned(),
+            Some(&fix.shardc_exe),
+            &probes,
+        )
+        .unwrap();
+        assert!(hit.cache_hit);
+
+        // Modifying <sysroot>/bin/rustdoc invalidates the cache via rustdoc_bin_fp.
+        write_exec_file(&rustdoc_bin, b"rustdoc-v2-longer");
+        let invalidated = discover_worker_capabilities_with_probes(
+            Some(&fix.cache_path),
+            Some(&fix.clang_bin),
+            Some(&fix.dsymutil_bin),
+            Some(&fix.llvm_ar_bin),
+            false,
+            true,
+            &|k| env.get(k).cloned(),
+            Some(&fix.shardc_exe),
+            &probes,
+        )
+        .unwrap();
+        assert!(!invalidated.cache_hit);
+        assert!(
+            invalidated
+                .cache_miss_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("sysroot rustdoc changed")),
+            "unexpected miss reason: {:?}",
+            invalidated.cache_miss_reason
+        );
+        assert_eq!(counters.tc.load(Ordering::SeqCst), 2);
     }
 }

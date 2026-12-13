@@ -756,6 +756,7 @@ fn nightly_toolchain_info() -> ToolchainInfo {
         cranelift_supported: false,
         supports_darwin_lld_linking: false,
         clippy_supported: false,
+        rustdoc_supported: false,
     }
 }
 

@@ -44,6 +44,7 @@ pub struct ShadowSubstitutionEntry {
 /// `require_darwin_dsymutil` is true, also restricts eligible workers to those advertising
 /// `supports_darwin_dsymutil` (used when Darwin debug linking requires `.dSYM`).
 /// When `require_clippy` is true, restricts eligible toolchains to those advertising `clippy_supported`.
+/// When `require_rustdoc` is true, restricts eligible toolchains to those advertising `rustdoc_supported`.
 /// Prefers `x86_64-unknown-linux-gnu` over `aarch64-unknown-linux-gnu`.
 #[allow(clippy::too_many_arguments)]
 pub fn select_shadow_worker_host_for_link(
@@ -55,6 +56,7 @@ pub fn select_shadow_worker_host_for_link(
     require_darwin_lld: bool,
     require_darwin_dsymutil: bool,
     require_clippy: bool,
+    require_rustdoc: bool,
 ) -> Option<ShadowHostSelection> {
     if commit_hash.is_empty() || commit_hash == "unknown" {
         return None;
@@ -87,6 +89,9 @@ pub fn select_shadow_worker_host_for_link(
                 continue;
             }
             if require_clippy && !tc.clippy_supported {
+                continue;
+            }
+            if require_rustdoc && !tc.rustdoc_supported {
                 continue;
             }
             let Some(&supported_triple) = SUPPORTED_SHADOW_WORKER_TRIPLES
@@ -136,6 +141,7 @@ pub fn select_shadow_worker_host(
         commit_hash,
         llvm_version,
         target_triple,
+        false,
         false,
         false,
         false,
@@ -1225,6 +1231,7 @@ mod tests {
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
             clippy_supported: false,
+            rustdoc_supported: false,
         }
     }
 
@@ -1450,6 +1457,7 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
             ),
             Some(ShadowHostSelection {
                 worker_host_triple: "x86_64-unknown-linux-gnu".to_string(),
@@ -1464,6 +1472,7 @@ mod tests {
                 "22.1",
                 "aarch64-apple-darwin",
                 true,
+                false,
                 false,
                 false,
             ),
@@ -1482,6 +1491,7 @@ mod tests {
                 "22.1",
                 "aarch64-apple-darwin",
                 true,
+                false,
                 false,
                 false,
             ),
@@ -1538,6 +1548,7 @@ mod tests {
                 true,
                 false,
                 false,
+                false,
             ),
             Some(ShadowHostSelection {
                 worker_host_triple: "x86_64-unknown-linux-gnu".to_string(),
@@ -1556,6 +1567,7 @@ mod tests {
                 true,
                 true,
                 false,
+                false,
             ),
             Some(ShadowHostSelection {
                 worker_host_triple: "aarch64-unknown-linux-gnu".to_string(),
@@ -1573,6 +1585,7 @@ mod tests {
                 "aarch64-apple-darwin",
                 true,
                 true,
+                false,
                 false,
             ),
             None
@@ -1626,6 +1639,7 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
             ),
             Some(ShadowHostSelection {
                 worker_host_triple: "x86_64-unknown-linux-gnu".to_string(),
@@ -1644,6 +1658,7 @@ mod tests {
                 false,
                 false,
                 true,
+                false,
             ),
             Some(ShadowHostSelection {
                 worker_host_triple: "aarch64-unknown-linux-gnu".to_string(),
@@ -1659,6 +1674,98 @@ mod tests {
                 "abc123",
                 "22.1",
                 "aarch64-apple-darwin",
+                false,
+                false,
+                true,
+                false,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn select_shadow_worker_host_filters_by_require_rustdoc() {
+        let tc_x86_no_rustdoc = make_toolchain(
+            "x86_64-unknown-linux-gnu",
+            &["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"],
+            "1.99.0",
+            "abc123",
+            "22.1",
+        );
+        let mut tc_arm_rustdoc = make_toolchain(
+            "aarch64-unknown-linux-gnu",
+            &["aarch64-unknown-linux-gnu", "aarch64-apple-darwin"],
+            "1.99.0",
+            "abc123",
+            "22.1",
+        );
+        tc_arm_rustdoc.rustdoc_supported = true;
+
+        let w_no_rustdoc = make_worker(
+            "w-x86-no-rustdoc",
+            8,
+            true,
+            true,
+            Some((2, 35)),
+            vec![tc_x86_no_rustdoc],
+        );
+        let w_rustdoc = make_worker(
+            "w-arm-rustdoc",
+            8,
+            true,
+            true,
+            Some((2, 31)),
+            vec![tc_arm_rustdoc],
+        );
+        let workers = vec![w_no_rustdoc.clone(), w_rustdoc];
+
+        // When require_rustdoc = false, prefers x86_64.
+        assert_eq!(
+            select_shadow_worker_host_for_link(
+                &workers,
+                "1.99.0",
+                "abc123",
+                "22.1",
+                "aarch64-apple-darwin",
+                false,
+                false,
+                false,
+                false,
+            ),
+            Some(ShadowHostSelection {
+                worker_host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                min_native_linking_glibc: (2, 35),
+            })
+        );
+
+        // When require_rustdoc = true, skips w-x86-no-rustdoc and selects w-arm-rustdoc.
+        assert_eq!(
+            select_shadow_worker_host_for_link(
+                &workers,
+                "1.99.0",
+                "abc123",
+                "22.1",
+                "aarch64-apple-darwin",
+                false,
+                false,
+                false,
+                true,
+            ),
+            Some(ShadowHostSelection {
+                worker_host_triple: "aarch64-unknown-linux-gnu".to_string(),
+                min_native_linking_glibc: (2, 31),
+            })
+        );
+
+        // When no toolchain supports rustdoc, returns None.
+        assert_eq!(
+            select_shadow_worker_host_for_link(
+                &[w_no_rustdoc],
+                "1.99.0",
+                "abc123",
+                "22.1",
+                "aarch64-apple-darwin",
+                false,
                 false,
                 false,
                 true,
