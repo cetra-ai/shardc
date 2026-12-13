@@ -320,6 +320,15 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Run a local stdio MCP (Model Context Protocol) server for AI coding agents
+    Mcp {
+        /// Optional default working directory for shardc_cargo tool invocations
+        #[arg(long)]
+        default_cwd: Option<PathBuf>,
+        /// Maximum execution timeout in seconds for shardc_cargo (default 300, max 1800)
+        #[arg(long, default_value_t = 300)]
+        default_timeout_secs: u64,
+    },
 }
 
 #[derive(Debug, Clone, clap::Subcommand)]
@@ -549,6 +558,7 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "usage",
     "enable",
     "disable",
+    "mcp",
     "help",
 ];
 
@@ -2922,6 +2932,57 @@ mod tests {
                 }
                 other => panic!("expected Command::Worker, got {other:?}"),
             },
+            other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_mcp_subcommand_and_known_subcommands_prevents_wrapper_hijack() {
+        assert!(KNOWN_SUBCOMMANDS.contains(&"mcp"));
+
+        let inv = parse_invocation(&args(&["shardc", "mcp"]), false).unwrap();
+        match inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Mcp {
+                    default_cwd,
+                    default_timeout_secs,
+                } => {
+                    assert_eq!(default_cwd, None);
+                    assert_eq!(default_timeout_secs, 300);
+                }
+                other => panic!("expected Command::Mcp, got {other:?}"),
+            },
+            other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+
+        let inv_opts = parse_invocation(
+            &args(&[
+                "shardc",
+                "--config",
+                "/tmp/a.toml",
+                "mcp",
+                "--default-cwd",
+                "/tmp/ws",
+                "--default-timeout-secs",
+                "120",
+            ]),
+            false,
+        )
+        .unwrap();
+        match inv_opts {
+            Invocation::Command(cli) => {
+                assert_eq!(cli.config, Some(PathBuf::from("/tmp/a.toml")));
+                match cli.command {
+                    Command::Mcp {
+                        default_cwd,
+                        default_timeout_secs,
+                    } => {
+                        assert_eq!(default_cwd, Some(PathBuf::from("/tmp/ws")));
+                        assert_eq!(default_timeout_secs, 120);
+                    }
+                    other => panic!("expected Command::Mcp, got {other:?}"),
+                }
+            }
             other => panic!("expected Invocation::Command, got {other:?}"),
         }
     }

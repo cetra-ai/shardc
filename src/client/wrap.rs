@@ -3602,6 +3602,355 @@ pub async fn run_status(config: &Config) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct StatusWorkerSummaryJson {
+    pub worker_id: String,
+    pub cpu_cores: u32,
+    pub max_concurrent_jobs: u32,
+    pub active_jobs: u32,
+    pub toolchains: Vec<String>,
+    pub sandbox_mode: String,
+    pub last_heartbeat_ms_ago: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct StatusReportJson {
+    pub reachable: bool,
+    pub coordinator_url: Option<String>,
+    pub config_path: Option<String>,
+    pub config_loaded: bool,
+    pub config_error: Option<String>,
+    pub error: Option<String>,
+    pub workers_online: usize,
+    pub cluster_cores: u32,
+    pub advertised_burst_cores: u32,
+    pub total_active_jobs: u32,
+    pub cas_blob_count: u64,
+    pub cas_total_bytes: u64,
+    pub action_cache_entries: u64,
+    pub action_cache_hits: u64,
+    pub action_cache_misses: u64,
+    pub workers: Vec<StatusWorkerSummaryJson>,
+    pub auth_authenticated: bool,
+    pub auth_role: Option<String>,
+    pub auth_tenant_id: Option<String>,
+    pub auth_suspended: Option<bool>,
+    pub trial_status: Option<String>,
+    pub trial_limit_reached: Option<bool>,
+    pub cargo_shim_active: bool,
+    pub cargo_shim_detail: String,
+    pub rustc_wrapper_warning: Option<String>,
+}
+
+pub async fn collect_status_report(
+    cli_config_path: Option<&Path>,
+    coordinator_override: Option<&str>,
+    tls_ca_cert_override: Option<&Path>,
+    auth_token_file_override: Option<&Path>,
+) -> StatusReportJson {
+    let env_config_path = std::env::var("SHARDC_CONFIG")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let default_config_path = Config::default_config_path();
+    let explicit_config = cli_config_path.is_some() || env_config_path.is_some();
+    let default_exists = default_config_path.as_ref().is_some_and(|p| p.exists());
+    let resolved_config_path = if explicit_config || default_exists {
+        cli_config_path
+            .map(PathBuf::from)
+            .or(env_config_path)
+            .or(default_config_path)
+    } else {
+        None
+    };
+    let config_path = resolved_config_path.as_ref().map(|p| p.display().to_string());
+
+    let mut cfg = match Config::load(cli_config_path) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            let env_assessment = crate::client::onboard::inspect_agent_env(None, false);
+            return StatusReportJson {
+                reachable: false,
+                coordinator_url: None,
+                config_path,
+                config_loaded: false,
+                config_error: Some(e.to_string()),
+                error: Some("failed to load shardc config".to_string()),
+                workers_online: 0,
+                cluster_cores: 0,
+                advertised_burst_cores: 0,
+                total_active_jobs: 0,
+                cas_blob_count: 0,
+                cas_total_bytes: 0,
+                action_cache_entries: 0,
+                action_cache_hits: 0,
+                action_cache_misses: 0,
+                workers: Vec::new(),
+                auth_authenticated: false,
+                auth_role: None,
+                auth_tenant_id: None,
+                auth_suspended: None,
+                trial_status: None,
+                trial_limit_reached: None,
+                cargo_shim_active: env_assessment.cargo_shim_active,
+                cargo_shim_detail: env_assessment.cargo_shim_detail,
+                rustc_wrapper_warning: env_assessment.rustc_wrapper_warning,
+            };
+        }
+    };
+
+    let config_loaded = explicit_config || default_exists;
+    if let Some(url) = coordinator_override {
+        cfg.client.coordinator_url = url.to_string();
+    }
+    if let Some(ca) = tls_ca_cert_override {
+        cfg.client.tls_ca_cert = Some(ca.to_path_buf());
+    }
+    if let Some(tf) = auth_token_file_override {
+        cfg.client.auth_token_file = Some(tf.to_path_buf());
+        cfg.client.auth_token_env = None;
+    }
+
+    let has_coordinator_env = std::env::var_os("SHARDC_COORDINATOR").is_some_and(|v| !v.is_empty());
+    let env_assessment = crate::client::onboard::inspect_agent_env(
+        Some(&cfg),
+        config_loaded || coordinator_override.is_some() || has_coordinator_env,
+    );
+
+    if !config_loaded && coordinator_override.is_none() && !has_coordinator_env {
+        return StatusReportJson {
+            reachable: false,
+            coordinator_url: None,
+            config_path,
+            config_loaded: false,
+            config_error: None,
+            error: Some("no config.toml found; run `shardc login` or pass --config".to_string()),
+            workers_online: 0,
+            cluster_cores: 0,
+            advertised_burst_cores: 0,
+            total_active_jobs: 0,
+            cas_blob_count: 0,
+            cas_total_bytes: 0,
+            action_cache_entries: 0,
+            action_cache_hits: 0,
+            action_cache_misses: 0,
+            workers: Vec::new(),
+            auth_authenticated: false,
+            auth_role: None,
+            auth_tenant_id: None,
+            auth_suspended: None,
+            trial_status: None,
+            trial_limit_reached: None,
+            cargo_shim_active: env_assessment.cargo_shim_active,
+            cargo_shim_detail: env_assessment.cargo_shim_detail,
+            rustc_wrapper_warning: env_assessment.rustc_wrapper_warning,
+        };
+    }
+
+    let coordinator_url = Some(cfg.client.coordinator_url.clone());
+    let channel = match connect_coordinator_channel(&cfg, Duration::from_secs(5)).await {
+        Ok(ch) => ch,
+        Err(e) => {
+            return StatusReportJson {
+                reachable: false,
+                coordinator_url,
+                config_path,
+                config_loaded,
+                config_error: None,
+                error: Some(format!("{e:#}")),
+                workers_online: 0,
+                cluster_cores: 0,
+                advertised_burst_cores: 0,
+                total_active_jobs: 0,
+                cas_blob_count: 0,
+                cas_total_bytes: 0,
+                action_cache_entries: 0,
+                action_cache_hits: 0,
+                action_cache_misses: 0,
+                workers: Vec::new(),
+                auth_authenticated: false,
+                auth_role: None,
+                auth_tenant_id: None,
+                auth_suspended: None,
+                trial_status: None,
+                trial_limit_reached: None,
+                cargo_shim_active: env_assessment.cargo_shim_active,
+                cargo_shim_detail: env_assessment.cargo_shim_detail,
+                rustc_wrapper_warning: env_assessment.rustc_wrapper_warning,
+            };
+        }
+    };
+
+    let mut exec_client = ExecutionServiceClient::new(channel.clone())
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+    let mut identity_client = IdentityServiceClient::new(channel)
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+
+    let cluster_res = tokio::time::timeout(
+        Duration::from_secs(5),
+        exec_client.get_cluster_status(GetClusterStatusRequest { host_triple: None }),
+    )
+    .await;
+
+    let (
+        reachable,
+        error,
+        workers_online,
+        cluster_cores,
+        advertised_burst_cores,
+        total_active_jobs,
+        cas_blob_count,
+        cas_total_bytes,
+        action_cache_entries,
+        action_cache_hits,
+        action_cache_misses,
+        workers,
+    ) = match cluster_res {
+        Ok(Ok(resp)) => {
+            let status = resp.into_inner();
+            let workers: Vec<StatusWorkerSummaryJson> = status
+                .workers
+                .iter()
+                .map(|w| StatusWorkerSummaryJson {
+                    worker_id: w.worker_id.clone(),
+                    cpu_cores: w.cpu_cores,
+                    max_concurrent_jobs: w.max_concurrent_jobs,
+                    active_jobs: w.active_jobs,
+                    toolchains: w
+                        .toolchains
+                        .iter()
+                        .map(|tc| format!("{} ({})", tc.rustc_release, tc.host_triple))
+                        .collect(),
+                    sandbox_mode: w.sandbox_mode.clone(),
+                    last_heartbeat_ms_ago: w.last_heartbeat_ms_ago,
+                })
+                .collect();
+            (
+                true,
+                None,
+                workers.len(),
+                status.cluster_cores,
+                status.advertised_burst_cores,
+                status.total_active_jobs,
+                status.cas_blob_count,
+                status.cas_total_bytes,
+                status.action_cache_entries,
+                status.action_cache_hits,
+                status.action_cache_misses,
+                workers,
+            )
+        }
+        Ok(Err(e)) => (
+            false,
+            Some(format!("GetClusterStatus failed: {e}")),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            Vec::new(),
+        ),
+        Err(_) => (
+            false,
+            Some("GetClusterStatus timed out after 5s".to_string()),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            Vec::new(),
+        ),
+    };
+
+    let whoami_res = tokio::time::timeout(
+        Duration::from_secs(5),
+        identity_client.who_am_i(WhoAmIRequest {}),
+    )
+    .await;
+
+    let (
+        auth_authenticated,
+        auth_role,
+        auth_tenant_id,
+        auth_suspended,
+        trial_status,
+        trial_limit_reached,
+    ) = match whoami_res {
+        Ok(Ok(resp)) => {
+            let resp = resp.into_inner();
+            let auth_authenticated = !resp.token_id.trim().is_empty() || !resp.multi_tenant;
+            let auth_role = crate::proto::TokenRole::try_from(resp.role)
+                .ok()
+                .and_then(|r| crate::coordinator::auth::AuthRole::from_proto(r).ok())
+                .map(|r| r.as_str().to_string());
+            let auth_tenant_id = (!resp.tenant_id.is_empty()).then_some(resp.tenant_id);
+            let auth_suspended = Some(resp.suspended);
+            let now_unix_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let trial_status = crate::client::onboard::format_trial_status_line(
+                resp.trial_active_compile_ms,
+                resp.trial_max_active_compile_ms,
+                resp.trial_expires_at_unix_secs,
+                resp.trial_limit_reached,
+                now_unix_secs,
+            );
+            let trial_limit_reached = (resp.trial_expires_at_unix_secs > 0
+                || resp.trial_max_active_compile_ms > 0
+                || resp.trial_limit_reached)
+                .then_some(resp.trial_limit_reached);
+            (
+                auth_authenticated,
+                auth_role,
+                auth_tenant_id,
+                auth_suspended,
+                trial_status,
+                trial_limit_reached,
+            )
+        }
+        Ok(Err(_)) | Err(_) => (false, None, None, None, None, None),
+    };
+
+    StatusReportJson {
+        reachable,
+        coordinator_url,
+        config_path,
+        config_loaded,
+        config_error: None,
+        error,
+        workers_online,
+        cluster_cores,
+        advertised_burst_cores,
+        total_active_jobs,
+        cas_blob_count,
+        cas_total_bytes,
+        action_cache_entries,
+        action_cache_hits,
+        action_cache_misses,
+        workers,
+        auth_authenticated,
+        auth_role,
+        auth_tenant_id,
+        auth_suspended,
+        trial_status,
+        trial_limit_reached,
+        cargo_shim_active: env_assessment.cargo_shim_active,
+        cargo_shim_detail: env_assessment.cargo_shim_detail,
+        rustc_wrapper_warning: env_assessment.rustc_wrapper_warning,
+    }
+}
+
 fn pre_hash_direct_externs(dag_ctx: &DagLocalContext) -> Option<Vec<DepEntry>> {
     if dag_ctx.is_proc_macro_crate {
         return Some(Vec::new());

@@ -98,6 +98,7 @@ fn run() -> anyhow::Result<i32> {
                     | Command::Doctor { .. }
                     | Command::Enable { .. }
                     | Command::Disable { .. }
+                    | Command::Mcp { .. }
                     | Command::Usage { .. }
                     | Command::Whoami { .. }
                     | Command::Token { .. }
@@ -210,6 +211,7 @@ fn run() -> anyhow::Result<i32> {
                     | Command::Doctor { .. }
                     | Command::Enable { .. }
                     | Command::Disable { .. }
+                    | Command::Mcp { .. }
             ) {
                 return match cli.command {
                     Command::Login {
@@ -283,6 +285,22 @@ fn run() -> anyhow::Result<i32> {
                     }
                     Command::Disable { json } => {
                         run_disable(cli.config.as_deref(), json)?;
+                        Ok(0)
+                    }
+                    Command::Mcp {
+                        default_cwd,
+                        default_timeout_secs,
+                    } => {
+                        rt.block_on(shardc::client::mcp::run_mcp_stdio(
+                            cli.config.as_deref(),
+                            shardc::client::mcp::McpServerOptions {
+                                default_cwd,
+                                default_timeout_secs,
+                                tls_ca_cert: cli.tls_ca_cert,
+                                auth_token_file: cli.auth_token_file,
+                                startup_cwd: cwd.clone(),
+                            },
+                        ))?;
                         Ok(0)
                     }
                     _ => unreachable!(),
@@ -850,7 +868,8 @@ fn run() -> anyhow::Result<i32> {
                 | Command::Init { .. }
                 | Command::Doctor { .. }
                 | Command::Enable { .. }
-                | Command::Disable { .. } => {
+                | Command::Disable { .. }
+                | Command::Mcp { .. } => {
                     unreachable!("handled before Config::load")
                 }
             }
