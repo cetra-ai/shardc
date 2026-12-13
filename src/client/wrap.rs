@@ -4892,6 +4892,17 @@ fn handle_pipelined_metadata(
     let dest_parent = dest.parent()?;
     fs::create_dir_all(dest_parent).ok()?;
 
+    if let Some(taint) = shadow_taint_record
+        && let Err(err) = dag_store.record_shadow_taint(&delivery.digest, taint)
+    {
+        tracing::warn!(
+            error = %err,
+            output = %rel_path.display(),
+            digest = %delivery.digest,
+            "failed to record pipelined remote shadow taint"
+        );
+    }
+
     if delivery.is_stub {
         let meta = StubMetadata {
             digest: delivery.digest.clone(),
@@ -4936,9 +4947,6 @@ fn handle_pipelined_metadata(
             digest = %delivery.digest,
             "failed to record pipelined remote host BuildRecipe"
         );
-    }
-    if let Some(taint) = shadow_taint_record {
-        let _ = dag_store.record_shadow_taint(&delivery.digest, taint);
     }
 
     if stream_stdio {
@@ -8891,7 +8899,56 @@ fn materialize_remote_outputs(
         return Err(MaterializeError::CanonicalSrcPathLeak);
     }
 
+    let _taint_lock = if let (Some(taint), Some(pm)) = (shadow_taint_record, pipelined_emitted) {
+        let lock_key = crate::client::hydrate::shadow_taint_lock_key(
+            taint,
+            &mapping.emit_root.join(&pm.rel_path),
+        );
+        let lock_path = dag_store
+            .shadow_taint_lock_path(&lock_key)
+            .map_err(MaterializeError::Other)?;
+        Some(
+            crate::client::shadow::ShadowFileLock::acquire(&lock_path)
+                .map_err(MaterializeError::Other)?,
+        )
+    } else {
+        None
+    };
+
+    let skip_tainted_rlib_rmeta_overwrite =
+        if let (Some(_taint), Some(pm)) = (shadow_taint_record, pipelined_emitted) {
+            let pm_path = mapping.emit_root.join(&pm.rel_path);
+            match crate::client::cache::inspect_dep_file_uncached(&pm_path) {
+                Ok(cur) => cur.digest != pm.digest && !dag_store.is_shadow_tainted(&cur.digest),
+                Err(_) => false,
+            }
+        } else {
+            false
+        };
+
+    if let Some(taint) = shadow_taint_record
+        && !skip_tainted_rlib_rmeta_overwrite
+    {
+        for entry in &staged {
+            if matches!(entry.kind, ArtifactKind::Rlib | ArtifactKind::Rmeta)
+                && let Err(err) = dag_store.record_shadow_taint(entry.digest, taint)
+            {
+                tracing::warn!(
+                    error = %err,
+                    output = %entry.rel_path.display(),
+                    digest = %entry.digest,
+                    "failed to record remote shadow taint"
+                );
+            }
+        }
+    }
+
     for entry in &staged {
+        if skip_tainted_rlib_rmeta_overwrite
+            && matches!(entry.kind, ArtifactKind::Rlib | ArtifactKind::Rmeta)
+        {
+            continue;
+        }
         if let Some(pm) = pipelined_emitted
             && entry.rel_path == pm.rel_path
             && entry.digest == pm.digest
@@ -8967,6 +9024,11 @@ fn materialize_remote_outputs(
     // Best-effort DAG recording before returning stdout/stderr to Cargo.
     let mut emitted = Vec::new();
     for entry in &staged {
+        if skip_tainted_rlib_rmeta_overwrite
+            && matches!(entry.kind, ArtifactKind::Rlib | ArtifactKind::Rmeta)
+        {
+            continue;
+        }
         if matches!(entry.kind, ArtifactKind::Rmeta | ArtifactKind::Rlib) {
             emitted.push((
                 entry.rel_path.clone(),
@@ -9032,6 +9094,11 @@ fn materialize_remote_outputs(
     record_emitted_rmeta_pairs(dag_store, &emitted);
     if let Some(recipe) = host_build_recipe {
         for entry in &staged {
+            if skip_tainted_rlib_rmeta_overwrite
+                && matches!(entry.kind, ArtifactKind::Rlib | ArtifactKind::Rmeta)
+            {
+                continue;
+            }
             if matches!(
                 entry.kind,
                 ArtifactKind::Rlib | ArtifactKind::Rmeta | ArtifactKind::Dylib
@@ -9046,13 +9113,7 @@ fn materialize_remote_outputs(
             }
         }
     }
-    if let Some(taint) = shadow_taint_record {
-        for entry in &staged {
-            if matches!(entry.kind, ArtifactKind::Rlib | ArtifactKind::Rmeta) {
-                let _ = dag_store.record_shadow_taint(entry.digest, taint);
-            }
-        }
-    }
+    drop(_taint_lock);
 
     let mut stderr = rewrite_stderr(&result.stderr, mapping);
     if stream_stdio
@@ -15264,6 +15325,10 @@ mod tests {
                 "E0463",
                 b"error[E0463]: can't find crate for `dep_a`\n".to_vec(),
             ),
+            (
+                "E0786",
+                b"error[E0786]: found invalid metadata files for crate `dep_a`\n".to_vec(),
+            ),
         ] {
             let make_outcome = || {
                 Ok(RemoteDaemonOutcome::Completed {
@@ -15329,6 +15394,55 @@ mod tests {
                 _ => panic!("expected Fallback for {code} when has_shadow_tainted_inputs=true"),
             }
 
+            let mut shadow_map = HashMap::new();
+            shadow_map.insert(
+                blake3::hash(b"shadow_so").to_hex().to_string(),
+                blake3::hash(b"macos_dylib").to_hex().to_string(),
+            );
+            let direct_shadow_outcome = try_finalize_remote(
+                make_outcome(),
+                &mapping,
+                Some(&src_root),
+                &src_root,
+                &client_env,
+                &dag_store,
+                &[],
+                &[],
+                None,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                None,
+                None,
+                false,
+                &shadow_map,
+                None,
+                None,
+            );
+            match direct_shadow_outcome {
+                FinalizeRemoteOutcome::Fallback {
+                    disable_shardable_fallback,
+                    reason,
+                    ..
+                } => {
+                    assert!(
+                        disable_shardable_fallback,
+                        "{code} should disable shardable fallback when shadow_so_to_macos is non-empty"
+                    );
+                    assert_eq!(
+                        reason.as_deref(),
+                        Some("shadow_svh_mismatch_local_fallback"),
+                        "{code} reason"
+                    );
+                }
+                _ => panic!(
+                    "expected Fallback for {code} when shadow_so_to_macos is non-empty and has_shadow_tainted_inputs=false"
+                ),
+            }
+
             let untainted_outcome = try_finalize_remote(
                 make_outcome(),
                 &mapping,
@@ -15359,5 +15473,138 @@ mod tests {
                 _ => panic!("expected Completed for {code} when untainted"),
             }
         }
+    }
+
+    #[test]
+    fn materialize_remote_outputs_skips_overwriting_locally_healed_pipelined_crate() {
+        use crate::client::dag::SHADOW_TAINT_RECORD_VERSION;
+
+        let tmp = TempDir::new().unwrap();
+        let src_root = tmp.path().join("src");
+        let emit_root = tmp.path().join("emit");
+        fs::create_dir_all(&src_root).unwrap();
+        fs::create_dir_all(&emit_root).unwrap();
+
+        let dag_store = DagStore::new(tmp.path().join("dag"));
+        let clean_rmeta_bytes = b"clean-healed-rmeta-bytes";
+        let clean_rlib_bytes = b"clean-healed-rlib-bytes";
+        let clean_rmeta_path = emit_root.join("liba.rmeta");
+        let clean_rlib_path = emit_root.join("liba.rlib");
+        fs::write(&clean_rmeta_path, clean_rmeta_bytes).unwrap();
+        fs::write(&clean_rlib_path, clean_rlib_bytes).unwrap();
+        let clean_rmeta_digest = blake3::hash(clean_rmeta_bytes).to_hex().to_string();
+        let clean_rlib_digest = blake3::hash(clean_rlib_bytes).to_hex().to_string();
+        dag_store.record(&clean_rmeta_digest, &[]).unwrap();
+        dag_store.record(&clean_rlib_digest, &[]).unwrap();
+
+        let stale_rmeta_bytes = b"stale-tainted-rmeta-bytes".to_vec();
+        let stale_rlib_bytes = b"stale-tainted-rlib-bytes".to_vec();
+        let dep_bytes = b"/__shardc__/emit/liba.rlib: /__shardc__/src/lib.rs\n".to_vec();
+        let stale_rmeta_digest = blake3::hash(&stale_rmeta_bytes).to_hex().to_string();
+        let stale_rlib_digest = blake3::hash(&stale_rlib_bytes).to_hex().to_string();
+        let dep_digest = blake3::hash(&dep_bytes).to_hex().to_string();
+
+        let mut output_blobs = HashMap::new();
+        output_blobs.insert(stale_rmeta_digest.clone(), stale_rmeta_bytes.clone());
+        output_blobs.insert(stale_rlib_digest.clone(), stale_rlib_bytes.clone());
+        output_blobs.insert(dep_digest.clone(), dep_bytes.clone());
+
+        let result = ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: vec![
+                OutputFile {
+                    rel_path: "liba.rmeta".to_string(),
+                    digest: stale_rmeta_digest.clone(),
+                    size_bytes: stale_rmeta_bytes.len() as u64,
+                    is_executable: false,
+                },
+                OutputFile {
+                    rel_path: "liba.rlib".to_string(),
+                    digest: stale_rlib_digest.clone(),
+                    size_bytes: stale_rlib_bytes.len() as u64,
+                    is_executable: false,
+                },
+                OutputFile {
+                    rel_path: "a.d".to_string(),
+                    digest: dep_digest,
+                    size_bytes: dep_bytes.len() as u64,
+                    is_executable: false,
+                },
+            ],
+            linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
+        };
+
+        let mapping = PathMapping {
+            src_root: src_root.clone(),
+            out_dir_root: None,
+            emit_root: emit_root.clone(),
+            dep_dirs: Vec::new(),
+            native_dirs: Vec::new(),
+            canonical_manifest_dir: None,
+            canonical_ws_root: None,
+        };
+        let pipelined_emitted = EmittedPipelinedMetadata {
+            rel_path: PathBuf::from("liba.rmeta"),
+            digest: stale_rmeta_digest.clone(),
+            rewritten_artifact_path: emit_root.join("liba.rmeta").display().to_string(),
+        };
+        let taint = ShadowTaintRecord {
+            version: SHADOW_TAINT_RECORD_VERSION,
+            crate_name: "a".to_string(),
+            rustc_path: PathBuf::from("rustc"),
+            raw_args: vec![
+                "--crate-name".to_string(),
+                "a".to_string(),
+                "--out-dir".to_string(),
+                emit_root.display().to_string(),
+            ],
+            cwd: tmp.path().to_path_buf(),
+            emit_root: emit_root.clone(),
+            client_env: Vec::new(),
+        };
+        let client_env = HashMap::new();
+        let empty_staged = HashMap::new();
+
+        let out = materialize_remote_outputs(
+            &result,
+            &output_blobs,
+            &empty_staged,
+            &mapping,
+            &client_env,
+            &dag_store,
+            &[],
+            Some(&pipelined_emitted),
+            false,
+            false,
+            false,
+            false,
+            false,
+            &[],
+            None,
+            Some(&taint),
+        )
+        .unwrap_or_else(|_| {
+            panic!("materialize_remote_outputs should succeed while preserving healed crate")
+        });
+        assert_eq!(out.exit_code, 0);
+
+        // Clean on-disk .rmeta and .rlib must be preserved, NOT overwritten by stale tainted outputs.
+        assert_eq!(fs::read(&clean_rmeta_path).unwrap(), clean_rmeta_bytes);
+        assert_eq!(fs::read(&clean_rlib_path).unwrap(), clean_rlib_bytes);
+        // Non-rlib/rmeta output (.d) must still be written.
+        assert!(emit_root.join("a.d").is_file());
+        // Stale tainted DAG / pair / taint entries must NOT be recorded.
+        assert!(!dag_store.is_shadow_tainted(&stale_rmeta_digest));
+        assert!(!dag_store.is_shadow_tainted(&stale_rlib_digest));
+        assert!(dag_store.load(&stale_rmeta_digest).unwrap().is_none());
+        assert!(dag_store.load(&stale_rlib_digest).unwrap().is_none());
+        assert!(dag_store.load_rmeta_pair(&stale_rlib_digest).unwrap().is_none());
+        assert!(dag_store.load_rlib_pair(&stale_rmeta_digest).unwrap().is_none());
     }
 }
