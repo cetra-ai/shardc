@@ -13,17 +13,20 @@ use anyhow::Context;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tonic::Code;
 
-use crate::action_key::compute_action_key;
+use crate::action_key::{
+    compute_action_key, validate_clippy_args, validate_clippy_disable_docs_links,
+};
 use crate::cas::{CasStore, decode_inline_blob, decompress_chunk, encode_blob_chunks};
 use crate::client::classify::{
     Classification, ClassifiedLocalLink, ClassifiedRemote, CrateTimeKind, DagLocalContext,
-    RemoteLinkKind, SearchDir, classify_rustc_args_for_host, crate_time_key, expand_response_files,
-    lexical_normalize,
+    RemoteLinkKind, SearchDir, classify_driver_args_for_host, crate_time_key,
+    expand_response_files, lexical_normalize,
 };
 use crate::client::collect::{
-    CollectOptions, append_in_target_native_so_stubs_daemon,
+    ClippyConfigSource, CollectOptions, append_in_target_native_so_stubs_daemon,
     append_in_target_native_so_stubs_sync, collect_cargo_inputs_with_daemon_options,
     collect_cargo_inputs_with_options, detect_crates_io_hint, detect_is_workspace_crate,
+    discover_clippy_config,
 };
 use crate::client::daemon::{
     CachedBaseSysrootMeta, ClientShardsEvent, ClusterCapabilities, CrateSpanWire, DaemonClient,
@@ -39,10 +42,10 @@ use crate::client::shadow::{
     ShadowResolveContext, apply_shadow_substitutions_to_resolved_deps, resolve_shadow_proc_macros,
 };
 use crate::client::env::{
-    EnvDiscoveryOptions, can_use_real_manifest_dir_mount,
-    can_use_real_manifest_dir_mount_any_crate, collect_normalized_env_with_options,
-    detect_direct_manifest_env_macro_key, is_auto_forward_allowed_env, is_hard_denied_env,
-    is_secret_env,
+    ClippyEnvOptions, EnvDiscoveryOptions, can_use_real_manifest_dir_mount,
+    can_use_real_manifest_dir_mount_any_crate, collect_normalized_env_with_clippy_options,
+    collect_normalized_env_with_options, detect_direct_manifest_env_macro_key,
+    is_auto_forward_allowed_env, is_hard_denied_env, is_secret_env,
 };
 use crate::client::hydrate::{
     HYDRATION_RUN_ID_ENV, HydrationEventRecord, LocalHydrationResult, LocalInvocationKind,
@@ -67,10 +70,11 @@ use crate::proto::execution_service_client::ExecutionServiceClient;
 use crate::proto::identity_service_client::IdentityServiceClient;
 use crate::proto::{
     ActionResult, BlobChunk, BuildSourceProto, CANONICAL_PREFIX, ClusterStatus, CrateKindProto,
-    CrateOutcomeProto, CratesIoHint, DownloadBlobRequest, ExecuteRequest, FindMissingBlobsRequest,
-    GetActionResultRequest, GetClusterStatusRequest, GlibcVersion, HTTP2_CONN_WINDOW_BYTES,
-    HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputFile, InputKind, LinkMode, MAX_GRPC_MESSAGE_BYTES,
-    MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile, PROTOCOL_VERSION, WhoAmIRequest, execute_event,
+    CrateOutcomeProto, CratesIoHint, DownloadBlobRequest, DriverKind, ExecuteRequest,
+    FindMissingBlobsRequest, GetActionResultRequest, GetClusterStatusRequest, GlibcVersion,
+    HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputFile, InputKind,
+    LinkMode, MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile, PROTOCOL_VERSION,
+    WhoAmIRequest, execute_event,
 };
 use crate::stub::{
     StubArtifactKind, StubMetadata, is_stub_eligible_output, read_stub_file, write_stub_atomic,
@@ -301,7 +305,9 @@ fn build_crate_span_wire(
     client_env: &HashMap<String, String>,
 ) -> CrateSpanWire {
     let meta = trace.crate_meta();
-    let kind = if meta.is_proc_macro {
+    let kind = if trace.is_clippy() {
+        CrateKindProto::CrateKindClippy
+    } else if meta.is_proc_macro {
         CrateKindProto::CrateKindProcMacro
     } else if meta.is_test {
         CrateKindProto::CrateKindTest
@@ -377,6 +383,8 @@ fn build_crate_span_wire(
         } else {
             "remote_macho_link"
         }
+    } else if trace.is_clippy() {
+        "remote_clippy"
     } else if shadow_proc_macro_count > 0 {
         "shadow_proc_macro"
     } else {
@@ -415,6 +423,10 @@ async fn run_local_early_traced(
 ) -> anyhow::Result<WrapOutput> {
     let mut trace = start_trace_session(config, args, None);
     let dag_store = DagStore::new(config.client_dag_dir());
+    let is_clippy = rustc_path.file_name().and_then(|n| n.to_str()) == Some("clippy-driver");
+    if let Some(t) = trace.as_mut() {
+        t.set_is_clippy(is_clippy);
+    }
     let exec_started = trace.is_some().then(Instant::now);
     match run_local_with_dag(
         config,
@@ -1456,6 +1468,10 @@ async fn run_wrap_traced(
     trace: &mut Option<TraceSession>,
 ) -> anyhow::Result<WrapOutput> {
     let dag_store = DagStore::new(config.client_dag_dir());
+    let is_clippy = rustc_path.file_name().and_then(|n| n.to_str()) == Some("clippy-driver");
+    if let Some(t) = trace.as_mut() {
+        t.set_is_clippy(is_clippy);
+    }
 
     if config.client.disable || is_fast_probe(args) {
         let local_reason = if config.client.disable {
@@ -1515,7 +1531,7 @@ async fn run_wrap_traced(
     let bwob_enabled = config.resolved_bwob(false);
 
     let classify_started = trace.is_some().then(Instant::now);
-    let classification = classify_rustc_args_for_host(
+    let classification = classify_driver_args_for_host(
         args,
         cwd,
         manifest_dir,
@@ -1524,6 +1540,7 @@ async fn run_wrap_traced(
         &config.client.exclude_crates,
         cfg!(all(target_os = "macos", target_arch = "aarch64"))
             .then_some("aarch64-apple-darwin"),
+        is_clippy,
     );
     if let (Some(t), Some(started)) = (trace.as_mut(), classify_started) {
         t.set_classify_ms(started.elapsed().as_millis() as u64);
@@ -1675,6 +1692,64 @@ async fn run_wrap_traced(
             .await;
         }
     };
+
+    if is_clippy {
+        let clippy_fallback_reason: Option<&'static str> = if !config.client.remote_clippy {
+            Some("remote_clippy_disabled")
+        } else if client_env.contains_key("__CARGO_FIX_PLZ")
+            || (inherit_os_env && std::env::var_os("__CARGO_FIX_PLZ").is_some())
+        {
+            Some("clippy_fix_local")
+        } else if (inherit_os_env
+            && std::env::var_os("CLIPPY_ARGS").is_some_and(|v| v.into_string().is_err()))
+            || client_env
+                .get("CLIPPY_ARGS")
+                .is_some_and(|v| validate_clippy_args(v).is_err())
+        {
+            Some("unsupported_clippy_args")
+        } else if (inherit_os_env
+            && (std::env::var_os("CLIPPY_DISABLE_DOCS_LINKS")
+                .is_some_and(|v| v.into_string().is_err())
+                || std::env::var_os("CLIPPY_CONF_DIR")
+                    .is_some_and(|v| v.into_string().is_err())))
+            || client_env
+                .get("CLIPPY_CONF_DIR")
+                .is_some_and(String::is_empty)
+            || client_env
+                .get("CLIPPY_DISABLE_DOCS_LINKS")
+                .is_some_and(|v| validate_clippy_disable_docs_links(v).is_err())
+        {
+            Some("unsupported_clippy_env")
+        } else {
+            None
+        };
+        if let Some(reason) = clippy_fallback_reason {
+            if let Some(t) = trace.as_mut() {
+                t.set_fallback(reason);
+            }
+            return run_shardable_or_local_fallback(
+                shardable_fallback,
+                fallback_dag_ctx,
+                daemon,
+                config,
+                rustc_path,
+                args,
+                cwd,
+                client_env,
+                inherit_os_env,
+                stream_stdio,
+                &dag_store,
+                manifest_dir,
+                out_dir_env,
+                None,
+                None,
+                Some(reason),
+                None,
+                trace.as_mut(),
+            )
+            .await;
+        }
+    }
 
     if let Some(t) = trace.as_mut() {
         t.set_debuginfo_enabled(classified.debuginfo_enabled);
@@ -1838,6 +1913,7 @@ async fn run_wrap_traced(
 
     let host_build_recipe: Option<BuildRecipe> = if target_triple == toolchain.host_triple
         && !is_test_crate
+        && !is_clippy
         && (!toolchain.host_triple.contains("linux")
             || std::env::var_os("SHARDC_ENABLE_SHADOW_RECIPES").is_some())
     {
@@ -1963,6 +2039,37 @@ async fn run_wrap_traced(
     } else {
         None
     };
+    if is_clippy
+        && let Some(caps) = daemon_caps.as_ref()
+        && !caps.has_clippy_worker
+        && !caps.has_auto_install_worker
+    {
+        tracing::debug!("cluster has no clippy-capable or auto-install worker; falling back locally");
+        if let Some(t) = trace.as_mut() {
+            t.set_fallback("no_clippy_worker");
+        }
+        return run_shardable_or_local_fallback(
+            shardable_fallback,
+            fallback_dag_ctx,
+            daemon,
+            config,
+            rustc_path,
+            args,
+            cwd,
+            client_env,
+            inherit_os_env,
+            stream_stdio,
+            &dag_store,
+            manifest_dir,
+            out_dir_env,
+            None,
+            None,
+            Some("no_clippy_worker"),
+            host_build_recipe.as_ref(),
+            trace.as_mut(),
+        )
+        .await;
+    }
     let client_glibc = match daemon_glibc {
         Some(g) => g,
         None => detect_glibc_version(),
@@ -2163,6 +2270,7 @@ async fn run_wrap_traced(
                 is_remote_link
                     && crate::worker::toolchain::is_darwin_target(&target_triple)
                     && classified.debuginfo_enabled,
+                is_clippy,
             )
             .await
     {
@@ -2567,8 +2675,65 @@ async fn run_wrap_traced(
     } else {
         None
     };
+    let (canonical_clippy_conf_dir, clippy_conf_root, clippy_conf_external) = if is_clippy {
+        match discover_clippy_config(
+            manifest_dir,
+            cwd,
+            client_env,
+            config.client.max_source_bytes,
+        ) {
+            Ok(ClippyConfigSource::None) => (None, None, None),
+            Ok(ClippyConfigSource::EmptyOverride) => {
+                (Some("/__shardc__/clippy_conf"), None, None)
+            }
+            Ok(ClippyConfigSource::InSrcDir) => (Some("/__shardc__/src"), None, None),
+            Ok(ClippyConfigSource::External {
+                host_dir,
+                canonical_path,
+                digest,
+                bytes,
+                source_path,
+            }) => (
+                Some("/__shardc__/clippy_conf"),
+                Some(host_dir),
+                Some((canonical_path, digest, bytes, source_path)),
+            ),
+            Err(err) => {
+                tracing::debug!(error = %err, "clippy config discovery failed; falling back locally");
+                if let Some(t) = trace.as_mut() {
+                    t.set_fallback("clippy_conf_error");
+                }
+                return run_shardable_or_local_fallback(
+                    shardable_fallback,
+                    fallback_dag_ctx,
+                    daemon,
+                    config,
+                    rustc_path,
+                    args,
+                    cwd,
+                    client_env,
+                    inherit_os_env,
+                    stream_stdio,
+                    &dag_store,
+                    manifest_dir,
+                    out_dir_env,
+                    None,
+                    None,
+                    Some("clippy_conf_error"),
+                    host_build_recipe.as_ref(),
+                    trace.as_mut(),
+                )
+                .await;
+            }
+        }
+    } else {
+        (None, None, None)
+    };
+    let clippy_env_options = is_clippy.then_some(ClippyEnvOptions {
+        canonical_clippy_conf_dir,
+    });
     let initial_canon_mdir = canonical_manifest_dir_for_ws_rel(initial_ws_rel.as_deref());
-    let env_result = collect_normalized_env_with_options(
+    let env_result = collect_normalized_env_with_clippy_options(
         client_env,
         manifest_dir,
         out_dir_env,
@@ -2581,6 +2746,7 @@ async fn run_wrap_traced(
             preserve_manifest_env_paths,
             canonical_manifest_dir: initial_canon_mdir.as_deref(),
         },
+        clippy_env_options,
     );
     for k in &env_result.blocked_secret_keys {
         tracing::warn!(
@@ -2725,6 +2891,25 @@ async fn run_wrap_traced(
                 fallback_reason = Some(reason);
                 break;
             };
+            if let Some((canonical_path, digest, bytes, source_path)) =
+                clippy_conf_external.as_ref()
+            {
+                collected.input_manifest.push(InputFile {
+                    canonical_path: canonical_path.clone(),
+                    digest: digest.clone(),
+                    kind: InputKind::Regular as i32,
+                    is_executable: false,
+                    symlink_target: String::new(),
+                });
+                collected
+                    .input_manifest
+                    .sort_by(|a, b| a.canonical_path.cmp(&b.canonical_path));
+                collected
+                    .blob_paths
+                    .insert(digest.clone(), source_path.clone());
+                collected.source_bytes =
+                    collected.source_bytes.saturating_add(bytes.len() as u64);
+            }
             if let Some(t) = trace.as_mut() {
                 t.set_input_files(collected.input_manifest.len() as u32);
             }
@@ -2776,7 +2961,7 @@ async fn run_wrap_traced(
             );
             if ws_rel != current_env_ws_rel {
                 let canon_mdir = canonical_manifest_dir_for_ws_rel(ws_rel.as_deref());
-                let updated = collect_normalized_env_with_options(
+                let updated = collect_normalized_env_with_clippy_options(
                     client_env,
                     manifest_dir,
                     out_dir_env,
@@ -2789,6 +2974,7 @@ async fn run_wrap_traced(
                         preserve_manifest_env_paths,
                         canonical_manifest_dir: canon_mdir.as_deref(),
                     },
+                    clippy_env_options,
                 );
                 normalized_env = updated.env_vars;
                 uses_canonical_path_env_macro = updated.uses_canonical_path_env_macro;
@@ -2832,7 +3018,7 @@ async fn run_wrap_traced(
                 local_speed_score: 0.0,
                 inline_inputs: Vec::new(),
                 estimated_duration_ms: 0,
-                allow_cgu_sharding,
+                allow_cgu_sharding: if is_clippy { false } else { allow_cgu_sharding },
                 crates_io_hints,
                 omit_output_blobs,
                 session_id: String::new(),
@@ -2842,7 +3028,17 @@ async fn run_wrap_traced(
                 max_worker_glibc,
                 source_bytes: collected.source_bytes,
                 is_workspace_crate,
-                parallel_frontend_threads: config.client.parallel_frontend_threads,
+                parallel_frontend_threads: if is_clippy {
+                    0
+                } else {
+                    config.client.parallel_frontend_threads
+                },
+                driver_kind: if is_clippy {
+                    DriverKind::Clippy as i32
+                } else {
+                    DriverKind::Rustc as i32
+                },
+                rustdoc_merge_mode: crate::proto::RustdocMergeMode::RustdocMergeDefault as i32,
             };
 
             let mut mapping = PathMapping {
@@ -2853,6 +3049,8 @@ async fn run_wrap_traced(
                 native_dirs: native_dirs.clone(),
                 canonical_manifest_dir: canonical_manifest_dir_for_ws_rel(ws_rel.as_deref()),
                 canonical_ws_root: ws_rel.as_ref().map(|_| lexical_normalize(cwd)),
+                clippy_conf_root: clippy_conf_root.clone(),
+                synthetic_clippy_conf_dir: canonical_clippy_conf_dir.map(str::to_string),
             };
 
             const MAX_REACTIVE_ENV_RETRIES: u8 = 2;
@@ -3424,7 +3622,7 @@ async fn run_wrap_traced(
                             manifest_retry_done = true;
                             ws_rel = None;
                             current_env_ws_rel = None;
-                            let updated = collect_normalized_env_with_options(
+                            let updated = collect_normalized_env_with_clippy_options(
                                 client_env,
                                 manifest_dir,
                                 out_dir_env,
@@ -3437,6 +3635,7 @@ async fn run_wrap_traced(
                                     preserve_manifest_env_paths: true,
                                     canonical_manifest_dir: None,
                                 },
+                                clippy_env_options,
                             );
                             normalized_env = updated.env_vars;
                             uses_canonical_path_env_macro = updated.uses_canonical_path_env_macro;
@@ -3495,7 +3694,7 @@ async fn run_wrap_traced(
                             manifest_retry_done = true;
                             ws_rel = None;
                             current_env_ws_rel = None;
-                            let updated = collect_normalized_env_with_options(
+                            let updated = collect_normalized_env_with_clippy_options(
                                 client_env,
                                 manifest_dir,
                                 out_dir_env,
@@ -3508,6 +3707,7 @@ async fn run_wrap_traced(
                                     preserve_manifest_env_paths: true,
                                     canonical_manifest_dir: None,
                                 },
+                                clippy_env_options,
                             );
                             normalized_env = updated.env_vars;
                             uses_canonical_path_env_macro = updated.uses_canonical_path_env_macro;
@@ -3588,7 +3788,7 @@ async fn run_wrap_traced(
                                 learned_keys.extend(learnable);
                                 let canon_mdir =
                                     canonical_manifest_dir_for_ws_rel(ws_rel.as_deref());
-                                let updated = collect_normalized_env_with_options(
+                                let updated = collect_normalized_env_with_clippy_options(
                                     client_env,
                                     manifest_dir,
                                     out_dir_env,
@@ -3601,6 +3801,7 @@ async fn run_wrap_traced(
                                         preserve_manifest_env_paths,
                                         canonical_manifest_dir: canon_mdir.as_deref(),
                                     },
+                                    clippy_env_options,
                                 );
                                 if updated.env_vars != req.normalized_env {
                                     normalized_env = updated.env_vars;
@@ -3694,7 +3895,7 @@ async fn run_wrap_traced(
                         eprintln!("shardc: {notice}");
                     }
                     disable_shardable_fallback = no_shard || preserve_manifest_env_paths;
-                    if (preserve_manifest_env_paths || ws_rel.is_some())
+                    if (preserve_manifest_env_paths || ws_rel.is_some() || is_clippy)
                         && reason
                             .as_deref()
                             .is_some_and(|r| r.to_ascii_lowercase().contains("no eligible"))
@@ -3791,6 +3992,20 @@ async fn run_wrap_traced(
         )
         .await;
     };
+    if let Some((canonical_path, digest, bytes, _source_path)) = clippy_conf_external {
+        collected.input_manifest.push(InputFile {
+            canonical_path,
+            digest: digest.clone(),
+            kind: InputKind::Regular as i32,
+            is_executable: false,
+            symlink_target: String::new(),
+        });
+        collected
+            .input_manifest
+            .sort_by(|a, b| a.canonical_path.cmp(&b.canonical_path));
+        collected.source_bytes = collected.source_bytes.saturating_add(bytes.len() as u64);
+        collected.blob_bytes.insert(digest, bytes);
+    }
     if let Some(t) = trace.as_mut() {
         t.set_input_files(collected.input_manifest.len() as u32);
     }
@@ -3832,7 +4047,7 @@ async fn run_wrap_traced(
         local_speed_score: 0.0,
         inline_inputs: Vec::new(),
         estimated_duration_ms: 0,
-        allow_cgu_sharding,
+        allow_cgu_sharding: if is_clippy { false } else { allow_cgu_sharding },
         crates_io_hints: Vec::new(),
         omit_output_blobs,
         session_id: String::new(),
@@ -3842,7 +4057,17 @@ async fn run_wrap_traced(
         max_worker_glibc,
         source_bytes: collected.source_bytes,
         is_workspace_crate,
-        parallel_frontend_threads: config.client.parallel_frontend_threads,
+        parallel_frontend_threads: if is_clippy {
+            0
+        } else {
+            config.client.parallel_frontend_threads
+        },
+        driver_kind: if is_clippy {
+            DriverKind::Clippy as i32
+        } else {
+            DriverKind::Rustc as i32
+        },
+        rustdoc_merge_mode: crate::proto::RustdocMergeMode::RustdocMergeDefault as i32,
     };
 
     let mut mapping = PathMapping {
@@ -3853,6 +4078,8 @@ async fn run_wrap_traced(
         native_dirs,
         canonical_manifest_dir: None,
         canonical_ws_root: None,
+        clippy_conf_root,
+        synthetic_clippy_conf_dir: canonical_clippy_conf_dir.map(str::to_string),
     };
 
     let direct_manifest_env_ctx = DirectManifestEnvCtx {
@@ -3870,6 +4097,7 @@ async fn run_wrap_traced(
         is_workspace_crate,
         has_user_src_remap: classified.has_user_src_remap,
         force_darwin_packed_split_debuginfo,
+        clippy_env_options,
     };
 
     match try_remote_execute(
@@ -6697,6 +6925,8 @@ async fn try_client_assembler_sharding(
             source_bytes: collected.source_bytes,
             is_workspace_crate: detect_is_workspace_crate(manifest_dir, client_env),
             parallel_frontend_threads: config.client.parallel_frontend_threads,
+            driver_kind: crate::proto::DriverKind::Rustc as i32,
+            rustdoc_merge_mode: crate::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         };
 
         let mapping = PathMapping {
@@ -6707,6 +6937,8 @@ async fn try_client_assembler_sharding(
             native_dirs: Vec::new(),
             canonical_manifest_dir: None,
             canonical_ws_root: None,
+            clippy_conf_root: None,
+            synthetic_clippy_conf_dir: None,
         };
 
         let mut shards_stream = match dc
@@ -7542,17 +7774,25 @@ async fn verify_driver_and_probe(
     client_env: &HashMap<String, String>,
     inherit_os_env: bool,
 ) -> Option<ProbedToolchain> {
-    if rustc_path.file_name().and_then(|n| n.to_str()) != Some("rustc") {
+    let driver_basename = rustc_path.file_name().and_then(|n| n.to_str())?;
+    let is_clippy = driver_basename == "clippy-driver";
+    if driver_basename != "rustc" && !is_clippy {
         return None;
     }
 
     let driver_path = resolve_driver_path(rustc_path, cwd, client_env, inherit_os_env)?;
     let canonical_path = fs::canonicalize(&driver_path).ok()?;
     let canonical_name = canonical_path.file_name().and_then(|n| n.to_str())?;
-    if canonical_name != "rustc"
-        && !canonical_name.starts_with("rustc-")
-        && !canonical_name.starts_with("rustup")
-    {
+    let canonical_ok = if is_clippy {
+        canonical_name == "clippy-driver"
+            || canonical_name.starts_with("clippy-driver-")
+            || canonical_name.starts_with("rustup")
+    } else {
+        canonical_name == "rustc"
+            || canonical_name.starts_with("rustc-")
+            || canonical_name.starts_with("rustup")
+    };
+    if !canonical_ok {
         return None;
     }
 
@@ -7563,14 +7803,20 @@ async fn verify_driver_and_probe(
         v_cmd.env_clear().envs(client_env);
     }
     v_cmd.env_remove("SHARDC_AUTH_TOKEN");
+    v_cmd.env_remove("CLIPPY_ARGS");
     let v_out = v_cmd.output().await.ok()?;
     if !v_out.status.success() {
         return None;
     }
     let v_str = String::from_utf8_lossy(&v_out.stdout);
-    if !v_str.starts_with("rustc ") {
-        return None;
-    }
+    let clippy_short_hash = if is_clippy {
+        Some(crate::client::cache::parse_clippy_short_commit_from_v(&v_str)?.to_string())
+    } else {
+        if !v_str.starts_with("rustc ") {
+            return None;
+        }
+        None
+    };
 
     let mut vv_cmd = tokio::process::Command::new(&driver_path);
     vv_cmd.arg("-vV").current_dir(cwd).stdin(Stdio::null());
@@ -7578,6 +7824,7 @@ async fn verify_driver_and_probe(
         vv_cmd.env_clear().envs(client_env);
     }
     vv_cmd.env_remove("SHARDC_AUTH_TOKEN");
+    vv_cmd.env_remove("CLIPPY_ARGS");
     let vv_out = vv_cmd.output().await.ok()?;
     if !vv_out.status.success() {
         return None;
@@ -7585,6 +7832,11 @@ async fn verify_driver_and_probe(
     let vv_str = String::from_utf8_lossy(&vv_out.stdout);
     let (release, commit_hash, commit_date, host_triple, llvm_version) =
         parse_rustc_vv(&vv_str)?;
+    if let Some(short_hash) = clippy_short_hash.as_deref()
+        && !commit_hash.starts_with(short_hash)
+    {
+        return None;
+    }
 
     Some(ProbedToolchain {
         release,
@@ -7684,6 +7936,7 @@ struct DirectManifestEnvCtx<'a> {
     is_workspace_crate: bool,
     has_user_src_remap: bool,
     force_darwin_packed_split_debuginfo: bool,
+    clippy_env_options: Option<ClippyEnvOptions<'a>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7713,7 +7966,7 @@ fn apply_direct_layout_and_env(
         )
     };
     let canon_mdir = canonical_manifest_dir_for_ws_rel(ws_rel.as_deref());
-    req.normalized_env = collect_normalized_env_with_options(
+    req.normalized_env = collect_normalized_env_with_clippy_options(
         client_env,
         manifest_dir,
         manifest_env_ctx.out_dir_env,
@@ -7726,6 +7979,7 @@ fn apply_direct_layout_and_env(
             preserve_manifest_env_paths,
             canonical_manifest_dir: canon_mdir.as_deref(),
         },
+        manifest_env_ctx.clippy_env_options,
     )
     .env_vars;
     let remap_args = portable_canonical_remap_args(
@@ -9471,6 +9725,8 @@ mod tests {
             native_dirs: Vec::new(),
             canonical_manifest_dir: None,
             canonical_ws_root: None,
+            clippy_conf_root: None,
+            synthetic_clippy_conf_dir: None,
         };
 
         let stderr_in = b"error: mismatch\n --> /__shardc__/src/lib.rs:2:5\n  note: /__shardc__/src2/other.rs /__shardc__/emit/libfoo.rlib\n";
@@ -9941,6 +10197,8 @@ mod tests {
             native_dirs: Vec::new(),
             canonical_manifest_dir: None,
             canonical_ws_root: None,
+            clippy_conf_root: None,
+            synthetic_clippy_conf_dir: None,
         };
         let dag_store = DagStore::new(cfg.client_dag_dir());
         let fin_res = finalize_remote_success(
@@ -10028,6 +10286,7 @@ mod tests {
             action_cache_misses: 0,
             supports_crates_io_fetch: false,
             advertised_burst_cores: 0,
+            supports_auto_install: false,
         };
         let empty_text = format_cluster_status("http://127.0.0.1:9876", &empty_status);
         assert!(empty_text.contains("Coordinator: http://127.0.0.1:9876\n"));
@@ -10059,6 +10318,7 @@ mod tests {
                         parallel_frontend_supported: false,
                         cranelift_supported: false,
                         supports_darwin_lld_linking: false,
+                        clippy_supported: false,
                     }],
                     glibc_version: Some(GlibcVersion {
                         major: 2,
@@ -10105,6 +10365,7 @@ mod tests {
             action_cache_misses: 1,
             supports_crates_io_fetch: false,
             advertised_burst_cores: 0,
+            supports_auto_install: false,
         };
         let text = format_cluster_status("http://10.0.0.1:9876", &populated_status);
         assert!(text.contains("Coordinator: http://10.0.0.1:9876\n"));
@@ -10147,6 +10408,7 @@ mod tests {
             action_cache_misses: 0,
             supports_crates_io_fetch: false,
             advertised_burst_cores: 0,
+            supports_auto_install: false,
         };
         let rtt_text = format_cluster_status("http://10.0.0.1:9876", &rtt_status);
         assert!(rtt_text.contains("w-wan: 0/16 jobs, 16 cores, speed=3.62, rtt=191.0ms, glibc=n/a"));
@@ -10464,6 +10726,7 @@ mod tests {
                         parallel_frontend_supported: false,
                         cranelift_supported: false,
                         supports_darwin_lld_linking: false,
+                        clippy_supported: false,
                     }],
                     glibc_version: None,
                     speed_score: 2.0,
@@ -10497,6 +10760,7 @@ mod tests {
                         parallel_frontend_supported: false,
                         cranelift_supported: false,
                         supports_darwin_lld_linking: false,
+                        clippy_supported: false,
                     }],
                     glibc_version: None,
                     speed_score: 1.5,
@@ -10521,6 +10785,7 @@ mod tests {
             action_cache_misses: 0,
             supports_crates_io_fetch: false,
             advertised_burst_cores: 0,
+            supports_auto_install: false,
         };
         let rendered = format_cluster_status("http://127.0.0.1:9876", &status);
         assert!(rendered.contains("1.90.0 (x86_64-unknown-linux-gnu [+aarch64-apple-darwin])"));
@@ -10553,6 +10818,7 @@ mod tests {
                         parallel_frontend_supported: false,
                         cranelift_supported: false,
                         supports_darwin_lld_linking: false,
+                        clippy_supported: false,
                     }],
                     glibc_version: None,
                     speed_score: 2.0,
@@ -10589,6 +10855,7 @@ mod tests {
                         parallel_frontend_supported: false,
                         cranelift_supported: false,
                         supports_darwin_lld_linking: false,
+                        clippy_supported: false,
                     }],
                     glibc_version: None,
                     speed_score: 3.0,
@@ -10622,6 +10889,7 @@ mod tests {
                         parallel_frontend_supported: false,
                         cranelift_supported: false,
                         supports_darwin_lld_linking: false,
+                        clippy_supported: false,
                     }],
                     glibc_version: None,
                     speed_score: 1.0,
@@ -10655,6 +10923,7 @@ mod tests {
                         parallel_frontend_supported: false,
                         cranelift_supported: false,
                         supports_darwin_lld_linking: false,
+                        clippy_supported: false,
                     }],
                     glibc_version: None,
                     speed_score: 1.0,
@@ -10679,6 +10948,7 @@ mod tests {
             action_cache_misses: 0,
             supports_crates_io_fetch: false,
             advertised_burst_cores: 0,
+            supports_auto_install: false,
         };
 
         let rendered = format_cluster_status("http://127.0.0.1:9876", &status);
@@ -10717,6 +10987,7 @@ mod tests {
                         parallel_frontend_supported: false,
                         cranelift_supported: false,
                         supports_darwin_lld_linking: false,
+                        clippy_supported: false,
                     }],
                     glibc_version: None,
                     speed_score: 2.0,
@@ -10753,6 +11024,7 @@ mod tests {
                         parallel_frontend_supported: false,
                         cranelift_supported: true,
                         supports_darwin_lld_linking: false,
+                        clippy_supported: false,
                     }],
                     glibc_version: None,
                     speed_score: 3.0,
@@ -10945,6 +11217,7 @@ mod tests {
                     action_cache_misses: 0,
                     supports_crates_io_fetch: false,
                     advertised_burst_cores: 0,
+                    supports_auto_install: false,
                 }))
             }
 
@@ -11414,6 +11687,8 @@ mod tests {
             native_dirs: Vec::new(),
             canonical_manifest_dir: None,
             canonical_ws_root: None,
+            clippy_conf_root: None,
+            synthetic_clippy_conf_dir: None,
         };
         let direct_deps = vec![DepEntry {
             filename: "libupstream.rlib".to_string(),
@@ -11741,6 +12016,8 @@ mod tests {
             native_dirs: Vec::new(),
             canonical_manifest_dir: None,
             canonical_ws_root: None,
+            clippy_conf_root: None,
+            synthetic_clippy_conf_dir: None,
         };
         let direct_deps = vec![DepEntry {
             filename: "libsyn.rlib".to_string(),
@@ -11874,6 +12151,8 @@ mod tests {
             native_dirs: Vec::new(),
             canonical_manifest_dir: None,
             canonical_ws_root: None,
+            clippy_conf_root: None,
+            synthetic_clippy_conf_dir: None,
         };
 
         let empty_staged = HashMap::new();
@@ -11925,6 +12204,8 @@ mod tests {
             min_native_linking_glibc: Some((2, 35)),
             has_manifest_dir_mount_worker: false,
             has_workspace_layout_worker: false,
+            has_clippy_worker: false,
+            has_auto_install_worker: false,
         };
         let newer_worker_caps = ClusterCapabilities {
             min_native_linking_glibc: Some((2, 39)),
@@ -12830,6 +13111,8 @@ mod tests {
             native_dirs: Vec::new(),
             canonical_manifest_dir: None,
             canonical_ws_root: None,
+            clippy_conf_root: None,
+            synthetic_clippy_conf_dir: None,
         };
         let mut client_env = HashMap::new();
         client_env.insert("FOO".to_string(), "bar".to_string());
@@ -13019,6 +13302,8 @@ mod tests {
             native_dirs: Vec::new(),
             canonical_manifest_dir: None,
             canonical_ws_root: None,
+            clippy_conf_root: None,
+            synthetic_clippy_conf_dir: None,
         };
 
         let mut client_env = HashMap::new();
@@ -13353,6 +13638,8 @@ mod tests {
             native_dirs: Vec::new(),
             canonical_manifest_dir: None,
             canonical_ws_root: None,
+            clippy_conf_root: None,
+            synthetic_clippy_conf_dir: None,
         };
 
         let real_path = src_root.to_string_lossy().into_owned();
@@ -13492,6 +13779,8 @@ mod tests {
             native_dirs: Vec::new(),
             canonical_manifest_dir: None,
             canonical_ws_root: None,
+            clippy_conf_root: None,
+            synthetic_clippy_conf_dir: None,
         };
 
         let mut client_env = HashMap::new();
@@ -14511,6 +14800,8 @@ mod tests {
             native_dirs: Vec::new(),
             canonical_manifest_dir: None,
             canonical_ws_root: None,
+            clippy_conf_root: None,
+            synthetic_clippy_conf_dir: None,
         };
         let cfg = Config {
             data_dir: Some(tmp.path().join("data")),
@@ -15404,6 +15695,55 @@ mod tests {
     }
 
     #[test]
+    fn build_crate_span_wire_marks_clippy_offload_category_and_kind() {
+        let cwd = Path::new("/ws");
+        let env = HashMap::new();
+        let ok_out = WrapOutput {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        };
+        let warn_err_out = WrapOutput {
+            exit_code: 101,
+            stdout: Vec::new(),
+            stderr: b"error: Clippy lint triggered with -D warnings\n".to_vec(),
+        };
+
+        let mut clippy_ok = TraceSession::start(
+            None,
+            &[
+                "--crate-name".to_string(),
+                "my_crate".to_string(),
+                "--crate-type".to_string(),
+                "lib".to_string(),
+            ],
+        );
+        clippy_ok.set_is_clippy(true);
+        clippy_ok.set_outcome("remote_hit", None);
+        let ok_span = build_crate_span_wire(&clippy_ok, &ok_out, cwd, &env);
+        assert_eq!(ok_span.kind, CrateKindProto::CrateKindClippy as i32);
+        assert_eq!(ok_span.offload_category, "remote_clippy");
+
+        // Even when Clippy exits non-zero (e.g. -D warnings), offload_category stays ""
+        // consistently with rustc compile errors while kind remains CRATE_KIND_CLIPPY.
+        let err_span = build_crate_span_wire(&clippy_ok, &warn_err_out, cwd, &env);
+        assert_eq!(err_span.kind, CrateKindProto::CrateKindClippy as i32);
+        assert_eq!(err_span.outcome, CrateOutcomeProto::CrateOutcomeCompileError as i32);
+        assert_eq!(err_span.offload_category, "");
+
+        let mut clippy_fb = TraceSession::start(
+            None,
+            &["--crate-name".to_string(), "my_crate".to_string()],
+        );
+        clippy_fb.set_is_clippy(true);
+        clippy_fb.set_fallback("no_clippy_worker");
+        let fb_span = build_crate_span_wire(&clippy_fb, &ok_out, cwd, &env);
+        assert_eq!(fb_span.kind, CrateKindProto::CrateKindClippy as i32);
+        assert_eq!(fb_span.offload_category, "local_fallback");
+        assert_eq!(fb_span.fallback_reason, "no_clippy_worker");
+    }
+
+    #[test]
     fn stderr_indicates_crate_svh_mismatch_matches_e0460_e0463_and_e0786() {
         assert!(stderr_indicates_crate_svh_mismatch(
             b"error[E0460]: found possibly newer version of crate `foo` which `bar` depends on"
@@ -15444,6 +15784,8 @@ mod tests {
             native_dirs: Vec::new(),
             canonical_manifest_dir: None,
             canonical_ws_root: None,
+            clippy_conf_root: None,
+            synthetic_clippy_conf_dir: None,
         };
         let client_env = HashMap::new();
 
@@ -15679,6 +16021,8 @@ mod tests {
             native_dirs: Vec::new(),
             canonical_manifest_dir: None,
             canonical_ws_root: None,
+            clippy_conf_root: None,
+            synthetic_clippy_conf_dir: None,
         };
         let pipelined_emitted = EmittedPipelinedMetadata {
             rel_path: PathBuf::from("liba.rmeta"),

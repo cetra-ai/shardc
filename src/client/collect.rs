@@ -5,6 +5,7 @@ use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
+use anyhow::Context;
 use sha2::Digest;
 use walkdir::{DirEntry, WalkDir};
 
@@ -184,6 +185,160 @@ pub fn workspace_excluded_member_dirs(manifest_dir: &Path) -> Vec<PathBuf> {
     result.sort();
     result.dedup();
     result
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClippyConfigSource {
+    /// No `clippy.toml` or `.clippy.toml` found anywhere in search order (and `CLIPPY_CONF_DIR` unset).
+    None,
+    /// Explicit non-empty `CLIPPY_CONF_DIR` is set, but contains neither `clippy.toml` nor `.clippy.toml`.
+    /// Must still inject `CLIPPY_CONF_DIR=/__shardc__/clippy_conf` (unmounted) so Clippy does not
+    /// walk `CARGO_MANIFEST_DIR` and load `/__shardc__/src/clippy.toml`.
+    EmptyOverride,
+    /// Config file is a regular (non-symlink) file directly inside `CARGO_MANIFEST_DIR`.
+    InSrcDir,
+    /// Config file is outside `CARGO_MANIFEST_DIR` (ancestor dir, explicit `CLIPPY_CONF_DIR`,
+    /// or any symlink — staged as a regular file into `clippy_conf/<filename>`).
+    External {
+        host_dir: PathBuf,
+        canonical_path: String, // "clippy_conf/clippy.toml" or "clippy_conf/.clippy.toml"
+        digest: String,
+        bytes: Vec<u8>,
+        source_path: PathBuf, // canonicalized regular file path
+    },
+}
+
+fn find_clippy_toml_in_dir(dir: &Path) -> anyhow::Result<Option<(PathBuf, &'static str)>> {
+    let clippy_toml = dir.join("clippy.toml");
+    let dot_clippy_toml = dir.join(".clippy.toml");
+    let has_plain = fs::symlink_metadata(&clippy_toml).is_ok();
+    let has_dot = fs::symlink_metadata(&dot_clippy_toml).is_ok();
+    if has_plain && has_dot {
+        anyhow::bail!(
+            "both `clippy.toml` and `.clippy.toml` exist in {}",
+            dir.display()
+        );
+    }
+    if has_plain {
+        Ok(Some((clippy_toml, "clippy.toml")))
+    } else if has_dot {
+        Ok(Some((dot_clippy_toml, ".clippy.toml")))
+    } else {
+        Ok(None)
+    }
+}
+
+pub fn discover_clippy_config(
+    manifest_dir: Option<&Path>,
+    cwd: &Path,
+    client_env: &HashMap<String, String>,
+    max_file_bytes: u64,
+) -> anyhow::Result<ClippyConfigSource> {
+    let found = if let Some(raw_dir) = client_env.get("CLIPPY_CONF_DIR").filter(|s| !s.is_empty()) {
+        let dir = lexical_normalize(&cwd.join(raw_dir));
+        match find_clippy_toml_in_dir(&dir)? {
+            Some(hit) => Some(hit),
+            None => return Ok(ClippyConfigSource::EmptyOverride),
+        }
+    } else if let Some(mdir) = manifest_dir {
+        let mdir_norm = lexical_normalize(&cwd.join(mdir));
+        let mut hit = None;
+        for anc in mdir_norm.ancestors() {
+            if let Some(found_in_anc) = find_clippy_toml_in_dir(anc)? {
+                hit = Some(found_in_anc);
+                break;
+            }
+        }
+        hit
+    } else {
+        None
+    };
+
+    let Some((candidate, basename)) = found else {
+        return Ok(ClippyConfigSource::None);
+    };
+
+    let lmeta = fs::symlink_metadata(&candidate)
+        .with_context(|| format!("failed to stat clippy config {}", candidate.display()))?;
+    let canonical_candidate = fs::canonicalize(&candidate).with_context(|| {
+        format!(
+            "failed to canonicalize clippy config {}",
+            candidate.display()
+        )
+    })?;
+    let meta = fs::metadata(&canonical_candidate).with_context(|| {
+        format!(
+            "failed to stat canonical clippy config {}",
+            canonical_candidate.display()
+        )
+    })?;
+    if !meta.is_file() {
+        anyhow::bail!(
+            "clippy config {} is not a regular file",
+            canonical_candidate.display()
+        );
+    }
+    if meta.len() > max_file_bytes {
+        anyhow::bail!(
+            "clippy config {} exceeds max size ({} > {})",
+            canonical_candidate.display(),
+            meta.len(),
+            max_file_bytes
+        );
+    }
+
+    let in_src_dir = if let Some(mdir) = manifest_dir {
+        let mdir_norm = lexical_normalize(&cwd.join(mdir));
+        if !lmeta.file_type().is_symlink()
+            && candidate.parent() == Some(mdir_norm.as_path())
+            && let Ok(canonical_mdir) = fs::canonicalize(&mdir_norm)
+            && canonical_candidate.starts_with(&canonical_mdir)
+        {
+            let excluded_canonical_dirs: Vec<PathBuf> = workspace_excluded_member_dirs(&mdir_norm)
+                .into_iter()
+                .filter_map(|p| fs::canonicalize(p).ok())
+                .collect();
+            !excluded_canonical_dirs
+                .iter()
+                .any(|ex| canonical_candidate.starts_with(ex))
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    if in_src_dir {
+        return Ok(ClippyConfigSource::InSrcDir);
+    }
+
+    let bytes = fs::read(&canonical_candidate).with_context(|| {
+        format!(
+            "failed to read clippy config {}",
+            canonical_candidate.display()
+        )
+    })?;
+    if bytes.len() as u64 > max_file_bytes {
+        anyhow::bail!(
+            "clippy config {} exceeds max size ({} > {})",
+            canonical_candidate.display(),
+            bytes.len(),
+            max_file_bytes
+        );
+    }
+    let digest = blake3::hash(&bytes).to_hex().to_string();
+    let host_dir = candidate
+        .parent()
+        .unwrap_or_else(|| Path::new("/"))
+        .to_path_buf();
+
+    Ok(ClippyConfigSource::External {
+        host_dir,
+        canonical_path: format!("clippy_conf/{basename}"),
+        digest,
+        bytes,
+        source_path: canonical_candidate,
+    })
 }
 
 fn collect_symlink_entry(
@@ -3329,5 +3484,112 @@ exclude = ["crates"]
                 &env_symlink_home
             ));
         }
+    }
+
+    #[test]
+    fn discover_clippy_config_handles_in_crate_ancestor_env_and_escaping_symlink() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let sub = ws.join("crates/sub");
+        let empty_dir = tmp.path().join("empty_conf");
+        let override_dir = tmp.path().join("override_conf");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(&empty_dir).unwrap();
+        fs::create_dir_all(&override_dir).unwrap();
+
+        let empty_env = HashMap::new();
+
+        // 1. None when no clippy.toml exists anywhere in ancestor chain.
+        assert_eq!(
+            discover_clippy_config(Some(&sub), &ws, &empty_env, 1024 * 1024).unwrap(),
+            ClippyConfigSource::None
+        );
+
+        // 2. Empty CLIPPY_CONF_DIR -> EmptyOverride (does not walk ancestors even when root has clippy.toml).
+        let ws_clippy = ws.join("clippy.toml");
+        fs::write(&ws_clippy, b"too-many-arguments-threshold = 1\n").unwrap();
+        let mut env_empty_override = HashMap::new();
+        env_empty_override.insert(
+            "CLIPPY_CONF_DIR".to_string(),
+            empty_dir.to_string_lossy().into_owned(),
+        );
+        assert_eq!(
+            discover_clippy_config(Some(&sub), &ws, &env_empty_override, 1024 * 1024).unwrap(),
+            ClippyConfigSource::EmptyOverride
+        );
+
+        // 3. Workspace-root ancestor -> External("clippy_conf/clippy.toml"), also with relative manifest_dir.
+        match discover_clippy_config(Some(Path::new("crates/sub")), &ws, &empty_env, 1024 * 1024)
+            .unwrap()
+        {
+            ClippyConfigSource::External {
+                host_dir,
+                canonical_path,
+                bytes,
+                digest,
+                source_path,
+            } => {
+                assert_eq!(host_dir, ws);
+                assert_eq!(canonical_path, "clippy_conf/clippy.toml");
+                assert_eq!(bytes, b"too-many-arguments-threshold = 1\n");
+                assert_eq!(digest, blake3::hash(&bytes).to_hex().to_string());
+                assert_eq!(source_path, fs::canonicalize(&ws_clippy).unwrap());
+            }
+            other => panic!("expected External for ancestor clippy.toml, got {other:?}"),
+        }
+
+        // 4. Explicit CLIPPY_CONF_DIR overrides ancestor without walking up.
+        let override_dot = override_dir.join(".clippy.toml");
+        fs::write(&override_dot, b"cognitive-complexity-threshold = 5\n").unwrap();
+        let mut env_override = HashMap::new();
+        env_override.insert(
+            "CLIPPY_CONF_DIR".to_string(),
+            override_dir.to_string_lossy().into_owned(),
+        );
+        match discover_clippy_config(Some(&sub), &ws, &env_override, 1024 * 1024).unwrap() {
+            ClippyConfigSource::External {
+                host_dir,
+                canonical_path,
+                bytes,
+                ..
+            } => {
+                assert_eq!(host_dir, override_dir);
+                assert_eq!(canonical_path, "clippy_conf/.clippy.toml");
+                assert_eq!(bytes, b"cognitive-complexity-threshold = 5\n");
+            }
+            other => panic!("expected External for CLIPPY_CONF_DIR override, got {other:?}"),
+        }
+
+        // 5. Symlink inside crate -> External (even when pointing inside/outside crate).
+        #[cfg(unix)]
+        {
+            let shared = tmp.path().join("shared_clippy.toml");
+            fs::write(&shared, b"disallowed-names = [\"foo\"]\n").unwrap();
+            let sub_link = sub.join("clippy.toml");
+            std::os::unix::fs::symlink(&shared, &sub_link).unwrap();
+            match discover_clippy_config(Some(&sub), &ws, &empty_env, 1024 * 1024).unwrap() {
+                ClippyConfigSource::External {
+                    host_dir,
+                    canonical_path,
+                    bytes,
+                    source_path,
+                    ..
+                } => {
+                    assert_eq!(host_dir, sub);
+                    assert_eq!(canonical_path, "clippy_conf/clippy.toml");
+                    assert_eq!(bytes, b"disallowed-names = [\"foo\"]\n");
+                    assert_eq!(source_path, fs::canonicalize(&shared).unwrap());
+                }
+                other => panic!("expected External for symlinked clippy.toml, got {other:?}"),
+            }
+            fs::remove_file(&sub_link).unwrap();
+        }
+
+        // 6. Regular file directly inside CARGO_MANIFEST_DIR -> InSrcDir.
+        fs::write(sub.join("clippy.toml"), b"msrv = \"1.80.0\"\n").unwrap();
+        assert_eq!(
+            discover_clippy_config(Some(&sub), &ws, &empty_env, 1024 * 1024).unwrap(),
+            ClippyConfigSource::InSrcDir
+        );
     }
 }

@@ -43,7 +43,9 @@ pub struct ShadowSubstitutionEntry {
 /// (used when a Darwin `bin`/`--test` crate both uses proc-macros and links remotely). When
 /// `require_darwin_dsymutil` is true, also restricts eligible workers to those advertising
 /// `supports_darwin_dsymutil` (used when Darwin debug linking requires `.dSYM`).
+/// When `require_clippy` is true, restricts eligible toolchains to those advertising `clippy_supported`.
 /// Prefers `x86_64-unknown-linux-gnu` over `aarch64-unknown-linux-gnu`.
+#[allow(clippy::too_many_arguments)]
 pub fn select_shadow_worker_host_for_link(
     workers: &[WorkerSummary],
     rustc_release: &str,
@@ -52,6 +54,7 @@ pub fn select_shadow_worker_host_for_link(
     target_triple: &str,
     require_darwin_lld: bool,
     require_darwin_dsymutil: bool,
+    require_clippy: bool,
 ) -> Option<ShadowHostSelection> {
     if commit_hash.is_empty() || commit_hash == "unknown" {
         return None;
@@ -81,6 +84,9 @@ pub fn select_shadow_worker_host_for_link(
                 continue;
             }
             if require_darwin_lld && !tc.supports_darwin_lld_linking {
+                continue;
+            }
+            if require_clippy && !tc.clippy_supported {
                 continue;
             }
             let Some(&supported_triple) = SUPPORTED_SHADOW_WORKER_TRIPLES
@@ -130,6 +136,7 @@ pub fn select_shadow_worker_host(
         commit_hash,
         llvm_version,
         target_triple,
+        false,
         false,
         false,
     )
@@ -893,6 +900,8 @@ async fn resolve_shadow_node_inner(
         source_bytes,
         is_workspace_crate: false,
         parallel_frontend_threads: ctx.config.client.parallel_frontend_threads,
+        driver_kind: crate::proto::DriverKind::Rustc as i32,
+        rustdoc_merge_mode: crate::proto::RustdocMergeMode::RustdocMergeDefault as i32,
     };
 
     let outcome = ctx
@@ -1215,6 +1224,7 @@ mod tests {
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            clippy_supported: false,
         }
     }
 
@@ -1439,6 +1449,7 @@ mod tests {
                 "aarch64-apple-darwin",
                 false,
                 false,
+                false,
             ),
             Some(ShadowHostSelection {
                 worker_host_triple: "x86_64-unknown-linux-gnu".to_string(),
@@ -1453,6 +1464,7 @@ mod tests {
                 "22.1",
                 "aarch64-apple-darwin",
                 true,
+                false,
                 false,
             ),
             Some(ShadowHostSelection {
@@ -1470,6 +1482,7 @@ mod tests {
                 "22.1",
                 "aarch64-apple-darwin",
                 true,
+                false,
                 false,
             ),
             None
@@ -1524,6 +1537,7 @@ mod tests {
                 "aarch64-apple-darwin",
                 true,
                 false,
+                false,
             ),
             Some(ShadowHostSelection {
                 worker_host_triple: "x86_64-unknown-linux-gnu".to_string(),
@@ -1541,6 +1555,7 @@ mod tests {
                 "aarch64-apple-darwin",
                 true,
                 true,
+                false,
             ),
             Some(ShadowHostSelection {
                 worker_host_triple: "aarch64-unknown-linux-gnu".to_string(),
@@ -1557,6 +1572,95 @@ mod tests {
                 "22.1",
                 "aarch64-apple-darwin",
                 true,
+                true,
+                false,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn select_shadow_worker_host_filters_by_require_clippy() {
+        let tc_x86_no_clippy = make_toolchain(
+            "x86_64-unknown-linux-gnu",
+            &["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"],
+            "1.99.0",
+            "abc123",
+            "22.1",
+        );
+        let mut tc_arm_clippy = make_toolchain(
+            "aarch64-unknown-linux-gnu",
+            &["aarch64-unknown-linux-gnu", "aarch64-apple-darwin"],
+            "1.99.0",
+            "abc123",
+            "22.1",
+        );
+        tc_arm_clippy.clippy_supported = true;
+
+        let w_no_clippy = make_worker(
+            "w-x86-no-clippy",
+            8,
+            true,
+            true,
+            Some((2, 35)),
+            vec![tc_x86_no_clippy],
+        );
+        let w_clippy = make_worker(
+            "w-arm-clippy",
+            8,
+            true,
+            true,
+            Some((2, 31)),
+            vec![tc_arm_clippy],
+        );
+        let workers = vec![w_no_clippy.clone(), w_clippy];
+
+        // When require_clippy = false, prefers x86_64.
+        assert_eq!(
+            select_shadow_worker_host_for_link(
+                &workers,
+                "1.99.0",
+                "abc123",
+                "22.1",
+                "aarch64-apple-darwin",
+                false,
+                false,
+                false,
+            ),
+            Some(ShadowHostSelection {
+                worker_host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                min_native_linking_glibc: (2, 35),
+            })
+        );
+
+        // When require_clippy = true, skips w-x86-no-clippy and selects w-arm-clippy.
+        assert_eq!(
+            select_shadow_worker_host_for_link(
+                &workers,
+                "1.99.0",
+                "abc123",
+                "22.1",
+                "aarch64-apple-darwin",
+                false,
+                false,
+                true,
+            ),
+            Some(ShadowHostSelection {
+                worker_host_triple: "aarch64-unknown-linux-gnu".to_string(),
+                min_native_linking_glibc: (2, 31),
+            })
+        );
+
+        // When no toolchain supports clippy, returns None.
+        assert_eq!(
+            select_shadow_worker_host_for_link(
+                &[w_no_clippy],
+                "1.99.0",
+                "abc123",
+                "22.1",
+                "aarch64-apple-darwin",
+                false,
+                false,
                 true,
             ),
             None

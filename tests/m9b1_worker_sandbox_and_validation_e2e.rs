@@ -700,6 +700,7 @@ fn sample_toolchain(commit_hash: &str) -> ToolchainInfo {
         parallel_frontend_supported: false,
         cranelift_supported: false,
         supports_darwin_lld_linking: false,
+        clippy_supported: false,
     }
 }
 
@@ -763,6 +764,8 @@ fn make_rlib_execute_request(
         source_bytes: 0,
         is_workspace_crate: false,
         parallel_frontend_threads: 0,
+        driver_kind: shardc::proto::DriverKind::Rustc as i32,
+        rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
     }
 }
 

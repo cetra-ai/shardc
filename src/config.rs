@@ -91,6 +91,7 @@ pub struct ClientConfig {
     pub auto_env_discovery: bool,
     pub upload_build_telemetry: bool,
     pub cargo_shim: Option<bool>,
+    pub remote_clippy: bool,
 }
 
 impl Default for ClientConfig {
@@ -135,6 +136,7 @@ impl Default for ClientConfig {
             auto_env_discovery: true,
             upload_build_telemetry: true,
             cargo_shim: None,
+            remote_clippy: true,
         }
     }
 }
@@ -670,6 +672,9 @@ impl Config {
             if !trimmed.is_empty() {
                 config.client.cargo_shim = Some(parse_env_bool("SHARDC_CARGO_SHIM", trimmed)?);
             }
+        }
+        if let Some(val) = env("SHARDC_REMOTE_CLIPPY") {
+            config.client.remote_clippy = parse_env_bool("SHARDC_REMOTE_CLIPPY", &val)?;
         }
         if let Some(val) = env("SHARDC_WORKER_CAS_LISTEN") {
             config.worker.cas_listen = Some(val);
@@ -4549,6 +4554,44 @@ async_c_cache_puts = false
         assert!(
             err.to_string()
                 .contains("SHARDC_WORKER_MAX_AUTO_INSTALLED_TOOLCHAINS"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn config_loads_remote_clippy_default_toml_and_env() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert!(default_cfg.client.remote_clippy);
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("m14a_clippy.toml");
+        std::fs::write(
+            &cfg_path,
+            "[client]\n\
+             remote_clippy = false\n",
+        )
+        .unwrap();
+        let toml_cfg = Config::load_with_env(Some(&cfg_path), &|_| None).unwrap();
+        assert!(!toml_cfg.client.remote_clippy);
+
+        let env_enable = Config::load_with_env(Some(&cfg_path), &|k| {
+            (k == "SHARDC_REMOTE_CLIPPY").then(|| "1".to_string())
+        })
+        .unwrap();
+        assert!(env_enable.client.remote_clippy);
+
+        let env_disable = Config::load_with_env(None, &|k| {
+            (k == "SHARDC_REMOTE_CLIPPY").then(|| "0".to_string())
+        })
+        .unwrap();
+        assert!(!env_disable.client.remote_clippy);
+
+        let err = Config::load_with_env(None, &|k| {
+            (k == "SHARDC_REMOTE_CLIPPY").then(|| "not-a-bool".to_string())
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("SHARDC_REMOTE_CLIPPY"),
             "unexpected error: {err}"
         );
     }

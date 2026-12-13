@@ -23,6 +23,26 @@ pub struct CachedToolchainProbe {
     pub host_triple: String,
     pub llvm_version: String,
     pub sysroot_rustc: PathBuf,
+    #[serde(default)]
+    pub is_clippy: bool,
+}
+
+/// Extracts the short commit hash from `clippy-driver -V` stdout (e.g.
+/// `clippy 0.1.88 (6b00bc388 2025-06-23)` -> `Some("6b00bc388")`).
+pub fn parse_clippy_short_commit_from_v(v_stdout: &str) -> Option<&str> {
+    let trimmed = v_stdout.trim();
+    if !trimmed.starts_with("clippy ") {
+        return None;
+    }
+    let without_paren = trimmed.strip_suffix(')')?;
+    let open_idx = without_paren.rfind('(')?;
+    let inside = &without_paren[open_idx + 1..];
+    let hash = inside.split_whitespace().next()?;
+    if hash.len() >= 7 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(hash)
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -406,6 +426,7 @@ struct ProbeCacheKey {
     rustup_home: Option<String>,
     home: Option<String>,
     cwd: PathBuf,
+    is_clippy: bool,
 }
 
 struct ProbeCacheEntry {
@@ -440,22 +461,32 @@ impl ProbeCache {
         cwd: &Path,
         client_env: &HashMap<String, String>,
     ) -> Option<CachedToolchainProbe> {
-        if rustc_path.file_name().and_then(|n| n.to_str()) != Some("rustc") {
-            return None;
-        }
+        let requested_name = rustc_path.file_name().and_then(|n| n.to_str())?;
+        let is_clippy = match requested_name {
+            "rustc" => false,
+            "clippy-driver" => true,
+            _ => return None,
+        };
 
         let driver_path = resolve_driver_path(rustc_path, cwd, client_env)?;
-        if driver_path.file_name().and_then(|n| n.to_str()) != Some("rustc") {
+        if driver_path.file_name().and_then(|n| n.to_str()) != Some(requested_name) {
             return None;
         }
 
         let canonical_path = std::fs::canonicalize(&driver_path).ok()?;
         let canonical_name = canonical_path.file_name().and_then(|n| n.to_str())?;
-        if canonical_name != "rustc"
-            && canonical_name != "rustup"
-            && !canonical_name.starts_with("rustc-")
-            && !canonical_name.starts_with("rustup")
-        {
+        let allowed_canonical = if is_clippy {
+            canonical_name == "clippy-driver"
+                || canonical_name == "rustup"
+                || canonical_name.starts_with("clippy-driver-")
+                || canonical_name.starts_with("rustup")
+        } else {
+            canonical_name == "rustc"
+                || canonical_name == "rustup"
+                || canonical_name.starts_with("rustc-")
+                || canonical_name.starts_with("rustup")
+        };
+        if !allowed_canonical {
             return None;
         }
 
@@ -471,6 +502,7 @@ impl ProbeCache {
             rustup_home: client_env.get("RUSTUP_HOME").cloned(),
             home: client_env.get("HOME").cloned(),
             cwd: cwd.to_path_buf(),
+            is_clippy,
         };
 
         {
@@ -506,7 +538,7 @@ impl ProbeCache {
         let probed_at = Instant::now();
 
         let (result, sysroot_rustc_stat) =
-            match execute_driver_probe(&driver_path, cwd, client_env).await {
+            match execute_driver_probe(&driver_path, cwd, client_env, is_clippy).await {
                 Some((probe, stat)) => (Some(probe), Some(stat)),
                 None => (None, None),
             };
@@ -610,12 +642,14 @@ async fn execute_driver_probe(
     driver_path: &Path,
     cwd: &Path,
     client_env: &HashMap<String, String>,
+    is_clippy: bool,
 ) -> Option<(CachedToolchainProbe, FileStatStamp)> {
     let v_out = tokio::process::Command::new(driver_path)
         .arg("-V")
         .env_clear()
         .envs(client_env)
         .env_remove("SHARDC_AUTH_TOKEN")
+        .env_remove("CLIPPY_ARGS")
         .current_dir(cwd)
         .stdin(Stdio::null())
         .kill_on_drop(true)
@@ -626,15 +660,21 @@ async fn execute_driver_probe(
         return None;
     }
     let v_str = String::from_utf8_lossy(&v_out.stdout);
-    if !v_str.starts_with("rustc ") {
-        return None;
-    }
+    let clippy_short_hash = if is_clippy {
+        Some(parse_clippy_short_commit_from_v(&v_str)?.to_string())
+    } else {
+        if !v_str.starts_with("rustc ") {
+            return None;
+        }
+        None
+    };
 
     let vv_out = tokio::process::Command::new(driver_path)
         .arg("-vV")
         .env_clear()
         .envs(client_env)
         .env_remove("SHARDC_AUTH_TOKEN")
+        .env_remove("CLIPPY_ARGS")
         .current_dir(cwd)
         .stdin(Stdio::null())
         .kill_on_drop(true)
@@ -647,12 +687,18 @@ async fn execute_driver_probe(
     let vv_str = String::from_utf8_lossy(&vv_out.stdout);
     let (release, commit_hash, commit_date, host_triple, llvm_version) =
         parse_rustc_vv(&vv_str)?;
+    if let Some(short_hash) = clippy_short_hash.as_deref()
+        && !commit_hash.starts_with(short_hash)
+    {
+        return None;
+    }
 
     let sysroot_out = tokio::process::Command::new(driver_path)
         .args(["--print", "sysroot"])
         .env_clear()
         .envs(client_env)
         .env_remove("SHARDC_AUTH_TOKEN")
+        .env_remove("CLIPPY_ARGS")
         .current_dir(cwd)
         .stdin(Stdio::null())
         .kill_on_drop(true)
@@ -669,7 +715,9 @@ async fn execute_driver_probe(
         return None;
     }
 
-    let sysroot_rustc = PathBuf::from(sysroot).join("bin").join("rustc");
+    let sysroot_rustc = PathBuf::from(sysroot)
+        .join("bin")
+        .join(if is_clippy { "clippy-driver" } else { "rustc" });
     let sysroot_rustc_stat = FileStatStamp::from_regular_file(&sysroot_rustc)?;
 
     Some((
@@ -680,6 +728,7 @@ async fn execute_driver_probe(
             host_triple,
             llvm_version,
             sysroot_rustc,
+            is_clippy,
         },
         sysroot_rustc_stat,
     ))
@@ -1680,5 +1729,139 @@ esac
             sanitized.get_keys(&format!("entry_{:04}", LEARNED_ENV_MAX_ENTRIES + 3)),
             vec!["V".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn parse_clippy_short_commit_and_probe_clippy_driver_real() {
+        assert_eq!(
+            parse_clippy_short_commit_from_v("clippy 0.1.88 (6b00bc388 2025-06-23)\n"),
+            Some("6b00bc388")
+        );
+        assert_eq!(
+            parse_clippy_short_commit_from_v("  clippy 0.1.90-nightly (1234abcd 2026-01-01) "),
+            Some("1234abcd")
+        );
+        assert_eq!(
+            parse_clippy_short_commit_from_v("rustc 1.88.0 (6b00bc388 2025-06-23)"),
+            None
+        );
+        assert_eq!(
+            parse_clippy_short_commit_from_v("clippy 0.1.88 (123456 2025-06-23)"),
+            None
+        );
+        assert_eq!(
+            parse_clippy_short_commit_from_v("clippy 0.1.88 (nothex! 2025-06-23)"),
+            None
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        let sysroot_bin = dir.path().join("sysroot").join("bin");
+        let project_dir = dir.path().join("project");
+        let home_dir = dir.path().join("home");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&sysroot_bin).unwrap();
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::create_dir_all(&home_dir).unwrap();
+
+        let sysroot_rustc = sysroot_bin.join("rustc");
+        let sysroot_clippy = sysroot_bin.join("clippy-driver");
+        std::fs::write(&sysroot_rustc, b"sysroot-rustc").unwrap();
+        std::fs::write(&sysroot_clippy, b"sysroot-clippy").unwrap();
+
+        let fake_rustc = bin_dir.join("rustc");
+        let fake_clippy = bin_dir.join("clippy-driver");
+        let rustc_script = format!(
+            r#"#!/bin/sh
+case "$*" in
+  "-V") echo "rustc 1.88.0 (6b00bc388 2025-06-23)" ;;
+  "-vV")
+    echo "rustc 1.88.0 (6b00bc388 2025-06-23)"
+    echo "binary: rustc"
+    echo "commit-hash: 6b00bc3880198600130e1cf62b8f8a93494488cc"
+    echo "commit-date: 2025-06-23"
+    echo "host: x86_64-unknown-linux-gnu"
+    echo "release: 1.88.0"
+    echo "LLVM version: 20.1.5"
+    ;;
+  "--print sysroot") echo "{sysroot}" ;;
+  *) exit 1 ;;
+esac
+"#,
+            sysroot = dir.path().join("sysroot").display(),
+        );
+        let clippy_script = format!(
+            r#"#!/bin/sh
+if [ -n "${{CLIPPY_ARGS+x}}" ]; then
+  exit 99
+fi
+case "$*" in
+  "-V") echo "clippy 0.1.88 (6b00bc388 2025-06-23)" ;;
+  "-vV")
+    echo "rustc 1.88.0 (6b00bc388 2025-06-23)"
+    echo "binary: rustc"
+    echo "commit-hash: 6b00bc3880198600130e1cf62b8f8a93494488cc"
+    echo "commit-date: 2025-06-23"
+    echo "host: x86_64-unknown-linux-gnu"
+    echo "release: 1.88.0"
+    echo "LLVM version: 20.1.5"
+    ;;
+  "--print sysroot") echo "{sysroot}" ;;
+  *) exit 1 ;;
+esac
+"#,
+            sysroot = dir.path().join("sysroot").display(),
+        );
+        std::fs::write(&fake_rustc, rustc_script).unwrap();
+        std::fs::write(&fake_clippy, clippy_script).unwrap();
+        std::fs::set_permissions(&fake_rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&fake_clippy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut env = HashMap::new();
+        env.insert("PATH".to_string(), bin_dir.to_string_lossy().into_owned());
+        env.insert("HOME".to_string(), home_dir.to_string_lossy().into_owned());
+        env.insert("CLIPPY_ARGS".to_string(), "malformed".to_string());
+
+        let cache = ProbeCache::new(Duration::from_secs(30));
+        let rustc_probe = cache
+            .probe_driver(Path::new("rustc"), &project_dir, &env)
+            .await
+            .expect("fake rustc probe should succeed");
+        assert!(!rustc_probe.is_clippy);
+        assert_eq!(rustc_probe.sysroot_rustc, sysroot_rustc);
+
+        let clippy_probe = cache
+            .probe_driver(Path::new("clippy-driver"), &project_dir, &env)
+            .await
+            .expect("fake clippy-driver probe should succeed");
+        assert!(clippy_probe.is_clippy);
+        assert_eq!(clippy_probe.sysroot_rustc, sysroot_clippy);
+        assert_ne!(clippy_probe, rustc_probe);
+
+        // If a real clippy-driver is installed in the test environment, probe it too.
+        if let Ok(path_env) = std::env::var("PATH") {
+            let mut real_env = HashMap::new();
+            real_env.insert("PATH".to_string(), path_env);
+            if let Ok(home) = std::env::var("HOME") {
+                real_env.insert("HOME".to_string(), home);
+            }
+            if let Ok(rh) = std::env::var("RUSTUP_HOME") {
+                real_env.insert("RUSTUP_HOME".to_string(), rh);
+            }
+            if let Ok(rt) = std::env::var("RUSTUP_TOOLCHAIN") {
+                real_env.insert("RUSTUP_TOOLCHAIN".to_string(), rt);
+            }
+            if resolve_driver_path(Path::new("clippy-driver"), &project_dir, &real_env).is_some()
+                && let Some(real_probe) = cache
+                    .probe_driver(Path::new("clippy-driver"), &project_dir, &real_env)
+                    .await
+            {
+                assert!(real_probe.is_clippy);
+                assert_eq!(
+                    real_probe.sysroot_rustc.file_name().and_then(|n| n.to_str()),
+                    Some("clippy-driver")
+                );
+            }
+        }
     }
 }

@@ -1002,6 +1002,19 @@ async fn collect_git_metadata(cwd: &Path, fallback_repo: &str) -> (String, Strin
     (repo, branch, commit_sha)
 }
 
+fn is_cargo_clippy_fix_invocation(cargo_args: &[String]) -> bool {
+    let parsed = parse_cargo_command(cargo_args);
+    if parsed.subcommand != Some("clippy") {
+        return false;
+    }
+    cargo_args
+        .get(parsed.inject_idx + 1..)
+        .into_iter()
+        .flatten()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| arg == "--fix")
+}
+
 /// Launches `cargo <cargo_args...>` with `RUSTC_WRAPPER`, propagated CLI flags,
 /// and cluster-amplified `CARGO_BUILD_JOBS`.
 pub async fn run_cargo(
@@ -1045,6 +1058,9 @@ pub async fn run_cargo(
     let raw_exe = std::env::current_exe().context("failed to locate current executable")?;
     let exe = std::fs::canonicalize(&raw_exe).unwrap_or(raw_exe);
     cmd.env("RUSTC_WRAPPER", &exe);
+    if is_cargo_clippy_fix_invocation(cargo_args) {
+        cmd.env("SHARDC_REMOTE_CLIPPY", "0");
+    }
     if std::env::var_os("CARGO_INCREMENTAL").is_none()
         && std::env::var_os("CARGO_BUILD_INCREMENTAL").is_none()
     {
@@ -1470,6 +1486,7 @@ mod tests {
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            clippy_supported: false,
         };
         let worker = |id: &str, max_jobs: u32, hosts: &[&str]| WorkerSummary {
             worker_id: id.to_string(),
@@ -1510,6 +1527,7 @@ mod tests {
             action_cache_misses: 0,
             supports_crates_io_fetch: false,
             advertised_burst_cores: 0,
+            supports_auto_install: false,
         };
 
         assert_eq!(
@@ -1674,6 +1692,7 @@ mod tests {
                 parallel_frontend_supported: false,
                 cranelift_supported: false,
                 supports_darwin_lld_linking: false,
+                clippy_supported: false,
             }],
             glibc_version: None,
             speed_score: 1.0,
@@ -1707,6 +1726,7 @@ mod tests {
                 parallel_frontend_supported: false,
                 cranelift_supported: false,
                 supports_darwin_lld_linking: false,
+                clippy_supported: false,
             }],
             glibc_version: None,
             speed_score: 1.0,
@@ -1732,6 +1752,7 @@ mod tests {
             action_cache_misses: 0,
             supports_crates_io_fetch: false,
             advertised_burst_cores: 0,
+            supports_auto_install: false,
         };
 
         assert_eq!(
@@ -2632,5 +2653,33 @@ mod tests {
                 "round-trip failed for {input:?}"
             );
         }
+    }
+
+    #[test]
+    fn is_cargo_clippy_fix_invocation_checks_before_dashdash() {
+        assert!(is_cargo_clippy_fix_invocation(&vec_args(&[
+            "clippy", "--fix"
+        ])));
+        assert!(is_cargo_clippy_fix_invocation(&vec_args(&[
+            "clippy",
+            "--all-targets",
+            "--fix",
+            "--",
+            "-D",
+            "warnings",
+        ])));
+        assert!(is_cargo_clippy_fix_invocation(&vec_args(&[
+            "+nightly",
+            "--locked",
+            "clippy",
+            "--fix",
+        ])));
+        assert!(!is_cargo_clippy_fix_invocation(&vec_args(&[
+            "clippy", "--", "--fix"
+        ])));
+        assert!(!is_cargo_clippy_fix_invocation(&vec_args(&[
+            "build", "--fix"
+        ])));
+        assert!(!is_cargo_clippy_fix_invocation(&vec_args(&["clippy"])));
     }
 }

@@ -248,6 +248,7 @@ pub struct TraceSession {
     telemetry_stderr: Vec<u8>,
     shadow_proc_macro_count: u32,
     debuginfo_enabled: bool,
+    is_clippy: bool,
 }
 
 impl TraceSession {
@@ -267,6 +268,7 @@ impl TraceSession {
             telemetry_stderr: Vec::new(),
             shadow_proc_macro_count: 0,
             debuginfo_enabled: false,
+            is_clippy: false,
             record: TraceRecord {
                 crate_name: meta.crate_name,
                 crate_type: meta.crate_type,
@@ -393,6 +395,14 @@ impl TraceSession {
 
     pub fn set_debuginfo_enabled(&mut self, enabled: bool) {
         self.debuginfo_enabled = enabled;
+    }
+
+    pub fn is_clippy(&self) -> bool {
+        self.is_clippy
+    }
+
+    pub fn set_is_clippy(&mut self, is_clippy: bool) {
+        self.is_clippy = is_clippy;
     }
 
     pub fn add_local_exec_ms(&mut self, ms: u64) {
