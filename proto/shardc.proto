@@ -1126,6 +1126,7 @@ enum CrateKindProto {
   CRATE_KIND_PROC_MACRO = 4;
   CRATE_KIND_C_OBJECT = 5;
   CRATE_KIND_CLIPPY = 6;
+  CRATE_KIND_RUSTDOC_TEST = 7;
 }
 
 enum CrateOutcomeProto {
