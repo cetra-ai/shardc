@@ -3491,9 +3491,14 @@ pub fn format_cluster_status(coordinator_url: &str, status: &ClusterStatus) -> S
             } else {
                 String::new()
             };
+            let sandbox = if !w.sandbox_mode.is_empty() {
+                format!(", sandbox={}", w.sandbox_mode)
+            } else {
+                String::new()
+            };
             let _ = writeln!(
                 out,
-                "  - {}: {}/{} jobs, {} cores, speed={:.2}{}, glibc={}, auto-install={}, hb={}, toolchains=[{}]",
+                "  - {}: {}/{} jobs, {} cores, speed={:.2}{}, glibc={}, auto-install={}, hb={}{}, toolchains=[{}]",
                 w.worker_id,
                 w.active_jobs,
                 w.max_concurrent_jobs,
@@ -3503,6 +3508,7 @@ pub fn format_cluster_status(coordinator_url: &str, status: &ClusterStatus) -> S
                 glibc,
                 auto_install,
                 hb,
+                sandbox,
                 toolchains
             );
         }
@@ -6911,6 +6917,7 @@ mod tests {
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
+                    sandbox_mode: String::new(),
                 },
                 WorkerSummary {
                     worker_id: "w-slow".to_string(),
@@ -6930,6 +6937,7 @@ mod tests {
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
+                    sandbox_mode: String::new(),
                 },
             ],
             cluster_cores: 12,
@@ -6974,6 +6982,7 @@ mod tests {
                 clang: None,
                 supports_darwin_dsymutil: false,
                 supports_darwin_llvm_ar: false,
+                sandbox_mode: String::new(),
             }],
             cluster_cores: 16,
             total_active_jobs: 0,
@@ -6988,6 +6997,67 @@ mod tests {
         };
         let rtt_text = format_cluster_status("http://10.0.0.1:9876", &rtt_status);
         assert!(rtt_text.contains("w-wan: 0/16 jobs, 16 cores, speed=3.62, rtt=191.0ms, glibc=n/a"));
+    }
+
+    #[test]
+    fn format_cluster_status_shows_sandbox_mode_only_when_non_empty() {
+        use crate::proto::WorkerSummary;
+
+        let make_worker = |worker_id: &str, sandbox_mode: &str| WorkerSummary {
+            worker_id: worker_id.to_string(),
+            cpu_cores: 8,
+            max_concurrent_jobs: 8,
+            active_jobs: 1,
+            toolchains: Vec::new(),
+            glibc_version: None,
+            speed_score: 2.0,
+            auto_install_toolchains: false,
+            last_heartbeat_ms_ago: 150,
+            rtt_ms: 0.0,
+            supports_tree_bundles: false,
+            supports_native_linking: false,
+            supports_manifest_dir_mount: false,
+            supports_workspace_layout: false,
+            clang: None,
+            supports_darwin_dsymutil: false,
+            supports_darwin_llvm_ar: false,
+            sandbox_mode: sandbox_mode.to_string(),
+        };
+
+        let status = ClusterStatus {
+            workers: vec![
+                make_worker("w-anon", ""),
+                make_worker("w-ns", "linux-ns"),
+                make_worker("w-vm", "kvm-microvm"),
+            ],
+            cluster_cores: 24,
+            total_active_jobs: 3,
+            cas_blob_count: 0,
+            cas_total_bytes: 0,
+            action_cache_entries: 0,
+            action_cache_hits: 0,
+            action_cache_misses: 0,
+            supports_crates_io_fetch: false,
+            advertised_burst_cores: 0,
+            supports_auto_install: false,
+        };
+        let rendered = format_cluster_status("http://127.0.0.1:9876", &status);
+        let anon_line = rendered
+            .lines()
+            .find(|l| l.contains("w-anon:"))
+            .expect("missing w-anon line");
+        assert!(
+            !anon_line.contains("sandbox="),
+            "expected empty sandbox_mode to omit sandbox=, got: {anon_line}"
+        );
+        assert!(
+            rendered.contains("w-ns: 1/8 jobs, 8 cores, speed=2.00, glibc=n/a, auto-install=off, hb=150ms, sandbox=linux-ns, toolchains=[none]"),
+            "unexpected linux-ns rendering:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("w-vm: 1/8 jobs, 8 cores, speed=2.00, glibc=n/a, auto-install=off, hb=150ms, sandbox=kvm-microvm, toolchains=[none]"),
+            "unexpected kvm-microvm rendering:\n{rendered}"
+        );
     }
 
     #[test]
@@ -7317,6 +7387,7 @@ mod tests {
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
+                    sandbox_mode: String::new(),
                 },
                 WorkerSummary {
                     worker_id: "w-host-only".to_string(),
@@ -7352,6 +7423,7 @@ mod tests {
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
+                    sandbox_mode: String::new(),
                 },
             ],
             cluster_cores: 24,
@@ -7411,6 +7483,7 @@ mod tests {
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
+                    sandbox_mode: String::new(),
                 },
                 WorkerSummary {
                     worker_id: "w-nightly-cross".to_string(),
@@ -7449,6 +7522,7 @@ mod tests {
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
+                    sandbox_mode: String::new(),
                 },
                 WorkerSummary {
                     worker_id: "w-stable".to_string(),
@@ -7484,6 +7558,7 @@ mod tests {
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
+                    sandbox_mode: String::new(),
                 },
                 WorkerSummary {
                     worker_id: "w-stable-bc".to_string(),
@@ -7519,6 +7594,7 @@ mod tests {
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
+                    sandbox_mode: String::new(),
                 },
             ],
             cluster_cores: 32,
@@ -7584,6 +7660,7 @@ mod tests {
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
+                    sandbox_mode: String::new(),
                 },
                 WorkerSummary {
                     worker_id: "w-clif".to_string(),
@@ -7622,6 +7699,7 @@ mod tests {
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
+                    sandbox_mode: String::new(),
                 },
             ],
             ..Default::default()
@@ -7791,6 +7869,7 @@ mod tests {
                         clang: None,
                         supports_darwin_dsymutil: false,
                         supports_darwin_llvm_ar: false,
+                        sandbox_mode: String::new(),
                     }],
                     cluster_cores: 4,
                     total_active_jobs: 0,

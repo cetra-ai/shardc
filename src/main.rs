@@ -237,6 +237,7 @@ fn run() -> anyhow::Result<i32> {
                     multi_tenant,
                     auth_db,
                     require_sandboxed_workers,
+                    require_microvm_workers,
                     metrics_listen,
                     advertised_burst_cores,
                     s3_bucket,
@@ -274,6 +275,9 @@ fn run() -> anyhow::Result<i32> {
                     }
                     if let Some(val) = require_sandboxed_workers {
                         config.coordinator.require_sandboxed_workers = Some(val);
+                    }
+                    if let Some(val) = require_microvm_workers {
+                        config.coordinator.require_microvm_workers = val;
                     }
                     if let Some(addr) = metrics_listen {
                         let trimmed = addr.trim();

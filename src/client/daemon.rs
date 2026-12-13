@@ -13583,6 +13583,7 @@ esac
                 clang: None,
                 supports_darwin_dsymutil: false,
                 supports_darwin_llvm_ar: false,
+                sandbox_mode: String::new(),
             }],
             cluster_cores: 16,
             total_active_jobs: 0,
@@ -13621,6 +13622,7 @@ esac
             clang: None,
             supports_darwin_dsymutil: false,
             supports_darwin_llvm_ar: false,
+            sandbox_mode: String::new(),
         });
         let snap2 = ClusterHostSnapshot::from_status(&with_unprobed);
         assert!(snap2.matches("aarch64-apple-darwin"));
@@ -13714,6 +13716,7 @@ esac
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
+                    sandbox_mode: String::new(),
                 },
                 WorkerSummary {
                     worker_id: "x86".to_string(),
@@ -13736,6 +13739,7 @@ esac
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
+                    sandbox_mode: String::new(),
                 },
             ],
             cluster_cores: 16,
@@ -13856,6 +13860,7 @@ esac
             clang: None,
             supports_darwin_dsymutil: false,
             supports_darwin_llvm_ar: false,
+            sandbox_mode: String::new(),
         };
 
         let status_both = ClusterStatus {
@@ -16222,6 +16227,7 @@ esac
                         clang: None,
                         supports_darwin_dsymutil: false,
                         supports_darwin_llvm_ar: false,
+                        sandbox_mode: String::new(),
                     }],
                     cluster_cores: 8,
                     total_active_jobs: 0,
@@ -18820,6 +18826,7 @@ esac
                         clang: None,
                         supports_darwin_dsymutil: false,
                         supports_darwin_llvm_ar: false,
+                        sandbox_mode: String::new(),
                     }],
                     cluster_cores: 8,
                     total_active_jobs: 0,
@@ -19301,6 +19308,7 @@ esac
                 clang: None,
                 supports_darwin_dsymutil: false,
                 supports_darwin_llvm_ar: false,
+                sandbox_mode: String::new(),
             }],
             cluster_cores: 8,
             total_active_jobs: 0,
@@ -19354,6 +19362,7 @@ esac
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
+                    sandbox_mode: String::new(),
                 },
                 WorkerSummary {
                     worker_id: "w-native-new".to_string(),
@@ -19376,6 +19385,7 @@ esac
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
+                    sandbox_mode: String::new(),
                 },
                 WorkerSummary {
                     worker_id: "w-native-mid-lld".to_string(),
@@ -19398,6 +19408,7 @@ esac
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
+                    sandbox_mode: String::new(),
                 },
             ],
             cluster_cores: 20,
@@ -19629,6 +19640,7 @@ esac
             clang: None,
             supports_darwin_dsymutil: false,
             supports_darwin_llvm_ar: false,
+            sandbox_mode: String::new(),
         };
 
         let no_clippy_status = ClusterStatus {
@@ -19752,6 +19764,7 @@ esac
                 clang: None,
                 supports_darwin_dsymutil: false,
                 supports_darwin_llvm_ar: false,
+                sandbox_mode: String::new(),
             }
         };
 
@@ -21434,6 +21447,7 @@ esac
                         clang: None,
                         supports_darwin_dsymutil: false,
                         supports_darwin_llvm_ar: false,
+                        sandbox_mode: String::new(),
                     }],
                     cluster_cores: 16,
                     total_active_jobs: 0,
@@ -21705,6 +21719,7 @@ esac
                         clang: None,
                         supports_darwin_dsymutil: false,
                         supports_darwin_llvm_ar: false,
+                        sandbox_mode: String::new(),
                     }],
                     cluster_cores: 16,
                     total_active_jobs: 0,
@@ -21993,6 +22008,7 @@ esac
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
+                    sandbox_mode: String::new(),
                 };
                 Ok(tonic::Response::new(ClusterStatus {
                     workers: vec![
@@ -28082,6 +28098,7 @@ esac
             clang: None,
             supports_darwin_dsymutil: false,
             supports_darwin_llvm_ar: false,
+            sandbox_mode: String::new(),
         };
 
         let no_mount_status = ClusterStatus {
@@ -28167,6 +28184,7 @@ esac
             clang: None,
             supports_darwin_dsymutil: false,
             supports_darwin_llvm_ar: false,
+            sandbox_mode: String::new(),
         };
 
         let no_ws_status = ClusterStatus {
@@ -28265,6 +28283,7 @@ esac
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
+                    sandbox_mode: String::new(),
                 }
             };
 
@@ -28712,6 +28731,7 @@ esac
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
+                    sandbox_mode: String::new(),
                 };
                 Ok(tonic::Response::new(ClusterStatus {
                     workers: vec![

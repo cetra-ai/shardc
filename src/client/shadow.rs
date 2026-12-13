@@ -1261,6 +1261,7 @@ mod tests {
             clang: None,
             supports_darwin_dsymutil: false,
             supports_darwin_llvm_ar: false,
+            sandbox_mode: String::new(),
         }
     }
 

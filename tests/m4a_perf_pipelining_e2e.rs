@@ -414,6 +414,7 @@ impl MockWorkerHandle {
                                     speed_score,
                                     rtt_ms,
                                     ping_seq: 0,
+                                    warm_tenants: Vec::new(),
                                 })),
                             })
                             .await
@@ -1259,6 +1260,7 @@ async fn e2e_m4a_continuous_rtt_and_throughput_ewma_adaptation() {
                 speed_score: 4.0,
                 rtt_ms: 1.0,
                 ping_seq: 1,
+                warm_tenants: Vec::new(),
             })),
         })
         .await

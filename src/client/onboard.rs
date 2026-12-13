@@ -2796,6 +2796,7 @@ k = 1";
             },
             supports_darwin_dsymutil: dsymutil,
             supports_darwin_llvm_ar: true,
+            sandbox_mode: String::new(),
         };
 
         // Multi-toolchain worker must be counted at most once per capability.

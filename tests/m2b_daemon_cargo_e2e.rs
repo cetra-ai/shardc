@@ -372,6 +372,7 @@ impl MockWorkerHandle {
                                     speed_score: 1.0,
                                     rtt_ms: 0.0,
                                     ping_seq: 0,
+                                    warm_tenants: Vec::new(),
                                 })),
                             })
                             .await

@@ -9,6 +9,7 @@ use anyhow::Context;
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
+use crate::action_cache::{LEGACY_NAMESPACE, PUBLIC_NAMESPACE};
 use crate::config::{DEFAULT_TENANT_POOL, validate_pool_name};
 use crate::direct_fetch::constant_time_eq_32;
 use crate::transport::AuthTokenSecret;
@@ -635,6 +636,12 @@ fn validate_tenant_id(id: &str) -> Result<(), TokenStoreError> {
         )));
     }
     Ok(())
+}
+
+/// Returns true if `ns` is a valid warm-tenant namespace reported by a worker heartbeat:
+/// either a reserved system namespace (`"legacy"`, `"public"`) or a valid customer `tenant_id`.
+pub fn is_valid_warm_tenant_namespace(ns: &str) -> bool {
+    ns == LEGACY_NAMESPACE || ns == PUBLIC_NAMESPACE || validate_tenant_id(ns).is_ok()
 }
 
 fn validate_worker_id_prefix(prefix: &str) -> Result<(), TokenStoreError> {
@@ -2986,5 +2993,29 @@ mod tests {
             reopened.get_tenant_policy("t1").unwrap().trial_active_compile_ms,
             575
         );
+    }
+
+    #[test]
+    fn warm_tenant_namespace_validation() {
+        for valid in ["legacy", "public", "org-123", "tenant_a"] {
+            assert!(
+                is_valid_warm_tenant_namespace(valid),
+                "expected {valid:?} to be valid"
+            );
+        }
+        let too_long = "a".repeat(MAX_TENANT_ID_BYTES + 1);
+        for invalid in [
+            "",
+            "PUBLIC",
+            "Legacy",
+            "bad/slash",
+            "bad space",
+            too_long.as_str(),
+        ] {
+            assert!(
+                !is_valid_warm_tenant_namespace(invalid),
+                "expected {invalid:?} to be invalid"
+            );
+        }
     }
 }

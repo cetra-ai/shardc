@@ -345,6 +345,7 @@ async fn sync_worker_stream_with_heartbeat(
             speed_score: 5.0,
             rtt_ms: 1.0,
             ping_seq,
+            warm_tenants: Vec::new(),
         })),
     })
     .await
