@@ -888,7 +888,15 @@ async fn wait_for_worker_ready(
     exec: &mut ExecutionServiceClient<CoordinatorChannel>,
     worker_id: &str,
 ) -> shardc::proto::WorkerSummary {
-    let deadline = Instant::now() + TEST_TIMEOUT;
+    wait_for_worker_ready_timeout(exec, worker_id, TEST_TIMEOUT).await
+}
+
+async fn wait_for_worker_ready_timeout(
+    exec: &mut ExecutionServiceClient<CoordinatorChannel>,
+    worker_id: &str,
+    timeout: Duration,
+) -> shardc::proto::WorkerSummary {
+    let deadline = Instant::now() + timeout;
     loop {
         let status = exec
             .get_cluster_status(GetClusterStatusRequest { host_triple: None })
@@ -902,9 +910,44 @@ async fn wait_for_worker_ready(
         }
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for worker {worker_id} registration"
+            "timed out after {timeout:?} waiting for worker {worker_id} registration"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn wait_for_live_worker_ready(
+    exec: &mut ExecutionServiceClient<CoordinatorChannel>,
+    worker_id: &str,
+    worker: &mut KvmWorkerGuard,
+    timeout: Duration,
+) -> shardc::proto::WorkerSummary {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if worker.task.as_ref().is_some_and(|t| t.is_finished()) {
+            let res = worker
+                .task
+                .take()
+                .unwrap()
+                .await
+                .expect("live worker task panicked");
+            panic!("live worker {worker_id} exited prematurely before registration: {res:?}");
+        }
+        let status = exec
+            .get_cluster_status(GetClusterStatusRequest { host_triple: None })
+            .await
+            .unwrap()
+            .into_inner();
+        if let Some(w) = status.workers.into_iter().find(|w| w.worker_id == worker_id)
+            && !w.toolchains.is_empty()
+        {
+            return w;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out after {timeout:?} waiting for live worker {worker_id} registration"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -1778,7 +1821,7 @@ async fn b4b_live_kvm_multi_tenant_pool_rustc_clang_bitcode_and_drain() {
         store_1,
         Arc::clone(&warm_1),
     );
-    let worker_1 = KvmWorkerGuard::spawn_with_pool(
+    let mut worker_1 = KvmWorkerGuard::spawn_with_pool(
         &coord.coord_url,
         ca_pem.clone(),
         worker_tok.clone(),
@@ -1792,7 +1835,14 @@ async fn b4b_live_kvm_multi_tenant_pool_rustc_clang_bitcode_and_drain() {
         TestCoordinator::exec_client(coord.connect_channel_with_secret(&admin_tok).await);
     let mut admin_svc =
         TestCoordinator::admin_client(coord.connect_channel_with_secret(&admin_tok).await);
-    let w1_summary = wait_for_worker_ready(&mut admin_exec, "w-live-1").await;
+    let live_startup_timeout = Duration::from_secs(180);
+    let w1_summary = wait_for_live_worker_ready(
+        &mut admin_exec,
+        "w-live-1",
+        &mut worker_1,
+        live_startup_timeout,
+    )
+    .await;
     assert_eq!(w1_summary.sandbox_mode, SANDBOX_MODE_KVM_MICROVM);
 
     let tc = first_host_toolchain();
@@ -1941,8 +1991,29 @@ async fn b4b_live_kvm_multi_tenant_pool_rustc_clang_bitcode_and_drain() {
     w2_cfg.worker.jailer_path = Some(probe.jailer_path.clone());
     w2_cfg.worker.mkfs_erofs_path = Some(probe.mkfs_erofs_path.clone());
 
-    let worker_2 = KvmWorkerGuard::spawn_production(w2_cfg);
-    let w2_summary = wait_for_worker_ready(&mut admin_exec, "w-live-2").await;
+    // Pre-populate k2_dir/toolchains by hardlinking already-packed EROFS images from k1_dir so
+    // w-live-2 also exercises ErofsToolchainStore's 0ms pre-packed reuse path on startup.
+    if let Ok(entries) = fs::read_dir(k1_dir.join("toolchains")) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("erofs")
+                && let Some(name) = p.file_name()
+            {
+                let dst = k2_dir.join("toolchains").join(name);
+                if !dst.exists() {
+                    let _ = fs::hard_link(&p, &dst);
+                }
+            }
+        }
+    }
+    let mut worker_2 = KvmWorkerGuard::spawn_production(w2_cfg);
+    let w2_summary = wait_for_live_worker_ready(
+        &mut admin_exec,
+        "w-live-2",
+        &mut worker_2,
+        live_startup_timeout,
+    )
+    .await;
     assert_eq!(w2_summary.sandbox_mode, SANDBOX_MODE_KVM_MICROVM);
     assert!(
         w2_vm_staging.is_dir(),

@@ -677,6 +677,8 @@ mod linux_ops {
             cmd.args(["--sandbox-mode", &cfg.worker_sandbox_mode]);
             cmd.args(["--ready-fd", &w_raw.to_string()]);
             cmd.stdin(Stdio::null());
+            cmd.stdout(Stdio::null());
+            cmd.stderr(Stdio::piped());
             cmd.env_clear();
             cmd.env("HOME", "/home/shardc-guest");
             cmd.env("TMPDIR", cfg.scratch_mount_dir.join("tmp"));
@@ -738,7 +740,7 @@ mod linux_ops {
                 });
             }
 
-            let child = cmd.spawn().with_context(|| {
+            let mut child = cmd.spawn().with_context(|| {
                 format!(
                     "failed to spawn guest worker executable {}",
                     cfg.worker_exe.display()
@@ -746,8 +748,56 @@ mod linux_ops {
             })?;
             drop(w_fd);
 
+            // Continuously drain child stderr into a bounded diagnostic buffer so (a) startup
+            // failures include the exact error line and (b) post-READY writes never EPIPE/block.
+            let stderr_buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>> =
+                std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let stderr_done: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)> =
+                std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+            if let Some(mut child_stderr) = child.stderr.take() {
+                let buf_clone = std::sync::Arc::clone(&stderr_buf);
+                let done_clone = std::sync::Arc::clone(&stderr_done);
+                let _ = std::thread::Builder::new()
+                    .name("guest-worker-stderr".to_string())
+                    .spawn(move || {
+                        const MAX_CAPTURE: usize = 2048;
+                        let mut chunk = [0u8; 512];
+                        while let Ok(n) = child_stderr.read(&mut chunk) {
+                            if n == 0 {
+                                break;
+                            }
+                            if let Ok(mut guard) = buf_clone.lock()
+                                && guard.len() < MAX_CAPTURE
+                            {
+                                let take = (MAX_CAPTURE - guard.len()).min(n);
+                                guard.extend_from_slice(&chunk[..take]);
+                            }
+                        }
+                        if let Ok(mut done) = done_clone.0.lock() {
+                            *done = true;
+                            done_clone.1.notify_all();
+                        }
+                    });
+            }
+
             let worker = SpawnedGuestWorker::new(child);
-            poll_worker_ready(&r_fd, cfg.worker_ready_timeout)?;
+            if let Err(err) = poll_worker_ready(&r_fd, cfg.worker_ready_timeout) {
+                // Give the stderr drainer a brief moment to collect final error lines on EOF.
+                if let Ok(done) = stderr_done.0.lock() {
+                    let _ = stderr_done
+                        .1
+                        .wait_timeout_while(done, Duration::from_millis(200), |d| !*d);
+                }
+                let captured = stderr_buf
+                    .lock()
+                    .ok()
+                    .map(|b| String::from_utf8_lossy(&b).trim().to_string())
+                    .unwrap_or_default();
+                if captured.is_empty() {
+                    return Err(err);
+                }
+                return Err(err.context(format!("guest worker stderr: {captured}")));
+            }
             Ok(worker)
         }
     }

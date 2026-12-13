@@ -261,11 +261,17 @@ mod linux_ops {
     const REQUIRED_CONTROLLERS: &[&str] = &["cpu", "memory", "pids"];
 
     fn write_ignore_not_found(path: &Path, content: &[u8]) -> anyhow::Result<()> {
-        match std::fs::write(path, content) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e).with_context(|| format!("failed writing {}", path.display())),
-        }
+        use std::io::Write as _;
+        // Open without `O_CREAT` so missing optional kernfs/cgroupfs knobs return `ENOENT`, not `EACCES`.
+        let mut file = match std::fs::OpenOptions::new().write(true).open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(e).with_context(|| format!("failed opening {}", path.display()));
+            }
+        };
+        file.write_all(content)
+            .with_context(|| format!("failed writing {}", path.display()))
     }
 
     fn enable_subtree_controllers(dir: &Path, required: &[&str]) -> anyhow::Result<()> {

@@ -559,11 +559,19 @@ mod linux_impl {
     }
 
     fn write_ignore_not_found(path: &Path, content: &[u8]) -> anyhow::Result<()> {
-        match std::fs::write(path, content) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e).with_context(|| format!("failed writing {}", path.display())),
-        }
+        use std::io::Write as _;
+        // Open without `O_CREAT`: on Linux kernfs/cgroupfs, `std::fs::write` (`O_CREAT`) on a
+        // missing optional knob like `memory.swap.max` (when `CONFIG_SWAP=n`) returns `EACCES`
+        // instead of `ENOENT`.
+        let mut file = match std::fs::OpenOptions::new().write(true).open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(e).with_context(|| format!("failed opening {}", path.display()));
+            }
+        };
+        file.write_all(content)
+            .with_context(|| format!("failed writing {}", path.display()))
     }
 
     fn missing_subtree_controllers<'a>(subtree_path: &Path, required: &[&'a str]) -> Vec<&'a str> {
