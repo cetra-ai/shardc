@@ -14,7 +14,7 @@ use crate::action_key::{
     canonical_ws_rel_dir, request_has_tree_bundles, request_needs_glibc,
     request_requires_cranelift, request_requires_host_abi, requested_manifest_dir_mount,
 };
-use crate::cas::{CasKeyMode, CasStore, HotChunkCache};
+use crate::cas::{CasBlobKey, CasError, CasKeyMode, CasStore, HotChunkCache, PinGuard};
 use crate::config::{
     Config, CoordinatorConfig, SANDBOX_MODE_LINUX_NS, normalize_and_validate_sandbox_mode,
     normalize_tenant_pool, validate_pool_name,
@@ -35,6 +35,7 @@ use crate::proto::{
     JobPipelinedMetadata, OutputFile, ShardCompileError, ShardCompleted, ToolchainInfo,
     WorkerHeartbeat, WorkerRegister, WorkerSummary, coordinator_to_worker,
 };
+use crate::s3_cas::{S3CasConfig, S3CasStore};
 use crate::stub::is_stub_eligible_output;
 
 const AUTO_INSTALL_COOLDOWN: Duration = Duration::from_secs(300);
@@ -44,6 +45,72 @@ const MAX_SESSION_ID_LEN: usize = 128;
 pub const LIVE_UPLOAD_RING_MAX_BYTES: usize = 8 * 1024 * 1024;
 const WORKER_UPLOAD_PROVENANCE_TTL: Duration = Duration::from_secs(15 * 60);
 const MAX_UPLOADED_DIGESTS_PER_WORKER_TOKEN: usize = 65_536;
+const S3_SPILL_CHANNEL_CAPACITY: usize = 256;
+const S3_SPILL_MAX_CONCURRENCY: usize = 4;
+const PENDING_PRESIGNED_PRUNE_THRESHOLD: usize = 4096;
+const PENDING_PRESIGNED_MAX_ENTRIES: usize = 16_384;
+
+#[derive(Debug, Clone, Copy)]
+struct PendingPresignedUpload {
+    raw_size_bytes: u64,
+    expires_at: Instant,
+}
+
+struct SpillInflightGuard {
+    inflight: Arc<Mutex<HashSet<String>>>,
+    digest: String,
+}
+
+impl Drop for SpillInflightGuard {
+    fn drop(&mut self) {
+        self.inflight
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.digest);
+    }
+}
+
+async fn run_s3_spill_dispatcher(
+    mut rx: mpsc::Receiver<(String, u64)>,
+    cas: Arc<CasStore>,
+    s3: Arc<S3CasStore>,
+    inflight: Arc<Mutex<HashSet<String>>>,
+) {
+    let sem = Arc::new(tokio::sync::Semaphore::new(S3_SPILL_MAX_CONCURRENCY));
+    while let Some((digest, raw_size_bytes)) = rx.recv().await {
+        let sem = Arc::clone(&sem);
+        let cas = Arc::clone(&cas);
+        let s3 = Arc::clone(&s3);
+        let inflight = Arc::clone(&inflight);
+        tokio::spawn(async move {
+            let _guard = SpillInflightGuard {
+                inflight,
+                digest: digest.clone(),
+            };
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return;
+            };
+            if s3.contains(&digest) {
+                return;
+            }
+            let key = CasBlobKey::new(&digest, false);
+            let Ok(_pin) = cas.pin(&key, Duration::ZERO) else {
+                return;
+            };
+            let Ok(path) = cas.blob_path(&key) else {
+                return;
+            };
+            if let Err(err) = s3.put_zstd_from_file(&digest, &path, raw_size_bytes).await {
+                tracing::warn!(
+                    %digest,
+                    raw_size_bytes,
+                    error = %err,
+                    "background S3 CAS spill upload failed"
+                );
+            }
+        });
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum LiveUploadTerminal {
@@ -393,6 +460,7 @@ pub enum SessionLeaseError {
 struct ActiveSessionLease {
     expires_at: Instant,
     digests: HashSet<String>,
+    s3_digests: HashSet<String>,
 }
 
 #[derive(Debug)]
@@ -409,6 +477,7 @@ struct SessionLeaseInner {
     total_pinned_bytes: u64,
     ns_pinned_blobs: HashMap<String, HashMap<String, (u64, usize)>>,
     ns_pinned_bytes: HashMap<String, u64>,
+    s3_pinned_digests: HashMap<String, usize>,
     last_cap_warn: Option<Instant>,
 }
 
@@ -945,6 +1014,8 @@ pub struct CoordinatorMetricsSnapshot {
     pub pool_wait_queue_depth: std::collections::BTreeMap<String, usize>,
     pub cas_bytes: u64,
     pub cas_blobs: u64,
+    pub s3_cas_blobs: u64,
+    pub s3_cas_bytes: u64,
     pub tenant_active_jobs: HashMap<String, usize>,
     pub tenant_queued_jobs: HashMap<String, usize>,
     pub tenant_private_cas_bytes: HashMap<String, u64>,
@@ -966,6 +1037,10 @@ pub struct CoordinatorState {
     pub builds: Arc<BuildStore>,
     pub prewarm_queue: Arc<PrewarmQueueStore>,
     pub live_uploads: Arc<LiveUploadRegistry>,
+    pub s3_cas: Option<Arc<S3CasStore>>,
+    s3_spill_tx: Mutex<Option<mpsc::Sender<(String, u64)>>>,
+    s3_spill_inflight: Arc<Mutex<HashSet<String>>>,
+    pending_presigned_uploads: Mutex<HashMap<(String, String), PendingPresignedUpload>>,
     inner: Mutex<RegistryInner>,
     worker_cas_auth: Mutex<WorkerCasAuthInner>,
     session_leases: Mutex<SessionLeaseInner>,
@@ -1116,6 +1191,58 @@ impl CoordinatorState {
         builds: Arc<BuildStore>,
         prewarm_queue: Arc<PrewarmQueueStore>,
     ) -> Arc<Self> {
+        Self::with_auth_visibility_usage_builds_prewarm_and_s3_cas(
+            cas,
+            action_cache,
+            config,
+            crates_io_fetcher,
+            auth_store,
+            cas_visibility,
+            usage,
+            builds,
+            prewarm_queue,
+            None,
+        )
+    }
+
+    pub fn with_s3_cas(
+        cas: Arc<CasStore>,
+        action_cache: Arc<ActionCache>,
+        config: CoordinatorConfig,
+        s3_cas: Option<Arc<S3CasStore>>,
+    ) -> Arc<Self> {
+        let crates_io_fetcher = build_crates_io_fetcher(&config);
+        let prewarm_queue = PrewarmQueueStore::in_memory(
+            config.prewarm_max_queue_entries,
+            config.prewarm_max_attempts,
+        );
+        Self::with_auth_visibility_usage_builds_prewarm_and_s3_cas(
+            cas,
+            action_cache,
+            config,
+            crates_io_fetcher,
+            None,
+            None,
+            UsageStore::in_memory(),
+            BuildStore::in_memory(),
+            prewarm_queue,
+            s3_cas,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_auth_visibility_usage_builds_prewarm_and_s3_cas(
+        cas: Arc<CasStore>,
+        action_cache: Arc<ActionCache>,
+        config: CoordinatorConfig,
+        crates_io_fetcher: Option<Arc<CratesIoFetcher>>,
+        auth_store: Option<Arc<TokenStore>>,
+        cas_visibility: Option<Arc<CasVisibilityStore>>,
+        usage: Arc<UsageStore>,
+        builds: Arc<BuildStore>,
+        prewarm_queue: Arc<PrewarmQueueStore>,
+        s3_cas: Option<Arc<S3CasStore>>,
+    ) -> Arc<Self> {
         let hot_cache = HotChunkCache::new(config.hot_cache_max_bytes);
         action_cache.set_max_private_entries_per_namespace(
             (config.max_private_ac_entries_per_tenant > 0)
@@ -1129,8 +1256,16 @@ impl CoordinatorState {
             );
             let vis_e = Arc::clone(vis);
             let hot_e = Arc::clone(&hot_cache);
+            let s3_e = s3_cas.clone();
             cas.set_eviction_hook(Arc::new(move |digests| {
-                if let Err(err) = vis_e.remove_evicted_digests(digests) {
+                let non_s3: Vec<String> = digests
+                    .iter()
+                    .filter(|d| s3_e.as_ref().is_none_or(|s3| !s3.contains(d)))
+                    .cloned()
+                    .collect();
+                if !non_s3.is_empty()
+                    && let Err(err) = vis_e.remove_evicted_digests(&non_s3)
+                {
                     tracing::warn!(
                         error = %err,
                         "failed to prune evicted digests from cas_visibility"
@@ -1165,6 +1300,10 @@ impl CoordinatorState {
             builds,
             prewarm_queue,
             live_uploads: Arc::new(LiveUploadRegistry::default()),
+            s3_cas,
+            s3_spill_tx: Mutex::new(None),
+            s3_spill_inflight: Arc::new(Mutex::new(HashSet::new())),
+            pending_presigned_uploads: Mutex::new(HashMap::new()),
             inner: Mutex::new(RegistryInner::default()),
             worker_cas_auth: Mutex::new(WorkerCasAuthInner::default()),
             session_leases: Mutex::new(SessionLeaseInner::default()),
@@ -1201,9 +1340,17 @@ impl CoordinatorState {
             config.coordinator.action_cache_max_entries,
             config.coordinator.action_cache_max_bytes,
         )?);
+        let s3_cas = match S3CasConfig::from_coordinator_config(&config.coordinator)? {
+            Some(cfg) => Some(S3CasStore::open(&config.coordinator_s3_index_path(), cfg)?),
+            None => None,
+        };
         let cas_visibility = if config.coordinator.multi_tenant {
             let vis = CasVisibilityStore::open(&config.coordinator_cas_visibility_path())?;
-            vis.reconcile_with_cas(&cas.all_digests())?;
+            let mut live_digests = cas.all_digests();
+            if let Some(ref s3) = s3_cas {
+                live_digests.extend(s3.all_digests());
+            }
+            vis.reconcile_with_cas(&live_digests)?;
             Some(vis)
         } else {
             None
@@ -1216,7 +1363,7 @@ impl CoordinatorState {
             config.coordinator.prewarm_max_attempts,
         )?;
         let crates_io_fetcher = build_crates_io_fetcher(&config.coordinator);
-        Ok(Self::with_auth_visibility_usage_builds_and_prewarm(
+        Ok(Self::with_auth_visibility_usage_builds_prewarm_and_s3_cas(
             cas,
             action_cache,
             config.coordinator.clone(),
@@ -1226,6 +1373,7 @@ impl CoordinatorState {
             usage,
             builds,
             prewarm_queue,
+            s3_cas,
         ))
     }
 
@@ -3858,7 +4006,7 @@ impl CoordinatorState {
                     release_session_digests_locked(
                         &mut leases,
                         &key.0,
-                        removed.digests,
+                        removed,
                         &mut freed_guards,
                     );
                 }
@@ -3887,6 +4035,7 @@ impl CoordinatorState {
                         ActiveSessionLease {
                             expires_at,
                             digests: HashSet::new(),
+                            s3_digests: HashSet::new(),
                         },
                     );
                     Ok(ttl_secs)
@@ -3918,7 +4067,7 @@ impl CoordinatorState {
                 release_session_digests_locked(
                     &mut leases,
                     namespace,
-                    removed.digests,
+                    removed,
                     &mut freed_guards,
                 );
                 true
@@ -3957,7 +4106,7 @@ impl CoordinatorState {
                     release_session_digests_locked(
                         &mut leases,
                         &key.0,
-                        removed.digests,
+                        removed,
                         &mut freed_guards,
                     );
                 }
@@ -3992,7 +4141,7 @@ impl CoordinatorState {
                     release_session_digests_locked(
                         &mut leases,
                         &key.0,
-                        removed.digests,
+                        removed,
                         &mut freed_guards,
                     );
                 }
@@ -4029,7 +4178,7 @@ impl CoordinatorState {
         let cas_max_bytes = self.cas.max_bytes();
         let max_pin_bytes = ((cas_max_bytes as f64) * self.config.session_lease_max_fraction)
             .clamp(0.0, cas_max_bytes as f64) as u64;
-        if max_pin_bytes == 0 {
+        if max_pin_bytes == 0 && self.s3_cas.is_none() {
             return;
         }
 
@@ -4063,11 +4212,13 @@ impl CoordinatorState {
                 if leases
                     .sessions
                     .get(&key)
-                    .is_some_and(|l| l.digests.contains(&d))
+                    .is_some_and(|l| l.digests.contains(&d) || l.s3_digests.contains(&d))
                 {
                     continue;
                 }
-                if let Some(existing_size) = leases.pinned_blobs.get(&d).map(|b| b.size_bytes) {
+                if max_pin_bytes > 0
+                    && let Some(existing_size) = leases.pinned_blobs.get(&d).map(|b| b.size_bytes)
+                {
                     if ns_allows_pin_locked(leases, namespace, &d, existing_size, max_ns_pin_bytes)
                     {
                         leases
@@ -4102,11 +4253,41 @@ impl CoordinatorState {
 
         let mut unused_guards: Vec<crate::cas::PinGuard> = Vec::new();
         for d in need_pin {
-            let Ok((guard, size_bytes)) = self
-                .cas
-                .pin_with_size(&crate::cas::CasBlobKey::new(&d, false), CAS_PIN_GRACE)
-            else {
-                continue;
+            let pin_attempt = if max_pin_bytes == 0 {
+                Err(CasError::NotFound(d.clone()))
+            } else {
+                self.cas
+                    .pin_with_size(&CasBlobKey::new(&d, false), CAS_PIN_GRACE)
+            };
+            let (guard, size_bytes) = match pin_attempt {
+                Ok(pair) => pair,
+                Err(CasError::NotFound(_)) => {
+                    if self.s3_cas.as_ref().is_some_and(|s3| s3.contains(&d)) {
+                        let check_now = Instant::now();
+                        let should_break = {
+                            let mut leases_guard = self
+                                .session_leases
+                                .lock()
+                                .expect("session leases mutex poisoned");
+                            let leases = &mut *leases_guard;
+                            if let Some(lease) = leases.sessions.get_mut(&key)
+                                && lease.expires_at > check_now
+                            {
+                                if lease.s3_digests.insert(d.clone()) {
+                                    *leases.s3_pinned_digests.entry(d).or_insert(0) += 1;
+                                }
+                                false
+                            } else {
+                                true
+                            }
+                        };
+                        if should_break {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                Err(_) => continue,
             };
             let check_now = Instant::now();
             let should_break = {
@@ -4339,7 +4520,10 @@ impl CoordinatorState {
                 if vis.namespace_stats(namespace).1 <= max_private_cas_bytes {
                     return evicted_count;
                 }
-                if skip_digests.contains(&digest.as_str()) || self.cas.is_pinned(&digest) {
+                if skip_digests.contains(&digest.as_str())
+                    || self.cas.is_pinned(&digest)
+                    || self.is_session_s3_pinned(&digest)
+                {
                     skipped_in_page += 1;
                     continue;
                 }
@@ -4497,6 +4681,7 @@ impl CoordinatorState {
 
         let tenant_usage_totals = self.usage.snapshot_all_totals();
         let prewarm_queue_counts = self.prewarm_queue.snapshot_counts();
+        let (s3_cas_blobs, s3_cas_bytes) = self.s3_cas.as_ref().map_or((0, 0), |s| s.stats());
 
         CoordinatorMetricsSnapshot {
             workers_connected,
@@ -4509,12 +4694,133 @@ impl CoordinatorState {
             pool_wait_queue_depth,
             cas_bytes: cas_stats.total_bytes,
             cas_blobs: cas_stats.blob_count,
+            s3_cas_blobs,
+            s3_cas_bytes,
             tenant_active_jobs,
             tenant_queued_jobs,
             tenant_private_cas_bytes,
             tenant_session_pinned_bytes,
             tenant_usage_totals,
             prewarm_queue_counts,
+        }
+    }
+
+    pub fn is_session_s3_pinned(&self, digest: &str) -> bool {
+        self.session_leases
+            .lock()
+            .expect("session leases mutex poisoned")
+            .s3_pinned_digests
+            .contains_key(digest)
+    }
+
+    pub fn pin_or_verify_blob_any_tier(
+        &self,
+        digest: &str,
+        grace: Duration,
+    ) -> Result<(Option<PinGuard>, u64), CasError> {
+        match self
+            .cas
+            .pin_with_size(&CasBlobKey::new(digest, false), grace)
+        {
+            Ok((pin, size)) => Ok((Some(pin), size)),
+            Err(CasError::NotFound(_)) => {
+                if let Some(meta) = self.s3_cas.as_ref().and_then(|s3| s3.get_meta(digest)) {
+                    Ok((None, meta.raw_size_bytes))
+                } else {
+                    Err(CasError::NotFound(digest.to_string()))
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn record_pending_presigned_upload(
+        &self,
+        caller_key: &str,
+        digest: &str,
+        raw_size_bytes: u64,
+        ttl: Duration,
+    ) -> bool {
+        let now = Instant::now();
+        let expires_at = now + ttl;
+        let mut pending = self
+            .pending_presigned_uploads
+            .lock()
+            .expect("pending_presigned_uploads mutex poisoned");
+        if pending.len() >= PENDING_PRESIGNED_PRUNE_THRESHOLD {
+            pending.retain(|_, v| v.expires_at > now);
+        }
+        let key = (caller_key.to_string(), digest.to_string());
+        if pending.len() >= PENDING_PRESIGNED_MAX_ENTRIES && !pending.contains_key(&key) {
+            return false;
+        }
+        pending.insert(
+            key,
+            PendingPresignedUpload {
+                raw_size_bytes,
+                expires_at,
+            },
+        );
+        true
+    }
+
+    pub fn take_pending_presigned_upload(&self, caller_key: &str, digest: &str) -> Option<u64> {
+        let now = Instant::now();
+        let mut pending = self
+            .pending_presigned_uploads
+            .lock()
+            .expect("pending_presigned_uploads mutex poisoned");
+        let entry = pending.remove(&(caller_key.to_string(), digest.to_string()))?;
+        (entry.expires_at > now).then_some(entry.raw_size_bytes)
+    }
+
+    pub fn enqueue_s3_spill(&self, digest: String, raw_size_bytes: u64) {
+        let Some(ref s3) = self.s3_cas else {
+            return;
+        };
+        if raw_size_bytes < s3.tier_threshold_bytes() || s3.contains(&digest) {
+            return;
+        }
+        {
+            let mut inflight = self
+                .s3_spill_inflight
+                .lock()
+                .expect("s3_spill_inflight mutex poisoned");
+            if !inflight.insert(digest.clone()) {
+                return;
+            }
+        }
+        let tx = {
+            let mut tx_guard = self.s3_spill_tx.lock().expect("s3_spill_tx mutex poisoned");
+            if tx_guard.as_ref().is_some_and(|tx| tx.is_closed()) {
+                *tx_guard = None;
+            }
+            if let Some(ref existing) = *tx_guard {
+                Some(existing.clone())
+            } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let (tx, rx) = mpsc::channel::<(String, u64)>(S3_SPILL_CHANNEL_CAPACITY);
+                let cas = Arc::clone(&self.cas);
+                let s3 = Arc::clone(s3);
+                let inflight = Arc::clone(&self.s3_spill_inflight);
+                handle.spawn(run_s3_spill_dispatcher(rx, cas, s3, inflight));
+                *tx_guard = Some(tx.clone());
+                Some(tx)
+            } else {
+                None
+            }
+        };
+        let Some(tx) = tx else {
+            self.s3_spill_inflight
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&digest);
+            return;
+        };
+        if tx.try_send((digest.clone(), raw_size_bytes)).is_err() {
+            self.s3_spill_inflight
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&digest);
         }
     }
 }
@@ -4636,10 +4942,18 @@ fn maybe_warn_session_pin_cap(
 fn release_session_digests_locked(
     leases: &mut SessionLeaseInner,
     namespace: &str,
-    digests: HashSet<String>,
+    removed: ActiveSessionLease,
     freed_guards: &mut Vec<PinnedSessionBlob>,
 ) {
-    for digest in digests {
+    for digest in removed.s3_digests {
+        if let Some(ref_count) = leases.s3_pinned_digests.get_mut(&digest) {
+            *ref_count = ref_count.saturating_sub(1);
+            if *ref_count == 0 {
+                leases.s3_pinned_digests.remove(&digest);
+            }
+        }
+    }
+    for digest in removed.digests {
         if let Some(ns_map) = leases.ns_pinned_blobs.get_mut(namespace)
             && let Some((size_bytes, ns_ref)) = ns_map.get_mut(&digest)
         {
@@ -11148,5 +11462,408 @@ mod tests {
             assert_eq!(st.cluster_cores, 0);
             assert_eq!(st.advertised_burst_cores, 0);
         }
+    }
+
+    fn test_s3_config(endpoint_url: Option<String>, tier_threshold_bytes: u64) -> S3CasConfig {
+        S3CasConfig {
+            bucket: "test-bucket".to_string(),
+            region: "us-east-1".to_string(),
+            endpoint_url,
+            prefix: "cas/".to_string(),
+            tier_threshold_bytes,
+            presign_ttl_secs: 300,
+            access_key_id: "AKIAIOSFODNN7EXAMPLE".to_string(),
+            secret_access_key: crate::transport::AuthTokenSecret::new(
+                "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+            )
+            .unwrap(),
+            session_token: None,
+        }
+    }
+
+    #[test]
+    fn s3_backed_blob_survives_ssd_eviction_and_visibility_reconcile() {
+        let dir = TempDir::new().unwrap();
+        let cas = CasStore::open(dir.path().join("cas"), CasKeyMode::DigestOnly, 1024 * 1024).unwrap();
+        let ac = Arc::new(ActionCache::open(&dir.path().join("ac.db"), 100, 1024 * 1024).unwrap());
+        let vis = CasVisibilityStore::open(&dir.path().join("vis.db")).unwrap();
+        let s3 = S3CasStore::open(
+            &dir.path().join("s3_cas_index.db"),
+            test_s3_config(Some("http://127.0.0.1:9".to_string()), 128 * 1024),
+        )
+        .unwrap();
+
+        let state = CoordinatorState::with_auth_visibility_usage_builds_prewarm_and_s3_cas(
+            Arc::clone(&cas),
+            Arc::clone(&ac),
+            CoordinatorConfig {
+                multi_tenant: true,
+                ..CoordinatorConfig::default()
+            },
+            None,
+            None,
+            Some(Arc::clone(&vis)),
+            UsageStore::in_memory(),
+            BuildStore::in_memory(),
+            PrewarmQueueStore::in_memory(16, 2),
+            Some(Arc::clone(&s3)),
+        );
+
+        let s3_payload = b"s3-backed-evictable-from-ssd";
+        let ssd_payload = b"ssd-only-evictable-payload";
+        let d_s3 = cas.put_bytes(None, false, s3_payload, Duration::from_secs(60)).unwrap();
+        let d_ssd = cas.put_bytes(None, false, ssd_payload, Duration::from_secs(60)).unwrap();
+        vis.record_blob("acme", &d_s3, s3_payload.len() as u64).unwrap();
+        vis.record_blob("acme", &d_ssd, ssd_payload.len() as u64).unwrap();
+        s3.record_uploaded(&d_s3, s3_payload.len() as u64, 16).unwrap();
+
+        state.hot_cache.insert(
+            d_s3.clone(),
+            Arc::new(vec![BlobChunk {
+                digest: d_s3.clone(),
+                total_size: s3_payload.len() as u64,
+                offset: 0,
+                raw_len: s3_payload.len() as u32,
+                zstd_data: s3_payload.to_vec(),
+                session_id: String::new(),
+            }]),
+        );
+        state.hot_cache.insert(
+            d_ssd.clone(),
+            Arc::new(vec![BlobChunk {
+                digest: d_ssd.clone(),
+                total_size: ssd_payload.len() as u64,
+                offset: 0,
+                raw_len: ssd_payload.len() as u32,
+                zstd_data: ssd_payload.to_vec(),
+                session_id: String::new(),
+            }]),
+        );
+        assert!(state.hot_cache.get(&d_s3).is_some());
+        assert!(state.hot_cache.get(&d_ssd).is_some());
+
+        // Evict all SSD blobs past CAS_PIN_GRACE: visibility must survive for d_s3,
+        // be pruned for d_ssd, and hot_cache must be cleared for BOTH.
+        let evicted = cas.evict_to_bytes_at(0, Instant::now() + Duration::from_secs(120));
+        assert_eq!(evicted, 2);
+        assert!(vis.is_visible("acme", &d_s3));
+        assert!(!vis.is_visible("acme", &d_ssd));
+        assert!(state.hot_cache.get(&d_s3).is_none());
+        assert!(state.hot_cache.get(&d_ssd).is_none());
+
+        // Restart-safe visibility reconciliation via CoordinatorState::open unions SSD + S3 index.
+        let restart_dir = TempDir::new().unwrap();
+        let mut restart_cfg = Config {
+            data_dir: Some(restart_dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                cas_max_bytes: 0, // also verify S3-only session pin works when max_pin_bytes == 0
+                s3_bucket: Some("test-bucket".to_string()),
+                s3_region: "us-east-1".to_string(),
+                s3_endpoint_url: Some("http://127.0.0.1:9".to_string()),
+                s3_access_key_id: Some("AKIAIOSFODNN7EXAMPLE".to_string()),
+                s3_secret_access_key: Some(
+                    crate::transport::AuthTokenSecret::new(
+                        "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+                    )
+                    .unwrap(),
+                ),
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        restart_cfg.coordinator.session_lease_ttl_secs = 60;
+
+        let s3_only_pinned = blake3::hash(b"restart-s3-only-pinned").to_hex().to_string();
+        let s3_only_unpinned = blake3::hash(b"restart-s3-only-unpinned").to_hex().to_string();
+        let dangling_digest = blake3::hash(b"restart-dangling").to_hex().to_string();
+        {
+            let pre_s3 = S3CasStore::open(
+                &restart_cfg.coordinator_s3_index_path(),
+                S3CasConfig::from_coordinator_config(&restart_cfg.coordinator).unwrap().unwrap(),
+            )
+            .unwrap();
+            pre_s3.record_uploaded(&s3_only_pinned, 500, 120).unwrap();
+            pre_s3.record_uploaded(&s3_only_unpinned, 500, 120).unwrap();
+
+            let pre_vis =
+                CasVisibilityStore::open(&restart_cfg.coordinator_cas_visibility_path()).unwrap();
+            pre_vis.record_blob("acme", &s3_only_pinned, 500).unwrap();
+            pre_vis.record_blob("acme", &s3_only_unpinned, 500).unwrap();
+            pre_vis.record_blob("acme", &dangling_digest, 500).unwrap();
+        }
+
+        let reopened = CoordinatorState::open(&restart_cfg).unwrap();
+        let reopened_vis = reopened.cas_visibility.as_ref().unwrap();
+        assert!(reopened_vis.is_visible("acme", &s3_only_pinned));
+        assert!(reopened_vis.is_visible("acme", &s3_only_unpinned));
+        assert!(!reopened_vis.is_visible("acme", &dangling_digest));
+
+        // Active BwoB session S3-only pin works even when cas_max_bytes == 0,
+        // deduplicates repeated pins in the same session, and survives soft-LRU quota eviction.
+        let t0 = Instant::now();
+        assert_eq!(reopened.renew_session_lease_in("acme", "s1", t0), Ok(60));
+        reopened.pin_digests_for_session_in("acme", "s1", None, [s3_only_pinned.as_str()]);
+        reopened.pin_digests_for_session_in("acme", "s1", None, [s3_only_pinned.as_str()]);
+        assert!(reopened.is_session_s3_pinned(&s3_only_pinned));
+        assert_eq!(reopened.session_lease_pinned_bytes(), 0);
+        {
+            let leases = reopened.session_leases.lock().unwrap();
+            assert_eq!(leases.s3_pinned_digests.get(&s3_only_pinned).copied(), Some(1));
+        }
+
+        // Second session pins the same digest (refcount -> 2), then expires/releases.
+        assert_eq!(reopened.renew_session_lease_in("acme", "s2", t0), Ok(60));
+        reopened.pin_digests_for_session_in("acme", "s2", None, [s3_only_pinned.as_str()]);
+        {
+            let leases = reopened.session_leases.lock().unwrap();
+            assert_eq!(leases.s3_pinned_digests.get(&s3_only_pinned).copied(), Some(2));
+        }
+
+        // Soft-LRU eviction with 1-byte cap evicts s3_only_unpinned but preserves s3_only_pinned.
+        let soft_evicted = reopened.enforce_tenant_private_cas_quota("acme", 1, &[]);
+        assert_eq!(soft_evicted, 1);
+        assert!(reopened_vis.is_visible("acme", &s3_only_pinned));
+        assert!(!reopened_vis.is_visible("acme", &s3_only_unpinned));
+
+        // Missing/expired session lease exits pin_digests_for_session_in cleanly without pinning.
+        reopened.pin_digests_for_session_in("acme", "missing-sess", None, [s3_only_unpinned.as_str()]);
+        assert!(!reopened.is_session_s3_pinned(&s3_only_unpinned));
+
+        // Releasing both sessions drops s3_pinned_digests refcount to 0, allowing eviction.
+        assert!(reopened.release_session_lease_in("acme", "s1"));
+        assert!(reopened.is_session_s3_pinned(&s3_only_pinned));
+        assert!(reopened.release_session_lease_in("acme", "s2"));
+        assert!(!reopened.is_session_s3_pinned(&s3_only_pinned));
+        let final_evicted = reopened.enforce_tenant_private_cas_quota("acme", 1, &[]);
+        assert_eq!(final_evicted, 1);
+        assert!(!reopened_vis.is_visible("acme", &s3_only_pinned));
+    }
+
+    #[tokio::test]
+    async fn s3_spill_uploads_large_blob_and_skips_small_blob() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let uploaded_puts = Arc::new(Mutex::new(Vec::<(String, Vec<u8>)>::new()));
+        let puts_srv = Arc::clone(&uploaded_puts);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let puts = Arc::clone(&puts_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let header_text = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let mut lines = header_text.split("\r\n");
+                    let req_line = lines.next().unwrap_or("");
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("").to_string();
+                    let mut content_length = 0usize;
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    while buf.len() < header_end + content_length {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = buf[header_end..header_end + content_length].to_vec();
+                    if method == "PUT" {
+                        puts.lock().unwrap().push((path, body));
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    } else {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let dir = TempDir::new().unwrap();
+        let cas = CasStore::open(dir.path().join("cas"), CasKeyMode::DigestOnly, 4 * 1024 * 1024)
+            .unwrap();
+        let ac = Arc::new(ActionCache::open(&dir.path().join("ac.db"), 100, 1024 * 1024).unwrap());
+        let s3 = S3CasStore::open(
+            &dir.path().join("s3_cas_index.db"),
+            test_s3_config(Some(format!("http://{addr}")), 1024),
+        )
+        .unwrap();
+        let state = CoordinatorState::with_s3_cas(
+            Arc::clone(&cas),
+            ac,
+            CoordinatorConfig::default(),
+            Some(Arc::clone(&s3)),
+        );
+
+        let small_payload = vec![0x11u8; 512];
+        let large_payload: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
+        let small_digest = cas
+            .put_bytes(None, false, &small_payload, Duration::from_secs(60))
+            .unwrap();
+        let large_digest = cas
+            .put_bytes(None, false, &large_payload, Duration::from_secs(60))
+            .unwrap();
+
+        state.enqueue_s3_spill(small_digest.clone(), small_payload.len() as u64);
+        // Enqueue large blob twice to verify in-flight deduplication.
+        state.enqueue_s3_spill(large_digest.clone(), large_payload.len() as u64);
+        state.enqueue_s3_spill(large_digest.clone(), large_payload.len() as u64);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let done = s3.contains(&large_digest)
+                && state.s3_spill_inflight.lock().unwrap().is_empty();
+            if done {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for background S3 spill upload"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        assert!(!s3.contains(&small_digest));
+        let puts = uploaded_puts.lock().unwrap();
+        assert_eq!(puts.len(), 1);
+        assert!(puts[0].0.contains(&large_digest));
+        let decoded = zstd::stream::decode_all(&puts[0].1[..]).unwrap();
+        assert_eq!(decoded, large_payload);
+
+        let snap = state.metrics_snapshot();
+        assert_eq!(snap.s3_cas_blobs, 1);
+        assert_eq!(snap.s3_cas_bytes, large_payload.len() as u64);
+
+        srv.abort();
+    }
+
+    #[test]
+    fn pin_or_verify_blob_any_tier_and_pending_upload_tickets() {
+        let dir = TempDir::new().unwrap();
+        let cas = CasStore::open(dir.path().join("cas"), CasKeyMode::DigestOnly, 1024 * 1024).unwrap();
+        let ac = Arc::new(ActionCache::open(&dir.path().join("ac.db"), 100, 1024 * 1024).unwrap());
+        let s3 = S3CasStore::open(
+            &dir.path().join("s3_cas_index.db"),
+            test_s3_config(Some("http://127.0.0.1:9".to_string()), 128 * 1024),
+        )
+        .unwrap();
+        let state = CoordinatorState::with_s3_cas(
+            Arc::clone(&cas),
+            ac,
+            CoordinatorConfig::default(),
+            Some(Arc::clone(&s3)),
+        );
+
+        let ssd_payload = b"tier1-ssd-blob";
+        let ssd_digest = cas
+            .put_bytes(None, false, ssd_payload, Duration::from_secs(60))
+            .unwrap();
+        let s3_only_digest = blake3::hash(b"tier2-s3-only-blob").to_hex().to_string();
+        s3.record_uploaded(&s3_only_digest, 200_000, 42_000).unwrap();
+        let missing_digest = blake3::hash(b"not-anywhere").to_hex().to_string();
+
+        let (ssd_pin, ssd_size) = state
+            .pin_or_verify_blob_any_tier(&ssd_digest, Duration::from_secs(5))
+            .unwrap();
+        assert!(ssd_pin.is_some());
+        assert_eq!(ssd_size, ssd_payload.len() as u64);
+        drop(ssd_pin);
+
+        let (s3_pin, s3_size) = state
+            .pin_or_verify_blob_any_tier(&s3_only_digest, Duration::from_secs(5))
+            .unwrap();
+        assert!(s3_pin.is_none());
+        assert_eq!(s3_size, 200_000);
+
+        assert!(matches!(
+            state.pin_or_verify_blob_any_tier(&missing_digest, Duration::from_secs(5)),
+            Err(CasError::NotFound(_))
+        ));
+        assert!(matches!(
+            state.pin_or_verify_blob_any_tier("not-a-valid-digest", Duration::from_secs(5)),
+            Err(CasError::InvalidDigest(_))
+        ));
+
+        // Enqueueing spill outside a Tokio runtime returns cleanly without leaking inflight.
+        state.enqueue_s3_spill(ssd_digest.clone(), 256 * 1024);
+        assert!(state.s3_spill_inflight.lock().unwrap().is_empty());
+
+        // Pending pre-signed upload tickets: single-use, TTL expiry, pruning, and hard cap.
+        assert!(state.record_pending_presigned_upload("w-1", &s3_only_digest, 1234, Duration::from_secs(60)));
+        assert_eq!(state.take_pending_presigned_upload("w-1", &s3_only_digest), Some(1234));
+        assert_eq!(state.take_pending_presigned_upload("w-1", &s3_only_digest), None);
+
+        assert!(state.record_pending_presigned_upload("w-1", &s3_only_digest, 555, Duration::ZERO));
+        assert_eq!(state.take_pending_presigned_upload("w-1", &s3_only_digest), None);
+
+        // Expired entries >= 4096 are pruned on insert.
+        for i in 0..PENDING_PRESIGNED_PRUNE_THRESHOLD {
+            assert!(state.record_pending_presigned_upload(
+                "w-prune",
+                &format!("expired-{i}"),
+                10,
+                Duration::ZERO,
+            ));
+        }
+        assert_eq!(
+            state.pending_presigned_uploads.lock().unwrap().len(),
+            PENDING_PRESIGNED_PRUNE_THRESHOLD
+        );
+        assert!(state.record_pending_presigned_upload("w-prune", "fresh", 99, Duration::from_secs(60)));
+        assert_eq!(state.pending_presigned_uploads.lock().unwrap().len(), 1);
+        assert_eq!(state.take_pending_presigned_upload("w-prune", "fresh"), Some(99));
+
+        // Hard cap at 16,384 live entries rejects new keys while allowing updates to existing keys.
+        for i in 0..PENDING_PRESIGNED_MAX_ENTRIES {
+            assert!(state.record_pending_presigned_upload(
+                "w-cap",
+                &format!("k-{i}"),
+                i as u64,
+                Duration::from_secs(60),
+            ));
+        }
+        assert!(!state.record_pending_presigned_upload(
+            "w-cap",
+            "overflow",
+            1,
+            Duration::from_secs(60),
+        ));
+        assert!(state.record_pending_presigned_upload(
+            "w-cap",
+            "k-0",
+            777,
+            Duration::from_secs(60),
+        ));
+        assert_eq!(state.take_pending_presigned_upload("w-cap", "k-0"), Some(777));
     }
 }

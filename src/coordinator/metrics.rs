@@ -96,6 +96,20 @@ pub fn render_prometheus_metrics(state: &CoordinatorState) -> String {
     let _ = writeln!(out, "# TYPE shardc_cas_blobs gauge");
     let _ = writeln!(out, "shardc_cas_blobs {}", snap.cas_blobs);
 
+    let _ = writeln!(
+        out,
+        "# HELP shardc_s3_cas_blobs Number of blobs indexed in the Tier-2 S3 CAS."
+    );
+    let _ = writeln!(out, "# TYPE shardc_s3_cas_blobs gauge");
+    let _ = writeln!(out, "shardc_s3_cas_blobs {}", snap.s3_cas_blobs);
+
+    let _ = writeln!(
+        out,
+        "# HELP shardc_s3_cas_bytes Total uncompressed bytes indexed in the Tier-2 S3 CAS."
+    );
+    let _ = writeln!(out, "# TYPE shardc_s3_cas_bytes gauge");
+    let _ = writeln!(out, "shardc_s3_cas_bytes {}", snap.s3_cas_bytes);
+
     let active_jobs: BTreeMap<&str, usize> = snap
         .tenant_active_jobs
         .iter()
@@ -916,5 +930,57 @@ mod tests {
         let idle_rendered = render_prometheus_metrics(&state);
         assert!(idle_rendered.contains("shardc_cluster_idle_seconds "));
         assert!(!idle_rendered.contains("shardc_pool_wait_queue_depth{"));
+    }
+
+    #[test]
+    fn prometheus_metrics_renders_s3_cas_gauges() {
+        use crate::s3_cas::{S3CasConfig, S3CasStore};
+        use crate::transport::AuthTokenSecret;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(
+            tmp.path().join("cas"),
+            CasKeyMode::DigestOnly,
+            1024 * 1024,
+        )
+        .unwrap();
+        let ac = Arc::new(
+            ActionCache::open(&tmp.path().join("ac.db"), 100, 1024 * 1024).unwrap(),
+        );
+        let s3_cfg = S3CasConfig {
+            bucket: "test-bucket".to_string(),
+            region: "us-east-1".to_string(),
+            endpoint_url: Some("http://127.0.0.1:9".to_string()),
+            prefix: "cas/".to_string(),
+            tier_threshold_bytes: 128 * 1024,
+            presign_ttl_secs: 300,
+            access_key_id: "AKIAIOSFODNN7EXAMPLE".to_string(),
+            secret_access_key: AuthTokenSecret::new(
+                "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+            )
+            .unwrap(),
+            session_token: None,
+        };
+        let s3 = S3CasStore::open(&tmp.path().join("s3_cas_index.db"), s3_cfg).unwrap();
+        let d1 = blake3::hash(b"s3-blob-one").to_hex().to_string();
+        let d2 = blake3::hash(b"s3-blob-two").to_hex().to_string();
+        s3.record_uploaded(&d1, 1_000, 420).unwrap();
+        s3.record_uploaded(&d2, 2_500, 980).unwrap();
+
+        let state = CoordinatorState::with_s3_cas(cas, ac, CoordinatorConfig::default(), Some(s3));
+        let rendered = render_prometheus_metrics(&state);
+        for expected in [
+            "# HELP shardc_s3_cas_blobs ",
+            "# TYPE shardc_s3_cas_blobs gauge",
+            "shardc_s3_cas_blobs 2",
+            "# HELP shardc_s3_cas_bytes ",
+            "# TYPE shardc_s3_cas_bytes gauge",
+            "shardc_s3_cas_bytes 3500",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing `{expected}` in:\n{rendered}"
+            );
+        }
     }
 }
