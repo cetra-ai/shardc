@@ -249,6 +249,7 @@ pub struct TraceSession {
     shadow_proc_macro_count: u32,
     debuginfo_enabled: bool,
     is_clippy: bool,
+    is_rustdoc_test: bool,
 }
 
 impl TraceSession {
@@ -269,6 +270,7 @@ impl TraceSession {
             shadow_proc_macro_count: 0,
             debuginfo_enabled: false,
             is_clippy: false,
+            is_rustdoc_test: false,
             record: TraceRecord {
                 crate_name: meta.crate_name,
                 crate_type: meta.crate_type,
@@ -403,6 +405,14 @@ impl TraceSession {
 
     pub fn set_is_clippy(&mut self, is_clippy: bool) {
         self.is_clippy = is_clippy;
+    }
+
+    pub fn is_rustdoc_test(&self) -> bool {
+        self.is_rustdoc_test
+    }
+
+    pub fn set_is_rustdoc_test(&mut self, is_rustdoc_test: bool) {
+        self.is_rustdoc_test = is_rustdoc_test;
     }
 
     pub fn add_local_exec_ms(&mut self, ms: u64) {

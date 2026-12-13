@@ -2048,6 +2048,7 @@ fn retain_bounded_spans(spans: &[CrateSpanWire]) -> Vec<&CrateSpanWire> {
                 s.kind,
                 k if k == crate::proto::CrateKindProto::CrateKindBin as i32
                     || k == crate::proto::CrateKindProto::CrateKindTest as i32
+                    || k == crate::proto::CrateKindProto::CrateKindRustdocTest as i32
             )
         },
         |s| s.duration_ms,
