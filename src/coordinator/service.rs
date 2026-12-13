@@ -28,16 +28,21 @@ use crate::cas::{
     resolve_download_zstd_level, spawn_stream_encode_file_chunks_with_level,
 };
 use crate::config::{Config, MAX_C_OBJECT_STDIO_BYTES};
+use crate::coordinator::admin_events::{
+    ActiveJobKindSnapshot, AdminEventCategory, AdminEventRingBuffer, AdminEventSeverity,
+    classify_worker_error, extract_rust_oom_message, is_cancellation_reason,
+    is_rust_oom_completion,
+};
 use crate::coordinator::auth::{
     AuthPrincipal, AuthRole, CreateTokenParams, LiveTrialStatus, TenantQuotas, TokenRecord,
     TokenStore, TokenStoreError, TrialLimitViolation, now_unix_secs,
 };
 use crate::coordinator::prewarm::extract_prewarm_spec_from_request;
 use crate::coordinator::state::{
-    AssignCJobOutcome, AssignDecision, AssignedCJob, AssignedJob, AssignedShard, CAS_PIN_GRACE,
-    ClientShardsAssignment, CoordinatorState, DispatchAccess, JobEvent, LiveReadStep,
-    LiveUploadEntry, LiveUploadRegistry, LiveUploadTerminal, QueueWaiterGuard, SessionLeaseError,
-    ShardedAssignment, WorkerDigestLease,
+    AdminWorkerSnapshot, AssignCJobOutcome, AssignDecision, AssignedCJob, AssignedJob, AssignedShard,
+    CAS_PIN_GRACE, ClientShardsAssignment, CoordinatorState, DispatchAccess, JobEvent,
+    LiveReadStep, LiveUploadEntry, LiveUploadRegistry, LiveUploadTerminal, QueueWaiterGuard,
+    SessionLeaseError, ShardedAssignment, WorkerDigestLease,
 };
 use crate::coordinator::usage::UsageCounters;
 use crate::proto::admin_service_server::{AdminService, AdminServiceServer};
@@ -51,35 +56,39 @@ use crate::proto::prewarm_service_server::{PrewarmService, PrewarmServiceServer}
 use crate::proto::usage_service_server::{UsageService, UsageServiceServer};
 use crate::proto::worker_service_server::{WorkerService, WorkerServiceServer};
 use crate::proto::{
-    ActionResult, AssignCJob, AssignJob, BatchDownloadBlobEvent, BatchDownloadBlobsRequest,
-    BatchUploadBlobsResponse, BitcodeCguResult, BitcodeCguTask, BitcodeShardSpec, BlobChunk,
-    BuildSourceProto, BuildStatusProto, CHUNK_SIZE_BYTES, CObjectResult, ClusterStatus,
-    ConfirmPresignedUploadsRequest, ConfirmPresignedUploadsResponse, CoordinatorToWorker,
-    CratesIoHint, CreateTokenRequest, CreateTokenResponse, DeliverShardObjects, DirectBlobHint,
-    DownloadBlobRequest, DrainWorkerRequest, DrainWorkerResponse, DrainWorkerSignal, DriverKind,
-    ExecuteCRequest, ExecuteCResponse, ExecuteEvent, ExecuteRequest, ExecuteShardsEvent,
-    ExecuteShardsRequest, FindMissingBlobsRequest, FindMissingBlobsResponse, GetActionResultRequest,
-    GetActionResultResponse, GetBuildRequest, GetBuildResponse, GetCObjectResultRequest,
-    GetCObjectResultResponse, GetClusterStatusRequest, GetPresignedDownloadUrlsRequest,
-    GetPresignedDownloadUrlsResponse, GetPrewarmStatsRequest, GetPrewarmStatsResponse,
-    GetUsageRequest, GetUsageResponse, GlibcVersion, HTTP2_CONN_WINDOW_BYTES,
-    HTTP2_STREAM_WINDOW_BYTES, HeartbeatAck, InlineBlob, InputFile, InputKind, InstallToolchain,
-    JobSlotsGrant, LeasePrewarmSpecsRequest, LeasePrewarmSpecsResponse, LinkFallbackEvent,
-    LinkMode, ListBuildsRequest, ListBuildsResponse, ListTokensRequest, ListTokensResponse,
-    ListWorkersRequest, ListWorkersResponse, MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_INPUT_FILE_BYTES,
-    MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, MissingBlobsEvent, OutputFile,
-    PROTOCOL_VERSION, PipelinedMetadataEvent, PrepareActionRequest, PrepareActionResponse,
-    PresignedBlobUrl, PrewarmReportOutcomeProto, PutCObjectResultRequest,
-    PutCObjectResultResponse, ReleaseSessionLeaseRequest, ReleaseSessionLeaseResponse,
-    RenewSessionLeaseRequest, RenewSessionLeaseResponse, ReportBuildRequest, ReportBuildResponse,
-    ReportPrewarmResultRequest, ReportPrewarmResultResponse, RequestPresignedUploadUrlsRequest,
+    ActionResult, ActiveJobAdminInfo, AdminEventProto, AssignCJob, AssignJob,
+    BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse, BitcodeCguResult,
+    BitcodeCguTask, BitcodeShardSpec, BlobChunk, BuildSourceProto, BuildStatusProto,
+    CHUNK_SIZE_BYTES, CObjectResult, ClusterStatus, ConfirmPresignedUploadsRequest,
+    ConfirmPresignedUploadsResponse, CoordinatorToWorker, CratesIoHint, CreateTokenRequest,
+    CreateTokenResponse, DeliverShardObjects, DirectBlobHint, DownloadBlobRequest,
+    DrainWorkerRequest, DrainWorkerResponse, DrainWorkerSignal, DriverKind, ExecuteCRequest,
+    ExecuteCResponse, ExecuteEvent, ExecuteRequest, ExecuteShardsEvent, ExecuteShardsRequest,
+    FindMissingBlobsRequest, FindMissingBlobsResponse, GetActionResultRequest,
+    GetActionResultResponse, GetAdminOverviewRequest, GetAdminOverviewResponse, GetBuildRequest,
+    GetBuildResponse, GetCObjectResultRequest, GetCObjectResultResponse, GetClusterStatusRequest,
+    GetPresignedDownloadUrlsRequest, GetPresignedDownloadUrlsResponse, GetPrewarmStatsRequest,
+    GetPrewarmStatsResponse, GetUsageRequest, GetUsageResponse, GlibcVersion,
+    HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, HeartbeatAck, InlineBlob, InputFile,
+    InputKind, InstallToolchain, JobSlotsGrant, LeasePrewarmSpecsRequest,
+    LeasePrewarmSpecsResponse, LinkFallbackEvent, LinkMode, ListAdminEventsRequest,
+    ListAdminEventsResponse, ListBuildsRequest, ListBuildsResponse, ListTokensRequest,
+    ListTokensResponse, ListWorkersRequest, ListWorkersResponse, MAX_GRPC_MESSAGE_BYTES,
+    MAX_INLINE_INPUT_FILE_BYTES, MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES,
+    MissingBlobsEvent, OutputFile, PROTOCOL_VERSION, PipelinedMetadataEvent, PoolQueueDepth,
+    PrepareActionRequest, PrepareActionResponse, PresignedBlobUrl, PrewarmReportOutcomeProto,
+    PutCObjectResultRequest, PutCObjectResultResponse, ReleaseSessionLeaseRequest,
+    ReleaseSessionLeaseResponse, RenewSessionLeaseRequest, RenewSessionLeaseResponse,
+    ReportBuildRequest, ReportBuildResponse, ReportPrewarmResultRequest,
+    ReportPrewarmResultResponse, RequestPresignedUploadUrlsRequest,
     RequestPresignedUploadUrlsResponse, RevokeTokenRequest, RevokeTokenResponse,
     RotateTokenRequest, RotateTokenResponse, SetTenantSuspendedRequest, SetTenantSuspendedResponse,
-    ShardCguArtifact, ShardObjectsEvent, ShardRole, ShardSpec, ShardsAccepted, TokenRole,
-    UpdateTenantQuotasRequest, UpdateTenantQuotasResponse, UploadBlobLiveAck, UploadBlobLiveStage,
-    UploadBlobResponse, UsageBucketProto, WhoAmIRequest, WhoAmIResponse, WorkerAdminInfo,
-    WorkerRegistered, WorkerToCoordinator, batch_download_blob_event, coordinator_to_worker,
-    execute_event, execute_shards_event, worker_to_coordinator,
+    ShardCguArtifact, ShardObjectsEvent, ShardRole, ShardSpec, ShardsAccepted,
+    TenantAdminSummary, TokenRole, UpdateTenantQuotasRequest, UpdateTenantQuotasResponse,
+    UploadBlobLiveAck, UploadBlobLiveStage, UploadBlobResponse, UsageBucketProto, WhoAmIRequest,
+    WhoAmIResponse, WorkerAdminInfo, WorkerRegistered, WorkerToCoordinator,
+    batch_download_blob_event, coordinator_to_worker, execute_event, execute_shards_event,
+    worker_to_coordinator,
 };
 use crate::transport::extract_principal;
 use crate::worker::codegen_plugin::is_safe_filename;
@@ -391,6 +400,10 @@ fn record_ingested_inline_blobs(
     Ok(())
 }
 
+fn non_system_tenant_opt(ns: &str) -> Option<String> {
+    (!ns.is_empty() && ns != PUBLIC_NAMESPACE && ns != LEGACY_NAMESPACE).then(|| ns.to_string())
+}
+
 fn cas_err_to_status(err: CasError) -> Status {
     match err {
         CasError::InvalidDigest(msg) | CasError::Codec(msg) => Status::invalid_argument(msg),
@@ -403,6 +416,24 @@ fn cas_err_to_status(err: CasError) -> Status {
         CasError::NotFound(msg) => Status::not_found(msg),
         CasError::Io(e) => Status::internal(format!("cas io error: {e}")),
     }
+}
+
+fn cas_err_to_status_recorded(
+    admin_events: &AdminEventRingBuffer,
+    context: &str,
+    err: CasError,
+) -> Status {
+    if matches!(&err, CasError::Io(_)) {
+        admin_events.record(
+            AdminEventSeverity::Error,
+            AdminEventCategory::CasError,
+            None,
+            None,
+            None,
+            format!("{context}: {err}"),
+        );
+    }
+    cas_err_to_status(err)
 }
 
 type VerifiedOutputs = (Vec<PinGuard>, Vec<(String, u64)>);
@@ -809,7 +840,13 @@ async fn try_lookup_c_object_in(
             let _ = state.action_cache.delete_c_object_in(hit_ns, cache_key);
             return Ok(None);
         }
-        Err(err) => return Err(cas_err_to_status(err)),
+        Err(err) => {
+            return Err(cas_err_to_status_recorded(
+                &state.admin_events,
+                "lookup_cached_c_object CAS verify",
+                err,
+            ));
+        }
     };
 
     if !session_id.is_empty() {
@@ -1095,9 +1132,10 @@ impl CasService for CasServiceImpl {
         let (chunk_tx, mut chunk_rx) = mpsc::channel::<Option<BlobChunk>>(4);
         let cas = Arc::clone(&self.state.cas);
         let hot_cache = Arc::clone(&self.state.hot_cache);
+        let admin_events = Arc::clone(&self.state.admin_events);
 
         let blocking_handle = tokio::task::spawn_blocking(move || {
-            upload_blob_blocking(cas, hot_cache, first, &mut chunk_rx)
+            upload_blob_blocking(cas, hot_cache, admin_events, first, &mut chunk_rx)
         });
 
         loop {
@@ -1224,8 +1262,9 @@ impl CasService for CasServiceImpl {
 
             let cas = Arc::clone(&state.cas);
             let hot_cache = Arc::clone(&state.hot_cache);
+            let admin_events = Arc::clone(&state.admin_events);
             let (mut upload, tmp_path) = match tokio::task::spawn_blocking(move || {
-                let upload = ActiveBlobUpload::start(&cas, &hot_cache, first)?;
+                let upload = ActiveBlobUpload::start(&cas, &hot_cache, admin_events, first)?;
                 let tmp_path = upload.writer.tmp_path().to_path_buf();
                 Ok::<_, Status>((upload, tmp_path))
             })
@@ -1483,9 +1522,10 @@ impl CasService for CasServiceImpl {
         let (chunk_tx, mut chunk_rx) = mpsc::channel::<Option<BlobChunk>>(8);
         let cas = Arc::clone(&self.state.cas);
         let hot_cache = Arc::clone(&self.state.hot_cache);
+        let admin_events = Arc::clone(&self.state.admin_events);
 
         let blocking_handle = tokio::task::spawn_blocking(move || {
-            batch_upload_blobs_blocking(cas, hot_cache, &mut chunk_rx)
+            batch_upload_blobs_blocking(cas, hot_cache, admin_events, &mut chunk_rx)
         });
 
         loop {
@@ -1722,7 +1762,16 @@ impl CasService for CasServiceImpl {
             }
             if let Some(meta) = s3.get_meta(&digest) {
                 let presigned = s3.presign_get(&digest).map_err(|e| {
-                    Status::internal(format!("failed to presign S3 GET for {digest}: {e}"))
+                    let msg = format!("failed to presign S3 GET for {digest}: {e}");
+                    self.state.admin_events.record(
+                        AdminEventSeverity::Error,
+                        AdminEventCategory::CasError,
+                        None,
+                        non_system_tenant_opt(principal_namespace(&principal)),
+                        None,
+                        &msg,
+                    );
+                    Status::internal(msg)
                 })?;
                 urls.push(PresignedBlobUrl {
                     digest,
@@ -1799,10 +1848,16 @@ impl CasService for CasServiceImpl {
                 ticket_ttl,
             ) {
                 let presigned = s3.presign_put(&item.digest).map_err(|e| {
-                    Status::internal(format!(
-                        "failed to presign S3 PUT for {}: {e}",
-                        item.digest
-                    ))
+                    let msg = format!("failed to presign S3 PUT for {}: {e}", item.digest);
+                    self.state.admin_events.record(
+                        AdminEventSeverity::Error,
+                        AdminEventCategory::CasError,
+                        None,
+                        None,
+                        None,
+                        &msg,
+                    );
+                    Status::internal(msg)
                 })?;
                 upload_urls.push(PresignedBlobUrl {
                     digest: item.digest,
@@ -1892,10 +1947,19 @@ impl CasService for CasServiceImpl {
                 Ok(Some(s3_size)) if s3_size > 0 => {
                     s3.record_uploaded(&item.digest, expected_raw_size, s3_size)
                         .map_err(|e| {
-                            Status::internal(format!(
+                            let msg = format!(
                                 "failed to record S3 upload metadata for {}: {e}",
                                 item.digest
-                            ))
+                            );
+                            self.state.admin_events.record(
+                                AdminEventSeverity::Error,
+                                AdminEventCategory::CasError,
+                                None,
+                                None,
+                                None,
+                                &msg,
+                            );
+                            Status::internal(msg)
                         })?;
                     if let AuthPrincipal::Worker { token_id, .. } = &principal {
                         self.state
@@ -1911,6 +1975,17 @@ impl CasService for CasServiceImpl {
                         digest = %item.digest,
                         error = %err,
                         "S3 HEAD check failed during ConfirmPresignedUploads"
+                    );
+                    self.state.admin_events.record(
+                        AdminEventSeverity::Error,
+                        AdminEventCategory::CasError,
+                        None,
+                        None,
+                        None,
+                        format!(
+                            "S3 HEAD check failed during ConfirmPresignedUploads for {}: {err}",
+                            item.digest
+                        ),
                     );
                     missing_digests.push(item.digest);
                 }
@@ -2147,7 +2222,13 @@ fn try_open_committed_blob_source(
             }
             return Ok(None);
         }
-        Err(err) => return Err(cas_err_to_status(err)),
+        Err(err) => {
+            return Err(cas_err_to_status_recorded(
+                &state.admin_events,
+                "CAS pin_with_size",
+                err,
+            ));
+        }
     };
     let effective_level = resolve_download_zstd_level(total_size, preferred_zstd_level);
     if let Some(chunks) = state
@@ -2157,7 +2238,10 @@ fn try_open_committed_blob_source(
         drop(pin);
         return Ok(Some(BlobStreamSource::Hot(chunks)));
     }
-    let path = state.cas.blob_path(key).map_err(cas_err_to_status)?;
+    let path = state
+        .cas
+        .blob_path(key)
+        .map_err(|err| cas_err_to_status_recorded(&state.admin_events, "CAS blob_path", err))?;
     Ok(Some(BlobStreamSource::Disk {
         path,
         total_size,
@@ -2285,7 +2369,11 @@ async fn stream_blob_source(
                     Err(err) => {
                         drop(chunk_rx);
                         let _ = enc_handle.await;
-                        return Err(cas_err_to_status(err));
+                        return Err(cas_err_to_status_recorded(
+                            &state.admin_events,
+                            "CAS stream disk read",
+                            err,
+                        ));
                     }
                     Ok(chunk) => {
                         if let Some(ref mut acc) = hot_accum {
@@ -2346,9 +2434,16 @@ async fn stream_blob_source(
                     )));
                 }
                 Err(err) => {
-                    return Err(Status::internal(format!(
-                        "S3 GET failed for {digest}: {err}"
-                    )));
+                    let msg = format!("S3 GET failed for {digest}: {err}");
+                    state.admin_events.record(
+                        AdminEventSeverity::Error,
+                        AdminEventCategory::CasError,
+                        None,
+                        None,
+                        None,
+                        &msg,
+                    );
+                    return Err(Status::internal(msg));
                 }
             };
 
@@ -2735,6 +2830,7 @@ struct ActiveBlobUpload {
     expected_offset: u64,
     chunk_idx: usize,
     writer: CasWriter,
+    admin_events: Arc<AdminEventRingBuffer>,
     hot_accum: Option<Vec<BlobChunk>>,
     hot_bytes: u64,
     max_hot_entry: u64,
@@ -2744,6 +2840,7 @@ impl ActiveBlobUpload {
     fn start(
         cas: &Arc<CasStore>,
         hot_cache: &HotChunkCache,
+        admin_events: Arc<AdminEventRingBuffer>,
         first: BlobChunk,
     ) -> Result<Self, Status> {
         CasStore::validate_digest(&first.digest)
@@ -2762,7 +2859,7 @@ impl ActiveBlobUpload {
 
         let writer = cas
             .begin_write(first.digest.clone(), false)
-            .map_err(cas_err_to_status)?;
+            .map_err(|err| cas_err_to_status_recorded(&admin_events, "CAS begin_write", err))?;
         let max_hot_entry = hot_cache.max_bytes() / 4;
         let mut active = Self {
             expected_digest: first.digest.clone(),
@@ -2770,6 +2867,7 @@ impl ActiveBlobUpload {
             expected_offset: 0,
             chunk_idx: 0,
             writer,
+            admin_events,
             hot_accum: (max_hot_entry > 0).then(Vec::new),
             hot_bytes: 0,
             max_hot_entry,
@@ -2824,7 +2922,9 @@ impl ActiveBlobUpload {
             )));
         }
 
-        self.writer.write_chunk(&raw).map_err(cas_err_to_status)?;
+        self.writer
+            .write_chunk(&raw)
+            .map_err(|err| cas_err_to_status_recorded(&self.admin_events, "CAS write_chunk", err))?;
         self.expected_offset = next_offset;
         self.chunk_idx += 1;
 
@@ -2860,7 +2960,9 @@ impl ActiveBlobUpload {
         let (committed_bytes, pin) = self
             .writer
             .commit_and_pin(CAS_PIN_GRACE)
-            .map_err(cas_err_to_status)?;
+            .map_err(|err| {
+                cas_err_to_status_recorded(&self.admin_events, "CAS commit_and_pin", err)
+            })?;
         if let Some(chunks) = self.hot_accum {
             hot_cache.insert_with_level(
                 self.expected_digest.clone(),
@@ -2881,10 +2983,11 @@ impl ActiveBlobUpload {
 fn upload_blob_blocking(
     cas: Arc<CasStore>,
     hot_cache: Arc<HotChunkCache>,
+    admin_events: Arc<AdminEventRingBuffer>,
     first: BlobChunk,
     chunk_rx: &mut mpsc::Receiver<Option<BlobChunk>>,
 ) -> Result<(UploadBlobResponse, PinGuard), Status> {
-    let mut active = ActiveBlobUpload::start(&cas, &hot_cache, first)?;
+    let mut active = ActiveBlobUpload::start(&cas, &hot_cache, admin_events, first)?;
     loop {
         match chunk_rx.blocking_recv() {
             Some(Some(chunk)) => active.push_chunk(chunk)?,
@@ -2900,6 +3003,7 @@ type BatchUploadOutput = (Vec<UploadBlobResponse>, Vec<(String, String)>, Vec<Pi
 fn batch_upload_blobs_blocking(
     cas: Arc<CasStore>,
     hot_cache: Arc<HotChunkCache>,
+    admin_events: Arc<AdminEventRingBuffer>,
     chunk_rx: &mut mpsc::Receiver<Option<BlobChunk>>,
 ) -> Result<BatchUploadOutput, Status> {
     let mut uploaded = Vec::new();
@@ -2921,7 +3025,12 @@ fn batch_upload_blobs_blocking(
                     } else {
                         current_session_id = stream_session_id.clone();
                     }
-                    active = Some(ActiveBlobUpload::start(&cas, &hot_cache, chunk)?);
+                    active = Some(ActiveBlobUpload::start(
+                        &cas,
+                        &hot_cache,
+                        Arc::clone(&admin_events),
+                        chunk,
+                    )?);
                 } else if let Some(ref mut current) = active {
                     current.push_chunk(chunk)?;
                 }
@@ -3510,6 +3619,7 @@ impl ExecutionService for ExecutionServiceImpl {
             }
 
             let cas = Arc::clone(&self.state.cas);
+            let admin_events = Arc::clone(&self.state.admin_events);
             let expected_digest = obj.digest.clone();
             let expected_size = obj.size_bytes;
             let pin = tokio::task::spawn_blocking(move || -> Result<PinGuard, Status> {
@@ -3524,7 +3634,9 @@ impl ExecutionService for ExecutionServiceImpl {
                 }
                 let (_d, pin) = cas
                     .put_bytes_and_pin(Some(&expected_digest), false, &bytes, CAS_PIN_GRACE)
-                    .map_err(cas_err_to_status)?;
+                    .map_err(|err| {
+                        cas_err_to_status_recorded(&admin_events, "put_c_object_result CAS put", err)
+                    })?;
                 Ok(pin)
             })
             .await
@@ -3558,7 +3670,13 @@ impl ExecutionService for ExecutionServiceImpl {
                     "object blob missing from CAS",
                 ));
             }
-            Err(err) => return Err(cas_err_to_status(err)),
+            Err(err) => {
+                return Err(cas_err_to_status_recorded(
+                    &self.state.admin_events,
+                    "put_c_object_result CAS verify",
+                    err,
+                ));
+            }
         };
 
         self.state
@@ -3630,6 +3748,7 @@ impl ExecutionService for ExecutionServiceImpl {
             }
 
             let cas = Arc::clone(&self.state.cas);
+            let admin_events = Arc::clone(&self.state.admin_events);
             let expected_digest = req.preprocessed_digest.clone();
             let expected_size = req.preprocessed_size_bytes;
             let pin = tokio::task::spawn_blocking(move || -> Result<PinGuard, Status> {
@@ -3649,7 +3768,9 @@ impl ExecutionService for ExecutionServiceImpl {
                 }
                 let (_d, pin) = cas
                     .put_bytes_and_pin(Some(&expected_digest), false, &bytes, CAS_PIN_GRACE)
-                    .map_err(cas_err_to_status)?;
+                    .map_err(|err| {
+                        cas_err_to_status_recorded(&admin_events, "execute_c CAS put", err)
+                    })?;
                 Ok(pin)
             })
             .await
@@ -3693,7 +3814,13 @@ impl ExecutionService for ExecutionServiceImpl {
                         ..Default::default()
                     }));
                 }
-                Err(err) => return Err(cas_err_to_status(err)),
+                Err(err) => {
+                    return Err(cas_err_to_status_recorded(
+                        &self.state.admin_events,
+                        "execute_c CAS verify",
+                        err,
+                    ));
+                }
             }
         };
 
@@ -3776,10 +3903,11 @@ impl ExecutionService for ExecutionServiceImpl {
                     n.as_mut().enable();
                 }
 
-                match self.state.try_assign_c_job(
+                match self.state.try_assign_c_job_with_label(
                     &access,
                     &req.target_triple,
                     &req.language,
+                    &req.output_rel_path,
                     exclude_worker_id.as_deref(),
                     waiter.as_ref(),
                 ) {
@@ -7562,6 +7690,11 @@ impl WorkerService for WorkerServiceImpl {
                                 }
                                 Some(worker_to_coordinator::Msg::JobCompleted(done)) => {
                                     state.touch_worker_liveness(&worker_id, session_id);
+                                    let oom_info = done.result.as_ref().and_then(|r| {
+                                        is_rust_oom_completion(r.exit_code, &r.stderr)
+                                            .then(|| extract_rust_oom_message(&r.stderr))
+                                    });
+                                    let missing_result = done.result.is_none();
                                     let event = match done.result {
                                         Some(res) => JobEvent::Completed {
                                             result: res,
@@ -7572,7 +7705,29 @@ impl WorkerService for WorkerServiceImpl {
                                             "worker sent JobCompleted without result".to_string(),
                                         ),
                                     };
-                                    state.finish_job(session_id, &done.job_id, event);
+                                    if let Some(meta) =
+                                        state.finish_job(session_id, &done.job_id, event)
+                                    {
+                                        if let Some(stderr_text) = oom_info {
+                                            state.admin_events.record(
+                                                AdminEventSeverity::Error,
+                                                AdminEventCategory::OomKill,
+                                                Some(meta.worker_id),
+                                                non_system_tenant_opt(&meta.namespace),
+                                                (!meta.label.is_empty()).then_some(meta.label),
+                                                stderr_text.trim(),
+                                            );
+                                        } else if missing_result {
+                                            state.admin_events.record(
+                                                AdminEventSeverity::Warn,
+                                                AdminEventCategory::ExecError,
+                                                Some(meta.worker_id),
+                                                non_system_tenant_opt(&meta.namespace),
+                                                (!meta.label.is_empty()).then_some(meta.label),
+                                                "worker sent JobCompleted without result",
+                                            );
+                                        }
+                                    }
                                 }
                                 Some(worker_to_coordinator::Msg::JobPipelinedMetadata(pm)) => {
                                     state.touch_worker_liveness(&worker_id, session_id);
@@ -7580,11 +7735,23 @@ impl WorkerService for WorkerServiceImpl {
                                 }
                                 Some(worker_to_coordinator::Msg::JobError(err)) => {
                                     state.touch_worker_liveness(&worker_id, session_id);
-                                    state.finish_job(
+                                    let reason = err.reason.clone();
+                                    if let Some(meta) = state.finish_job(
                                         session_id,
                                         &err.job_id,
                                         JobEvent::Failed(err.reason),
-                                    );
+                                    ) && !is_cancellation_reason(&reason)
+                                    {
+                                        let (sev, cat) = classify_worker_error(&reason);
+                                        state.admin_events.record(
+                                            sev,
+                                            cat,
+                                            Some(meta.worker_id),
+                                            non_system_tenant_opt(&meta.namespace),
+                                            (!meta.label.is_empty()).then_some(meta.label),
+                                            &reason,
+                                        );
+                                    }
                                 }
                                 Some(worker_to_coordinator::Msg::UpdateToolchains(upd)) => {
                                     state.touch_worker_liveness(&worker_id, session_id);
@@ -7609,11 +7776,23 @@ impl WorkerService for WorkerServiceImpl {
                                 Some(worker_to_coordinator::Msg::ShardCompileError(ce)) => {
                                     state.touch_worker_liveness(&worker_id, session_id);
                                     let job_id = ce.job_id.clone();
-                                    state.finish_job(
+                                    let oom_info = is_rust_oom_completion(ce.exit_code, &ce.stderr)
+                                        .then(|| extract_rust_oom_message(&ce.stderr));
+                                    if let Some(meta) = state.finish_job(
                                         session_id,
                                         &job_id,
                                         JobEvent::ShardCompileError(ce),
-                                    );
+                                    ) && let Some(stderr_text) = oom_info
+                                    {
+                                        state.admin_events.record(
+                                            AdminEventSeverity::Error,
+                                            AdminEventCategory::OomKill,
+                                            Some(meta.worker_id),
+                                            non_system_tenant_opt(&meta.namespace),
+                                            (!meta.label.is_empty()).then_some(meta.label),
+                                            stderr_text.trim(),
+                                        );
+                                    }
                                 }
                                 Some(worker_to_coordinator::Msg::JobLinkFallback(fb)) => {
                                     state.touch_worker_liveness(&worker_id, session_id);
@@ -7632,7 +7811,22 @@ impl WorkerService for WorkerServiceImpl {
                                 }
                                 Some(worker_to_coordinator::Msg::BitcodeCguDone(done)) => {
                                     state.touch_worker_liveness(&worker_id, session_id);
-                                    state.finish_bitcode_cgu_task(session_id, done);
+                                    let failed_error = (!done.ok).then(|| done.error.clone());
+                                    if let Some(meta) =
+                                        state.finish_bitcode_cgu_task(session_id, done)
+                                        && let Some(err_text) = failed_error
+                                        && !is_cancellation_reason(&err_text)
+                                    {
+                                        let (sev, cat) = classify_worker_error(&err_text);
+                                        state.admin_events.record(
+                                            sev,
+                                            cat,
+                                            Some(meta.worker_id),
+                                            non_system_tenant_opt(&meta.namespace),
+                                            Some(meta.cgu_id),
+                                            &err_text,
+                                        );
+                                    }
                                 }
                                 Some(worker_to_coordinator::Msg::JobSlotsReleased(rel)) => {
                                     state.touch_worker_liveness(&worker_id, session_id);
@@ -7677,6 +7871,7 @@ impl WorkerService for WorkerServiceImpl {
                                 }
                                 Some(worker_to_coordinator::Msg::CJobCompleted(done)) => {
                                     state.touch_worker_liveness(&worker_id, session_id);
+                                    let missing_result = done.result.is_none();
                                     let event = match done.result {
                                         Some(result) => JobEvent::CCompleted {
                                             result,
@@ -7688,7 +7883,19 @@ impl WorkerService for WorkerServiceImpl {
                                             "worker sent CJobCompleted without result".to_string(),
                                         ),
                                     };
-                                    state.finish_job(session_id, &done.job_id, event);
+                                    if let Some(meta) =
+                                        state.finish_job(session_id, &done.job_id, event)
+                                        && missing_result
+                                    {
+                                        state.admin_events.record(
+                                            AdminEventSeverity::Warn,
+                                            AdminEventCategory::ExecError,
+                                            Some(meta.worker_id),
+                                            non_system_tenant_opt(&meta.namespace),
+                                            (!meta.label.is_empty()).then_some(meta.label),
+                                            "worker sent CJobCompleted without result",
+                                        );
+                                    }
                                 }
                                 Some(worker_to_coordinator::Msg::Draining(_)) => {
                                     state.touch_worker_liveness(&worker_id, session_id);
@@ -7933,22 +8140,7 @@ impl AdminService for AdminServiceImpl {
             "AdminService/ListWorkers",
         )?;
         let snap = self.state.list_workers_admin();
-        let workers = snap
-            .workers
-            .into_iter()
-            .map(|w| WorkerAdminInfo {
-                worker_id: w.worker_id,
-                pool: w.pool,
-                cpu_cores: w.cpu_cores,
-                max_concurrent_jobs: w.max_concurrent_jobs,
-                active_jobs: w.active_jobs,
-                active_bitcode_tasks: w.active_bitcode_tasks,
-                occupied_slots: w.occupied_slots,
-                draining: w.draining,
-                connected_at_unix_secs: w.connected_at_unix_secs,
-                idle_since_unix_secs: w.idle_since_unix_secs,
-            })
-            .collect();
+        let workers = snap.workers.into_iter().map(worker_snapshot_to_proto).collect();
         Ok(Response::new(ListWorkersResponse {
             workers,
             wait_queue_depth: snap.wait_queue_depth,
@@ -8009,6 +8201,173 @@ impl AdminService for AdminServiceImpl {
             active_jobs: outcome.active_jobs,
             active_bitcode_tasks: outcome.active_bitcode_tasks,
         }))
+    }
+
+    async fn get_admin_overview(
+        &self,
+        request: Request<GetAdminOverviewRequest>,
+    ) -> Result<Response<GetAdminOverviewResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[AuthRole::Legacy, AuthRole::Admin],
+            "AdminService/GetAdminOverview",
+        )?;
+        let state = Arc::clone(&self.state);
+        let snap = tokio::task::spawn_blocking(move || state.admin_overview_snapshot())
+            .await
+            .map_err(|e| Status::internal(format!("get_admin_overview task failed: {e}")))?;
+
+        Ok(Response::new(GetAdminOverviewResponse {
+            coordinator_started_at_unix_secs: snap.coordinator_started_at_unix_secs,
+            cluster_cores: snap.cluster_cores,
+            ready_occupied_slots: snap.ready_occupied_slots,
+            wait_queue_depth: snap.wait_queue_depth,
+            dispatchable_wait_queue_depth: snap.dispatchable_wait_queue_depth,
+            pool_wait_queue_depths: snap
+                .pool_wait_queue_depths
+                .into_iter()
+                .map(|(pool, wait_queue_depth)| PoolQueueDepth {
+                    pool,
+                    wait_queue_depth,
+                })
+                .collect(),
+            workers: snap
+                .workers
+                .into_iter()
+                .map(worker_snapshot_to_proto)
+                .collect(),
+            active_jobs: snap
+                .active_jobs
+                .into_iter()
+                .map(|j| ActiveJobAdminInfo {
+                    job_id: j.job_id,
+                    worker_id: j.worker_id,
+                    tenant_id: j.tenant_id,
+                    label: j.label,
+                    kind: match j.kind {
+                        ActiveJobKindSnapshot::Rust => crate::proto::ActiveJobKind::Rust as i32,
+                        ActiveJobKindSnapshot::C => crate::proto::ActiveJobKind::C as i32,
+                        ActiveJobKindSnapshot::CguShard => {
+                            crate::proto::ActiveJobKind::CguShard as i32
+                        }
+                    },
+                    cpu_slots: j.cpu_slots,
+                    started_at_unix_secs: j.started_at_unix_secs,
+                })
+                .collect(),
+            cas_bytes: snap.cas_bytes,
+            cas_blobs: snap.cas_blobs,
+            s3_cas_bytes: snap.s3_cas_bytes,
+            s3_cas_blobs: snap.s3_cas_blobs,
+            action_cache_hits: snap.action_cache_hits,
+            action_cache_misses: snap.action_cache_misses,
+            prewarm_pending: snap.prewarm_queue_counts.pending,
+            prewarm_leased: snap.prewarm_queue_counts.leased,
+            prewarm_completed: snap.prewarm_queue_counts.completed,
+            prewarm_failed: snap.prewarm_queue_counts.failed,
+            tenants: snap
+                .tenants
+                .into_iter()
+                .map(|t| TenantAdminSummary {
+                    tenant_id: t.tenant_id,
+                    active_jobs: t.active_jobs,
+                    queued_jobs: t.queued_jobs,
+                    private_cas_bytes: t.private_cas_bytes,
+                    suspended: t.suspended,
+                    quotas: t.quotas.as_ref().map(TenantQuotas::to_proto),
+                    trial_active_compile_ms: t.trial_active_compile_ms,
+                })
+                .collect(),
+        }))
+    }
+
+    async fn list_admin_events(
+        &self,
+        request: Request<ListAdminEventsRequest>,
+    ) -> Result<Response<ListAdminEventsResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[AuthRole::Legacy, AuthRole::Admin],
+            "AdminService/ListAdminEvents",
+        )?;
+        let req = request.into_inner();
+        let min_severity = match req.min_severity {
+            None | Some(0) => None,
+            Some(raw) => {
+                let proto_sev = crate::proto::AdminEventSeverity::try_from(raw)
+                    .map_err(|_| Status::invalid_argument(format!("unknown min_severity {raw}")))?;
+                match proto_sev {
+                    crate::proto::AdminEventSeverity::Unspecified => None,
+                    crate::proto::AdminEventSeverity::Warn => Some(AdminEventSeverity::Warn),
+                    crate::proto::AdminEventSeverity::Error => Some(AdminEventSeverity::Error),
+                    crate::proto::AdminEventSeverity::Critical => {
+                        Some(AdminEventSeverity::Critical)
+                    }
+                }
+            }
+        };
+
+        let (events, latest_event_id) =
+            self.state
+                .admin_events
+                .list(req.since_id, min_severity, req.limit as usize);
+        let events = events
+            .into_iter()
+            .map(|e| AdminEventProto {
+                id: e.id,
+                unix_secs: e.unix_secs,
+                severity: match e.severity {
+                    AdminEventSeverity::Warn => crate::proto::AdminEventSeverity::Warn as i32,
+                    AdminEventSeverity::Error => crate::proto::AdminEventSeverity::Error as i32,
+                    AdminEventSeverity::Critical => {
+                        crate::proto::AdminEventSeverity::Critical as i32
+                    }
+                },
+                category: match e.category {
+                    AdminEventCategory::WorkerDisconnect => {
+                        crate::proto::AdminEventCategory::WorkerDisconnect as i32
+                    }
+                    AdminEventCategory::OomKill => crate::proto::AdminEventCategory::OomKill as i32,
+                    AdminEventCategory::SandboxError => {
+                        crate::proto::AdminEventCategory::SandboxError as i32
+                    }
+                    AdminEventCategory::ExecError => {
+                        crate::proto::AdminEventCategory::ExecError as i32
+                    }
+                    AdminEventCategory::CasError => {
+                        crate::proto::AdminEventCategory::CasError as i32
+                    }
+                    AdminEventCategory::System => crate::proto::AdminEventCategory::System as i32,
+                },
+                worker_id: e.worker_id,
+                tenant_id: e.tenant_id,
+                crate_name: e.crate_name,
+                message: e.message,
+            })
+            .collect();
+
+        Ok(Response::new(ListAdminEventsResponse {
+            events,
+            coordinator_started_at_unix_secs: self.state.started_at_unix_secs(),
+            latest_event_id,
+        }))
+    }
+}
+
+fn worker_snapshot_to_proto(w: AdminWorkerSnapshot) -> WorkerAdminInfo {
+    WorkerAdminInfo {
+        worker_id: w.worker_id,
+        pool: w.pool,
+        cpu_cores: w.cpu_cores,
+        max_concurrent_jobs: w.max_concurrent_jobs,
+        active_jobs: w.active_jobs,
+        active_bitcode_tasks: w.active_bitcode_tasks,
+        occupied_slots: w.occupied_slots,
+        draining: w.draining,
+        connected_at_unix_secs: w.connected_at_unix_secs,
+        idle_since_unix_secs: w.idle_since_unix_secs,
     }
 }
 
@@ -8201,6 +8560,26 @@ fn resolve_build_telemetry_target_tenant(
     }
 }
 
+fn resolve_list_builds_target_tenant(
+    principal: &AuthPrincipal,
+    requested_tenant_id: Option<&str>,
+) -> Result<Option<String>, Status> {
+    match principal {
+        AuthPrincipal::Admin { .. } => Ok(requested_tenant_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)),
+        AuthPrincipal::Legacy => Ok(Some(LEGACY_NAMESPACE.to_string())),
+        AuthPrincipal::Tenant { .. } => {
+            resolve_build_telemetry_target_tenant(principal, requested_tenant_id, "ListBuilds")
+                .map(Some)
+        }
+        AuthPrincipal::Prewarmer { .. } | AuthPrincipal::Worker { .. } => {
+            unreachable!("rejected by require_roles")
+        }
+    }
+}
+
 #[tonic::async_trait]
 impl BuildTelemetryService for BuildTelemetryServiceImpl {
     async fn report_build(
@@ -8265,25 +8644,29 @@ impl BuildTelemetryService for BuildTelemetryServiceImpl {
                 Some(raw)
             }
         };
-        let target_tenant = resolve_build_telemetry_target_tenant(
-            &principal,
-            req.tenant_id.as_deref(),
-            "ListBuilds",
-        )?;
+        let target_tenant =
+            resolve_list_builds_target_tenant(&principal, req.tenant_id.as_deref())?;
 
         let builds = Arc::clone(&self.state.builds);
         let limit = req.limit;
         let from_unix_ms = req.from_unix_ms;
         let query = req.query;
-        let (summaries, aggregates) = tokio::task::spawn_blocking(move || {
-            builds.list_builds(
-                &target_tenant,
+        let (summaries, aggregates) = tokio::task::spawn_blocking(move || match target_tenant {
+            Some(tid) => builds.list_builds(
+                &tid,
                 limit,
                 from_unix_ms,
                 status,
                 source,
                 query.as_deref(),
-            )
+            ),
+            None => builds.list_builds_all_tenants(
+                limit,
+                from_unix_ms,
+                status,
+                source,
+                query.as_deref(),
+            ),
         })
         .await
         .map_err(|e| Status::internal(format!("list_builds task failed: {e}")))?
@@ -20578,18 +20961,18 @@ mod tests {
         // Keep worker_bt & prewarmer_bt mut bindings cleanly used above without warnings.
         let _ = (&mut worker_bt, &mut prewarmer_bt);
 
-        // 2. Admin requires non-empty trimmed tenant_id on ListBuilds & GetBuild.
+        // 2. Admin allows omitted/blank tenant_id on ListBuilds (cross-tenant),
+        //    while GetBuild still requires non-empty trimmed tenant_id.
         for bad_tid in [None, Some(String::new()), Some("   ".to_string())] {
-            assert_eq!(
+            assert!(
                 admin_bt
                     .list_builds(ListBuildsRequest {
                         tenant_id: bad_tid.clone(),
                         ..Default::default()
                     })
                     .await
-                    .unwrap_err()
-                    .code(),
-                Code::InvalidArgument
+                    .is_ok(),
+                "admin ListBuilds with empty/omitted tenant_id must succeed"
             );
             assert_eq!(
                 admin_bt

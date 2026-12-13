@@ -1,4 +1,5 @@
 pub mod admin_cli;
+pub mod admin_events;
 pub mod auth;
 pub mod builds;
 pub mod cas_visibility;
