@@ -53,7 +53,10 @@ use crate::proto::{
     ExecuteCRequest,
 };
 use crate::stub::{StubMetadata, hydrate_stub_from_file, is_stub_eligible_output};
-use crate::transport::{CoordinatorChannel, CoordinatorClientTransport};
+use crate::transport::{
+    CoordinatorChannel, CoordinatorClientTransport, WAN_HTTP2_CONN_WINDOW_BYTES,
+    WAN_HTTP2_STREAM_WINDOW_BYTES,
+};
 use crate::tree_bundle::{TreePackExclusions, fingerprint_directory, pack_directory};
 
 const MAX_UDS_FRAME_BYTES: usize = MAX_GRPC_MESSAGE_BYTES;
@@ -62,8 +65,12 @@ const MAX_BINARY_BLOB_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const FILE_HASH_CACHE_MAX_ENTRIES: usize = 50_000;
 const PROBE_CACHE_TTL: Duration = Duration::from_secs(3);
 const DAG_PRUNE_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 3600);
-const CHANNEL_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const CHANNEL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HTTPS_CHANNEL_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_CONCURRENT_WAN_UPLOADS: usize = 4;
+const CAS_TRANSPORT_RETRY_ATTEMPTS: usize = 2; // 1 initial attempt + 1 retry after channel eviction
+const DOWNLOAD_TRANSPORT_RETRY_ATTEMPTS: usize = 3; // 1 initial attempt + 2 retries (worker already compiled!)
+const TRANSPORT_RETRY_BASE_BACKOFF: Duration = Duration::from_millis(250);
 
 fn coordinator_connect_timeout(coordinator_url: &str) -> Duration {
     if crate::transport::is_https_url(coordinator_url) {
@@ -121,6 +128,7 @@ enum UploadPriority {
 
 struct UploadScheduler {
     upload_sem: Arc<Semaphore>,
+    wan_upload_sem: Arc<Semaphore>,
     bg_c_put_sem: Arc<Semaphore>,
     foreground_active: AtomicUsize,
     prewarm_active: AtomicUsize,
@@ -151,14 +159,20 @@ impl Drop for ActiveTierGuard {
 
 struct UploadPermit {
     _upload: OwnedSemaphorePermit,
+    _wan_upload: Option<OwnedSemaphorePermit>,
     _bg: Option<OwnedSemaphorePermit>,
     _tier_guard: Option<ActiveTierGuard>,
 }
 
 impl UploadScheduler {
-    fn new(max_concurrent_uploads: usize, max_concurrent_bg_c_puts: usize) -> Arc<Self> {
+    fn new(
+        max_concurrent_uploads: usize,
+        max_concurrent_wan_uploads: usize,
+        max_concurrent_bg_c_puts: usize,
+    ) -> Arc<Self> {
         Arc::new(Self {
             upload_sem: Arc::new(Semaphore::new(max_concurrent_uploads)),
+            wan_upload_sem: Arc::new(Semaphore::new(max_concurrent_wan_uploads)),
             bg_c_put_sem: Arc::new(Semaphore::new(max_concurrent_bg_c_puts)),
             foreground_active: AtomicUsize::new(0),
             prewarm_active: AtomicUsize::new(0),
@@ -166,7 +180,16 @@ impl UploadScheduler {
         })
     }
 
+    #[cfg(test)]
     async fn acquire(self: &Arc<Self>, priority: UploadPriority) -> Option<UploadPermit> {
+        self.acquire_with_wan(priority, false).await
+    }
+
+    async fn acquire_with_wan(
+        self: &Arc<Self>,
+        priority: UploadPriority,
+        is_wan: bool,
+    ) -> Option<UploadPermit> {
         match priority {
             UploadPriority::Foreground => {
                 self.foreground_active.fetch_add(1, Ordering::AcqRel);
@@ -174,9 +197,15 @@ impl UploadScheduler {
                     scheduler: Arc::clone(self),
                     tier: UploadPriority::Foreground,
                 };
+                let wan_upload = if is_wan {
+                    Some(self.wan_upload_sem.clone().acquire_owned().await.ok()?)
+                } else {
+                    None
+                };
                 let upload = self.upload_sem.clone().acquire_owned().await.ok()?;
                 Some(UploadPermit {
                     _upload: upload,
+                    _wan_upload: wan_upload,
                     _bg: None,
                     _tier_guard: Some(tier_guard),
                 })
@@ -195,15 +224,22 @@ impl UploadScheduler {
                     tokio::pin!(notified);
                     notified.as_mut().enable();
                     if self.foreground_active.load(Ordering::Acquire) == 0 {
+                        let wan_upload = if is_wan {
+                            Some(self.wan_upload_sem.clone().acquire_owned().await.ok()?)
+                        } else {
+                            None
+                        };
                         let upload = self.upload_sem.clone().acquire_owned().await.ok()?;
                         if self.foreground_active.load(Ordering::Acquire) == 0 {
                             return Some(UploadPermit {
                                 _upload: upload,
+                                _wan_upload: wan_upload,
                                 _bg: None,
                                 _tier_guard: Some(tier_guard),
                             });
                         }
                         drop(upload);
+                        drop(wan_upload);
                         continue;
                     }
                     notified.await;
@@ -218,17 +254,24 @@ impl UploadScheduler {
                     if self.foreground_active.load(Ordering::Acquire) == 0
                         && self.prewarm_active.load(Ordering::Acquire) == 0
                     {
+                        let wan_upload = if is_wan {
+                            Some(self.wan_upload_sem.clone().acquire_owned().await.ok()?)
+                        } else {
+                            None
+                        };
                         let upload = self.upload_sem.clone().acquire_owned().await.ok()?;
                         if self.foreground_active.load(Ordering::Acquire) == 0
                             && self.prewarm_active.load(Ordering::Acquire) == 0
                         {
                             return Some(UploadPermit {
                                 _upload: upload,
+                                _wan_upload: wan_upload,
                                 _bg: Some(bg),
                                 _tier_guard: None,
                             });
                         }
                         drop(upload);
+                        drop(wan_upload);
                         continue;
                     }
                     notified.await;
@@ -1670,7 +1713,7 @@ enum UploadOutcome {
 
 type UploadOutcomeRx = watch::Receiver<Option<Result<(), UploadOutcome>>>;
 
-type InFlightUploadMap = Arc<std::sync::Mutex<HashMap<(String, String), UploadOutcomeRx>>>;
+type InFlightUploadMap = Arc<std::sync::Mutex<HashMap<(String, u64, String), UploadOutcomeRx>>>;
 
 #[derive(Debug, Clone)]
 struct CoordinatorSessionLease {
@@ -2818,7 +2861,7 @@ impl DaemonState {
             .connect_channel(
                 coordinator_url,
                 coordinator_connect_timeout(coordinator_url),
-                Some((HTTP2_STREAM_WINDOW_BYTES, HTTP2_CONN_WINDOW_BYTES)),
+                Some(self.preferred_http2_windows(coordinator_url)),
             )
             .await?;
 
@@ -2846,7 +2889,7 @@ impl DaemonState {
         let (endpoint, interceptor) = self.transport.build_endpoint(
             coordinator_url,
             coordinator_connect_timeout(coordinator_url),
-            Some((HTTP2_STREAM_WINDOW_BYTES, HTTP2_CONN_WINDOW_BYTES)),
+            Some(self.preferred_http2_windows(coordinator_url)),
         )?;
         let mut channels = Vec::with_capacity(pool_size);
         for _ in 0..pool_size {
@@ -2952,15 +2995,11 @@ impl DaemonState {
                 false
             }
         };
-        if evicted {
-            if let Ok(mut guard) = self.coordinator_rtt_ms.lock() {
-                guard.remove(coordinator_url);
-            }
-            if let Ok(mut guard) = self.build_telemetry_unsupported.lock()
-                && guard.get(coordinator_url).copied() == Some(expected_gen)
-            {
-                guard.remove(coordinator_url);
-            }
+        if evicted
+            && let Ok(mut guard) = self.build_telemetry_unsupported.lock()
+            && guard.get(coordinator_url).copied() == Some(expected_gen)
+        {
+            guard.remove(coordinator_url);
         }
     }
 
@@ -2999,9 +3038,6 @@ impl DaemonState {
             }
             if let Ok(mut guard) = self.sysroot_prewarm_started.lock() {
                 guard.retain(|(url, _)| url != coordinator_url);
-            }
-            if let Ok(mut guard) = self.coordinator_rtt_ms.lock() {
-                guard.remove(coordinator_url);
             }
             {
                 let mut guard = self.session_leases.lock().await;
@@ -3687,20 +3723,34 @@ impl DaemonState {
         }
     }
 
+    fn is_wan_coordinator(&self, coordinator_url: &str) -> bool {
+        if self.wan_rtt_threshold_ms == 0 {
+            return true;
+        }
+        self.coordinator_rtt_ms
+            .lock()
+            .ok()
+            .and_then(|m| m.get(coordinator_url).copied())
+            .is_some_and(|rtt| rtt >= self.wan_rtt_threshold_ms as f64)
+    }
+
     fn preferred_download_zstd_level(&self, coordinator_url: &str) -> u32 {
         if self.wan_zstd_level == 0 {
             return 0;
         }
-        if self.wan_rtt_threshold_ms == 0 {
-            return self.wan_zstd_level;
+        if self.is_wan_coordinator(coordinator_url) {
+            self.wan_zstd_level
+        } else {
+            0
         }
-        let rtt_ok = self
-            .coordinator_rtt_ms
-            .lock()
-            .ok()
-            .and_then(|m| m.get(coordinator_url).copied())
-            .is_some_and(|rtt| rtt >= self.wan_rtt_threshold_ms as f64);
-        if rtt_ok { self.wan_zstd_level } else { 0 }
+    }
+
+    fn preferred_http2_windows(&self, coordinator_url: &str) -> (u32, u32) {
+        if self.is_wan_coordinator(coordinator_url) {
+            (WAN_HTTP2_STREAM_WINDOW_BYTES, WAN_HTTP2_CONN_WINDOW_BYTES)
+        } else {
+            (HTTP2_STREAM_WINDOW_BYTES, HTTP2_CONN_WINDOW_BYTES)
+        }
     }
 
     fn clear_sysroot_prewarm_started(&self, coordinator_url: &str, target_triple: &str) {
@@ -4101,6 +4151,7 @@ pub async fn run_daemon_with_shutdown(
         in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
         upload_scheduler: UploadScheduler::new(
             MAX_CONCURRENT_CAS_TRANSFERS,
+            MAX_CONCURRENT_WAN_UPLOADS,
             MAX_CONCURRENT_BG_C_PUTS,
         ),
         bg_c_put_queue_sem: Arc::new(Semaphore::new(MAX_QUEUED_BG_C_PUTS)),
@@ -5931,7 +5982,10 @@ async fn handle_execute_c_remote(
         if !missing.is_empty() {
             let Some(_permit) = state
                 .upload_scheduler
-                .acquire(UploadPriority::Foreground)
+                .acquire_with_wan(
+                    UploadPriority::Foreground,
+                    state.is_wan_coordinator(coordinator_url),
+                )
                 .await
             else {
                 return execute_c_fallback("upload scheduler closed");
@@ -5995,7 +6049,10 @@ async fn handle_execute_c_remote(
         if resp.fallback_reason == "missing_preprocessed_blob" && attempt == 0 {
             let Some(_permit) = state
                 .upload_scheduler
-                .acquire(UploadPriority::Foreground)
+                .acquire_with_wan(
+                    UploadPriority::Foreground,
+                    state.is_wan_coordinator(coordinator_url),
+                )
                 .await
             else {
                 return execute_c_fallback("upload scheduler closed");
@@ -6211,7 +6268,10 @@ async fn handle_put_c_object(
 
     let Some(_permit) = state
         .upload_scheduler
-        .acquire(UploadPriority::BackgroundCacheWrite)
+        .acquire_with_wan(
+            UploadPriority::BackgroundCacheWrite,
+            state.is_wan_coordinator(coordinator_url),
+        )
         .await
     else {
         return DaemonResponse::CObjectStored {
@@ -6751,10 +6811,56 @@ pub fn linked_glibc_compatible_for_request(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn download_outputs_with_transport_retry(
+    state: &DaemonState,
+    coordinator_url: &str,
+    cas_pool: &mut Arc<CasChannelPool>,
+    result: &ActionResult,
+    preloaded: &HashMap<String, Vec<u8>>,
+    omit_output_blobs: bool,
+    staging_target: Option<(&Path, &SharedStagedTracker)>,
+    direct_fetch: Option<(&DirectCasPool, &DirectBlobHintMap)>,
+    max_attempts: usize,
+) -> Result<DownloadedActionOutputs, OutputDownloadError> {
+    let attempts = max_attempts.max(1);
+    for attempt in 0..attempts {
+        match download_outputs_for_pipeline(
+            cas_pool,
+            result,
+            preloaded.clone(),
+            omit_output_blobs,
+            staging_target,
+            direct_fetch.map(|(p, h)| (p, h.clone())),
+            state.preferred_download_zstd_level(coordinator_url),
+        )
+        .await
+        {
+            Ok(dl) => return Ok(dl),
+            Err(OutputDownloadError::NotFound(d)) => return Err(OutputDownloadError::NotFound(d)),
+            Err(OutputDownloadError::Other(e)) => return Err(OutputDownloadError::Other(e)),
+            Err(OutputDownloadError::Transport(status)) => {
+                state
+                    .evict_cas_pool(coordinator_url, cas_pool.channel_gen)
+                    .await;
+                if attempt + 1 >= attempts {
+                    return Err(OutputDownloadError::Transport(status));
+                }
+                tokio::time::sleep(TRANSPORT_RETRY_BASE_BACKOFF * (attempt as u32 + 1)).await;
+                match state.get_or_connect_cas_pool(coordinator_url).await {
+                    Ok(p) => *cas_pool = p,
+                    Err(_) => return Err(OutputDownloadError::Transport(status)),
+                }
+            }
+        }
+    }
+    unreachable!("attempts >= 1 guarantees loop returns")
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn try_complete_from_ac_hit(
     state: &DaemonState,
     coordinator_url: &str,
-    cas_pool: &CasChannelPool,
+    cas_pool: &mut Arc<CasChannelPool>,
     req: &ExecuteRequest,
     result: ActionResult,
     inline_blobs: Vec<InlineBlob>,
@@ -6776,14 +6882,16 @@ async fn try_complete_from_ac_hit(
         }
     };
     let dl_started = Instant::now();
-    let dl_res = download_outputs_for_pipeline(
+    let dl_res = download_outputs_with_transport_retry(
+        state,
+        coordinator_url,
         cas_pool,
         &result,
-        preloaded,
+        &preloaded,
         req.omit_output_blobs,
         staging_target,
         None,
-        state.preferred_download_zstd_level(coordinator_url),
+        CAS_TRANSPORT_RETRY_ATTEMPTS,
     )
     .await;
     stats.download_ms = stats
@@ -6821,19 +6929,14 @@ async fn try_complete_from_ac_hit(
             );
             None
         }
-        Err(OutputDownloadError::Transport(status)) => {
-            state
-                .evict_cas_pool(coordinator_url, cas_pool.channel_gen)
-                .await;
-            Some(RemotePipelineOutcome::Fallback {
-                reason: format!("action cache output download failed: {status}"),
-                retry_without_tree_bundles: false,
-                missing_native_libs: Vec::new(),
-                stats: stats.clone(),
-                user_notice: None,
-                disable_shardable_fallback: false,
-            })
-        }
+        Err(OutputDownloadError::Transport(status)) => Some(RemotePipelineOutcome::Fallback {
+            reason: format!("action cache output download failed: {status}"),
+            retry_without_tree_bundles: false,
+            missing_native_libs: Vec::new(),
+            stats: stats.clone(),
+            user_notice: None,
+            disable_shardable_fallback: false,
+        }),
         Err(OutputDownloadError::Other(err)) => {
             let (disable_shardable_fallback, user_notice) = err
                 .chain()
@@ -6853,6 +6956,90 @@ async fn try_complete_from_ac_hit(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn reconnect_pipeline_channels(
+    state: &DaemonState,
+    coordinator_url: &str,
+    channel_gen: &mut u64,
+    lease_cas_client: &mut CasServiceClient<CoordinatorChannel>,
+    exec_client: &mut ExecutionServiceClient<CoordinatorChannel>,
+    session_id: &mut String,
+    cas_pool: &mut Arc<CasChannelPool>,
+    req: &mut ExecuteRequest,
+) -> anyhow::Result<()> {
+    state.evict_channel(coordinator_url, *channel_gen).await;
+    tokio::time::sleep(TRANSPORT_RETRY_BASE_BACKOFF).await;
+    let (new_gen, new_ch) = state.get_or_connect_channel(coordinator_url).await?;
+    *channel_gen = new_gen;
+    *lease_cas_client = CasServiceClient::new(new_ch.clone())
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+    *exec_client = ExecutionServiceClient::new(new_ch)
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+    *session_id = state
+        .ensure_session_lease(coordinator_url, new_gen, lease_cas_client)
+        .await;
+    req.session_id = session_id.clone();
+    *cas_pool = state.get_or_connect_cas_pool(coordinator_url).await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_pipeline_rpc_error(
+    state: &DaemonState,
+    coordinator_url: &str,
+    rpc_name: &str,
+    rpc_attempt: usize,
+    status: tonic::Status,
+    channel_gen: &mut u64,
+    lease_cas_client: &mut CasServiceClient<CoordinatorChannel>,
+    exec_client: &mut ExecutionServiceClient<CoordinatorChannel>,
+    session_id: &mut String,
+    cas_pool: &mut Arc<CasChannelPool>,
+    req: &mut ExecuteRequest,
+    stats: &RemoteTraceStats,
+) -> Option<RemotePipelineOutcome> {
+    if is_transport_status(&status) {
+        if rpc_attempt == 0 {
+            if let Err(err) = reconnect_pipeline_channels(
+                state,
+                coordinator_url,
+                channel_gen,
+                lease_cas_client,
+                exec_client,
+                session_id,
+                cas_pool,
+                req,
+            )
+            .await
+            {
+                let (disable_shardable_fallback, user_notice) =
+                    state.maybe_emit_trial_notice(&status);
+                return Some(RemotePipelineOutcome::Fallback {
+                    reason: format!("{rpc_name} failed: {status}; reconnect failed: {err:#}"),
+                    retry_without_tree_bundles: false,
+                    missing_native_libs: Vec::new(),
+                    stats: stats.clone(),
+                    user_notice,
+                    disable_shardable_fallback,
+                });
+            }
+            return None;
+        }
+        state.evict_channel(coordinator_url, *channel_gen).await;
+    }
+    let (disable_shardable_fallback, user_notice) = state.maybe_emit_trial_notice(&status);
+    Some(RemotePipelineOutcome::Fallback {
+        reason: format!("{rpc_name} failed: {status}"),
+        retry_without_tree_bundles: false,
+        missing_native_libs: Vec::new(),
+        stats: stats.clone(),
+        user_notice,
+        disable_shardable_fallback,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn execute_remote_pipeline(
     state: &DaemonState,
     coordinator_url: &str,
@@ -6867,7 +7054,7 @@ async fn execute_remote_pipeline(
 ) -> RemotePipelineOutcome {
     let mut stats = RemoteTraceStats::default();
     let has_tree_bundles = request_has_tree_bundles(&req);
-    let (channel_gen, channel) = match state.get_or_connect_channel(coordinator_url).await {
+    let (mut channel_gen, channel) = match state.get_or_connect_channel(coordinator_url).await {
         Ok(ch) => ch,
         Err(err) => {
             return RemotePipelineOutcome::Fallback {
@@ -6881,19 +7068,19 @@ async fn execute_remote_pipeline(
         }
     };
 
-    let lease_cas_client = CasServiceClient::new(channel.clone())
+    let mut lease_cas_client = CasServiceClient::new(channel.clone())
         .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
     let mut exec_client = ExecutionServiceClient::new(channel)
         .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
 
-    let session_id = state
+    let mut session_id = state
         .ensure_session_lease(coordinator_url, channel_gen, &lease_cas_client)
         .await;
     req.session_id = session_id.clone();
 
-    let cas_pool = match state.get_or_connect_cas_pool(coordinator_url).await {
+    let mut cas_pool = match state.get_or_connect_cas_pool(coordinator_url).await {
         Ok(pool) => pool,
         Err(err) => {
             return RemotePipelineOutcome::Fallback {
@@ -7028,41 +7215,121 @@ async fn execute_remote_pipeline(
         let mut ac_already_checked = false;
 
         if !req.no_cache && !state.is_prepare_action_unsupported(coordinator_url, channel_gen) {
-            let prep_started = Instant::now();
-            let prep_res = exec_client
-                .prepare_action(PrepareActionRequest {
-                    skip_action_cache: false,
-                    action_key: action_key.to_string(),
-                    secondary_action_key: secondary_action_key.clone(),
-                    omit_output_blobs: req.omit_output_blobs,
-                    session_id: session_id.clone(),
-                    max_worker_glibc: ac_max_worker_glibc,
-                    bitcode_action_key: bitcode_action_key.clone(),
-                    is_linked_binary,
-                    digests: non_inlined_digests.clone(),
-                    crates_io_hints: find_hints.clone(),
-                })
-                .await;
-            let prep_elapsed_f64 = prep_started.elapsed().as_secs_f64() * 1000.0;
-            let prep_elapsed_ms = prep_started.elapsed().as_millis() as u64;
-            match prep_res {
-                Ok(resp) => {
-                    let resp = resp.into_inner();
-                    let server_ms = resp.ac_lookup_ms.saturating_add(resp.find_missing_ms) as f64;
-                    state.record_coordinator_rtt(
-                        coordinator_url,
-                        (prep_elapsed_f64 - server_ms).max(0.0),
-                    );
-                    ac_already_checked = true;
-                    if resp.hit {
-                        stats.ac_lookup_ms = stats.ac_lookup_ms.saturating_add(prep_elapsed_ms);
-                        if let Some(result) = resp.result
+            for rpc_attempt in 0..2 {
+                let prep_started = Instant::now();
+                let prep_res = exec_client
+                    .prepare_action(PrepareActionRequest {
+                        skip_action_cache: false,
+                        action_key: action_key.to_string(),
+                        secondary_action_key: secondary_action_key.clone(),
+                        omit_output_blobs: req.omit_output_blobs,
+                        session_id: session_id.clone(),
+                        max_worker_glibc: ac_max_worker_glibc,
+                        bitcode_action_key: bitcode_action_key.clone(),
+                        is_linked_binary,
+                        digests: non_inlined_digests.clone(),
+                        crates_io_hints: find_hints.clone(),
+                    })
+                    .await;
+                let prep_elapsed_f64 = prep_started.elapsed().as_secs_f64() * 1000.0;
+                let prep_elapsed_ms = prep_started.elapsed().as_millis() as u64;
+                match prep_res {
+                    Ok(resp) => {
+                        let resp = resp.into_inner();
+                        let server_ms =
+                            resp.ac_lookup_ms.saturating_add(resp.find_missing_ms) as f64;
+                        state.record_coordinator_rtt(
+                            coordinator_url,
+                            (prep_elapsed_f64 - server_ms).max(0.0),
+                        );
+                        ac_already_checked = true;
+                        if resp.hit {
+                            stats.ac_lookup_ms = stats.ac_lookup_ms.saturating_add(prep_elapsed_ms);
+                            if let Some(result) = resp.result
+                                && result.exit_code == 0
+                                && linked_glibc_compatible_for_request(&req, &result)
+                                && let Some(outcome) = try_complete_from_ac_hit(
+                                    state,
+                                    coordinator_url,
+                                    &mut cas_pool,
+                                    &req,
+                                    result,
+                                    resp.inline_blobs,
+                                    staging_target,
+                                    &mut local_claim,
+                                    &mut stats,
+                                )
+                                .await
+                            {
+                                return outcome;
+                            }
+                        } else {
+                            let ac_part = resp.ac_lookup_ms.min(prep_elapsed_ms);
+                            let find_part = prep_elapsed_ms.saturating_sub(ac_part);
+                            stats.ac_lookup_ms = stats.ac_lookup_ms.saturating_add(ac_part);
+                            stats.find_missing_ms = stats.find_missing_ms.saturating_add(find_part);
+                            prepare_missing = Some(resp.missing_digests);
+                        }
+                        break;
+                    }
+                    Err(status) if status.code() == Code::Unimplemented => {
+                        state.mark_prepare_action_unsupported(coordinator_url, channel_gen);
+                        break;
+                    }
+                    Err(status) => {
+                        if let Some(outcome) = handle_pipeline_rpc_error(
+                            state,
+                            coordinator_url,
+                            "PrepareAction",
+                            rpc_attempt,
+                            status,
+                            &mut channel_gen,
+                            &mut lease_cas_client,
+                            &mut exec_client,
+                            &mut session_id,
+                            &mut cas_pool,
+                            &mut req,
+                            &stats,
+                        )
+                        .await
+                        {
+                            return outcome;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Legacy Action Cache lookup when PrepareAction is unsupported or not used.
+        if !req.no_cache && !ac_already_checked {
+            for rpc_attempt in 0..2 {
+                let ac_started = Instant::now();
+                let gar_res = exec_client
+                    .get_action_result(GetActionResultRequest {
+                        action_key: action_key.to_string(),
+                        secondary_action_key: secondary_action_key.clone(),
+                        omit_output_blobs: req.omit_output_blobs,
+                        session_id: session_id.clone(),
+                        max_worker_glibc: ac_max_worker_glibc,
+                        bitcode_action_key: bitcode_action_key.clone(),
+                        is_linked_binary,
+                    })
+                    .await;
+                let ac_elapsed_f64 = ac_started.elapsed().as_secs_f64() * 1000.0;
+                let ac_elapsed_ms = ac_started.elapsed().as_millis() as u64;
+                match gar_res {
+                    Ok(resp) => {
+                        state.record_coordinator_rtt(coordinator_url, ac_elapsed_f64);
+                        stats.ac_lookup_ms = stats.ac_lookup_ms.saturating_add(ac_elapsed_ms);
+                        let resp = resp.into_inner();
+                        if resp.hit
+                            && let Some(result) = resp.result
                             && result.exit_code == 0
                             && linked_glibc_compatible_for_request(&req, &result)
                             && let Some(outcome) = try_complete_from_ac_hit(
                                 state,
                                 coordinator_url,
-                                &cas_pool,
+                                &mut cas_pool,
                                 &req,
                                 result,
                                 resp.inline_blobs,
@@ -7074,90 +7341,28 @@ async fn execute_remote_pipeline(
                         {
                             return outcome;
                         }
-                    } else {
-                        let ac_part = resp.ac_lookup_ms.min(prep_elapsed_ms);
-                        let find_part = prep_elapsed_ms.saturating_sub(ac_part);
-                        stats.ac_lookup_ms = stats.ac_lookup_ms.saturating_add(ac_part);
-                        stats.find_missing_ms = stats.find_missing_ms.saturating_add(find_part);
-                        prepare_missing = Some(resp.missing_digests);
+                        break;
                     }
-                }
-                Err(status) if status.code() == Code::Unimplemented => {
-                    state.mark_prepare_action_unsupported(coordinator_url, channel_gen);
-                }
-                Err(status) => {
-                    if is_transport_status(&status) {
-                        state.evict_channel(coordinator_url, channel_gen).await;
-                    }
-                    let (disable_shardable_fallback, user_notice) =
-                        state.maybe_emit_trial_notice(&status);
-                    return RemotePipelineOutcome::Fallback {
-                        reason: format!("PrepareAction failed: {status}"),
-                        retry_without_tree_bundles: false,
-                        missing_native_libs: Vec::new(),
-                        stats,
-                        user_notice,
-                        disable_shardable_fallback,
-                    };
-                }
-            }
-        }
-
-        // Legacy Action Cache lookup when PrepareAction is unsupported or not used.
-        if !req.no_cache && !ac_already_checked {
-            let ac_started = Instant::now();
-            let gar_res = exec_client
-                .get_action_result(GetActionResultRequest {
-                    action_key: action_key.to_string(),
-                    secondary_action_key,
-                    omit_output_blobs: req.omit_output_blobs,
-                    session_id: session_id.clone(),
-                    max_worker_glibc: ac_max_worker_glibc,
-                    bitcode_action_key,
-                    is_linked_binary,
-                })
-                .await;
-            let ac_elapsed_f64 = ac_started.elapsed().as_secs_f64() * 1000.0;
-            let ac_elapsed_ms = ac_started.elapsed().as_millis() as u64;
-            match gar_res {
-                Ok(resp) => {
-                    state.record_coordinator_rtt(coordinator_url, ac_elapsed_f64);
-                    stats.ac_lookup_ms = stats.ac_lookup_ms.saturating_add(ac_elapsed_ms);
-                    let resp = resp.into_inner();
-                    if resp.hit
-                        && let Some(result) = resp.result
-                        && result.exit_code == 0
-                        && linked_glibc_compatible_for_request(&req, &result)
-                        && let Some(outcome) = try_complete_from_ac_hit(
+                    Err(status) => {
+                        if let Some(outcome) = handle_pipeline_rpc_error(
                             state,
                             coordinator_url,
-                            &cas_pool,
-                            &req,
-                            result,
-                            resp.inline_blobs,
-                            staging_target,
-                            &mut local_claim,
-                            &mut stats,
+                            "GetActionResult",
+                            rpc_attempt,
+                            status,
+                            &mut channel_gen,
+                            &mut lease_cas_client,
+                            &mut exec_client,
+                            &mut session_id,
+                            &mut cas_pool,
+                            &mut req,
+                            &stats,
                         )
                         .await
-                    {
-                        return outcome;
+                        {
+                            return outcome;
+                        }
                     }
-                }
-                Err(status) => {
-                    if is_transport_status(&status) {
-                        state.evict_channel(coordinator_url, channel_gen).await;
-                    }
-                    let (disable_shardable_fallback, user_notice) =
-                        state.maybe_emit_trial_notice(&status);
-                    return RemotePipelineOutcome::Fallback {
-                        reason: format!("GetActionResult failed: {status}"),
-                        retry_without_tree_bundles: false,
-                        missing_native_libs: Vec::new(),
-                        stats,
-                        user_notice,
-                        disable_shardable_fallback,
-                    };
                 }
             }
         }
@@ -7197,43 +7402,53 @@ async fn execute_remote_pipeline(
         let missing = if let Some(m) = prepare_missing {
             m
         } else {
-            let had_find_hints = !find_hints.is_empty();
-            let find_started = Instant::now();
-            let find_res = lease_cas_client
-                .clone()
-                .find_missing_blobs(FindMissingBlobsRequest {
-                    digests: non_inlined_digests.clone(),
-                    crates_io_hints: find_hints,
-                    session_id: session_id.clone(),
-                })
-                .await;
-            let find_elapsed_f64 = find_started.elapsed().as_secs_f64() * 1000.0;
-            stats.find_missing_ms = stats
-                .find_missing_ms
-                .saturating_add(find_started.elapsed().as_millis() as u64);
-            match find_res {
-                Ok(resp) => {
-                    if !had_find_hints {
-                        state.record_coordinator_rtt(coordinator_url, find_elapsed_f64);
+            let mut found_missing = None;
+            for rpc_attempt in 0..2 {
+                let had_find_hints = !find_hints.is_empty();
+                let find_started = Instant::now();
+                let find_res = lease_cas_client
+                    .clone()
+                    .find_missing_blobs(FindMissingBlobsRequest {
+                        digests: non_inlined_digests.clone(),
+                        crates_io_hints: find_hints.clone(),
+                        session_id: session_id.clone(),
+                    })
+                    .await;
+                let find_elapsed_f64 = find_started.elapsed().as_secs_f64() * 1000.0;
+                stats.find_missing_ms = stats
+                    .find_missing_ms
+                    .saturating_add(find_started.elapsed().as_millis() as u64);
+                match find_res {
+                    Ok(resp) => {
+                        if !had_find_hints {
+                            state.record_coordinator_rtt(coordinator_url, find_elapsed_f64);
+                        }
+                        found_missing = Some(resp.into_inner().missing_digests);
+                        break;
                     }
-                    resp.into_inner().missing_digests
-                }
-                Err(status) => {
-                    if is_transport_status(&status) {
-                        state.evict_channel(coordinator_url, channel_gen).await;
+                    Err(status) => {
+                        if let Some(outcome) = handle_pipeline_rpc_error(
+                            state,
+                            coordinator_url,
+                            "FindMissingBlobs",
+                            rpc_attempt,
+                            status,
+                            &mut channel_gen,
+                            &mut lease_cas_client,
+                            &mut exec_client,
+                            &mut session_id,
+                            &mut cas_pool,
+                            &mut req,
+                            &stats,
+                        )
+                        .await
+                        {
+                            return outcome;
+                        }
                     }
-                    let (disable_shardable_fallback, user_notice) =
-                        state.maybe_emit_trial_notice(&status);
-                    return RemotePipelineOutcome::Fallback {
-                        reason: format!("FindMissingBlobs failed: {status}"),
-                        retry_without_tree_bundles: false,
-                        missing_native_libs: Vec::new(),
-                        stats,
-                        user_notice,
-                        disable_shardable_fallback,
-                    };
                 }
             }
+            found_missing.expect("FindMissingBlobs loop returns or breaks with Some")
         };
 
         let missing_stubs = find_missing_stub_inputs(
@@ -7262,15 +7477,16 @@ async fn execute_remote_pipeline(
         );
 
         let upload_started = Instant::now();
-        let upload_res = upload_missing_blobs_from_paths(
+        let upload_res = upload_missing_blobs_with_retry(
             state,
             coordinator_url,
-            &cas_pool,
+            &mut cas_pool,
             input_blob_paths,
             tree_bundle_specs,
             &missing,
             &session_id,
             UploadPriority::Foreground,
+            CAS_TRANSPORT_RETRY_ATTEMPTS,
         )
         .await;
         stats.upload_ms = stats
@@ -7282,9 +7498,6 @@ async fn execute_remote_pipeline(
             }
             Err(err) => match err {
                 UploadError::Transport(status) => {
-                    state
-                        .evict_cas_pool(coordinator_url, cas_pool.channel_gen)
-                        .await;
                     return RemotePipelineOutcome::Fallback {
                         reason: format!("UploadBlob failed: {status}"),
                         retry_without_tree_bundles: false,
@@ -7598,14 +7811,16 @@ async fn execute_remote_pipeline(
                                 .saturating_add(exec_submit_started.elapsed().as_millis() as u64);
                         }
                         let dl_started = Instant::now();
-                        let dl_res = download_outputs_for_pipeline(
-                            &cas_pool,
+                        let dl_res = download_outputs_with_transport_retry(
+                            state,
+                            coordinator_url,
+                            &mut cas_pool,
                             &result,
-                            preloaded,
+                            &preloaded,
                             req.omit_output_blobs,
                             staging_target,
-                            direct_fetch,
-                            state.preferred_download_zstd_level(coordinator_url),
+                            direct_fetch.as_ref().map(|(p, h)| (*p, h)),
+                            DOWNLOAD_TRANSPORT_RETRY_ATTEMPTS,
                         )
                         .await;
                         stats.download_ms = stats
@@ -7658,9 +7873,6 @@ async fn execute_remote_pipeline(
                                 };
                             }
                             Err(OutputDownloadError::Transport(status)) => {
-                                state
-                                    .evict_cas_pool(coordinator_url, cas_pool.channel_gen)
-                                    .await;
                                 return RemotePipelineOutcome::Fallback {
                                     reason: format!("executed output download failed: {status}"),
                                     retry_without_tree_bundles: false,
@@ -7758,15 +7970,16 @@ async fn execute_remote_pipeline(
             && attempt == 0
         {
             let upload_started = Instant::now();
-            let upload_res = upload_missing_blobs_from_paths(
+            let upload_res = upload_missing_blobs_with_retry(
                 state,
                 coordinator_url,
-                &cas_pool,
+                &mut cas_pool,
                 input_blob_paths,
                 tree_bundle_specs,
                 missing_digests,
                 &session_id,
                 UploadPriority::Foreground,
+                CAS_TRANSPORT_RETRY_ATTEMPTS,
             )
             .await;
             stats.upload_ms = stats
@@ -7778,9 +7991,6 @@ async fn execute_remote_pipeline(
                 }
                 Err(err) => match err {
                     UploadError::Transport(status) => {
-                        state
-                            .evict_cas_pool(coordinator_url, cas_pool.channel_gen)
-                            .await;
                         return RemotePipelineOutcome::Fallback {
                             reason: format!("retry UploadBlob failed: {status}"),
                             retry_without_tree_bundles: false,
@@ -7974,7 +8184,7 @@ async fn run_execute_shards_uds(
         .await;
     exec_req.session_id = session_id.clone();
 
-    let cas_pool = match state.get_or_connect_cas_pool(coordinator_url).await {
+    let mut cas_pool = match state.get_or_connect_cas_pool(coordinator_url).await {
         Ok(pool) => pool,
         Err(err) => {
             send_shards_unavailable(
@@ -8261,15 +8471,16 @@ async fn run_execute_shards_uds(
             && attempt == 0
         {
             let upload_started = Instant::now();
-            let upload_res = upload_missing_blobs_from_paths(
+            let upload_res = upload_missing_blobs_with_retry(
                 state,
                 coordinator_url,
-                &cas_pool,
+                &mut cas_pool,
                 input_blob_paths,
                 tree_bundle_specs,
                 missing_digests,
                 &session_id,
                 UploadPriority::Foreground,
+                CAS_TRANSPORT_RETRY_ATTEMPTS,
             )
             .await;
             stats.upload_ms = stats
@@ -8281,15 +8492,10 @@ async fn run_execute_shards_uds(
                 }
                 Err(err) => {
                     let (reason, user_notice) = match err {
-                        UploadError::Transport(status) => {
-                            state
-                                .evict_cas_pool(coordinator_url, cas_pool.channel_gen)
-                                .await;
-                            (
-                                format!("ExecuteShards retry UploadBlob failed: {status}"),
-                                None,
-                            )
-                        }
+                        UploadError::Transport(status) => (
+                            format!("ExecuteShards retry UploadBlob failed: {status}"),
+                            None,
+                        ),
                         UploadError::TrialLimit { reason, notice } => {
                             (reason, state.maybe_emit_trial_notice_msg(notice))
                         }
@@ -8341,7 +8547,7 @@ async fn run_execute_shards_uds(
 
 struct InFlightUploadGuard {
     map: InFlightUploadMap,
-    key: (String, String),
+    key: (String, u64, String),
     tx: Option<watch::Sender<Option<Result<(), UploadOutcome>>>>,
 }
 
@@ -8399,6 +8605,52 @@ async fn wait_upload_rx(
             )));
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upload_missing_blobs_with_retry(
+    state: &DaemonState,
+    coordinator_url: &str,
+    cas_pool: &mut Arc<CasChannelPool>,
+    input_blob_paths: &HashMap<String, PathBuf>,
+    tree_bundle_specs: &HashMap<String, TreeBundleSpec>,
+    missing_digests: &[String],
+    session_id: &str,
+    priority: UploadPriority,
+    max_attempts: usize,
+) -> Result<u64, UploadError> {
+    let attempts = max_attempts.max(1);
+    for attempt in 0..attempts {
+        match upload_missing_blobs_from_paths(
+            state,
+            coordinator_url,
+            cas_pool,
+            input_blob_paths,
+            tree_bundle_specs,
+            missing_digests,
+            session_id,
+            priority,
+        )
+        .await
+        {
+            Ok(bytes) => return Ok(bytes),
+            Err(UploadError::Transport(status)) => {
+                state
+                    .evict_cas_pool(coordinator_url, cas_pool.channel_gen)
+                    .await;
+                if attempt + 1 >= attempts {
+                    return Err(UploadError::Transport(status));
+                }
+                tokio::time::sleep(TRANSPORT_RETRY_BASE_BACKOFF * (attempt as u32 + 1)).await;
+                match state.get_or_connect_cas_pool(coordinator_url).await {
+                    Ok(p) => *cas_pool = p,
+                    Err(_) => return Err(UploadError::Transport(status)),
+                }
+            }
+            Err(other) => return Err(other),
+        }
+    }
+    unreachable!("attempts >= 1 guarantees loop returns")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8478,6 +8730,7 @@ async fn upload_missing_blobs_from_paths(
             .collect()
     };
 
+    let pool_gen = cas_pool.channel_gen;
     let mut waiters: Vec<(String, UploadOutcomeRx)> = Vec::new();
     let mut owned: Vec<OwnedUploadItem> = Vec::new();
     {
@@ -8486,7 +8739,7 @@ async fn upload_missing_blobs_from_paths(
             .lock()
             .expect("in_flight_uploads mutex poisoned");
         for ((digest, source), est_bytes) in upload_items.into_iter().zip(est_sizes) {
-            let key = (coordinator_url.to_string(), digest.clone());
+            let key = (coordinator_url.to_string(), pool_gen, digest.clone());
             if let Some(existing_rx) = map.get(&key) {
                 waiters.push((digest, existing_rx.clone()));
             } else {
@@ -8545,9 +8798,10 @@ async fn upload_missing_blobs_from_paths(
             batches.push(current_batch);
         }
 
-        let pool_gen = cas_pool.channel_gen;
+        let is_wan = state.is_wan_coordinator(coordinator_url);
         for batch in batches {
-            let Some(permit) = state.upload_scheduler.acquire(priority).await else {
+            let Some(permit) = state.upload_scheduler.acquire_with_wan(priority, is_wan).await
+            else {
                 for (_, _, guard) in batch {
                     guard.complete(Err(UploadOutcome::Other(
                         "daemon CAS upload semaphore closed".to_string(),
@@ -8699,7 +8953,8 @@ async fn upload_missing_blobs_from_paths(
         }
 
         for (digest, path, est_bytes, guard) in streaming_files {
-            let Some(permit) = state.upload_scheduler.acquire(priority).await else {
+            let Some(permit) = state.upload_scheduler.acquire_with_wan(priority, is_wan).await
+            else {
                 guard.complete(Err(UploadOutcome::Other(
                     "daemon CAS upload semaphore closed".to_string(),
                 )));
@@ -12867,6 +13122,7 @@ esac
             in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             upload_scheduler: UploadScheduler::new(
                 MAX_CONCURRENT_CAS_TRANSFERS,
+                MAX_CONCURRENT_WAN_UPLOADS,
                 MAX_CONCURRENT_BG_C_PUTS,
             ),
             bg_c_put_queue_sem: Arc::new(Semaphore::new(MAX_QUEUED_BG_C_PUTS)),
@@ -12980,6 +13236,7 @@ esac
             in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             upload_scheduler: UploadScheduler::new(
                 MAX_CONCURRENT_CAS_TRANSFERS,
+                MAX_CONCURRENT_WAN_UPLOADS,
                 MAX_CONCURRENT_BG_C_PUTS,
             ),
             bg_c_put_queue_sem: Arc::new(Semaphore::new(MAX_QUEUED_BG_C_PUTS)),
@@ -13167,6 +13424,7 @@ esac
             in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             upload_scheduler: UploadScheduler::new(
                 MAX_CONCURRENT_CAS_TRANSFERS,
+                MAX_CONCURRENT_WAN_UPLOADS,
                 MAX_CONCURRENT_BG_C_PUTS,
             ),
             bg_c_put_queue_sem: Arc::new(Semaphore::new(MAX_QUEUED_BG_C_PUTS)),
@@ -14221,6 +14479,7 @@ esac
             in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             upload_scheduler: UploadScheduler::new(
                 MAX_CONCURRENT_CAS_TRANSFERS,
+                MAX_CONCURRENT_WAN_UPLOADS,
                 MAX_CONCURRENT_BG_C_PUTS,
             ),
             bg_c_put_queue_sem: Arc::new(Semaphore::new(MAX_QUEUED_BG_C_PUTS)),
@@ -27080,7 +27339,7 @@ esac
 
     #[tokio::test]
     async fn upload_scheduler_enforces_three_tier_priority() {
-        let scheduler = UploadScheduler::new(4, 2);
+        let scheduler = UploadScheduler::new(4, 4, 2);
 
         // 1. Hold Foreground; spawn Prewarm + BackgroundCacheWrite waiters and wait until both
         //    have deterministically entered their wait loops.
@@ -27344,7 +27603,7 @@ esac
 
         let dir = tempfile::tempdir().unwrap();
         let mut state = make_daemon_state_for_test(dir.path());
-        Arc::get_mut(&mut state).unwrap().upload_scheduler = UploadScheduler::new(1, 1);
+        Arc::get_mut(&mut state).unwrap().upload_scheduler = UploadScheduler::new(1, 1, 1);
 
         let arrivals = Arc::new(std::sync::Mutex::new(Vec::new()));
         let mock_cas = OrderRecordingMockCas {
@@ -27507,14 +27766,14 @@ esac
     }
 
     #[test]
-    fn coordinator_connect_timeout_uses_10s_for_https_and_2s_for_http() {
+    fn coordinator_connect_timeout_uses_10s_for_https_and_5s_for_http() {
         assert_eq!(
             coordinator_connect_timeout("https://1.2.3.4:9876"),
             Duration::from_secs(10)
         );
         assert_eq!(
             coordinator_connect_timeout("http://127.0.0.1:9876"),
-            Duration::from_secs(2)
+            Duration::from_secs(5)
         );
     }
 
@@ -29976,5 +30235,1170 @@ esac
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn wan_rtt_preserved_across_channel_eviction_and_selects_wan_windows() {
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
+        use crate::proto::{
+            BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
+            ExecuteEvent, ExecuteShardsEvent, ExecuteShardsRequest, FindMissingBlobsResponse,
+            GetActionResultResponse, PrepareActionResponse, ReleaseSessionLeaseRequest,
+            UploadBlobResponse,
+        };
+        use tokio::net::TcpListener;
+        use tokio_stream::wrappers::ReceiverStream;
+        use tonic::transport::server::TcpIncoming;
+
+        struct NoopCas;
+        #[tonic::async_trait]
+        impl CasService for NoopCas {
+            async fn find_missing_blobs(
+                &self,
+                _request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                Ok(tonic::Response::new(FindMissingBlobsResponse::default()))
+            }
+            async fn upload_blob(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            type UploadBlobLiveStream =
+                ReceiverStream<Result<crate::proto::UploadBlobLiveAck, tonic::Status>>;
+            async fn upload_blob_live(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            type DownloadBlobStream = ReceiverStream<Result<BlobChunk, tonic::Status>>;
+            async fn download_blob(
+                &self,
+                _request: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                Err(tonic::Status::not_found("unused"))
+            }
+            async fn batch_upload_blobs(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<BatchUploadBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            type BatchDownloadBlobsStream =
+                ReceiverStream<Result<BatchDownloadBlobEvent, tonic::Status>>;
+            async fn batch_download_blobs(
+                &self,
+                _request: tonic::Request<BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn renew_session_lease(
+                &self,
+                _request: tonic::Request<RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::RenewSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn release_session_lease(
+                &self,
+                _request: tonic::Request<ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        struct NoopExec;
+        #[tonic::async_trait]
+        impl ExecutionService for NoopExec {
+            async fn get_cluster_status(
+                &self,
+                _request: tonic::Request<GetClusterStatusRequest>,
+            ) -> Result<tonic::Response<ClusterStatus>, tonic::Status> {
+                Ok(tonic::Response::new(ClusterStatus::default()))
+            }
+            async fn get_action_result(
+                &self,
+                _request: tonic::Request<GetActionResultRequest>,
+            ) -> Result<tonic::Response<GetActionResultResponse>, tonic::Status> {
+                Ok(tonic::Response::new(GetActionResultResponse::default()))
+            }
+            async fn prepare_action(
+                &self,
+                _request: tonic::Request<PrepareActionRequest>,
+            ) -> Result<tonic::Response<PrepareActionResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn get_c_object_result(
+                &self,
+                _request: tonic::Request<GetCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::GetCObjectResultResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn put_c_object_result(
+                &self,
+                _request: tonic::Request<PutCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::PutCObjectResultResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn execute_c(
+                &self,
+                _request: tonic::Request<ExecuteCRequest>,
+            ) -> Result<tonic::Response<crate::proto::ExecuteCResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            type ExecuteStream = ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
+            async fn execute(
+                &self,
+                _request: tonic::Request<ExecuteRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            type ExecuteShardsStream = ReceiverStream<Result<ExecuteShardsEvent, tonic::Status>>;
+            async fn execute_shards(
+                &self,
+                _request: tonic::Request<ExecuteShardsRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteShardsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let server_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(NoopCas))
+                .add_service(ExecutionServiceServer::new(NoopExec))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+
+        assert!(!state.is_wan_coordinator(&coord_url));
+        assert_eq!(
+            state.preferred_http2_windows(&coord_url),
+            (HTTP2_STREAM_WINDOW_BYTES, HTTP2_CONN_WINDOW_BYTES)
+        );
+
+        state.record_coordinator_rtt(&coord_url, 25.0);
+        assert!(state.is_wan_coordinator(&coord_url));
+        assert_eq!(
+            state.preferred_http2_windows(&coord_url),
+            (WAN_HTTP2_STREAM_WINDOW_BYTES, WAN_HTTP2_CONN_WINDOW_BYTES)
+        );
+
+        let (ch_gen, _) = state.get_or_connect_channel(&coord_url).await.unwrap();
+        let (ctrl_gen, _) = state
+            .get_or_connect_control_channel(&coord_url)
+            .await
+            .unwrap();
+        let cas_pool = state.get_or_connect_cas_pool(&coord_url).await.unwrap();
+
+        state.evict_control_channel(&coord_url, ctrl_gen).await;
+        assert!(
+            state.is_wan_coordinator(&coord_url),
+            "evict_control_channel must preserve WAN RTT"
+        );
+        assert_eq!(
+            state.preferred_http2_windows(&coord_url),
+            (WAN_HTTP2_STREAM_WINDOW_BYTES, WAN_HTTP2_CONN_WINDOW_BYTES)
+        );
+
+        state.evict_channel(&coord_url, ch_gen).await;
+        assert!(
+            state.is_wan_coordinator(&coord_url),
+            "evict_channel must preserve WAN RTT"
+        );
+        assert_eq!(
+            state.preferred_http2_windows(&coord_url),
+            (WAN_HTTP2_STREAM_WINDOW_BYTES, WAN_HTTP2_CONN_WINDOW_BYTES)
+        );
+        assert_eq!(state.preferred_download_zstd_level(&coord_url), 5);
+
+        let (ch_gen2, _) = state.get_or_connect_channel(&coord_url).await.unwrap();
+        let cas_pool2 = state.get_or_connect_cas_pool(&coord_url).await.unwrap();
+        assert_ne!(ch_gen2, ch_gen);
+        assert_ne!(cas_pool2.channel_gen, cas_pool.channel_gen);
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn upload_scheduler_wan_cap_limits_concurrent_uploads_to_four_while_lan_allows_more() {
+        let scheduler = UploadScheduler::new(
+            MAX_CONCURRENT_CAS_TRANSFERS,
+            MAX_CONCURRENT_WAN_UPLOADS,
+            MAX_CONCURRENT_BG_C_PUTS,
+        );
+
+        let mut wan_permits = Vec::new();
+        for _ in 0..MAX_CONCURRENT_WAN_UPLOADS {
+            wan_permits.push(
+                tokio::time::timeout(
+                    Duration::from_millis(100),
+                    scheduler.acquire_with_wan(UploadPriority::Foreground, true),
+                )
+                .await
+                .expect("WAN permit within cap should succeed immediately")
+                .expect("scheduler open"),
+            );
+        }
+
+        let s_wan5 = Arc::clone(&scheduler);
+        let mut wan5_task = tokio::spawn(async move {
+            s_wan5
+                .acquire_with_wan(UploadPriority::Foreground, true)
+                .await
+                .unwrap()
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), &mut wan5_task)
+                .await
+                .is_err(),
+            "5th concurrent WAN upload must wait on MAX_CONCURRENT_WAN_UPLOADS = 4"
+        );
+
+        // LAN uploads can still proceed concurrently beyond the WAN cap.
+        let mut lan_permits = Vec::new();
+        for _ in 0..4 {
+            lan_permits.push(
+                tokio::time::timeout(
+                    Duration::from_millis(100),
+                    scheduler.acquire_with_wan(UploadPriority::Foreground, false),
+                )
+                .await
+                .expect("LAN permit should not be blocked by WAN cap")
+                .expect("scheduler open"),
+            );
+        }
+
+        drop(wan_permits.pop());
+        let wan5 = tokio::time::timeout(Duration::from_millis(500), wan5_task)
+            .await
+            .expect("5th WAN upload must proceed once a WAN slot frees")
+            .unwrap();
+        drop(wan5);
+        drop(lan_permits);
+        drop(wan_permits);
+    }
+
+    #[tokio::test]
+    async fn upload_scheduler_prewarm_and_bg_yield_to_foreground_without_wan_permit_leak() {
+        let scheduler = UploadScheduler::new(2, 1, 1);
+
+        // 1. Prewarm (is_wan = true) acquires wan_upload_sem(1), then blocks on upload_sem(2).
+        //    When Foreground (is_wan = true) arrives while upload_sem is freed, Prewarm must
+        //    drop BOTH upload and wan_upload so Foreground never deadlocks and no WAN permit leaks.
+        let u1 = scheduler.upload_sem.clone().acquire_owned().await.unwrap();
+        let u2 = scheduler.upload_sem.clone().acquire_owned().await.unwrap();
+
+        let s_pre = Arc::clone(&scheduler);
+        let prewarm_task = tokio::spawn(async move {
+            s_pre
+                .acquire_with_wan(UploadPriority::Prewarm, true)
+                .await
+                .unwrap()
+        });
+
+        let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while scheduler.prewarm_active.load(Ordering::Acquire) != 1
+            || scheduler.wan_upload_sem.available_permits() != 0
+        {
+            assert!(
+                tokio::time::Instant::now() < wait_deadline,
+                "timed out waiting for Prewarm to acquire wan_upload_sem"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        let s_fg = Arc::clone(&scheduler);
+        let fg_task = tokio::spawn(async move {
+            s_fg.acquire_with_wan(UploadPriority::Foreground, true)
+                .await
+                .unwrap()
+        });
+        while scheduler.foreground_active.load(Ordering::Acquire) != 1 {
+            assert!(
+                tokio::time::Instant::now() < wait_deadline,
+                "timed out waiting for Foreground to register"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        drop(u1);
+        drop(u2);
+
+        let fg_permit = tokio::time::timeout(Duration::from_millis(500), fg_task)
+            .await
+            .expect("Prewarm must yield and drop wan_upload_sem for Foreground")
+            .unwrap();
+        drop(fg_permit);
+
+        let prewarm_permit = tokio::time::timeout(Duration::from_millis(500), prewarm_task)
+            .await
+            .expect("Prewarm must acquire once Foreground finishes")
+            .unwrap();
+        drop(prewarm_permit);
+
+        assert_eq!(scheduler.wan_upload_sem.available_permits(), 1);
+        assert_eq!(scheduler.upload_sem.available_permits(), 2);
+
+        // 2. BackgroundCacheWrite (is_wan = true) must likewise drop both upload and wan_upload
+        //    when Foreground arrives while it was waiting on upload_sem.
+        let u1 = scheduler.upload_sem.clone().acquire_owned().await.unwrap();
+        let u2 = scheduler.upload_sem.clone().acquire_owned().await.unwrap();
+
+        let s_bg = Arc::clone(&scheduler);
+        let bg_task = tokio::spawn(async move {
+            s_bg.acquire_with_wan(UploadPriority::BackgroundCacheWrite, true)
+                .await
+                .unwrap()
+        });
+
+        let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while scheduler.bg_c_put_sem.available_permits() != 0
+            || scheduler.wan_upload_sem.available_permits() != 0
+        {
+            assert!(
+                tokio::time::Instant::now() < wait_deadline,
+                "timed out waiting for BackgroundCacheWrite to acquire wan_upload_sem"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        let s_fg2 = Arc::clone(&scheduler);
+        let fg_task2 = tokio::spawn(async move {
+            s_fg2
+                .acquire_with_wan(UploadPriority::Foreground, true)
+                .await
+                .unwrap()
+        });
+        while scheduler.foreground_active.load(Ordering::Acquire) != 1 {
+            assert!(
+                tokio::time::Instant::now() < wait_deadline,
+                "timed out waiting for second Foreground to register"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        drop(u1);
+        drop(u2);
+
+        let fg_permit2 = tokio::time::timeout(Duration::from_millis(500), fg_task2)
+            .await
+            .expect("BackgroundCacheWrite must yield and drop wan_upload_sem for Foreground")
+            .unwrap();
+        drop(fg_permit2);
+
+        let bg_permit = tokio::time::timeout(Duration::from_millis(500), bg_task)
+            .await
+            .expect("BackgroundCacheWrite must acquire once Foreground finishes")
+            .unwrap();
+        drop(bg_permit);
+
+        assert_eq!(scheduler.wan_upload_sem.available_permits(), 1);
+        assert_eq!(scheduler.upload_sem.available_permits(), 2);
+        assert_eq!(scheduler.bg_c_put_sem.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn download_outputs_with_transport_retry_recovers_after_transient_error() {
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::{
+            BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
+            FindMissingBlobsResponse, OutputFile, ReleaseSessionLeaseRequest, UploadBlobResponse,
+        };
+        use tokio::net::TcpListener;
+        use tokio_stream::wrappers::ReceiverStream;
+        use tonic::transport::server::TcpIncoming;
+
+        #[derive(Clone, Copy)]
+        enum DlMode {
+            TransientThenOk,
+            NotFound,
+            InvalidArg,
+        }
+
+        struct FlakyDownloadCas {
+            mode: Arc<std::sync::Mutex<DlMode>>,
+            calls: Arc<AtomicUsize>,
+            payload: Vec<u8>,
+        }
+
+        #[tonic::async_trait]
+        impl CasService for FlakyDownloadCas {
+            async fn find_missing_blobs(
+                &self,
+                _request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                Ok(tonic::Response::new(FindMissingBlobsResponse::default()))
+            }
+            async fn upload_blob(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            type UploadBlobLiveStream =
+                ReceiverStream<Result<crate::proto::UploadBlobLiveAck, tonic::Status>>;
+            async fn upload_blob_live(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            type DownloadBlobStream = ReceiverStream<Result<BlobChunk, tonic::Status>>;
+            async fn download_blob(
+                &self,
+                request: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+                let mode = *self.mode.lock().unwrap();
+                match mode {
+                    DlMode::TransientThenOk if idx == 0 => {
+                        Err(tonic::Status::unavailable("transient link drop"))
+                    }
+                    DlMode::NotFound => Err(tonic::Status::not_found("missing")),
+                    DlMode::InvalidArg => Err(tonic::Status::invalid_argument("corrupt request")),
+                    DlMode::TransientThenOk => {
+                        let req = request.into_inner();
+                        let chunks = encode_blob_chunks(&req.digest, &self.payload).unwrap();
+                        let (tx, rx) = mpsc::channel(4);
+                        tokio::spawn(async move {
+                            for chunk in chunks {
+                                let _ = tx.send(Ok(chunk)).await;
+                            }
+                        });
+                        Ok(tonic::Response::new(ReceiverStream::new(rx)))
+                    }
+                }
+            }
+            async fn batch_upload_blobs(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<BatchUploadBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            type BatchDownloadBlobsStream =
+                ReceiverStream<Result<BatchDownloadBlobEvent, tonic::Status>>;
+            async fn batch_download_blobs(
+                &self,
+                _request: tonic::Request<BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn renew_session_lease(
+                &self,
+                _request: tonic::Request<RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::RenewSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn release_session_lease(
+                &self,
+                _request: tonic::Request<ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        let payload = b"recovered-output-rlib-bytes".to_vec();
+        let digest = blake3::hash(&payload).to_hex().to_string();
+        let mode = Arc::new(std::sync::Mutex::new(DlMode::TransientThenOk));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mock = FlakyDownloadCas {
+            mode: Arc::clone(&mode),
+            calls: Arc::clone(&calls),
+            payload: payload.clone(),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let server_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(mock))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+        let result = ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: vec![OutputFile {
+                rel_path: "out/libfoo.rlib".to_string(),
+                digest: digest.clone(),
+                size_bytes: payload.len() as u64,
+                is_executable: false,
+            }],
+            linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
+        };
+
+        // 1. Attempt 0 Unavailable evicts & reconnects cas_pool, attempt 1 succeeds.
+        let mut cas_pool = state.get_or_connect_cas_pool(&coord_url).await.unwrap();
+        let initial_gen = cas_pool.channel_gen;
+        let dl = download_outputs_with_transport_retry(
+            &state,
+            &coord_url,
+            &mut cas_pool,
+            &result,
+            &HashMap::new(),
+            false,
+            None,
+            None,
+            DOWNLOAD_TRANSPORT_RETRY_ATTEMPTS,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dl.output_blobs.get(&digest), Some(&payload));
+        assert_ne!(
+            cas_pool.channel_gen, initial_gen,
+            "evicted cas_pool must be replaced with a new channel generation"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // 2. NotFound must not retry.
+        *mode.lock().unwrap() = DlMode::NotFound;
+        calls.store(0, Ordering::SeqCst);
+        let err_nf = download_outputs_with_transport_retry(
+            &state,
+            &coord_url,
+            &mut cas_pool,
+            &result,
+            &HashMap::new(),
+            false,
+            None,
+            None,
+            DOWNLOAD_TRANSPORT_RETRY_ATTEMPTS,
+        )
+        .await;
+        assert!(matches!(err_nf, Err(OutputDownloadError::NotFound(_))));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 3. Other (non-transport) error must not retry.
+        *mode.lock().unwrap() = DlMode::InvalidArg;
+        calls.store(0, Ordering::SeqCst);
+        let err_other = download_outputs_with_transport_retry(
+            &state,
+            &coord_url,
+            &mut cas_pool,
+            &result,
+            &HashMap::new(),
+            false,
+            None,
+            None,
+            DOWNLOAD_TRANSPORT_RETRY_ATTEMPTS,
+        )
+        .await;
+        assert!(matches!(err_other, Err(OutputDownloadError::Other(_))));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn upload_missing_blobs_with_retry_recovers_after_transient_error() {
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::{
+            BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
+            FindMissingBlobsResponse, ReleaseSessionLeaseRequest, UploadBlobResponse,
+        };
+        use tokio::net::TcpListener;
+        use tokio_stream::wrappers::ReceiverStream;
+        use tonic::transport::server::TcpIncoming;
+
+        #[derive(Clone, Copy)]
+        enum UpMode {
+            TransientThenOk,
+            InvalidArg,
+        }
+
+        struct FlakyUploadCas {
+            mode: Arc<std::sync::Mutex<UpMode>>,
+            calls: Arc<AtomicUsize>,
+        }
+
+        #[tonic::async_trait]
+        impl CasService for FlakyUploadCas {
+            async fn find_missing_blobs(
+                &self,
+                _request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                Ok(tonic::Response::new(FindMissingBlobsResponse::default()))
+            }
+            async fn upload_blob(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            type UploadBlobLiveStream =
+                ReceiverStream<Result<crate::proto::UploadBlobLiveAck, tonic::Status>>;
+            async fn upload_blob_live(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            type DownloadBlobStream = ReceiverStream<Result<BlobChunk, tonic::Status>>;
+            async fn download_blob(
+                &self,
+                _request: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                Err(tonic::Status::not_found("unused"))
+            }
+            async fn batch_upload_blobs(
+                &self,
+                request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<BatchUploadBlobsResponse>, tonic::Status> {
+                let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+                let mode = *self.mode.lock().unwrap();
+                match mode {
+                    UpMode::TransientThenOk if idx == 0 => {
+                        Err(tonic::Status::unavailable("connection reset during upload"))
+                    }
+                    UpMode::InvalidArg => Err(tonic::Status::invalid_argument("rejected blob")),
+                    UpMode::TransientThenOk => {
+                        let mut stream = request.into_inner();
+                        let mut uploaded = Vec::new();
+                        let mut seen = HashSet::new();
+                        while let Some(chunk) = stream.message().await? {
+                            if seen.insert(chunk.digest.clone()) {
+                                uploaded.push(UploadBlobResponse {
+                                    digest: chunk.digest,
+                                    committed_bytes: chunk.total_size,
+                                });
+                            }
+                        }
+                        Ok(tonic::Response::new(BatchUploadBlobsResponse { uploaded }))
+                    }
+                }
+            }
+            type BatchDownloadBlobsStream =
+                ReceiverStream<Result<BatchDownloadBlobEvent, tonic::Status>>;
+            async fn batch_download_blobs(
+                &self,
+                _request: tonic::Request<BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn renew_session_lease(
+                &self,
+                _request: tonic::Request<RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::RenewSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn release_session_lease(
+                &self,
+                _request: tonic::Request<ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        let mode = Arc::new(std::sync::Mutex::new(UpMode::TransientThenOk));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mock = FlakyUploadCas {
+            mode: Arc::clone(&mode),
+            calls: Arc::clone(&calls),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let server_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(mock))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+        let payload = b"input-source-blob-content".to_vec();
+        let digest = blake3::hash(&payload).to_hex().to_string();
+        let blob_path = dir.path().join("input.rs");
+        std::fs::write(&blob_path, &payload).unwrap();
+
+        let mut input_paths = HashMap::new();
+        input_paths.insert(digest.clone(), blob_path);
+        let empty_specs = HashMap::new();
+        let missing = vec![digest.clone()];
+
+        // 1. Attempt 0 Unavailable evicts & reconnects cas_pool, attempt 1 succeeds.
+        let mut cas_pool = state.get_or_connect_cas_pool(&coord_url).await.unwrap();
+        let initial_gen = cas_pool.channel_gen;
+        let uploaded = upload_missing_blobs_with_retry(
+            &state,
+            &coord_url,
+            &mut cas_pool,
+            &input_paths,
+            &empty_specs,
+            &missing,
+            "sess-1",
+            UploadPriority::Foreground,
+            CAS_TRANSPORT_RETRY_ATTEMPTS,
+        )
+        .await
+        .map_err(|e| match e {
+            UploadError::Transport(s) => anyhow::anyhow!("transport: {s}"),
+            UploadError::TrialLimit { reason, .. } => anyhow::anyhow!("trial: {reason}"),
+            UploadError::Other(s) => anyhow::anyhow!("other: {s}"),
+        })
+        .unwrap();
+        assert_eq!(uploaded, payload.len() as u64);
+        assert_ne!(cas_pool.channel_gen, initial_gen);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(state.in_flight_uploads.lock().unwrap().is_empty());
+
+        // 2. Non-transport error must not retry.
+        *mode.lock().unwrap() = UpMode::InvalidArg;
+        calls.store(0, Ordering::SeqCst);
+        let err = upload_missing_blobs_with_retry(
+            &state,
+            &coord_url,
+            &mut cas_pool,
+            &input_paths,
+            &empty_specs,
+            &missing,
+            "sess-1",
+            UploadPriority::Foreground,
+            CAS_TRANSPORT_RETRY_ATTEMPTS,
+        )
+        .await;
+        assert!(matches!(err, Err(UploadError::Other(_))));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn execute_remote_pipeline_retries_transient_prepare_action_transport_error() {
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
+        use crate::proto::{
+            BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
+            ExecuteEvent, ExecuteShardsEvent, ExecuteShardsRequest, FindMissingBlobsResponse,
+            GetActionResultResponse, InputFile, MAX_INLINE_INPUT_FILE_BYTES,
+            PrepareActionResponse, ReleaseSessionLeaseRequest, UploadBlobResponse,
+        };
+        use tokio::net::TcpListener;
+        use tokio_stream::wrappers::ReceiverStream;
+        use tonic::transport::server::TcpIncoming;
+
+        #[derive(Clone, Copy)]
+        enum PrepMode {
+            TransientThenOk,
+            InvalidArg,
+        }
+
+        struct FlakyPrepCas;
+        #[tonic::async_trait]
+        impl CasService for FlakyPrepCas {
+            async fn find_missing_blobs(
+                &self,
+                _request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                Ok(tonic::Response::new(FindMissingBlobsResponse::default()))
+            }
+            async fn upload_blob(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            type UploadBlobLiveStream =
+                ReceiverStream<Result<crate::proto::UploadBlobLiveAck, tonic::Status>>;
+            async fn upload_blob_live(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            type DownloadBlobStream = ReceiverStream<Result<BlobChunk, tonic::Status>>;
+            async fn download_blob(
+                &self,
+                _request: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                Err(tonic::Status::not_found("unused"))
+            }
+            async fn batch_upload_blobs(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<BatchUploadBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            type BatchDownloadBlobsStream =
+                ReceiverStream<Result<BatchDownloadBlobEvent, tonic::Status>>;
+            async fn batch_download_blobs(
+                &self,
+                _request: tonic::Request<BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn renew_session_lease(
+                &self,
+                _request: tonic::Request<RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::RenewSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn release_session_lease(
+                &self,
+                _request: tonic::Request<ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        struct FlakyPrepExec {
+            mode: Arc<std::sync::Mutex<PrepMode>>,
+            prepare_calls: Arc<AtomicUsize>,
+            execute_calls: Arc<AtomicUsize>,
+        }
+
+        #[tonic::async_trait]
+        impl ExecutionService for FlakyPrepExec {
+            async fn get_cluster_status(
+                &self,
+                _request: tonic::Request<GetClusterStatusRequest>,
+            ) -> Result<tonic::Response<ClusterStatus>, tonic::Status> {
+                Ok(tonic::Response::new(ClusterStatus::default()))
+            }
+            async fn get_action_result(
+                &self,
+                _request: tonic::Request<GetActionResultRequest>,
+            ) -> Result<tonic::Response<GetActionResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn prepare_action(
+                &self,
+                _request: tonic::Request<PrepareActionRequest>,
+            ) -> Result<tonic::Response<PrepareActionResponse>, tonic::Status> {
+                let idx = self.prepare_calls.fetch_add(1, Ordering::SeqCst);
+                let mode = *self.mode.lock().unwrap();
+                match mode {
+                    PrepMode::TransientThenOk if idx == 0 => {
+                        Err(tonic::Status::unavailable("prepare transient drop"))
+                    }
+                    PrepMode::InvalidArg => Err(tonic::Status::invalid_argument("bad action")),
+                    PrepMode::TransientThenOk => {
+                        Ok(tonic::Response::new(PrepareActionResponse {
+                            hit: false,
+                            result: None,
+                            inline_blobs: Vec::new(),
+                            missing_digests: Vec::new(),
+                            ac_lookup_ms: 1,
+                            find_missing_ms: 1,
+                        }))
+                    }
+                }
+            }
+            async fn get_c_object_result(
+                &self,
+                _request: tonic::Request<GetCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::GetCObjectResultResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn put_c_object_result(
+                &self,
+                _request: tonic::Request<PutCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::PutCObjectResultResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn execute_c(
+                &self,
+                _request: tonic::Request<ExecuteCRequest>,
+            ) -> Result<tonic::Response<crate::proto::ExecuteCResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            type ExecuteStream = ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
+            async fn execute(
+                &self,
+                _request: tonic::Request<ExecuteRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteStream>, tonic::Status> {
+                self.execute_calls.fetch_add(1, Ordering::SeqCst);
+                let res = ActionResult {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    outputs: Vec::new(),
+                    linked_glibc: None,
+                    orig_compile_ms: 5,
+                    orig_worker_speed_score: 1.0,
+                    embeds_canonical_src_path: false,
+                    embeds_canonical_out_path: false,
+                };
+                let (tx, rx) = mpsc::channel(2);
+                tokio::spawn(async move {
+                    let _ = tx
+                        .send(Ok(ExecuteEvent {
+                            event: Some(execute_event::Event::Completed(res)),
+                            inline_blobs: Vec::new(),
+                            slow_spillover: false,
+                            remote_duration_ms: 5,
+                            is_sharded: false,
+                            was_sharded: false,
+                            executed_speed_score: 1.0,
+                            direct_blob_hints: Vec::new(),
+                        }))
+                        .await;
+                });
+                Ok(tonic::Response::new(ReceiverStream::new(rx)))
+            }
+            type ExecuteShardsStream = ReceiverStream<Result<ExecuteShardsEvent, tonic::Status>>;
+            async fn execute_shards(
+                &self,
+                _request: tonic::Request<ExecuteShardsRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteShardsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        let mode = Arc::new(std::sync::Mutex::new(PrepMode::TransientThenOk));
+        let prepare_calls = Arc::new(AtomicUsize::new(0));
+        let execute_calls = Arc::new(AtomicUsize::new(0));
+        let mock_exec = FlakyPrepExec {
+            mode: Arc::clone(&mode),
+            prepare_calls: Arc::clone(&prepare_calls),
+            execute_calls: Arc::clone(&execute_calls),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let server_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(FlakyPrepCas))
+                .add_service(ExecutionServiceServer::new(mock_exec))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+        let src_bytes = vec![b'x'; MAX_INLINE_INPUT_FILE_BYTES + 64];
+        let src_digest = blake3::hash(&src_bytes).to_hex().to_string();
+        let src_path = dir.path().join("lib.rs");
+        std::fs::write(&src_path, &src_bytes).unwrap();
+
+        let mut req = make_client_test_request("1.93.0", false);
+        req.input_manifest.push(InputFile {
+            canonical_path: "src/lib.rs".to_string(),
+            digest: src_digest.clone(),
+            is_executable: false,
+            kind: InputKind::Regular as i32,
+            symlink_target: String::new(),
+        });
+        let mut input_paths = HashMap::new();
+        input_paths.insert(src_digest, src_path);
+        let empty_specs = HashMap::new();
+        let empty_stubs = HashMap::new();
+
+        // Pre-connect so we can verify channel_gen advances on reconnect.
+        let (initial_ch_gen, _) = state.get_or_connect_channel(&coord_url).await.unwrap();
+        let initial_pool_gen = state
+            .get_or_connect_cas_pool(&coord_url)
+            .await
+            .unwrap()
+            .channel_gen;
+
+        // 1. Attempt 0 Unavailable evicts & reconnects main channel + clients + session + cas_pool;
+        //    attempt 1 succeeds and executes remotely.
+        let outcome = execute_remote_pipeline(
+            &state,
+            &coord_url,
+            req.clone(),
+            "prep-retry-key-1",
+            &input_paths,
+            &empty_specs,
+            &empty_stubs,
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert!(matches!(outcome, RemotePipelineOutcome::Completed { .. }));
+        assert_eq!(prepare_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(execute_calls.load(Ordering::SeqCst), 1);
+
+        let (new_ch_gen, _) = state.get_or_connect_channel(&coord_url).await.unwrap();
+        let new_pool_gen = state
+            .get_or_connect_cas_pool(&coord_url)
+            .await
+            .unwrap()
+            .channel_gen;
+        assert_ne!(new_ch_gen, initial_ch_gen);
+        assert_ne!(new_pool_gen, initial_pool_gen);
+
+        // 2. Non-transport InvalidArgument must not retry (use a distinct input so known_remote_digests does not skip PrepareAction).
+        let src_bytes2 = vec![b'y'; MAX_INLINE_INPUT_FILE_BYTES + 64];
+        let src_digest2 = blake3::hash(&src_bytes2).to_hex().to_string();
+        let src_path2 = dir.path().join("lib2.rs");
+        std::fs::write(&src_path2, &src_bytes2).unwrap();
+        let mut req2 = make_client_test_request("1.93.0", false);
+        req2.input_manifest.push(InputFile {
+            canonical_path: "src/lib.rs".to_string(),
+            digest: src_digest2.clone(),
+            is_executable: false,
+            kind: InputKind::Regular as i32,
+            symlink_target: String::new(),
+        });
+        input_paths.insert(src_digest2, src_path2);
+
+        *mode.lock().unwrap() = PrepMode::InvalidArg;
+        prepare_calls.store(0, Ordering::SeqCst);
+        let outcome_err = execute_remote_pipeline(
+            &state,
+            &coord_url,
+            req2,
+            "prep-retry-key-2",
+            &input_paths,
+            &empty_specs,
+            &empty_stubs,
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert!(matches!(
+            outcome_err,
+            RemotePipelineOutcome::Fallback { ref reason, .. }
+                if reason.contains("PrepareAction failed")
+        ));
+        assert_eq!(prepare_calls.load(Ordering::SeqCst), 1);
+
+        server_task.abort();
     }
 }
