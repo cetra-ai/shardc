@@ -102,7 +102,12 @@ impl AdminEventRingBuffer {
         });
         let crate_name = crate_name.and_then(|s| {
             let trimmed = s.trim();
-            (!trimmed.is_empty()).then(|| scrub_secrets_and_paths(trimmed, &[], 128))
+            if trimmed.is_empty() {
+                return None;
+            }
+            let scrubbed = scrub_secrets_and_paths(trimmed, &[], 128);
+            let scrubbed_trimmed = scrubbed.trim();
+            (!scrubbed_trimmed.is_empty()).then(|| scrubbed_trimmed.to_string())
         });
         let unix_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -180,6 +185,17 @@ impl AdminEventRingBuffer {
 /// by the worker cgroup (`exit_code == 137` and stderr contains `RUST_OOM_STDERR_MARKER`).
 pub fn is_rust_oom_completion(exit_code: i32, stderr: &[u8]) -> bool {
     exit_code == 137 && String::from_utf8_lossy(stderr).contains(RUST_OOM_STDERR_MARKER)
+}
+
+/// Extracts the Rust OOM marker line from `stderr` so leading compiler warnings
+/// do not push the marker past `ADMIN_EVENT_MAX_MESSAGE_BYTES` head truncation.
+pub fn extract_rust_oom_message(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    text.lines()
+        .rev()
+        .find(|line| line.contains(RUST_OOM_STDERR_MARKER))
+        .map(|line| line.trim().to_string())
+        .unwrap_or_else(|| text.trim().to_string())
 }
 
 /// Returns `true` when a worker error string represents a normal client/coordinator
@@ -308,6 +324,35 @@ mod tests {
         assert!(!ev.message.contains('\x1b'));
         assert!(ev.message.contains("[REDACTED]"));
         assert!(ev.message.len() <= ADMIN_EVENT_MAX_MESSAGE_BYTES);
+
+        ring.record(
+            AdminEventSeverity::Warn,
+            AdminEventCategory::ExecError,
+            None,
+            None,
+            Some("\x1b[31m\x00".to_string()),
+            "control-only crate_name",
+        );
+        let (events, _) = ring.list(None, None, 10);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].crate_name, None);
+    }
+
+    #[test]
+    fn extract_rust_oom_message_preserves_marker_after_long_warnings() {
+        let warnings = "warning: unused variable `x` in long compiler output\n".repeat(30);
+        assert!(warnings.len() > 1024);
+        let stderr = format!(
+            "{warnings}shardc: compilation exceeded worker memory limit (64 MiB)\n"
+        );
+        assert_eq!(
+            extract_rust_oom_message(stderr.as_bytes()),
+            "shardc: compilation exceeded worker memory limit (64 MiB)"
+        );
+        assert_eq!(
+            extract_rust_oom_message(b"  no marker here  \n"),
+            "no marker here"
+        );
     }
 
     #[test]

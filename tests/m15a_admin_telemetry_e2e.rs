@@ -429,10 +429,14 @@ async fn m15a_admin_overview_and_rbac() {
         "acme",
     );
     let worker_tok = coord.create_token(AuthRole::Worker, None, &["default"], None, "worker");
+    let prewarmer_tok =
+        coord.create_token(AuthRole::Prewarmer, None, &["default"], None, "prewarmer");
 
     let mut admin_cli = TestCoordinator::admin_client(coord.connect_channel(&admin_tok).await);
     let mut tenant_cli = TestCoordinator::admin_client(coord.connect_channel(&acme_tok).await);
     let mut worker_cli = TestCoordinator::admin_client(coord.connect_channel(&worker_tok).await);
+    let mut prewarmer_cli =
+        TestCoordinator::admin_client(coord.connect_channel(&prewarmer_tok).await);
 
     let (_reg, w_tx, w_stream) =
         connect_mock_worker(&coord, &worker_tok, "w-overview-1", "default").await;
@@ -546,8 +550,12 @@ async fn m15a_admin_overview_and_rbac() {
     assert!(beta_summary.suspended);
     assert_eq!(beta_summary.active_jobs, 0);
 
-    // RBAC: tenant and worker tokens are denied on GetAdminOverview and ListAdminEvents.
-    for (role_name, cli) in [("tenant", &mut tenant_cli), ("worker", &mut worker_cli)] {
+    // RBAC: tenant, worker, and prewarmer tokens are denied on GetAdminOverview and ListAdminEvents.
+    for (role_name, cli) in [
+        ("tenant", &mut tenant_cli),
+        ("worker", &mut worker_cli),
+        ("prewarmer", &mut prewarmer_cli),
+    ] {
         assert_eq!(
             cli.get_admin_overview(GetAdminOverviewRequest {})
                 .await
@@ -730,6 +738,19 @@ async fn m15a_worker_disconnect_and_drain_events() {
     assert!(empty_cursor.events.is_empty());
     assert_eq!(empty_cursor.latest_event_id, limited.latest_event_id);
 
+    assert_eq!(
+        admin_cli
+            .list_admin_events(ListAdminEventsRequest {
+                since_id: None,
+                min_severity: Some(99),
+                limit: 10,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+
     drop(w3_tx);
     drop(w3_stream);
     coord.shutdown().await;
@@ -747,7 +768,7 @@ async fn m15a_worker_oom_sandbox_and_cancelled_job_classification() {
 
     let (_reg_main, w_main_tx, mut w_main_stream) =
         connect_mock_worker(&coord, &worker_tok, "w-main", "default").await;
-    let (_reg_bc, w_bc_tx, mut _w_bc_stream) =
+    let (_reg_bc, w_bc_tx, mut w_bc_stream) =
         connect_mock_worker(&coord, &worker_tok, "w-bc", "default").await;
 
     let access = tenant_access(&coord.state, "acme");
@@ -852,6 +873,7 @@ async fn m15a_worker_oom_sandbox_and_cancelled_job_classification() {
         .await
         .unwrap();
     let _ = job4.event_rx.recv().await.unwrap();
+    sync_worker_stream_with_heartbeat(&w_main_tx, &mut w_main_stream, 98).await;
 
     // 5. BitcodeCguDone { ok: false } with bitcode OOM marker -> OomKill with crate_name = Some(cgu_id).
     let _emit_rx = coord
@@ -884,6 +906,7 @@ async fn m15a_worker_oom_sandbox_and_cancelled_job_classification() {
         .await
         .unwrap();
     let _ = bc_task.done_rx.await.unwrap();
+    sync_worker_stream_with_heartbeat(&w_bc_tx, &mut w_bc_stream, 99).await;
     coord
         .state
         .cleanup_bitcode_parent_and_tasks("bc-parent-1", "done");
@@ -933,7 +956,7 @@ async fn m15a_worker_oom_sandbox_and_cancelled_job_classification() {
         })
         .await
         .unwrap();
-    sync_worker_stream_with_heartbeat(&w_main_tx, &mut w_main_stream, 99).await;
+    sync_worker_stream_with_heartbeat(&w_main_tx, &mut w_main_stream, 100).await;
 
     let resp = admin_cli
         .list_admin_events(ListAdminEventsRequest::default())
@@ -986,6 +1009,7 @@ async fn m15a_worker_oom_sandbox_and_cancelled_job_classification() {
     drop(w_main_tx);
     drop(w_main_stream);
     drop(w_bc_tx);
+    drop(w_bc_stream);
     coord.shutdown().await;
 }
 

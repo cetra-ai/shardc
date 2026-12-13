@@ -30,7 +30,8 @@ use crate::cas::{
 use crate::config::{Config, MAX_C_OBJECT_STDIO_BYTES};
 use crate::coordinator::admin_events::{
     ActiveJobKindSnapshot, AdminEventCategory, AdminEventRingBuffer, AdminEventSeverity,
-    classify_worker_error, is_cancellation_reason, is_rust_oom_completion,
+    classify_worker_error, extract_rust_oom_message, is_cancellation_reason,
+    is_rust_oom_completion,
 };
 use crate::coordinator::auth::{
     AuthPrincipal, AuthRole, CreateTokenParams, LiveTrialStatus, TenantQuotas, TokenRecord,
@@ -7689,7 +7690,7 @@ impl WorkerService for WorkerServiceImpl {
                                     state.touch_worker_liveness(&worker_id, session_id);
                                     let oom_info = done.result.as_ref().and_then(|r| {
                                         is_rust_oom_completion(r.exit_code, &r.stderr)
-                                            .then(|| String::from_utf8_lossy(&r.stderr).into_owned())
+                                            .then(|| extract_rust_oom_message(&r.stderr))
                                     });
                                     let missing_result = done.result.is_none();
                                     let event = match done.result {
@@ -7774,7 +7775,7 @@ impl WorkerService for WorkerServiceImpl {
                                     state.touch_worker_liveness(&worker_id, session_id);
                                     let job_id = ce.job_id.clone();
                                     let oom_info = is_rust_oom_completion(ce.exit_code, &ce.stderr)
-                                        .then(|| String::from_utf8_lossy(&ce.stderr).into_owned());
+                                        .then(|| extract_rust_oom_message(&ce.stderr));
                                     if let Some(meta) = state.finish_job(
                                         session_id,
                                         &job_id,
