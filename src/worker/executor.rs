@@ -2712,11 +2712,30 @@ impl Executor for LocalProcessExecutor {
             };
             cmd.env("TMPDIR", &ctx.sandbox.tmp_dir)
                 .env("PATH", non_ns_path)
+                .env_remove("LD_LIBRARY_PATH")
                 .env_remove("MAKEFLAGS")
                 .env_remove("MFLAGS")
                 .env_remove("CARGO_MAKEFLAGS")
                 .env_remove(crate::worker::lld_driver::ENV_LLD_THREADS)
                 .env_remove(crate::worker::lld_driver::ENV_LLD_BOOST_IPC_SOCKET);
+            if let Some(sysroot_lib) = sysroot_lld_env
+                .as_ref()
+                .map(|e| e.rustc_sysroot.join("lib"))
+                .or_else(|| {
+                    let bin_dir = ctx.rustc_bin.parent()?;
+                    if bin_dir.file_name() == Some(std::ffi::OsStr::new("bin")) {
+                        bin_dir
+                            .parent()
+                            .filter(|p| *p != Path::new("/"))
+                            .map(|p| p.join("lib"))
+                    } else {
+                        None
+                    }
+                })
+                .filter(|p| p.is_dir())
+            {
+                cmd.env("LD_LIBRARY_PATH", sysroot_lib);
+            }
             if let Some(fifo) = &ctx.jobserver_fifo {
                 let mut makeflags = std::ffi::OsString::from("--jobserver-auth=fifo:");
                 makeflags.push(fifo);

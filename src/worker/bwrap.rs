@@ -1262,7 +1262,7 @@ mod imp {
         for (key, value) in spec.env_vars {
             if matches!(
                 key.as_str(),
-                "TMPDIR" | "PATH" | "MAKEFLAGS" | "MFLAGS" | "CARGO_MAKEFLAGS"
+                "TMPDIR" | "PATH" | "LD_LIBRARY_PATH" | "MAKEFLAGS" | "MFLAGS" | "CARGO_MAKEFLAGS"
             ) {
                 continue;
             }
@@ -1286,6 +1286,12 @@ mod imp {
             "/usr/bin:/bin".to_string()
         };
         args.push(OsString::from(sandbox_path));
+        // Mirror rustup's shim by setting LD_LIBRARY_PATH=<sysroot>/lib so nested rustc helper
+        // tools such as `lib/rustlib/<host>/bin/rust-objcopy` (invoked for `-C strip=debuginfo`)
+        // can resolve `libLLVM.so.*` inside `<sysroot>/lib`.
+        args.push(OsString::from("--setenv"));
+        args.push(OsString::from("LD_LIBRARY_PATH"));
+        args.push(spec.rustc_sysroot.join("lib").into_os_string());
 
         let seccomp_guard = prepare_seccomp_arg(&mut args, spec.seccomp_mode)?;
 
@@ -3086,6 +3092,12 @@ fn main() {{
             argv.windows(3)
                 .any(|w| w == ["--setenv", "PATH", "/__shardc__/bin:/usr/bin:/bin"]),
             "expected /__shardc__/bin prepended to PATH in {argv:?}"
+        );
+        let expected_ld_lib = rustc_sysroot.join("lib").to_string_lossy().into_owned();
+        assert!(
+            argv.windows(3)
+                .any(|w| w == ["--setenv", "LD_LIBRARY_PATH", expected_ld_lib.as_str()]),
+            "expected LD_LIBRARY_PATH={expected_ld_lib} in {argv:?}"
         );
     }
 }
