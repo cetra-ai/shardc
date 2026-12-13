@@ -28,6 +28,9 @@ pub struct BwrapMountSpec<'a> {
     pub bc_objs_host_dir: Option<&'a Path>,
     pub bc_lld_sock_host_path: Option<&'a Path>,
     pub lld_boost_sock_host_path: Option<&'a Path>,
+    pub mount_emit_dir: bool,
+    pub doctest_capture_host_exe: Option<&'a Path>,
+    pub doctest_capture_host_dir: Option<&'a Path>,
     pub env_vars: &'a [(String, String)],
     pub jobserver_fifo_in_sandbox: Option<&'a str>,
     pub in_sandbox_cwd: &'a str,
@@ -1139,7 +1142,10 @@ mod imp {
                 maybe_mount_ro_dir(&mut args, &mut mounted_ro, canon_parent)?;
             }
         }
-        if spec.lld_driver_host_exe.is_some() || spec.dsymutil_bin_host.is_some() {
+        if spec.lld_driver_host_exe.is_some()
+            || spec.dsymutil_bin_host.is_some()
+            || spec.doctest_capture_host_exe.is_some()
+        {
             args.push(OsString::from("--dir"));
             args.push(OsString::from(format!("{CANONICAL_PREFIX}/bin")));
         }
@@ -1154,6 +1160,20 @@ mod imp {
             args.push(canon_exe.into_os_string());
             args.push(OsString::from(format!(
                 "{CANONICAL_PREFIX}/bin/shardc-lld-driver"
+            )));
+        }
+        if let Some(cap_exe) = spec.doctest_capture_host_exe {
+            let canon_cap = std::fs::canonicalize(cap_exe).with_context(|| {
+                format!(
+                    "failed to canonicalize doctest capture executable {}",
+                    cap_exe.display()
+                )
+            })?;
+            args.push(OsString::from("--ro-bind"));
+            args.push(canon_cap.into_os_string());
+            args.push(OsString::from(format!(
+                "{CANONICAL_PREFIX}/bin/{}",
+                crate::doctest::DOCTEST_CAPTURE_BIN_NAME
             )));
         }
         if let Some(dsym_bin) = spec.dsymutil_bin_host {
@@ -1212,9 +1232,16 @@ mod imp {
         }
 
         // Read-write ephemeral job output, scratch, and control directories.
-        args.push(OsString::from("--bind"));
-        args.push(spec.job_dir.join("emit").into_os_string());
-        args.push(OsString::from(format!("{CANONICAL_PREFIX}/emit")));
+        if spec.mount_emit_dir {
+            args.push(OsString::from("--bind"));
+            args.push(spec.job_dir.join("emit").into_os_string());
+            args.push(OsString::from(format!("{CANONICAL_PREFIX}/emit")));
+        }
+        if let Some(cap_dir) = spec.doctest_capture_host_dir {
+            args.push(OsString::from("--bind"));
+            args.push(cap_dir.as_os_str().to_os_string());
+            args.push(OsString::from(format!("{CANONICAL_PREFIX}/capture")));
+        }
 
         args.push(OsString::from("--bind"));
         args.push(spec.job_dir.join("tmp").into_os_string());
@@ -1603,6 +1630,7 @@ mod tests {
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     slot_control_tx: None,
+                    rustdoc_test: None,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -1692,6 +1720,7 @@ mod tests {
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     slot_control_tx: None,
+                    rustdoc_test: None,
                 },
                 cancel_rx,
                 Arc::new(MockUploader::default()),
@@ -1803,6 +1832,7 @@ exit 0
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     slot_control_tx: None,
+                    rustdoc_test: None,
                 },
                 cancel_rx,
                 Arc::new(MockUploader::default()),
@@ -2151,6 +2181,7 @@ pub const DATA: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/data.t
                         parallel_frontend_threads: 0,
                         cpu_slots: 1,
                         slot_control_tx: None,
+                        rustdoc_test: None,
                     },
                     cancel_rx,
                     uploader.clone(),
@@ -2260,6 +2291,7 @@ exit 0
                         parallel_frontend_threads: 0,
                         cpu_slots: 1,
                         slot_control_tx: None,
+                        rustdoc_test: None,
                     },
                     cancel_ro_rx,
                     Arc::new(MockUploader::default()),
@@ -2309,6 +2341,9 @@ exit 0
                 bc_objs_host_dir: None,
                 bc_lld_sock_host_path: None,
                 lld_boost_sock_host_path: None,
+                mount_emit_dir: true,
+                doctest_capture_host_exe: None,
+                doctest_capture_host_dir: None,
                 env_vars: &env,
                 jobserver_fifo_in_sandbox: None,
                 in_sandbox_cwd: "/__shardc__/src",
@@ -2480,6 +2515,7 @@ fn main() {
                     parallel_frontend_threads: 0,
                     cpu_slots: 3,
                     slot_control_tx: None,
+                    rustdoc_test: None,
                 },
                 cancel_rx,
                 Arc::new(MockUploader::default()),
@@ -2585,6 +2621,9 @@ fn main() {
                 bc_objs_host_dir: None,
                 bc_lld_sock_host_path: None,
                 lld_boost_sock_host_path: None,
+                mount_emit_dir: true,
+                doctest_capture_host_exe: None,
+                doctest_capture_host_dir: None,
                 env_vars: &env,
                 jobserver_fifo_in_sandbox: None,
                 in_sandbox_cwd: "/__shardc__/ws",
@@ -2905,6 +2944,9 @@ fn main() {{
                 bc_objs_host_dir: None,
                 bc_lld_sock_host_path: None,
                 lld_boost_sock_host_path: None,
+                mount_emit_dir: true,
+                doctest_capture_host_exe: None,
+                doctest_capture_host_dir: None,
                 env_vars: &env,
                 jobserver_fifo_in_sandbox: None,
                 in_sandbox_cwd: "/__shardc__/src",
@@ -2958,6 +3000,9 @@ fn main() {{
             bc_objs_host_dir: None,
             bc_lld_sock_host_path: None,
             lld_boost_sock_host_path: None,
+            mount_emit_dir: true,
+            doctest_capture_host_exe: None,
+            doctest_capture_host_dir: None,
             env_vars: &env,
             jobserver_fifo_in_sandbox: None,
             in_sandbox_cwd: "/__shardc__/src",
@@ -3044,6 +3089,9 @@ fn main() {{
             bc_objs_host_dir: None,
             bc_lld_sock_host_path: None,
             lld_boost_sock_host_path: None,
+            mount_emit_dir: true,
+            doctest_capture_host_exe: None,
+            doctest_capture_host_dir: None,
             env_vars: &env,
             jobserver_fifo_in_sandbox: None,
             in_sandbox_cwd: "/__shardc__/src",
@@ -3129,6 +3177,9 @@ fn main() {{
             bc_objs_host_dir: None,
             bc_lld_sock_host_path: None,
             lld_boost_sock_host_path: None,
+            mount_emit_dir: true,
+            doctest_capture_host_exe: None,
+            doctest_capture_host_dir: None,
             env_vars: &env,
             jobserver_fifo_in_sandbox: None,
             in_sandbox_cwd: "/__shardc__/src",
@@ -3157,6 +3208,86 @@ fn main() {{
                 ]
             }),
             "expected --ro-bind-try {expected_host_dir} /__shardc__/clippy_conf in {argv:?}"
+        );
+    }
+
+    #[test]
+    fn build_bwrap_command_rustdoc_unmounts_emit_and_mounts_capture() {
+        let dir = TempDir::new().unwrap();
+        let fake_tc = dir.path().join("fake-tc");
+        let rustc_sysroot = fake_tc.join("sysroot");
+        let rustc_bin_dir = fake_tc.join("bin");
+        let rustdoc_bin = rustc_bin_dir.join("rustdoc");
+        std::fs::create_dir_all(&rustc_sysroot).unwrap();
+        std::fs::create_dir_all(&rustc_bin_dir).unwrap();
+        std::fs::write(&rustdoc_bin, b"#!/bin/sh\n").unwrap();
+
+        let cap_exe = dir.path().join("shardc-doctest-capture");
+        std::fs::write(&cap_exe, b"#!/bin/sh\n").unwrap();
+        let cap_dir = dir.path().join("job").join("capture");
+        std::fs::create_dir_all(&cap_dir).unwrap();
+
+        let job_dir = dir.path().join("job");
+        let ctl_dir = dir.path().join("ctl");
+        let args: Vec<String> = Vec::new();
+        let env: Vec<(String, String)> = Vec::new();
+
+        let spec = BwrapMountSpec {
+            bwrap_bin: Path::new("/usr/bin/bwrap"),
+            job_dir: &job_dir,
+            ctl_dir: &ctl_dir,
+            rustc_bin: &rustdoc_bin,
+            rustc_sysroot: &rustc_sysroot,
+            lld_driver_host_exe: None,
+            lld_bin_host: None,
+            dsymutil_bin_host: None,
+            bc_objs_host_dir: None,
+            bc_lld_sock_host_path: None,
+            lld_boost_sock_host_path: None,
+            mount_emit_dir: false,
+            doctest_capture_host_exe: Some(&cap_exe),
+            doctest_capture_host_dir: Some(&cap_dir),
+            env_vars: &env,
+            jobserver_fifo_in_sandbox: None,
+            in_sandbox_cwd: "/__shardc__/src",
+            in_sandbox_args: &args,
+            max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+            real_manifest_dir_mount: None,
+            canonical_ws_rel_dir: None,
+            cpu_slots: 1,
+            cgroup_cpu: &CgroupCpuController::Disabled,
+            seccomp_mode: crate::worker::seccomp::SeccompMode::Enforce,
+        };
+        let (cmd, _, _seccomp_guard) = build_bwrap_rustc_command(&spec).unwrap();
+        let argv: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+
+        assert!(
+            !argv.iter().any(|a| a == "/__shardc__/emit"),
+            "emit_dir must NOT be mounted in bwrap for rustdoc_test: {argv:?}"
+        );
+        let canon_cap = std::fs::canonicalize(&cap_exe)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            argv.windows(3).any(|w| {
+                w == [
+                    "--ro-bind",
+                    canon_cap.as_str(),
+                    "/__shardc__/bin/shardc-doctest-capture",
+                ]
+            }),
+            "expected --ro-bind <cap_exe> /__shardc__/bin/shardc-doctest-capture in {argv:?}"
+        );
+        let cap_dir_str = cap_dir.to_string_lossy().into_owned();
+        assert!(
+            argv.windows(3)
+                .any(|w| w == ["--bind", cap_dir_str.as_str(), "/__shardc__/capture"]),
+            "expected --bind <cap_dir> /__shardc__/capture in {argv:?}"
         );
     }
 }
