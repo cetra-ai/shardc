@@ -130,6 +130,34 @@ Subcommands:
   - Prints online workers, speed scores, glibc versions, auto-install state, heartbeat ages, installed toolchains, CAS usage, and Action Cache hit rate.
 - `shardc daemon [--socket <PATH>] [--idle-timeout <SECS>]`
   - Starts the local client daemon explicitly (normally auto-spawned on demand with a 600s idle timeout).
+- `shardc mcp [--default-cwd <DIR>] [--default-timeout-secs <SECS>]`
+  - Starts a local `stdio` JSON-RPC 2.0 MCP server (`2024-11-05`) for AI coding agents.
+
+---
+
+## AI Coding Agents (Skill & MCP Server)
+
+`shardc` includes a built-in `stdio` MCP server (`shardc mcp`) with zero extra runtime dependencies and a portable Agent Skill at [`skills/shardc/SKILL.md`](skills/shardc/SKILL.md) for **Claude Code**, **Codex**, **Cursor**, and **Antigravity**.
+
+Add `shardc` to your agent's MCP configuration:
+
+```json
+{
+  "mcpServers": {
+    "shardc": {
+      "command": "shardc",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Global flags such as `--config <PATH>` must appear before `mcp` (for example `["--config", "/path/to/config.toml", "mcp"]`).
+
+Exposed MCP tools:
+- `shardc_status`: returns structured JSON with coordinator reachability, online workers, cluster/burst cores, auth/trial status, config load state, `cargo` PATH shim status, and `RUSTC_WRAPPER` warnings.
+- `shardc_cargo`: runs allowlisted non-interactive Cargo subcommands (`build`, `b`, `test`, `t`, `check`, `c`, `clippy`, `bench`, `doc`, with optional leading `+toolchain`) via `shardc cargo` with configurable timeouts (`1..=1800s`, Unix process-group cleanup) and 64 KiB bounded `stdout`/`stderr` capture.
+- `shardc_doctor`: runs all `shardc doctor` checks plus `cargo_shim` and `rustc_wrapper` agent environment checks.
 
 ---
 
