@@ -14,19 +14,27 @@ use crate::guest_proto::{
     BlobKeySpec, CancelStreamRequest, ControlRequest, ControlResponse, DataRequest, DataResponse,
     DEFAULT_GUEST_BLOB_CHUNK_BYTES, DropCachesAck, DropCachesRequest, FrameError,
     GUEST_CANCEL_GRACE, GuestCapabilities, GuestStream, MAX_GUEST_ERROR_REASON_BYTES,
-    MAX_QUERY_BLOBS_PER_REQUEST, MountToolchainAck, MountToolchainRequest,
-    ProbeCapabilitiesRequest, QueryPresentBlobsRequest, ResetCheckAck, ResetCheckRequest,
-    RunClangInputChunk, RunClangJobRequest, RunRustcJobRequest, RustcOutcomeKind, StageBlobChunk,
+    MAX_QUERY_BLOBS_PER_REQUEST, MAX_SLOT_BOOST_REQUESTS_PER_JOB, MountToolchainAck,
+    MountToolchainRequest, ProbeCapabilitiesRequest, QueryPresentBlobsRequest, ResetCheckAck,
+    ResetCheckRequest, RunBitcodeCguInputChunk, RunBitcodeCguJobRequest, RunClangInputChunk,
+    RunClangJobRequest, RunRustcJobRequest, RustcBitcodeCguResultHeader,
+    RustcBitcodeResultsClosed, RustcOutcomeKind, RustcSlotBoostGrant, StageBlobChunk,
     StageBlobHeader, UnmountToolchainAck, UnmountToolchainRequest, control_request,
     control_response, data_request, data_response, firecracker_vsock_connect_handshake, read_frame,
     write_frame,
 };
-use crate::proto::{InputFile, InputKind};
+use crate::proto::{InputFile, InputKind, LinkMode, MAX_INLINE_OUTPUT_FILE_BYTES};
+use crate::worker::bitcode::{MAX_BITCODE_INPUT_BYTES, MAX_BITCODE_OBJECT_BYTES};
 use crate::worker::bwrap::ClangCompileOutcome;
 use crate::worker::clang::MAX_C_OBJECT_STDIO_BYTES;
-use crate::worker::executor::{ExecutionOutcome, OutputUploader};
+use crate::worker::executor::{
+    ExecutionOutcome, MAX_CONCURRENT_BITCODE_CGU_READS, OutputUploadEntry, OutputUploadPayload,
+    OutputUploader, PipelinedMetadataEmit,
+};
 use crate::worker::guest_verify::{
-    GuestProtocolViolation, HostOutputBlobReceiver, HostRustcVerifySpec, verify_guest_clang_outcome,
+    GuestProtocolViolation, HostOutputBlobReceiver, HostRustcVerifySpec, VerifiedBitcodeEmit,
+    VerifiedBitcodeObject, VerifiedBitcodePayload, VerifiedPipelinedMetadata,
+    verify_guest_bitcode_outcome, verify_guest_clang_outcome,
 };
 
 const WRITER_QUEUE_CAPACITY: usize = 128;
@@ -78,6 +86,363 @@ async fn recv_cancel(cancel: oneshot::Receiver<()>) {
     if cancel.await.is_err() {
         std::future::pending::<()>().await;
     }
+}
+
+#[async_trait::async_trait]
+pub trait HostGuestSlotBridge: Send + Sync {
+    async fn on_slots_released(&self, job_id: &str, released_slots: u32);
+    async fn request_link_boost(&self, job_id: &str, desired_extra_slots: u32) -> u32;
+}
+
+#[derive(Default)]
+pub struct RunRustcGuestHooks {
+    pub pipelined_tx: Option<mpsc::Sender<PipelinedMetadataEmit>>,
+    pub bitcode_emit_tx: Option<mpsc::UnboundedSender<crate::proto::BitcodeCguEmit>>,
+    pub bitcode_result_rx: Option<mpsc::UnboundedReceiver<crate::proto::BitcodeCguResult>>,
+    pub slot_bridge: Option<Arc<dyn HostGuestSlotBridge>>,
+}
+
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl AbortOnDrop {
+    fn abort_now(&mut self) {
+        if let Some(h) = self.0.take() {
+            h.abort();
+        }
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.abort_now();
+    }
+}
+
+struct BoostGrantRollbackGuard {
+    rx: Option<oneshot::Receiver<u32>>,
+    bridge: Arc<dyn HostGuestSlotBridge>,
+    job_id: String,
+}
+
+impl BoostGrantRollbackGuard {
+    fn rx_mut(&mut self) -> Option<&mut oneshot::Receiver<u32>> {
+        self.rx.as_mut()
+    }
+
+    fn disarm(&mut self) {
+        let _ = self.rx.take();
+    }
+}
+
+impl Drop for BoostGrantRollbackGuard {
+    fn drop(&mut self) {
+        if let Some(mut rx) = self.rx.take() {
+            rx.close();
+            if let Ok(g) = rx.try_recv()
+                && g > 0
+            {
+                let bridge = Arc::clone(&self.bridge);
+                let job_id = std::mem::take(&mut self.job_id);
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        bridge.on_slots_released(&job_id, g).await;
+                    });
+                }
+            }
+        }
+    }
+}
+
+async fn recv_boost_grant(
+    guard: &mut Option<BoostGrantRollbackGuard>,
+) -> Result<u32, oneshot::error::RecvError> {
+    match guard.as_mut().and_then(|g| g.rx_mut()) {
+        Some(rx) => rx.await,
+        None => std::future::pending().await,
+    }
+}
+
+fn send_slot_boost_grant_nonblocking(
+    writer_tx: &mpsc::Sender<DataRequest>,
+    stream_id: u64,
+    granted_extra_slots: u32,
+) {
+    let req = DataRequest {
+        stream_id,
+        payload: Some(data_request::Payload::RustcSlotBoostGrant(
+            RustcSlotBoostGrant {
+                granted_extra_slots,
+            },
+        )),
+    };
+    match writer_tx.try_send(req) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(req)) => {
+            let tx = writer_tx.clone();
+            tokio::spawn(async move {
+                let _ = tx.send(req).await;
+            });
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {}
+    }
+}
+
+async fn send_bitcode_result_to_guest(
+    writer_tx: &mpsc::Sender<DataRequest>,
+    stream_id: u64,
+    uploader: &Arc<dyn OutputUploader>,
+    res: crate::proto::BitcodeCguResult,
+) -> bool {
+    let send_fallback = || async {
+        let hdr = DataRequest {
+            stream_id,
+            payload: Some(data_request::Payload::RustcBitcodeCguResultHeader(
+                RustcBitcodeCguResultHeader {
+                    cgu_id: res.cgu_id.clone(),
+                    compile_locally: true,
+                    obj_digest: String::new(),
+                    obj_raw_size: 0,
+                },
+            )),
+        };
+        writer_tx.send(hdr).await.is_ok()
+    };
+
+    if res.compile_locally {
+        return send_fallback().await;
+    }
+
+    if res.obj_raw_size == 0
+        || res.obj_raw_size > MAX_BITCODE_OBJECT_BYTES as u64
+        || CasStore::validate_digest(&res.obj_digest).is_err()
+    {
+        return send_fallback().await;
+    }
+
+    let raw_bytes = if !res.obj_zstd_inline.is_empty() {
+        let Ok(raw_len) = usize::try_from(res.obj_raw_size) else {
+            return send_fallback().await;
+        };
+        let zstd = res.obj_zstd_inline.clone();
+        match tokio::task::spawn_blocking(move || {
+            crate::worker::bitcode::decompress_bitcode_inline(&zstd, raw_len)
+        })
+        .await
+        {
+            Ok(Ok(bytes)) => bytes,
+            _ => return send_fallback().await,
+        }
+    } else {
+        match uploader
+            .download_blob_bytes(&res.obj_digest, res.obj_raw_size)
+            .await
+        {
+            Ok(bytes) => bytes,
+            Err(_) => return send_fallback().await,
+        }
+    };
+
+    if raw_bytes.len() as u64 != res.obj_raw_size {
+        return send_fallback().await;
+    }
+
+    let hdr = DataRequest {
+        stream_id,
+        payload: Some(data_request::Payload::RustcBitcodeCguResultHeader(
+            RustcBitcodeCguResultHeader {
+                cgu_id: res.cgu_id,
+                compile_locally: false,
+                obj_digest: res.obj_digest,
+                obj_raw_size: res.obj_raw_size,
+            },
+        )),
+    };
+    if writer_tx.send(hdr).await.is_err() {
+        return false;
+    }
+
+    let mut offset = 0usize;
+    while offset < raw_bytes.len() {
+        let end = (offset + DEFAULT_GUEST_BLOB_CHUNK_BYTES).min(raw_bytes.len());
+        let is_last = end == raw_bytes.len();
+        let chunk = DataRequest {
+            stream_id,
+            payload: Some(data_request::Payload::RustcBitcodeCguResultChunk(
+                crate::guest_proto::RustcBitcodeCguResultChunk {
+                    data: raw_bytes[offset..end].to_vec(),
+                    is_last,
+                },
+            )),
+        };
+        if writer_tx.send(chunk).await.is_err() {
+            return false;
+        }
+        offset = end;
+    }
+
+    true
+}
+
+type PipelinedTaskOutcome = Result<Option<(String, u64)>, (String, String)>;
+
+fn spawn_pipelined_metadata_task(
+    pipelined_tasks: &mut tokio::task::JoinSet<PipelinedTaskOutcome>,
+    verified: VerifiedPipelinedMetadata,
+    pipelined_tx: Option<mpsc::Sender<PipelinedMetadataEmit>>,
+    bg_uploader: Option<Arc<dyn OutputUploader>>,
+) {
+    let digest = verified.metadata.digest.clone();
+    let size_bytes = verified.metadata.size_bytes;
+    let raw = verified.raw_bytes;
+    let metadata = verified.metadata;
+    let json_artifact_line = verified.json_artifact_line;
+
+    if size_bytes <= MAX_INLINE_OUTPUT_FILE_BYTES as u64 {
+        let Some(tx) = pipelined_tx else {
+            return;
+        };
+        pipelined_tasks.spawn(async move {
+            if let Ok(inline_blob) =
+                tokio::task::spawn_blocking(move || crate::cas::encode_inline_blob(digest, raw))
+                    .await
+            {
+                let _ = tx
+                    .send(PipelinedMetadataEmit {
+                        metadata,
+                        json_artifact_line,
+                        inline_blob: Some(inline_blob),
+                    })
+                    .await;
+            }
+            Ok(None)
+        });
+    } else {
+        let uploader = bg_uploader.expect("pipelining requires bg_uploader");
+        pipelined_tasks.spawn(async move {
+            let entry = OutputUploadEntry {
+                digest: digest.clone(),
+                is_executable: false,
+                payload: OutputUploadPayload::Bytes(raw),
+            };
+            match uploader.upload_blob_entries(vec![entry]).await {
+                Ok(()) => {
+                    if let Some(tx) = pipelined_tx {
+                        let _ = tx
+                            .send(PipelinedMetadataEmit {
+                                metadata,
+                                json_artifact_line,
+                                inline_blob: None,
+                            })
+                            .await;
+                    }
+                    Ok(Some((digest, size_bytes)))
+                }
+                Err(e) => Err((digest, format!("{e:#}"))),
+            }
+        });
+    }
+}
+
+fn spawn_bitcode_emit_upload_task(
+    bg_tasks: &mut tokio::task::JoinSet<()>,
+    cgu_read_sem: &Arc<tokio::sync::Semaphore>,
+    uploader: Arc<dyn OutputUploader>,
+    emit_tx_opt: Option<mpsc::UnboundedSender<crate::proto::BitcodeCguEmit>>,
+    fallback_tx: Option<mpsc::UnboundedSender<crate::proto::BitcodeCguResult>>,
+    parent_job_id: String,
+    verified: VerifiedBitcodeEmit,
+) {
+    let sem = Arc::clone(cgu_read_sem);
+    bg_tasks.spawn(async move {
+        let Ok(_permit) = sem.acquire_owned().await else {
+            return;
+        };
+        let cgu_id = verified.cgu_id;
+        let bc_digest = verified.bc_digest;
+        let bc_raw_size = verified.bc_raw_size;
+
+        let push_fallback = |fb_opt: &Option<mpsc::UnboundedSender<crate::proto::BitcodeCguResult>>,
+                             p_job_id: &str,
+                             cgu: &str| {
+            if let Some(fb) = fb_opt {
+                let _ = fb.send(crate::proto::BitcodeCguResult {
+                    parent_job_id: p_job_id.to_string(),
+                    cgu_id: cgu.to_string(),
+                    compile_locally: true,
+                    obj_digest: String::new(),
+                    obj_raw_size: 0,
+                    obj_zstd_inline: Vec::new(),
+                });
+            }
+        };
+
+        let Some(emit_tx) = emit_tx_opt else {
+            push_fallback(&fallback_tx, &parent_job_id, &cgu_id);
+            return;
+        };
+
+        let (bc_zstd_inline, upload_payload) = match verified.payload {
+            VerifiedBitcodePayload::Bytes(raw) => {
+                if raw.len() <= crate::worker::bitcode::BITCODE_INLINE_MAX_RAW_BYTES {
+                    let compress_res = tokio::task::spawn_blocking(move || {
+                        let compressed = crate::worker::bitcode::compress_bitcode_inline(&raw);
+                        (compressed, raw)
+                    })
+                    .await;
+                    match compress_res {
+                        Ok((Ok(Some(zstd)), _)) => (zstd, None),
+                        Ok((Ok(None), raw)) => (Vec::new(), Some(OutputUploadPayload::Bytes(raw))),
+                        Ok((Err(_), _)) | Err(_) => {
+                            push_fallback(&fallback_tx, &parent_job_id, &cgu_id);
+                            return;
+                        }
+                    }
+                } else {
+                    (Vec::new(), Some(OutputUploadPayload::Bytes(raw)))
+                }
+            }
+            VerifiedBitcodePayload::TempFile { file, size_bytes } => {
+                let entry = OutputUploadEntry {
+                    digest: bc_digest.clone(),
+                    is_executable: false,
+                    payload: OutputUploadPayload::File {
+                        path: file.path().to_path_buf(),
+                        size_bytes,
+                    },
+                };
+                if uploader.upload_blob_entries(vec![entry]).await.is_err() {
+                    drop(file);
+                    push_fallback(&fallback_tx, &parent_job_id, &cgu_id);
+                    return;
+                }
+                drop(file);
+                (Vec::new(), None)
+            }
+        };
+
+        if let Some(payload) = upload_payload {
+            let entry = OutputUploadEntry {
+                digest: bc_digest.clone(),
+                is_executable: false,
+                payload,
+            };
+            if uploader.upload_blob_entries(vec![entry]).await.is_err() {
+                push_fallback(&fallback_tx, &parent_job_id, &cgu_id);
+                return;
+            }
+        }
+
+        let emit = crate::proto::BitcodeCguEmit {
+            parent_job_id: parent_job_id.clone(),
+            cgu_id: cgu_id.clone(),
+            bc_digest,
+            bc_raw_size,
+            bc_zstd_inline,
+        };
+        if emit_tx.send(emit).is_err() {
+            push_fallback(&fallback_tx, &parent_job_id, &cgu_id);
+        }
+    });
 }
 
 pub struct GuestControlClient {
@@ -862,6 +1227,57 @@ impl GuestDataClient {
         req: RunRustcJobRequest,
         verify_spec: &HostRustcVerifySpec,
         host_uploader: &dyn OutputUploader,
+        cancel_rx: oneshot::Receiver<()>,
+        timeout: Duration,
+    ) -> Result<ExecutionOutcome, GuestProtocolViolation> {
+        if req.enable_pipelining || req.enable_slot_control || req.bitcode_shard_spec.is_some() {
+            return Err(GuestProtocolViolation::Policy(
+                "use run_rustc_job_with_hooks when pipelining, slot control, or bitcode sharding is enabled"
+                    .to_string(),
+            ));
+        }
+        self.run_rustc_job_inner(
+            req,
+            verify_spec,
+            None,
+            host_uploader,
+            RunRustcGuestHooks::default(),
+            cancel_rx,
+            timeout,
+        )
+        .await
+    }
+
+    pub async fn run_rustc_job_with_hooks(
+        &self,
+        req: RunRustcJobRequest,
+        verify_spec: &HostRustcVerifySpec,
+        host_uploader: Arc<dyn OutputUploader>,
+        hooks: RunRustcGuestHooks,
+        cancel_rx: oneshot::Receiver<()>,
+        timeout: Duration,
+    ) -> Result<ExecutionOutcome, GuestProtocolViolation> {
+        let uploader_ref: &dyn OutputUploader = host_uploader.as_ref();
+        self.run_rustc_job_inner(
+            req,
+            verify_spec,
+            Some(Arc::clone(&host_uploader)),
+            uploader_ref,
+            hooks,
+            cancel_rx,
+            timeout,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_rustc_job_inner(
+        &self,
+        req: RunRustcJobRequest,
+        verify_spec: &HostRustcVerifySpec,
+        bg_uploader: Option<Arc<dyn OutputUploader>>,
+        host_uploader: &dyn OutputUploader,
+        hooks: RunRustcGuestHooks,
         mut cancel_rx: oneshot::Receiver<()>,
         timeout: Duration,
     ) -> Result<ExecutionOutcome, GuestProtocolViolation> {
@@ -869,6 +1285,12 @@ impl GuestDataClient {
         if matches!(cancel_rx.try_recv(), Ok(())) {
             return Ok(ExecutionOutcome::ExecutionError("job cancelled".to_string()));
         }
+
+        let job_id = req.job_id.clone();
+        let enable_pipelining = req.enable_pipelining;
+        let enable_slot_control = req.enable_slot_control;
+        let is_bitcode_shard = req.bitcode_shard_spec.is_some();
+        let mut held_slots = req.cpu_slots.max(1);
 
         let (stream_id, mut rx, _guard) = self.register_stream()?;
         let deadline = tokio::time::Instant::now() + timeout;
@@ -879,7 +1301,78 @@ impl GuestDataClient {
         };
         self.send_request_at(data_req, deadline, timeout).await?;
 
+        let mut fallback_tx: Option<mpsc::UnboundedSender<crate::proto::BitcodeCguResult>> = None;
+        let mut bitcode_result_guard = AbortOnDrop(None);
+        if is_bitcode_shard {
+            let bg_uploader_bc = bg_uploader
+                .clone()
+                .expect("bitcode shard requires bg_uploader");
+            let (fb_tx, mut fb_rx) =
+                mpsc::unbounded_channel::<crate::proto::BitcodeCguResult>();
+            fallback_tx = Some(fb_tx);
+            let res_rx_opt = hooks.bitcode_result_rx;
+            let writer_tx = self.inner.writer_tx.clone();
+            let handle = tokio::spawn(async move {
+                let Some(mut res_rx) = res_rx_opt else {
+                    let _ = writer_tx
+                        .send(DataRequest {
+                            stream_id,
+                            payload: Some(data_request::Payload::RustcBitcodeResultsClosed(
+                                RustcBitcodeResultsClosed {},
+                            )),
+                        })
+                        .await;
+                    return;
+                };
+                let mut fallback_closed = false;
+                loop {
+                    let res = tokio::select! {
+                        biased;
+                        maybe_res = res_rx.recv() => match maybe_res {
+                            Some(r) => r,
+                            None => {
+                                let _ = writer_tx
+                                    .send(DataRequest {
+                                        stream_id,
+                                        payload: Some(
+                                            data_request::Payload::RustcBitcodeResultsClosed(
+                                                RustcBitcodeResultsClosed {},
+                                            ),
+                                        ),
+                                    })
+                                    .await;
+                                break;
+                            }
+                        },
+                        maybe_fb = fb_rx.recv(), if !fallback_closed => match maybe_fb {
+                            Some(r) => r,
+                            None => {
+                                fallback_closed = true;
+                                continue;
+                            }
+                        },
+                    };
+                    if !send_bitcode_result_to_guest(&writer_tx, stream_id, &bg_uploader_bc, res)
+                        .await
+                    {
+                        break;
+                    }
+                }
+            });
+            bitcode_result_guard = AbortOnDrop(Some(handle));
+        }
+
         let mut receiver = HostOutputBlobReceiver::new(self.inner.staging_dir.clone());
+        receiver.set_bitcode_shard(is_bitcode_shard);
+
+        let mut pipelined_tasks: tokio::task::JoinSet<PipelinedTaskOutcome> =
+            tokio::task::JoinSet::new();
+        let mut failed_pipelined_uploads: HashMap<String, String> = HashMap::new();
+        let mut bg_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+        let cgu_read_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_BITCODE_CGU_READS));
+        let mut boost_guard: Option<BoostGrantRollbackGuard> = None;
+        let mut boost_count: usize = 0;
+
         let mut cancel_sent = false;
         let cancel_fut = recv_cancel(cancel_rx);
         tokio::pin!(cancel_fut);
@@ -891,6 +1384,7 @@ impl GuestDataClient {
                 biased;
                 _ = &mut cancel_fut, if !cancel_sent => {
                     cancel_sent = true;
+                    bitcode_result_guard.abort_now();
                     self.inner.send_cancel_nonblocking(
                         stream_id,
                         "host cancelled rustc job".to_string(),
@@ -902,6 +1396,43 @@ impl GuestDataClient {
                     self.inner.shared.taint();
                     let err_timeout = if cancel_sent { GUEST_CANCEL_GRACE } else { timeout };
                     return Err(GuestProtocolViolation::Timeout(err_timeout));
+                }
+                grant_res = recv_boost_grant(&mut boost_guard), if boost_guard.is_some() => {
+                    let mut guard = boost_guard.take().expect("checked Some above");
+                    let bridge = Arc::clone(&guard.bridge);
+                    guard.disarm();
+                    drop(guard);
+                    if let Ok(g) = grant_res {
+                        if cancel_sent {
+                            if g > 0 {
+                                let jid = job_id.clone();
+                                tokio::spawn(async move {
+                                    bridge.on_slots_released(&jid, g).await;
+                                });
+                            }
+                        } else {
+                            if g > 0 {
+                                held_slots = held_slots.saturating_add(g);
+                            }
+                            send_slot_boost_grant_nonblocking(&self.inner.writer_tx, stream_id, g);
+                        }
+                    }
+                    continue;
+                }
+                maybe_pipe = pipelined_tasks.join_next(), if !pipelined_tasks.is_empty() => {
+                    if let Some(Ok(res)) = maybe_pipe {
+                        match res {
+                            Ok(Some((d, sz))) => receiver.confirm_pipelined_upload(d, sz),
+                            Ok(None) => {}
+                            Err((d, err)) => {
+                                failed_pipelined_uploads.insert(d, err);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                _ = bg_tasks.join_next(), if !bg_tasks.is_empty() => {
+                    continue;
                 }
                 msg = rx.recv() => msg,
             };
@@ -938,6 +1469,163 @@ impl GuestDataClient {
                         return Err(v);
                     }
                 }
+                Some(data_response::Payload::RustcPipelinedMetadataHeader(h)) => {
+                    if !enable_pipelining || verify_spec.link_mode != LinkMode::None || is_bitcode_shard {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(
+                            "unexpected RustcPipelinedMetadataHeader when pipelining is disabled"
+                                .to_string(),
+                        ));
+                    }
+                    match receiver.begin_pipelined_metadata(h) {
+                        Ok(Some(verified)) if !cancel_sent => {
+                            spawn_pipelined_metadata_task(
+                                &mut pipelined_tasks,
+                                verified,
+                                hooks.pipelined_tx.clone(),
+                                bg_uploader.clone(),
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(v) => {
+                            self.inner.shared.taint();
+                            return Err(v);
+                        }
+                    }
+                }
+                Some(data_response::Payload::RustcPipelinedMetadataChunk(c)) => {
+                    if !enable_pipelining || verify_spec.link_mode != LinkMode::None || is_bitcode_shard {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(
+                            "unexpected RustcPipelinedMetadataChunk when pipelining is disabled"
+                                .to_string(),
+                        ));
+                    }
+                    match receiver.push_pipelined_chunk(&c.data, c.is_last) {
+                        Ok(Some(verified)) if !cancel_sent => {
+                            spawn_pipelined_metadata_task(
+                                &mut pipelined_tasks,
+                                verified,
+                                hooks.pipelined_tx.clone(),
+                                bg_uploader.clone(),
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(v) => {
+                            self.inner.shared.taint();
+                            return Err(v);
+                        }
+                    }
+                }
+                Some(data_response::Payload::RustcBitcodeCguEmitHeader(h)) => {
+                    if !is_bitcode_shard {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(
+                            "unexpected RustcBitcodeCguEmitHeader when bitcode sharding is disabled"
+                                .to_string(),
+                        ));
+                    }
+                    if let Err(v) = receiver.begin_bitcode_emit(h) {
+                        self.inner.shared.taint();
+                        return Err(v);
+                    }
+                }
+                Some(data_response::Payload::RustcBitcodeCguEmitChunk(c)) => {
+                    if !is_bitcode_shard {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(
+                            "unexpected RustcBitcodeCguEmitChunk when bitcode sharding is disabled"
+                                .to_string(),
+                        ));
+                    }
+                    match receiver.push_bitcode_emit_chunk(&c.data, c.is_last) {
+                        Ok(Some(verified)) if !cancel_sent => {
+                            let uploader = bg_uploader
+                                .clone()
+                                .expect("bitcode shard requires bg_uploader");
+                            spawn_bitcode_emit_upload_task(
+                                &mut bg_tasks,
+                                &cgu_read_sem,
+                                uploader,
+                                hooks.bitcode_emit_tx.clone(),
+                                fallback_tx.clone(),
+                                job_id.clone(),
+                                verified,
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(v) => {
+                            self.inner.shared.taint();
+                            return Err(v);
+                        }
+                    }
+                }
+                Some(data_response::Payload::RustcSlotRelease(r)) => {
+                    if !enable_slot_control {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(
+                            "unexpected RustcSlotRelease when slot control is disabled".to_string(),
+                        ));
+                    }
+                    if r.released_slots == 0 || r.released_slots >= held_slots {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(format!(
+                            "invalid RustcSlotRelease {} against held_slots {held_slots}",
+                            r.released_slots
+                        )));
+                    }
+                    held_slots -= r.released_slots;
+                    if let Some(bridge) = hooks.slot_bridge.clone() {
+                        let jid = job_id.clone();
+                        let released = r.released_slots;
+                        tokio::spawn(async move {
+                            bridge.on_slots_released(&jid, released).await;
+                        });
+                    }
+                }
+                Some(data_response::Payload::RustcSlotBoostRequest(b)) => {
+                    if !enable_slot_control {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(
+                            "unexpected RustcSlotBoostRequest when slot control is disabled"
+                                .to_string(),
+                        ));
+                    }
+                    if b.desired_extra_slots == 0
+                        || b.desired_extra_slots > crate::config::MAX_ALLOWED_CPU_SLOTS_PER_JOB
+                        || boost_guard.is_some()
+                        || boost_count >= MAX_SLOT_BOOST_REQUESTS_PER_JOB
+                    {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(format!(
+                            "invalid RustcSlotBoostRequest (desired={}, active={}, count={boost_count})",
+                            b.desired_extra_slots,
+                            boost_guard.is_some()
+                        )));
+                    }
+                    boost_count += 1;
+                    if cancel_sent {
+                        send_slot_boost_grant_nonblocking(&self.inner.writer_tx, stream_id, 0);
+                    } else if let Some(ref bridge_arc) = hooks.slot_bridge {
+                        let bridge = Arc::clone(bridge_arc);
+                        let (grant_tx, grant_rx) = oneshot::channel::<u32>();
+                        boost_guard = Some(BoostGrantRollbackGuard {
+                            rx: Some(grant_rx),
+                            bridge: Arc::clone(&bridge),
+                            job_id: job_id.clone(),
+                        });
+                        let jid = job_id.clone();
+                        let desired = b.desired_extra_slots;
+                        tokio::spawn(async move {
+                            let g = bridge.request_link_boost(&jid, desired).await;
+                            if grant_tx.send(g).is_err() && g > 0 {
+                                bridge.on_slots_released(&jid, g).await;
+                            }
+                        });
+                    } else {
+                        send_slot_boost_grant_nonblocking(&self.inner.writer_tx, stream_id, 0);
+                    }
+                }
                 Some(data_response::Payload::RustcJobDone(d)) => {
                     break d;
                 }
@@ -956,7 +1644,12 @@ impl GuestDataClient {
             }
         };
 
+        bitcode_result_guard.abort_now();
+        bg_tasks.abort_all();
+        drop(boost_guard);
+
         if cancel_sent {
+            pipelined_tasks.abort_all();
             if done.error_or_fallback_reason.len() > MAX_GUEST_ERROR_REASON_BYTES {
                 self.inner.shared.taint();
                 return Err(GuestProtocolViolation::Policy(format!(
@@ -973,6 +1666,51 @@ impl GuestDataClient {
             }
             drop(receiver);
             return Ok(ExecutionOutcome::ExecutionError("job cancelled".to_string()));
+        }
+
+        if done.outcome_kind == RustcOutcomeKind::Completed as i32 && done.exit_code == 0 {
+            while !pipelined_tasks.is_empty() {
+                tokio::select! {
+                    biased;
+                    _ = &mut cancel_fut => {
+                        self.inner.send_cancel_nonblocking(
+                            stream_id,
+                            "host cancelled rustc job".to_string(),
+                        );
+                        pipelined_tasks.abort_all();
+                        return Ok(ExecutionOutcome::ExecutionError("job cancelled".to_string()));
+                    }
+                    _ = &mut sleep => {
+                        pipelined_tasks.abort_all();
+                        return Ok(ExecutionOutcome::ExecutionError(
+                            "pipelined .rmeta upload timed out".to_string(),
+                        ));
+                    }
+                    maybe_pipe = pipelined_tasks.join_next() => {
+                        if let Some(Ok(res)) = maybe_pipe {
+                            match res {
+                                Ok(Some((d, sz))) => receiver.confirm_pipelined_upload(d, sz),
+                                Ok(None) => {}
+                                Err((d, err)) => {
+                                    failed_pipelined_uploads.insert(d, err);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            for o in &done.outputs {
+                if let Some(err) = failed_pipelined_uploads.get(&o.digest)
+                    && !receiver.has_received_blob(&o.digest)
+                {
+                    return Ok(ExecutionOutcome::ExecutionError(format!(
+                        "host pipelined .rmeta upload failed: {err}"
+                    )));
+                }
+            }
+        } else {
+            pipelined_tasks.abort_all();
         }
 
         let spec_cloned = verify_spec.clone();
@@ -1263,6 +2001,273 @@ impl GuestDataClient {
             None
         };
         match verify_guest_clang_outcome(&verify_req, done, object_bytes) {
+            Ok(res) => Ok(res),
+            Err(v) => {
+                self.inner.shared.taint();
+                Err(v)
+            }
+        }
+    }
+
+    pub async fn run_bitcode_cgu_job(
+        &self,
+        mut req: RunBitcodeCguJobRequest,
+        bc_bytes: &[u8],
+        mut cancel_rx: oneshot::Receiver<()>,
+        timeout: Duration,
+    ) -> Result<Result<VerifiedBitcodeObject, String>, GuestProtocolViolation> {
+        self.ensure_untainted()?;
+        if matches!(cancel_rx.try_recv(), Ok(())) {
+            return Ok(Err("bitcode job cancelled".to_string()));
+        }
+
+        if bc_bytes.is_empty() || bc_bytes.len() > MAX_BITCODE_INPUT_BYTES {
+            return Err(GuestProtocolViolation::Policy(format!(
+                "bitcode input size {} outside 1..={MAX_BITCODE_INPUT_BYTES}",
+                bc_bytes.len()
+            )));
+        }
+        req.bc_raw_size = bc_bytes.len() as u64;
+        if req.bc_digest.is_empty() {
+            req.bc_digest = blake3::hash(bc_bytes).to_hex().to_string();
+        } else {
+            CasStore::validate_digest(&req.bc_digest).map_err(|e| {
+                GuestProtocolViolation::Policy(format!("invalid bitcode bc_digest: {e}"))
+            })?;
+        }
+        let target_triple = req.target_triple.clone();
+
+        let (stream_id, mut rx, _guard) = self.register_stream()?;
+        let deadline = tokio::time::Instant::now() + timeout;
+
+        let start_req = DataRequest {
+            stream_id,
+            payload: Some(data_request::Payload::RunBitcodeCguJob(req)),
+        };
+        self.send_request_at(start_req, deadline, timeout).await?;
+
+        let mut cancel_sent = false;
+        let cancel_fut = recv_cancel(cancel_rx);
+        tokio::pin!(cancel_fut);
+        let sleep = tokio::time::sleep_until(deadline);
+        tokio::pin!(sleep);
+
+        let mut offset = 0usize;
+        while offset < bc_bytes.len() {
+            let end = (offset + DEFAULT_GUEST_BLOB_CHUNK_BYTES).min(bc_bytes.len());
+            let is_last = end == bc_bytes.len();
+            let chunk_req = DataRequest {
+                stream_id,
+                payload: Some(data_request::Payload::RunBitcodeCguInputChunk(
+                    RunBitcodeCguInputChunk {
+                        data: bc_bytes[offset..end].to_vec(),
+                        is_last,
+                    },
+                )),
+            };
+
+            tokio::select! {
+                biased;
+                _ = &mut cancel_fut => {
+                    cancel_sent = true;
+                    self.inner.send_cancel_nonblocking(
+                        stream_id,
+                        "host cancelled bitcode job".to_string(),
+                    );
+                    sleep.as_mut().reset(tokio::time::Instant::now() + GUEST_CANCEL_GRACE);
+                    break;
+                }
+                _ = &mut sleep => {
+                    self.inner.shared.taint();
+                    return Err(GuestProtocolViolation::Timeout(timeout));
+                }
+                maybe_msg = rx.recv() => {
+                    match maybe_msg {
+                        None => {
+                            self.inner.shared.taint();
+                            return Err(GuestProtocolViolation::Framing(FrameError::UnexpectedEof));
+                        }
+                        Some(Err(v)) => {
+                            self.inner.shared.taint();
+                            return Err(v);
+                        }
+                        Some(Ok(resp)) => match resp.payload {
+                            Some(data_response::Payload::BitcodeCguJobDone(done))
+                                if !done.ok && done.obj_raw_size == 0 =>
+                            {
+                                match verify_guest_bitcode_outcome(&target_triple, done, None) {
+                                    Ok(res) => {
+                                        self.inner.send_cancel_nonblocking(
+                                            stream_id,
+                                            "host stopping input stream after early BitcodeCguJobDone"
+                                                .to_string(),
+                                        );
+                                        return Ok(res);
+                                    }
+                                    Err(v) => {
+                                        self.inner.shared.taint();
+                                        return Err(v);
+                                    }
+                                }
+                            }
+                            Some(data_response::Payload::StreamError(err)) => {
+                                self.inner.shared.taint();
+                                return Err(GuestProtocolViolation::Policy(cap_error_reason(
+                                    &err.message,
+                                )));
+                            }
+                            _ => {
+                                self.inner.shared.taint();
+                                return Err(GuestProtocolViolation::Policy(
+                                    "unexpected early DataResponse frame while streaming RunBitcodeCguInputChunk"
+                                        .to_string(),
+                                ));
+                            }
+                        },
+                    }
+                }
+                send_res = self.inner.writer_tx.send(chunk_req) => {
+                    if send_res.is_err() {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Framing(FrameError::UnexpectedEof));
+                    }
+                }
+            }
+
+            offset = end;
+        }
+
+        let mut object_bytes_buf: Vec<u8> = Vec::new();
+        let mut saw_any_chunk = false;
+        let mut saw_last_chunk = false;
+        let mut object_total_received: u64 = 0;
+
+        let done = loop {
+            let maybe_msg = tokio::select! {
+                biased;
+                _ = &mut cancel_fut, if !cancel_sent => {
+                    cancel_sent = true;
+                    self.inner.send_cancel_nonblocking(
+                        stream_id,
+                        "host cancelled bitcode job".to_string(),
+                    );
+                    sleep.as_mut().reset(tokio::time::Instant::now() + GUEST_CANCEL_GRACE);
+                    continue;
+                }
+                _ = &mut sleep => {
+                    self.inner.shared.taint();
+                    let err_timeout = if cancel_sent { GUEST_CANCEL_GRACE } else { timeout };
+                    return Err(GuestProtocolViolation::Timeout(err_timeout));
+                }
+                msg = rx.recv() => msg,
+            };
+
+            let resp = match maybe_msg {
+                Some(Ok(r)) => r,
+                Some(Err(v)) => {
+                    self.inner.shared.taint();
+                    return Err(v);
+                }
+                None => {
+                    self.inner.shared.taint();
+                    return Err(GuestProtocolViolation::Framing(FrameError::UnexpectedEof));
+                }
+            };
+
+            match resp.payload {
+                Some(data_response::Payload::BitcodeCguObjectChunk(chunk)) => {
+                    if chunk.data.is_empty() {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(
+                            "guest sent empty BitcodeCguObjectChunk".to_string(),
+                        ));
+                    }
+                    if chunk.data.len() > DEFAULT_GUEST_BLOB_CHUNK_BYTES {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(format!(
+                            "BitcodeCguObjectChunk length {} exceeds max chunk size {DEFAULT_GUEST_BLOB_CHUNK_BYTES}",
+                            chunk.data.len()
+                        )));
+                    }
+                    if saw_last_chunk {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(
+                            "received BitcodeCguObjectChunk after is_last == true".to_string(),
+                        ));
+                    }
+                    let next_total = object_total_received
+                        .checked_add(chunk.data.len() as u64)
+                        .ok_or_else(|| {
+                            self.inner.shared.taint();
+                            GuestProtocolViolation::Policy(
+                                "bitcode object byte count overflow".to_string(),
+                            )
+                        })?;
+                    if next_total > MAX_BITCODE_OBJECT_BYTES as u64 {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(format!(
+                            "bitcode object size {next_total} exceeds max {MAX_BITCODE_OBJECT_BYTES} bytes"
+                        )));
+                    }
+                    saw_any_chunk = true;
+                    object_total_received = next_total;
+                    if !cancel_sent {
+                        object_bytes_buf.extend_from_slice(&chunk.data);
+                    }
+                    if chunk.is_last {
+                        saw_last_chunk = true;
+                    }
+                }
+                Some(data_response::Payload::BitcodeCguJobDone(done)) => {
+                    if saw_any_chunk && !saw_last_chunk {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(
+                            "BitcodeCguJobDone arrived before BitcodeCguObjectChunk with is_last == true"
+                                .to_string(),
+                        ));
+                    }
+                    break done;
+                }
+                Some(data_response::Payload::StreamError(err)) => {
+                    self.inner.shared.taint();
+                    return Err(GuestProtocolViolation::Policy(cap_error_reason(
+                        &err.message,
+                    )));
+                }
+                _ => {
+                    self.inner.shared.taint();
+                    return Err(GuestProtocolViolation::Policy(
+                        "unexpected DataResponse payload for RunBitcodeCguJob".to_string(),
+                    ));
+                }
+            }
+        };
+
+        if cancel_sent {
+            if done.error.len() > MAX_GUEST_ERROR_REASON_BYTES {
+                self.inner.shared.taint();
+                return Err(GuestProtocolViolation::Policy(format!(
+                    "cancelled BitcodeCguJobDone error length {} exceeds max {MAX_GUEST_ERROR_REASON_BYTES}",
+                    done.error.len()
+                )));
+            }
+            return Ok(Err("bitcode job cancelled".to_string()));
+        }
+
+        let object_bytes = if saw_any_chunk {
+            Some(object_bytes_buf)
+        } else {
+            None
+        };
+        let verify_res = tokio::task::spawn_blocking(move || {
+            verify_guest_bitcode_outcome(&target_triple, done, object_bytes)
+        })
+        .await
+        .map_err(|e| {
+            self.inner.shared.taint();
+            GuestProtocolViolation::Policy(format!("host bitcode verifier task panicked: {e}"))
+        })?;
+        match verify_res {
             Ok(res) => Ok(res),
             Err(v) => {
                 self.inner.shared.taint();
@@ -1620,6 +2625,458 @@ mod tests {
             res,
             Err(StageInputsError::Guest(GuestProtocolViolation::Policy(_)))
         ));
+        assert!(data_client.is_tainted());
+        server_task.await.unwrap();
+    }
+
+    struct RecordingSlotBridge {
+        released: Mutex<Vec<(String, u32)>>,
+        boost_return: u32,
+        boost_delay: Duration,
+        boost_calls: Mutex<Vec<(String, u32)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl HostGuestSlotBridge for RecordingSlotBridge {
+        async fn on_slots_released(&self, job_id: &str, released_slots: u32) {
+            self.released
+                .lock()
+                .expect("released mutex")
+                .push((job_id.to_string(), released_slots));
+        }
+
+        async fn request_link_boost(&self, job_id: &str, desired_extra_slots: u32) -> u32 {
+            self.boost_calls
+                .lock()
+                .expect("boost_calls mutex")
+                .push((job_id.to_string(), desired_extra_slots));
+            if !self.boost_delay.is_zero() {
+                tokio::time::sleep(self.boost_delay).await;
+            }
+            self.boost_return
+        }
+    }
+
+    fn base_rustc_req(job_id: &str, cpu_slots: u32, enable_slot_control: bool) -> RunRustcJobRequest {
+        RunRustcJobRequest {
+            job_id: job_id.to_string(),
+            toolchain_slot: 0,
+            toolchain_dir_override: String::new(),
+            driver: GuestRustDriver::Rustc as i32,
+            normalized_args: Vec::new(),
+            normalized_env: Vec::new(),
+            input_manifest: Vec::new(),
+            timeout_ms: 5_000,
+            link_mode: LinkMode::None as i32,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            rustc_release: "1.85.0".to_string(),
+            parallel_frontend_threads: 1,
+            cpu_slots,
+            enable_pipelining: false,
+            enable_slot_control,
+            bitcode_shard_spec: None,
+        }
+    }
+
+    fn base_verify_spec() -> HostRustcVerifySpec {
+        HostRustcVerifySpec {
+            link_mode: LinkMode::None,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            guest_glibc: None,
+            client_sysroot_glibc: None,
+            expects_darwin_dsym: false,
+            enforce_os_dt_needed: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn slot_control_enforces_held_slot_bounds_and_boost_rollback_and_bitcode_job_handles_early_error()
+    {
+        // 0. Legacy run_rustc_job rejects enable_slot_control/enable_pipelining/bitcode_shard_spec without tainting
+        let (client_end, _server_end) = tokio::net::UnixStream::pair().unwrap();
+        let data_client = GuestDataClient::from_stream(GuestStream::Unix(client_end), None);
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let err = data_client
+            .run_rustc_job(
+                base_rustc_req("job-legacy-reject", 2, true),
+                &base_verify_spec(),
+                &FailingUploader,
+                cancel_rx,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, GuestProtocolViolation::Policy(_)));
+        assert!(!data_client.is_tainted());
+
+        // 1. Releasing down to 0 held slots -> taint + Policy
+        let (client_end, server_end) = tokio::net::UnixStream::pair().unwrap();
+        let server_task = tokio::spawn(async move {
+            let mut s = GuestStream::Unix(server_end);
+            let req: DataRequest = read_frame(&mut s).await.unwrap().unwrap();
+            write_frame(
+                &mut s,
+                &DataResponse {
+                    stream_id: req.stream_id,
+                    payload: Some(data_response::Payload::RustcSlotRelease(
+                        crate::guest_proto::RustcSlotRelease { released_slots: 2 },
+                    )),
+                },
+            )
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+        let data_client = GuestDataClient::from_stream(GuestStream::Unix(client_end), None);
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let err = data_client
+            .run_rustc_job_with_hooks(
+                base_rustc_req("job-rel-zero", 2, true),
+                &base_verify_spec(),
+                Arc::new(FailingUploader),
+                RunRustcGuestHooks::default(),
+                cancel_rx,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, GuestProtocolViolation::Policy(_)));
+        assert!(data_client.is_tainted());
+        server_task.await.unwrap();
+
+        // 2. Boost without enable_slot_control -> taint + Policy
+        let (client_end, server_end) = tokio::net::UnixStream::pair().unwrap();
+        let server_task = tokio::spawn(async move {
+            let mut s = GuestStream::Unix(server_end);
+            let req: DataRequest = read_frame(&mut s).await.unwrap().unwrap();
+            write_frame(
+                &mut s,
+                &DataResponse {
+                    stream_id: req.stream_id,
+                    payload: Some(data_response::Payload::RustcSlotBoostRequest(
+                        crate::guest_proto::RustcSlotBoostRequest {
+                            desired_extra_slots: 1,
+                        },
+                    )),
+                },
+            )
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+        let data_client = GuestDataClient::from_stream(GuestStream::Unix(client_end), None);
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let err = data_client
+            .run_rustc_job_with_hooks(
+                base_rustc_req("job-boost-off", 2, false),
+                &base_verify_spec(),
+                Arc::new(FailingUploader),
+                RunRustcGuestHooks::default(),
+                cancel_rx,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, GuestProtocolViolation::Policy(_)));
+        assert!(data_client.is_tainted());
+        server_task.await.unwrap();
+
+        // 3. Valid release + boost invokes HostGuestSlotBridge, and slot_bridge: None replies 0
+        let (client_end, server_end) = tokio::net::UnixStream::pair().unwrap();
+        let server_task = tokio::spawn(async move {
+            let mut s = GuestStream::Unix(server_end);
+            let req: DataRequest = read_frame(&mut s).await.unwrap().unwrap();
+            let sid = req.stream_id;
+            write_frame(
+                &mut s,
+                &DataResponse {
+                    stream_id: sid,
+                    payload: Some(data_response::Payload::RustcSlotRelease(
+                        crate::guest_proto::RustcSlotRelease { released_slots: 1 },
+                    )),
+                },
+            )
+            .await
+            .unwrap();
+            write_frame(
+                &mut s,
+                &DataResponse {
+                    stream_id: sid,
+                    payload: Some(data_response::Payload::RustcSlotBoostRequest(
+                        crate::guest_proto::RustcSlotBoostRequest {
+                            desired_extra_slots: 3,
+                        },
+                    )),
+                },
+            )
+            .await
+            .unwrap();
+            let grant_req: DataRequest = read_frame(&mut s).await.unwrap().unwrap();
+            assert!(matches!(
+                grant_req.payload,
+                Some(data_request::Payload::RustcSlotBoostGrant(g)) if g.granted_extra_slots == 2
+            ));
+            write_frame(
+                &mut s,
+                &DataResponse {
+                    stream_id: sid,
+                    payload: Some(data_response::Payload::RustcJobDone(RustcJobDone {
+                        outcome_kind: RustcOutcomeKind::Completed as i32,
+                        exit_code: 0,
+                        outputs: Vec::new(),
+                        error_or_fallback_reason: String::new(),
+                        missing_native_libs: Vec::new(),
+                        duration_ms: 2,
+                    })),
+                },
+            )
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+        let bridge = Arc::new(RecordingSlotBridge {
+            released: Mutex::new(Vec::new()),
+            boost_return: 2,
+            boost_delay: Duration::ZERO,
+            boost_calls: Mutex::new(Vec::new()),
+        });
+        let data_client = GuestDataClient::from_stream(GuestStream::Unix(client_end), None);
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let outcome = data_client
+            .run_rustc_job_with_hooks(
+                base_rustc_req("job-slot-ok", 3, true),
+                &base_verify_spec(),
+                Arc::new(FailingUploader),
+                RunRustcGuestHooks {
+                    slot_bridge: Some(bridge.clone()),
+                    ..Default::default()
+                },
+                cancel_rx,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(outcome, ExecutionOutcome::Completed { .. }));
+        assert!(!data_client.is_tainted());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            *bridge.released.lock().unwrap(),
+            vec![("job-slot-ok".to_string(), 1)]
+        );
+        assert_eq!(
+            *bridge.boost_calls.lock().unwrap(),
+            vec![("job-slot-ok".to_string(), 3)]
+        );
+        server_task.await.unwrap();
+
+        // 4. Finished job rolls back late boost grant via BoostGrantRollbackGuard
+        let (client_end, server_end) = tokio::net::UnixStream::pair().unwrap();
+        let server_task = tokio::spawn(async move {
+            let mut s = GuestStream::Unix(server_end);
+            let req: DataRequest = read_frame(&mut s).await.unwrap().unwrap();
+            let sid = req.stream_id;
+            write_frame(
+                &mut s,
+                &DataResponse {
+                    stream_id: sid,
+                    payload: Some(data_response::Payload::RustcSlotBoostRequest(
+                        crate::guest_proto::RustcSlotBoostRequest {
+                            desired_extra_slots: 4,
+                        },
+                    )),
+                },
+            )
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            // Job finishes BEFORE slow request_link_boost resolves!
+            write_frame(
+                &mut s,
+                &DataResponse {
+                    stream_id: sid,
+                    payload: Some(data_response::Payload::RustcJobDone(RustcJobDone {
+                        outcome_kind: RustcOutcomeKind::Completed as i32,
+                        exit_code: 0,
+                        outputs: Vec::new(),
+                        error_or_fallback_reason: String::new(),
+                        missing_native_libs: Vec::new(),
+                        duration_ms: 2,
+                    })),
+                },
+            )
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        });
+        let slow_bridge = Arc::new(RecordingSlotBridge {
+            released: Mutex::new(Vec::new()),
+            boost_return: 4,
+            boost_delay: Duration::from_millis(40),
+            boost_calls: Mutex::new(Vec::new()),
+        });
+        let data_client = GuestDataClient::from_stream(GuestStream::Unix(client_end), None);
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let outcome = data_client
+            .run_rustc_job_with_hooks(
+                base_rustc_req("job-rollback", 2, true),
+                &base_verify_spec(),
+                Arc::new(FailingUploader),
+                RunRustcGuestHooks {
+                    slot_bridge: Some(slow_bridge.clone()),
+                    ..Default::default()
+                },
+                cancel_rx,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(outcome, ExecutionOutcome::Completed { .. }));
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        assert_eq!(
+            *slow_bridge.released.lock().unwrap(),
+            vec![("job-rollback".to_string(), 4)]
+        );
+        server_task.await.unwrap();
+
+        // 5. slot_bridge: None replies granted_extra_slots: 0
+        let (client_end, server_end) = tokio::net::UnixStream::pair().unwrap();
+        let server_task = tokio::spawn(async move {
+            let mut s = GuestStream::Unix(server_end);
+            let req: DataRequest = read_frame(&mut s).await.unwrap().unwrap();
+            let sid = req.stream_id;
+            write_frame(
+                &mut s,
+                &DataResponse {
+                    stream_id: sid,
+                    payload: Some(data_response::Payload::RustcSlotBoostRequest(
+                        crate::guest_proto::RustcSlotBoostRequest {
+                            desired_extra_slots: 2,
+                        },
+                    )),
+                },
+            )
+            .await
+            .unwrap();
+            let grant_req: DataRequest = read_frame(&mut s).await.unwrap().unwrap();
+            assert!(matches!(
+                grant_req.payload,
+                Some(data_request::Payload::RustcSlotBoostGrant(g)) if g.granted_extra_slots == 0
+            ));
+            write_frame(
+                &mut s,
+                &DataResponse {
+                    stream_id: sid,
+                    payload: Some(data_response::Payload::RustcJobDone(RustcJobDone {
+                        outcome_kind: RustcOutcomeKind::Completed as i32,
+                        exit_code: 0,
+                        outputs: Vec::new(),
+                        error_or_fallback_reason: String::new(),
+                        missing_native_libs: Vec::new(),
+                        duration_ms: 1,
+                    })),
+                },
+            )
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+        let data_client = GuestDataClient::from_stream(GuestStream::Unix(client_end), None);
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let outcome = data_client
+            .run_rustc_job_with_hooks(
+                base_rustc_req("job-no-bridge", 2, true),
+                &base_verify_spec(),
+                Arc::new(FailingUploader),
+                RunRustcGuestHooks::default(),
+                cancel_rx,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(outcome, ExecutionOutcome::Completed { .. }));
+        server_task.await.unwrap();
+
+        // 6. run_bitcode_cgu_job handles early BitcodeCguJobDone { ok: false } without tainting
+        let (client_end, server_end) = tokio::net::UnixStream::pair().unwrap();
+        let big_bc = vec![0x42u8; DEFAULT_GUEST_BLOB_CHUNK_BYTES * 3];
+        let server_task = tokio::spawn(async move {
+            let mut s = GuestStream::Unix(server_end);
+            let req: DataRequest = read_frame(&mut s).await.unwrap().unwrap();
+            let sid = req.stream_id;
+            // Reply immediately with semantic BitcodeCguJobDone { ok: false } before draining input chunks
+            write_frame(
+                &mut s,
+                &DataResponse {
+                    stream_id: sid,
+                    payload: Some(data_response::Payload::BitcodeCguJobDone(
+                        crate::guest_proto::BitcodeCguJobDone {
+                            ok: false,
+                            error: "bad codegen spec".to_string(),
+                            obj_digest: String::new(),
+                            obj_raw_size: 0,
+                            duration_ms: 1,
+                        },
+                    )),
+                },
+            )
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+        let data_client = GuestDataClient::from_stream(GuestStream::Unix(client_end), None);
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let bc_req = RunBitcodeCguJobRequest {
+            task_id: "t1".to_string(),
+            parent_job_id: "p1".to_string(),
+            cgu_id: "cgu0".to_string(),
+            toolchain_slot: 0,
+            toolchain_dir_override: String::new(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            codegen_spec: None,
+            bc_digest: String::new(),
+            bc_raw_size: 0,
+            timeout_ms: 5_000,
+        };
+        let res = data_client
+            .run_bitcode_cgu_job(bc_req.clone(), &big_bc, cancel_rx, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(res.unwrap_err(), "bad codegen spec");
+        assert!(!data_client.is_tainted());
+        server_task.await.unwrap();
+
+        // 7. run_bitcode_cgu_job detects unsolicited flood with immediate taint
+        let (client_end, server_end) = tokio::net::UnixStream::pair().unwrap();
+        let server_task = tokio::spawn(async move {
+            let mut s = GuestStream::Unix(server_end);
+            let req: DataRequest = read_frame(&mut s).await.unwrap().unwrap();
+            let sid = req.stream_id;
+            let flood = DataResponse {
+                stream_id: sid,
+                payload: Some(data_response::Payload::QueryPresentBlobsResp(
+                    crate::guest_proto::QueryPresentBlobsResponse {
+                        present: vec![true],
+                    },
+                )),
+            };
+            for _ in 0..200 {
+                if write_frame(&mut s, &flood).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let data_client = GuestDataClient::from_stream(GuestStream::Unix(client_end), None);
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let huge_bc = vec![0x42u8; 16 * 1024 * 1024];
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            data_client.run_bitcode_cgu_job(bc_req, &huge_bc, cancel_rx, Duration::from_secs(10)),
+        )
+        .await
+        .expect("run_bitcode_cgu_job must not deadlock on unsolicited flood")
+        .unwrap_err();
+        assert!(matches!(err, GuestProtocolViolation::Policy(_)));
         assert!(data_client.is_tainted());
         server_task.await.unwrap();
     }
