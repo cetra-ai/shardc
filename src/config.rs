@@ -60,6 +60,19 @@ pub const DEFAULT_WORKER_DRAIN_TIMEOUT_SECS: u64 = 110;
 pub const MIN_WORKER_DRAIN_TIMEOUT_SECS: u64 = 1;
 pub const MAX_WORKER_DRAIN_TIMEOUT_SECS: u64 = 3600;
 pub const DEFAULT_MAX_AUTO_INSTALLED_TOOLCHAINS: usize = 12;
+pub const DEFAULT_VM_MAX_VCPUS: u32 = 32;
+pub const MAX_FIRECRACKER_VCPUS: u32 = 32;
+pub const MIN_VM_MEM_MIB: u32 = 256;
+pub const MAX_VM_MEM_MIB: u32 = 262_144; // 256 GiB
+pub const DEFAULT_VM_AUTO_MEM_CAP_MIB: u32 = 16 * 1024; // 16 GiB
+pub const MIN_VM_SCRATCH_SIZE_MIB: u64 = 256;
+pub const MAX_VM_SCRATCH_SIZE_MIB: u64 = 1_048_576; // 1 TiB
+pub const DEFAULT_VM_SCRATCH_SIZE_MIB: u64 = 16 * 1024; // 16 GiB
+pub const DEFAULT_VMM_PARENT_CGROUP: &str = "shardc-vmm";
+pub const DEFAULT_VMM_MEMORY_MAX_FRACTION: f64 = 0.85;
+pub const DEFAULT_VMM_OVERHEAD_MIB: u64 = 256;
+pub const DEFAULT_VM_UID_BASE: u32 = 300_000;
+pub const DEFAULT_VM_UID_COUNT: u32 = 1024;
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
@@ -371,6 +384,15 @@ pub struct WorkerConfig {
     pub kvm_data_dir: Option<PathBuf>,
     /// Optional explicit path to `mkfs.erofs` (defaults to `PATH` lookup).
     pub mkfs_erofs_path: Option<PathBuf>,
+    pub kvm_launcher_socket: Option<PathBuf>,
+    pub kvm_kernel_path: Option<PathBuf>,
+    pub kvm_rootfs_path: Option<PathBuf>,
+    pub firecracker_path: Option<PathBuf>,
+    pub jailer_path: Option<PathBuf>,
+    pub vm_max_vcpus: u32,
+    pub vm_max_mem_mib: u32,
+    pub vm_scratch_size_mib: u64,
+    pub vm_scratch_cas_max_bytes: u64,
     pub drain_timeout_secs: u64,
     pub imds_spot_monitor: bool,
 }
@@ -417,6 +439,15 @@ impl Default for WorkerConfig {
             discovery_cache_file: None,
             kvm_data_dir: None,
             mkfs_erofs_path: None,
+            kvm_launcher_socket: None,
+            kvm_kernel_path: None,
+            kvm_rootfs_path: None,
+            firecracker_path: None,
+            jailer_path: None,
+            vm_max_vcpus: DEFAULT_VM_MAX_VCPUS,
+            vm_max_mem_mib: 0,
+            vm_scratch_size_mib: DEFAULT_VM_SCRATCH_SIZE_MIB,
+            vm_scratch_cas_max_bytes: crate::guest_proto::DEFAULT_GUEST_SCRATCH_CAS_MAX_BYTES,
             drain_timeout_secs: DEFAULT_WORKER_DRAIN_TIMEOUT_SECS,
             imds_spot_monitor: false,
         }
@@ -987,6 +1018,55 @@ impl Config {
                 Some(PathBuf::from(val))
             };
         }
+        if let Some(val) = env("SHARDC_WORKER_KVM_LAUNCHER_SOCKET") {
+            config.worker.kvm_launcher_socket = if val.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(val))
+            };
+        }
+        if let Some(val) = env("SHARDC_WORKER_KVM_KERNEL_PATH") {
+            config.worker.kvm_kernel_path = if val.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(val))
+            };
+        }
+        if let Some(val) = env("SHARDC_WORKER_KVM_ROOTFS_PATH") {
+            config.worker.kvm_rootfs_path = if val.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(val))
+            };
+        }
+        if let Some(val) = env("SHARDC_WORKER_FIRECRACKER_PATH") {
+            config.worker.firecracker_path = if val.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(val))
+            };
+        }
+        if let Some(val) = env("SHARDC_WORKER_JAILER_PATH") {
+            config.worker.jailer_path = if val.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(val))
+            };
+        }
+        if let Some(val) = env("SHARDC_WORKER_VM_MAX_VCPUS") {
+            config.worker.vm_max_vcpus = parse_env_int("SHARDC_WORKER_VM_MAX_VCPUS", &val)?;
+        }
+        if let Some(val) = env("SHARDC_WORKER_VM_MAX_MEM_MIB") {
+            config.worker.vm_max_mem_mib = parse_env_int("SHARDC_WORKER_VM_MAX_MEM_MIB", &val)?;
+        }
+        if let Some(val) = env("SHARDC_WORKER_VM_SCRATCH_SIZE_MIB") {
+            config.worker.vm_scratch_size_mib =
+                parse_env_int("SHARDC_WORKER_VM_SCRATCH_SIZE_MIB", &val)?;
+        }
+        if let Some(val) = env("SHARDC_WORKER_VM_SCRATCH_CAS_MAX_BYTES") {
+            config.worker.vm_scratch_cas_max_bytes =
+                parse_env_int("SHARDC_WORKER_VM_SCRATCH_CAS_MAX_BYTES", &val)?;
+        }
         if let Some(val) = env("SHARDC_TLS_CA_CERT").filter(|s| !s.is_empty()) {
             let path = PathBuf::from(val);
             config.client.tls_ca_cert = Some(path.clone());
@@ -1114,6 +1194,16 @@ impl Config {
         {
             config.worker.mkfs_erofs_path = None;
         }
+        config.worker.kvm_launcher_socket =
+            normalize_optional_path(config.worker.kvm_launcher_socket.take());
+        config.worker.kvm_kernel_path =
+            normalize_optional_path(config.worker.kvm_kernel_path.take());
+        config.worker.kvm_rootfs_path =
+            normalize_optional_path(config.worker.kvm_rootfs_path.take());
+        config.worker.firecracker_path =
+            normalize_optional_path(config.worker.firecracker_path.take());
+        config.worker.jailer_path = normalize_optional_path(config.worker.jailer_path.take());
+        validate_worker_kvm_config(&config.worker)?;
         config.worker.auth_token_ssm_param = config
             .worker
             .auth_token_ssm_param
@@ -1389,6 +1479,37 @@ impl Config {
 
     pub fn worker_erofs_toolchains_dir(&self) -> PathBuf {
         self.worker_kvm_data_dir().join("toolchains")
+    }
+
+    pub fn worker_kvm_base_dir(&self) -> PathBuf {
+        self.worker_kvm_data_dir().join("base")
+    }
+
+    pub fn worker_kvm_chroot_base_dir(&self) -> PathBuf {
+        self.worker_kvm_data_dir().join("chroots")
+    }
+
+    pub fn worker_kvm_launcher_socket(&self) -> PathBuf {
+        self.worker
+            .kvm_launcher_socket
+            .clone()
+            .unwrap_or_else(|| self.worker_kvm_data_dir().join("vmm-launcher.sock"))
+    }
+
+    pub fn worker_kvm_kernel_path(&self) -> PathBuf {
+        self.worker.kvm_kernel_path.clone().unwrap_or_else(|| {
+            let filename =
+                default_kvm_kernel_filename_for_arch(std::env::consts::ARCH).unwrap_or("vmlinux");
+            self.worker_kvm_base_dir().join(filename)
+        })
+    }
+
+    pub fn worker_kvm_rootfs_path(&self) -> PathBuf {
+        self.worker.kvm_rootfs_path.clone().unwrap_or_else(|| {
+            let filename = default_kvm_rootfs_filename_for_arch(std::env::consts::ARCH)
+                .unwrap_or("rootfs.erofs");
+            self.worker_kvm_base_dir().join(filename)
+        })
     }
 
     pub fn client_dag_dir(&self) -> PathBuf {
@@ -1705,6 +1826,55 @@ pub(crate) fn parse_env_bool(name: &str, val: &str) -> anyhow::Result<bool> {
 
 fn is_valid_parallel_frontend_threads(v: u32) -> bool {
     v == 0 || (2..=MAX_PARALLEL_FRONTEND_THREADS).contains(&v)
+}
+
+pub fn normalize_optional_path(path: Option<PathBuf>) -> Option<PathBuf> {
+    path.filter(|p| !p.as_os_str().is_empty())
+}
+
+pub fn validate_worker_kvm_config(worker: &WorkerConfig) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        (1..=MAX_FIRECRACKER_VCPUS).contains(&worker.vm_max_vcpus),
+        "worker.vm_max_vcpus must be in 1..={MAX_FIRECRACKER_VCPUS}, got {}",
+        worker.vm_max_vcpus
+    );
+    anyhow::ensure!(
+        worker.vm_max_mem_mib == 0
+            || (MIN_VM_MEM_MIB..=MAX_VM_MEM_MIB).contains(&worker.vm_max_mem_mib),
+        "worker.vm_max_mem_mib must be 0 (auto) or in {MIN_VM_MEM_MIB}..={MAX_VM_MEM_MIB}, got {}",
+        worker.vm_max_mem_mib
+    );
+    anyhow::ensure!(
+        (MIN_VM_SCRATCH_SIZE_MIB..=MAX_VM_SCRATCH_SIZE_MIB).contains(&worker.vm_scratch_size_mib),
+        "worker.vm_scratch_size_mib must be in {MIN_VM_SCRATCH_SIZE_MIB}..={MAX_VM_SCRATCH_SIZE_MIB}, got {}",
+        worker.vm_scratch_size_mib
+    );
+    Ok(())
+}
+
+pub fn resolve_vm_mem_mib(configured_mib: u32, host_total_bytes: u64) -> u32 {
+    if configured_mib > 0 {
+        return configured_mib.clamp(MIN_VM_MEM_MIB, MAX_VM_MEM_MIB);
+    }
+    let mib = ((u128::from(host_total_bytes) * 75 / 100) / (1024 * 1024))
+        .clamp(u128::from(MIN_VM_MEM_MIB), u128::from(DEFAULT_VM_AUTO_MEM_CAP_MIB));
+    mib as u32
+}
+
+pub fn default_kvm_kernel_filename_for_arch(arch: &str) -> anyhow::Result<&'static str> {
+    match arch {
+        "x86_64" => Ok("vmlinux-x86_64"),
+        "aarch64" => Ok("Image-aarch64"),
+        _ => anyhow::bail!("unsupported KVM guest architecture {arch:?}"),
+    }
+}
+
+pub fn default_kvm_rootfs_filename_for_arch(arch: &str) -> anyhow::Result<&'static str> {
+    match arch {
+        "x86_64" => Ok("rootfs-x86_64.erofs"),
+        "aarch64" => Ok("rootfs-aarch64.erofs"),
+        _ => anyhow::bail!("unsupported KVM guest architecture {arch:?}"),
+    }
 }
 
 pub fn normalize_and_validate_sandbox_mode(mode: &str) -> anyhow::Result<String> {
@@ -4974,5 +5144,126 @@ async_c_cache_puts = false
             env_cfg.worker_erofs_toolchains_dir(),
             Path::new("/nvme/shardc-kvm/toolchains")
         );
+    }
+
+    #[test]
+    fn kvm_worker_config_defaults_validation_and_mem_resolution() {
+        let mut cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert_eq!(cfg.worker.vm_max_vcpus, DEFAULT_VM_MAX_VCPUS);
+        assert_eq!(cfg.worker.vm_max_mem_mib, 0);
+        assert_eq!(cfg.worker.vm_scratch_size_mib, DEFAULT_VM_SCRATCH_SIZE_MIB);
+        assert_eq!(
+            cfg.worker.vm_scratch_cas_max_bytes,
+            crate::guest_proto::DEFAULT_GUEST_SCRATCH_CAS_MAX_BYTES
+        );
+        assert!(cfg.worker.kvm_launcher_socket.is_none());
+        assert!(cfg.worker.kvm_kernel_path.is_none());
+        assert!(cfg.worker.kvm_rootfs_path.is_none());
+        assert!(cfg.worker.firecracker_path.is_none());
+        assert!(cfg.worker.jailer_path.is_none());
+
+        cfg.worker.kvm_data_dir = Some(PathBuf::from("/var/lib/shardc-kvm"));
+        assert_eq!(
+            cfg.worker_kvm_base_dir(),
+            PathBuf::from("/var/lib/shardc-kvm/base")
+        );
+        assert_eq!(
+            cfg.worker_kvm_chroot_base_dir(),
+            PathBuf::from("/var/lib/shardc-kvm/chroots")
+        );
+        assert_eq!(
+            cfg.worker_kvm_launcher_socket(),
+            PathBuf::from("/var/lib/shardc-kvm/vmm-launcher.sock")
+        );
+        assert_eq!(
+            default_kvm_kernel_filename_for_arch("x86_64").unwrap(),
+            "vmlinux-x86_64"
+        );
+        assert_eq!(
+            default_kvm_kernel_filename_for_arch("aarch64").unwrap(),
+            "Image-aarch64"
+        );
+        assert_eq!(
+            default_kvm_rootfs_filename_for_arch("x86_64").unwrap(),
+            "rootfs-x86_64.erofs"
+        );
+        assert_eq!(
+            default_kvm_rootfs_filename_for_arch("aarch64").unwrap(),
+            "rootfs-aarch64.erofs"
+        );
+        assert!(default_kvm_kernel_filename_for_arch("riscv64").is_err());
+
+        // resolve_vm_mem_mib: u128 75% calculation, 256 MiB floor, 16 GiB auto cap, explicit override.
+        assert_eq!(resolve_vm_mem_mib(0, 128 * 1024 * 1024), MIN_VM_MEM_MIB);
+        assert_eq!(resolve_vm_mem_mib(0, 8 * 1024 * 1024 * 1024), 6 * 1024);
+        assert_eq!(
+            resolve_vm_mem_mib(0, 64 * 1024 * 1024 * 1024),
+            DEFAULT_VM_AUTO_MEM_CAP_MIB
+        );
+        assert_eq!(resolve_vm_mem_mib(0, u64::MAX), DEFAULT_VM_AUTO_MEM_CAP_MIB);
+        assert_eq!(resolve_vm_mem_mib(32_768, 8 * 1024 * 1024 * 1024), 32_768);
+        assert_eq!(resolve_vm_mem_mib(64, 8 * 1024 * 1024 * 1024), MIN_VM_MEM_MIB);
+
+        // normalize_optional_path
+        assert_eq!(normalize_optional_path(Some(PathBuf::from(""))), None);
+        assert_eq!(
+            normalize_optional_path(Some(PathBuf::from("/tmp/fc"))),
+            Some(PathBuf::from("/tmp/fc"))
+        );
+
+        // validate_worker_kvm_config bounds
+        let mut bad = cfg.worker.clone();
+        bad.vm_max_vcpus = 0;
+        assert!(validate_worker_kvm_config(&bad).is_err());
+        bad.vm_max_vcpus = MAX_FIRECRACKER_VCPUS + 1;
+        assert!(validate_worker_kvm_config(&bad).is_err());
+
+        let mut bad_mem = cfg.worker.clone();
+        bad_mem.vm_max_mem_mib = 128;
+        assert!(validate_worker_kvm_config(&bad_mem).is_err());
+        bad_mem.vm_max_mem_mib = MAX_VM_MEM_MIB + 1;
+        assert!(validate_worker_kvm_config(&bad_mem).is_err());
+
+        let mut bad_scratch = cfg.worker.clone();
+        bad_scratch.vm_scratch_size_mib = MIN_VM_SCRATCH_SIZE_MIB - 1;
+        assert!(validate_worker_kvm_config(&bad_scratch).is_err());
+        bad_scratch.vm_scratch_size_mib = MAX_VM_SCRATCH_SIZE_MIB + 1;
+        assert!(validate_worker_kvm_config(&bad_scratch).is_err());
+
+        // Env overrides + empty-path clearing
+        let env_cfg = Config::load_with_env(None, &|k| match k {
+            "SHARDC_WORKER_KVM_LAUNCHER_SOCKET" => Some("/run/shardc/vmm.sock".to_string()),
+            "SHARDC_WORKER_KVM_KERNEL_PATH" => Some("/opt/kvm/vmlinux".to_string()),
+            "SHARDC_WORKER_KVM_ROOTFS_PATH" => Some("/opt/kvm/rootfs.erofs".to_string()),
+            "SHARDC_WORKER_FIRECRACKER_PATH" => Some("/opt/bin/firecracker".to_string()),
+            "SHARDC_WORKER_JAILER_PATH" => Some("/opt/bin/jailer".to_string()),
+            "SHARDC_WORKER_VM_MAX_VCPUS" => Some("16".to_string()),
+            "SHARDC_WORKER_VM_MAX_MEM_MIB" => Some("8192".to_string()),
+            "SHARDC_WORKER_VM_SCRATCH_SIZE_MIB" => Some("4096".to_string()),
+            "SHARDC_WORKER_VM_SCRATCH_CAS_MAX_BYTES" => Some("0".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            env_cfg.worker_kvm_launcher_socket(),
+            Path::new("/run/shardc/vmm.sock")
+        );
+        assert_eq!(env_cfg.worker_kvm_kernel_path(), Path::new("/opt/kvm/vmlinux"));
+        assert_eq!(
+            env_cfg.worker_kvm_rootfs_path(),
+            Path::new("/opt/kvm/rootfs.erofs")
+        );
+        assert_eq!(
+            env_cfg.worker.firecracker_path.as_deref(),
+            Some(Path::new("/opt/bin/firecracker"))
+        );
+        assert_eq!(
+            env_cfg.worker.jailer_path.as_deref(),
+            Some(Path::new("/opt/bin/jailer"))
+        );
+        assert_eq!(env_cfg.worker.vm_max_vcpus, 16);
+        assert_eq!(env_cfg.worker.vm_max_mem_mib, 8192);
+        assert_eq!(env_cfg.worker.vm_scratch_size_mib, 4096);
+        assert_eq!(env_cfg.worker.vm_scratch_cas_max_bytes, 0);
     }
 }
