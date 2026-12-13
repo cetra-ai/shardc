@@ -208,7 +208,7 @@ fn is_two_arg_value_flag(arg: &str) -> bool {
     )
 }
 
-fn take_eq_or_next<'a>(
+pub(crate) fn take_eq_or_next<'a>(
     args: &'a [String],
     i: usize,
     flag: &str,
@@ -514,7 +514,7 @@ pub fn crate_time_key(
     format!("{crate_name}|{}|{opt_level}|{target_triple}|{mode}", kind.as_str())
 }
 
-fn maybe_update_opt_level(val: &str, opt_level: &mut String) {
+pub(crate) fn maybe_update_opt_level(val: &str, opt_level: &mut String) {
     if let Some(lvl) = val
         .strip_prefix("opt-level=")
         .or_else(|| val.strip_prefix("opt_level="))
@@ -524,7 +524,7 @@ fn maybe_update_opt_level(val: &str, opt_level: &mut String) {
     }
 }
 
-fn maybe_update_split_debuginfo(val: &str, split_debuginfo: &mut Option<String>) {
+pub(crate) fn maybe_update_split_debuginfo(val: &str, split_debuginfo: &mut Option<String>) {
     if let Some(mode) = val
         .strip_prefix("split-debuginfo=")
         .or_else(|| val.strip_prefix("split_debuginfo="))
@@ -538,7 +538,7 @@ fn maybe_update_split_debuginfo(val: &str, split_debuginfo: &mut Option<String>)
 /// bare `debuginfo` enables it; `"0"` or `"none"` disables it; any other level (`"1"`, `"2"`,
 /// `"limited"`, `"full"`, `"line-tables-only"`, `"line-directives-only"`) enables it.
 /// Last flag wins.
-fn maybe_update_debuginfo(val: &str, debuginfo_enabled: &mut bool) {
+pub(crate) fn maybe_update_debuginfo(val: &str, debuginfo_enabled: &mut bool) {
     let (raw_key, opt_rhs) = match val.split_once('=') {
         Some((k, v)) => (k, Some(v)),
         None => (val, None),
@@ -704,7 +704,7 @@ fn classify_remote_link_codegen_val(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn apply_remote_link_codegen_action(
+pub(crate) fn apply_remote_link_codegen_action(
     val: &str,
     base_idx: usize,
     two_arg: bool,
@@ -774,7 +774,7 @@ fn resolve_static_libs_in_native_dirs(
     }
 }
 
-fn check_codegen_value(val: &str) -> bool {
+pub(crate) fn check_codegen_value(val: &str) -> bool {
     let (key, opt_rhs) = val
         .split_once('=')
         .map(|(k, v)| (k, Some(v)))
@@ -804,7 +804,7 @@ fn check_codegen_value(val: &str) -> bool {
     }
 }
 
-fn strip_indices_and_remap(
+pub(crate) fn strip_indices_and_remap(
     args: &[String],
     strip: &[usize],
     input_rs_arg_idx: &mut usize,
@@ -838,7 +838,7 @@ fn strip_indices_and_remap(
     filtered_args
 }
 
-fn intern_search_dir(dirs: &mut Vec<SearchDir>, path: PathBuf) -> usize {
+pub(crate) fn intern_search_dir(dirs: &mut Vec<SearchDir>, path: PathBuf) -> usize {
     if let Some(existing) = dirs.iter().find(|d| d.path == path) {
         existing.idx
     } else {
@@ -858,7 +858,7 @@ fn join_remap_target(to: &str, rel_suffix: &str) -> String {
     }
 }
 
-fn push_remap_for_root(
+pub(crate) fn push_remap_for_root(
     normalized_args: &mut Vec<String>,
     from_abs: &Path,
     to: &str,
