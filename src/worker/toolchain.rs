@@ -444,6 +444,7 @@ pub fn probe_rustc_binary_in_dir(
             cranelift_supported,
             supports_darwin_lld_linking,
             clippy_supported,
+            rustdoc_supported: false,
         },
         rustc_bin: direct_bin,
         clippy_bin,
@@ -1394,6 +1395,7 @@ release: 1.88.0
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
             clippy_supported: false,
+            rustdoc_supported: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
@@ -1453,6 +1455,7 @@ release: 1.88.0
                 cranelift_supported: false,
                 supports_darwin_lld_linking: false,
                 clippy_supported: false,
+                rustdoc_supported: false,
             },
             rustc_bin: PathBuf::from(rustc_bin),
             clippy_bin: None,
@@ -1580,6 +1583,7 @@ release: 1.88.0
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
             clippy_supported: false,
+            rustdoc_supported: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
@@ -1704,6 +1708,7 @@ release: 1.88.0
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
             clippy_supported: false,
+            rustdoc_supported: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
@@ -1847,6 +1852,7 @@ release: 1.88.0
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
             clippy_supported: false,
+            rustdoc_supported: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
@@ -1912,6 +1918,7 @@ release: 1.88.0
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
             clippy_supported: false,
+            rustdoc_supported: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
@@ -2039,6 +2046,7 @@ Available unstable options:
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
             clippy_supported: false,
+            rustdoc_supported: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
@@ -2149,6 +2157,7 @@ Available unstable options:
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
             clippy_supported: false,
+            rustdoc_supported: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
@@ -2381,6 +2390,7 @@ nightly-2026-11-03-x86_64-unknown-linux-gnu
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
             clippy_supported: false,
+            rustdoc_supported: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),

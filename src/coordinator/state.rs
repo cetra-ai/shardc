@@ -3910,6 +3910,7 @@ impl CoordinatorState {
                             parallel_frontend_supported: self.parallel_frontend_supported,
                             cranelift_supported: self.cranelift_supported,
                             clippy_supported: self.clippy_supported,
+                            rustdoc_supported: false,
                         }
                     }
                 }
@@ -6256,6 +6257,7 @@ mod tests {
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
             clippy_supported: false,
+            rustdoc_supported: false,
         }
     }
 
@@ -7297,6 +7299,7 @@ mod tests {
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
             clippy_supported: false,
+            rustdoc_supported: false,
         };
         let arm_tc = ToolchainInfo {
             rustc_release: "1.99.0".to_string(),
@@ -7313,6 +7316,7 @@ mod tests {
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
             clippy_supported: false,
+            rustdoc_supported: false,
         };
 
         let mut req = sharding_request();
@@ -7932,6 +7936,7 @@ mod tests {
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
             clippy_supported: false,
+            rustdoc_supported: false,
         };
         let exact_no_pf = ToolchainInfo {
             host_triple: "x86_64-unknown-linux-gnu".to_string(),
@@ -8813,6 +8818,7 @@ mod tests {
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
             clippy_supported: false,
+            rustdoc_supported: false,
         };
 
         let register = |principal: &AuthPrincipal,
@@ -9076,6 +9082,7 @@ mod tests {
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
             clippy_supported: false,
+            rustdoc_supported: false,
         };
 
         let register = |id: &str, sandbox_mode: &str| {
@@ -9799,6 +9806,7 @@ mod tests {
             cranelift_supported,
             supports_darwin_lld_linking: false,
             clippy_supported: false,
+            rustdoc_supported: false,
         };
         let register_worker_tc =
             |worker_id: &str, speed: f64, auto_install: bool, tc: ToolchainInfo| {
@@ -10934,6 +10942,7 @@ mod tests {
             parallel_frontend_supported: false,
             cranelift_supported: false,
             clippy_supported: false,
+            rustdoc_supported: false,
         };
         let darwin_capable_tc = ToolchainInfo {
             supports_darwin_lld_linking: true,
@@ -11367,6 +11376,7 @@ mod tests {
             parallel_frontend_supported: false,
             cranelift_supported: false,
             clippy_supported: false,
+            rustdoc_supported: false,
         };
 
         let register = |id: &str, dsymutil: bool, llvm_ar: bool| {
@@ -11556,6 +11566,7 @@ mod tests {
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
             clippy_supported: false,
+            rustdoc_supported: false,
         };
         let clang = ClangToolchainInfo {
             clang_version: "19.1.7".to_string(),
@@ -11751,6 +11762,7 @@ mod tests {
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
             clippy_supported: false,
+            rustdoc_supported: false,
         };
 
         let reg = |id: &str| {
@@ -12625,6 +12637,7 @@ mod tests {
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
             clippy_supported: false,
+            rustdoc_supported: false,
         };
         let reg_worker = |id: &str| {
             let (tx, rx) = mpsc::channel(16);
@@ -12874,6 +12887,7 @@ mod tests {
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
             clippy_supported,
+            rustdoc_supported: false,
         };
 
         let register_w =

@@ -71,6 +71,8 @@ struct CachedToolchainInfo {
     cranelift_supported: bool,
     supports_darwin_lld_linking: bool,
     clippy_supported: bool,
+    #[serde(default)]
+    rustdoc_supported: bool,
 }
 
 impl From<&ToolchainInfo> for CachedToolchainInfo {
@@ -90,6 +92,7 @@ impl From<&ToolchainInfo> for CachedToolchainInfo {
             cranelift_supported: info.cranelift_supported,
             supports_darwin_lld_linking: info.supports_darwin_lld_linking,
             clippy_supported: info.clippy_supported,
+            rustdoc_supported: info.rustdoc_supported,
         }
     }
 }
@@ -111,6 +114,7 @@ impl From<CachedToolchainInfo> for ToolchainInfo {
             cranelift_supported: info.cranelift_supported,
             supports_darwin_lld_linking: info.supports_darwin_lld_linking,
             clippy_supported: info.clippy_supported,
+            rustdoc_supported: info.rustdoc_supported,
         }
     }
 }
@@ -1075,6 +1079,7 @@ mod tests {
                     cranelift_supported: false,
                     supports_darwin_lld_linking: false,
                     clippy_supported: false,
+                    rustdoc_supported: false,
                 },
                 rustc_bin: self.rustc_bin.clone(),
                 clippy_bin: None,

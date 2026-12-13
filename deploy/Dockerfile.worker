@@ -67,6 +67,7 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
     && bwrap --version \
     && rustc -vV \
     && "$(rustc --print sysroot)/bin/clippy-driver" -V \
+    && "$(rustc --print sysroot)/bin/rustdoc" -V \
     && rustup target list --installed \
     && /usr/bin/cc --version \
     && clang --version \

@@ -601,6 +601,12 @@ assert any(
 ), (
     "Dockerfile.worker runtime stage must verify 'clippy-driver -V'"
 )
+assert any(
+    l.startswith("RUN ") and 'rustdoc" -V' in l
+    for l in runtime_lines
+), (
+    "Dockerfile.worker runtime stage must verify 'rustdoc -V'"
+)
 
 worker_env_lines = [l for l in runtime_lines if l.startswith("ENV ")]
 assert any("SHARDC_WORKER_SANDBOX_MODE=linux-ns" in l for l in worker_env_lines), (

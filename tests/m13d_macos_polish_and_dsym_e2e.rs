@@ -1978,6 +1978,7 @@ async fn m13d_prewarmer_darwin_target_demand_queue_e2e() {
         cranelift_supported: false,
         supports_darwin_lld_linking: true,
         clippy_supported: false,
+        rustdoc_supported: false,
     };
 
     let (wrk_tx, mut wrk_rx) = {

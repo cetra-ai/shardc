@@ -13259,6 +13259,7 @@ esac
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
             clippy_supported: false,
+            rustdoc_supported: false,
         };
         worker_tx
             .send(WorkerToCoordinator {
@@ -13548,6 +13549,7 @@ esac
                     cranelift_supported: false,
                     supports_darwin_lld_linking: false,
                     clippy_supported: false,
+                    rustdoc_supported: false,
                 }],
                 glibc_version: None,
                 speed_score: 4.0,
@@ -13649,6 +13651,7 @@ esac
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
             clippy_supported: false,
+            rustdoc_supported: false,
         };
         let x86_tc = ToolchainInfo {
             rustc_release: req_pure.rustc_release.clone(),
@@ -13665,6 +13668,7 @@ esac
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
             clippy_supported: false,
+            rustdoc_supported: false,
         };
 
         let status = ClusterStatus {
@@ -13812,6 +13816,7 @@ esac
             cranelift_supported,
             supports_darwin_lld_linking: false,
             clippy_supported: false,
+            rustdoc_supported: false,
         };
         let make_worker = |id: &str, speed: f64, cranelift_supported: bool| WorkerSummary {
             worker_id: id.to_string(),
@@ -19226,6 +19231,7 @@ esac
                 cranelift_supported: false,
                 supports_darwin_lld_linking: false,
                 clippy_supported: false,
+                rustdoc_supported: false,
             }
         }
 
@@ -19576,6 +19582,7 @@ esac
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
             clippy_supported,
+            rustdoc_supported: false,
         };
 
         let make_worker = |id: &str, speed: f64, auto_install: bool, clippy_supported: bool| WorkerSummary {
@@ -21262,6 +21269,7 @@ esac
                             cranelift_supported: false,
                             supports_darwin_lld_linking: false,
                             clippy_supported: false,
+                            rustdoc_supported: false,
                         }],
                         glibc_version: Some(GlibcVersion {
                             major: 2,
@@ -21532,6 +21540,7 @@ esac
                             cranelift_supported: false,
                             supports_darwin_lld_linking: false,
                             clippy_supported: false,
+                            rustdoc_supported: false,
                         }],
                         glibc_version: Some(GlibcVersion {
                             major: 2,
@@ -21816,6 +21825,7 @@ esac
                     cranelift_supported: false,
                     supports_darwin_lld_linking: false,
                     clippy_supported: false,
+                    rustdoc_supported: false,
                 };
                 let make_w = |id: &str, host: &str, minor: u32| WorkerSummary {
                     worker_id: id.to_string(),
@@ -27904,6 +27914,7 @@ esac
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
             clippy_supported: false,
+            rustdoc_supported: false,
         };
         let make_worker = |id: &str, speed: f64, supports_manifest_dir_mount: bool| WorkerSummary {
             worker_id: id.to_string(),
@@ -27988,6 +27999,7 @@ esac
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
             clippy_supported: false,
+            rustdoc_supported: false,
         };
         let make_worker = |id: &str, speed: f64, supports_workspace_layout: bool| WorkerSummary {
             worker_id: id.to_string(),
@@ -28081,6 +28093,7 @@ esac
                 parallel_frontend_supported: false,
                 cranelift_supported: false,
                 clippy_supported: false,
+                rustdoc_supported: false,
             }
         }
 
@@ -28531,6 +28544,7 @@ esac
                     cranelift_supported: false,
                     supports_darwin_lld_linking: darwin_lld,
                     clippy_supported: false,
+                    rustdoc_supported: false,
                 };
                 let make_w = |id: &str, host: &str, minor: u32, darwin_lld: bool| WorkerSummary {
                     worker_id: id.to_string(),
