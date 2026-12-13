@@ -58,6 +58,7 @@ pub struct Cli {
 }
 
 #[derive(Debug, Clone, clap::Subcommand)]
+#[allow(clippy::large_enum_variant)]
 pub enum Command {
     Coordinator {
         #[arg(long)]
@@ -150,6 +151,54 @@ pub enum Command {
         mkfs_erofs_path: Option<PathBuf>,
         #[arg(long)]
         prepack_erofs_toolchains: bool,
+        #[arg(long)]
+        kvm_launcher_socket: Option<PathBuf>,
+        #[arg(long)]
+        kvm_kernel_path: Option<PathBuf>,
+        #[arg(long)]
+        kvm_rootfs_path: Option<PathBuf>,
+        #[arg(long)]
+        firecracker_path: Option<PathBuf>,
+        #[arg(long)]
+        jailer_path: Option<PathBuf>,
+        #[arg(long)]
+        vm_max_vcpus: Option<u32>,
+        #[arg(long)]
+        vm_max_mem_mib: Option<u32>,
+        #[arg(long)]
+        vm_scratch_size_mib: Option<u64>,
+    },
+    /// Privileged host VMM launcher daemon managing jailed Firecracker microVMs.
+    VmmLauncher {
+        #[arg(long)]
+        socket: PathBuf,
+        #[arg(long)]
+        kvm_data_dir: PathBuf,
+        #[arg(long)]
+        kernel_path: Option<PathBuf>,
+        #[arg(long)]
+        rootfs_path: Option<PathBuf>,
+        #[arg(long, default_value = "/usr/local/bin/firecracker")]
+        firecracker_path: PathBuf,
+        #[arg(long, default_value = "/usr/local/bin/jailer")]
+        jailer_path: PathBuf,
+        #[arg(long, default_value = "/usr/sbin/mkfs.ext4")]
+        mkfs_ext4_path: PathBuf,
+        /// Unprivileged host `worker` UID permitted to call this launcher (MUST be > 0).
+        #[arg(long)]
+        worker_uid: u32,
+        #[arg(long)]
+        worker_gid: u32,
+        #[arg(long, default_value_t = crate::config::DEFAULT_VM_UID_BASE)]
+        vm_uid_base: u32,
+        #[arg(long, default_value_t = crate::config::DEFAULT_VM_UID_COUNT)]
+        vm_uid_count: u32,
+        #[arg(long, default_value = crate::config::DEFAULT_VMM_PARENT_CGROUP)]
+        parent_cgroup: String,
+        #[arg(long, default_value_t = crate::config::DEFAULT_VMM_MEMORY_MAX_FRACTION)]
+        vmm_memory_max_fraction: f64,
+        #[arg(long, default_value_t = crate::config::DEFAULT_VMM_OVERHEAD_MIB)]
+        vmm_overhead_mib: u64,
     },
     #[command(disable_help_flag = true, disable_version_flag = true)]
     Wrap {
@@ -484,6 +533,7 @@ pub enum TenantCommand {
 const KNOWN_SUBCOMMANDS: &[&str] = &[
     "coordinator",
     "worker",
+    "vmm-launcher",
     "wrap",
     "status",
     "cargo",
@@ -889,6 +939,14 @@ mod tests {
                     kvm_data_dir,
                     mkfs_erofs_path,
                     prepack_erofs_toolchains,
+                    kvm_launcher_socket,
+                    kvm_kernel_path,
+                    kvm_rootfs_path,
+                    firecracker_path,
+                    jailer_path,
+                    vm_max_vcpus,
+                    vm_max_mem_mib,
+                    vm_scratch_size_mib,
                 } => {
                     assert_eq!(coordinator.as_deref(), Some("http://10.0.0.1:9876"));
                     assert!(data_dir.is_none());
@@ -916,6 +974,14 @@ mod tests {
                     assert!(kvm_data_dir.is_none());
                     assert!(mkfs_erofs_path.is_none());
                     assert!(!prepack_erofs_toolchains);
+                    assert!(kvm_launcher_socket.is_none());
+                    assert!(kvm_kernel_path.is_none());
+                    assert!(kvm_rootfs_path.is_none());
+                    assert!(firecracker_path.is_none());
+                    assert!(jailer_path.is_none());
+                    assert!(vm_max_vcpus.is_none());
+                    assert!(vm_max_mem_mib.is_none());
+                    assert!(vm_scratch_size_mib.is_none());
                 }
                 other => panic!("expected Worker, got {other:?}"),
             },
@@ -2662,6 +2728,201 @@ mod tests {
                     "expected Invocation::InternalGuestWorker (wrapper_mode={wrapper_mode}), got {other:?}"
                 ),
             }
+        }
+    }
+
+    #[test]
+    fn cli_parses_vmm_launcher_and_kvm_worker_flags() {
+        let launcher_default_inv = parse_invocation(
+            &args(&[
+                "shardc",
+                "vmm-launcher",
+                "--socket",
+                "/run/shardc/vmm-launcher.sock",
+                "--kvm-data-dir",
+                "/var/lib/shardc-kvm",
+                "--worker-uid",
+                "999",
+                "--worker-gid",
+                "998",
+            ]),
+            false,
+        )
+        .unwrap();
+        match launcher_default_inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::VmmLauncher {
+                    socket,
+                    kvm_data_dir,
+                    kernel_path,
+                    rootfs_path,
+                    firecracker_path,
+                    jailer_path,
+                    mkfs_ext4_path,
+                    worker_uid,
+                    worker_gid,
+                    vm_uid_base,
+                    vm_uid_count,
+                    parent_cgroup,
+                    vmm_memory_max_fraction,
+                    vmm_overhead_mib,
+                } => {
+                    assert_eq!(socket, PathBuf::from("/run/shardc/vmm-launcher.sock"));
+                    assert_eq!(kvm_data_dir, PathBuf::from("/var/lib/shardc-kvm"));
+                    assert!(kernel_path.is_none());
+                    assert!(rootfs_path.is_none());
+                    assert_eq!(firecracker_path, PathBuf::from("/usr/local/bin/firecracker"));
+                    assert_eq!(jailer_path, PathBuf::from("/usr/local/bin/jailer"));
+                    assert_eq!(mkfs_ext4_path, PathBuf::from("/usr/sbin/mkfs.ext4"));
+                    assert_eq!(worker_uid, 999);
+                    assert_eq!(worker_gid, 998);
+                    assert_eq!(vm_uid_base, crate::config::DEFAULT_VM_UID_BASE);
+                    assert_eq!(vm_uid_count, crate::config::DEFAULT_VM_UID_COUNT);
+                    assert_eq!(parent_cgroup, crate::config::DEFAULT_VMM_PARENT_CGROUP);
+                    assert!(
+                        (vmm_memory_max_fraction - crate::config::DEFAULT_VMM_MEMORY_MAX_FRACTION)
+                            .abs()
+                            < f64::EPSILON
+                    );
+                    assert_eq!(vmm_overhead_mib, crate::config::DEFAULT_VMM_OVERHEAD_MIB);
+                }
+                other => panic!("expected Command::VmmLauncher, got {other:?}"),
+            },
+            other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+
+        let launcher_override_inv = parse_invocation(
+            &args(&[
+                "shardc",
+                "vmm-launcher",
+                "--socket",
+                "/tmp/vmm.sock",
+                "--kvm-data-dir",
+                "/srv/kvm",
+                "--kernel-path",
+                "/srv/kvm/base/vmlinux",
+                "--rootfs-path",
+                "/srv/kvm/base/rootfs.erofs",
+                "--firecracker-path",
+                "/opt/fc/firecracker",
+                "--jailer-path",
+                "/opt/fc/jailer",
+                "--mkfs-ext4-path",
+                "/sbin/mkfs.ext4",
+                "--worker-uid",
+                "1001",
+                "--worker-gid",
+                "1002",
+                "--vm-uid-base",
+                "400000",
+                "--vm-uid-count",
+                "256",
+                "--parent-cgroup",
+                "custom-vmm",
+                "--vmm-memory-max-fraction",
+                "0.75",
+                "--vmm-overhead-mib",
+                "512",
+            ]),
+            false,
+        )
+        .unwrap();
+        match launcher_override_inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::VmmLauncher {
+                    kernel_path,
+                    rootfs_path,
+                    firecracker_path,
+                    jailer_path,
+                    mkfs_ext4_path,
+                    worker_uid,
+                    worker_gid,
+                    vm_uid_base,
+                    vm_uid_count,
+                    parent_cgroup,
+                    vmm_memory_max_fraction,
+                    vmm_overhead_mib,
+                    ..
+                } => {
+                    assert_eq!(kernel_path, Some(PathBuf::from("/srv/kvm/base/vmlinux")));
+                    assert_eq!(rootfs_path, Some(PathBuf::from("/srv/kvm/base/rootfs.erofs")));
+                    assert_eq!(firecracker_path, PathBuf::from("/opt/fc/firecracker"));
+                    assert_eq!(jailer_path, PathBuf::from("/opt/fc/jailer"));
+                    assert_eq!(mkfs_ext4_path, PathBuf::from("/sbin/mkfs.ext4"));
+                    assert_eq!(worker_uid, 1001);
+                    assert_eq!(worker_gid, 1002);
+                    assert_eq!(vm_uid_base, 400_000);
+                    assert_eq!(vm_uid_count, 256);
+                    assert_eq!(parent_cgroup, "custom-vmm");
+                    assert!((vmm_memory_max_fraction - 0.75).abs() < f64::EPSILON);
+                    assert_eq!(vmm_overhead_mib, 512);
+                }
+                other => panic!("expected Command::VmmLauncher, got {other:?}"),
+            },
+            other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+
+        let worker_kvm_inv = parse_invocation(
+            &args(&[
+                "shardc",
+                "worker",
+                "--kvm-launcher-socket",
+                "/run/shardc/vmm-launcher.sock",
+                "--kvm-kernel-path",
+                "/var/lib/shardc-kvm/base/vmlinux-x86_64",
+                "--kvm-rootfs-path",
+                "/var/lib/shardc-kvm/base/rootfs-x86_64.erofs",
+                "--firecracker-path",
+                "/usr/local/bin/firecracker",
+                "--jailer-path",
+                "/usr/local/bin/jailer",
+                "--vm-max-vcpus",
+                "16",
+                "--vm-max-mem-mib",
+                "4096",
+                "--vm-scratch-size-mib",
+                "8192",
+            ]),
+            false,
+        )
+        .unwrap();
+        match worker_kvm_inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Worker {
+                    kvm_launcher_socket,
+                    kvm_kernel_path,
+                    kvm_rootfs_path,
+                    firecracker_path,
+                    jailer_path,
+                    vm_max_vcpus,
+                    vm_max_mem_mib,
+                    vm_scratch_size_mib,
+                    ..
+                } => {
+                    assert_eq!(
+                        kvm_launcher_socket,
+                        Some(PathBuf::from("/run/shardc/vmm-launcher.sock"))
+                    );
+                    assert_eq!(
+                        kvm_kernel_path,
+                        Some(PathBuf::from("/var/lib/shardc-kvm/base/vmlinux-x86_64"))
+                    );
+                    assert_eq!(
+                        kvm_rootfs_path,
+                        Some(PathBuf::from("/var/lib/shardc-kvm/base/rootfs-x86_64.erofs"))
+                    );
+                    assert_eq!(
+                        firecracker_path,
+                        Some(PathBuf::from("/usr/local/bin/firecracker"))
+                    );
+                    assert_eq!(jailer_path, Some(PathBuf::from("/usr/local/bin/jailer")));
+                    assert_eq!(vm_max_vcpus, Some(16));
+                    assert_eq!(vm_max_mem_mib, Some(4096));
+                    assert_eq!(vm_scratch_size_mib, Some(8192));
+                }
+                other => panic!("expected Command::Worker, got {other:?}"),
+            },
+            other => panic!("expected Invocation::Command, got {other:?}"),
         }
     }
 }
