@@ -10,7 +10,8 @@
 [![License](https://img.shields.io/badge/License-FSL--1.1--ALv2-27272a?style=flat-square&labelColor=18181b)](LICENSE.md)
 
 [**Self-Host ($0)**](#self-host-on-your-own-servers-0-forever) &nbsp;·&nbsp;
-[**shardc Cloud**](https://shardc.dev) &nbsp;·&nbsp;
+[**shardc Cloud (7-day free trial)**](https://shardc.dev/#pricing) &nbsp;·&nbsp;
+[**How It Works**](https://shardc.dev/#how-it-works) &nbsp;·&nbsp;
 [**AI Agents (MCP)**](#ai-coding-agents-mcp-server--skill) &nbsp;·&nbsp;
 [**Enterprise / BYOC**](https://shardc.dev/enterprise)
 
@@ -26,6 +27,8 @@
 - **100% identical to local builds:** Workers run the exact official `rustc` + LLVM for Linux and macOS Silicon, producing the exact same binary as compiling locally with zero `Cargo.toml` changes.
 - **Silent fans, idle CPU, all-day battery:** Remote servers take the heat so your laptop stays cool, quiet, and unplugged for hours, even with 5+ coding agents running.
 - **Zero-risk acceleration:** Offline or hitting an edge case? `shardc` transparently falls back to local `rustc`. Worst case is your normal local build, never a failed compile.
+
+See the **[interactive architecture diagram](https://shardc.dev/#how-it-works)** for how crate fan-out, LLVM CGU sharding, KVM microVMs, and thin `./target` work end to end.
 
 ---
 
@@ -51,8 +54,6 @@ Detailed breakdowns: [shardc vs sccache](https://shardc.dev/vs/sccache) · [shar
 
 Run the entire distributed build cluster on your own Linux servers, homelab, or Tailscale network.
 
-**Prerequisites:** Linux (`x86_64` or `aarch64`) hosts with `rustup` installed. Client workstations can run Linux or macOS Apple Silicon.
-
 ```bash
 # 1. Install shardc on your Coordinator, Workers, and dev machine
 curl -fsSL https://shardc.dev/install.sh | sh
@@ -75,7 +76,7 @@ cargo build --release
 
 ### `shardc Cloud` (60 seconds, zero ops)
 
-Do not want to manage build servers, toolchains, or cache disks? **[shardc Cloud](https://shardc.dev)** gives you instant access to hardware KVM microVMs, managed BLAKE3 CAS, remote linking, and live crate-by-crate build waterfalls:
+Skip managing build servers, toolchains, and cache disks. **[shardc Cloud](https://shardc.dev)** gives your whole team instant access to **hundreds of cloud CPUs**, a shared cloud cache (CAS), remote linking, and live crate-by-crate build waterfalls in 60 seconds (7-day free trial, no card required):
 
 ```bash
 # 1. Install CLI + cargo shim (macOS Apple Silicon & Linux)
@@ -138,67 +139,9 @@ Drop 3 lines into your workflow to share the exact same remote cache and cloud C
 
 ---
 
-## Running Benchmarks
-
-`scripts/benchmark.sh` generates a deterministic multi-crate Cargo workspace (`K` compute-heavy leaf crates + aggregator + binary) and measures **local baseline**, **distributed cold build**, and **distributed warm Action Cache build**, verifying binary output checksums across all three runs.
-
-```bash
-# Simulated multi-worker cluster on one machine (spawns & tears down cleanly)
-./scripts/benchmark.sh --local --workers 2 --cores-per-worker 4 --crates 16
-
-# Live multi-machine LAN / Tailscale cluster
-./scripts/benchmark.sh --coordinator http://192.168.1.10:9876 --crates 16
-```
-
----
-
 ## Reference Documentation
 
-<details>
-<summary><strong>Architecture &amp; Protocol Flow</strong></summary>
-
-<br />
-
-A single `shardc` binary implements all cluster roles. All network connections are **outbound toward the Coordinator's single HTTP/2 gRPC port**, so workers and clients require zero inbound firewall ports.
-
-```text
-┌──────────────────────────────────────────────────────────┐
-│ Developer Machine (Linux / macOS Silicon)                │
-│                                                          │
-│  shardc cargo <args...>  (or cargo PATH shim)            │
-│        │                                                 │
-│        ▼                                                 │
-│  Wrapper Shim (per rustc / cc call; transparent fallback)│
-│        │ Unix domain socket                              │
-│        ▼                                                 │
-│  Local Client Daemon (auto-spawned, lockfile-guarded)    │
-│   • Persistent gRPC channel pool (TLS 1.3 + zstd)        │
-│   • BLAKE3 hash, rustc -vV, & target ABI probe caches    │
-│   • Transitive DAG tracker & 108-byte stub hydrator      │
-└────────────────────────────┬─────────────────────────────┘
-                             │ Outbound gRPC (HTTP/2 + zstd)
-                             ▼
-┌──────────────────────────────────────────────────────────┐
-│ Coordinator (Linux host, single gRPC port :9876)         │
-│   • Worker Registry & Heartbeat Leases                   │
-│   • Speed-Weighted Scheduler, CGU Sharding & Failover    │
-│   • Shared BLAKE3 Disk / S3 CAS (pinned LRU)             │
-│   • Persistent SQLite (WAL) Action Cache                 │
-└──────────────▲───────────────────────────▲───────────────┘
-               │ Outbound bidi gRPC stream │ Outbound bidi gRPC stream
-               │ + CAS blob RPCs           │ + CAS blob RPCs
-┌──────────────┴────────────┐ ┌────────────┴──────────────┐
-│ Worker 1 (Linux)          │ │ Worker N (Linux)          │
-│  • rustup toolchain index │ │  • rustup toolchain index │
-│  • Local CAS + hardlinks  │ │  • Local CAS + hardlinks  │
-│  • Epoch FIFO jobserver   │ │  • Epoch FIFO jobserver   │
-│  • KVM microVM / sandbox  │ │  • KVM microVM / sandbox  │
-└───────────────────────────┘ └───────────────────────────┘
-```
-
-See [docs/DESIGN.md](docs/DESIGN.md) for the full design specification and protocol contracts.
-
-</details>
+See the **[interactive architecture diagram](https://shardc.dev/#how-it-works)** for how the client, coordinator, shared cache, and KVM microVM workers fit together.
 
 <details>
 <summary><strong>CLI Commands &amp; Flags</strong></summary>
