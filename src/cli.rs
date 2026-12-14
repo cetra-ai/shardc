@@ -296,6 +296,8 @@ pub enum Command {
         #[arg(long)]
         auth_token_file: Option<PathBuf>,
         #[arg(long)]
+        dir: Option<PathBuf>,
+        #[arg(long)]
         json: bool,
     },
     Usage {
@@ -2081,6 +2083,8 @@ mod tests {
                 "/etc/mr/ca.pem",
                 "--auth-token-file",
                 "/etc/mr/tok",
+                "--dir",
+                "/tmp/my-workspace",
                 "--json",
             ]),
             false,
@@ -2092,11 +2096,13 @@ mod tests {
                     coordinator,
                     tls_ca_cert,
                     auth_token_file,
+                    dir,
                     json,
                 } => {
                     assert_eq!(coordinator.as_deref(), Some("https://coord.example:9443"));
                     assert_eq!(tls_ca_cert, Some(PathBuf::from("/etc/mr/ca.pem")));
                     assert_eq!(auth_token_file, Some(PathBuf::from("/etc/mr/tok")));
+                    assert_eq!(dir, Some(PathBuf::from("/tmp/my-workspace")));
                     assert!(json);
                 }
                 other => panic!("expected Doctor, got {other:?}"),

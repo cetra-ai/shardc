@@ -117,6 +117,13 @@ struct EmptyToolArgs {}
 
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
+struct DoctorToolArgs {
+    #[serde(default)]
+    dir: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CargoToolArgs {
     args: Vec<String>,
     #[serde(default)]
@@ -421,10 +428,15 @@ fn tools_list_payload() -> Value {
             },
             {
                 "name": "shardc_doctor",
-                "description": "Run shardc v2 end-to-end diagnostic checks (cluster, daemon, and setup sections including cargo_shim, rustc_wrapper, config, token, toolchain, and prioritized remediations).",
+                "description": "Run shardc v2 end-to-end diagnostic checks (cluster, workspace, daemon, and setup sections including cargo_shim, rustc_wrapper, config, token, toolchain, and prioritized remediations).",
                 "inputSchema": {
                     "type": "object",
-                    "properties": {},
+                    "properties": {
+                        "dir": {
+                            "type": "string",
+                            "description": "Optional workspace directory to inspect (absolute, or relative to server default_cwd/startup_cwd)."
+                        }
+                    },
                     "additionalProperties": false
                 }
             }
@@ -514,8 +526,18 @@ async fn handle_tools_call(
             Ok(tool_result_json(&report, false))
         }
         "shardc_doctor" => {
-            let _: EmptyToolArgs = serde_json::from_value(args_val)
+            let doctor_args: DoctorToolArgs = serde_json::from_value(args_val)
                 .map_err(|e| (-32602, format!("invalid shardc_doctor arguments: {e}")))?;
+            let explicit_dir = doctor_args
+                .dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let base_cwd = ctx.default_cwd.as_deref().unwrap_or(&ctx.startup_cwd);
+            let (dir, dir_is_explicit) = match explicit_dir {
+                Some(p) => (Some(resolve_against(base_cwd, Path::new(p))), true),
+                None => (Some(base_cwd.to_path_buf()), false),
+            };
             let report = collect_doctor_report(
                 ctx.config_path.as_deref(),
                 &DoctorOptions {
@@ -523,6 +545,8 @@ async fn handle_tools_call(
                     tls_ca_cert_override: ctx.tls_ca_cert.clone(),
                     auth_token_file_override: ctx.auth_token_file.clone(),
                     json: true,
+                    dir,
+                    dir_is_explicit,
                 },
             )
             .await;

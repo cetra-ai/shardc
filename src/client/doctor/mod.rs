@@ -2,6 +2,7 @@ pub mod fix;
 pub mod model;
 pub mod remediate;
 pub mod render;
+pub mod workspace;
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -29,9 +30,7 @@ use crate::proto::{
     GetUsageRequest, MAX_GRPC_MESSAGE_BYTES, TokenRole, ToolchainInfo, WhoAmIRequest,
 };
 use crate::transport::{is_https_url, load_auth_token_file};
-use crate::worker::toolchain::{
-    detect_glibc_version, probe_native_linker_available, probe_rustc_binary,
-};
+use crate::worker::toolchain::{detect_glibc_version, probe_native_linker_available};
 
 pub use model::*;
 use remediate::{
@@ -1083,12 +1082,9 @@ fn evaluate_setup_config(
     }
 }
 
-async fn inspect_daemon_section(
-    loaded_cfg: Option<&Config>,
-    remediations: &mut RemediationCollector,
-    rem_ctx: &mut RemediationContext,
-) -> DoctorSection {
+async fn inspect_daemon_section(loaded_cfg: Option<&Config>) -> (DoctorSection, Option<PathBuf>) {
     let mut checks = Vec::with_capacity(3);
+    let mut socket_dir_for_rem: Option<PathBuf> = None;
 
     let sock_info = loaded_cfg.map(|c| c.daemon_socket_path_readonly());
     match sock_info {
@@ -1096,8 +1092,7 @@ async fn inspect_daemon_section(
             let runtime_dir = default_daemon_runtime_dir();
             let socket_check = match Config::inspect_private_dir_0700(&runtime_dir) {
                 Err(e) => {
-                    rem_ctx.socket_dir = Some(runtime_dir.clone());
-                    remediations.register_fix_id(FIX_DAEMON_SOCKET_DIR, rem_ctx);
+                    socket_dir_for_rem = Some(runtime_dir.clone());
                     DoctorCheckV2 {
                         id: "daemon.socket".to_string(),
                         label: "Socket".to_string(),
@@ -1122,8 +1117,7 @@ async fn inspect_daemon_section(
             let reason = format!("cannot compute socket path: {sock_err:#}");
             let socket_check = match Config::inspect_private_dir_0700(&runtime_dir) {
                 Err(e) => {
-                    rem_ctx.socket_dir = Some(runtime_dir.clone());
-                    remediations.register_fix_id(FIX_DAEMON_SOCKET_DIR, rem_ctx);
+                    socket_dir_for_rem = Some(runtime_dir.clone());
                     DoctorCheckV2 {
                         id: "daemon.socket".to_string(),
                         label: "Socket".to_string(),
@@ -1153,8 +1147,7 @@ async fn inspect_daemon_section(
             match dir_check {
                 Err(e) => {
                     // MUST NOT connect to a socket inside an unsafe runtime directory.
-                    rem_ctx.socket_dir = Some(parent_dir.clone());
-                    remediations.register_fix_id(FIX_DAEMON_SOCKET_DIR, rem_ctx);
+                    socket_dir_for_rem = Some(parent_dir.clone());
                     checks.push(skip_check(
                         "daemon.process",
                         "Daemon process",
@@ -1197,7 +1190,6 @@ async fn inspect_daemon_section(
 
                             let proc_check = if version_mismatch || hash_mismatch {
                                 if info.active_builds > 0 || info.active_conns > 0 {
-                                    remediations.register_fix_id(FIX_DAEMON_RESTART_FORCE, rem_ctx);
                                     DoctorCheckV2 {
                                         id: "daemon.process".to_string(),
                                         label: "Daemon process".to_string(),
@@ -1216,7 +1208,6 @@ async fn inspect_daemon_section(
                                         fix_id: Some(FIX_DAEMON_RESTART_FORCE.to_string()),
                                     }
                                 } else {
-                                    remediations.register_fix_id(FIX_DAEMON_RESTART, rem_ctx);
                                     DoctorCheckV2 {
                                         id: "daemon.process".to_string(),
                                         label: "Daemon process".to_string(),
@@ -1309,7 +1300,6 @@ async fn inspect_daemon_section(
                             });
                         }
                         Err(DaemonGetInfoError::ProtocolMismatch(detail)) => {
-                            remediations.register_fix_id(FIX_DAEMON_RESTART_FORCE, rem_ctx);
                             checks.push(DoctorCheckV2 {
                                 id: "daemon.process".to_string(),
                                 label: "Daemon process".to_string(),
@@ -1398,18 +1388,19 @@ async fn inspect_daemon_section(
     };
     checks.push(cache_check);
 
-    DoctorSection::new("daemon", "Local Daemon", None, checks, None)
+    (
+        DoctorSection::new("daemon", "Local Daemon", None, checks, None),
+        socket_dir_for_rem,
+    )
 }
 
 async fn inspect_cluster_section(
     loaded_cfg: Option<&Config>,
     token_failed: bool,
-    local_tc: Option<&crate::worker::toolchain::DiscoveredToolchain>,
-    remediations: &mut RemediationCollector,
-    rem_ctx: &RemediationContext,
-) -> DoctorSection {
+    local_tc: Option<&workspace::LocalToolchainSummary>,
+) -> (DoctorSection, Option<ClusterStatus>) {
     let include_macos_cluster = cfg!(target_os = "macos")
-        || local_tc.is_some_and(|t| t.info.host_triple == "aarch64-apple-darwin");
+        || local_tc.is_some_and(|t| t.host_triple == "aarch64-apple-darwin");
     let mut checks = Vec::new();
 
     if loaded_cfg.is_none() || token_failed {
@@ -1423,7 +1414,10 @@ async fn inspect_cluster_section(
         );
         collapsed.count += 1;
         collapsed.labels.insert(0, "Endpoint".to_string());
-        return DoctorSection::new("cluster", "Cluster", None, checks, Some(collapsed));
+        return (
+            DoctorSection::new("cluster", "Cluster", None, checks, Some(collapsed)),
+            None,
+        );
     }
 
     let cfg = loaded_cfg.expect("checked Some above");
@@ -1437,7 +1431,6 @@ async fn inspect_cluster_section(
     let ch = match connect_coordinator_channel(&cfg.client).await {
         Ok(ch) => ch,
         Err(e) => {
-            remediations.register_fix_id(FIX_CHECK_COORDINATOR, rem_ctx);
             checks.push(DoctorCheckV2 {
                 id: "cluster.endpoint".to_string(),
                 label: "Endpoint".to_string(),
@@ -1453,7 +1446,10 @@ async fn inspect_cluster_section(
                 include_macos_cluster,
                 "coordinator unreachable",
             );
-            return DoctorSection::new("cluster", "Cluster", None, checks, Some(collapsed));
+            return (
+                DoctorSection::new("cluster", "Cluster", None, checks, Some(collapsed)),
+                None,
+            );
         }
     };
 
@@ -1469,7 +1465,6 @@ async fn inspect_cluster_section(
 
     let resp = match whoami_res {
         Err(_) => {
-            remediations.register_fix_id(FIX_CHECK_COORDINATOR, rem_ctx);
             checks.push(DoctorCheckV2 {
                 id: "cluster.endpoint".to_string(),
                 label: "Endpoint".to_string(),
@@ -1485,7 +1480,10 @@ async fn inspect_cluster_section(
                 include_macos_cluster,
                 "coordinator unreachable",
             );
-            return DoctorSection::new("cluster", "Cluster", None, checks, Some(collapsed));
+            return (
+                DoctorSection::new("cluster", "Cluster", None, checks, Some(collapsed)),
+                None,
+            );
         }
         Ok(Err(status))
             if matches!(
@@ -1502,7 +1500,6 @@ async fn inspect_cluster_section(
                 detail: None,
                 fix_id: None,
             });
-            remediations.register_fix_id(FIX_REAUTH_LOGIN, rem_ctx);
             checks.push(DoctorCheckV2 {
                 id: "cluster.account".to_string(),
                 label: "Account".to_string(),
@@ -1518,10 +1515,12 @@ async fn inspect_cluster_section(
                 include_macos_cluster,
                 "authentication failed",
             );
-            return DoctorSection::new("cluster", "Cluster", None, checks, Some(collapsed));
+            return (
+                DoctorSection::new("cluster", "Cluster", None, checks, Some(collapsed)),
+                None,
+            );
         }
         Ok(Err(status)) => {
-            remediations.register_fix_id(FIX_CHECK_COORDINATOR, rem_ctx);
             checks.push(DoctorCheckV2 {
                 id: "cluster.endpoint".to_string(),
                 label: "Endpoint".to_string(),
@@ -1537,7 +1536,10 @@ async fn inspect_cluster_section(
                 include_macos_cluster,
                 "coordinator unreachable",
             );
-            return DoctorSection::new("cluster", "Cluster", None, checks, Some(collapsed));
+            return (
+                DoctorSection::new("cluster", "Cluster", None, checks, Some(collapsed)),
+                None,
+            );
         }
         Ok(Ok(r)) => r.into_inner(),
     };
@@ -1545,20 +1547,17 @@ async fn inspect_cluster_section(
     // cluster.endpoint (WhoAmI succeeded)
     let cli_ver = env!("CARGO_PKG_VERSION");
     let endpoint_check = match resp.coordinator_version.as_deref() {
-        Some(cv) if is_cli_older_than(cli_ver, cv) => {
-            remediations.register_fix_id(FIX_INSTALL_OR_REINSTALL, rem_ctx);
-            DoctorCheckV2 {
-                id: "cluster.endpoint".to_string(),
-                label: "Endpoint".to_string(),
-                status: CheckStatus::Warn,
-                primary: coord_url,
-                meta: Some(format!(
-                    "{proto_scheme} · {rtt_ms:.1}ms RTT · coordinator v{cv} > CLI v{cli_ver}"
-                )),
-                detail: None,
-                fix_id: Some(FIX_INSTALL_OR_REINSTALL.to_string()),
-            }
-        }
+        Some(cv) if is_cli_older_than(cli_ver, cv) => DoctorCheckV2 {
+            id: "cluster.endpoint".to_string(),
+            label: "Endpoint".to_string(),
+            status: CheckStatus::Warn,
+            primary: coord_url,
+            meta: Some(format!(
+                "{proto_scheme} · {rtt_ms:.1}ms RTT · coordinator v{cv} > CLI v{cli_ver}"
+            )),
+            detail: None,
+            fix_id: Some(FIX_INSTALL_OR_REINSTALL.to_string()),
+        },
         Some(cv) => DoctorCheckV2 {
             id: "cluster.endpoint".to_string(),
             label: "Endpoint".to_string(),
@@ -1603,7 +1602,10 @@ async fn inspect_cluster_section(
                 include_macos_cluster,
                 "invalid account role",
             );
-            return DoctorSection::new("cluster", "Cluster", None, checks, Some(collapsed));
+            return (
+                DoctorSection::new("cluster", "Cluster", None, checks, Some(collapsed)),
+                None,
+            );
         }
         Ok(r) => r,
     };
@@ -1615,7 +1617,6 @@ async fn inspect_cluster_section(
     };
 
     if resp.suspended {
-        remediations.register_fix_id(FIX_UPGRADE_ACCOUNT, rem_ctx);
         checks.push(DoctorCheckV2 {
             id: "cluster.account".to_string(),
             label: "Account".to_string(),
@@ -1631,11 +1632,13 @@ async fn inspect_cluster_section(
             include_macos_cluster,
             "account suspended",
         );
-        return DoctorSection::new("cluster", "Cluster", None, checks, Some(collapsed));
+        return (
+            DoctorSection::new("cluster", "Cluster", None, checks, Some(collapsed)),
+            None,
+        );
     }
 
     if resp.trial_limit_reached {
-        remediations.register_fix_id(FIX_UPGRADE_ACCOUNT, rem_ctx);
         checks.push(DoctorCheckV2 {
             id: "cluster.account".to_string(),
             label: "Account".to_string(),
@@ -1651,7 +1654,10 @@ async fn inspect_cluster_section(
             include_macos_cluster,
             "free trial limit reached",
         );
-        return DoctorSection::new("cluster", "Cluster", None, checks, Some(collapsed));
+        return (
+            DoctorSection::new("cluster", "Cluster", None, checks, Some(collapsed)),
+            None,
+        );
     }
 
     let now_unix_secs = std::time::SystemTime::now()
@@ -1732,7 +1738,7 @@ async fn inspect_cluster_section(
                     ExecutionServiceClient::new(ch.clone())
                         .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
                         .get_cluster_status(GetClusterStatusRequest {
-                            host_triple: local_tc.map(|t| t.info.host_triple.clone()),
+                            host_triple: local_tc.map(|t| t.host_triple.clone()),
                         }),
                 )
                 .await,
@@ -1806,18 +1812,18 @@ async fn inspect_cluster_section(
             if let Some(tc) = local_tc {
                 let matching_cores = crate::client::cargo_cmd::matching_cluster_cores(
                     &status,
-                    &tc.info.host_triple,
+                    &tc.host_triple,
                 );
                 let exact_commit_match = status.workers.iter().any(|w| {
                     w.toolchains.iter().any(|wt| {
-                        wt.commit_hash == tc.info.commit_hash
+                        wt.commit_hash == tc.commit_hash
                             && wt
                                 .target_triples
                                 .iter()
-                                .any(|t| t == &tc.info.host_triple)
+                                .any(|t| t == &tc.host_triple)
                     })
                 });
-                meta_parts.push(tc.info.host_triple.clone());
+                meta_parts.push(tc.host_triple.clone());
                 if !status.isolation_mode.is_empty() {
                     meta_parts.push(format!("isolation={}", status.isolation_mode));
                 }
@@ -1835,10 +1841,9 @@ async fn inspect_cluster_section(
                     });
                 } else if !exact_commit_match && !status.supports_auto_install {
                     let short_commit = tc
-                        .info
                         .commit_hash
                         .get(..8)
-                        .unwrap_or(&tc.info.commit_hash);
+                        .unwrap_or(&tc.commit_hash);
                     meta_parts.push(format!("no exact rustc commit {short_commit}"));
                     checks.push(DoctorCheckV2 {
                         id: "cluster.fleet".to_string(),
@@ -1851,7 +1856,7 @@ async fn inspect_cluster_section(
                     });
                 } else {
                     if exact_commit_match {
-                        meta_parts.push(format!("rustc {} matched", tc.info.rustc_release));
+                        meta_parts.push(format!("rustc {} matched", tc.rustc_release));
                     } else {
                         meta_parts.push("auto-install available".to_string());
                     }
@@ -2056,8 +2061,8 @@ async fn inspect_cluster_section(
     // cluster.clippy
     match fetched_cluster_status {
         Some(ref status) => {
-            let local_target = local_tc.map(|t| t.info.host_triple.as_str());
-            let local_commit = local_tc.map(|t| t.info.commit_hash.as_str());
+            let local_target = local_tc.map(|t| t.host_triple.as_str());
+            let local_commit = local_tc.map(|t| t.commit_hash.as_str());
             checks.push(evaluate_cluster_clippy_readiness(
                 status,
                 local_target,
@@ -2077,7 +2082,7 @@ async fn inspect_cluster_section(
     if include_macos_cluster {
         match fetched_cluster_status {
             Some(ref status) => {
-                let local_commit = local_tc.map(|t| t.info.commit_hash.as_str());
+                let local_commit = local_tc.map(|t| t.commit_hash.as_str());
                 checks.push(evaluate_macos_cluster_readiness(status, local_commit));
             }
             None => {
@@ -2090,7 +2095,10 @@ async fn inspect_cluster_section(
         }
     }
 
-    DoctorSection::new("cluster", "Cluster", None, checks, None)
+    (
+        DoctorSection::new("cluster", "Cluster", None, checks, None),
+        fetched_cluster_status,
+    )
 }
 
 async fn collect_doctor_report_with_env(
@@ -2325,14 +2333,10 @@ async fn collect_doctor_report_with_env(
         skip_check("setup.token", "Auth token", "config failed to load")
     };
 
-    // 2. Concurrent local toolchain, linker, and macOS probes
-    let tc_fut = tokio::task::spawn_blocking(|| {
-        let rustc_bin = std::env::var_os("RUSTC")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("rustc"));
-        (probe_rustc_binary(&rustc_bin), detect_glibc_version())
-    });
+    // 2. Concurrent local toolchain, glibc, linker, and macOS probes
+    let probe_dir = opts.dir.as_deref().filter(|d| d.is_dir());
+    let tc_probe_fut = workspace::probe_rustc_vv_bounded(probe_dir);
+    let glibc_fut = tokio::task::spawn_blocking(detect_glibc_version);
 
     let linker_fut = async {
         if cfg!(target_os = "macos") {
@@ -2355,75 +2359,76 @@ async fn collect_doctor_report_with_env(
         }
     };
 
-    let (tc_probe_res, linker_ok, macos_checks) =
-        tokio::join!(tc_fut, linker_fut, macos_probes_fut);
+    let (tc_probe, glibc_res, linker_ok, macos_checks) =
+        tokio::join!(tc_probe_fut, glibc_fut, linker_fut, macos_probes_fut);
 
-    let (local_tc, toolchain_check, glibc_str_opt) = match tc_probe_res {
-        Ok((Ok(Some(tc)), glibc)) => {
-            let commit_prefix = tc
-                .info
-                .commit_hash
-                .get(..8)
-                .unwrap_or(&tc.info.commit_hash);
-            let glibc_str = if cfg!(target_os = "linux") {
-                glibc.map(|g| format!("{}.{}", g.major, g.minor))
-            } else {
-                None
-            };
-            let mut meta_parts = vec![commit_prefix.to_string(), tc.info.host_triple.clone()];
-            if let Some(ref g) = glibc_str {
-                meta_parts.push(format!("glibc {g}"));
-            }
-            let check = DoctorCheckV2 {
-                id: "setup.toolchain".to_string(),
-                label: "Toolchain".to_string(),
-                status: CheckStatus::Pass,
-                primary: format!("rustc {}", tc.info.rustc_release),
-                meta: Some(meta_parts.join(" · ")),
-                detail: None,
-                fix_id: None,
-            };
-            (Some(tc), check, glibc_str)
+    let glibc_str_opt = if cfg!(target_os = "linux") {
+        glibc_res
+            .ok()
+            .flatten()
+            .map(|g| format!("{}.{}", g.major, g.minor))
+    } else {
+        None
+    };
+
+    let (local_tc, toolchain_check) = if let (
+        Some(release),
+        Some(commit_hash),
+        Some(host_triple),
+    ) = (
+        tc_probe.rustc_release.clone(),
+        tc_probe.commit_hash.clone(),
+        tc_probe.host_triple.clone(),
+    ) {
+        let commit_prefix = commit_hash.get(..8).unwrap_or(&commit_hash);
+        let mut meta_parts = vec![commit_prefix.to_string(), host_triple.clone()];
+        if let Some(ref g) = glibc_str_opt {
+            meta_parts.push(format!("glibc {g}"));
         }
-        Ok((Ok(None), _)) => (
+        let check = DoctorCheckV2 {
+            id: "setup.toolchain".to_string(),
+            label: "Toolchain".to_string(),
+            status: CheckStatus::Pass,
+            primary: format!("rustc {release}"),
+            meta: Some(meta_parts.join(" · ")),
+            detail: None,
+            fix_id: None,
+        };
+        let summary = workspace::LocalToolchainSummary {
+            rustc_release: release,
+            commit_hash,
+            host_triple,
+        };
+        (Some(summary), check)
+    } else if tc_probe.timed_out {
+        (
+            None,
+            DoctorCheckV2 {
+                id: "setup.toolchain".to_string(),
+                label: "Toolchain".to_string(),
+                status: CheckStatus::Warn,
+                primary: "rustc -vV probe timed out".to_string(),
+                meta: tc_probe
+                    .toolchain_channel
+                    .as_ref()
+                    .map(|ch| format!("rust-toolchain {ch} may not be installed")),
+                detail: tc_probe.error.clone(),
+                fix_id: None,
+            },
+        )
+    } else {
+        (
             None,
             DoctorCheckV2 {
                 id: "setup.toolchain".to_string(),
                 label: "Toolchain".to_string(),
                 status: CheckStatus::Fail,
                 primary: "failed to probe local rustc".to_string(),
-                meta: None,
-                detail: None,
+                meta: tc_probe.error.clone(),
+                detail: tc_probe.error.clone(),
                 fix_id: None,
             },
-            None,
-        ),
-        Ok((Err(e), _)) => (
-            None,
-            DoctorCheckV2 {
-                id: "setup.toolchain".to_string(),
-                label: "Toolchain".to_string(),
-                status: CheckStatus::Fail,
-                primary: "failed to probe local rustc".to_string(),
-                meta: Some(concise_error_message(&e)),
-                detail: Some(format!("{e:#}")),
-                fix_id: None,
-            },
-            None,
-        ),
-        Err(e) => (
-            None,
-            DoctorCheckV2 {
-                id: "setup.toolchain".to_string(),
-                label: "Toolchain".to_string(),
-                status: CheckStatus::Fail,
-                primary: "failed to probe local rustc".to_string(),
-                meta: Some(e.to_string()),
-                detail: None,
-                fix_id: None,
-            },
-            None,
-        ),
+        )
     };
 
     let linker_check = if linker_ok {
@@ -2466,21 +2471,41 @@ async fn collect_doctor_report_with_env(
     }
     let setup_section = DoctorSection::new("setup", "Setup", None, setup_checks, None);
 
-    // 3. Daemon and Cluster sections
-    let daemon_section = inspect_daemon_section(loaded_cfg.as_ref(), &mut remediations, &mut rem_ctx).await;
-    let cluster_section = inspect_cluster_section(
-        loaded_cfg.as_ref(),
-        token_failed,
-        local_tc.as_ref(),
+    // 3. Daemon, Cluster, and Workspace sections (concurrent)
+    let ws_dir = opts.dir.clone().unwrap_or_else(|| cwd.clone());
+    let effective_probe_dir = probe_dir.unwrap_or(&cwd);
+    let ((daemon_section, daemon_socket_dir), (cluster_section, fetched_cluster_status), ws_local) =
+        tokio::join!(
+            inspect_daemon_section(loaded_cfg.as_ref()),
+            inspect_cluster_section(loaded_cfg.as_ref(), token_failed, local_tc.as_ref()),
+            workspace::collect_workspace_local_inspection(
+                ws_dir,
+                opts.dir_is_explicit,
+                agent_env.cargo_shim_active,
+                Some((effective_probe_dir, &tc_probe)),
+            ),
+        );
+
+    if let Some(dir) = daemon_socket_dir {
+        rem_ctx.socket_dir = Some(dir);
+    }
+    for check in &daemon_section.checks {
+        remediations.register_check(check, &rem_ctx);
+    }
+    for check in &cluster_section.checks {
+        remediations.register_check(check, &rem_ctx);
+    }
+    let workspace_section = workspace::finalize_workspace_section(
+        ws_local,
+        fetched_cluster_status.as_ref(),
         &mut remediations,
-        &rem_ctx,
-    )
-    .await;
+        &mut rem_ctx,
+    );
 
     let host = HostInfo {
-        rustc_release: local_tc.as_ref().map(|t| t.info.rustc_release.clone()),
-        commit_hash: local_tc.as_ref().map(|t| t.info.commit_hash.clone()),
-        host_triple: local_tc.as_ref().map(|t| t.info.host_triple.clone()),
+        rustc_release: local_tc.as_ref().map(|t| t.rustc_release.clone()),
+        commit_hash: local_tc.as_ref().map(|t| t.commit_hash.clone()),
+        host_triple: local_tc.as_ref().map(|t| t.host_triple.clone()),
         os: std::env::consts::OS.to_string(),
         glibc_version: glibc_str_opt,
     };
@@ -2493,7 +2518,12 @@ async fn collect_doctor_report_with_env(
         cli_version: env!("CARGO_PKG_VERSION").to_string(),
         host,
         summary: CheckCounts::default(),
-        sections: vec![cluster_section, daemon_section, setup_section],
+        sections: vec![
+            cluster_section,
+            workspace_section,
+            daemon_section,
+            setup_section,
+        ],
         remediations: remediations.into_sorted(),
         fixes_applied: Vec::new(),
     };
@@ -2586,6 +2616,8 @@ mod tests {
             tls_ca_cert_override: None,
             auth_token_file_override: None,
             json: true,
+            dir: None,
+            dir_is_explicit: false,
         };
 
         let env_ci = move |k: &str| match k {

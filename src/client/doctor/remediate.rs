@@ -17,12 +17,14 @@ pub const FIX_CARGO_SHIM_REPAIR: &str = "cargo_shim_repair";
 pub const FIX_INSTALL_OR_REINSTALL: &str = "install_or_reinstall";
 pub const FIX_UNSET_RUSTC_WRAPPER: &str = "unset_rustc_wrapper";
 pub const FIX_UNSET_DISABLE: &str = "unset_disable";
+pub const FIX_WORKSPACE_CARGO_CONFIG: &str = "fix_workspace_cargo_config";
 
 #[derive(Debug, Clone, Default)]
 pub struct RemediationContext {
     pub config_path: Option<PathBuf>,
     pub token_path: Option<PathBuf>,
     pub socket_dir: Option<PathBuf>,
+    pub workspace_cargo_config_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -186,6 +188,22 @@ pub fn build_remediation(fix_id: &str, ctx: &RemediationContext) -> Option<Remed
             command: "unset SHARDC_DISABLE".to_string(),
             description: "Re-enable remote compilation".to_string(),
         },
+        FIX_WORKSPACE_CARGO_CONFIG => {
+            let cfg_str = ctx
+                .workspace_cargo_config_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| ".cargo/config.toml".to_string());
+            Remediation {
+                id: FIX_WORKSPACE_CARGO_CONFIG.to_string(),
+                priority: 38,
+                auto_fixable: false,
+                command: format!("$EDITOR {cfg_str}"),
+                description:
+                    "Remove conflicting or redundant rustc-wrapper in workspace .cargo/config.toml"
+                        .to_string(),
+            }
+        }
         _ => return None,
     };
     Some(rem)
@@ -201,6 +219,7 @@ mod tests {
             config_path: Some(PathBuf::from("/tmp/cfg/config.toml")),
             token_path: Some(PathBuf::from("/tmp/cfg/token")),
             socket_dir: Some(PathBuf::from("/tmp/shardc-1000")),
+            workspace_cargo_config_path: None,
         };
         let mut collector = RemediationCollector::new();
         collector.register_fix_id(FIX_UNSET_DISABLE, &ctx);
@@ -243,6 +262,7 @@ mod tests {
             FIX_CARGO_SHIM_REPAIR,
             FIX_UNSET_RUSTC_WRAPPER,
             FIX_UNSET_DISABLE,
+            FIX_WORKSPACE_CARGO_CONFIG,
         ];
         let mut non_install_collector = RemediationCollector::new();
         for id in non_install_ids {

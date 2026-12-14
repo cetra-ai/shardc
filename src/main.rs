@@ -265,16 +265,22 @@ fn run() -> anyhow::Result<i32> {
                         coordinator,
                         tls_ca_cert,
                         auth_token_file,
+                        dir,
                         json,
-                    } => rt.block_on(run_doctor(
-                        cli.config.as_deref(),
-                        DoctorOptions {
-                            coordinator_override: coordinator,
-                            tls_ca_cert_override: tls_ca_cert.or(cli.tls_ca_cert),
-                            auth_token_file_override: auth_token_file.or(cli.auth_token_file),
-                            json,
-                        },
-                    )),
+                    } => {
+                        let dir_is_explicit = dir.is_some();
+                        rt.block_on(run_doctor(
+                            cli.config.as_deref(),
+                            DoctorOptions {
+                                coordinator_override: coordinator,
+                                tls_ca_cert_override: tls_ca_cert.or(cli.tls_ca_cert),
+                                auth_token_file_override: auth_token_file.or(cli.auth_token_file),
+                                json,
+                                dir,
+                                dir_is_explicit,
+                            },
+                        ))
+                    }
                     Command::Enable {
                         shim_dir,
                         no_symlink,
