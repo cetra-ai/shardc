@@ -3290,7 +3290,9 @@ fn resolve_real_rustdoc_with_env(
         } else {
             PathBuf::from(raw_val)
         };
-        if !is_rustdoc_wrapper_path(&candidate, &wrapper_symlink, self_exe) {
+        if !is_rustdoc_wrapper_path(&candidate, &wrapper_symlink, self_exe)
+            && !crate::client::cargo_cmd::is_competing_wrapper_path(&candidate)
+        {
             return candidate;
         }
     }
@@ -3307,6 +3309,7 @@ fn resolve_real_rustdoc_with_env(
             let candidate = lexical_normalize(&base.join("rustdoc"));
             if is_executable_file(&candidate)
                 && !is_rustdoc_wrapper_path(&candidate, &wrapper_symlink, self_exe)
+                && !crate::client::cargo_cmd::is_competing_wrapper_path(&candidate)
             {
                 return candidate;
             }
@@ -4164,6 +4167,76 @@ mod tests {
         let resolved_from_path =
             resolve_real_rustdoc_with_env(&config, dir.path(), None, Some(&path_env), &self_exe);
         assert_eq!(resolved_from_path, real_rustdoc);
+    }
+
+    #[test]
+    fn resolve_real_rustdoc_skips_kache_rustdoc_shim() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            data_dir: Some(dir.path().join("data")),
+            ..Default::default()
+        };
+        let self_exe = dir.path().join("shardc");
+        fs::write(&self_exe, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&self_exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let kache_shims = dir.path().join("home/.local/lib/kache/shims");
+        let kache_host_shims = dir.path().join("home/.local/lib/kache/shims-host");
+        let kache_bin_dir = dir.path().join("kache_bin");
+        let sym_dir = dir.path().join("sym");
+        let real_dir = dir.path().join("real-toolchain/bin");
+        for d in [&kache_shims, &kache_host_shims, &kache_bin_dir, &sym_dir, &real_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        let kache_bin = kache_bin_dir.join("kache");
+        fs::write(&kache_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&kache_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let kache_rustdoc = kache_shims.join("rustdoc");
+        for shim in [&kache_rustdoc, &kache_host_shims.join("rustdoc")] {
+            fs::write(shim, b"#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(shim, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let sym_rustdoc = sym_dir.join("rustdoc");
+        symlink(&kache_bin, &sym_rustdoc).unwrap();
+
+        let real_rustdoc = real_dir.join("rustdoc");
+        fs::write(&real_rustdoc, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&real_rustdoc, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let path_env =
+            std::env::join_paths([&kache_shims, &kache_host_shims, &sym_dir, &real_dir]).unwrap();
+
+        // 1. SHARDC_REAL_RUSTDOC pointing to kache shim is skipped; PATH skips kache shims too.
+        assert_eq!(
+            resolve_real_rustdoc_with_env(
+                &config,
+                dir.path(),
+                Some(kache_rustdoc.as_os_str()),
+                Some(&path_env),
+                &self_exe,
+            ),
+            real_rustdoc
+        );
+
+        // 2. SHARDC_REAL_RUSTDOC symlinked to kache binary is skipped.
+        assert_eq!(
+            resolve_real_rustdoc_with_env(
+                &config,
+                dir.path(),
+                Some(sym_rustdoc.as_os_str()),
+                Some(&path_env),
+                &self_exe,
+            ),
+            real_rustdoc
+        );
+
+        // 3. No SHARDC_REAL_RUSTDOC -> PATH skips kache shims and resolves real rustdoc.
+        assert_eq!(
+            resolve_real_rustdoc_with_env(&config, dir.path(), None, Some(&path_env), &self_exe),
+            real_rustdoc
+        );
     }
 
     #[tokio::test]
