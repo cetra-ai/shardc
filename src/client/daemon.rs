@@ -2221,9 +2221,7 @@ fn compute_peak_cores_for_spans(
     for span in spans {
         if matches!(
             CrateOutcomeProto::try_from(span.outcome),
-            Ok(CrateOutcomeProto::CrateOutcomeRemoteHit
-                | CrateOutcomeProto::CrateOutcomeRemoteMiss
-                | CrateOutcomeProto::CrateOutcomeSharded)
+            Ok(CrateOutcomeProto::CrateOutcomeRemoteMiss | CrateOutcomeProto::CrateOutcomeSharded)
         ) {
             let start = span
                 .start_unix_ms
@@ -28432,8 +28430,9 @@ esac
             extern_artifact_keys: Vec::new(),
         };
 
-        // [0..100] and [100..200] back-to-back => peak 1 at t=100 (-1 before +1).
-        // [50..150] and [50..250] overlap => peak 3 during [100..150).
+        // [0..100] RemoteHit must NOT count toward remote peak_cores (CAS lookup, not worker CPU).
+        // [100..200] RemoteMiss, [50..150] Sharded, and [50..250] RemoteMiss overlap => peak 3 during [100..150).
+        // An extra RemoteHit during [100..150] must NOT bump peak_cores to 4.
         // LocalFallback [0..300] must NOT count toward remote peak_cores.
         agg.record_crate_span(
             Some("bld-1".to_string()),
@@ -28535,6 +28534,71 @@ esac
         assert!(req.spans.iter().all(|s| s.start_ms <= 300));
         assert_eq!(req.spans[0].estimated_local_ms, 2_000);
         assert_eq!(req.spans[4].estimated_local_ms, 500);
+
+        // Cache-hit-only spans must yield peak_cores == 0, and overlapping RemoteHit must not inflate compile peak.
+        let hit_only = vec![
+            make_span(
+                "cached_a",
+                CrateKindProto::CrateKindLib,
+                CrateOutcomeProto::CrateOutcomeRemoteHit,
+                1_000,
+                100,
+                1_000,
+                2.0,
+                1024,
+                String::new(),
+            ),
+            make_span(
+                "cached_b",
+                CrateKindProto::CrateKindLib,
+                CrateOutcomeProto::CrateOutcomeRemoteHit,
+                1_000,
+                100,
+                1_000,
+                2.0,
+                1024,
+                String::new(),
+            ),
+        ];
+        assert_eq!(compute_peak_cores_for_spans(&hit_only, 1_000, 200), 0);
+
+        let mixed = vec![
+            make_span(
+                "hit_overlap",
+                CrateKindProto::CrateKindLib,
+                CrateOutcomeProto::CrateOutcomeRemoteHit,
+                1_000,
+                200,
+                1_000,
+                2.0,
+                1024,
+                String::new(),
+            ),
+            make_span(
+                "compile_a",
+                CrateKindProto::CrateKindLib,
+                CrateOutcomeProto::CrateOutcomeRemoteMiss,
+                1_000,
+                100,
+                1_000,
+                2.0,
+                0,
+                String::new(),
+            ),
+            make_span(
+                "compile_b",
+                CrateKindProto::CrateKindLib,
+                CrateOutcomeProto::CrateOutcomeRemoteMiss,
+                1_100,
+                100,
+                1_000,
+                2.0,
+                0,
+                String::new(),
+            ),
+        ];
+        // Back-to-back [0..100] and [100..200] => peak 1 (-1 before +1); RemoteHit [0..200] excluded.
+        assert_eq!(compute_peak_cores_for_spans(&mixed, 1_000, 200), 1);
 
         // 2. Span cap (MAX_BUILD_SPANS) and 64 KiB cumulative stderr_snippet budget.
         agg.start_build(
