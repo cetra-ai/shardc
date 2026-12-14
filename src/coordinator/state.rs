@@ -964,6 +964,8 @@ struct RegistryInner {
     tenant_active_since: HashMap<String, Instant>,
     tenant_queued_waiters: HashMap<String, usize>,
     auto_install_history: HashMap<AutoInstallHistoryKey, Instant>,
+    in_flight_auto_installs: HashMap<AutoInstallHistoryKey, Instant>,
+    auto_install_notify: Arc<tokio::sync::Notify>,
     tenant_auto_install_quota: TenantAutoInstallQuotaMap,
     wait_queue: BTreeMap<u64, QueuedWaiter>,
     next_waiter_seq: u64,
@@ -2042,6 +2044,9 @@ impl CoordinatorState {
             inner
                 .auto_install_history
                 .retain(|(wid, _, _, _, _), _| wid != &reg.worker_id);
+            inner
+                .in_flight_auto_installs
+                .retain(|(wid, _, _, _, _), _| wid != &reg.worker_id);
             let connected_at_unix_secs = current_unix_secs();
             let worker_id_for_event = reg.worker_id.clone();
             let new_entry = WorkerSessionEntry {
@@ -2104,6 +2109,7 @@ impl CoordinatorState {
                 self.credit_active_compile_ms(&ns, ms);
             }
             wake_eligible_waiters_locked(&mut inner);
+            inner.auto_install_notify.notify_waiters();
             (
                 senders,
                 bitcode_orphans,
@@ -2356,6 +2362,9 @@ impl CoordinatorState {
             inner
                 .auto_install_history
                 .retain(|(wid, _, _, _, _), _| wid != worker_id);
+            inner
+                .in_flight_auto_installs
+                .retain(|(wid, _, _, _, _), _| wid != worker_id);
             let mut senders = Vec::new();
             let mut bitcode_orphans = Vec::new();
             let mut credits = Vec::new();
@@ -2372,6 +2381,7 @@ impl CoordinatorState {
                 self.credit_active_compile_ms(&ns, ms);
             }
             wake_eligible_waiters_locked(&mut inner);
+            inner.auto_install_notify.notify_waiters();
             (
                 senders,
                 bitcode_orphans,
@@ -2488,13 +2498,122 @@ impl CoordinatorState {
         toolchains: Vec<ToolchainInfo>,
     ) {
         let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
-        if let Some(worker) = inner.workers.get_mut(worker_id)
+        let updated = if let Some(worker) = inner.workers.get_mut(worker_id)
             && worker.session_id == session_id
         {
             worker.toolchains = toolchains;
             worker.last_heartbeat = Instant::now();
+            true
+        } else {
+            false
+        };
+        if updated {
+            let worker_tcs = inner
+                .workers
+                .get(worker_id)
+                .map(|w| w.toolchains.clone())
+                .unwrap_or_default();
+            inner
+                .in_flight_auto_installs
+                .retain(|(wid, commit, target, req_clif, req_clippy), _| {
+                    if wid != worker_id {
+                        return true;
+                    }
+                    !worker_tcs.iter().any(|tc| {
+                        tc.commit_hash == *commit
+                            && tc.target_triples.iter().any(|t| t == target)
+                            && (!*req_clif || tc.cranelift_supported)
+                            && (!*req_clippy || tc.clippy_supported)
+                    })
+                });
             wake_eligible_waiters_locked(&mut inner);
+            inner.auto_install_notify.notify_waiters();
         }
+    }
+
+    pub fn auto_install_notify(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(
+            &self
+                .inner
+                .lock()
+                .expect("coordinator state mutex poisoned")
+                .auto_install_notify,
+        )
+    }
+
+    pub fn fail_auto_install(
+        &self,
+        worker_id: &str,
+        session_id: u64,
+        failed: &crate::proto::InstallToolchainFailed,
+    ) {
+        let matched_session = {
+            let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+            let is_owner = inner
+                .workers
+                .get(worker_id)
+                .is_some_and(|w| w.session_id == session_id);
+            if !is_owner {
+                return;
+            }
+            let key = (
+                worker_id.to_string(),
+                failed.commit_hash.clone(),
+                failed.target_triple.clone(),
+                failed.require_cranelift,
+                failed.require_clippy,
+            );
+            inner.in_flight_auto_installs.remove(&key);
+            inner.auto_install_notify.notify_waiters();
+            true
+        };
+        if matched_session {
+            self.admin_events.record(
+                AdminEventSeverity::Warn,
+                AdminEventCategory::System,
+                Some(worker_id.to_string()),
+                None,
+                None,
+                format!(
+                    "toolchain auto-install failed (commit={}, target={}): {}",
+                    failed.commit_hash, failed.target_triple, failed.reason
+                ),
+            );
+        }
+    }
+
+    pub fn has_matching_in_flight_auto_install(
+        &self,
+        req: &ExecuteRequest,
+        access: &DispatchAccess,
+    ) -> bool {
+        if !access.allow_auto_install
+            || req.rustc_commit_hash == "unknown"
+            || req.rustc_commit_hash.is_empty()
+        {
+            return false;
+        }
+        let now = Instant::now();
+        let wait_ttl = Duration::from_secs(self.config.auto_install_wait_secs.max(1));
+        let require_cranelift = request_requires_cranelift(req);
+        let require_clippy = request_requires_clippy(req);
+        let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        let RegistryInner {
+            workers,
+            in_flight_auto_installs,
+            ..
+        } = &mut *inner;
+        in_flight_auto_installs.retain(|_, ts| now.saturating_duration_since(*ts) < wait_ttl);
+        workers.values().any(|w| {
+            worker_eligible_for_auto_install(w, req, access)
+                && in_flight_auto_installs.contains_key(&(
+                    w.worker_id.clone(),
+                    req.rustc_commit_hash.clone(),
+                    req.target_triple.clone(),
+                    require_cranelift,
+                    require_clippy,
+                ))
+        })
     }
 
     pub fn expire_stale_workers(&self, now: Instant) -> Vec<String> {
@@ -2539,6 +2658,9 @@ impl CoordinatorState {
                     inner
                         .auto_install_history
                         .retain(|(wid, _, _, _, _), _| wid != worker_id);
+                    inner
+                        .in_flight_auto_installs
+                        .retain(|(wid, _, _, _, _), _| wid != worker_id);
                 }
             }
             let remaining_ready = inner.workers.values().filter(|w| !w.draining).count();
@@ -2547,6 +2669,7 @@ impl CoordinatorState {
             }
             if !expired_ids.is_empty() {
                 wake_eligible_waiters_locked(&mut inner);
+                inner.auto_install_notify.notify_waiters();
             }
             (
                 expired_ids,
@@ -2626,12 +2749,8 @@ impl CoordinatorState {
         let needs_glibc = request_needs_glibc(req);
         let requires_host_abi = request_requires_host_abi(req);
         let requires_tree_bundles = request_has_tree_bundles(req);
-        let requires_manifest_dir_mount = requested_manifest_dir_mount(req).is_some();
-        let requires_out_dir_mount = requested_out_dir_mount(req).is_some();
-        let requires_workspace_layout = canonical_ws_rel_dir(req).is_some();
         let require_cranelift = request_requires_cranelift(req);
         let require_clippy = request_requires_clippy(req);
-        let require_rustdoc = request_requires_rustdoc(req);
 
         let clamped_est_ms = req
             .estimated_duration_ms
@@ -2667,92 +2786,21 @@ impl CoordinatorState {
             let mut auto_install_targets = Vec::new();
             if access.allow_auto_install && exclude_worker_id.is_none() {
                 let now = Instant::now();
+                let wait_ttl = Duration::from_secs(self.config.auto_install_wait_secs.max(1));
                 let RegistryInner {
                     workers,
                     auto_install_history,
+                    in_flight_auto_installs,
                     tenant_auto_install_quota,
                     ..
                 } = &mut *inner;
                 auto_install_history
                     .retain(|_, ts| now.saturating_duration_since(*ts) < AUTO_INSTALL_COOLDOWN);
-                let effective_min_glibc = req.min_worker_glibc.as_ref().or(req.client_glibc.as_ref());
-                let requires_darwin_dsymutil =
-                    crate::action_key::request_requires_darwin_dsymutil(req);
+                in_flight_auto_installs
+                    .retain(|_, ts| now.saturating_duration_since(*ts) < wait_ttl);
                 let mut candidate_workers = Vec::new();
                 for w in workers.values() {
-                    if w.draining || !w.auto_install_toolchains || !worker_matches_access(w, access) {
-                        continue;
-                    }
-                    if requires_tree_bundles && !w.supports_tree_bundles {
-                        continue;
-                    }
-                    if requires_manifest_dir_mount && !w.supports_manifest_dir_mount {
-                        continue;
-                    }
-                    if requires_out_dir_mount && !w.supports_out_dir_mount {
-                        continue;
-                    }
-                    if requires_workspace_layout && !w.supports_workspace_layout {
-                        continue;
-                    }
-                    if requires_darwin_dsymutil && !w.supports_darwin_dsymutil {
-                        continue;
-                    }
-                    if needs_glibc && !glibc_at_least(w.glibc_version.as_ref(), effective_min_glibc)
-                    {
-                        continue;
-                    }
-                    match crate::proto::LinkMode::try_from(req.link_mode) {
-                        Ok(crate::proto::LinkMode::None) => {}
-                        Ok(crate::proto::LinkMode::WorkerNativeLibc) => {
-                            if !w.supports_native_linking
-                                || req.target_triple != req.host_triple
-                                || !glibc_at_most(
-                                    w.glibc_version.as_ref(),
-                                    req.max_worker_glibc.as_ref(),
-                                )
-                            {
-                                continue;
-                            }
-                            if !w.toolchains.is_empty()
-                                && !w
-                                    .toolchains
-                                    .iter()
-                                    .any(|tc| tc.host_triple == req.target_triple)
-                            {
-                                continue;
-                            }
-                        }
-                        Ok(crate::proto::LinkMode::ClientVirtualSysroot) => {
-                            if !w.supports_tree_bundles {
-                                continue;
-                            }
-                            let is_darwin =
-                                crate::worker::toolchain::is_darwin_target(&req.target_triple);
-                            if !w.toolchains.is_empty()
-                                && !w.toolchains.iter().any(|tc| {
-                                    if is_darwin {
-                                        tc.supports_darwin_lld_linking
-                                    } else {
-                                        tc.supports_sysroot_lld_linking
-                                    }
-                                })
-                            {
-                                continue;
-                            }
-                        }
-                        Err(_) => continue,
-                    }
-                    if requires_host_abi
-                        && !w.toolchains.is_empty()
-                        && !w.toolchains.iter().any(|tc| tc.host_triple == req.host_triple)
-                    {
-                        continue;
-                    }
-                    if require_rustdoc
-                        && !w.toolchains.is_empty()
-                        && !w.toolchains.iter().any(|tc| tc.rustdoc_supported)
-                    {
+                    if !worker_eligible_for_auto_install(w, req, access) {
                         continue;
                     }
                     let key = (
@@ -2803,8 +2851,9 @@ impl CoordinatorState {
                                 require_cranelift,
                                 require_clippy,
                             );
-                            if let Entry::Vacant(e) = auto_install_history.entry(key) {
+                            if let Entry::Vacant(e) = auto_install_history.entry(key.clone()) {
                                 e.insert(now);
+                                in_flight_auto_installs.insert(key, now);
                                 auto_install_targets.push(tx);
                             }
                         }
@@ -4630,6 +4679,10 @@ impl CoordinatorState {
             return false;
         }
         worker.draining = true;
+        inner
+            .in_flight_auto_installs
+            .retain(|(wid, _, _, _, _), _| wid != worker_id);
+        inner.auto_install_notify.notify_waiters();
         true
     }
 
@@ -6439,6 +6492,97 @@ fn worker_matches_access(w: &WorkerSessionEntry, access: &DispatchAccess) -> boo
             .allowed_pools
             .as_ref()
             .is_none_or(|pools| pools.iter().any(|p| p == &w.tenant_pool))
+}
+
+fn worker_eligible_for_auto_install(
+    w: &WorkerSessionEntry,
+    req: &ExecuteRequest,
+    access: &DispatchAccess,
+) -> bool {
+    if w.draining || !w.auto_install_toolchains || !worker_matches_access(w, access) {
+        return false;
+    }
+    let needs_glibc = request_needs_glibc(req);
+    let requires_host_abi = request_requires_host_abi(req);
+    let requires_tree_bundles = request_has_tree_bundles(req);
+    let requires_manifest_dir_mount = requested_manifest_dir_mount(req).is_some();
+    let requires_out_dir_mount = requested_out_dir_mount(req).is_some();
+    let requires_workspace_layout = canonical_ws_rel_dir(req).is_some();
+    let require_rustdoc = request_requires_rustdoc(req);
+    let effective_min_glibc = req.min_worker_glibc.as_ref().or(req.client_glibc.as_ref());
+    let requires_darwin_dsymutil = crate::action_key::request_requires_darwin_dsymutil(req);
+
+    if requires_tree_bundles && !w.supports_tree_bundles {
+        return false;
+    }
+    if requires_manifest_dir_mount && !w.supports_manifest_dir_mount {
+        return false;
+    }
+    if requires_out_dir_mount && !w.supports_out_dir_mount {
+        return false;
+    }
+    if requires_workspace_layout && !w.supports_workspace_layout {
+        return false;
+    }
+    if requires_darwin_dsymutil && !w.supports_darwin_dsymutil {
+        return false;
+    }
+    if needs_glibc && !glibc_at_least(w.glibc_version.as_ref(), effective_min_glibc) {
+        return false;
+    }
+    match crate::proto::LinkMode::try_from(req.link_mode) {
+        Ok(crate::proto::LinkMode::None) => {}
+        Ok(crate::proto::LinkMode::WorkerNativeLibc) => {
+            if !w.supports_native_linking
+                || req.target_triple != req.host_triple
+                || !glibc_at_most(w.glibc_version.as_ref(), req.max_worker_glibc.as_ref())
+            {
+                return false;
+            }
+            if !w.toolchains.is_empty()
+                && !w
+                    .toolchains
+                    .iter()
+                    .any(|tc| tc.host_triple == req.target_triple)
+            {
+                return false;
+            }
+        }
+        Ok(crate::proto::LinkMode::ClientVirtualSysroot) => {
+            if !w.supports_tree_bundles {
+                return false;
+            }
+            let is_darwin = crate::worker::toolchain::is_darwin_target(&req.target_triple);
+            if !w.toolchains.is_empty()
+                && !w.toolchains.iter().any(|tc| {
+                    if is_darwin {
+                        tc.supports_darwin_lld_linking
+                    } else {
+                        tc.supports_sysroot_lld_linking
+                    }
+                })
+            {
+                return false;
+            }
+        }
+        Err(_) => return false,
+    }
+    if requires_host_abi
+        && !w.toolchains.is_empty()
+        && !w
+            .toolchains
+            .iter()
+            .any(|tc| tc.host_triple == req.host_triple)
+    {
+        return false;
+    }
+    if require_rustdoc
+        && !w.toolchains.is_empty()
+        && !w.toolchains.iter().any(|tc| tc.rustdoc_supported)
+    {
+        return false;
+    }
+    true
 }
 
 fn waiter_matches_worker(waiter: &QueuedWaiter, worker: &WorkerSessionEntry) -> bool {

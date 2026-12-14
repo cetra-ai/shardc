@@ -218,6 +218,7 @@ pub struct CoordinatorConfig {
     pub heartbeat_interval_secs: u64,
     pub lease_ttl_secs: u64,
     pub queue_wait_ms: u64,
+    pub auto_install_wait_secs: u64,
     pub cgu_shard_min_duration_ms: u64,
     pub cgu_max_shards: u32,
     pub crates_io_fetch: bool,
@@ -282,6 +283,7 @@ impl Default for CoordinatorConfig {
             heartbeat_interval_secs: 3,
             lease_ttl_secs: 20,
             queue_wait_ms: 2000,
+            auto_install_wait_secs: 180,
             cgu_shard_min_duration_ms: 2000,
             cgu_max_shards: 4,
             crates_io_fetch: true,
@@ -544,6 +546,10 @@ impl Config {
         if let Some(val) = env("SHARDC_COORDINATOR_QUEUE_WAIT_MS") {
             config.coordinator.queue_wait_ms =
                 parse_env_int("SHARDC_COORDINATOR_QUEUE_WAIT_MS", &val)?;
+        }
+        if let Some(val) = env("SHARDC_COORDINATOR_AUTO_INSTALL_WAIT_SECS") {
+            config.coordinator.auto_install_wait_secs =
+                parse_env_int("SHARDC_COORDINATOR_AUTO_INSTALL_WAIT_SECS", &val)?;
         }
         if let Some(val) = env("SHARDC_COORDINATOR_BWOB_QUEUE_WAIT_MS") {
             config.coordinator.bwob_queue_wait_ms =

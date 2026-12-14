@@ -2211,6 +2211,49 @@ fn update_speed_score_error(score: &AtomicU64) {
     });
 }
 
+async fn send_install_toolchain_failed(
+    active_out_tx: &Arc<Mutex<Option<mpsc::Sender<WorkerToCoordinator>>>>,
+    req: &crate::proto::InstallToolchain,
+    reason: impl Into<String>,
+) {
+    let maybe_tx = active_out_tx
+        .lock()
+        .expect("active_out_tx mutex poisoned")
+        .clone();
+    if let Some(tx) = maybe_tx {
+        let _ = tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::InstallToolchainFailed(
+                    crate::proto::InstallToolchainFailed {
+                        commit_hash: req.commit_hash.clone(),
+                        target_triple: req.target_triple.clone(),
+                        require_cranelift: req.require_cranelift,
+                        require_clippy: req.require_clippy,
+                        reason: reason.into(),
+                    },
+                )),
+            })
+            .await;
+    }
+}
+
+fn format_install_toolchain_failed(
+    req: &crate::proto::InstallToolchain,
+    reason: impl Into<String>,
+) -> WorkerToCoordinator {
+    WorkerToCoordinator {
+        msg: Some(worker_to_coordinator::Msg::InstallToolchainFailed(
+            crate::proto::InstallToolchainFailed {
+                commit_hash: req.commit_hash.clone(),
+                target_triple: req.target_triple.clone(),
+                require_cranelift: req.require_cranelift,
+                require_clippy: req.require_clippy,
+                reason: reason.into(),
+            },
+        )),
+    }
+}
+
 fn update_rtt_ewma(prev_ms: f64, sample_ms: f64) -> f64 {
     let clamped = sample_ms.clamp(0.05, 60_000.0);
     if prev_ms.is_finite() && prev_ms > 0.0 {
@@ -4199,6 +4242,12 @@ async fn run_worker_inner(
                                         target = %req.target_triple,
                                         "ignoring InstallToolchain while worker is draining"
                                     );
+                                    let _ = out_tx
+                                        .send(format_install_toolchain_failed(
+                                            &req,
+                                            "worker is draining",
+                                        ))
+                                        .await;
                                     continue;
                                 }
                                 if !config.worker.auto_install_toolchains {
@@ -4207,6 +4256,12 @@ async fn run_worker_inner(
                                         target = %req.target_triple,
                                         "ignoring InstallToolchain because auto_install_toolchains is disabled"
                                     );
+                                    let _ = out_tx
+                                        .send(format_install_toolchain_failed(
+                                            &req,
+                                            "auto_install_toolchains disabled on worker",
+                                        ))
+                                        .await;
                                     continue;
                                 }
 
@@ -4283,6 +4338,7 @@ async fn run_worker_inner(
                                     };
                                     let _lock = install_lock_c.lock().await;
 
+                                    let mut invalid_req = false;
                                     let (
                                         preferred_existing_name,
                                         evicted_victims,
@@ -4309,8 +4365,9 @@ async fn run_worker_inner(
                                                 target = %req.target_triple,
                                                 "ignoring invalid InstallToolchain request"
                                             );
-                                            return;
-                                        }
+                                            invalid_req = true;
+                                            (None, Vec::new(), None, false)
+                                        } else {
 
                                         let mut evicted_victims = Vec::new();
                                         let mut aborted_all_busy = false;
@@ -4354,7 +4411,18 @@ async fn run_worker_inner(
                                             evicted_infos,
                                             aborted_all_busy,
                                         )
+                                        }
                                     };
+
+                                    if invalid_req {
+                                        send_install_toolchain_failed(
+                                            &active_out_tx_c,
+                                            &req,
+                                            "invalid InstallToolchain request",
+                                        )
+                                        .await;
+                                        return;
+                                    }
 
                                     if let Some(infos) = evicted_infos {
                                         let maybe_tx = active_out_tx_c
@@ -4406,9 +4474,16 @@ async fn run_worker_inner(
                                             target = %req.target_triple,
                                             "skipping InstallToolchain: all dynamic toolchains busy at cap"
                                         );
+                                        send_install_toolchain_failed(
+                                            &active_out_tx_c,
+                                            &req,
+                                            "all dynamic toolchains busy at cap",
+                                        )
+                                        .await;
                                         return;
                                     }
 
+                                    let req_for_fail = req.clone();
                                     let preferred_for_blocking = preferred_existing_name.clone();
                                     let res = tokio::task::spawn_blocking(move || {
                                         let maybe_tc = install_toolchain_blocking(
@@ -4507,8 +4582,17 @@ async fn run_worker_inner(
                                                     error = %err,
                                                     "failed to pack EROFS image for installed toolchain; skipping UpdateToolchains"
                                                 );
+                                                send_install_toolchain_failed(
+                                                    &active_out_tx_c,
+                                                    &req_for_fail,
+                                                    format!("failed to pack EROFS toolchain image: {err}"),
+                                                )
+                                                .await;
                                                 return;
                                             }
+                                            let installed_release = tc.info.rustc_release.clone();
+                                            let installed_commit = tc.info.commit_hash.clone();
+                                            let installed_targets = tc.info.target_triples.clone();
                                             let infos = {
                                                 let mut guard = toolchains_c
                                                     .write()
@@ -4531,6 +4615,12 @@ async fn run_worker_inner(
                                                     allow_rustdoc,
                                                 )
                                             };
+                                            tracing::info!(
+                                                rustc_release = %installed_release,
+                                                commit_hash = %installed_commit,
+                                                targets = ?installed_targets,
+                                                "background toolchain auto-install succeeded; updating coordinator"
+                                            );
                                             let maybe_tx = active_out_tx_c
                                                 .lock()
                                                 .expect("active_out_tx mutex poisoned")
@@ -4551,20 +4641,44 @@ async fn run_worker_inner(
                                         }
                                         Ok(Ok(None)) => {
                                             tracing::warn!(
+                                                commit_hash = %req_for_fail.commit_hash,
+                                                target = %req_for_fail.target_triple,
                                                 "background toolchain auto-install found no matching candidate"
                                             );
+                                            send_install_toolchain_failed(
+                                                &active_out_tx_c,
+                                                &req_for_fail,
+                                                "no matching rustup toolchain candidate found",
+                                            )
+                                            .await;
                                         }
                                         Ok(Err(err)) => {
                                             tracing::warn!(
                                                 error = %err,
+                                                commit_hash = %req_for_fail.commit_hash,
+                                                target = %req_for_fail.target_triple,
                                                 "background toolchain auto-install failed"
                                             );
+                                            send_install_toolchain_failed(
+                                                &active_out_tx_c,
+                                                &req_for_fail,
+                                                format!("toolchain auto-install failed: {err}"),
+                                            )
+                                            .await;
                                         }
                                         Err(err) => {
                                             tracing::warn!(
                                                 error = %err,
+                                                commit_hash = %req_for_fail.commit_hash,
+                                                target = %req_for_fail.target_triple,
                                                 "background toolchain auto-install task panicked"
                                             );
+                                            send_install_toolchain_failed(
+                                                &active_out_tx_c,
+                                                &req_for_fail,
+                                                format!("toolchain auto-install task panicked: {err}"),
+                                            )
+                                            .await;
                                         }
                                     }
                                 });

@@ -1569,7 +1569,7 @@ async fn m9b1_e2e_require_sandboxed_workers_pool_isolation_and_no_tenant_auto_in
         true,
     )
     .await;
-    let (_w_def_ns_tx, mut w_def_ns_rx) = connect_mock_worker(
+    let (w_def_ns_tx, mut w_def_ns_rx) = connect_mock_worker(
         &coord,
         &w_def_secret,
         "w-def-ns",
@@ -1659,22 +1659,19 @@ async fn m9b1_e2e_require_sandboxed_workers_pool_isolation_and_no_tenant_auto_in
     let pw_ch = coord.connect_channel_with_secret(&pw_secret).await;
     let mut pw_exec = TestCoordinator::exec_client(pw_ch);
     let mut pw_stream = pw_exec.execute(target_req).await.unwrap().into_inner();
-    assert!(matches!(
-        recv_execute_terminal_event(&mut pw_stream, Duration::from_secs(5)).await,
-        execute_event::Event::UnavailableReason(_)
-    ));
 
     let install_msg = tokio::time::timeout(Duration::from_secs(2), w_def_ns_rx.message())
         .await
         .expect("timed out waiting for Prewarmer InstallToolchain on w-def-ns")
         .unwrap()
         .unwrap();
-    match install_msg.msg {
+    let inst = match install_msg.msg {
         Some(coordinator_to_worker::Msg::InstallToolchain(inst)) => {
             assert_eq!(inst.commit_hash, "commit-target");
+            inst
         }
         other => panic!("expected InstallToolchain on w-def-ns, got {other:?}"),
-    }
+    };
     assert!(
         tokio::time::timeout(Duration::from_millis(60), w_def_none_rx.message())
             .await
@@ -1687,6 +1684,24 @@ async fn m9b1_e2e_require_sandboxed_workers_pool_isolation_and_no_tenant_auto_in
             .is_err(),
         "enterprise+linux-ns worker must not receive InstallToolchain for default-pool Prewarmer"
     );
+    w_def_ns_tx
+        .send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::InstallToolchainFailed(
+                shardc::proto::InstallToolchainFailed {
+                    commit_hash: inst.commit_hash,
+                    target_triple: inst.target_triple,
+                    require_cranelift: inst.require_cranelift,
+                    require_clippy: inst.require_clippy,
+                    reason: "test failure".to_string(),
+                },
+            )),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_execute_terminal_event(&mut pw_stream, Duration::from_secs(5)).await,
+        execute_event::Event::UnavailableReason(_)
+    ));
 
     coord.shutdown().await;
 }

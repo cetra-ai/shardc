@@ -7003,8 +7003,10 @@ async fn run_execute_task(
         } else {
             state.config.queue_wait_ms
         };
-        let queue_deadline =
+        let mut queue_deadline =
             tokio::time::Instant::now() + Duration::from_millis(effective_queue_wait_ms);
+        let auto_install_deadline = tokio::time::Instant::now()
+            + Duration::from_secs(state.config.auto_install_wait_secs.max(1));
 
         let mut waiter: Option<QueueWaiterGuard> = None;
         let assigned = loop {
@@ -7032,6 +7034,9 @@ async fn run_execute_task(
             if let Some(ref mut n) = notified {
                 n.as_mut().enable();
             }
+            let mut auto_install_notified =
+                Box::pin(state.auto_install_notify().notified_owned());
+            auto_install_notified.as_mut().enable();
 
             match state.try_assign_job_for_waiter_with_access(
                 &req,
@@ -7154,6 +7159,7 @@ async fn run_execute_task(
                         exclude_worker_id = None;
                         continue;
                     }
+                    let mut triggered_install = false;
                     if attempt == 0 && !auto_install_targets.is_empty() {
                         let install_msg = CoordinatorToWorker {
                             msg: Some(coordinator_to_worker::Msg::InstallToolchain(
@@ -7174,8 +7180,50 @@ async fn run_execute_task(
                                 },
                             )),
                         };
+                        tracing::info!(
+                            rustc_release = %req.rustc_release,
+                            commit_hash = %req.rustc_commit_hash,
+                            target = %req.target_triple,
+                            workers = auto_install_targets.len(),
+                            "requesting background toolchain auto-install on worker(s)"
+                        );
                         for target in auto_install_targets {
-                            let _ = target.try_send(Ok(install_msg.clone()));
+                            if target.try_send(Ok(install_msg.clone())).is_ok() {
+                                triggered_install = true;
+                            }
+                        }
+                    }
+                    let wait_for_install = attempt == 0
+                        && (triggered_install
+                            || state.has_matching_in_flight_auto_install(&req, &access));
+                    if wait_for_install {
+                        if tokio::time::Instant::now() >= auto_install_deadline {
+                            let _ = send_execute_event(
+                                &tx,
+                                execute_event::Event::UnavailableReason(
+                                    "toolchain auto-install timed out".to_string(),
+                                ),
+                            )
+                            .await;
+                            return;
+                        }
+                        tokio::select! {
+                            _ = tx.closed() => return,
+                            _ = tokio::time::sleep_until(auto_install_deadline) => {
+                                let _ = send_execute_event(
+                                    &tx,
+                                    execute_event::Event::UnavailableReason(
+                                        "toolchain auto-install timed out".to_string(),
+                                    ),
+                                )
+                                .await;
+                                return;
+                            }
+                            _ = auto_install_notified => {
+                                queue_deadline = tokio::time::Instant::now()
+                                    + Duration::from_millis(effective_queue_wait_ms);
+                                continue;
+                            }
                         }
                     }
                     let _ = send_execute_event(
@@ -8025,6 +8073,18 @@ impl WorkerService for WorkerServiceImpl {
                                 Some(worker_to_coordinator::Msg::UpdateToolchains(upd)) => {
                                     state.touch_worker_liveness(&worker_id, session_id);
                                     state.update_toolchains(&worker_id, session_id, upd.toolchains);
+                                }
+                                Some(worker_to_coordinator::Msg::InstallToolchainFailed(failed)) => {
+                                    state.touch_worker_liveness(&worker_id, session_id);
+                                    tracing::warn!(
+                                        %worker_id,
+                                        session_id,
+                                        commit_hash = %failed.commit_hash,
+                                        target = %failed.target_triple,
+                                        reason = %failed.reason,
+                                        "worker reported toolchain auto-install failure"
+                                    );
+                                    state.fail_auto_install(&worker_id, session_id, &failed);
                                 }
                                 Some(worker_to_coordinator::Msg::Register(_)) => {
                                     tracing::warn!(
@@ -10639,12 +10699,9 @@ mod tests {
         let mut req = make_rs_request(&coord, b"pub fn auto_install() {}", false);
         req.rustup_toolchain_hint = Some("1.85.0".to_string());
 
-        // First request: no eligible worker -> immediate Unavailable + InstallToolchain on w-auto.
+        // First request: missing toolchain -> triggers InstallToolchain on w-auto and WAITS
+        // (does NOT immediately fall back locally while install is in flight).
         let mut s1 = exec.execute(req.clone()).await.unwrap().into_inner();
-        assert!(matches!(
-            recv_terminal_event(&mut s1).await,
-            execute_event::Event::UnavailableReason(_)
-        ));
 
         let install_msg = tokio::time::timeout(Duration::from_secs(2), auto_rx.message())
             .await
@@ -10668,21 +10725,29 @@ mod tests {
                 .is_err(),
             "worker with auto_install_toolchains=false must not receive InstallToolchain"
         );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), s1.message())
+                .await
+                .is_err(),
+            "client must wait while toolchain auto-install is in flight"
+        );
 
-        // Second request within cooldown: deduplicated (no second InstallToolchain).
+        // Second request within cooldown: deduplicated (no second InstallToolchain) and also waits.
         let mut s2 = exec.execute(req.clone()).await.unwrap().into_inner();
-        assert!(matches!(
-            recv_terminal_event(&mut s2).await,
-            execute_event::Event::UnavailableReason(_)
-        ));
         assert!(
             tokio::time::timeout(Duration::from_millis(80), auto_rx.message())
                 .await
                 .is_err(),
             "InstallToolchain must be deduplicated during cooldown"
         );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), s2.message())
+                .await
+                .is_err(),
+            "second concurrent client must also wait for in-flight auto-install"
+        );
 
-        // Worker finishes install and sends UpdateToolchains.
+        // Worker finishes install and sends UpdateToolchains -> waiting requests wake up and dispatch!
         auto_tx
             .send(WorkerToCoordinator {
                 msg: Some(worker_to_coordinator::Msg::UpdateToolchains(
@@ -10693,6 +10758,33 @@ mod tests {
             })
             .await
             .unwrap();
+
+        let job1 = match tokio::time::timeout(Duration::from_secs(2), auto_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected AssignJob for waiting s1 after UpdateToolchains, got {other:?}"),
+        };
+        send_success_completion(&coord, &auto_tx, job1.job_id).await;
+        // s2 hits Action Cache or dispatches next once job1 completes!
+        let job2_opt = tokio::time::timeout(Duration::from_millis(150), auto_rx.message()).await;
+        if let Ok(Ok(Some(msg))) = job2_opt
+            && let Some(coordinator_to_worker::Msg::AssignJob(aj)) = msg.msg
+        {
+            send_success_completion(&coord, &auto_tx, aj.job_id).await;
+        }
+        assert!(matches!(
+            recv_terminal_event(&mut s1).await,
+            execute_event::Event::Completed(r) if r.exit_code == 0
+        ));
+        assert!(matches!(
+            recv_terminal_event(&mut s2).await,
+            execute_event::Event::Completed(r) if r.exit_code == 0
+        ));
 
         // Poll GetClusterStatus until the newly added toolchain is visible.
         let mut visible = false;
@@ -10714,7 +10806,8 @@ mod tests {
         }
         assert!(visible, "updated toolchain did not appear in cluster status");
 
-        // Follow-up Execute now dispatches to w-auto and completes.
+        // Follow-up Execute (bypassing Action Cache) now dispatches to w-auto and completes.
+        req.no_cache = true;
         let mut s3 = exec.execute(req).await.unwrap().into_inner();
         let job_id = match tokio::time::timeout(Duration::from_secs(2), auto_rx.message())
             .await
@@ -12255,16 +12348,12 @@ mod tests {
         install_req.target_triple = "aarch64-apple-darwin".to_string();
         install_req.rustup_toolchain_hint = Some("1.85.0-aarch64-apple-darwin".to_string());
         let mut s_inst = exec.execute(install_req).await.unwrap().into_inner();
-        assert!(matches!(
-            recv_terminal_event(&mut s_inst).await,
-            execute_event::Event::UnavailableReason(_)
-        ));
         let install_msg = tokio::time::timeout(Duration::from_secs(2), linux_rx.message())
             .await
             .unwrap()
             .unwrap()
             .unwrap();
-        match install_msg.msg {
+        let inst = match install_msg.msg {
             Some(coordinator_to_worker::Msg::InstallToolchain(inst)) => {
                 assert!(!inst.requires_host_abi);
                 assert_eq!(inst.host_triple, "aarch64-apple-darwin");
@@ -12273,9 +12362,28 @@ mod tests {
                     inst.rustup_toolchain_hint.as_deref(),
                     Some("1.85.0-aarch64-apple-darwin")
                 );
+                inst
             }
             other => panic!("expected InstallToolchain, got {other:?}"),
-        }
+        };
+        linux_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::InstallToolchainFailed(
+                    crate::proto::InstallToolchainFailed {
+                        commit_hash: inst.commit_hash,
+                        target_triple: inst.target_triple,
+                        require_cranelift: inst.require_cranelift,
+                        require_clippy: inst.require_clippy,
+                        reason: "test failure".to_string(),
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            recv_terminal_event(&mut s_inst).await,
+            execute_event::Event::UnavailableReason(_)
+        ));
     }
 
     #[tokio::test]
@@ -14159,24 +14267,21 @@ mod tests {
         let mut install_req = req_max_235.clone();
         install_req.rustc_commit_hash = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string();
         let mut s_inst = exec.execute(install_req).await.unwrap().into_inner();
-        assert!(matches!(
-            recv_terminal_event(&mut s_inst).await,
-            execute_event::Event::UnavailableReason(_)
-        ));
 
         let inst_msg = tokio::time::timeout(Duration::from_secs(2), w1_rx.message())
             .await
             .unwrap()
             .unwrap()
             .unwrap();
-        match inst_msg.msg {
+        let inst = match inst_msg.msg {
             Some(coordinator_to_worker::Msg::InstallToolchain(inst)) => {
                 assert!(inst.requires_host_abi);
                 assert_eq!(inst.host_triple, "x86_64-unknown-linux-gnu");
                 assert_eq!(inst.target_triple, "x86_64-unknown-linux-gnu");
+                inst
             }
             other => panic!("expected InstallToolchain on w1, got {other:?}"),
-        }
+        };
         assert!(
             tokio::time::timeout(Duration::from_millis(60), w2_rx.message())
                 .await
@@ -14195,6 +14300,24 @@ mod tests {
                 .is_err(),
             "w4 (cross-host toolchain) must not receive InstallToolchain for WORKER_NATIVE_LIBC"
         );
+        w1_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::InstallToolchainFailed(
+                    crate::proto::InstallToolchainFailed {
+                        commit_hash: inst.commit_hash,
+                        target_triple: inst.target_triple,
+                        require_cranelift: inst.require_cranelift,
+                        require_clippy: inst.require_clippy,
+                        reason: "test failure".to_string(),
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            recv_terminal_event(&mut s_inst).await,
+            execute_event::Event::UnavailableReason(_)
+        ));
     }
 
     #[tokio::test]
@@ -14853,11 +14976,7 @@ mod tests {
         let mut install_req = valid_bin_req;
         install_req.rustc_commit_hash = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string();
         let mut s_inst = exec.execute(install_req).await.unwrap().into_inner();
-        assert!(matches!(
-            recv_terminal_event(&mut s_inst).await,
-            execute_event::Event::UnavailableReason(_)
-        ));
-        match tokio::time::timeout(Duration::from_secs(2), w_lld_rx.message())
+        let inst = match tokio::time::timeout(Duration::from_secs(2), w_lld_rx.message())
             .await
             .unwrap()
             .unwrap()
@@ -14867,9 +14986,10 @@ mod tests {
             Some(coordinator_to_worker::Msg::InstallToolchain(inst)) => {
                 assert!(!inst.requires_host_abi);
                 assert_eq!(inst.rustc_release, "1.85.0");
+                inst
             }
             other => panic!("expected InstallToolchain on w-lld, got {other:?}"),
-        }
+        };
         assert!(
             tokio::time::timeout(Duration::from_millis(60), w_nb_rx.message())
                 .await
@@ -14882,6 +15002,24 @@ mod tests {
                 .is_err(),
             "w-no-lld must not receive InstallToolchain for ClientVirtualSysroot"
         );
+        w_lld_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::InstallToolchainFailed(
+                    crate::proto::InstallToolchainFailed {
+                        commit_hash: inst.commit_hash,
+                        target_triple: inst.target_triple,
+                        require_cranelift: inst.require_cranelift,
+                        require_clippy: inst.require_clippy,
+                        reason: "test failure".to_string(),
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            recv_terminal_event(&mut s_inst).await,
+            execute_event::Event::UnavailableReason(_)
+        ));
     }
 
     #[tokio::test]
@@ -20204,7 +20342,7 @@ mod tests {
             "c-ok",
         )
         .await;
-        let (_w_def_ns_tx, mut w_def_ns_rx) = connect_worker(
+        let (w_def_ns_tx, mut w_def_ns_rx) = connect_worker(
             &w_def_tok.plaintext_token,
             "w-def-ns",
             "default",
@@ -20289,19 +20427,15 @@ mod tests {
         );
 
         let mut pw_stream = pw_exec.execute(c_ok_req).await.unwrap().into_inner();
-        assert!(matches!(
-            recv_terminal_event(&mut pw_stream).await,
-            execute_event::Event::UnavailableReason(_)
-        ));
         let install_msg = tokio::time::timeout(Duration::from_secs(2), w_def_ns_rx.message())
             .await
             .unwrap()
             .unwrap()
             .unwrap();
-        assert!(matches!(
-            install_msg.msg,
-            Some(coordinator_to_worker::Msg::InstallToolchain(_))
-        ));
+        let inst = match install_msg.msg {
+            Some(coordinator_to_worker::Msg::InstallToolchain(inst)) => inst,
+            other => panic!("expected InstallToolchain on w-def-ns, got {other:?}"),
+        };
         assert!(
             tokio::time::timeout(Duration::from_millis(40), w_none_rx.message())
                 .await
@@ -20312,6 +20446,24 @@ mod tests {
                 .await
                 .is_err()
         );
+        w_def_ns_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::InstallToolchainFailed(
+                    crate::proto::InstallToolchainFailed {
+                        commit_hash: inst.commit_hash,
+                        target_triple: inst.target_triple,
+                        require_cranelift: inst.require_cranelift,
+                        require_clippy: inst.require_clippy,
+                        reason: "test failure".to_string(),
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            recv_terminal_event(&mut pw_stream).await,
+            execute_event::Event::UnavailableReason(_)
+        ));
     }
 
     #[tokio::test]

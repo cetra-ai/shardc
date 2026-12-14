@@ -1149,8 +1149,6 @@ async fn e2e_auto_install_trigger_and_update_toolchains() {
     );
 
     let mut s1 = exec.execute(req.clone()).await.unwrap().into_inner();
-    let (_, ev1) = recv_terminal_event(&mut s1, Duration::from_millis(500)).await;
-    assert!(matches!(ev1, execute_event::Event::UnavailableReason(_)));
 
     let inst = tokio::time::timeout(Duration::from_secs(2), w_auto.install_rx.recv())
         .await
@@ -1175,6 +1173,18 @@ async fn e2e_auto_install_trigger_and_update_toolchains() {
         .await
         .unwrap();
 
+    // Waiting request s1 wakes up and dispatches as soon as UpdateToolchains arrives!
+    let job1 = tokio::time::timeout(Duration::from_secs(2), w_auto.assign_rx.recv())
+        .await
+        .expect("timed out waiting for AssignJob on waiting s1 after UpdateToolchains")
+        .unwrap();
+    send_success_completion(&coord, &w_auto.out_tx, job1.job_id).await;
+    let (_, ev1) = recv_terminal_event(&mut s1, Duration::from_secs(2)).await;
+    assert!(matches!(
+        ev1,
+        execute_event::Event::Completed(r) if r.exit_code == 0
+    ));
+
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let st = coord.status().await;
@@ -1192,7 +1202,9 @@ async fn e2e_auto_install_trigger_and_update_toolchains() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 
-    let mut s2 = exec.execute(req).await.unwrap().into_inner();
+    let mut req2 = req;
+    req2.no_cache = true;
+    let mut s2 = exec.execute(req2).await.unwrap().into_inner();
     let aj = tokio::time::timeout(Duration::from_secs(2), w_auto.assign_rx.recv())
         .await
         .expect("timed out waiting for AssignJob after UpdateToolchains")

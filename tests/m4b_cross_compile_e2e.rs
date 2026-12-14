@@ -1164,13 +1164,6 @@ async fn e2e_cross_target_auto_install_dispatched_to_linux_worker() {
     };
 
     let mut s1 = exec.execute(req.clone()).await.unwrap().into_inner();
-    let ev1 = recv_terminal_execute_event(&mut s1, Duration::from_secs(2)).await;
-    assert!(
-        matches!(ev1.event, Some(execute_event::Event::UnavailableReason(_))),
-        "expected UnavailableReason while target is missing, got {:?}",
-        ev1.event
-    );
-
     let inst = tokio::time::timeout(Duration::from_secs(2), w_linux.install_rx.recv())
         .await
         .expect("timed out waiting for InstallToolchain on Linux worker")
@@ -1194,4 +1187,10 @@ async fn e2e_cross_target_auto_install_dispatched_to_linux_worker() {
     );
 
     w_linux.shutdown().await;
+    let ev1 = recv_terminal_execute_event(&mut s1, Duration::from_secs(2)).await;
+    assert!(
+        matches!(ev1.event, Some(execute_event::Event::UnavailableReason(_))),
+        "expected UnavailableReason after worker disconnects mid-install, got {:?}",
+        ev1.event
+    );
 }

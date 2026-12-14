@@ -538,8 +538,26 @@ fn merge_discovered_toolchain(
     }
 }
 
+/// Spawns `rustup` with `RUSTUP_AUTO_INSTALL=0` so read-only queries (`which`, `target list`,
+/// `toolchain list`) and targeted component/target operations never trigger rustup >= 1.28's
+/// implicit auto-install (which would silently download a default-profile toolchain inside
+/// `rustup which` and exit 0). Explicit `rustup toolchain install` still works normally.
+fn rustup_command(rustup_bin: &Path) -> Command {
+    let mut cmd = Command::new(rustup_bin);
+    cmd.env("RUSTUP_AUTO_INSTALL", "0");
+    cmd
+}
+
 fn populate_installed_targets(tc: &mut DiscoveredToolchain, tc_name: &str) {
-    if let Ok(targets_out) = Command::new("rustup")
+    populate_installed_targets_with_bin(Path::new("rustup"), tc, tc_name);
+}
+
+fn populate_installed_targets_with_bin(
+    rustup_bin: &Path,
+    tc: &mut DiscoveredToolchain,
+    tc_name: &str,
+) {
+    if let Ok(targets_out) = rustup_command(rustup_bin)
         .args(["target", "list", "--installed", "--toolchain", tc_name])
         .output()
         && targets_out.status.success()
@@ -565,7 +583,9 @@ pub fn discover_toolchains() -> Vec<DiscoveredToolchain> {
     let mut toolchains = Vec::new();
     let mut index = HashMap::new();
 
-    if let Ok(list_out) = Command::new("rustup").args(["toolchain", "list"]).output()
+    if let Ok(list_out) = rustup_command(Path::new("rustup"))
+        .args(["toolchain", "list"])
+        .output()
         && list_out.status.success()
     {
         let stdout = String::from_utf8_lossy(&list_out.stdout);
@@ -591,7 +611,7 @@ pub fn discover_toolchains() -> Vec<DiscoveredToolchain> {
                         let Some(tc_name) = tc_names.get(idx) else {
                             break;
                         };
-                        let Ok(which_out) = Command::new("rustup")
+                        let Ok(which_out) = rustup_command(Path::new("rustup"))
                             .args(["which", "--toolchain", tc_name, "rustc"])
                             .output()
                         else {
@@ -743,7 +763,11 @@ pub(crate) fn parse_rustup_toolchain_list_output(stdout: &str) -> HashSet<String
 /// Lists installed `rustup` toolchain names. Returns `None` if `rustup` fails to execute
 /// or exits non-zero (fail-safe: callers must never treat failure as an empty set).
 pub fn list_installed_rustup_toolchain_names() -> Option<HashSet<String>> {
-    let out = Command::new("rustup")
+    list_installed_rustup_toolchain_names_with_bin(Path::new("rustup"))
+}
+
+fn list_installed_rustup_toolchain_names_with_bin(rustup_bin: &Path) -> Option<HashSet<String>> {
+    let out = rustup_command(rustup_bin)
         .args(["toolchain", "list"])
         .output()
         .ok()?;
@@ -757,11 +781,15 @@ pub fn list_installed_rustup_toolchain_names() -> Option<HashSet<String>> {
 
 /// Validates `spec` and runs `rustup toolchain uninstall <spec>`.
 pub fn uninstall_toolchain_blocking(spec: &str) -> anyhow::Result<()> {
+    uninstall_toolchain_blocking_with_bin(Path::new("rustup"), spec)
+}
+
+fn uninstall_toolchain_blocking_with_bin(rustup_bin: &Path, spec: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
         validate_toolchain_spec(spec),
         "invalid rustup toolchain spec for uninstall: {spec:?}"
     );
-    let out = Command::new("rustup")
+    let out = rustup_command(rustup_bin)
         .args(["toolchain", "uninstall", spec])
         .output()
         .with_context(|| format!("failed to execute rustup toolchain uninstall {spec}"))?;
@@ -860,6 +888,7 @@ fn strip_host_triple_suffix<'a>(hint: &'a str, host_triple: &str) -> &'a str {
 }
 
 struct ProbeInstallGuard {
+    rustup_bin: PathBuf,
     newly_installed: Vec<String>,
     armed: bool,
 }
@@ -868,17 +897,18 @@ impl Drop for ProbeInstallGuard {
     fn drop(&mut self) {
         if self.armed {
             for name in &self.newly_installed {
-                let _ = uninstall_toolchain_blocking(name);
+                let _ = uninstall_toolchain_blocking_with_bin(&self.rustup_bin, name);
             }
         }
     }
 }
 
 fn probe_rustup_toolchain_matching(
+    rustup_bin: &Path,
     spec: &str,
     req: &crate::proto::InstallToolchain,
 ) -> anyhow::Result<Option<DiscoveredToolchain>> {
-    let which_out = Command::new("rustup")
+    let which_out = rustup_command(rustup_bin)
         .args(["which", "--toolchain", spec, "rustc"])
         .output()
         .with_context(|| format!("failed to execute rustup which --toolchain {spec} rustc"))?;
@@ -904,12 +934,13 @@ fn probe_rustup_toolchain_matching(
 }
 
 fn ensure_target_and_cranelift(
+    rustup_bin: &Path,
     tc: &mut DiscoveredToolchain,
     spec: &str,
     req: &crate::proto::InstallToolchain,
 ) -> anyhow::Result<bool> {
     if req.target_triple != tc.info.host_triple {
-        let target_out = Command::new("rustup")
+        let target_out = rustup_command(rustup_bin)
             .args([
                 "target",
                 "add",
@@ -929,18 +960,18 @@ fn ensure_target_and_cranelift(
         }
     }
 
-    populate_installed_targets(tc, spec);
+    populate_installed_targets_with_bin(rustup_bin, tc, spec);
     if !tc.info.target_triples.contains(&req.target_triple) {
         return Ok(false);
     }
     if req.require_cranelift && !tc.info.cranelift_supported {
-        let _ = try_install_cranelift_component(spec);
+        let _ = try_install_cranelift_component_with_bin(rustup_bin, spec);
         let sysroot_path = tc.rustc_bin.parent().and_then(Path::parent);
         tc.info.cranelift_supported = sysroot_path
             .is_some_and(|s| probe_cranelift_for_toolchain(s, &tc.info.host_triple));
     }
     if req.require_clippy && !tc.info.clippy_supported {
-        let _ = try_install_clippy_component(spec);
+        let _ = try_install_clippy_component_with_bin(rustup_bin, spec);
         let sysroot_path = tc.rustc_bin.parent().and_then(Path::parent);
         tc.clippy_bin = sysroot_path.and_then(probe_clippy_for_toolchain);
         tc.info.clippy_supported = tc.clippy_bin.is_some();
@@ -952,10 +983,18 @@ fn ensure_target_and_cranelift(
 /// Blocking background installation via `rustup` (called from `spawn_blocking`).
 /// - When `preferred_existing_name` is `Some(existing_name)`: adds the missing target/cranelift
 ///   component in place without running `rustup toolchain install` or falling through to a new install.
-/// - When `preferred_existing_name` is `None`: skips floating channel aliases and already-present
-///   toolchain directories, installs a pinned candidate, cleans up any newly installed unmatched
-///   probe candidates via `ProbeInstallGuard`, and returns the canonical rustup toolchain name.
+/// - When `preferred_existing_name` is `None`: skips floating channel aliases, reuses an already-installed
+///   matching toolchain without overwriting it, installs a pinned candidate, cleans up any newly installed
+///   unmatched probe candidates via `ProbeInstallGuard`, and returns the canonical rustup toolchain name.
 pub fn install_toolchain_blocking(
+    req: &crate::proto::InstallToolchain,
+    preferred_existing_name: Option<&str>,
+) -> anyhow::Result<Option<DiscoveredToolchain>> {
+    install_toolchain_blocking_with_bin(Path::new("rustup"), req, preferred_existing_name)
+}
+
+fn install_toolchain_blocking_with_bin(
+    rustup_bin: &Path,
     req: &crate::proto::InstallToolchain,
     preferred_existing_name: Option<&str>,
 ) -> anyhow::Result<Option<DiscoveredToolchain>> {
@@ -967,10 +1006,10 @@ pub fn install_toolchain_blocking(
         if !validate_toolchain_spec(existing_name) {
             return Ok(None);
         }
-        let Some(mut tc) = probe_rustup_toolchain_matching(existing_name, req)? else {
+        let Some(mut tc) = probe_rustup_toolchain_matching(rustup_bin, existing_name, req)? else {
             return Ok(None);
         };
-        if ensure_target_and_cranelift(&mut tc, existing_name, req)? {
+        if ensure_target_and_cranelift(rustup_bin, &mut tc, existing_name, req)? {
             tc.rustup_toolchain_name = Some(existing_name.to_string());
             return Ok(Some(tc));
         }
@@ -983,16 +1022,39 @@ pub fn install_toolchain_blocking(
         if is_floating_channel_spec(&spec) {
             continue;
         }
-        let already_exists = Command::new("rustup")
+        let already_exists = rustup_command(rustup_bin)
             .args(["which", "--toolchain", &spec, "rustc"])
             .output()
             .is_ok_and(|out| out.status.success());
         if already_exists {
+            if let Some(mut tc) = probe_rustup_toolchain_matching(rustup_bin, &spec, req)?
+                && ensure_target_and_cranelift(rustup_bin, &mut tc, &spec, req)?
+            {
+                let installed = list_installed_rustup_toolchain_names_with_bin(rustup_bin);
+                let canonical_name = tc
+                    .rustc_bin
+                    .parent()
+                    .and_then(Path::parent)
+                    .and_then(Path::file_name)
+                    .and_then(|s| s.to_str())
+                    .filter(|name| installed.as_ref().is_some_and(|names| names.contains(*name)))
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| spec.clone());
+                tc.rustup_toolchain_name = Some(canonical_name);
+                return Ok(Some(tc));
+            }
             continue;
         }
 
-        let before = list_installed_rustup_toolchain_names();
-        let install_out = Command::new("rustup")
+        tracing::info!(
+            spec = %spec,
+            rustc_release = %req.rustc_release,
+            commit_hash = %req.commit_hash,
+            target = %req.target_triple,
+            "auto-installing rustup toolchain candidate"
+        );
+        let before = list_installed_rustup_toolchain_names_with_bin(rustup_bin);
+        let install_out = rustup_command(rustup_bin)
             .args([
                 "toolchain",
                 "install",
@@ -1003,24 +1065,31 @@ pub fn install_toolchain_blocking(
             ])
             .output()
             .with_context(|| format!("failed to execute rustup toolchain install {spec}"))?;
-        let after = list_installed_rustup_toolchain_names();
+        let after = list_installed_rustup_toolchain_names_with_bin(rustup_bin);
         let newly_installed = match (&before, &after) {
             (Some(b), Some(a)) => a.difference(b).cloned().collect(),
             _ => Vec::new(),
         };
         let mut probe_guard = ProbeInstallGuard {
+            rustup_bin: rustup_bin.to_path_buf(),
             newly_installed,
             armed: true,
         };
 
         if !install_out.status.success() {
+            tracing::warn!(
+                spec = %spec,
+                status = ?install_out.status.code(),
+                stderr = %String::from_utf8_lossy(&install_out.stderr).trim(),
+                "rustup toolchain install candidate failed"
+            );
             continue;
         }
 
-        let Some(mut tc) = probe_rustup_toolchain_matching(&spec, req)? else {
+        let Some(mut tc) = probe_rustup_toolchain_matching(rustup_bin, &spec, req)? else {
             continue;
         };
-        if ensure_target_and_cranelift(&mut tc, &spec, req)? {
+        if ensure_target_and_cranelift(rustup_bin, &mut tc, &spec, req)? {
             let canonical_name = tc
                 .rustc_bin
                 .parent()
@@ -1045,7 +1114,7 @@ pub fn try_install_rustc_dev_component(tc_name: &str) -> bool {
     if !validate_toolchain_spec(tc_name) {
         return false;
     }
-    Command::new("rustup")
+    rustup_command(Path::new("rustup"))
         .args(["component", "add", "rustc-dev", "--toolchain", tc_name])
         .output()
         .map(|out| out.status.success())
@@ -1055,11 +1124,15 @@ pub fn try_install_rustc_dev_component(tc_name: &str) -> bool {
 /// Best-effort installation of the Cranelift codegen backend component for a rustup nightly toolchain.
 /// Tries `rustc-codegen-cranelift` first, then falls back to `rustc-codegen-cranelift-preview`.
 pub fn try_install_cranelift_component(tc_name: &str) -> bool {
+    try_install_cranelift_component_with_bin(Path::new("rustup"), tc_name)
+}
+
+fn try_install_cranelift_component_with_bin(rustup_bin: &Path, tc_name: &str) -> bool {
     if !validate_toolchain_spec(tc_name) {
         return false;
     }
     for component in ["rustc-codegen-cranelift", "rustc-codegen-cranelift-preview"] {
-        let ok = Command::new("rustup")
+        let ok = rustup_command(rustup_bin)
             .args(["component", "add", component, "--toolchain", tc_name])
             .output()
             .map(|out| out.status.success())
@@ -1074,10 +1147,14 @@ pub fn try_install_cranelift_component(tc_name: &str) -> bool {
 /// Best-effort installation of the `clippy` component for a rustup toolchain.
 /// Returns `true` if `rustup component add clippy --toolchain <tc_name>` exits 0.
 pub fn try_install_clippy_component(tc_name: &str) -> bool {
+    try_install_clippy_component_with_bin(Path::new("rustup"), tc_name)
+}
+
+fn try_install_clippy_component_with_bin(rustup_bin: &Path, tc_name: &str) -> bool {
     if !validate_toolchain_spec(tc_name) {
         return false;
     }
-    Command::new("rustup")
+    rustup_command(rustup_bin)
         .args(["component", "add", "clippy", "--toolchain", tc_name])
         .output()
         .map(|out| out.status.success())
@@ -2495,6 +2572,250 @@ nightly-2026-11-03-x86_64-unknown-linux-gnu
             ..list[0].clone()
         };
         assert_eq!(bare.sysroot(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_toolchain_blocking_disables_rustup_auto_install_on_which_probe() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let toolchains_dir = root.join("toolchains");
+        let log_file = root.join("rustup.log");
+        let fake_rustup = root.join("fake-rustup");
+
+        let commit = "1c3a6506966e21845b31de0b075d2527660db132";
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+ROOT="{root}"
+LOG="{log}"
+echo "auto=${{RUSTUP_AUTO_INSTALL:-unset}} args=$*" >> "$LOG"
+
+create_tc() {{
+  spec="$1"
+  canon="${{spec}}-x86_64-unknown-linux-gnu"
+  sysroot="$ROOT/toolchains/$canon"
+  mkdir -p "$sysroot/bin"
+  cat > "$sysroot/bin/rustc" <<'RUSTC'
+#!/bin/sh
+case "$*" in
+  "-vV")
+    echo "rustc 1.101.0-nightly (1c3a65069 2026-11-02)"
+    echo "binary: rustc"
+    echo "commit-hash: {commit}"
+    echo "commit-date: 2026-11-02"
+    echo "host: x86_64-unknown-linux-gnu"
+    echo "release: 1.101.0-nightly"
+    echo "LLVM version: 23.1.5"
+    ;;
+  "--print sysroot")
+    dirname "$(dirname "$0")"
+    ;;
+  *) exit 1 ;;
+esac
+RUSTC
+  chmod +x "$sysroot/bin/rustc"
+}}
+
+case "$1" in
+  which)
+    spec="$3"
+    canon="${{spec}}-x86_64-unknown-linux-gnu"
+    bin="$ROOT/toolchains/$canon/bin/rustc"
+    if [ -x "$bin" ]; then
+      echo "$bin"
+      exit 0
+    fi
+    # Simulate rustup >= 1.28 auto-install when RUSTUP_AUTO_INSTALL != 0.
+    if [ "${{RUSTUP_AUTO_INSTALL:-1}}" != "0" ]; then
+      create_tc "$spec"
+      echo "$bin"
+      exit 0
+    fi
+    exit 1
+    ;;
+  toolchain)
+    case "$2" in
+      list)
+        if [ -d "$ROOT/toolchains" ]; then
+          ls -1 "$ROOT/toolchains"
+        else
+          echo "no installed toolchains"
+        fi
+        ;;
+      install)
+        create_tc "$3"
+        ;;
+      uninstall)
+        rm -rf "$ROOT/toolchains/$3" "$ROOT/toolchains/$3-x86_64-unknown-linux-gnu"
+        ;;
+      *) exit 1 ;;
+    esac
+    ;;
+  target)
+    if [ "$2" = "list" ]; then
+      echo "x86_64-unknown-linux-gnu"
+    fi
+    ;;
+  *) exit 1 ;;
+esac
+"#,
+            root = root.display(),
+            log = log_file.display(),
+            commit = commit,
+        );
+        std::fs::create_dir_all(&toolchains_dir).unwrap();
+        std::fs::write(&fake_rustup, script).unwrap();
+        std::fs::set_permissions(&fake_rustup, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let req = crate::proto::InstallToolchain {
+            rustc_release: "1.101.0-nightly".to_string(),
+            commit_hash: commit.to_string(),
+            commit_date: "2026-11-02".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            rustup_toolchain_hint: Some("nightly".to_string()),
+            requires_host_abi: false,
+            require_cranelift: false,
+            require_clippy: false,
+        };
+
+        let installed = install_toolchain_blocking_with_bin(&fake_rustup, &req, None)
+            .expect("install should not error")
+            .expect("install should find and install nightly-2026-11-03");
+        assert_eq!(installed.info.commit_hash, commit);
+        assert_eq!(
+            installed.rustup_toolchain_name.as_deref(),
+            Some("nightly-2026-11-03-x86_64-unknown-linux-gnu")
+        );
+
+        let log = std::fs::read_to_string(&log_file).unwrap();
+        assert!(
+            log.lines().all(|line| line.starts_with("auto=0 ")),
+            "every rustup invocation must pass RUSTUP_AUTO_INSTALL=0:\n{log}"
+        );
+        assert!(
+            log.contains("args=toolchain install nightly-2026-11-03 --profile minimal --no-self-update"),
+            "expected explicit minimal install of nightly-2026-11-03:\n{log}"
+        );
+        assert!(
+            !log.contains("nightly-2026-11-02"),
+            "should not probe fallback date once nightly-2026-11-03 matches:\n{log}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_toolchain_blocking_reuses_existing_matching_and_skips_mismatched_without_clobber() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let toolchains_dir = root.join("toolchains");
+        let log_file = root.join("rustup.log");
+        let fake_rustup = root.join("fake-rustup");
+
+        let write_fake_rustc = |sysroot: &Path, commit: &str| {
+            std::fs::create_dir_all(sysroot.join("bin")).unwrap();
+            let rustc = sysroot.join("bin").join("rustc");
+            let content = format!(
+                r#"#!/bin/sh
+case "$*" in
+  "-vV")
+    echo "rustc 1.101.0-nightly (abc 2026-11-02)"
+    echo "binary: rustc"
+    echo "commit-hash: {commit}"
+    echo "commit-date: 2026-11-02"
+    echo "host: x86_64-unknown-linux-gnu"
+    echo "release: 1.101.0-nightly"
+    echo "LLVM version: 23.1.5"
+    ;;
+  "--print sysroot")
+    dirname "$(dirname "$0")"
+    ;;
+  *) exit 1 ;;
+esac
+"#
+            );
+            std::fs::write(&rustc, content).unwrap();
+            std::fs::set_permissions(&rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        let matching_commit = "1c3a6506966e21845b31de0b075d2527660db132";
+        let mismatched_commit = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+
+        // Pre-populate nightly-2026-11-03 with a mismatched commit and nightly-2026-11-02 with the matching commit.
+        let tc_mismatch = toolchains_dir.join("nightly-2026-11-03-x86_64-unknown-linux-gnu");
+        let tc_match = toolchains_dir.join("nightly-2026-11-02-x86_64-unknown-linux-gnu");
+        write_fake_rustc(&tc_mismatch, mismatched_commit);
+        write_fake_rustc(&tc_match, matching_commit);
+
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+ROOT="{root}"
+LOG="{log}"
+echo "auto=${{RUSTUP_AUTO_INSTALL:-unset}} args=$*" >> "$LOG"
+case "$1" in
+  which)
+    spec="$3"
+    bin="$ROOT/toolchains/${{spec}}-x86_64-unknown-linux-gnu/bin/rustc"
+    if [ -x "$bin" ]; then
+      echo "$bin"
+      exit 0
+    fi
+    exit 1
+    ;;
+  toolchain)
+    case "$2" in
+      list) ls -1 "$ROOT/toolchains" ;;
+      install|uninstall)
+        echo "UNEXPECTED_$2" >> "$LOG"
+        exit 1
+        ;;
+      *) exit 1 ;;
+    esac
+    ;;
+  target)
+    if [ "$2" = "list" ]; then
+      echo "x86_64-unknown-linux-gnu"
+    fi
+    ;;
+  *) exit 1 ;;
+esac
+"#,
+            root = root.display(),
+            log = log_file.display(),
+        );
+        std::fs::write(&fake_rustup, script).unwrap();
+        std::fs::set_permissions(&fake_rustup, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let req = crate::proto::InstallToolchain {
+            rustc_release: "1.101.0-nightly".to_string(),
+            commit_hash: matching_commit.to_string(),
+            commit_date: "2026-11-02".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            rustup_toolchain_hint: None,
+            requires_host_abi: false,
+            require_cranelift: false,
+            require_clippy: false,
+        };
+
+        let reused = install_toolchain_blocking_with_bin(&fake_rustup, &req, None)
+            .expect("reuse should succeed")
+            .expect("should reuse matching pre-existing nightly-2026-11-02");
+        assert_eq!(reused.info.commit_hash, matching_commit);
+        assert_eq!(
+            reused.rustup_toolchain_name.as_deref(),
+            Some("nightly-2026-11-02-x86_64-unknown-linux-gnu")
+        );
+
+        let log = std::fs::read_to_string(&log_file).unwrap();
+        assert!(!log.contains("UNEXPECTED_"), "must not install or uninstall existing toolchains:\n{log}");
+        assert!(tc_mismatch.exists(), "mismatched pre-existing toolchain must not be deleted");
     }
 
     #[test]

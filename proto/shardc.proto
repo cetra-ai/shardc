@@ -723,7 +723,16 @@ message WorkerToCoordinator {
     JobSlotsRequest job_slots_request = 13;
     CJobCompleted c_job_completed = 14;
     WorkerDraining draining = 15;
+    InstallToolchainFailed install_toolchain_failed = 16;
   }
+}
+
+message InstallToolchainFailed {
+  string commit_hash = 1;
+  string target_triple = 2;
+  bool require_cranelift = 3;
+  bool require_clippy = 4;
+  string reason = 5;
 }
 
 message JobSlotsReleased {

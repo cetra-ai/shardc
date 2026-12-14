@@ -687,7 +687,8 @@ async fn m12_cranelift_capability_routing_and_auto_install_trigger() {
         )
         .unwrap();
 
-    // 1. Cranelift request while only w-llvm is connected -> UnavailableReason + InstallToolchain{require_cranelift: true}.
+    // 1. Cranelift request while only w-llvm is connected -> waits while InstallToolchain{require_cranelift: true} is in flight,
+    //    and falls back with UnavailableReason only if install fails.
     let clif_req = make_compile_request(
         &llvm_only_tc,
         src_digest.clone(),
@@ -695,18 +696,6 @@ async fn m12_cranelift_capability_routing_and_auto_install_trigger() {
         &["-Z", "codegen-backend=cranelift"],
     );
     let mut s1 = exec.execute(clif_req.clone()).await.unwrap().into_inner();
-    let sum1 = collect_execute_stream(&mut s1, Duration::from_secs(5)).await;
-    assert!(
-        matches!(sum1.terminal_event, execute_event::Event::UnavailableReason(_)),
-        "expected UnavailableReason when only w-llvm is online, got {:?}",
-        sum1.terminal_event
-    );
-    assert!(
-        tokio::time::timeout(Duration::from_millis(120), w_llvm.assign_rx.recv())
-            .await
-            .is_err(),
-        "w-llvm must NOT be assigned a Cranelift job"
-    );
     let inst = tokio::time::timeout(Duration::from_secs(2), w_llvm.install_rx.recv())
         .await
         .expect("timed out waiting for InstallToolchain on w-llvm")
@@ -716,6 +705,33 @@ async fn m12_cranelift_capability_routing_and_auto_install_trigger() {
         "expected InstallToolchain.require_cranelift == true"
     );
     assert_eq!(inst.commit_hash, commit_hash);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), w_llvm.assign_rx.recv())
+            .await
+            .is_err(),
+        "w-llvm must NOT be assigned a Cranelift job"
+    );
+    w_llvm
+        .out_tx
+        .send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::InstallToolchainFailed(
+                shardc::proto::InstallToolchainFailed {
+                    commit_hash: inst.commit_hash,
+                    target_triple: inst.target_triple,
+                    require_cranelift: inst.require_cranelift,
+                    require_clippy: inst.require_clippy,
+                    reason: "cranelift unavailable in test".to_string(),
+                },
+            )),
+        })
+        .await
+        .unwrap();
+    let sum1 = collect_execute_stream(&mut s1, Duration::from_secs(5)).await;
+    assert!(
+        matches!(sum1.terminal_event, execute_event::Event::UnavailableReason(_)),
+        "expected UnavailableReason after install failure on w-llvm, got {:?}",
+        sum1.terminal_event
+    );
 
     // 2. Connect slower w-clif (cranelift_supported: true, speed_score: 2.0).
     let mut w_clif = MockWorkerHandle::connect(
