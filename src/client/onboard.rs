@@ -826,6 +826,29 @@ pub fn run_disable(cli_config_path: Option<&Path>, json: bool) -> anyhow::Result
     Ok(())
 }
 
+pub const DEFAULT_CLOUD_COORDINATOR_URL: &str = "https://build.shardc.dev:9876";
+
+fn resolve_login_coordinator_url(
+    cli_url: Option<&str>,
+    env_url: Option<&str>,
+    file_url: Option<&str>,
+    local_default_url: &str,
+) -> String {
+    if let Some(u) = cli_url.map(str::trim).filter(|s| !s.is_empty()) {
+        return u.to_string();
+    }
+    if let Some(u) = env_url.map(str::trim).filter(|s| !s.is_empty()) {
+        return u.to_string();
+    }
+    if let Some(u) = file_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != local_default_url)
+    {
+        return u.to_string();
+    }
+    DEFAULT_CLOUD_COORDINATOR_URL.to_string()
+}
+
 #[derive(Debug, Clone)]
 pub struct LoginOptions {
     pub coordinator_url: Option<String>,
@@ -891,42 +914,13 @@ pub async fn run_login(
     let env_cfg: Option<Config> = Config::load(cli_config_path).ok();
 
     let default_url = ClientConfig::default().coordinator_url;
-    let coordinator_url = if let Some(u) = opts
-        .coordinator_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        u.to_string()
-    } else if let Some(u) = std::env::var("SHARDC_COORDINATOR")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    {
-        u
-    } else if let Some(u) = file_cfg
-        .as_ref()
-        .map(|c| c.client.coordinator_url.clone())
-        .filter(|u| *u != default_url)
-    {
-        u
-    } else if !opts.token_stdin && std::io::stdin().is_terminal() {
-        tokio::task::spawn_blocking(|| -> anyhow::Result<String> {
-            eprint!("Coordinator URL (e.g. https://build.example.com:9876): ");
-            std::io::stderr().flush()?;
-            let mut line = String::new();
-            let bytes = std::io::stdin()
-                .read_line(&mut line)
-                .context("failed to read coordinator URL from TTY")?;
-            anyhow::ensure!(bytes > 0, "cancelled: no coordinator URL provided");
-            let trimmed = line.trim().to_string();
-            anyhow::ensure!(!trimmed.is_empty(), "coordinator URL must not be empty");
-            Ok(trimmed)
-        })
-        .await??
-    } else {
-        anyhow::bail!("missing coordinator URL; pass --coordinator <url>");
-    };
+    let env_coordinator = std::env::var("SHARDC_COORDINATOR").ok();
+    let coordinator_url = resolve_login_coordinator_url(
+        opts.coordinator_url.as_deref(),
+        env_coordinator.as_deref(),
+        file_cfg.as_ref().map(|c| c.client.coordinator_url.as_str()),
+        &default_url,
+    );
 
     anyhow::ensure!(
         coordinator_url.starts_with("https://") || coordinator_url.starts_with("http://"),
@@ -3469,5 +3463,60 @@ k = 1";
         let warn_msg = with_wrapper.rustc_wrapper_warning.as_deref().unwrap();
         assert!(warn_msg.contains("RUSTC_WRAPPER=shardc"));
         assert!(warn_msg.contains("CARGO_BUILD_RUSTC_WRAPPER=/usr/local/bin/shardc"));
+    }
+
+    #[test]
+    fn resolve_login_coordinator_url_defaults_to_cloud_and_respects_overrides() {
+        let local_default = ClientConfig::default().coordinator_url;
+
+        // No CLI, no env, no config -> production shardc Cloud URL without prompting
+        assert_eq!(
+            resolve_login_coordinator_url(None, None, None, &local_default),
+            DEFAULT_CLOUD_COORDINATOR_URL
+        );
+
+        // Local default URL in config + whitespace CLI/env -> still falls back to cloud URL
+        assert_eq!(
+            resolve_login_coordinator_url(
+                Some("   "),
+                Some(""),
+                Some(&local_default),
+                &local_default
+            ),
+            DEFAULT_CLOUD_COORDINATOR_URL
+        );
+
+        // Non-default URL in config file (self-hosted) -> preserved
+        assert_eq!(
+            resolve_login_coordinator_url(
+                None,
+                None,
+                Some("https://build.internal:9876"),
+                &local_default
+            ),
+            "https://build.internal:9876"
+        );
+
+        // SHARDC_COORDINATOR env overrides config file
+        assert_eq!(
+            resolve_login_coordinator_url(
+                None,
+                Some(" https://env.example:9876 "),
+                Some("https://build.internal:9876"),
+                &local_default
+            ),
+            "https://env.example:9876"
+        );
+
+        // Explicit --coordinator overrides everything
+        assert_eq!(
+            resolve_login_coordinator_url(
+                Some(" https://cli.example:9876 "),
+                Some("https://env.example:9876"),
+                Some("https://build.internal:9876"),
+                &local_default
+            ),
+            "https://cli.example:9876"
+        );
     }
 }

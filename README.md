@@ -134,7 +134,7 @@ Drop 3 lines into your workflow to share the exact same remote cache and cloud C
   with:
     coordinator-url: https://build.shardc.dev:9876
     token: ${{ secrets.SHARDC_TOKEN }}
-- run: shardc cargo test --release
+- run: cargo test --release
 ```
 
 ---

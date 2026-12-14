@@ -3,8 +3,9 @@ description: 'Install a verified shardc binary and authenticate with a coordinat
 
 inputs:
   coordinator-url:
-    description: 'Coordinator HTTPS URL (e.g., https://build.shardc.dev:9876)'
-    required: true
+    description: 'Coordinator HTTPS URL (defaults to https://build.shardc.dev:9876)'
+    required: false
+    default: 'https://build.shardc.dev:9876'
   token:
     description: 'Tenant bearer token (pass from repository or environment secrets)'
     required: true
@@ -29,7 +30,7 @@ inputs:
     required: false
     default: 'false'
   configure-cargo:
-    description: 'When true, writes RUSTC_WRAPPER=shardc and CARGO_INCREMENTAL=0 to GITHUB_ENV'
+    description: 'When true, adds the shardc cargo shim to GITHUB_PATH and sets CARGO_INCREMENTAL=0 in GITHUB_ENV'
     required: false
     default: 'true'
   run-doctor:
@@ -58,11 +59,16 @@ runs:
         SHARDC_VERSION: ${{ inputs.version }}
         SHARDC_REPO: ${{ inputs.repository }}
         SHARDC_DOWNLOAD_BASE_URL: ${{ inputs.download-base-url }}
+        CONFIGURE_CARGO: ${{ inputs.configure-cargo }}
       run: |
         set -euo pipefail
         INSTALL_DIR="${RUNNER_TEMP}/shardc/bin"
-        SHARDC_INSTALL_DIR="$INSTALL_DIR" sh "${GITHUB_ACTION_PATH}/../../../scripts/install.sh"
+        SHIM_DIR="${RUNNER_TEMP}/shardc/shims"
+        SHARDC_INSTALL_DIR="$INSTALL_DIR" SHARDC_SHIM_DIR="$SHIM_DIR" sh "${GITHUB_ACTION_PATH}/../../../scripts/install.sh"
         printf '%s\n' "$INSTALL_DIR" >> "$GITHUB_PATH"
+        if [ "$CONFIGURE_CARGO" = "true" ]; then
+          printf '%s\n' "$SHIM_DIR" >> "$GITHUB_PATH"
+        fi
         printf 'binary-path=%s/shardc\n' "$INSTALL_DIR" >> "$GITHUB_OUTPUT"
 
     - id: auth
@@ -111,7 +117,6 @@ runs:
 
         printf 'SHARDC_CONFIG=%s\n' "$CONFIG_PATH" >> "$GITHUB_ENV"
         if [ "$CONFIGURE_CARGO" = "true" ]; then
-          printf 'RUSTC_WRAPPER=shardc\n' >> "$GITHUB_ENV"
           printf 'CARGO_INCREMENTAL=0\n' >> "$GITHUB_ENV"
         fi
 
