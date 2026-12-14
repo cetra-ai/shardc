@@ -18,6 +18,7 @@ pub const FIX_INSTALL_OR_REINSTALL: &str = "install_or_reinstall";
 pub const FIX_UNSET_RUSTC_WRAPPER: &str = "unset_rustc_wrapper";
 pub const FIX_UNSET_DISABLE: &str = "unset_disable";
 pub const FIX_WORKSPACE_CARGO_CONFIG: &str = "fix_workspace_cargo_config";
+pub const FIX_GLOBAL_CARGO_CONFIG: &str = "fix_global_cargo_config";
 
 #[derive(Debug, Clone, Default)]
 pub struct RemediationContext {
@@ -25,6 +26,8 @@ pub struct RemediationContext {
     pub token_path: Option<PathBuf>,
     pub socket_dir: Option<PathBuf>,
     pub workspace_cargo_config_path: Option<PathBuf>,
+    pub global_cargo_config_path: Option<PathBuf>,
+    pub wrapper_env_vars: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -188,13 +191,21 @@ pub fn build_remediation(fix_id: &str, ctx: &RemediationContext) -> Option<Remed
             command: "curl -fsSL https://shardc.dev/install.sh | sh".to_string(),
             description: "Install/update shardc CLI and configure PATH shim".to_string(),
         },
-        FIX_UNSET_RUSTC_WRAPPER => Remediation {
-            id: FIX_UNSET_RUSTC_WRAPPER.to_string(),
-            priority: 40,
-            auto_fixable: false,
-            command: "unset RUSTC_WRAPPER".to_string(),
-            description: "Remove manual RUSTC_WRAPPER override when using cargo shim".to_string(),
-        },
+        FIX_UNSET_RUSTC_WRAPPER => {
+            let command = if ctx.wrapper_env_vars.is_empty() {
+                "unset RUSTC_WRAPPER".to_string()
+            } else {
+                format!("unset {}", ctx.wrapper_env_vars.join(" "))
+            };
+            Remediation {
+                id: FIX_UNSET_RUSTC_WRAPPER.to_string(),
+                priority: 40,
+                auto_fixable: false,
+                command,
+                description: "Remove manual RUSTC_WRAPPER override when using cargo shim"
+                    .to_string(),
+            }
+        }
         FIX_UNSET_DISABLE => Remediation {
             id: FIX_UNSET_DISABLE.to_string(),
             priority: 42,
@@ -202,6 +213,22 @@ pub fn build_remediation(fix_id: &str, ctx: &RemediationContext) -> Option<Remed
             command: "unset SHARDC_DISABLE".to_string(),
             description: "Re-enable remote compilation".to_string(),
         },
+        FIX_GLOBAL_CARGO_CONFIG => {
+            let cfg_str = ctx
+                .global_cargo_config_path
+                .as_deref()
+                .map(shell_quote_path)
+                .unwrap_or_else(|| "~/.cargo/config.toml".to_string());
+            Remediation {
+                id: FIX_GLOBAL_CARGO_CONFIG.to_string(),
+                priority: 32,
+                auto_fixable: false,
+                command: format!("$EDITOR {cfg_str}"),
+                description:
+                    "Remove competing wrapper (kache/sccache) from global Cargo config, or re-run install.sh --disable-other-wrappers"
+                        .to_string(),
+            }
+        }
         FIX_WORKSPACE_CARGO_CONFIG => {
             let cfg_str = ctx
                 .workspace_cargo_config_path
@@ -234,6 +261,8 @@ mod tests {
             token_path: Some(PathBuf::from("/tmp/cfg/token")),
             socket_dir: Some(PathBuf::from("/tmp/shardc-1000")),
             workspace_cargo_config_path: None,
+            global_cargo_config_path: None,
+            wrapper_env_vars: Vec::new(),
         };
         let mut collector = RemediationCollector::new();
         collector.register_fix_id(FIX_UNSET_DISABLE, &ctx);
@@ -277,6 +306,7 @@ mod tests {
             FIX_UNSET_RUSTC_WRAPPER,
             FIX_UNSET_DISABLE,
             FIX_WORKSPACE_CARGO_CONFIG,
+            FIX_GLOBAL_CARGO_CONFIG,
         ];
         let mut non_install_collector = RemediationCollector::new();
         for id in non_install_ids {
@@ -313,6 +343,13 @@ mod tests {
             workspace_cargo_config_path: Some(PathBuf::from(
                 "/Users/alice/My Projects/app/.cargo/config.toml",
             )),
+            global_cargo_config_path: Some(PathBuf::from(
+                "/Users/alice/My Cargo/config.toml",
+            )),
+            wrapper_env_vars: vec![
+                "RUSTC_WRAPPER".to_string(),
+                "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER".to_string(),
+            ],
         };
 
         assert_eq!(
@@ -337,6 +374,18 @@ mod tests {
                 .command,
             "$EDITOR '/Users/alice/My Projects/app/.cargo/config.toml'"
         );
+        assert_eq!(
+            build_remediation(FIX_GLOBAL_CARGO_CONFIG, &ctx_spaces)
+                .unwrap()
+                .command,
+            "$EDITOR '/Users/alice/My Cargo/config.toml'"
+        );
+        assert_eq!(
+            build_remediation(FIX_UNSET_RUSTC_WRAPPER, &ctx_spaces)
+                .unwrap()
+                .command,
+            "unset RUSTC_WRAPPER CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER"
+        );
 
         // Clean paths stay unquoted.
         let ctx_clean = RemediationContext {
@@ -344,12 +393,26 @@ mod tests {
             token_path: Some(PathBuf::from("/home/alice/.config/shardc/token")),
             socket_dir: Some(PathBuf::from("/run/user/1000/shardc")),
             workspace_cargo_config_path: Some(PathBuf::from("/src/app/.cargo/config.toml")),
+            global_cargo_config_path: Some(PathBuf::from("/home/alice/.cargo/config.toml")),
+            wrapper_env_vars: Vec::new(),
         };
         assert_eq!(
             build_remediation(FIX_TOKEN_PERMISSIONS, &ctx_clean)
                 .unwrap()
                 .command,
             "chmod 600 /home/alice/.config/shardc/token"
+        );
+        assert_eq!(
+            build_remediation(FIX_GLOBAL_CARGO_CONFIG, &ctx_clean)
+                .unwrap()
+                .command,
+            "$EDITOR /home/alice/.cargo/config.toml"
+        );
+        assert_eq!(
+            build_remediation(FIX_UNSET_RUSTC_WRAPPER, &ctx_clean)
+                .unwrap()
+                .command,
+            "unset RUSTC_WRAPPER"
         );
     }
 }
