@@ -202,8 +202,7 @@ pub fn build_remediation(fix_id: &str, ctx: &RemediationContext) -> Option<Remed
                 priority: 40,
                 auto_fixable: false,
                 command,
-                description: "Remove manual RUSTC_WRAPPER override when using cargo shim"
-                    .to_string(),
+                description: "Remove conflicting wrapper environment variable(s)".to_string(),
             }
         }
         FIX_UNSET_DISABLE => Remediation {

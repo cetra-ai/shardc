@@ -1128,6 +1128,53 @@ fn resolve_explicit_cargo_target_dir(cargo_args: &[String], cwd: &Path) -> Optio
     )
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WrapperEnvSanitization {
+    remove_keys: Vec<String>,
+    clear_cc_known_wrapper_custom: bool,
+}
+
+fn plan_wrapper_env_sanitization<I>(vars: I) -> WrapperEnvSanitization
+where
+    I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+{
+    let mut remove_keys = Vec::new();
+    let mut clear_cc_known_wrapper_custom = true;
+    for (k_os, v_os) in vars {
+        if k_os == "RUSTDOC" || k_os == "CARGO_BUILD_RUSTDOC" {
+            if is_competing_wrapper_path(Path::new(&v_os))
+                && let Some(key) = k_os.to_str()
+            {
+                remove_keys.push(key.to_string());
+            }
+            continue;
+        }
+        if k_os == "CC_KNOWN_WRAPPER_CUSTOM" {
+            clear_cc_known_wrapper_custom = v_os.is_empty()
+                || v_os
+                    .to_str()
+                    .is_some_and(|s| s.trim().is_empty() || is_competing_wrapper_command(s));
+            continue;
+        }
+        let (Ok(key), Ok(val)) = (k_os.into_string(), v_os.into_string()) else {
+            continue;
+        };
+        let is_runner = key.starts_with("CARGO_TARGET_") && key.ends_with("_RUNNER");
+        let is_cc_var = matches!(
+            key.as_str(),
+            "CC" | "CXX" | "HOST_CC" | "HOST_CXX" | "TARGET_CC" | "TARGET_CXX"
+        ) || key.starts_with("CC_")
+            || key.starts_with("CXX_");
+        if (is_runner || is_cc_var) && is_competing_wrapper_command(&val) {
+            remove_keys.push(key);
+        }
+    }
+    WrapperEnvSanitization {
+        remove_keys,
+        clear_cc_known_wrapper_custom,
+    }
+}
+
 fn should_install_rustdoc_wrapper(
     bwob_enabled: bool,
     remote_rustdoc_tests: bool,
@@ -1186,20 +1233,12 @@ pub async fn run_cargo(
     cmd.env("RUSTC_WORKSPACE_WRAPPER", "");
     cmd.env("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", "");
     cmd.env_remove("CARGO_BUILD_RUSTC_WRAPPER");
-    cmd.env("CC_KNOWN_WRAPPER_CUSTOM", "");
-    for (k_os, v_os) in std::env::vars_os() {
-        let (Ok(key), Ok(val)) = (k_os.into_string(), v_os.into_string()) else {
-            continue;
-        };
-        let is_runner = key.starts_with("CARGO_TARGET_") && key.ends_with("_RUNNER");
-        let is_cc_var = matches!(
-            key.as_str(),
-            "CC" | "CXX" | "HOST_CC" | "HOST_CXX" | "TARGET_CC" | "TARGET_CXX"
-        ) || ((key.starts_with("CC_") || key.starts_with("CXX_"))
-            && key != "CC_KNOWN_WRAPPER_CUSTOM");
-        if (is_runner || is_cc_var) && is_competing_wrapper_command(&val) {
-            cmd.env_remove(&key);
-        }
+    let sanitization = plan_wrapper_env_sanitization(std::env::vars_os());
+    if sanitization.clear_cc_known_wrapper_custom {
+        cmd.env("CC_KNOWN_WRAPPER_CUSTOM", "");
+    }
+    for key in &sanitization.remove_keys {
+        cmd.env_remove(key);
     }
     let is_fix_mode = is_cargo_fix_or_clippy_fix_invocation(cargo_args);
     if is_fix_mode {
@@ -3133,5 +3172,62 @@ mod tests {
                 "expected {val:?} NOT to be detected as competing wrapper"
             );
         }
+    }
+
+    #[test]
+    fn plan_wrapper_env_sanitization_strips_competing_rustdoc_and_preserves_custom_known_wrapper() {
+        use std::ffi::OsString;
+
+        let make_vars = |pairs: &[(&str, &str)]| -> Vec<(OsString, OsString)> {
+            pairs
+                .iter()
+                .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+                .collect()
+        };
+
+        // Unset CC_KNOWN_WRAPPER_CUSTOM -> cleared to "" to block ~/.cargo/config.toml [env]
+        let unset_plan = plan_wrapper_env_sanitization(make_vars(&[
+            ("RUSTDOC", "/home/user/.local/lib/kache/shims/rustdoc"),
+            ("CARGO_BUILD_RUSTDOC", "/usr/bin/sccache"),
+            ("HOST_CC", "kache cc"),
+            ("CC", "/home/user/kache-project/bin/cc"),
+            (
+                "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER",
+                "kache test-runner",
+            ),
+            (
+                "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER",
+                "kache-my-runner",
+            ),
+        ]));
+        assert!(unset_plan.clear_cc_known_wrapper_custom);
+        assert_eq!(
+            unset_plan.remove_keys,
+            vec![
+                "RUSTDOC",
+                "CARGO_BUILD_RUSTDOC",
+                "HOST_CC",
+                "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER",
+            ]
+        );
+
+        // Empty or competing CC_KNOWN_WRAPPER_CUSTOM -> cleared to ""
+        for val in ["", "   ", "kache", "/usr/bin/sccache"] {
+            let plan =
+                plan_wrapper_env_sanitization(make_vars(&[("CC_KNOWN_WRAPPER_CUSTOM", val)]));
+            assert!(
+                plan.clear_cc_known_wrapper_custom,
+                "expected CC_KNOWN_WRAPPER_CUSTOM={val:?} to be cleared"
+            );
+        }
+
+        // Legitimate non-competing CC_KNOWN_WRAPPER_CUSTOM and RUSTDOC -> preserved
+        let custom_plan = plan_wrapper_env_sanitization(make_vars(&[
+            ("CC_KNOWN_WRAPPER_CUSTOM", "/opt/wrappers/my-cc-wrapper"),
+            ("RUSTDOC", "/Users/kache/.rustup/toolchains/stable/bin/rustdoc"),
+            ("CARGO_BUILD_RUSTDOC", "/usr/local/bin/custom-rustdoc"),
+        ]));
+        assert!(!custom_plan.clear_cc_known_wrapper_custom);
+        assert!(custom_plan.remove_keys.is_empty());
     }
 }

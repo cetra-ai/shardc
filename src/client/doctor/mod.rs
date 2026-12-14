@@ -84,16 +84,6 @@ fn first_command_token(value: &str) -> Option<&str> {
     if tok.is_empty() { None } else { Some(tok) }
 }
 
-fn command_invokes_kache(value: &str) -> bool {
-    let Some(tok) = first_command_token(value) else {
-        return false;
-    };
-    Path::new(tok)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| matches!(n, "kache" | "kache.exe"))
-}
-
 fn path_is_kache_shim(path: &Path) -> bool {
     if path.starts_with("/usr/lib/kache") {
         return true;
@@ -539,16 +529,16 @@ pub(crate) fn inspect_agent_env(
         }
     }
 
-    let mut kache_runners: Vec<(String, String)> = std::env::vars()
+    let mut competing_runners: Vec<(String, String)> = std::env::vars()
         .filter(|(k, v)| {
             k.starts_with("CARGO_TARGET_")
                 && k.ends_with("_RUNNER")
-                && command_invokes_kache(v.trim())
+                && value_mentions_competing_wrapper(v.trim())
         })
         .map(|(k, v)| (k, v.trim().to_string()))
         .collect();
-    kache_runners.sort_by(|a, b| a.0.cmp(&b.0));
-    third_party_wrapper_vars.extend(kache_runners);
+    competing_runners.sort_by(|a, b| a.0.cmp(&b.0));
+    third_party_wrapper_vars.extend(competing_runners);
 
     evaluate_agent_env(&AgentEnvFacts {
         config_present,
@@ -3185,12 +3175,18 @@ mod tests {
         )));
         assert!(path_is_kache_shim(Path::new("/usr/lib/kache/rustc")));
 
-        assert!(command_invokes_kache("/home/user/.cargo/bin/kache test-runner"));
-        assert!(command_invokes_kache("kache test-runner"));
-        assert!(command_invokes_kache("'kache' test-runner"));
-        assert!(!command_invokes_kache("kache-my-runner"));
-        assert!(!command_invokes_kache("qemu-aarch64"));
-        assert!(!command_invokes_kache("   "));
+        assert!(value_mentions_competing_wrapper(
+            "/home/user/.cargo/bin/kache test-runner"
+        ));
+        assert!(value_mentions_competing_wrapper("kache test-runner"));
+        assert!(value_mentions_competing_wrapper("'kache' test-runner"));
+        assert!(value_mentions_competing_wrapper("sccache"));
+        assert!(value_mentions_competing_wrapper(
+            "/home/user/.local/lib/kache/shims/cargo"
+        ));
+        assert!(!value_mentions_competing_wrapper("kache-my-runner"));
+        assert!(!value_mentions_competing_wrapper("qemu-aarch64"));
+        assert!(!value_mentions_competing_wrapper("   "));
     }
 
     #[test]

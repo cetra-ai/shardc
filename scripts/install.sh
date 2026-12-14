@@ -451,10 +451,93 @@ backup_once() {
   return 0
 }
 
+AWK_WRAPPER_HELPERS='
+  function strip_outer_quotes(s,    n, q, i, c, prev, inner) {
+    sub(/^[ \t]+/, "", s)
+    sub(/[ \t]+$/, "", s)
+    n = length(s)
+    if (n < 2) return s
+    q = substr(s, 1, 1)
+    if (q != "\"" && q != "\047") return s
+    if (substr(s, n, 1) != q) return s
+    if (q == "\047") {
+      if (index(substr(s, 2, n - 2), "\047") == 0) {
+        return substr(s, 2, n - 2)
+      }
+      return s
+    }
+    prev = ""
+    for (i = 2; i < n; i++) {
+      c = substr(s, i, 1)
+      if (c == "\"" && prev != "\\") {
+        return s
+      }
+      if (c == "\\" && prev == "\\") {
+        prev = ""
+      } else {
+        prev = c
+      }
+    }
+    if (prev == "\\") return s
+    inner = substr(s, 2, n - 2)
+    gsub(/\\"/, "\"", inner)
+    return inner
+  }
+  function first_cmd_token(s,    n, q, i, c, prev, tok) {
+    sub(/^[ \t]+/, "", s)
+    sub(/[ \t]+$/, "", s)
+    if (s == "") return ""
+    s = strip_outer_quotes(s)
+    sub(/^[ \t]+/, "", s)
+    sub(/[ \t]+$/, "", s)
+    if (s == "") return ""
+    q = substr(s, 1, 1)
+    n = length(s)
+    if (q == "\047") {
+      i = index(substr(s, 2), "\047")
+      if (i > 0) return substr(s, 2, i - 1)
+      tok = substr(s, 2)
+      sub(/[ \t].*$/, "", tok)
+      return tok
+    }
+    if (q == "\"") {
+      prev = ""
+      for (i = 2; i <= n; i++) {
+        c = substr(s, i, 1)
+        if (c == "\"" && prev != "\\") {
+          tok = substr(s, 2, i - 2)
+          gsub(/\\"/, "\"", tok)
+          return tok
+        }
+        if (c == "\\" && prev == "\\") {
+          prev = ""
+        } else {
+          prev = c
+        }
+      }
+      tok = substr(s, 2)
+      sub(/[ \t].*$/, "", tok)
+      return tok
+    }
+    sub(/[ \t].*$/, "", s)
+    return s
+  }
+  function classify_wrapper_token(tok) {
+    if (tok == "") return ""
+    if (tok ~ /(^|\/)kache(\.exe)?$/ || tok ~ /(^|\/)kache\/shims(-[^\/]*)?(\/|$)/ || tok ~ /^\/usr\/lib\/kache(\/|$)/) {
+      return "kache"
+    }
+    if (tok ~ /(^|\/)sccache(\.exe)?$/) {
+      return "sccache"
+    }
+    return ""
+  }
+'
+
 run_cargo_config_awk() {
   _rcfg_mode="$1"
   _rcfg_file="$2"
-  LC_ALL=C awk -v mode="$_rcfg_mode" '
+  LC_ALL=C awk -v mode="$_rcfg_mode" "$AWK_WRAPPER_HELPERS"'
     function strip_toml_comment(line,    i, n, c, prev, in_dq, in_sq) {
       in_dq = 0
       in_sq = 0
@@ -477,16 +560,53 @@ run_cargo_config_awk() {
       }
       return line
     }
+    function extract_toml_rhs(rhs,    rest, q, i, n, c, prev) {
+      sub(/^[ \t]+/, "", rhs)
+      sub(/[ \t]+$/, "", rhs)
+      if (substr(rhs, 1, 1) != "{") {
+        return rhs
+      }
+      if (!match(rhs, /(^|[{, \t])value[ \t]*=[ \t]*/)) {
+        return ""
+      }
+      rest = substr(rhs, RSTART + RLENGTH)
+      q = substr(rest, 1, 1)
+      if (q == "\047") {
+        i = index(substr(rest, 2), "\047")
+        if (i > 0) return substr(rest, 1, i + 1)
+        return ""
+      }
+      if (q == "\"") {
+        prev = ""
+        n = length(rest)
+        for (i = 2; i <= n; i++) {
+          c = substr(rest, i, 1)
+          if (c == "\"" && prev != "\\") {
+            return substr(rest, 1, i)
+          }
+          if (c == "\\" && prev == "\\") {
+            prev = ""
+          } else {
+            prev = c
+          }
+        }
+        return ""
+      }
+      return ""
+    }
     {
       clean = strip_toml_comment($0)
       matched = 0
-      if (clean ~ /^[ \t]*(rustc-wrapper|build\.rustc-wrapper|rustc-workspace-wrapper|build\.rustc-workspace-wrapper|rustdoc|build\.rustdoc|HOST_CC|HOST_CXX|CC_KNOWN_WRAPPER_CUSTOM)[ \t]*=[ \t]*.+$/) {
+      if (clean ~ /^[ \t]*(rustc-wrapper|build\.rustc-wrapper|rustc-workspace-wrapper|build\.rustc-workspace-wrapper|rustdoc|build\.rustdoc|HOST_CC|HOST_CXX|CC_KNOWN_WRAPPER_CUSTOM|env\.HOST_CC|env\.HOST_CXX|env\.CC_KNOWN_WRAPPER_CUSTOM)[ \t]*=[ \t]*.+$/) {
         rhs = clean
         sub(/^[ \t]*[^=]*=[ \t]*/, "", rhs)
-        if (rhs ~ /(kache|sccache)/) {
+        kind = classify_wrapper_token(first_cmd_token(extract_toml_rhs(rhs)))
+        if (kind == "kache") {
           matched = 1
-          if (rhs ~ /kache/) k = 1
-          if (rhs ~ /sccache/) s = 1
+          k = 1
+        } else if (kind == "sccache") {
+          matched = 1
+          s = 1
         }
       }
       if (mode == "disable") {
@@ -503,7 +623,7 @@ run_cargo_config_awk() {
         if (s) print "sccache"
       }
     }
-  ' "$_rcfg_file"
+  ' < "$_rcfg_file"
 }
 
 detect_cargo_config_wrappers() {
@@ -512,6 +632,10 @@ detect_cargo_config_wrappers() {
 
 disable_cargo_config_wrappers() {
   _dcc_file="$1"
+  if [ ! -r "$_dcc_file" ]; then
+    printf 'warning: %s is not readable; skipping competing wrapper removal\n' "$_dcc_file" >&2
+    return 1
+  fi
   if [ ! -w "$_dcc_file" ]; then
     printf 'warning: %s is read-only; skipping competing wrapper removal\n' "$_dcc_file" >&2
     return 1
@@ -520,7 +644,7 @@ disable_cargo_config_wrappers() {
     return 1
   fi
   if run_cargo_config_awk "disable" "$_dcc_file" > "$TMP_DIR/edit.tmp"; then
-    if ! cat -- "$TMP_DIR/edit.tmp" > "$_dcc_file" 2>/dev/null; then
+    if ! (cat -- "$TMP_DIR/edit.tmp" > "$_dcc_file") 2>/dev/null; then
       printf 'warning: could not write updated %s; skipping\n' "$_dcc_file" >&2
       return 1
     fi
@@ -534,7 +658,7 @@ disable_cargo_config_wrappers() {
 run_shell_rc_awk() {
   _rsrc_mode="$1"
   _rsrc_file="$2"
-  LC_ALL=C awk -v mode="$_rsrc_mode" '
+  LC_ALL=C awk -v mode="$_rsrc_mode" "$AWK_WRAPPER_HELPERS"'
     function strip_shell_comment(line,    i, n, c, prev, in_dq, in_sq) {
       in_dq = 0
       in_sq = 0
@@ -557,22 +681,30 @@ run_shell_rc_awk() {
       }
       return line
     }
-    function classify_rc_assign(line,    clean, rhs) {
+    function classify_rc_assign(line,    clean, rhs, kind) {
       clean = strip_shell_comment(line)
       if (clean ~ /^[ \t]*(export[ \t]+)?(RUSTC_WRAPPER|RUSTC_WORKSPACE_WRAPPER|CARGO_BUILD_RUSTC_WRAPPER|CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER)=.*$/) {
         rhs = clean
         sub(/^[ \t]*(export[ \t]+)?[^=]*=/, "", rhs)
-        if (rhs ~ /(kache|sccache)/) {
-          if (rhs ~ /kache/) k = 1
-          if (rhs ~ /sccache/) s = 1
+        kind = classify_wrapper_token(first_cmd_token(rhs))
+        if (kind == "kache") {
+          k = 1
           return 1
         }
-      } else if (clean ~ /^[ \t]*set[ \t]+(-[a-zA-Z]+[ \t]+)*(RUSTC_WRAPPER|RUSTC_WORKSPACE_WRAPPER|CARGO_BUILD_RUSTC_WRAPPER|CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER)[ \t]+.*$/) {
+        if (kind == "sccache") {
+          s = 1
+          return 1
+        }
+      } else if (clean ~ /^[ \t]*set[ \t]+((-[a-zA-Z]+|--[a-zA-Z-]+|--)[ \t]+)*(RUSTC_WRAPPER|RUSTC_WORKSPACE_WRAPPER|CARGO_BUILD_RUSTC_WRAPPER|CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER)[ \t]+.*$/) {
         rhs = clean
-        sub(/^[ \t]*set[ \t]+(-[a-zA-Z]+[ \t]+)*(RUSTC_WRAPPER|RUSTC_WORKSPACE_WRAPPER|CARGO_BUILD_RUSTC_WRAPPER|CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER)[ \t]+/, "", rhs)
-        if (rhs ~ /(kache|sccache)/) {
-          if (rhs ~ /kache/) k = 1
-          if (rhs ~ /sccache/) s = 1
+        sub(/^[ \t]*set[ \t]+((-[a-zA-Z]+|--[a-zA-Z-]+|--)[ \t]+)*(RUSTC_WRAPPER|RUSTC_WORKSPACE_WRAPPER|CARGO_BUILD_RUSTC_WRAPPER|CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER)[ \t]+/, "", rhs)
+        kind = classify_wrapper_token(first_cmd_token(rhs))
+        if (kind == "kache") {
+          k = 1
+          return 1
+        }
+        if (kind == "sccache") {
+          s = 1
           return 1
         }
       }
@@ -652,7 +784,7 @@ run_shell_rc_awk() {
         if (s) print "sccache"
       }
     }
-  ' "$_rsrc_file"
+  ' < "$_rsrc_file"
 }
 
 detect_shell_rc_wrappers() {
@@ -661,6 +793,10 @@ detect_shell_rc_wrappers() {
 
 disable_shell_rc_wrappers() {
   _drc_file="$1"
+  if [ ! -r "$_drc_file" ]; then
+    printf 'warning: %s is not readable; skipping competing wrapper removal\n' "$_drc_file" >&2
+    return 1
+  fi
   if [ ! -w "$_drc_file" ]; then
     printf 'warning: %s is read-only; skipping competing wrapper removal\n' "$_drc_file" >&2
     return 1
@@ -669,7 +805,7 @@ disable_shell_rc_wrappers() {
     return 1
   fi
   if run_shell_rc_awk "disable" "$_drc_file" > "$TMP_DIR/edit.tmp"; then
-    if ! cat -- "$TMP_DIR/edit.tmp" > "$_drc_file" 2>/dev/null; then
+    if ! (cat -- "$TMP_DIR/edit.tmp" > "$_drc_file") 2>/dev/null; then
       printf 'warning: could not write updated %s; skipping\n' "$_drc_file" >&2
       return 1
     fi
@@ -712,17 +848,21 @@ if [ -n "$_cargo_home_cand" ]; then
     _cargo_cfg_cand="${_cargo_home_cand}/config"
   fi
   if [ -n "$_cargo_cfg_cand" ]; then
-    _cfg_hits="$(detect_cargo_config_wrappers "$_cargo_cfg_cand")"
-    if [ -n "$_cfg_hits" ]; then
-      HAS_DISK_CONFLICTS="1"
-      CONFLICT_CARGO_CFG="$_cargo_cfg_cand"
-      CONFLICT_SUMMARY="$(append_comma_item "$CONFLICT_SUMMARY" "$(pretty_path "$_cargo_cfg_cand")")"
-      case "$_cfg_hits" in
-        *kache*) CONFLICT_KACHE="1" ;;
-      esac
-      case "$_cfg_hits" in
-        *sccache*) CONFLICT_SCCACHE="1" ;;
-      esac
+    if [ ! -r "$_cargo_cfg_cand" ]; then
+      printf 'warning: %s is not readable; skipping competing wrapper check\n' "$_cargo_cfg_cand" >&2
+    else
+      _cfg_hits="$(detect_cargo_config_wrappers "$_cargo_cfg_cand" || true)"
+      if [ -n "$_cfg_hits" ]; then
+        HAS_DISK_CONFLICTS="1"
+        CONFLICT_CARGO_CFG="$_cargo_cfg_cand"
+        CONFLICT_SUMMARY="$(append_comma_item "$CONFLICT_SUMMARY" "$(pretty_path "$_cargo_cfg_cand")")"
+        case "$_cfg_hits" in
+          *kache*) CONFLICT_KACHE="1" ;;
+        esac
+        case "$_cfg_hits" in
+          *sccache*) CONFLICT_SCCACHE="1" ;;
+        esac
+      fi
     fi
   fi
 fi
@@ -749,7 +889,11 @@ fi
 while IFS= read -r _rc_cand; do
   [ -n "$_rc_cand" ] || continue
   [ -f "$_rc_cand" ] || continue
-  _rc_hits="$(detect_shell_rc_wrappers "$_rc_cand")"
+  if [ ! -r "$_rc_cand" ]; then
+    printf 'warning: %s is not readable; skipping competing wrapper check\n' "$_rc_cand" >&2
+    continue
+  fi
+  _rc_hits="$(detect_shell_rc_wrappers "$_rc_cand" || true)"
   if [ -n "$_rc_hits" ]; then
     HAS_DISK_CONFLICTS="1"
     printf '%s\n' "$_rc_cand" >> "$TMP_DIR/conflict_rcs"
@@ -776,17 +920,82 @@ if [ -n "${HOME:-}" ]; then
 fi
 
 # 4. Active shell env detection
+classify_wrapper_command() {
+  _cwc_val="$1"
+  _cwc_tab="$(printf '\t')"
+  while :; do
+    case "$_cwc_val" in
+      " "*|"$_cwc_tab"*) _cwc_val="${_cwc_val#?}" ;;
+      *) break ;;
+    esac
+  done
+  while :; do
+    case "$_cwc_val" in
+      *" "|*"$_cwc_tab") _cwc_val="${_cwc_val%?}" ;;
+      *) break ;;
+    esac
+  done
+  [ -n "$_cwc_val" ] || return 0
+  case "$_cwc_val" in
+    \"*\")
+      _cwc_inner="${_cwc_val#\"}"
+      _cwc_inner="${_cwc_inner%\"}"
+      case "$_cwc_inner" in
+        *\"*) ;;
+        *) _cwc_val="$_cwc_inner" ;;
+      esac
+      ;;
+    \'*\')
+      _cwc_inner="${_cwc_val#\'}"
+      _cwc_inner="${_cwc_inner%\'}"
+      case "$_cwc_inner" in
+        *\'*) ;;
+        *) _cwc_val="$_cwc_inner" ;;
+      esac
+      ;;
+  esac
+  while :; do
+    case "$_cwc_val" in
+      " "*|"$_cwc_tab"*) _cwc_val="${_cwc_val#?}" ;;
+      *) break ;;
+    esac
+  done
+  case "$_cwc_val" in
+    \"*)
+      _cwc_tok="${_cwc_val#\"}"
+      _cwc_tok="${_cwc_tok%%\"*}"
+      ;;
+    \'*)
+      _cwc_tok="${_cwc_val#\'}"
+      _cwc_tok="${_cwc_tok%%\'*}"
+      ;;
+    *)
+      _cwc_tok="${_cwc_val%% *}"
+      _cwc_tok="${_cwc_tok%%"$_cwc_tab"*}"
+      ;;
+  esac
+  case "$_cwc_tok" in
+    kache|kache.exe|*/kache|*/kache.exe|\
+    kache/shims|kache/shims/*|kache/shims-*|*/kache/shims|*/kache/shims/*|*/kache/shims-*|\
+    /usr/lib/kache|/usr/lib/kache/*)
+      printf 'kache\n'
+      ;;
+    sccache|sccache.exe|*/sccache|*/sccache.exe)
+      printf 'sccache\n'
+      ;;
+  esac
+}
+
 check_wrapper_env_var() {
   _cwe_name="$1"
   _cwe_val="$2"
-  case "$_cwe_val" in
-    *kache*)
+  _cwe_kind="$(classify_wrapper_command "$_cwe_val")"
+  case "$_cwe_kind" in
+    kache)
       CONFLICT_KACHE="1"
       ACTIVE_CONFLICT_ENV_VARS="$(append_space_item "$ACTIVE_CONFLICT_ENV_VARS" "$_cwe_name")"
       ;;
-  esac
-  case "$_cwe_val" in
-    *sccache*)
+    sccache)
       CONFLICT_SCCACHE="1"
       ACTIVE_CONFLICT_ENV_VARS="$(append_space_item "$ACTIVE_CONFLICT_ENV_VARS" "$_cwe_name")"
       ;;
@@ -797,13 +1006,22 @@ check_wrapper_env_var "RUSTC_WORKSPACE_WRAPPER" "${RUSTC_WORKSPACE_WRAPPER:-}"
 check_wrapper_env_var "CARGO_BUILD_RUSTC_WRAPPER" "${CARGO_BUILD_RUSTC_WRAPPER:-}"
 check_wrapper_env_var "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER" "${CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER:-}"
 
-env | LC_ALL=C awk -F= '$1 ~ /^CARGO_TARGET_.*_RUNNER$/ { v = substr($0, length($1) + 2); if (v ~ /kache/) print $1 }' | LC_ALL=C sort > "$TMP_DIR/runner_vars"
-while IFS= read -r _rv; do
+env | LC_ALL=C awk -F= "$AWK_WRAPPER_HELPERS"'
+  $1 ~ /^CARGO_TARGET_.*_RUNNER$/ {
+    v = substr($0, length($1) + 2)
+    kind = classify_wrapper_token(first_cmd_token(v))
+    if (kind != "") print $1 " " kind
+  }
+' | LC_ALL=C sort > "$TMP_DIR/runner_vars"
+while IFS=' ' read -r _rv _rk; do
   [ -n "$_rv" ] || continue
   case "$_rv" in
     *[!A-Za-z0-9_]*) continue ;;
   esac
-  CONFLICT_KACHE="1"
+  case "$_rk" in
+    kache) CONFLICT_KACHE="1" ;;
+    sccache) CONFLICT_SCCACHE="1" ;;
+  esac
   ACTIVE_CONFLICT_ENV_VARS="$(append_space_item "$ACTIVE_CONFLICT_ENV_VARS" "$_rv")"
 done < "$TMP_DIR/runner_vars"
 
