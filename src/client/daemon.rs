@@ -14320,6 +14320,8 @@ esac
             supports_crates_io_fetch: false,
             advertised_burst_cores: 0,
             supports_auto_install: false,
+            isolation_mode: String::new(),
+            cas_max_bytes: None,
         };
 
         let snap = ClusterHostSnapshot::from_status(&linux_only);
@@ -14480,6 +14482,8 @@ esac
             supports_crates_io_fetch: false,
             advertised_burst_cores: 0,
             supports_auto_install: false,
+            isolation_mode: String::new(),
+            cas_max_bytes: None,
         };
         let snap = ClusterHostSnapshot::from_status(&status);
 
@@ -16971,6 +16975,8 @@ esac
                     supports_crates_io_fetch: self.supports_crates_io_fetch.load(Ordering::Acquire),
                     advertised_burst_cores: 0,
                     supports_auto_install: false,
+                    isolation_mode: String::new(),
+                    cas_max_bytes: None,
                 }))
             }
 
@@ -19573,6 +19579,8 @@ esac
                     supports_crates_io_fetch: false,
                     advertised_burst_cores: 0,
                     supports_auto_install: false,
+                    isolation_mode: String::new(),
+                    cas_max_bytes: None,
                 }))
             }
 
@@ -20012,6 +20020,8 @@ esac
             supports_crates_io_fetch: false,
             advertised_burst_cores: 0,
             supports_auto_install: false,
+            isolation_mode: String::new(),
+            cas_max_bytes: None,
         };
         assert_eq!(
             ClusterCapabilities::from_status(&empty),
@@ -20056,6 +20066,8 @@ esac
             supports_crates_io_fetch: false,
             advertised_burst_cores: 0,
             supports_auto_install: false,
+            isolation_mode: String::new(),
+            cas_max_bytes: None,
         };
         assert_eq!(
             ClusterCapabilities::from_status(&gated_status),
@@ -20161,6 +20173,8 @@ esac
             supports_crates_io_fetch: true,
             advertised_burst_cores: 0,
             supports_auto_install: false,
+            isolation_mode: String::new(),
+            cas_max_bytes: None,
         };
         assert_eq!(
             ClusterCapabilities::from_status(&mixed_status),
@@ -20399,6 +20413,8 @@ esac
             supports_crates_io_fetch: false,
             advertised_burst_cores: 0,
             supports_auto_install: false,
+            isolation_mode: String::new(),
+            cas_max_bytes: None,
         };
         let caps_none = ClusterCapabilities::from_status(&no_clippy_status);
         assert!(!caps_none.has_clippy_worker);
@@ -20525,6 +20541,8 @@ esac
             supports_crates_io_fetch: false,
             advertised_burst_cores: 0,
             supports_auto_install: false,
+            isolation_mode: String::new(),
+            cas_max_bytes: None,
         };
         let caps_none = ClusterCapabilities::from_status(&no_rustdoc_status);
         assert!(!caps_none.has_rustdoc_worker);
@@ -22205,6 +22223,8 @@ esac
                     supports_crates_io_fetch: true,
                     advertised_burst_cores: 0,
                     supports_auto_install: false,
+                    isolation_mode: String::new(),
+                    cas_max_bytes: None,
                 }))
             }
 
@@ -22478,6 +22498,8 @@ esac
                     supports_crates_io_fetch: true,
                     advertised_burst_cores: 0,
                     supports_auto_install: false,
+                    isolation_mode: String::new(),
+                    cas_max_bytes: None,
                 }))
             }
 
@@ -22774,6 +22796,8 @@ esac
                     supports_crates_io_fetch: true,
                     advertised_burst_cores: 0,
                     supports_auto_install: false,
+                    isolation_mode: String::new(),
+                    cas_max_bytes: None,
                 }))
             }
 
@@ -29587,6 +29611,8 @@ esac
                     supports_crates_io_fetch: true,
                     advertised_burst_cores: 0,
                     supports_auto_install: false,
+                    isolation_mode: String::new(),
+                    cas_max_bytes: None,
                 }))
             }
 

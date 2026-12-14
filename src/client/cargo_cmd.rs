@@ -1588,6 +1588,8 @@ mod tests {
             supports_crates_io_fetch: false,
             advertised_burst_cores: 0,
             supports_auto_install: false,
+            isolation_mode: String::new(),
+            cas_max_bytes: None,
         };
 
         assert_eq!(
@@ -1819,6 +1821,8 @@ mod tests {
             supports_crates_io_fetch: false,
             advertised_burst_cores: 0,
             supports_auto_install: false,
+            isolation_mode: String::new(),
+            cas_max_bytes: None,
         };
 
         assert_eq!(

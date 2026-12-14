@@ -1180,6 +1180,43 @@ fn build_crates_io_fetcher(config: &CoordinatorConfig) -> Option<Arc<CratesIoFet
     }
 }
 
+pub(crate) fn compute_cluster_isolation_mode<'a>(
+    worker_sandbox_modes: impl Iterator<Item = &'a str>,
+    require_microvm_workers: bool,
+    require_sandboxed_workers: bool,
+) -> String {
+    let mut any_worker = false;
+    let mut has_kvm = false;
+    let mut has_ns = false;
+    let mut has_none = false;
+    for mode in worker_sandbox_modes {
+        any_worker = true;
+        match mode {
+            crate::config::SANDBOX_MODE_KVM_MICROVM => has_kvm = true,
+            crate::config::SANDBOX_MODE_LINUX_NS => has_ns = true,
+            _ => has_none = true,
+        }
+    }
+    if any_worker {
+        let kinds = usize::from(has_kvm) + usize::from(has_ns) + usize::from(has_none);
+        if kinds > 1 {
+            "mixed".to_string()
+        } else if has_kvm {
+            crate::config::SANDBOX_MODE_KVM_MICROVM.to_string()
+        } else if has_ns {
+            crate::config::SANDBOX_MODE_LINUX_NS.to_string()
+        } else {
+            crate::config::SANDBOX_MODE_NONE.to_string()
+        }
+    } else if require_microvm_workers {
+        crate::config::SANDBOX_MODE_KVM_MICROVM.to_string()
+    } else if require_sandboxed_workers {
+        "sandboxed".to_string()
+    } else {
+        String::new()
+    }
+}
+
 impl CoordinatorState {
     pub fn new(
         cas: Arc<CasStore>,
@@ -4153,6 +4190,13 @@ impl CoordinatorState {
         };
 
         let supports_auto_install = workers.iter().any(|w| w.auto_install_toolchains);
+        let isolation_mode = compute_cluster_isolation_mode(
+            workers.iter().map(|w| w.sandbox_mode.as_str()),
+            self.config.require_microvm_workers,
+            self.config.resolved_require_sandboxed_workers(),
+        );
+        let max_b = self.cas.max_bytes();
+        let cas_max_bytes = if max_b > 0 { Some(max_b) } else { None };
         let cas_stats = self.cas.stats();
         let action_cache_entries = self.action_cache.entry_count()?;
 
@@ -4172,6 +4216,8 @@ impl CoordinatorState {
                 None,
             ),
             supports_auto_install,
+            isolation_mode,
+            cas_max_bytes,
         })
     }
 
@@ -4314,15 +4360,21 @@ impl CoordinatorState {
                     Option<CanonicalClangKey>,
                 );
 
-                let (grouped, any_worker_auto_install): (BTreeMap<GroupKey, GroupAcc>, bool) = {
+                let (grouped, any_worker_auto_install, worker_sandbox_modes): (
+                    BTreeMap<GroupKey, GroupAcc>,
+                    bool,
+                    Vec<String>,
+                ) = {
                     let inner = self.inner.lock().expect("coordinator state mutex poisoned");
                     let mut map: BTreeMap<GroupKey, GroupAcc> = BTreeMap::new();
                     let mut any_auto_install = false;
+                    let mut sandbox_modes = Vec::new();
                     for w in inner.workers.values() {
                         if w.draining || !worker_matches_access(w, &access) {
                             continue;
                         }
                         any_auto_install |= w.auto_install_toolchains;
+                        sandbox_modes.push(w.sandbox_mode.clone());
                         let mut canonical_toolchains: Vec<CanonicalToolchainKey> = w
                             .toolchains
                             .iter()
@@ -4352,8 +4404,13 @@ impl CoordinatorState {
                             acc.speed_score = w.last_speed_score;
                         }
                     }
-                    (map, any_auto_install)
+                    (map, any_auto_install, sandbox_modes)
                 };
+                let isolation_mode = compute_cluster_isolation_mode(
+                    worker_sandbox_modes.iter().map(String::as_str),
+                    access.require_microvm,
+                    access.require_sandboxed,
+                );
                 let supports_auto_install = access.allow_auto_install && any_worker_auto_install;
 
                 let mut raw_slots_per_group = Vec::with_capacity(grouped.len());
@@ -4523,6 +4580,8 @@ impl CoordinatorState {
                         slot_cap,
                     ),
                     supports_auto_install,
+                    isolation_mode,
+                    cas_max_bytes: None,
                 })
             }
         }
@@ -15126,5 +15185,175 @@ mod tests {
             .collect();
         assert!(rustdoc_flags.contains(&true));
         assert!(rustdoc_flags.contains(&false));
+    }
+
+    #[test]
+    fn compute_cluster_isolation_mode_covers_workers_and_scaled_to_zero_policies() {
+        use crate::config::{
+            SANDBOX_MODE_KVM_MICROVM, SANDBOX_MODE_LINUX_NS, SANDBOX_MODE_NONE,
+        };
+
+        assert_eq!(
+            compute_cluster_isolation_mode(
+                [SANDBOX_MODE_KVM_MICROVM, SANDBOX_MODE_KVM_MICROVM].into_iter(),
+                false,
+                false,
+            ),
+            "kvm-microvm"
+        );
+        assert_eq!(
+            compute_cluster_isolation_mode([SANDBOX_MODE_LINUX_NS].into_iter(), false, false),
+            "linux-ns"
+        );
+        assert_eq!(
+            compute_cluster_isolation_mode([SANDBOX_MODE_NONE].into_iter(), false, false),
+            "none"
+        );
+        assert_eq!(
+            compute_cluster_isolation_mode([""].into_iter(), false, false),
+            "none"
+        );
+        assert_eq!(
+            compute_cluster_isolation_mode(
+                [SANDBOX_MODE_KVM_MICROVM, SANDBOX_MODE_LINUX_NS].into_iter(),
+                false,
+                false,
+            ),
+            "mixed"
+        );
+        assert_eq!(
+            compute_cluster_isolation_mode(
+                [SANDBOX_MODE_LINUX_NS, SANDBOX_MODE_NONE].into_iter(),
+                false,
+                false,
+            ),
+            "mixed"
+        );
+        assert_eq!(
+            compute_cluster_isolation_mode(std::iter::empty(), true, true),
+            "kvm-microvm"
+        );
+        assert_eq!(
+            compute_cluster_isolation_mode(std::iter::empty(), true, false),
+            "kvm-microvm"
+        );
+        assert_eq!(
+            compute_cluster_isolation_mode(std::iter::empty(), false, true),
+            "sandboxed"
+        );
+        assert_eq!(
+            compute_cluster_isolation_mode(std::iter::empty(), false, false),
+            ""
+        );
+    }
+
+    #[test]
+    fn cluster_status_exposes_isolation_mode_and_hides_cas_max_bytes_from_tenants() {
+        use crate::config::{SANDBOX_MODE_KVM_MICROVM, SANDBOX_MODE_LINUX_NS};
+
+        let tc = ToolchainInfo {
+            rustc_release: "1.99.0-nightly".to_string(),
+            commit_hash: "c-main".to_string(),
+            commit_date: "2026-11-03".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "21.1".to_string(),
+            target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+            cgu_sharding_supported: false,
+            supports_sysroot_lld_linking: false,
+            bitcode_sharding_supported: false,
+            llvm_targets: Vec::new(),
+            parallel_frontend_supported: false,
+            cranelift_supported: false,
+            supports_darwin_lld_linking: false,
+            clippy_supported: false,
+            rustdoc_supported: false,
+        };
+        let worker_principal = AuthPrincipal::Worker {
+            token_id: "tok_w".to_string(),
+            allowed_pools: vec![crate::config::DEFAULT_TENANT_POOL.to_string()],
+            worker_id_prefix: None,
+        };
+        let tenant = AuthPrincipal::Tenant {
+            token_id: "tok_t1".to_string(),
+            tenant_id: "acme".to_string(),
+            allowed_pools: vec![crate::config::DEFAULT_TENANT_POOL.to_string()],
+            quotas: Default::default(),
+            suspended: false,
+        };
+        let admin = AuthPrincipal::Admin {
+            token_id: "tok_admin".to_string(),
+        };
+
+        // 1. Multi-tenant with kvm-microvm + linux-ns workers (require_microvm=false -> mixed).
+        let dir1 = TempDir::new().unwrap();
+        let cfg1 = Config {
+            data_dir: Some(dir1.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                require_microvm_workers: false,
+                cas_max_bytes: 8 * 1024 * 1024,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state1 = CoordinatorState::open(&cfg1).unwrap();
+        let register = |state: &CoordinatorState, principal: &AuthPrincipal, id: &str, mode: &str| {
+            let (tx, rx) = mpsc::channel(8);
+            let (sd_tx, _sd_rx) = oneshot::channel();
+            state
+                .register_worker_for_principal(
+                    principal,
+                    state.alloc_session_id(),
+                    WorkerRegister {
+                        worker_id: id.to_string(),
+                        cpu_cores: 4,
+                        max_concurrent_jobs: 4,
+                        toolchains: vec![tc.clone()],
+                        tenant_pool: crate::config::DEFAULT_TENANT_POOL.to_string(),
+                        sandbox_mode: mode.to_string(),
+                        ..Default::default()
+                    },
+                    tx,
+                    sd_tx,
+                )
+                .unwrap();
+            rx
+        };
+
+        let _rx1 = register(&state1, &worker_principal, "w-kvm", SANDBOX_MODE_KVM_MICROVM);
+        let tenant_kvm = state1.cluster_status_for_principal(&tenant, None).unwrap();
+        assert_eq!(tenant_kvm.isolation_mode, "kvm-microvm");
+        assert_eq!(tenant_kvm.cas_max_bytes, None);
+        assert_eq!(tenant_kvm.workers[0].sandbox_mode, "");
+
+        let _rx2 = register(&state1, &worker_principal, "w-ns", SANDBOX_MODE_LINUX_NS);
+        let tenant_mixed = state1.cluster_status_for_principal(&tenant, None).unwrap();
+        assert_eq!(tenant_mixed.isolation_mode, "mixed");
+        assert_eq!(tenant_mixed.cas_max_bytes, None);
+        assert_eq!(tenant_mixed.workers.len(), 1);
+        assert_eq!(tenant_mixed.workers[0].sandbox_mode, "");
+
+        let admin_status = state1.cluster_status_for_principal(&admin, None).unwrap();
+        assert_eq!(admin_status.isolation_mode, "mixed");
+        assert_eq!(admin_status.cas_max_bytes, Some(8 * 1024 * 1024));
+
+        // 2. Legacy/S3-only mode with cas_max_bytes = 0 omits cas_max_bytes (None) and uses scaled-to-zero policy floor.
+        let dir2 = TempDir::new().unwrap();
+        let cfg2 = Config {
+            data_dir: Some(dir2.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: false,
+                require_microvm_workers: true,
+                cas_max_bytes: 0,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state2 = CoordinatorState::open(&cfg2).unwrap();
+        let legacy_status = state2
+            .cluster_status_for_principal(&AuthPrincipal::Legacy, None)
+            .unwrap();
+        assert_eq!(legacy_status.isolation_mode, "kvm-microvm");
+        assert_eq!(legacy_status.cas_max_bytes, None);
     }
 }

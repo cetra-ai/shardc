@@ -7982,6 +7982,7 @@ impl IdentityService for IdentityServiceImpl {
             trial_max_active_compile_ms: trial_status.max_active_compile_ms,
             trial_expires_at_unix_secs: trial_status.expires_at_unix_secs,
             trial_limit_reached: trial_status.limit_reached,
+            coordinator_version: Some(env!("CARGO_PKG_VERSION").to_string()),
         }))
     }
 }

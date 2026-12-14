@@ -8260,6 +8260,8 @@ mod tests {
             supports_crates_io_fetch: false,
             advertised_burst_cores: 0,
             supports_auto_install: false,
+            isolation_mode: String::new(),
+            cas_max_bytes: None,
         };
         let empty_text = format_cluster_status("http://127.0.0.1:9876", &empty_status);
         assert!(empty_text.contains("Coordinator: http://127.0.0.1:9876\n"));
@@ -8344,6 +8346,8 @@ mod tests {
             supports_crates_io_fetch: false,
             advertised_burst_cores: 0,
             supports_auto_install: false,
+            isolation_mode: String::new(),
+            cas_max_bytes: None,
         };
         let text = format_cluster_status("http://10.0.0.1:9876", &populated_status);
         assert!(text.contains("Coordinator: http://10.0.0.1:9876\n"));
@@ -8389,6 +8393,8 @@ mod tests {
             supports_crates_io_fetch: false,
             advertised_burst_cores: 0,
             supports_auto_install: false,
+            isolation_mode: String::new(),
+            cas_max_bytes: None,
         };
         let rtt_text = format_cluster_status("http://10.0.0.1:9876", &rtt_status);
         assert!(rtt_text.contains("w-wan: 0/16 jobs, 16 cores, speed=3.62, rtt=191.0ms, glibc=n/a"));
@@ -8436,6 +8442,8 @@ mod tests {
             supports_crates_io_fetch: false,
             advertised_burst_cores: 0,
             supports_auto_install: false,
+            isolation_mode: String::new(),
+            cas_max_bytes: None,
         };
         let rendered = format_cluster_status("http://127.0.0.1:9876", &status);
         let anon_line = rendered
@@ -8834,6 +8842,8 @@ mod tests {
             supports_crates_io_fetch: false,
             advertised_burst_cores: 0,
             supports_auto_install: false,
+            isolation_mode: String::new(),
+            cas_max_bytes: None,
         };
         let rendered = format_cluster_status("http://127.0.0.1:9876", &status);
         assert!(rendered.contains("1.90.0 (x86_64-unknown-linux-gnu [+aarch64-apple-darwin])"));
@@ -9009,6 +9019,8 @@ mod tests {
             supports_crates_io_fetch: false,
             advertised_burst_cores: 0,
             supports_auto_install: false,
+            isolation_mode: String::new(),
+            cas_max_bytes: None,
         };
 
         let rendered = format_cluster_status("http://127.0.0.1:9876", &status);
@@ -9286,6 +9298,8 @@ mod tests {
                     supports_crates_io_fetch: false,
                     advertised_burst_cores: 0,
                     supports_auto_install: false,
+                    isolation_mode: String::new(),
+                    cas_max_bytes: None,
                 }))
             }
 
