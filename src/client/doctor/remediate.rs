@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::model::{DoctorCheckV2, Remediation};
 
@@ -65,6 +65,20 @@ impl RemediationCollector {
     }
 }
 
+fn shell_quote_path(p: &Path) -> String {
+    let s = p.display().to_string();
+    if !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+' | b':' | b'@')
+        })
+    {
+        s
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
 pub fn build_remediation(fix_id: &str, ctx: &RemediationContext) -> Option<Remediation> {
     let rem = match fix_id {
         FIX_LOGIN_OR_CONFIGURE => Remediation {
@@ -85,8 +99,8 @@ pub fn build_remediation(fix_id: &str, ctx: &RemediationContext) -> Option<Remed
         FIX_CONFIG => {
             let cfg_str = ctx
                 .config_path
-                .as_ref()
-                .map(|p| p.display().to_string())
+                .as_deref()
+                .map(shell_quote_path)
                 .unwrap_or_else(|| "<config_path>".to_string());
             Remediation {
                 id: FIX_CONFIG.to_string(),
@@ -120,8 +134,8 @@ pub fn build_remediation(fix_id: &str, ctx: &RemediationContext) -> Option<Remed
         FIX_TOKEN_PERMISSIONS => {
             let tok_str = ctx
                 .token_path
-                .as_ref()
-                .map(|p| p.display().to_string())
+                .as_deref()
+                .map(shell_quote_path)
                 .unwrap_or_else(|| "<token_path>".to_string());
             Remediation {
                 id: FIX_TOKEN_PERMISSIONS.to_string(),
@@ -134,8 +148,8 @@ pub fn build_remediation(fix_id: &str, ctx: &RemediationContext) -> Option<Remed
         FIX_DAEMON_SOCKET_DIR => {
             let dir_str = ctx
                 .socket_dir
-                .as_ref()
-                .map(|p| p.display().to_string())
+                .as_deref()
+                .map(shell_quote_path)
                 .unwrap_or_else(|| "<socket_dir>".to_string());
             Remediation {
                 id: FIX_DAEMON_SOCKET_DIR.to_string(),
@@ -191,8 +205,8 @@ pub fn build_remediation(fix_id: &str, ctx: &RemediationContext) -> Option<Remed
         FIX_WORKSPACE_CARGO_CONFIG => {
             let cfg_str = ctx
                 .workspace_cargo_config_path
-                .as_ref()
-                .map(|p| p.display().to_string())
+                .as_deref()
+                .map(shell_quote_path)
                 .unwrap_or_else(|| ".cargo/config.toml".to_string());
             Remediation {
                 id: FIX_WORKSPACE_CARGO_CONFIG.to_string(),
@@ -284,5 +298,58 @@ mod tests {
         assert_eq!(install_rems[0].id, FIX_INSTALL_OR_REINSTALL);
         assert!(!install_rems[0].auto_fixable);
         assert!(install_rems[0].command.contains("https://shardc.dev/install.sh"));
+    }
+
+    #[test]
+    fn shell_quotes_paths_with_spaces_for_remediation_commands() {
+        let ctx_spaces = RemediationContext {
+            config_path: Some(PathBuf::from(
+                "/Users/alice/Library/Application Support/shardc/config.toml",
+            )),
+            token_path: Some(PathBuf::from(
+                "/Users/alice/Library/Application Support/shardc/token",
+            )),
+            socket_dir: Some(PathBuf::from("/tmp/shardc dir/run")),
+            workspace_cargo_config_path: Some(PathBuf::from(
+                "/Users/alice/My Projects/app/.cargo/config.toml",
+            )),
+        };
+
+        assert_eq!(
+            build_remediation(FIX_CONFIG, &ctx_spaces).unwrap().command,
+            "$EDITOR '/Users/alice/Library/Application Support/shardc/config.toml'"
+        );
+        assert_eq!(
+            build_remediation(FIX_TOKEN_PERMISSIONS, &ctx_spaces)
+                .unwrap()
+                .command,
+            "chmod 600 '/Users/alice/Library/Application Support/shardc/token'"
+        );
+        assert_eq!(
+            build_remediation(FIX_DAEMON_SOCKET_DIR, &ctx_spaces)
+                .unwrap()
+                .command,
+            "chmod 700 '/tmp/shardc dir/run'"
+        );
+        assert_eq!(
+            build_remediation(FIX_WORKSPACE_CARGO_CONFIG, &ctx_spaces)
+                .unwrap()
+                .command,
+            "$EDITOR '/Users/alice/My Projects/app/.cargo/config.toml'"
+        );
+
+        // Clean paths stay unquoted.
+        let ctx_clean = RemediationContext {
+            config_path: Some(PathBuf::from("/home/alice/.config/shardc/config.toml")),
+            token_path: Some(PathBuf::from("/home/alice/.config/shardc/token")),
+            socket_dir: Some(PathBuf::from("/run/user/1000/shardc")),
+            workspace_cargo_config_path: Some(PathBuf::from("/src/app/.cargo/config.toml")),
+        };
+        assert_eq!(
+            build_remediation(FIX_TOKEN_PERMISSIONS, &ctx_clean)
+                .unwrap()
+                .command,
+            "chmod 600 /home/alice/.config/shardc/token"
+        );
     }
 }

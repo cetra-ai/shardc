@@ -112,6 +112,9 @@ fn fix_token_permissions(ctx: &FixContext<'_>) -> FixResult {
         let mut parent_tightened = false;
         if let (Some(parent), Some(dedicated)) =
             (token_path.parent(), ctx.dedicated_config_dir.as_deref())
+            && std::fs::symlink_metadata(dedicated).is_ok_and(|m| {
+                m.file_type().is_dir() && !m.file_type().is_symlink() && m.uid() == euid
+            })
             && paths_match(parent, dedicated)
             && let Ok(p_meta) = std::fs::symlink_metadata(parent)
             && p_meta.file_type().is_dir()
@@ -531,6 +534,61 @@ mod tests {
                 .mode()
                 & 0o777,
             0o644
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fix_token_permissions_refuses_symlinked_dedicated_config_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let custom_parent = tmp.path().join("custom_parent");
+        std::fs::create_dir_all(&custom_parent).unwrap();
+        std::fs::set_permissions(&custom_parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let token_path = custom_parent.join("token");
+        std::fs::write(&token_path, "secret-token\n").unwrap();
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let dedicated_symlink = tmp.path().join("dedicated_link");
+        std::os::unix::fs::symlink(&custom_parent, &dedicated_symlink).unwrap();
+
+        let cfg = Config {
+            client: ClientConfig {
+                auth_token_file: Some(token_path.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let ctx = FixContext {
+            config: Some(&cfg),
+            dedicated_config_dir: Some(dedicated_symlink),
+            xdg_runtime_dir: None,
+            shim_dir: None,
+            self_exe: None,
+        };
+        let res = apply_safe_fixes_with_env(
+            &report_with_auto_fix(FIX_TOKEN_PERMISSIONS),
+            &ctx,
+            &|_| None,
+        )
+        .await;
+        assert_eq!(res.len(), 1);
+        assert!(res[0].applied, "expected applied=true, got {:?}", res);
+        assert_eq!(
+            std::fs::metadata(&token_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        // Symlinked dedicated_config_dir must NEVER tighten custom_parent!
+        assert_eq!(
+            std::fs::metadata(&custom_parent)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
         );
     }
 

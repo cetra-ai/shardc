@@ -904,8 +904,8 @@ fn format_bytes_compact(bytes: u64) -> String {
 fn concise_error_message(err: &anyhow::Error) -> String {
     let root = err.root_cause().to_string();
     let first_line = root.lines().next().unwrap_or(&root).trim();
-    if first_line.len() > 120 {
-        format!("{}...", &first_line[..117])
+    if first_line.chars().count() > 120 {
+        format!("{}...", first_line.chars().take(117).collect::<String>())
     } else {
         first_line.to_string()
     }
@@ -1823,6 +1823,8 @@ async fn inspect_cluster_section(
                                 .any(|t| t == &tc.host_triple)
                     })
                 });
+                let auto_install_available = status.supports_auto_install
+                    || status.workers.iter().any(|w| w.auto_install_toolchains);
                 meta_parts.push(tc.host_triple.clone());
                 if !status.isolation_mode.is_empty() {
                     meta_parts.push(format!("isolation={}", status.isolation_mode));
@@ -1839,7 +1841,7 @@ async fn inspect_cluster_section(
                         detail: None,
                         fix_id: None,
                     });
-                } else if !exact_commit_match && !status.supports_auto_install {
+                } else if !exact_commit_match && !auto_install_available {
                     let short_commit = tc
                         .commit_hash
                         .get(..8)
@@ -2021,11 +2023,13 @@ async fn inspect_cluster_section(
                 .iter()
                 .filter(|w| w.supports_native_linking)
                 .count();
+            let auto_install_available = status.supports_auto_install
+                || status.workers.iter().any(|w| w.auto_install_toolchains);
             let mut caps = Vec::new();
-            if clippy_cnt > 0 || status.supports_auto_install {
+            if clippy_cnt > 0 || auto_install_available {
                 caps.push("clippy");
             }
-            if rustdoc_cnt > 0 || status.supports_auto_install {
+            if rustdoc_cnt > 0 || auto_install_available {
                 caps.push("rustdoc");
             }
             if clang_cnt > 0 {
@@ -2334,8 +2338,8 @@ async fn collect_doctor_report_with_env(
     };
 
     // 2. Concurrent local toolchain, glibc, linker, and macOS probes
-    let probe_dir = opts.dir.as_deref().filter(|d| d.is_dir());
-    let tc_probe_fut = workspace::probe_rustc_vv_bounded(probe_dir);
+    let effective_probe_dir = opts.dir.as_deref().filter(|d| d.is_dir()).unwrap_or(&cwd);
+    let tc_probe_fut = workspace::probe_rustc_vv_bounded(Some(effective_probe_dir));
     let glibc_fut = tokio::task::spawn_blocking(detect_glibc_version);
 
     let linker_fut = async {
@@ -2473,7 +2477,6 @@ async fn collect_doctor_report_with_env(
 
     // 3. Daemon, Cluster, and Workspace sections (concurrent)
     let ws_dir = opts.dir.clone().unwrap_or_else(|| cwd.clone());
-    let effective_probe_dir = probe_dir.unwrap_or(&cwd);
     let ((daemon_section, daemon_socket_dir), (cluster_section, fetched_cluster_status), ws_local) =
         tokio::join!(
             inspect_daemon_section(loaded_cfg.as_ref()),
@@ -3145,5 +3148,28 @@ mod tests {
                 .unwrap_or("")
                 .contains("clippy=1, rustdoc=1")
         );
+    }
+
+    #[test]
+    fn concise_error_message_truncates_multibyte_utf8_safely() {
+        // 50 4-byte emoji = 200 bytes, 50 chars -> not truncated.
+        let fifty_emojis = "🦀".repeat(50);
+        assert!(fifty_emojis.len() > 120);
+        let msg_short = concise_error_message(&anyhow::anyhow!("{fifty_emojis}"));
+        assert_eq!(msg_short, fifty_emojis);
+
+        // 130 4-byte emoji = 520 bytes, 130 chars -> truncated at 117 chars + "...".
+        let many_emojis = "🦀".repeat(130);
+        let msg_long = concise_error_message(&anyhow::anyhow!("{many_emojis}\nsecond line"));
+        assert_eq!(msg_long.chars().count(), 120);
+        assert!(msg_long.ends_with("..."));
+        assert_eq!(msg_long, format!("{}...", "🦀".repeat(117)));
+
+        // Mixed ASCII + multi-byte right across byte index 117.
+        let mixed = format!("{}{}", "a".repeat(115), "é".repeat(10));
+        assert!(mixed.len() > 120);
+        assert_eq!(mixed.chars().count(), 125);
+        let msg_mixed = concise_error_message(&anyhow::anyhow!("{mixed}"));
+        assert_eq!(msg_mixed, format!("{}{}...", "a".repeat(115), "éé"));
     }
 }

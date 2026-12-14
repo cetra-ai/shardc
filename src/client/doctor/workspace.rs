@@ -460,6 +460,14 @@ pub fn scan_target_dir_bounded(
     let mut truncated = false;
 
     for entry_res in WalkDir::new(&walk_root).follow_links(false) {
+        if entries_visited >= entry_budget
+            || (entries_visited > 0
+                && entries_visited.is_multiple_of(256)
+                && started.elapsed() >= time_budget)
+        {
+            truncated = true;
+            break;
+        }
         entries_visited += 1;
         if let Ok(entry) = entry_res
             && entry.file_type().is_file()
@@ -474,13 +482,6 @@ pub fn scan_target_dir_bounded(
                 stub_on_disk_bytes = stub_on_disk_bytes.saturating_add(len);
                 offloaded_bytes = offloaded_bytes.saturating_add(stub.size_bytes);
             }
-        }
-
-        if entries_visited >= entry_budget
-            || (entries_visited.is_multiple_of(256) && started.elapsed() >= time_budget)
-        {
-            truncated = true;
-            break;
         }
     }
 
@@ -707,16 +708,15 @@ pub(crate) async fn collect_workspace_local_inspection(
         };
     };
 
-    let ws_root = ws.workspace_root.clone();
     let target_directory = ws.target_directory.clone();
     let reusable_probe = initial_probe
-        .filter(|(probed_dir, _)| same_dir(probed_dir, &ws_root))
+        .filter(|(probed_dir, _)| same_dir(probed_dir, &dir))
         .map(|(_, probe)| probe.clone());
 
     let tc_fut = async {
         match reusable_probe {
             Some(probe) => probe,
-            None => probe_rustc_vv_bounded(Some(&ws_root)).await,
+            None => probe_rustc_vv_bounded(Some(&dir)).await,
         }
     };
 
@@ -1059,6 +1059,18 @@ mod tests {
         assert!(capped.exists);
         assert!(capped.truncated);
         assert_eq!(capped.entries_visited, 2);
+
+        // Exact entry_budget == total entries -> truncated == false; entry_budget + 1 entries -> truncated == true.
+        let exact = scan_target_dir_bounded(&bwob, true, Duration::from_secs(5), stats.entries_visited);
+        assert!(exact.exists);
+        assert!(!exact.truncated);
+        assert_eq!(exact.entries_visited, stats.entries_visited);
+
+        let one_over =
+            scan_target_dir_bounded(&bwob, true, Duration::from_secs(5), stats.entries_visited - 1);
+        assert!(one_over.exists);
+        assert!(one_over.truncated);
+        assert_eq!(one_over.entries_visited, stats.entries_visited - 1);
     }
 
     #[test]
@@ -1309,5 +1321,83 @@ mod tests {
             .find(|c| c.id == "workspace.target")
             .unwrap();
         assert_eq!(tgt_chk.meta.as_deref(), Some("/tmp/external-target"));
+    }
+
+    #[tokio::test]
+    async fn probe_rustc_vv_bounded_and_workspace_inspection_preserve_subcrate_toolchain() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws");
+        let subcrate = ws_root.join("subcrate");
+        std::fs::create_dir_all(subcrate.join("src")).unwrap();
+
+        std::fs::write(
+            ws_root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"subcrate\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            subcrate.join("Cargo.toml"),
+            "[package]\nname = \"subcrate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(subcrate.join("src").join("lib.rs"), "").unwrap();
+
+        // Pick a channel matching the currently active rustc so rustup never attempts a download.
+        let base_probe = probe_rustc_vv_bounded(None).await;
+        let active_channel = base_probe
+            .rustc_release
+            .as_deref()
+            .map(|r| {
+                if r.contains("nightly") {
+                    "nightly"
+                } else if r.contains("beta") {
+                    "beta"
+                } else {
+                    "stable"
+                }
+            })
+            .unwrap_or("stable");
+
+        let sub_tc_path = subcrate.join("rust-toolchain.toml");
+        std::fs::write(
+            &sub_tc_path,
+            format!("[toolchain]\nchannel = \"{active_channel}\"\n"),
+        )
+        .unwrap();
+
+        let probe = probe_rustc_vv_bounded(Some(&subcrate)).await;
+        assert_eq!(probe.toolchain_file.as_deref(), Some(sub_tc_path.as_path()));
+        assert_eq!(probe.toolchain_channel.as_deref(), Some(active_channel));
+
+        // Ensure collect_workspace_local_inspection reuses initial_probe when probed_dir == dir,
+        // even when dir is a subcrate (distinct from ws_root).
+        let mut expected_probe = probe.clone();
+        expected_probe.toolchain_channel = Some("reused-subcrate-channel".to_string());
+        let inspection = collect_workspace_local_inspection(
+            subcrate.clone(),
+            true,
+            false,
+            Some((&subcrate, &expected_probe)),
+        )
+        .await;
+        assert_eq!(
+            inspection
+                .toolchain
+                .as_ref()
+                .and_then(|t| t.toolchain_channel.as_deref()),
+            Some("reused-subcrate-channel")
+        );
+
+        // And without initial_probe, collect_workspace_local_inspection probes &dir (not &ws_root),
+        // picking up subcrate/rust-toolchain.toml.
+        let fallback_inspection =
+            collect_workspace_local_inspection(subcrate.clone(), true, false, None).await;
+        assert_eq!(
+            fallback_inspection
+                .toolchain
+                .as_ref()
+                .and_then(|t| t.toolchain_channel.as_deref()),
+            Some(active_channel)
+        );
     }
 }
