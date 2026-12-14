@@ -13,6 +13,44 @@ set -eu
 #   SHARDC_NO_SHIM           Set to 1/true/yes to skip shim installation and rc edits
 #   SHARDC_MODIFY_PATH       Set to 0/false/no to skip shell rc PATH updates (default: 0 in CI, 1 otherwise)
 
+# TTY + NO_COLOR-aware ANSI formatting (pure POSIX sh)
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-}" != "dumb" ]; then
+  C_RESET="$(printf '\033[0m')"
+  C_BOLD="$(printf '\033[1m')"
+  C_DIM="$(printf '\033[2m')"
+  C_ORANGE="$(printf '\033[38;5;208m')"
+  C_GREEN="$(printf '\033[32m')"
+  C_CYAN="$(printf '\033[36m')"
+else
+  C_RESET=""
+  C_BOLD=""
+  C_DIM=""
+  C_ORANGE=""
+  C_GREEN=""
+  C_CYAN=""
+fi
+
+pretty_path() {
+  _pp="$1"
+  if [ -n "${HOME:-}" ]; then
+    case "$_pp" in
+      "$HOME") printf '~\n'; return 0 ;;
+      "$HOME"/*) printf '~/%s\n' "${_pp#"$HOME"/}"; return 0 ;;
+    esac
+  fi
+  printf '%s\n' "$_pp"
+}
+
+repeat_str() {
+  _rs_str="$1"
+  _rs_n="$2"
+  _rs_i=0
+  while [ "$_rs_i" -lt "$_rs_n" ]; do
+    printf '%s' "$_rs_str"
+    _rs_i=$((_rs_i + 1))
+  done
+}
+
 reject_multiline() {
   _rm_name="$1"
   _rm_val="$2"
@@ -280,7 +318,7 @@ trap 'cleanup; exit 143' TERM
 TMP_DIR="$(mktemp -d)"
 ARCHIVE="shardc-${VERSION}-${TARGET}.tar.gz"
 
-printf 'Downloading %s (%s)...\n' "$ARCHIVE" "$VERSION"
+printf '%sDownloading %s (%s)...%s\n' "$C_DIM" "$ARCHIVE" "$VERSION" "$C_RESET"
 download_file "${BASE_URL}/${ARCHIVE}" "$TMP_DIR/$ARCHIVE"
 download_file "${BASE_URL}/SHA256SUMS" "$TMP_DIR/SHA256SUMS"
 
@@ -325,11 +363,17 @@ if ! INSTALLED_VERSION="$("$TMP_INSTALL_FILE" --version)"; then
   exit 1
 fi
 
+WAS_UPGRADE="0"
+if [ -x "$INSTALL_DIR/shardc" ]; then
+  WAS_UPGRADE="1"
+fi
+
 mv -f -- "$TMP_INSTALL_FILE" "$INSTALL_DIR/shardc"
 TMP_INSTALL_FILE=""
 
-printf 'Installed %s to %s/shardc\n' "$INSTALLED_VERSION" "$INSTALL_DIR"
-
+SHIM_INSTALLED="0"
+UPDATED_RC_FILES=""
+MANUAL_PATH_HINT=""
 if [ "$NO_SHIM" != "1" ] && [ -n "$SHIM_DIR" ]; then
   mkdir -p -- "$SHIM_DIR"
   SHIM_DIR="$(CDPATH= cd -- "$SHIM_DIR" && pwd)"
@@ -338,7 +382,7 @@ if [ "$NO_SHIM" != "1" ] && [ -n "$SHIM_DIR" ]; then
   ln -s -- "$INSTALL_DIR/shardc" "$TMP_SHIM_LINK"
   mv -f -- "$TMP_SHIM_LINK" "$SHIM_DIR/cargo"
   TMP_SHIM_LINK=""
-  printf 'Installed passive cargo shim to %s/cargo (inactive until '\''shardc login'\'')\n' "$SHIM_DIR"
+  SHIM_INSTALLED="1"
 
   if [ "$MODIFY_PATH" = "1" ] && [ -n "${HOME:-}" ]; then
     _path_unsafe=0
@@ -358,7 +402,15 @@ if [ "$NO_SHIM" != "1" ] && [ -n "$SHIM_DIR" ]; then
         PATH_LINE='export PATH="'"${INSTALL_DIR}"':$PATH" # shardc'
       fi
 
-      UPDATED_RC_FILES=""
+      record_updated_rc() {
+        _ru_disp="$(pretty_path "$1")"
+        if [ -n "$UPDATED_RC_FILES" ]; then
+          UPDATED_RC_FILES="${UPDATED_RC_FILES}, ${_ru_disp}"
+        else
+          UPDATED_RC_FILES="${_ru_disp}"
+        fi
+      }
+
       append_path_if_missing() {
         _rc_file="$1"
         if [ -f "$_rc_file" ] && grep -Fq '# shardc' "$_rc_file" 2>/dev/null; then
@@ -369,18 +421,45 @@ if [ "$NO_SHIM" != "1" ] && [ -n "$SHIM_DIR" ]; then
           return 0
         fi
         if (printf '\n%s\n' "$PATH_LINE" >> "$_rc_file") 2>/dev/null; then
-          if [ -n "$UPDATED_RC_FILES" ]; then
-            UPDATED_RC_FILES="${UPDATED_RC_FILES}, ${_rc_file}"
-          else
-            UPDATED_RC_FILES="${_rc_file}"
-          fi
+          record_updated_rc "$_rc_file"
         else
           printf 'warning: could not update %s; add the following line manually:\n  %s\n' "$_rc_file" "$PATH_LINE" >&2
         fi
       }
 
+      install_fish_conf_if_missing() {
+        _fish_dir="$1"
+        _fish_conf_dir="${_fish_dir}/conf.d"
+        _fish_file="${_fish_conf_dir}/shardc.fish"
+        if [ -f "$_fish_file" ] && grep -Fq '# shardc' "$_fish_file" 2>/dev/null; then
+          return 0
+        fi
+        if [ -e "$_fish_file" ] && [ ! -w "$_fish_file" ]; then
+          printf 'warning: %s is read-only; add shardc to your Fish PATH manually\n' "$_fish_file" >&2
+          return 0
+        fi
+        if ! mkdir -p -- "$_fish_conf_dir" 2>/dev/null; then
+          printf 'warning: could not create %s; add shardc to your Fish PATH manually\n' "$_fish_conf_dir" >&2
+          return 0
+        fi
+        if [ "$SHIM_DIR" != "$INSTALL_DIR" ]; then
+          _fish_args="\"${SHIM_DIR}\" \"${INSTALL_DIR}\""
+        else
+          _fish_args="\"${INSTALL_DIR}\""
+        fi
+        if (printf '# shardc\nif type -q fish_add_path\n    fish_add_path --prepend --path %s\nelse\n    set -gx PATH %s $PATH\nend\n' "$_fish_args" "$_fish_args" > "$_fish_file") 2>/dev/null; then
+          record_updated_rc "$_fish_file"
+        else
+          printf 'warning: could not update %s; add shardc to your Fish PATH manually\n' "$_fish_file" >&2
+        fi
+      }
+
       SHELL_NAME="${SHELL:-}"
       SHELL_NAME="${SHELL_NAME##*/}"
+      FISH_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/fish"
+      if [ "$SHELL_NAME" = "fish" ] || [ -d "$FISH_CONFIG_DIR" ]; then
+        install_fish_conf_if_missing "$FISH_CONFIG_DIR"
+      fi
       if [ -f "$HOME/.zshrc" ] || [ "$SHELL_NAME" = "zsh" ]; then
         append_path_if_missing "$HOME/.zshrc"
       fi
@@ -390,20 +469,15 @@ if [ "$NO_SHIM" != "1" ] && [ -n "$SHIM_DIR" ]; then
       if [ -f "$HOME/.profile" ] || [ "$OS" = "Linux" ]; then
         append_path_if_missing "$HOME/.profile"
       fi
-
-      if [ -n "$UPDATED_RC_FILES" ]; then
-        printf 'Updated PATH in: %s\n' "$UPDATED_RC_FILES"
-        printf 'Restart your shell (or run `exec $SHELL`) and run '\''shardc login'\'' to activate.\n'
-      fi
     fi
   else
     case ":${PATH:-}:" in
       *":$SHIM_DIR:"*) ;;
       *)
         if [ "$SHIM_DIR" != "$INSTALL_DIR" ]; then
-          printf 'To add shardc and the cargo shim to your PATH, run:\n  export PATH="%s:%s:$PATH"\n' "$SHIM_DIR" "$INSTALL_DIR"
+          MANUAL_PATH_HINT="export PATH=\"${SHIM_DIR}:${INSTALL_DIR}:\$PATH\""
         else
-          printf 'To add shardc to your PATH, run:\n  export PATH="%s:$PATH"\n' "$INSTALL_DIR"
+          MANUAL_PATH_HINT="export PATH=\"${INSTALL_DIR}:\$PATH\""
         fi
         ;;
     esac
@@ -412,7 +486,94 @@ else
   case ":${PATH:-}:" in
     *":$INSTALL_DIR:"*) ;;
     *)
-      printf 'To add shardc to your PATH, run:\n  export PATH="%s:$PATH"\n' "$INSTALL_DIR"
+      MANUAL_PATH_HINT="export PATH=\"${INSTALL_DIR}:\$PATH\""
       ;;
   esac
 fi
+
+# Detect whether PATH already includes installed locations and whether user is already logged in
+PATH_ACTIVE="1"
+case ":${PATH:-}:" in
+  *":$INSTALL_DIR:"*) ;;
+  *) PATH_ACTIVE="0" ;;
+esac
+if [ "$SHIM_INSTALLED" = "1" ]; then
+  case ":${PATH:-}:" in
+    *":$SHIM_DIR:"*) ;;
+    *) PATH_ACTIVE="0" ;;
+  esac
+fi
+
+ALREADY_LOGGED_IN="0"
+if [ -n "${HOME:-}" ]; then
+  _cfg_base="${XDG_CONFIG_HOME:-$HOME/.config}"
+  if [ -f "${_cfg_base}/shardc/token" ]; then
+    ALREADY_LOGGED_IN="1"
+  elif [ "$OS" = "Darwin" ] && [ -f "$HOME/Library/Application Support/shardc/token" ]; then
+    ALREADY_LOGGED_IN="1"
+  fi
+fi
+
+# Format Option 3 branded summary
+DISPLAY_VER="${INSTALLED_VERSION#shardc }"
+case "$DISPLAY_VER" in
+  v*) ;;
+  *) DISPLAY_VER="v${DISPLAY_VER}" ;;
+esac
+
+BANNER_ASCII="shardc ${DISPLAY_VER} - Distributed Rust Compilation"
+_b_len=${#BANNER_ASCII}
+_b_inner=$((_b_len + 4))
+if [ "$_b_inner" -lt 55 ]; then _b_inner=55; fi
+_b_pad=$((_b_inner - _b_len - 2))
+
+BIN_DISP="$(pretty_path "$INSTALL_DIR/shardc")"
+if [ "$WAS_UPGRADE" = "1" ]; then
+  BIN_LABEL="Upgraded  "
+else
+  BIN_LABEL="Binary    "
+fi
+
+printf '\n'
+printf '%s╭%s╮%s\n' "$C_ORANGE" "$(repeat_str '─' "$_b_inner")" "$C_RESET"
+printf '%s│%s  %s%sshardc %s%s %s· Distributed Rust Compilation%s%s%s│%s\n' \
+  "$C_ORANGE" "$C_RESET" \
+  "$C_BOLD" "$C_ORANGE" "$DISPLAY_VER" "$C_RESET" \
+  "$C_DIM" "$C_RESET" \
+  "$(repeat_str ' ' "$_b_pad")" \
+  "$C_ORANGE" "$C_RESET"
+printf '%s╰%s╯%s\n' "$C_ORANGE" "$(repeat_str '─' "$_b_inner")" "$C_RESET"
+
+printf '  %s✓%s Verified    %sSHA-256 (%s)%s\n' "$C_GREEN" "$C_RESET" "$C_DIM" "$TARGET" "$C_RESET"
+printf '  %s✓%s %s  %s\n' "$C_GREEN" "$C_RESET" "$BIN_LABEL" "$BIN_DISP"
+if [ "$SHIM_INSTALLED" = "1" ]; then
+  SHIM_DISP="$(pretty_path "$SHIM_DIR/cargo")"
+  if [ "$ALREADY_LOGGED_IN" = "1" ]; then
+    printf '  %s✓%s Cargo shim  %s %s(active)%s\n' "$C_GREEN" "$C_RESET" "$SHIM_DISP" "$C_DIM" "$C_RESET"
+  else
+    printf '  %s✓%s Cargo shim  %s %s(inactive until login)%s\n' "$C_GREEN" "$C_RESET" "$SHIM_DISP" "$C_DIM" "$C_RESET"
+  fi
+fi
+if [ -n "$UPDATED_RC_FILES" ]; then
+  printf '  %s✓%s PATH        %s\n' "$C_GREEN" "$C_RESET" "$UPDATED_RC_FILES"
+fi
+
+if [ -n "$MANUAL_PATH_HINT" ]; then
+  printf '\n%sAdd shardc to your PATH:%s\n' "$C_BOLD" "$C_RESET"
+  printf '  %s$%s %s\n' "$C_ORANGE" "$C_RESET" "$MANUAL_PATH_HINT"
+fi
+
+printf '\n%sGet started:%s\n' "$C_BOLD" "$C_RESET"
+if [ "$PATH_ACTIVE" != "1" ] && [ -z "$MANUAL_PATH_HINT" ]; then
+  printf '  %s$%s %sexec $SHELL%s              %s# reload PATH%s\n' "$C_ORANGE" "$C_RESET" "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
+fi
+if [ "$ALREADY_LOGGED_IN" != "1" ]; then
+  printf '  %s$%s %sshardc login%s             %s# sign in & link this machine%s\n' "$C_ORANGE" "$C_RESET" "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
+fi
+if [ "$SHIM_INSTALLED" = "1" ]; then
+  printf '  %s$%s %scargo build --release%s    %s# offloads to cloud CPUs automatically%s\n' "$C_ORANGE" "$C_RESET" "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
+else
+  printf '  %s$%s %sshardc cargo build --release%s  %s# offloads to cloud CPUs%s\n' "$C_ORANGE" "$C_RESET" "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
+fi
+
+printf '\n%sTip: Run `shardc doctor` anytime to check your connection.%s\n' "$C_DIM" "$C_RESET"
