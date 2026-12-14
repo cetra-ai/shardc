@@ -1,5 +1,6 @@
 pub mod model;
 pub mod remediate;
+pub mod render;
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
