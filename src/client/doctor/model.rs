@@ -184,6 +184,9 @@ pub struct DoctorOptions {
     pub json: bool,
     pub dir: Option<PathBuf>,
     pub dir_is_explicit: bool,
+    pub fix: bool,
+    pub verbose: bool,
+    pub color: super::render::ColorMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

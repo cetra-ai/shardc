@@ -57,6 +57,14 @@ pub struct Cli {
     pub command: Command,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum ColorChoice {
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
 #[derive(Debug, Clone, clap::Subcommand)]
 #[allow(clippy::large_enum_variant)]
 pub enum Command {
@@ -299,6 +307,12 @@ pub enum Command {
         dir: Option<PathBuf>,
         #[arg(long)]
         json: bool,
+        #[arg(long)]
+        fix: bool,
+        #[arg(long, short = 'v')]
+        verbose: bool,
+        #[arg(long, value_enum, default_value_t = ColorChoice::Auto)]
+        color: ColorChoice,
     },
     Usage {
         #[arg(long)]
@@ -2086,6 +2100,10 @@ mod tests {
                 "--dir",
                 "/tmp/my-workspace",
                 "--json",
+                "--fix",
+                "-v",
+                "--color",
+                "always",
             ]),
             false,
         )
@@ -2098,12 +2116,64 @@ mod tests {
                     auth_token_file,
                     dir,
                     json,
+                    fix,
+                    verbose,
+                    color,
                 } => {
                     assert_eq!(coordinator.as_deref(), Some("https://coord.example:9443"));
                     assert_eq!(tls_ca_cert, Some(PathBuf::from("/etc/mr/ca.pem")));
                     assert_eq!(auth_token_file, Some(PathBuf::from("/etc/mr/tok")));
                     assert_eq!(dir, Some(PathBuf::from("/tmp/my-workspace")));
                     assert!(json);
+                    assert!(fix);
+                    assert!(verbose);
+                    assert_eq!(color, ColorChoice::Always);
+                }
+                other => panic!("expected Doctor, got {other:?}"),
+            },
+            other => panic!("expected Command, got {other:?}"),
+        }
+
+        for (flag, expected_color) in [
+            ("never", ColorChoice::Never),
+            ("auto", ColorChoice::Auto),
+            ("always", ColorChoice::Always),
+        ] {
+            let inv = parse_invocation(&args(&["shardc", "doctor", "--color", flag]), false)
+                .unwrap();
+            match inv {
+                Invocation::Command(cli) => match cli.command {
+                    Command::Doctor {
+                        fix,
+                        verbose,
+                        color,
+                        dir,
+                        ..
+                    } => {
+                        assert!(!fix);
+                        assert!(!verbose);
+                        assert!(dir.is_none());
+                        assert_eq!(color, expected_color);
+                    }
+                    other => panic!("expected Doctor, got {other:?}"),
+                },
+                other => panic!("expected Command, got {other:?}"),
+            }
+        }
+
+        let verbose_long_inv =
+            parse_invocation(&args(&["shardc", "doctor", "--verbose"]), false).unwrap();
+        match verbose_long_inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Doctor {
+                    verbose,
+                    color,
+                    fix,
+                    ..
+                } => {
+                    assert!(verbose);
+                    assert!(!fix);
+                    assert_eq!(color, ColorChoice::Auto);
                 }
                 other => panic!("expected Doctor, got {other:?}"),
             },
