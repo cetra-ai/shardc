@@ -870,6 +870,69 @@ pub fn ensure_cc_wrapper_symlinks(
     Ok((cc_link, cxx_link))
 }
 
+/// Returns a user-facing notice when the cluster has online workers with auto-install enabled
+/// but none currently has the requested toolchain/target (or clippy) installed yet.
+pub fn format_auto_install_notice(
+    status: &ClusterStatus,
+    rustc_release: &str,
+    commit_hash: &str,
+    host_triple: &str,
+    effective_target: &str,
+    require_clippy: bool,
+) -> Option<String> {
+    if commit_hash.is_empty() || commit_hash == "unknown" || status.workers.is_empty() {
+        return None;
+    }
+    let has_auto_install = status.supports_auto_install
+        || status.workers.iter().any(|w| w.auto_install_toolchains);
+    if !has_auto_install {
+        return None;
+    }
+    let has_commit_and_target = status.workers.iter().any(|w| {
+        w.toolchains.iter().any(|tc| {
+            tc.commit_hash == commit_hash
+                && tc.target_triples.iter().any(|t| t == effective_target)
+        })
+    });
+    if has_commit_and_target {
+        if require_clippy {
+            let has_clippy = status.workers.iter().any(|w| {
+                w.toolchains.iter().any(|tc| {
+                    tc.commit_hash == commit_hash
+                        && tc.target_triples.iter().any(|t| t == effective_target)
+                        && tc.clippy_supported
+                })
+            });
+            if !has_clippy {
+                return Some(format!(
+                    "shardc: installing clippy for rustc {rustc_release} on cluster..."
+                ));
+            }
+        }
+        return None;
+    }
+    if effective_target != host_triple {
+        Some(format!(
+            "shardc: installing rustc {rustc_release} ({effective_target}) on cluster..."
+        ))
+    } else {
+        Some(format!(
+            "shardc: installing rustc {rustc_release} on cluster..."
+        ))
+    }
+}
+
+fn is_clippy_cargo_subcommand(args: &[String]) -> bool {
+    let rest = if extract_cargo_plus_toolchain(args).is_some() {
+        &args[1..]
+    } else {
+        args
+    };
+    rest.iter()
+        .find(|a| !a.starts_with('-'))
+        .is_some_and(|sub| sub == "clippy")
+}
+
 /// Returns `true` when none of the five Cargo/`cc-rs` compiler env var spellings for
 /// the given family (`CC` or `CXX`) and `host_triple` is already set to a non-empty,
 /// non-competing compiler value.
@@ -1438,24 +1501,31 @@ pub async fn run_cargo(
 
     let daemon = DaemonClient::connect_or_spawn(config).await.ok();
     let mut host_triple = if let Some(ref dc) = daemon {
-        let host_triple = if should_amplify_jobs {
-            let (probe_res, status_res) = tokio::join!(
-                dc.probe_driver(Path::new(&rustc_bin), cwd, &client_env),
-                dc.get_cluster_status(
-                    &config.client.coordinator_url,
-                    None,
-                    CLUSTER_STATUS_TIMEOUT,
-                ),
-            );
-            let host_triple = match probe_res {
-                Ok((Some(tc), _)) => Some(tc.host_triple),
-                _ => None,
-            };
-            if let Some(ref ht) = host_triple
-                && let Ok(Some(status)) = status_res
-                && let Some(effective_target) =
-                    resolve_effective_target(cargo_args, &client_env, Some(ht.as_str()))
-            {
+        let (probe_res, status_res) = tokio::join!(
+            dc.probe_driver(Path::new(&rustc_bin), cwd, &client_env),
+            dc.get_cluster_status(&config.client.coordinator_url, None, CLUSTER_STATUS_TIMEOUT),
+        );
+        let probed_tc = match probe_res {
+            Ok((Some(tc), _)) => Some(tc),
+            _ => None,
+        };
+        let host_triple = probed_tc.as_ref().map(|tc| tc.host_triple.clone());
+        if let Some(ref tc) = probed_tc
+            && let Ok(Some(status)) = status_res
+            && let Some(effective_target) =
+                resolve_effective_target(cargo_args, &client_env, Some(tc.host_triple.as_str()))
+        {
+            if let Some(notice) = format_auto_install_notice(
+                &status,
+                &tc.release,
+                &tc.commit_hash,
+                &tc.host_triple,
+                &effective_target,
+                is_clippy_cargo_subcommand(cargo_args),
+            ) {
+                eprintln!("{notice}");
+            }
+            if should_amplify_jobs {
                 let cluster_cores = effective_cluster_cores_for_build(&status, &effective_target);
                 let local_cores = u32::try_from(
                     std::thread::available_parallelism()
@@ -1475,18 +1545,7 @@ pub async fn run_cargo(
                     cmd.env("CARGO_BUILD_JOBS", jobs.to_string());
                 }
             }
-            host_triple
-        } else {
-            match tokio::time::timeout(
-                CLUSTER_STATUS_TIMEOUT,
-                dc.probe_driver(Path::new(&rustc_bin), cwd, &client_env),
-            )
-            .await
-            {
-                Ok(Ok((Some(tc), _))) => Some(tc.host_triple),
-                _ => None,
-            }
-        };
+        }
 
         if let Some(target_triple) = prewarm_target_for_cargo(
             bwob_enabled,
@@ -3229,5 +3288,139 @@ mod tests {
         ]));
         assert!(!custom_plan.clear_cc_known_wrapper_custom);
         assert!(custom_plan.remove_keys.is_empty());
+    }
+
+    #[test]
+    fn format_auto_install_notice_covers_missing_installed_cross_clippy_and_disabled() {
+        let tc = |commit: &str, targets: &[&str], clippy: bool| crate::proto::ToolchainInfo {
+            rustc_release: "1.101.0-nightly".to_string(),
+            commit_hash: commit.to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            target_triples: targets.iter().map(|s| (*s).to_string()).collect(),
+            clippy_supported: clippy,
+            ..Default::default()
+        };
+        let worker = |auto_install: bool, toolchains: Vec<crate::proto::ToolchainInfo>| {
+            crate::proto::WorkerSummary {
+                worker_id: "w-1".to_string(),
+                auto_install_toolchains: auto_install,
+                toolchains,
+                ..Default::default()
+            }
+        };
+
+        // 1. Missing toolchain on auto-install cluster -> host notice
+        let status_missing = ClusterStatus {
+            supports_auto_install: true,
+            workers: vec![worker(true, vec![])],
+            ..Default::default()
+        };
+        assert_eq!(
+            format_auto_install_notice(
+                &status_missing,
+                "1.101.0-nightly",
+                "abc123",
+                "x86_64-unknown-linux-gnu",
+                "x86_64-unknown-linux-gnu",
+                false,
+            ),
+            Some("shardc: installing rustc 1.101.0-nightly on cluster...".to_string())
+        );
+
+        // 2. Missing cross-target -> includes target triple
+        assert_eq!(
+            format_auto_install_notice(
+                &status_missing,
+                "1.101.0-nightly",
+                "abc123",
+                "x86_64-unknown-linux-gnu",
+                "wasm32-unknown-unknown",
+                false,
+            ),
+            Some(
+                "shardc: installing rustc 1.101.0-nightly (wasm32-unknown-unknown) on cluster..."
+                    .to_string()
+            )
+        );
+
+        // 3. Toolchain + target present, clippy not required -> None
+        let status_present = ClusterStatus {
+            supports_auto_install: true,
+            workers: vec![worker(
+                true,
+                vec![tc("abc123", &["x86_64-unknown-linux-gnu"], false)],
+            )],
+            ..Default::default()
+        };
+        assert_eq!(
+            format_auto_install_notice(
+                &status_present,
+                "1.101.0-nightly",
+                "abc123",
+                "x86_64-unknown-linux-gnu",
+                "x86_64-unknown-linux-gnu",
+                false,
+            ),
+            None
+        );
+
+        // 4. Toolchain + target present, clippy required but missing -> clippy notice
+        assert_eq!(
+            format_auto_install_notice(
+                &status_present,
+                "1.101.0-nightly",
+                "abc123",
+                "x86_64-unknown-linux-gnu",
+                "x86_64-unknown-linux-gnu",
+                true,
+            ),
+            Some("shardc: installing clippy for rustc 1.101.0-nightly on cluster...".to_string())
+        );
+
+        // 5. Auto-install disabled -> None
+        let status_disabled = ClusterStatus {
+            supports_auto_install: false,
+            workers: vec![worker(false, vec![])],
+            ..Default::default()
+        };
+        assert_eq!(
+            format_auto_install_notice(
+                &status_disabled,
+                "1.101.0-nightly",
+                "abc123",
+                "x86_64-unknown-linux-gnu",
+                "x86_64-unknown-linux-gnu",
+                false,
+            ),
+            None
+        );
+
+        // 6. No online workers or unknown commit -> None
+        assert_eq!(
+            format_auto_install_notice(
+                &ClusterStatus {
+                    supports_auto_install: true,
+                    workers: vec![],
+                    ..Default::default()
+                },
+                "1.101.0-nightly",
+                "abc123",
+                "x86_64-unknown-linux-gnu",
+                "x86_64-unknown-linux-gnu",
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            format_auto_install_notice(
+                &status_missing,
+                "1.101.0-nightly",
+                "unknown",
+                "x86_64-unknown-linux-gnu",
+                "x86_64-unknown-linux-gnu",
+                false,
+            ),
+            None
+        );
     }
 }

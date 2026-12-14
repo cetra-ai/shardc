@@ -389,6 +389,7 @@ message ExecuteEvent {
     string unavailable_reason = 5;
     PipelinedMetadataEvent pipelined_metadata = 6;
     LinkFallbackEvent link_fallback = 12;
+    InstallingToolchainEvent installing_toolchain = 15;
   }
   repeated InlineBlob inline_blobs = 7;
   bool slow_spillover = 8;
@@ -397,6 +398,11 @@ message ExecuteEvent {
   bool was_sharded = 11;
   double executed_speed_score = 13; // executing worker speed_score on non-cached Completed (0.0 if unknown/cache hit)
   repeated DirectBlobHint direct_blob_hints = 14;
+}
+
+message InstallingToolchainEvent {
+  string rustc_release = 1;
+  string target_triple = 2;
 }
 
 message RemapOverride {

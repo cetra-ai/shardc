@@ -7850,6 +7850,13 @@ async fn execute_remote_pipeline(
             }
 
             match ev.event {
+                Some(execute_event::Event::InstallingToolchain(inst)) => {
+                    tracing::info!(
+                        rustc_release = %inst.rustc_release,
+                        target = %inst.target_triple,
+                        "coordinator is installing toolchain on cluster; waiting"
+                    );
+                }
                 Some(execute_event::Event::AcceptedJobId(_)) => {
                     if !saw_accepted {
                         saw_accepted = true;

@@ -2087,6 +2087,19 @@ pub(crate) async fn try_remote_execute(
 
             while let Some(ev) = stream.message().await? {
                 match ev.event {
+                    Some(execute_event::Event::InstallingToolchain(inst)) => {
+                        tracing::info!(
+                            rustc_release = %inst.rustc_release,
+                            target = %inst.target_triple,
+                            "coordinator is installing toolchain on cluster; waiting"
+                        );
+                        if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+                            eprintln!(
+                                "shardc: installing rustc {} on cluster...",
+                                inst.rustc_release
+                            );
+                        }
+                    }
                     Some(execute_event::Event::AcceptedJobId(_)) => {}
                     Some(execute_event::Event::PipelinedMetadata(_)) => {}
                     Some(execute_event::Event::MissingBlobs(missing)) => {

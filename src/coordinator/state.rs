@@ -38,8 +38,8 @@ use crate::direct_fetch::{
 use crate::proto::{
     ActionResult, BitcodeCguDone, BitcodeCguEmit, BlobChunk, CancelJob, ClangToolchainInfo,
     ClusterStatus, CoordinatorToWorker, DirectBlobHint, ExecuteRequest, GlibcVersion, InlineBlob,
-    JobPipelinedMetadata, OutputFile, ShardCompileError, ShardCompleted, ToolchainInfo,
-    WorkerHeartbeat, WorkerRegister, WorkerSummary, coordinator_to_worker,
+    InstallToolchain, JobPipelinedMetadata, OutputFile, ShardCompileError, ShardCompleted,
+    ToolchainInfo, WorkerHeartbeat, WorkerRegister, WorkerSummary, coordinator_to_worker,
 };
 use crate::s3_cas::{S3CasConfig, S3CasStore};
 use crate::stub::is_stub_eligible_output;
@@ -882,6 +882,8 @@ struct InFlightJob {
 struct RustWaiterSpec {
     rustc_release: String,
     rustc_commit_hash: String,
+    rustc_commit_date: String,
+    rustup_toolchain_hint: Option<String>,
     host_triple: String,
     llvm_version: String,
     target_triple: String,
@@ -1839,6 +1841,8 @@ impl CoordinatorState {
         let kind = WaiterKind::Rust(Box::new(RustWaiterSpec {
             rustc_release: req.rustc_release.clone(),
             rustc_commit_hash: req.rustc_commit_hash.clone(),
+            rustc_commit_date: req.rustc_commit_date.clone(),
+            rustup_toolchain_hint: req.rustup_toolchain_hint.clone(),
             host_triple: req.host_triple.clone(),
             llvm_version: req.llvm_version.clone(),
             target_triple: req.target_triple.clone(),
@@ -2614,6 +2618,215 @@ impl CoordinatorState {
                     require_clippy,
                 ))
         })
+    }
+
+    /// Collects eligible auto-install workers that are missing the requested toolchain while
+    /// another matching worker is currently busy (e.g., burst workers joining mid-build).
+    pub fn collect_auto_install_targets_for_busy_request(
+        &self,
+        req: &ExecuteRequest,
+        access: &DispatchAccess,
+    ) -> Vec<mpsc::Sender<Result<CoordinatorToWorker, Status>>> {
+        if !access.allow_auto_install
+            || req.rustc_commit_hash == "unknown"
+            || req.rustc_commit_hash.is_empty()
+        {
+            return Vec::new();
+        }
+        let needs_glibc = request_needs_glibc(req);
+        let requires_host_abi = request_requires_host_abi(req);
+        let requires_tree_bundles = request_has_tree_bundles(req);
+        let require_cranelift = request_requires_cranelift(req);
+        let require_clippy = request_requires_clippy(req);
+        let now = Instant::now();
+        let wait_ttl = Duration::from_secs(self.config.auto_install_wait_secs.max(1));
+
+        let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        let RegistryInner {
+            workers,
+            auto_install_history,
+            in_flight_auto_installs,
+            tenant_auto_install_quota,
+            ..
+        } = &mut *inner;
+        auto_install_history
+            .retain(|_, ts| now.saturating_duration_since(*ts) < AUTO_INSTALL_COOLDOWN);
+        in_flight_auto_installs
+            .retain(|_, ts| now.saturating_duration_since(*ts) < wait_ttl);
+
+        let mut candidate_workers = Vec::new();
+        for w in workers.values() {
+            if !worker_eligible_for_auto_install(w, req, access) {
+                continue;
+            }
+            if matches_requirements(
+                w,
+                req,
+                needs_glibc,
+                requires_host_abi,
+                requires_tree_bundles,
+                false,
+                require_cranelift,
+            ) {
+                continue;
+            }
+            let key = (
+                w.worker_id.clone(),
+                req.rustc_commit_hash.clone(),
+                req.target_triple.clone(),
+                require_cranelift,
+                require_clippy,
+            );
+            if !auto_install_history.contains_key(&key) {
+                candidate_workers.push((w.worker_id.clone(), w.tx.clone()));
+            }
+        }
+        if candidate_workers.is_empty() {
+            return Vec::new();
+        }
+        let quota_allowed = match access.auto_install_daily_limit {
+            Some(limit) => {
+                let allowed = allow_tenant_auto_install_locked(
+                    tenant_auto_install_quota,
+                    &access.namespace,
+                    (
+                        req.rustc_commit_hash.clone(),
+                        req.target_triple.clone(),
+                        require_cranelift,
+                        require_clippy,
+                    ),
+                    limit,
+                    now,
+                );
+                if !allowed {
+                    tracing::warn!(
+                        tenant = %access.namespace,
+                        limit,
+                        commit_hash = %req.rustc_commit_hash,
+                        target = %req.target_triple,
+                        "tenant daily toolchain auto-install limit reached"
+                    );
+                }
+                allowed
+            }
+            None => true,
+        };
+        if !quota_allowed {
+            return Vec::new();
+        }
+        let mut auto_install_targets = Vec::with_capacity(candidate_workers.len());
+        for (worker_id, tx) in candidate_workers {
+            let key = (
+                worker_id,
+                req.rustc_commit_hash.clone(),
+                req.target_triple.clone(),
+                require_cranelift,
+                require_clippy,
+            );
+            if let Entry::Vacant(e) = auto_install_history.entry(key.clone()) {
+                e.insert(now);
+                in_flight_auto_installs.insert(key, now);
+                auto_install_targets.push(tx);
+            }
+        }
+        auto_install_targets
+    }
+
+    /// Collects proactive `InstallToolchain` commands for a newly registered worker based on
+    /// currently queued `Rust` waiters whose toolchains this worker does not yet have.
+    pub fn collect_auto_install_for_new_worker(
+        &self,
+        worker_id: &str,
+        session_id: u64,
+    ) -> Vec<InstallToolchain> {
+        let now = Instant::now();
+        let wait_ttl = Duration::from_secs(self.config.auto_install_wait_secs.max(1));
+        let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        let RegistryInner {
+            workers,
+            wait_queue,
+            auto_install_history,
+            in_flight_auto_installs,
+            tenant_auto_install_quota,
+            ..
+        } = &mut *inner;
+        let Some(w) = workers.get(worker_id) else {
+            return Vec::new();
+        };
+        if w.session_id != session_id || w.draining || !w.auto_install_toolchains {
+            return Vec::new();
+        }
+        auto_install_history
+            .retain(|_, ts| now.saturating_duration_since(*ts) < AUTO_INSTALL_COOLDOWN);
+        in_flight_auto_installs
+            .retain(|_, ts| now.saturating_duration_since(*ts) < wait_ttl);
+
+        let mut installs = Vec::new();
+        for waiter in wait_queue.values() {
+            if waiter.canceled.load(Ordering::Acquire)
+                || !waiter.access.allow_auto_install
+                || waiter.exclude_worker_id.is_some()
+            {
+                continue;
+            }
+            let WaiterKind::Rust(spec) = &waiter.kind else {
+                continue;
+            };
+            if spec.rustc_commit_hash.is_empty() || spec.rustc_commit_hash == "unknown" {
+                continue;
+            }
+            if !worker_eligible_for_auto_install_spec(w, spec, &waiter.access) {
+                continue;
+            }
+            if waiter_matches_worker(waiter, w) {
+                continue;
+            }
+            let key = (
+                w.worker_id.clone(),
+                spec.rustc_commit_hash.clone(),
+                spec.target_triple.clone(),
+                spec.require_cranelift,
+                spec.require_clippy,
+            );
+            if auto_install_history.contains_key(&key) {
+                continue;
+            }
+            let quota_allowed = match waiter.access.auto_install_daily_limit {
+                Some(limit) => allow_tenant_auto_install_locked(
+                    tenant_auto_install_quota,
+                    &waiter.access.namespace,
+                    (
+                        spec.rustc_commit_hash.clone(),
+                        spec.target_triple.clone(),
+                        spec.require_cranelift,
+                        spec.require_clippy,
+                    ),
+                    limit,
+                    now,
+                ),
+                None => true,
+            };
+            if !quota_allowed {
+                continue;
+            }
+            if let Entry::Vacant(e) = auto_install_history.entry(key.clone()) {
+                e.insert(now);
+                in_flight_auto_installs.insert(key, now);
+                installs.push(InstallToolchain {
+                    rustc_release: spec.rustc_release.clone(),
+                    commit_hash: spec.rustc_commit_hash.clone(),
+                    commit_date: spec.rustc_commit_date.clone(),
+                    host_triple: spec.host_triple.clone(),
+                    target_triple: spec.target_triple.clone(),
+                    rustup_toolchain_hint: spec.rustup_toolchain_hint.clone(),
+                    requires_host_abi: spec.requires_host_abi
+                        || spec.link_mode == crate::proto::LinkMode::WorkerNativeLibc as i32,
+                    require_cranelift: spec.require_cranelift,
+                    require_clippy: spec.require_clippy,
+                });
+            }
+        }
+        installs
     }
 
     pub fn expire_stale_workers(&self, now: Instant) -> Vec<String> {
@@ -6577,6 +6790,88 @@ fn worker_eligible_for_auto_install(
         return false;
     }
     if require_rustdoc
+        && !w.toolchains.is_empty()
+        && !w.toolchains.iter().any(|tc| tc.rustdoc_supported)
+    {
+        return false;
+    }
+    true
+}
+
+fn worker_eligible_for_auto_install_spec(
+    w: &WorkerSessionEntry,
+    spec: &RustWaiterSpec,
+    access: &DispatchAccess,
+) -> bool {
+    if w.draining || !w.auto_install_toolchains || !worker_matches_access(w, access) {
+        return false;
+    }
+    if spec.requires_tree_bundles && !w.supports_tree_bundles {
+        return false;
+    }
+    if spec.requires_manifest_dir_mount && !w.supports_manifest_dir_mount {
+        return false;
+    }
+    if spec.requires_out_dir_mount && !w.supports_out_dir_mount {
+        return false;
+    }
+    if spec.requires_workspace_layout && !w.supports_workspace_layout {
+        return false;
+    }
+    if spec.require_darwin_dsymutil && !w.supports_darwin_dsymutil {
+        return false;
+    }
+    if spec.needs_glibc && !glibc_at_least(w.glibc_version.as_ref(), spec.min_worker_glibc.as_ref())
+    {
+        return false;
+    }
+    match crate::proto::LinkMode::try_from(spec.link_mode) {
+        Ok(crate::proto::LinkMode::None) => {}
+        Ok(crate::proto::LinkMode::WorkerNativeLibc) => {
+            if !w.supports_native_linking
+                || spec.target_triple != spec.host_triple
+                || !glibc_at_most(w.glibc_version.as_ref(), spec.max_worker_glibc.as_ref())
+            {
+                return false;
+            }
+            if !w.toolchains.is_empty()
+                && !w
+                    .toolchains
+                    .iter()
+                    .any(|tc| tc.host_triple == spec.target_triple)
+            {
+                return false;
+            }
+        }
+        Ok(crate::proto::LinkMode::ClientVirtualSysroot) => {
+            if !w.supports_tree_bundles {
+                return false;
+            }
+            let is_darwin = crate::worker::toolchain::is_darwin_target(&spec.target_triple);
+            if !w.toolchains.is_empty()
+                && !w.toolchains.iter().any(|tc| {
+                    if is_darwin {
+                        tc.supports_darwin_lld_linking
+                    } else {
+                        tc.supports_sysroot_lld_linking
+                    }
+                })
+            {
+                return false;
+            }
+        }
+        Err(_) => return false,
+    }
+    if spec.requires_host_abi
+        && !w.toolchains.is_empty()
+        && !w
+            .toolchains
+            .iter()
+            .any(|tc| tc.host_triple == spec.host_triple)
+    {
+        return false;
+    }
+    if spec.require_rustdoc
         && !w.toolchains.is_empty()
         && !w.toolchains.iter().any(|tc| tc.rustdoc_supported)
     {
@@ -15499,5 +15794,141 @@ mod tests {
             .unwrap();
         assert_eq!(legacy_status.isolation_mode, "kvm-microvm");
         assert_eq!(legacy_status.cas_max_bytes, None);
+    }
+
+    #[test]
+    fn burst_worker_receives_proactive_auto_install_on_busy_and_registration_without_extra_quota() {
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig::default(),
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+
+        let tc = ToolchainInfo {
+            rustc_release: "1.101.0-nightly".to_string(),
+            commit_hash: "deadbeef101".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "21.1".to_string(),
+            target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+            ..Default::default()
+        };
+
+        // Base worker has the toolchain and 1 slot.
+        let sid_base = state.alloc_session_id();
+        let (tx_base, _rx_base) = mpsc::channel(16);
+        let (sd_base, _sd_rx_base) = oneshot::channel();
+        let _ = state.register_worker(
+            sid_base,
+            WorkerRegister {
+                worker_id: "w-base".to_string(),
+                cpu_cores: 4,
+                max_concurrent_jobs: 1,
+                toolchains: vec![tc.clone()],
+                glibc_version: Some(GlibcVersion { major: 2, minor: 39 }),
+                auto_install_toolchains: true,
+                supports_tree_bundles: true,
+                ..Default::default()
+            },
+            tx_base,
+            sd_base,
+        );
+
+        let mut req = sharding_request();
+        req.rustc_release = "1.101.0-nightly".to_string();
+        req.rustc_commit_hash = "deadbeef101".to_string();
+        req.rustc_commit_date = "2026-11-02".to_string();
+        req.host_triple = "x86_64-unknown-linux-gnu".to_string();
+        req.target_triple = "x86_64-unknown-linux-gnu".to_string();
+        req.llvm_version = "21.1".to_string();
+
+        let access = DispatchAccess {
+            allowed_pools: None,
+            require_sandboxed: false,
+            require_microvm: false,
+            allow_auto_install: true,
+            auto_install_daily_limit: Some(1),
+            namespace: "tenant-burst".to_string(),
+            fair_share_weight: 100,
+            max_concurrent_jobs: None,
+        };
+
+        // Occupy w-base's single slot.
+        let _active = match state.try_assign_job_for_waiter_with_access(&req, None, None, false, &access) {
+            AssignDecision::Assigned(job) => job,
+            other => panic!("expected Assigned on w-base, got {other:?}"),
+        };
+
+        // Second request is Busy -> register a queue waiter.
+        assert!(matches!(
+            state.try_assign_job_for_waiter_with_access(&req, None, None, false, &access),
+            AssignDecision::Busy
+        ));
+        let _waiter = state
+            .try_register_queue_waiter_with_access(&req, None, access.clone())
+            .expect("waiter registered");
+
+        // Case 1: Burst worker 1 joins while waiter is already queued -> proactive InstallToolchain!
+        let sid_burst1 = state.alloc_session_id();
+        let (tx_b1, _rx_b1) = mpsc::channel(16);
+        let (sd_b1, _sd_rx_b1) = oneshot::channel();
+        let _ = state.register_worker(
+            sid_burst1,
+            WorkerRegister {
+                worker_id: "w-burst-1".to_string(),
+                cpu_cores: 48,
+                max_concurrent_jobs: 48,
+                toolchains: vec![],
+                glibc_version: Some(GlibcVersion { major: 2, minor: 39 }),
+                auto_install_toolchains: true,
+                supports_tree_bundles: true,
+                ..Default::default()
+            },
+            tx_b1,
+            sd_b1,
+        );
+
+        let proactive = state.collect_auto_install_for_new_worker("w-burst-1", sid_burst1);
+        assert_eq!(proactive.len(), 1);
+        assert_eq!(proactive[0].commit_hash, "deadbeef101");
+        assert_eq!(proactive[0].rustc_release, "1.101.0-nightly");
+        // Dedup: calling again returns empty.
+        assert!(
+            state
+                .collect_auto_install_for_new_worker("w-burst-1", sid_burst1)
+                .is_empty()
+        );
+
+        // Case 2: Burst worker 2 joins and a new request hits Busy ->
+        // collect_auto_install_targets_for_busy_request targets w-burst-2 even though
+        // auto_install_daily_limit == Some(1) (same toolchain tuple does not burn a 2nd slot).
+        let sid_burst2 = state.alloc_session_id();
+        let (tx_b2, _rx_b2) = mpsc::channel(16);
+        let (sd_b2, _sd_rx_b2) = oneshot::channel();
+        let _ = state.register_worker(
+            sid_burst2,
+            WorkerRegister {
+                worker_id: "w-burst-2".to_string(),
+                cpu_cores: 48,
+                max_concurrent_jobs: 48,
+                toolchains: vec![],
+                glibc_version: Some(GlibcVersion { major: 2, minor: 39 }),
+                auto_install_toolchains: true,
+                supports_tree_bundles: true,
+                ..Default::default()
+            },
+            tx_b2,
+            sd_b2,
+        );
+
+        let busy_targets = state.collect_auto_install_targets_for_busy_request(&req, &access);
+        assert_eq!(busy_targets.len(), 1);
+        // Dedup: calling again returns empty (neither w-base nor w-burst-1 nor w-burst-2).
+        assert!(
+            state
+                .collect_auto_install_targets_for_busy_request(&req, &access)
+                .is_empty()
+        );
     }
 }

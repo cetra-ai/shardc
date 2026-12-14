@@ -7009,6 +7009,7 @@ async fn run_execute_task(
             + Duration::from_secs(state.config.auto_install_wait_secs.max(1));
 
         let mut waiter: Option<QueueWaiterGuard> = None;
+        let mut sent_installing_notice = false;
         let assigned = loop {
             if state.is_tenant_suspended(&caller_namespace) {
                 drop(waiter);
@@ -7050,6 +7051,43 @@ async fn run_execute_task(
                     break job;
                 }
                 AssignDecision::Busy => {
+                    if attempt == 0 && exclude_worker_id.is_none() {
+                        let busy_install_targets =
+                            state.collect_auto_install_targets_for_busy_request(&req, &access);
+                        if !busy_install_targets.is_empty() {
+                            let install_msg = CoordinatorToWorker {
+                                msg: Some(coordinator_to_worker::Msg::InstallToolchain(
+                                    InstallToolchain {
+                                        rustc_release: req.rustc_release.clone(),
+                                        commit_hash: req.rustc_commit_hash.clone(),
+                                        commit_date: req.rustc_commit_date.clone(),
+                                        host_triple: req.host_triple.clone(),
+                                        target_triple: req.target_triple.clone(),
+                                        rustup_toolchain_hint: req.rustup_toolchain_hint.clone(),
+                                        requires_host_abi:
+                                            crate::action_key::request_requires_host_abi(&req)
+                                                || req.link_mode
+                                                    == LinkMode::WorkerNativeLibc as i32,
+                                        require_cranelift:
+                                            crate::action_key::request_requires_cranelift(&req),
+                                        require_clippy: crate::action_key::request_requires_clippy(
+                                            &req,
+                                        ),
+                                    },
+                                )),
+                            };
+                            tracing::info!(
+                                rustc_release = %req.rustc_release,
+                                commit_hash = %req.rustc_commit_hash,
+                                target = %req.target_triple,
+                                workers = busy_install_targets.len(),
+                                "proactively propagating toolchain auto-install to busy-pool worker(s)"
+                            );
+                            for target in busy_install_targets {
+                                let _ = target.try_send(Ok(install_msg.clone()));
+                            }
+                        }
+                    }
                     if req.local_idle_slots > 0 {
                         drop(waiter);
                         let _ = send_execute_event(
@@ -7197,6 +7235,22 @@ async fn run_execute_task(
                         && (triggered_install
                             || state.has_matching_in_flight_auto_install(&req, &access));
                     if wait_for_install {
+                        if !sent_installing_notice {
+                            sent_installing_notice = true;
+                            if !send_execute_event(
+                                &tx,
+                                execute_event::Event::InstallingToolchain(
+                                    crate::proto::InstallingToolchainEvent {
+                                        rustc_release: req.rustc_release.clone(),
+                                        target_triple: req.target_triple.clone(),
+                                    },
+                                ),
+                            )
+                            .await
+                            {
+                                return;
+                            }
+                        }
                         if tokio::time::Instant::now() >= auto_install_deadline {
                             let _ = send_execute_event(
                                 &tx,
@@ -7973,6 +8027,22 @@ impl WorkerService for WorkerServiceImpl {
             self.state
                 .unregister_worker_session(&worker_id, session_id);
             return Err(Status::internal("failed to send WorkerRegistered"));
+        }
+
+        let proactive_installs = self
+            .state
+            .collect_auto_install_for_new_worker(&worker_id, session_id);
+        for install in proactive_installs {
+            tracing::info!(
+                worker_id = %worker_id,
+                rustc_release = %install.rustc_release,
+                commit_hash = %install.commit_hash,
+                target = %install.target_triple,
+                "proactively propagating toolchain auto-install to newly registered worker"
+            );
+            let _ = tx.try_send(Ok(CoordinatorToWorker {
+                msg: Some(coordinator_to_worker::Msg::InstallToolchain(install)),
+            }));
         }
 
         let state = Arc::clone(&self.state);
@@ -10213,7 +10283,10 @@ mod tests {
                 .expect("Execute stream gRPC error")
                 .expect("Execute stream ended without terminal event");
             match ev.event {
-                Some(execute_event::Event::AcceptedJobId(_)) => continue,
+                Some(
+                    execute_event::Event::AcceptedJobId(_)
+                    | execute_event::Event::InstallingToolchain(_),
+                ) => continue,
                 Some(other) => return other,
                 None => panic!("ExecuteEvent with None"),
             }
@@ -10725,6 +10798,19 @@ mod tests {
                 .is_err(),
             "worker with auto_install_toolchains=false must not receive InstallToolchain"
         );
+        match tokio::time::timeout(Duration::from_secs(2), s1.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .event
+        {
+            Some(execute_event::Event::InstallingToolchain(ev)) => {
+                assert_eq!(ev.rustc_release, "1.85.0");
+                assert_eq!(ev.target_triple, "x86_64-unknown-linux-gnu");
+            }
+            other => panic!("expected InstallingToolchain notice on s1, got {other:?}"),
+        }
         assert!(
             tokio::time::timeout(Duration::from_millis(80), s1.message())
                 .await
@@ -10740,6 +10826,19 @@ mod tests {
                 .is_err(),
             "InstallToolchain must be deduplicated during cooldown"
         );
+        match tokio::time::timeout(Duration::from_secs(2), s2.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .event
+        {
+            Some(execute_event::Event::InstallingToolchain(ev)) => {
+                assert_eq!(ev.rustc_release, "1.85.0");
+                assert_eq!(ev.target_triple, "x86_64-unknown-linux-gnu");
+            }
+            other => panic!("expected InstallingToolchain notice on s2, got {other:?}"),
+        }
         assert!(
             tokio::time::timeout(Duration::from_millis(80), s2.message())
                 .await

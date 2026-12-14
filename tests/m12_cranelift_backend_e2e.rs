@@ -355,7 +355,10 @@ async fn collect_execute_stream(
             Some(execute_event::Event::AcceptedJobId(_)) => {
                 saw_accepted_job_id = true;
             }
-            Some(execute_event::Event::PipelinedMetadata(_)) => {}
+            Some(
+                execute_event::Event::PipelinedMetadata(_)
+                | execute_event::Event::InstallingToolchain(_),
+            ) => {}
             Some(other) => {
                 return ExecuteStreamSummary {
                     saw_accepted_job_id,

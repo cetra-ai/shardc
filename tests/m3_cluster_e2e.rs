@@ -571,7 +571,10 @@ async fn recv_terminal_event(
             .expect("Execute stream ended without terminal event");
         match ev.event {
             Some(execute_event::Event::AcceptedJobId(id)) => accepted_ids.push(id),
-            Some(execute_event::Event::PipelinedMetadata(_)) => continue,
+            Some(
+                execute_event::Event::PipelinedMetadata(_)
+                | execute_event::Event::InstallingToolchain(_),
+            ) => continue,
             Some(other) => return (accepted_ids, other),
             None => panic!("ExecuteEvent with None"),
         }
