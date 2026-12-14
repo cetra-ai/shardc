@@ -164,7 +164,12 @@ echo "PASS: D16 secret-handling & injection checks passed"
 
 echo "=== Check 4: Live local HTTP install.sh happy path + fail-closed negative tests ==="
 unset http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY
-unset SHARDC_NO_SHIM SHARDC_SHIM_DIR SHARDC_MODIFY_PATH SHARDC_INSTALL_DIR
+unset SHARDC_NO_SHIM SHARDC_SHIM_DIR SHARDC_MODIFY_PATH SHARDC_INSTALL_DIR \
+  CARGO_HOME ZDOTDIR XDG_CONFIG_HOME SHARDC_DISABLE_OTHER_WRAPPERS \
+  RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER
+while IFS= read -r _runner_var; do
+  [ -n "$_runner_var" ] && unset "$_runner_var"
+done < <(env | awk -F= '$1 ~ /^CARGO_TARGET_.*_RUNNER$/ { print $1 }')
 
 OS="$(uname -s)"
 ARCH="$(uname -m)"
@@ -488,10 +493,11 @@ if grep -Fq '# shardc' "$RO_HOME/.bashrc"; then
   exit 1
 fi
 
-# 4e. Fish shell conf.d installation, syntax check, and idempotency
+# 4e. Fish shell conf.d installation (zz-shardc.fish), legacy migration, syntax check, and idempotency
 FISH_DIR="$TMP_DIR/bin-fish"
 FISH_HOME="$TMP_DIR/home-fish"
-mkdir -p "$FISH_HOME"
+mkdir -p "$FISH_HOME/.config/fish/conf.d"
+printf '# shardc\n# legacy fish file\n' > "$FISH_HOME/.config/fish/conf.d/shardc.fish"
 HOME="$FISH_HOME" \
 XDG_CONFIG_HOME="$FISH_HOME/.config" \
 CI="" \
@@ -501,9 +507,14 @@ SHARDC_VERSION="v0.1.0" \
 SHARDC_INSTALL_DIR="$FISH_DIR" \
   sh scripts/install.sh
 
-FISH_CONF="$FISH_HOME/.config/fish/conf.d/shardc.fish"
+FISH_CONF="$FISH_HOME/.config/fish/conf.d/zz-shardc.fish"
+FISH_LEGACY="$FISH_HOME/.config/fish/conf.d/shardc.fish"
 if [ ! -f "$FISH_CONF" ]; then
   echo "Expected Fish conf.d file at $FISH_CONF" >&2
+  exit 1
+fi
+if [ -e "$FISH_LEGACY" ]; then
+  echo "ERROR: legacy $FISH_LEGACY should have been removed after migrating to $FISH_CONF" >&2
   exit 1
 fi
 if ! grep -Fq "$FISH_HOME/.shardc/shims" "$FISH_CONF" || ! grep -Fq "$FISH_DIR" "$FISH_CONF"; then
@@ -514,7 +525,8 @@ fi
 if command -v fish >/dev/null 2>&1; then
   fish -n "$FISH_CONF"
 fi
-# Re-run to verify idempotency
+# Re-run to verify idempotency (and cleanup of legacy shardc.fish if re-introduced)
+printf '# shardc\n# leftover legacy\n' > "$FISH_LEGACY"
 HOME="$FISH_HOME" \
 XDG_CONFIG_HOME="$FISH_HOME/.config" \
 CI="" \
@@ -527,7 +539,449 @@ if [ "$(grep -Fc '# shardc' "$FISH_CONF")" -ne 1 ]; then
   echo "ERROR: $FISH_CONF should remain idempotent on re-run" >&2
   exit 1
 fi
+if [ -e "$FISH_LEGACY" ]; then
+  echo "ERROR: legacy $FISH_LEGACY should be removed when $FISH_CONF already exists with '# shardc'" >&2
+  exit 1
+fi
 echo "PASS: --no-shim, SHARDC_NO_SHIM, CI mode, read-only rc, and Fish conf.d checks passed"
+
+# 4f. Wrapper conflict detection & --keep-other-wrappers / --disable-other-wrappers
+WRAP_FAKE_BIN="$TMP_DIR/wrap-fake-bin"
+WRAP_LOG="$TMP_DIR/wrap-daemon.log"
+mkdir -p "$WRAP_FAKE_BIN"
+cat > "$WRAP_FAKE_BIN/kache" <<'EOF'
+#!/bin/sh
+printf 'kache %s\n' "$*" >> "$WRAP_LOG"
+exit 0
+EOF
+cat > "$WRAP_FAKE_BIN/sccache" <<'EOF'
+#!/bin/sh
+printf 'sccache %s\n' "$*" >> "$WRAP_LOG"
+exit 0
+EOF
+chmod 0755 "$WRAP_FAKE_BIN/kache" "$WRAP_FAKE_BIN/sccache"
+
+seed_wrapper_home() {
+  local dir="$1"
+  mkdir -p "$dir/.cargo" "$dir/.config/fish" "$dir/.local/lib/kache/shims" "$dir/.local/lib/kache/shims-host" "$dir/.run"
+  cat > "$dir/.cargo/config.toml" <<EOF
+[net]
+git-fetch-with-cli = true
+
+[build]
+rustc-wrapper = "kache"
+rustdoc = "$dir/.local/lib/kache/shims/rustdoc"
+
+[env]
+HOST_CC = "kache cc"
+HOST_CXX = { value = "kache c++", force = false }
+CC_KNOWN_WRAPPER_CUSTOM = "kache"
+
+[target.'cfg(target_os = "linux")']
+rustflags = ["-C", "link-arg=-fuse-ld=mold"]
+EOF
+  for rc in "$dir/.bashrc" "$dir/.zshrc"; do
+    cat > "$rc" <<EOF
+# keep-user-line
+# >>> kache compiler cache >>>
+export PATH="$dir/.local/lib/kache/shims:\$PATH"
+# <<< kache compiler cache <<<
+# >>> kache test runner >>>
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="kache test-runner"
+# <<< kache test runner <<<
+export RUSTC_WRAPPER=sccache
+EOF
+  done
+  cat > "$dir/.config/fish/config.fish" <<EOF
+# keep-fish-line
+# >>> kache compiler cache >>>
+fish_add_path "$dir/.local/lib/kache/shims"
+# <<< kache compiler cache <<<
+# >>> kache test runner >>>
+set -gx CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER "kache test-runner"
+# <<< kache test runner <<<
+set -gx RUSTC_WRAPPER sccache
+EOF
+  printf '#!/bin/sh\nexit 0\n' > "$dir/.local/lib/kache/shims/cargo"
+  printf '#!/bin/sh\nexit 0\n' > "$dir/.local/lib/kache/shims-host/cargo"
+  chmod 0755 "$dir/.local/lib/kache/shims/cargo" "$dir/.local/lib/kache/shims-host/cargo"
+}
+
+# Subcase 1: --keep-other-wrappers warns without modifying files or calling daemons
+WRAP_BIN_KEEP="$TMP_DIR/bin-wrap-keep"
+WRAP_HOME_KEEP="$TMP_DIR/home-wrap-keep"
+seed_wrapper_home "$WRAP_HOME_KEEP"
+: > "$WRAP_LOG"
+
+WRAP_KEEP_OUT="$(
+  HOME="$WRAP_HOME_KEEP" \
+  CARGO_HOME="$WRAP_HOME_KEEP/.cargo" \
+  ZDOTDIR="$WRAP_HOME_KEEP" \
+  XDG_CONFIG_HOME="$WRAP_HOME_KEEP/.config" \
+  XDG_RUNTIME_DIR="$WRAP_HOME_KEEP/.run" \
+  CI="" \
+  SHELL="/bin/bash" \
+  PATH="$WRAP_FAKE_BIN:$PATH" \
+  WRAP_LOG="$WRAP_LOG" \
+  SHARDC_DOWNLOAD_BASE_URL="$BASE_URL" \
+  SHARDC_VERSION="v0.1.0" \
+  SHARDC_INSTALL_DIR="$WRAP_BIN_KEEP" \
+    sh scripts/install.sh --keep-other-wrappers
+)"
+
+if ! printf '%s\n' "$WRAP_KEEP_OUT" | grep -Fq 'Conflicts'; then
+  echo "ERROR: expected --keep-other-wrappers output to report Conflicts" >&2
+  printf '%s\n' "$WRAP_KEEP_OUT" >&2
+  exit 1
+fi
+if grep -Fq '# disabled by shardc:' "$WRAP_HOME_KEEP/.cargo/config.toml" || ! grep -Fq 'rustc-wrapper = "kache"' "$WRAP_HOME_KEEP/.cargo/config.toml"; then
+  echo "ERROR: --keep-other-wrappers modified .cargo/config.toml" >&2
+  exit 1
+fi
+if [ -n "$(find "$WRAP_HOME_KEEP" -name '*.shardc.bak' -print -quit)" ]; then
+  echo "ERROR: --keep-other-wrappers created .shardc.bak files" >&2
+  exit 1
+fi
+for rc in "$WRAP_HOME_KEEP/.bashrc" "$WRAP_HOME_KEEP/.zshrc" "$WRAP_HOME_KEEP/.config/fish/config.fish"; do
+  if ! grep -Fq '# >>> kache compiler cache >>>' "$rc" || ! grep -Fq 'RUSTC_WRAPPER' "$rc"; then
+    echo "ERROR: --keep-other-wrappers modified wrapper hooks in $rc" >&2
+    exit 1
+  fi
+done
+if [ ! -d "$WRAP_HOME_KEEP/.local/lib/kache/shims" ] || [ ! -d "$WRAP_HOME_KEEP/.local/lib/kache/shims-host" ]; then
+  echo "ERROR: --keep-other-wrappers moved kache shim directories" >&2
+  exit 1
+fi
+if [ -s "$WRAP_LOG" ]; then
+  echo "ERROR: --keep-other-wrappers should not invoke kache/sccache daemon commands:" >&2
+  cat "$WRAP_LOG" >&2
+  exit 1
+fi
+
+# Subcase 2: --disable-other-wrappers cleanly disables all 4 hooks with pristine backups + idempotency
+WRAP_BIN_DISABLE="$TMP_DIR/bin-wrap-disable"
+WRAP_HOME_DISABLE="$TMP_DIR/home-wrap-disable"
+seed_wrapper_home "$WRAP_HOME_DISABLE"
+: > "$WRAP_LOG"
+
+WRAP_DISABLE_OUT="$(
+  HOME="$WRAP_HOME_DISABLE" \
+  CARGO_HOME="$WRAP_HOME_DISABLE/.cargo" \
+  ZDOTDIR="$WRAP_HOME_DISABLE" \
+  XDG_CONFIG_HOME="$WRAP_HOME_DISABLE/.config" \
+  XDG_RUNTIME_DIR="$WRAP_HOME_DISABLE/.run" \
+  CI="" \
+  SHELL="/bin/bash" \
+  PATH="$WRAP_FAKE_BIN:$PATH" \
+  WRAP_LOG="$WRAP_LOG" \
+  SHARDC_DOWNLOAD_BASE_URL="$BASE_URL" \
+  SHARDC_VERSION="v0.1.0" \
+  SHARDC_INSTALL_DIR="$WRAP_BIN_DISABLE" \
+    sh scripts/install.sh --disable-other-wrappers
+)"
+
+if ! printf '%s\n' "$WRAP_DISABLE_OUT" | grep -Fq 'Disabled'; then
+  echo "ERROR: expected --disable-other-wrappers output to report Disabled" >&2
+  printf '%s\n' "$WRAP_DISABLE_OUT" >&2
+  exit 1
+fi
+
+CFG_FILE="$WRAP_HOME_DISABLE/.cargo/config.toml"
+CFG_BAK="${CFG_FILE}.shardc.bak"
+if [ ! -f "$CFG_BAK" ] || ! grep -Fq 'rustc-wrapper = "kache"' "$CFG_BAK" || grep -Fq '# disabled by shardc:' "$CFG_BAK"; then
+  echo "ERROR: pristine Cargo config backup missing or invalid: $CFG_BAK" >&2
+  exit 1
+fi
+for expected_disabled in \
+  '# disabled by shardc: rustc-wrapper = "kache"' \
+  "# disabled by shardc: rustdoc = \"$WRAP_HOME_DISABLE/.local/lib/kache/shims/rustdoc\"" \
+  '# disabled by shardc: HOST_CC = "kache cc"' \
+  '# disabled by shardc: HOST_CXX = { value = "kache c++", force = false }' \
+  '# disabled by shardc: CC_KNOWN_WRAPPER_CUSTOM = "kache"'; do
+  if ! grep -Fq "$expected_disabled" "$CFG_FILE"; then
+    echo "ERROR: expected disabled line missing in $CFG_FILE: $expected_disabled" >&2
+    cat "$CFG_FILE" >&2
+    exit 1
+  fi
+done
+if ! grep -Fq 'git-fetch-with-cli = true' "$CFG_FILE" || ! grep -Fq 'rustflags = ["-C", "link-arg=-fuse-ld=mold"]' "$CFG_FILE"; then
+  echo "ERROR: unrelated [net] or [target.*] settings were lost from $CFG_FILE" >&2
+  cat "$CFG_FILE" >&2
+  exit 1
+fi
+
+for rc in "$WRAP_HOME_DISABLE/.bashrc" "$WRAP_HOME_DISABLE/.zshrc" "$WRAP_HOME_DISABLE/.config/fish/config.fish"; do
+  if [ ! -f "${rc}.shardc.bak" ]; then
+    echo "ERROR: missing backup ${rc}.shardc.bak" >&2
+    exit 1
+  fi
+  if grep -Fq '# shardc' "${rc}.shardc.bak"; then
+    echo "ERROR: backup ${rc}.shardc.bak is not pristine (contains '# shardc')" >&2
+    exit 1
+  fi
+  if grep -Fq '# >>> kache' "$rc"; then
+    echo "ERROR: kache marker block still present in $rc" >&2
+    cat "$rc" >&2
+    exit 1
+  fi
+  if ! grep -Fq '# disabled by shardc:' "$rc"; then
+    echo "ERROR: expected RUSTC_WRAPPER to be commented out in $rc" >&2
+    cat "$rc" >&2
+    exit 1
+  fi
+done
+if ! grep -Fq '# keep-user-line' "$WRAP_HOME_DISABLE/.bashrc" || ! grep -Fq '# shardc' "$WRAP_HOME_DISABLE/.bashrc"; then
+  echo "ERROR: .bashrc missing user line or '# shardc' PATH update" >&2
+  exit 1
+fi
+if ! grep -Fq '# keep-user-line' "$WRAP_HOME_DISABLE/.zshrc" || ! grep -Fq '# shardc' "$WRAP_HOME_DISABLE/.zshrc"; then
+  echo "ERROR: .zshrc missing user line or '# shardc' PATH update" >&2
+  exit 1
+fi
+if ! grep -Fq '# keep-fish-line' "$WRAP_HOME_DISABLE/.config/fish/config.fish" || ! grep -Fq '# shardc' "$WRAP_HOME_DISABLE/.config/fish/conf.d/zz-shardc.fish"; then
+  echo "ERROR: fish config missing user line or zz-shardc.fish" >&2
+  exit 1
+fi
+
+if [ -e "$WRAP_HOME_DISABLE/.local/lib/kache/shims" ] || [ -e "$WRAP_HOME_DISABLE/.local/lib/kache/shims-host" ]; then
+  echo "ERROR: kache shim dirs should have been moved away" >&2
+  exit 1
+fi
+if [ ! -d "$WRAP_HOME_DISABLE/.local/lib/kache/shims.disabled-by-shardc" ] || [ ! -d "$WRAP_HOME_DISABLE/.local/lib/kache/shims-host.disabled-by-shardc" ]; then
+  echo "ERROR: expected *.disabled-by-shardc directories" >&2
+  exit 1
+fi
+
+for daemon_cmd in "kache daemon uninstall" "kache daemon stop" "sccache --stop-server"; do
+  if ! grep -Fq "$daemon_cmd" "$WRAP_LOG"; then
+    echo "ERROR: expected '$daemon_cmd' in $WRAP_LOG" >&2
+    cat "$WRAP_LOG" >&2
+    exit 1
+  fi
+done
+
+# Re-run --disable-other-wrappers to verify idempotency and backup preservation
+: > "$WRAP_LOG"
+WRAP_RERUN_OUT="$(
+  HOME="$WRAP_HOME_DISABLE" \
+  CARGO_HOME="$WRAP_HOME_DISABLE/.cargo" \
+  ZDOTDIR="$WRAP_HOME_DISABLE" \
+  XDG_CONFIG_HOME="$WRAP_HOME_DISABLE/.config" \
+  XDG_RUNTIME_DIR="$WRAP_HOME_DISABLE/.run" \
+  CI="" \
+  SHELL="/bin/bash" \
+  PATH="$WRAP_FAKE_BIN:$PATH" \
+  WRAP_LOG="$WRAP_LOG" \
+  SHARDC_DOWNLOAD_BASE_URL="$BASE_URL" \
+  SHARDC_VERSION="v0.1.0" \
+  SHARDC_INSTALL_DIR="$WRAP_BIN_DISABLE" \
+    sh scripts/install.sh --disable-other-wrappers
+)"
+if printf '%s\n' "$WRAP_RERUN_OUT" | grep -Fq 'Conflicts' || printf '%s\n' "$WRAP_RERUN_OUT" | grep -Fq 'Disabled'; then
+  echo "ERROR: re-running --disable-other-wrappers should find zero remaining conflicts" >&2
+  printf '%s\n' "$WRAP_RERUN_OUT" >&2
+  exit 1
+fi
+if grep -Fq '# shardc' "$WRAP_HOME_DISABLE/.bashrc.shardc.bak"; then
+  echo "ERROR: re-run overwrote pristine .bashrc.shardc.bak" >&2
+  exit 1
+fi
+if [ "$(grep -Fc '# shardc' "$WRAP_HOME_DISABLE/.bashrc")" -ne 1 ] || [ "$(grep -Fc '# shardc' "$WRAP_HOME_DISABLE/.zshrc")" -ne 1 ]; then
+  echo "ERROR: rc '# shardc' count changed on re-run" >&2
+  exit 1
+fi
+if [ -s "$WRAP_LOG" ]; then
+  echo "ERROR: re-run should not invoke daemon stop commands when no conflicts remain" >&2
+  exit 1
+fi
+
+# Subcase 3: Edge cases (unclosed marker safety, read-only backup dir, active env hint, unset HOME + --no-shim)
+WRAP_HOME_EDGE="$TMP_DIR/home-wrap-edge"
+WRAP_BIN_EDGE="$TMP_DIR/bin-wrap-edge"
+mkdir -p "$WRAP_HOME_EDGE/.cargo" "$WRAP_HOME_EDGE/.run"
+cat > "$WRAP_HOME_EDGE/.cargo/config.toml" <<'EOF'
+[build]
+rustc-wrapper = "kache"
+EOF
+chmod 0555 "$WRAP_HOME_EDGE/.cargo"
+cat > "$WRAP_HOME_EDGE/.bashrc" <<'EOF'
+# >>> kache compiler cache >>>
+export FOO=bar
+# user lines after unclosed marker must survive
+export MY_KEEP_VAR=1
+EOF
+
+WRAP_EDGE_OUT="$(
+  HOME="$WRAP_HOME_EDGE" \
+  CARGO_HOME="$WRAP_HOME_EDGE/.cargo" \
+  ZDOTDIR="$WRAP_HOME_EDGE" \
+  XDG_CONFIG_HOME="$WRAP_HOME_EDGE/.config" \
+  XDG_RUNTIME_DIR="$WRAP_HOME_EDGE/.run" \
+  CI="" \
+  SHELL="/bin/bash" \
+  PATH="$WRAP_FAKE_BIN:$PATH" \
+  WRAP_LOG="$WRAP_LOG" \
+  RUSTC_WRAPPER="kache" \
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="kache test-runner" \
+  SHARDC_DOWNLOAD_BASE_URL="$BASE_URL" \
+  SHARDC_VERSION="v0.1.0" \
+  SHARDC_INSTALL_DIR="$WRAP_BIN_EDGE" \
+    sh scripts/install.sh --disable-other-wrappers 2>"$TMP_DIR/wrap-edge.err"
+)"
+chmod 0755 "$WRAP_HOME_EDGE/.cargo"
+if ! grep -Fq 'export MY_KEEP_VAR=1' "$WRAP_HOME_EDGE/.bashrc"; then
+  echo "ERROR: unclosed kache marker deleted following rc lines" >&2
+  cat "$WRAP_HOME_EDGE/.bashrc" >&2
+  exit 1
+fi
+if ! grep -Fq 'warning: could not create backup' "$TMP_DIR/wrap-edge.err"; then
+  echo "ERROR: expected warning when backup directory is read-only" >&2
+  cat "$TMP_DIR/wrap-edge.err" >&2
+  exit 1
+fi
+if ! printf '%s\n' "$WRAP_EDGE_OUT" | grep -Fq 'unset RUSTC_WRAPPER CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER'; then
+  echo "ERROR: expected active wrapper env unset hint in output" >&2
+  printf '%s\n' "$WRAP_EDGE_OUT" >&2
+  exit 1
+fi
+
+WRAP_BIN_NOHOME="$TMP_DIR/bin-wrap-nohome"
+env -u HOME \
+  CARGO_HOME="$WRAP_HOME_KEEP/.cargo" \
+  CI="" \
+  SHELL="" \
+  PATH="$WRAP_FAKE_BIN:$PATH" \
+  SHARDC_DOWNLOAD_BASE_URL="$BASE_URL" \
+  SHARDC_VERSION="v0.1.0" \
+  SHARDC_INSTALL_DIR="$WRAP_BIN_NOHOME" \
+  SHARDC_SHIM_DIR="" \
+    sh scripts/install.sh --no-shim --keep-other-wrappers >/dev/null
+if [ ! -x "$WRAP_BIN_NOHOME/shardc" ]; then
+  echo "ERROR: install.sh --no-shim failed when HOME is unset" >&2
+  exit 1
+fi
+
+# Subcase 4: Negative false-positive checks (paths/names merely containing 'kache' must NOT be flagged/disabled)
+WRAP_HOME_NEG="$TMP_DIR/home-wrap-neg"
+WRAP_BIN_NEG="$TMP_DIR/bin-wrap-neg"
+mkdir -p "$WRAP_HOME_NEG/.cargo" "$WRAP_HOME_NEG/.config/fish" "$WRAP_HOME_NEG/.run"
+cat > "$WRAP_HOME_NEG/.cargo/config.toml" <<'EOF'
+[build]
+rustdoc = "/Users/kache/.rustup/toolchains/stable/bin/rustdoc"
+
+[env]
+HOST_CC = "/home/user/kache-project/bin/cc"
+EOF
+cat > "$WRAP_HOME_NEG/.bashrc" <<'EOF'
+export RUSTC_WRAPPER="/Users/kache/bin/custom-wrapper"
+EOF
+: > "$WRAP_LOG"
+
+WRAP_NEG_OUT="$(
+  HOME="$WRAP_HOME_NEG" \
+  CARGO_HOME="$WRAP_HOME_NEG/.cargo" \
+  ZDOTDIR="$WRAP_HOME_NEG" \
+  XDG_CONFIG_HOME="$WRAP_HOME_NEG/.config" \
+  XDG_RUNTIME_DIR="$WRAP_HOME_NEG/.run" \
+  CI="" \
+  SHELL="/bin/bash" \
+  PATH="$WRAP_FAKE_BIN:$PATH" \
+  WRAP_LOG="$WRAP_LOG" \
+  RUSTC_WRAPPER="/Users/kache/bin/custom-wrapper" \
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="kache-my-runner" \
+  SHARDC_DOWNLOAD_BASE_URL="$BASE_URL" \
+  SHARDC_VERSION="v0.1.0" \
+  SHARDC_INSTALL_DIR="$WRAP_BIN_NEG" \
+    sh scripts/install.sh --disable-other-wrappers
+)"
+if printf '%s\n' "$WRAP_NEG_OUT" | grep -Eq 'Conflicts|Disabled|Active env|CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER|RUSTC_WRAPPER'; then
+  echo "ERROR: benign 'kache'-substring paths/names were falsely flagged:" >&2
+  printf '%s\n' "$WRAP_NEG_OUT" >&2
+  exit 1
+fi
+if grep -Fq '# disabled by shardc:' "$WRAP_HOME_NEG/.cargo/config.toml" || grep -Fq '# disabled by shardc:' "$WRAP_HOME_NEG/.bashrc"; then
+  echo "ERROR: benign 'kache'-substring config/rc lines were falsely disabled" >&2
+  exit 1
+fi
+if ! grep -Fq 'rustdoc = "/Users/kache/.rustup/toolchains/stable/bin/rustdoc"' "$WRAP_HOME_NEG/.cargo/config.toml" || ! grep -Fq 'HOST_CC = "/home/user/kache-project/bin/cc"' "$WRAP_HOME_NEG/.cargo/config.toml"; then
+  echo "ERROR: benign config lines were modified" >&2
+  exit 1
+fi
+if [ -n "$(find "$WRAP_HOME_NEG" -name '*.shardc.bak' -print -quit)" ]; then
+  echo "ERROR: unexpected .shardc.bak created for benign config" >&2
+  exit 1
+fi
+
+# Subcase 5: Fish long options (--export --global / --) & dotted env.* TOML keys & unreadable files
+WRAP_HOME_OPT="$TMP_DIR/home-wrap-opt"
+WRAP_BIN_OPT="$TMP_DIR/bin-wrap-opt"
+mkdir -p "$WRAP_HOME_OPT/.cargo" "$WRAP_HOME_OPT/.config/fish" "$WRAP_HOME_OPT/.run"
+cat > "$WRAP_HOME_OPT/.cargo/config.toml" <<'EOF'
+env.HOST_CC = "kache cc"
+env.CC_KNOWN_WRAPPER_CUSTOM = { value = "kache", force = false }
+EOF
+cat > "$WRAP_HOME_OPT/.config/fish/config.fish" <<'EOF'
+set --export --global RUSTC_WRAPPER sccache
+set -gx -- CARGO_BUILD_RUSTC_WRAPPER kache
+EOF
+: > "$WRAP_LOG"
+
+WRAP_OPT_OUT="$(
+  HOME="$WRAP_HOME_OPT" \
+  CARGO_HOME="$WRAP_HOME_OPT/.cargo" \
+  ZDOTDIR="$WRAP_HOME_OPT" \
+  XDG_CONFIG_HOME="$WRAP_HOME_OPT/.config" \
+  XDG_RUNTIME_DIR="$WRAP_HOME_OPT/.run" \
+  CI="" \
+  SHELL="/usr/bin/fish" \
+  PATH="$WRAP_FAKE_BIN:$PATH" \
+  WRAP_LOG="$WRAP_LOG" \
+  SHARDC_DOWNLOAD_BASE_URL="$BASE_URL" \
+  SHARDC_VERSION="v0.1.0" \
+  SHARDC_INSTALL_DIR="$WRAP_BIN_OPT" \
+    sh scripts/install.sh --disable-other-wrappers
+)"
+if ! grep -Fq '# disabled by shardc: env.HOST_CC = "kache cc"' "$WRAP_HOME_OPT/.cargo/config.toml" || \
+   ! grep -Fq '# disabled by shardc: env.CC_KNOWN_WRAPPER_CUSTOM = { value = "kache", force = false }' "$WRAP_HOME_OPT/.cargo/config.toml"; then
+  echo "ERROR: dotted env.* TOML keys were not disabled" >&2
+  cat "$WRAP_HOME_OPT/.cargo/config.toml" >&2
+  exit 1
+fi
+if ! grep -Fq '# disabled by shardc: set --export --global RUSTC_WRAPPER sccache' "$WRAP_HOME_OPT/.config/fish/config.fish" || \
+   ! grep -Fq '# disabled by shardc: set -gx -- CARGO_BUILD_RUSTC_WRAPPER kache' "$WRAP_HOME_OPT/.config/fish/config.fish"; then
+  echo "ERROR: Fish long-option set lines were not disabled" >&2
+  cat "$WRAP_HOME_OPT/.config/fish/config.fish" >&2
+  exit 1
+fi
+
+if [ "$(id -u)" -ne 0 ]; then
+  WRAP_HOME_UNREAD="$TMP_DIR/home-wrap-unread"
+  WRAP_BIN_UNREAD="$TMP_DIR/bin-wrap-unread"
+  mkdir -p "$WRAP_HOME_UNREAD/.cargo" "$WRAP_HOME_UNREAD/.run"
+  printf '[build]\nrustc-wrapper = "kache"\n' > "$WRAP_HOME_UNREAD/.cargo/config.toml"
+  printf 'export RUSTC_WRAPPER=kache\n' > "$WRAP_HOME_UNREAD/.bashrc"
+  chmod 000 "$WRAP_HOME_UNREAD/.cargo/config.toml" "$WRAP_HOME_UNREAD/.bashrc"
+  HOME="$WRAP_HOME_UNREAD" \
+  CARGO_HOME="$WRAP_HOME_UNREAD/.cargo" \
+  ZDOTDIR="$WRAP_HOME_UNREAD" \
+  XDG_CONFIG_HOME="$WRAP_HOME_UNREAD/.config" \
+  XDG_RUNTIME_DIR="$WRAP_HOME_UNREAD/.run" \
+  CI="" \
+  SHELL="/bin/bash" \
+  PATH="$WRAP_FAKE_BIN:$PATH" \
+  SHARDC_DOWNLOAD_BASE_URL="$BASE_URL" \
+  SHARDC_VERSION="v0.1.0" \
+  SHARDC_INSTALL_DIR="$WRAP_BIN_UNREAD" \
+    sh scripts/install.sh --keep-other-wrappers >/dev/null 2>"$TMP_DIR/wrap-unread.err"
+  chmod 0644 "$WRAP_HOME_UNREAD/.cargo/config.toml" "$WRAP_HOME_UNREAD/.bashrc"
+  if ! grep -Fq 'is not readable; skipping competing wrapper check' "$TMP_DIR/wrap-unread.err"; then
+    echo "ERROR: expected unreadable file warning in stderr" >&2
+    cat "$TMP_DIR/wrap-unread.err" >&2
+    exit 1
+  fi
+fi
+
+echo "PASS: Wrapper conflict detection, reversible disabling, Fish migration, and edge cases passed"
 
 echo "=== Check 5: Dockerfile, .dockerignore & docs/DEPLOY_CLOUD.md structural checks ==="
 python3 - <<'PY'

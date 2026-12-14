@@ -141,6 +141,9 @@ fn is_wrapper_compiler_path(
     ) {
         return true;
     }
+    if crate::client::cargo_cmd::is_competing_wrapper_path(candidate) {
+        return true;
+    }
     let cc_link = client_bin_dir.join("shardc-cc");
     let cxx_link = client_bin_dir.join("shardc-cxx");
     if candidate == self_exe || candidate == cc_link || candidate == cxx_link {
@@ -2247,6 +2250,48 @@ mod tests {
         let out_pos = maps.iter().position(|m| m.ends_with("=/__mr_out__")).unwrap();
         let tgt_pos = maps.iter().position(|m| m.ends_with("=/__mr_target__")).unwrap();
         assert!(tgt_pos < out_pos, "shortest root must precede longest root: {maps:?}");
+    }
+
+    #[test]
+    fn resolve_real_compiler_skips_kache_cc_shim() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path();
+        let bin_dir = cwd.join("data/client/bin");
+        let self_exe = cwd.join("shardc");
+        make_executable(&self_exe, "#!/bin/sh\nexit 0\n");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let kache_shims = cwd.join("home/.local/lib/kache/shims");
+        let kache_host_shims = cwd.join("home/.local/lib/kache/shims-host");
+        let sym_dir = cwd.join("sym");
+        let kache_bin = cwd.join("kache_bin/kache");
+        make_executable(&kache_bin, "#!/bin/sh\nexit 0\n");
+        std::fs::create_dir_all(&sym_dir).unwrap();
+        for dir in [&kache_shims, &kache_host_shims] {
+            make_executable(&dir.join("cc"), "#!/bin/sh\nexit 0\n");
+            make_executable(&dir.join("c++"), "#!/bin/sh\nexit 0\n");
+        }
+        std::os::unix::fs::symlink(&kache_bin, sym_dir.join("cc")).unwrap();
+        std::os::unix::fs::symlink(&kache_bin, sym_dir.join("c++")).unwrap();
+
+        let real_dir = cwd.join("real");
+        let real_cc = real_dir.join("cc");
+        let real_cxx = real_dir.join("c++");
+        make_executable(&real_cc, "#!/bin/sh\nexit 0\n");
+        make_executable(&real_cxx, "#!/bin/sh\nexit 0\n");
+
+        let path_env =
+            std::env::join_paths([&kache_shims, &kache_host_shims, &sym_dir, &real_dir]).unwrap();
+        assert_eq!(
+            resolve_real_compiler(false, cwd, &bin_dir, &self_exe, Some(path_env.as_os_str()))
+                .unwrap(),
+            real_cc
+        );
+        assert_eq!(
+            resolve_real_compiler(true, cwd, &bin_dir, &self_exe, Some(path_env.as_os_str()))
+                .unwrap(),
+            real_cxx
+        );
     }
 
     #[test]

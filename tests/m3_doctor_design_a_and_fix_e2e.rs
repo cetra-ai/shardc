@@ -91,17 +91,23 @@ impl DoctorTestEnv {
             "CLICOLOR_FORCE",
             "CARGO_TARGET_DIR",
             "CARGO_BUILD_TARGET_DIR",
+            "RUSTC_WORKSPACE_WRAPPER",
+            "CARGO_BUILD_RUSTC_WRAPPER",
+            "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
         ] {
             cmd.env_remove(key);
         }
         for (key, _) in std::env::vars_os() {
             if let Some(s) = key.to_str()
-                && (s.starts_with("SHARDC_") || s.starts_with("RUSTC_WRAPPER"))
+                && (s.starts_with("SHARDC_")
+                    || s.starts_with("RUSTC_WRAPPER")
+                    || (s.starts_with("CARGO_TARGET_") && s.ends_with("_RUNNER")))
             {
                 cmd.env_remove(&key);
             }
         }
         cmd.env("HOME", &self.home_dir)
+            .env("CARGO_HOME", self.home_dir.join(".cargo"))
             .env("XDG_CONFIG_HOME", &self.xdg_config_home)
             .env("XDG_RUNTIME_DIR", &self.xdg_runtime_dir)
             .env("SHARDC_SHIM_DIR", &self.shim_dir)
@@ -335,5 +341,129 @@ fn m3_e2e_doctor_fix_never_clobbers_regular_file_at_cargo_shim() {
     assert_eq!(
         actual_contents, original_script,
         "regular file at cargo shim must remain completely untouched"
+    );
+}
+
+#[test]
+fn m3_e2e_doctor_detects_global_kache_cargo_config_and_third_party_wrapper_env() {
+    let env = DoctorTestEnv::new();
+    let tok_path = env.write_token(0o600);
+    env.write_config_pointing_to_token(&tok_path);
+
+    let cargo_dir = env.home_dir.join(".cargo");
+    fs::create_dir_all(&cargo_dir).unwrap();
+    let global_cfg_path = cargo_dir.join("config.toml");
+    fs::write(
+        &global_cfg_path,
+        format!(
+            r#"[build]
+rustc-wrapper = "kache"
+rustdoc = "{}/.local/lib/kache/shims/rustdoc"
+
+[env]
+HOST_CC = "kache cc"
+HOST_CXX = {{ value = "kache c++", force = false }}
+CC_KNOWN_WRAPPER_CUSTOM = "kache"
+"#,
+            env.home_dir.display()
+        ),
+    )
+    .unwrap();
+
+    let out = env
+        .command(&env.outside_dir, &["doctor", "--json"])
+        .env("RUSTC_WRAPPER", "sccache")
+        .env(
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER",
+            "kache test-runner",
+        )
+        .env(
+            "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER",
+            "qemu-aarch64",
+        )
+        .output()
+        .unwrap();
+    assert_doctor_exit_code_0_or_1(&out, "doctor --json with competing wrappers");
+    assert!(
+        out.stderr.is_empty(),
+        "expected empty stderr for doctor --json, got:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "stdout must be pure JSON ({e}):\n{}",
+            String::from_utf8_lossy(&out.stdout)
+        )
+    });
+    assert_eq!(report["schema_version"], 2);
+
+    let find_check = |id: &str| -> serde_json::Value {
+        report["sections"]
+            .as_array()
+            .expect("sections array")
+            .iter()
+            .flat_map(|s| s["checks"].as_array().into_iter().flatten())
+            .find(|c| c["id"] == id)
+            .unwrap_or_else(|| panic!("missing check '{id}' in {report}"))
+            .clone()
+    };
+
+    let global_cfg_check = find_check("setup.global_cargo_config");
+    assert_eq!(global_cfg_check["status"], "warn");
+    assert_eq!(global_cfg_check["fix_id"], "fix_global_cargo_config");
+    let global_meta = global_cfg_check["meta"].as_str().unwrap_or("");
+    for key in [
+        "build.rustc-wrapper",
+        "build.rustdoc",
+        "env.HOST_CC",
+        "env.HOST_CXX",
+        "env.CC_KNOWN_WRAPPER_CUSTOM",
+    ] {
+        assert!(
+            global_meta.contains(key),
+            "expected {key} in setup.global_cargo_config meta: {global_meta}"
+        );
+    }
+
+    let wrapper_env_check = find_check("setup.rustc_wrapper");
+    assert_eq!(wrapper_env_check["status"], "warn");
+    assert_eq!(wrapper_env_check["fix_id"], "unset_rustc_wrapper");
+    let wrapper_primary = wrapper_env_check["primary"].as_str().unwrap_or("");
+    assert!(
+        wrapper_primary.contains("RUSTC_WRAPPER")
+            && wrapper_primary.contains("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER"),
+        "expected conflicting env vars in primary: {wrapper_primary}"
+    );
+    assert!(
+        !wrapper_primary.contains("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER"),
+        "non-kache runner must not be flagged in primary: {wrapper_primary}"
+    );
+
+    let remediations = report["remediations"]
+        .as_array()
+        .expect("remediations array");
+    let find_rem = |id: &str| -> serde_json::Value {
+        remediations
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap_or_else(|| panic!("missing remediation '{id}' in {remediations:?}"))
+            .clone()
+    };
+
+    let global_rem = find_rem("fix_global_cargo_config");
+    assert_eq!(global_rem["auto_fixable"], false);
+    assert!(
+        global_rem["command"]
+            .as_str()
+            .is_some_and(|c| c.contains("$EDITOR") && c.contains(&global_cfg_path.display().to_string())),
+        "unexpected global_cfg remediation command: {global_rem:?}"
+    );
+
+    let unset_rem = find_rem("unset_rustc_wrapper");
+    assert_eq!(unset_rem["auto_fixable"], false);
+    assert_eq!(
+        unset_rem["command"],
+        "unset RUSTC_WRAPPER CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER"
     );
 }

@@ -35,10 +35,10 @@ use crate::worker::toolchain::{detect_glibc_version, probe_native_linker_availab
 pub use model::*;
 use remediate::{
     FIX_CARGO_SHIM_REPAIR, FIX_CHECK_COORDINATOR, FIX_CONFIG, FIX_DAEMON_RESTART,
-    FIX_DAEMON_RESTART_FORCE, FIX_DAEMON_SOCKET_DIR, FIX_INSTALL_OR_REINSTALL,
-    FIX_LOGIN_OR_CONFIGURE, FIX_REAUTH_LOGIN, FIX_SELF_HOST_COORDINATOR, FIX_TOKEN_PERMISSIONS,
-    FIX_UNSET_DISABLE, FIX_UNSET_RUSTC_WRAPPER, FIX_UPGRADE_ACCOUNT, RemediationCollector,
-    RemediationContext,
+    FIX_DAEMON_RESTART_FORCE, FIX_DAEMON_SOCKET_DIR, FIX_GLOBAL_CARGO_CONFIG,
+    FIX_INSTALL_OR_REINSTALL, FIX_LOGIN_OR_CONFIGURE, FIX_REAUTH_LOGIN,
+    FIX_SELF_HOST_COORDINATOR, FIX_TOKEN_PERMISSIONS, FIX_UNSET_DISABLE,
+    FIX_UNSET_RUSTC_WRAPPER, FIX_UPGRADE_ACCOUNT, RemediationCollector, RemediationContext,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +61,7 @@ pub struct AgentEnvFacts {
     pub first_cargo_path: Option<String>,
     pub shim_dir_path: Option<String>,
     pub raw_rustc_wrapper_vars: Vec<(String, String)>,
+    pub third_party_wrapper_vars: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -68,7 +69,60 @@ pub struct AgentEnvAssessment {
     pub cargo_shim_active: bool,
     pub cargo_shim_detail: String,
     pub rustc_wrapper_warning: Option<String>,
+    pub wrapper_env_vars: Vec<String>,
     pub checks: Vec<DoctorCheckV2>,
+}
+
+fn first_command_token(value: &str) -> Option<&str> {
+    let tok = value.split_whitespace().next()?;
+    let tok = tok
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| tok.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .unwrap_or(tok)
+        .trim();
+    if tok.is_empty() { None } else { Some(tok) }
+}
+
+fn path_is_kache_shim(path: &Path) -> bool {
+    if path.starts_with("/usr/lib/kache") {
+        return true;
+    }
+    let mut prev: Option<&str> = None;
+    for comp in path.components() {
+        if let std::path::Component::Normal(seg) = comp {
+            let Some(seg_str) = seg.to_str() else {
+                prev = None;
+                continue;
+            };
+            if prev == Some("kache") && (seg_str == "shims" || seg_str.starts_with("shims-")) {
+                return true;
+            }
+            prev = Some(seg_str);
+        } else {
+            prev = None;
+        }
+    }
+    false
+}
+
+fn value_mentions_competing_wrapper(value: &str) -> bool {
+    let Some(tok) = first_command_token(value) else {
+        return false;
+    };
+    let p = Path::new(tok);
+    let name_matches = p
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| matches!(n, "kache" | "kache.exe" | "sccache" | "sccache.exe"));
+    name_matches || path_is_kache_shim(p)
+}
+
+fn is_shardc_wrapper_value(val: &str) -> bool {
+    Path::new(val.trim())
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == "shardc" || n == "shardc.exe")
 }
 
 /// Pure evaluator (zero filesystem/env I/O) for unit testing and reuse by both
@@ -163,6 +217,15 @@ pub fn evaluate_agent_env(facts: &AgentEnvFacts) -> AgentEnvAssessment {
         && !facts.first_cargo_matches_self
     {
         let other = facts.first_cargo_path.as_deref().unwrap_or("unknown");
+        let meta = if facts
+            .first_cargo_path
+            .as_deref()
+            .is_some_and(|p| path_is_kache_shim(Path::new(p)))
+        {
+            format!("shadowed by kache shim at {other}")
+        } else {
+            format!("{other} precedes shim")
+        };
         (
             false,
             DoctorCheckV2 {
@@ -170,7 +233,7 @@ pub fn evaluate_agent_env(facts: &AgentEnvFacts) -> AgentEnvAssessment {
                 label: "Cargo shim".to_string(),
                 status: CheckStatus::Warn,
                 primary: "shadowed on PATH".to_string(),
-                meta: Some(format!("{other} precedes shim")),
+                meta: Some(meta),
                 detail: Some(format!(
                     "cargo shim exists at {shim_display} but another cargo ({other}) precedes it on PATH; run shardc enable or use shardc cargo ..."
                 )),
@@ -208,14 +271,71 @@ pub fn evaluate_agent_env(facts: &AgentEnvFacts) -> AgentEnvAssessment {
         )
     };
 
-    let (rustc_wrapper_warning, rustc_wrapper_check) = if !facts.raw_rustc_wrapper_vars.is_empty()
+    let mut wrapper_env_vars: Vec<String> = Vec::new();
+    for (k, _) in facts
+        .third_party_wrapper_vars
+        .iter()
+        .chain(facts.raw_rustc_wrapper_vars.iter())
     {
-        let vars = facts
-            .raw_rustc_wrapper_vars
+        if !wrapper_env_vars.contains(k) {
+            wrapper_env_vars.push(k.clone());
+        }
+    }
+
+    let format_kv = |pairs: &[(String, String)]| -> String {
+        pairs
             .iter()
             .map(|(k, v)| format!("{k}={v}"))
             .collect::<Vec<_>>()
-            .join(", ");
+            .join(", ")
+    };
+
+    let (rustc_wrapper_warning, rustc_wrapper_check) = if !facts
+        .third_party_wrapper_vars
+        .is_empty()
+        && !facts.raw_rustc_wrapper_vars.is_empty()
+    {
+        let tp_vars = format_kv(&facts.third_party_wrapper_vars);
+        let raw_vars = format_kv(&facts.raw_rustc_wrapper_vars);
+        let warning = format!(
+            "detected competing third-party wrapper env var(s) ({tp_vars}) and raw wrapper env var(s) pointing to shardc ({raw_vars}); these conflict with or bypass the shardc cargo shim"
+        );
+        (
+            Some(warning.clone()),
+            DoctorCheckV2 {
+                id: "setup.rustc_wrapper".to_string(),
+                label: "Wrapper env".to_string(),
+                status: CheckStatus::Warn,
+                primary: format!("conflicting wrapper env: {}", wrapper_env_vars.join(", ")),
+                meta: Some("competing third-party and manual shardc wrapper env vars set".to_string()),
+                detail: Some(warning),
+                fix_id: Some(FIX_UNSET_RUSTC_WRAPPER.to_string()),
+            },
+        )
+    } else if !facts.third_party_wrapper_vars.is_empty() {
+        let vars = format_kv(&facts.third_party_wrapper_vars);
+        let names: Vec<&str> = facts
+            .third_party_wrapper_vars
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .collect();
+        let warning = format!(
+            "detected competing wrapper env var(s) ({vars}); these may conflict with shardc"
+        );
+        (
+            Some(warning.clone()),
+            DoctorCheckV2 {
+                id: "setup.rustc_wrapper".to_string(),
+                label: "Wrapper env".to_string(),
+                status: CheckStatus::Warn,
+                primary: format!("conflicting wrapper env: {}", names.join(", ")),
+                meta: Some("may conflict with shardc".to_string()),
+                detail: Some(warning),
+                fix_id: Some(FIX_UNSET_RUSTC_WRAPPER.to_string()),
+            },
+        )
+    } else if !facts.raw_rustc_wrapper_vars.is_empty() {
+        let vars = format_kv(&facts.raw_rustc_wrapper_vars);
         let keys = facts
             .raw_rustc_wrapper_vars
             .iter()
@@ -261,6 +381,7 @@ pub fn evaluate_agent_env(facts: &AgentEnvFacts) -> AgentEnvAssessment {
         cargo_shim_active,
         cargo_shim_detail,
         rustc_wrapper_warning,
+        wrapper_env_vars,
         checks: vec![cargo_shim_check, rustc_wrapper_check],
     }
 }
@@ -380,6 +501,7 @@ pub(crate) fn inspect_agent_env(
         });
 
     let mut raw_rustc_wrapper_vars = Vec::new();
+    let mut third_party_wrapper_vars = Vec::new();
     for key in WRAPPER_ENV_VARS {
         if let Ok(raw) = std::env::var(key) {
             let trimmed = raw.trim();
@@ -401,9 +523,22 @@ pub(crate) fn inspect_agent_env(
             });
             if name_matches || canon_matches {
                 raw_rustc_wrapper_vars.push((key.to_string(), trimmed.to_string()));
+            } else {
+                third_party_wrapper_vars.push((key.to_string(), trimmed.to_string()));
             }
         }
     }
+
+    let mut competing_runners: Vec<(String, String)> = std::env::vars()
+        .filter(|(k, v)| {
+            k.starts_with("CARGO_TARGET_")
+                && k.ends_with("_RUNNER")
+                && value_mentions_competing_wrapper(v.trim())
+        })
+        .map(|(k, v)| (k, v.trim().to_string()))
+        .collect();
+    competing_runners.sort_by(|a, b| a.0.cmp(&b.0));
+    third_party_wrapper_vars.extend(competing_runners);
 
     evaluate_agent_env(&AgentEnvFacts {
         config_present,
@@ -415,7 +550,160 @@ pub(crate) fn inspect_agent_env(
         first_cargo_path,
         shim_dir_path,
         raw_rustc_wrapper_vars,
+        third_party_wrapper_vars,
     })
+}
+
+pub(crate) fn inspect_global_cargo_config_with_env(
+    env: &dyn Fn(&str) -> Option<String>,
+) -> (DoctorCheckV2, Option<PathBuf>) {
+    let cargo_home = env("CARGO_HOME")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            env("HOME")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(|h| PathBuf::from(h).join(".cargo"))
+        });
+
+    let cfg_path = cargo_home.and_then(|home| {
+        let config_toml = home.join("config.toml");
+        if config_toml.exists() {
+            Some(config_toml)
+        } else {
+            let legacy = home.join("config");
+            if legacy.exists() { Some(legacy) } else { None }
+        }
+    });
+
+    let Some(cfg_path) = cfg_path else {
+        return (
+            DoctorCheckV2 {
+                id: "setup.global_cargo_config".to_string(),
+                label: "Global cargo".to_string(),
+                status: CheckStatus::Pass,
+                primary: "clean".to_string(),
+                meta: Some("no global Cargo config".to_string()),
+                detail: None,
+                fix_id: None,
+            },
+            None,
+        );
+    };
+
+    let raw = match std::fs::read_to_string(&cfg_path) {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                DoctorCheckV2 {
+                    id: "setup.global_cargo_config".to_string(),
+                    label: "Global cargo".to_string(),
+                    status: CheckStatus::Warn,
+                    primary: "invalid global Cargo config".to_string(),
+                    meta: Some(cfg_path.display().to_string()),
+                    detail: Some(format!("failed to read {}: {e}", cfg_path.display())),
+                    fix_id: Some(FIX_GLOBAL_CARGO_CONFIG.to_string()),
+                },
+                Some(cfg_path),
+            );
+        }
+    };
+
+    let val: toml::Value = match toml::from_str(&raw) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                DoctorCheckV2 {
+                    id: "setup.global_cargo_config".to_string(),
+                    label: "Global cargo".to_string(),
+                    status: CheckStatus::Warn,
+                    primary: "invalid global Cargo config".to_string(),
+                    meta: Some(cfg_path.display().to_string()),
+                    detail: Some(format!("failed to parse {}: {e}", cfg_path.display())),
+                    fix_id: Some(FIX_GLOBAL_CARGO_CONFIG.to_string()),
+                },
+                Some(cfg_path),
+            );
+        }
+    };
+
+    let mut matched_keys: Vec<String> = Vec::new();
+    let mut matched_details: Vec<String> = Vec::new();
+
+    if let Some(build) = val.get("build").and_then(|v| v.as_table()) {
+        for key in ["rustc-wrapper", "rustc-workspace-wrapper"] {
+            if let Some(v) = build
+                .get(key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && !is_shardc_wrapper_value(v)
+            {
+                matched_keys.push(format!("build.{key}"));
+                matched_details.push(format!("build.{key}={v}"));
+            }
+        }
+        if let Some(v) = build
+            .get("rustdoc")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && value_mentions_competing_wrapper(v)
+        {
+            matched_keys.push("build.rustdoc".to_string());
+            matched_details.push(format!("build.rustdoc={v}"));
+        }
+    }
+
+    if let Some(env_tbl) = val.get("env").and_then(|v| v.as_table()) {
+        for key in ["HOST_CC", "HOST_CXX", "CC_KNOWN_WRAPPER_CUSTOM"] {
+            if let Some(entry) = env_tbl.get(key)
+                && let Some(s) = entry
+                    .as_str()
+                    .or_else(|| entry.as_table().and_then(|t| t.get("value")).and_then(|v| v.as_str()))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                && value_mentions_competing_wrapper(s)
+            {
+                matched_keys.push(format!("env.{key}"));
+                matched_details.push(format!("env.{key}={s}"));
+            }
+        }
+    }
+
+    if !matched_keys.is_empty() {
+        let display_path = cfg_path.display().to_string();
+        return (
+            DoctorCheckV2 {
+                id: "setup.global_cargo_config".to_string(),
+                label: "Global cargo".to_string(),
+                status: CheckStatus::Warn,
+                primary: format!("competing wrapper in {display_path}"),
+                meta: Some(matched_keys.join(", ")),
+                detail: Some(format!(
+                    "{display_path} sets competing wrapper key(s): {}",
+                    matched_details.join(", ")
+                )),
+                fix_id: Some(FIX_GLOBAL_CARGO_CONFIG.to_string()),
+            },
+            Some(cfg_path),
+        );
+    }
+
+    (
+        DoctorCheckV2 {
+            id: "setup.global_cargo_config".to_string(),
+            label: "Global cargo".to_string(),
+            status: CheckStatus::Pass,
+            primary: "clean".to_string(),
+            meta: Some("no competing global wrappers".to_string()),
+            detail: None,
+            fix_id: None,
+        },
+        None,
+    )
 }
 
 fn first_executable_on_path(
@@ -2131,9 +2419,13 @@ async fn collect_doctor_report_with_env(
 
     let loaded_cfg = cfg_eval.loaded_cfg;
     let agent_env = inspect_agent_env(loaded_cfg.as_ref(), cfg_eval.config_present);
+    rem_ctx.wrapper_env_vars = agent_env.wrapper_env_vars.clone();
     for c in &agent_env.checks {
         remediations.register_check(c, &rem_ctx);
     }
+    let (global_cargo_check, global_cfg_path) = inspect_global_cargo_config_with_env(env);
+    rem_ctx.global_cargo_config_path = global_cfg_path;
+    remediations.register_check(&global_cargo_check, &rem_ctx);
 
     // setup.binary
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -2461,9 +2753,10 @@ async fn collect_doctor_report_with_env(
         }
     };
 
-    let mut setup_checks = Vec::with_capacity(10);
+    let mut setup_checks = Vec::with_capacity(11);
     setup_checks.push(binary_check);
     setup_checks.extend(agent_env.checks);
+    setup_checks.push(global_cargo_check);
     setup_checks.push(cfg_eval.check);
     setup_checks.push(env_check);
     setup_checks.push(token_check);
@@ -2646,6 +2939,7 @@ mod tests {
             first_cargo_path: Some("/home/user/.shardc/shims/cargo".to_string()),
             shim_dir_path: Some("/home/user/.shardc/shims".to_string()),
             raw_rustc_wrapper_vars: Vec::new(),
+            third_party_wrapper_vars: Vec::new(),
         };
 
         // Active healthy symlink on PATH with config -> Pass, fix_id=None
@@ -2767,6 +3061,245 @@ mod tests {
             with_wrapper.checks[1].fix_id.as_deref(),
             Some(FIX_UNSET_RUSTC_WRAPPER)
         );
+        assert_eq!(
+            with_wrapper.wrapper_env_vars,
+            vec![
+                "RUSTC_WRAPPER".to_string(),
+                "CARGO_BUILD_RUSTC_WRAPPER".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn evaluate_agent_env_warns_on_third_party_rustc_wrapper_and_kache_test_runner() {
+        let base = AgentEnvFacts {
+            config_present: true,
+            client_disabled: false,
+            cargo_shim_disabled_in_config: false,
+            shim_entry_kind: ShimEntryKind::HealthySymlink,
+            shim_dir_on_path: true,
+            first_cargo_matches_self: true,
+            first_cargo_path: Some("/home/user/.shardc/shims/cargo".to_string()),
+            shim_dir_path: Some("/home/user/.shardc/shims".to_string()),
+            raw_rustc_wrapper_vars: Vec::new(),
+            third_party_wrapper_vars: Vec::new(),
+        };
+
+        // 1. Third-party wrapper env + kache test runner only
+        let third_party = evaluate_agent_env(&AgentEnvFacts {
+            third_party_wrapper_vars: vec![
+                ("RUSTC_WRAPPER".to_string(), "sccache".to_string()),
+                (
+                    "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER".to_string(),
+                    "/home/user/.cargo/bin/kache test-runner".to_string(),
+                ),
+            ],
+            ..base.clone()
+        });
+        assert!(third_party.rustc_wrapper_warning.is_some());
+        assert_eq!(third_party.checks[1].id, "setup.rustc_wrapper");
+        assert_eq!(third_party.checks[1].status, CheckStatus::Warn);
+        assert_eq!(
+            third_party.checks[1].primary,
+            "conflicting wrapper env: RUSTC_WRAPPER, CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER"
+        );
+        assert_eq!(
+            third_party.checks[1].meta.as_deref(),
+            Some("may conflict with shardc")
+        );
+        assert_eq!(
+            third_party.checks[1].fix_id.as_deref(),
+            Some(FIX_UNSET_RUSTC_WRAPPER)
+        );
+        assert_eq!(
+            third_party.wrapper_env_vars,
+            vec![
+                "RUSTC_WRAPPER".to_string(),
+                "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER".to_string(),
+            ]
+        );
+
+        // 2. Dual conflict (both third-party and raw shardc wrapper vars set)
+        let dual = evaluate_agent_env(&AgentEnvFacts {
+            third_party_wrapper_vars: vec![("RUSTC_WRAPPER".to_string(), "kache".to_string())],
+            raw_rustc_wrapper_vars: vec![
+                ("RUSTC_WRAPPER".to_string(), "shardc".to_string()),
+                (
+                    "RUSTC_WORKSPACE_WRAPPER".to_string(),
+                    "/usr/local/bin/shardc".to_string(),
+                ),
+            ],
+            ..base.clone()
+        });
+        assert!(dual.rustc_wrapper_warning.is_some());
+        assert_eq!(dual.checks[1].status, CheckStatus::Warn);
+        assert_eq!(
+            dual.checks[1].primary,
+            "conflicting wrapper env: RUSTC_WRAPPER, RUSTC_WORKSPACE_WRAPPER"
+        );
+        assert_eq!(
+            dual.checks[1].meta.as_deref(),
+            Some("competing third-party and manual shardc wrapper env vars set")
+        );
+        assert_eq!(
+            dual.checks[1].fix_id.as_deref(),
+            Some(FIX_UNSET_RUSTC_WRAPPER)
+        );
+        // Deduplicated and deterministically ordered
+        assert_eq!(
+            dual.wrapper_env_vars,
+            vec![
+                "RUSTC_WRAPPER".to_string(),
+                "RUSTC_WORKSPACE_WRAPPER".to_string(),
+            ]
+        );
+
+        // 3. Kache shim shadowing detection vs /home/kache/.cargo/bin/cargo non-false-positive
+        let shadowed_kache = evaluate_agent_env(&AgentEnvFacts {
+            first_cargo_matches_self: false,
+            first_cargo_path: Some("/home/user/.local/lib/kache/shims/cargo".to_string()),
+            ..base.clone()
+        });
+        assert_eq!(shadowed_kache.checks[0].status, CheckStatus::Warn);
+        assert_eq!(
+            shadowed_kache.checks[0].meta.as_deref(),
+            Some("shadowed by kache shim at /home/user/.local/lib/kache/shims/cargo")
+        );
+
+        assert!(!path_is_kache_shim(Path::new("/home/kache/.cargo/bin/cargo")));
+        assert!(path_is_kache_shim(Path::new(
+            "/home/user/.local/lib/kache/shims/cargo"
+        )));
+        assert!(path_is_kache_shim(Path::new(
+            "/home/user/.local/lib/kache/shims-host/cc"
+        )));
+        assert!(path_is_kache_shim(Path::new("/usr/lib/kache/rustc")));
+
+        assert!(value_mentions_competing_wrapper(
+            "/home/user/.cargo/bin/kache test-runner"
+        ));
+        assert!(value_mentions_competing_wrapper("kache test-runner"));
+        assert!(value_mentions_competing_wrapper("'kache' test-runner"));
+        assert!(value_mentions_competing_wrapper("sccache"));
+        assert!(value_mentions_competing_wrapper(
+            "/home/user/.local/lib/kache/shims/cargo"
+        ));
+        assert!(!value_mentions_competing_wrapper("kache-my-runner"));
+        assert!(!value_mentions_competing_wrapper("qemu-aarch64"));
+        assert!(!value_mentions_competing_wrapper("   "));
+    }
+
+    #[test]
+    fn inspect_global_cargo_config_detects_kache_inline_tables_and_sccache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cargo_home = tmp.path().join("cargo_home");
+        std::fs::create_dir_all(&cargo_home).unwrap();
+        let ch_str = cargo_home.to_string_lossy().to_string();
+
+        let env_with_ch = |ch: &str| {
+            let owned = ch.to_string();
+            move |k: &str| match k {
+                "CARGO_HOME" => Some(owned.clone()),
+                _ => None,
+            }
+        };
+
+        // 1. No global Cargo config -> Pass, None
+        let (clean_empty, path_empty) = inspect_global_cargo_config_with_env(&env_with_ch(&ch_str));
+        assert_eq!(clean_empty.id, "setup.global_cargo_config");
+        assert_eq!(clean_empty.status, CheckStatus::Pass);
+        assert_eq!(clean_empty.primary, "clean");
+        assert_eq!(
+            clean_empty.meta.as_deref(),
+            Some("no global Cargo config")
+        );
+        assert_eq!(path_empty, None);
+
+        // 2. Legacy `config` with invalid TOML -> Warn + returns actual path
+        let legacy_path = cargo_home.join("config");
+        std::fs::write(&legacy_path, "[build\nbroken = true\n").unwrap();
+        let (invalid_check, invalid_path) =
+            inspect_global_cargo_config_with_env(&env_with_ch(&ch_str));
+        assert_eq!(invalid_check.status, CheckStatus::Warn);
+        assert_eq!(invalid_check.primary, "invalid global Cargo config");
+        assert_eq!(
+            invalid_check.fix_id.as_deref(),
+            Some(FIX_GLOBAL_CARGO_CONFIG)
+        );
+        assert_eq!(invalid_path.as_deref(), Some(legacy_path.as_path()));
+
+        // 3. `config.toml` takes precedence over legacy `config`, detects kache inline tables & shims
+        let toml_path = cargo_home.join("config.toml");
+        std::fs::write(
+            &toml_path,
+            r#"
+[build]
+rustc-wrapper = "kache"
+rustdoc = "/home/user/.local/lib/kache/shims/rustdoc"
+
+[env]
+HOST_CC = "kache cc"
+HOST_CXX = { value = "kache c++", force = false }
+CC_KNOWN_WRAPPER_CUSTOM = "kache"
+"#,
+        )
+        .unwrap();
+        let (kache_check, kache_path) = inspect_global_cargo_config_with_env(&env_with_ch(&ch_str));
+        assert_eq!(kache_check.status, CheckStatus::Warn);
+        assert_eq!(
+            kache_check.fix_id.as_deref(),
+            Some(FIX_GLOBAL_CARGO_CONFIG)
+        );
+        assert_eq!(kache_path.as_deref(), Some(toml_path.as_path()));
+        let meta = kache_check.meta.as_deref().unwrap();
+        for expected_key in [
+            "build.rustc-wrapper",
+            "build.rustdoc",
+            "env.HOST_CC",
+            "env.HOST_CXX",
+            "env.CC_KNOWN_WRAPPER_CUSTOM",
+        ] {
+            assert!(meta.contains(expected_key), "missing {expected_key} in {meta}");
+        }
+
+        // 4. `sccache` in rustc-workspace-wrapper -> Warn
+        std::fs::write(
+            &toml_path,
+            r#"
+[build]
+rustc-workspace-wrapper = "/usr/bin/sccache"
+"#,
+        )
+        .unwrap();
+        let (sccache_check, sccache_path) =
+            inspect_global_cargo_config_with_env(&env_with_ch(&ch_str));
+        assert_eq!(sccache_check.status, CheckStatus::Warn);
+        assert_eq!(
+            sccache_check.meta.as_deref(),
+            Some("build.rustc-workspace-wrapper")
+        );
+        assert_eq!(sccache_path.as_deref(), Some(toml_path.as_path()));
+
+        // 5. Clean shardc / non-competing settings -> Pass
+        std::fs::write(
+            &toml_path,
+            r#"
+[build]
+rustc-wrapper = "shardc"
+
+[env]
+HOST_CC = "musl-gcc"
+"#,
+        )
+        .unwrap();
+        let (clean_cfg, clean_path) = inspect_global_cargo_config_with_env(&env_with_ch(&ch_str));
+        assert_eq!(clean_cfg.status, CheckStatus::Pass);
+        assert_eq!(clean_cfg.primary, "clean");
+        assert_eq!(
+            clean_cfg.meta.as_deref(),
+            Some("no competing global wrappers")
+        );
+        assert_eq!(clean_path, None);
     }
 
     #[test]

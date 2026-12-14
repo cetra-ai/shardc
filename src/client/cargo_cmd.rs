@@ -172,6 +172,75 @@ fn is_executable_file(p: &Path) -> bool {
     }
 }
 
+fn is_competing_wrapper_name(name: &str) -> bool {
+    matches!(name, "kache" | "kache.exe" | "sccache" | "sccache.exe")
+}
+
+fn path_in_kache_shim_dir(path: &Path) -> bool {
+    let norm = lexical_normalize(path);
+    if norm.starts_with("/usr/lib/kache") {
+        return true;
+    }
+    let comps: Vec<_> = norm.components().collect();
+    comps.windows(2).any(|w| {
+        matches!(
+            (w[0], w[1]),
+            (Component::Normal(a), Component::Normal(b))
+                if a.to_str() == Some("kache")
+                    && b.to_str()
+                        .is_some_and(|s| s == "shims" || s.starts_with("shims-"))
+        )
+    })
+}
+
+fn path_matches_competing_wrapper(path: &Path) -> bool {
+    if path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(is_competing_wrapper_name)
+    {
+        return true;
+    }
+    path_in_kache_shim_dir(path)
+}
+
+/// Returns true if `path` is a known competing compiler/cargo wrapper shim (e.g. `kache` or
+/// `sccache`, including symlinks resolving to `kache`/`sccache` or paths inside
+/// `.../kache/shims*` or `/usr/lib/kache/`).
+pub(crate) fn is_competing_wrapper_path(path: &Path) -> bool {
+    if path.as_os_str().is_empty() {
+        return false;
+    }
+    if path_matches_competing_wrapper(path) {
+        return true;
+    }
+    std::fs::canonicalize(path)
+        .ok()
+        .is_some_and(|canon| path_matches_competing_wrapper(&canon))
+}
+
+/// Returns true if an env var value invokes a competing wrapper command (e.g. `"kache"`,
+/// `"kache cc"`, `"kache test-runner"`, `"/path/to/kache"`, `"sccache"`, `"sccache gcc"`).
+/// Returns `false` for empty or whitespace-only values.
+pub(crate) fn is_competing_wrapper_command(value: &str) -> bool {
+    let Some(first) = value.split_whitespace().next() else {
+        return false;
+    };
+    let trimmed = first.trim();
+    let cmd_tok = if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+    {
+        inner
+    } else if let Some(inner) = trimmed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        inner
+    } else {
+        trimmed
+    };
+    if cmd_tok.is_empty() {
+        return false;
+    }
+    is_competing_wrapper_path(Path::new(cmd_tok))
+}
+
 fn is_self_or_shim(candidate: &Path, self_exe: &Path, self_exe_canon: &Path) -> bool {
     candidate == self_exe
         || std::fs::canonicalize(candidate).ok().as_deref() == Some(self_exe_canon)
@@ -191,7 +260,10 @@ fn try_cargo_in_dir(
         dir.to_path_buf()
     };
     let cand = lexical_normalize(&base.join("cargo"));
-    if is_executable_file(&cand) && !is_self_or_shim(&cand, self_exe, self_exe_canon) {
+    if is_executable_file(&cand)
+        && !is_self_or_shim(&cand, self_exe, self_exe_canon)
+        && !is_competing_wrapper_path(&cand)
+    {
         Some(cand)
     } else {
         None
@@ -674,9 +746,10 @@ struct CargoMetadataTargetDir {
 
 /// Resolves `<target_directory>/bwob` by running `cargo [+toolchain] metadata --no-deps
 /// --format-version 1 [--manifest-path <p>]` with a 5-second timeout.
-/// MUST explicitly `.env_remove("RUSTC_WRAPPER").env_remove("RUSTC_WORKSPACE_WRAPPER")`
-/// and set `.stdin(Stdio::null()).kill_on_drop(true)` so inherited parent wrapper env vars
-/// cannot interfere with metadata probing.
+/// MUST explicitly neutralize `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`,
+/// `CARGO_BUILD_RUSTC_WRAPPER`, and `CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER` (setting to `""`)
+/// and set `.stdin(Stdio::null()).kill_on_drop(true)` so inherited parent wrapper env vars or
+/// global Cargo config cannot interfere with metadata probing.
 /// Returns `None` outside a Cargo project or on error.
 /// If `target_directory` already ends with component `"bwob"`, returns it as-is.
 pub async fn resolve_cargo_bwob_target_dir(
@@ -699,8 +772,10 @@ pub async fn resolve_cargo_bwob_target_dir(
     }
     cmd.current_dir(cwd)
         .env(CARGO_SHIM_ACTIVE_ENV, "1")
-        .env_remove("RUSTC_WRAPPER")
-        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .env("RUSTC_WRAPPER", "")
+        .env("RUSTC_WORKSPACE_WRAPPER", "")
+        .env("CARGO_BUILD_RUSTC_WRAPPER", "")
+        .env("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", "")
         .env_remove("SHARDC_AUTH_TOKEN")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -796,7 +871,8 @@ pub fn ensure_cc_wrapper_symlinks(
 }
 
 /// Returns `true` when none of the five Cargo/`cc-rs` compiler env var spellings for
-/// the given family (`CC` or `CXX`) and `host_triple` is already set and non-empty.
+/// the given family (`CC` or `CXX`) and `host_triple` is already set to a non-empty,
+/// non-competing compiler value.
 pub fn should_inject_cc_wrapper_for_family(
     is_cxx: bool,
     host_triple: &str,
@@ -807,7 +883,9 @@ pub fn should_inject_cc_wrapper_for_family(
     let target_key = format!("TARGET_{prefix}");
     let hyphen_key = format!("{prefix}_{host_triple}");
     let underscore_key = format!("{prefix}_{}", host_triple.replace('-', "_"));
-    let is_unset = |key: &str| env_lookup(key).is_none_or(|v| v.is_empty());
+    let is_unset = |key: &str| {
+        env_lookup(key).is_none_or(|v| v.is_empty() || is_competing_wrapper_command(&v))
+    };
     is_unset(prefix)
         && is_unset(&host_key)
         && is_unset(&target_key)
@@ -1050,6 +1128,53 @@ fn resolve_explicit_cargo_target_dir(cargo_args: &[String], cwd: &Path) -> Optio
     )
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WrapperEnvSanitization {
+    remove_keys: Vec<String>,
+    clear_cc_known_wrapper_custom: bool,
+}
+
+fn plan_wrapper_env_sanitization<I>(vars: I) -> WrapperEnvSanitization
+where
+    I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+{
+    let mut remove_keys = Vec::new();
+    let mut clear_cc_known_wrapper_custom = true;
+    for (k_os, v_os) in vars {
+        if k_os == "RUSTDOC" || k_os == "CARGO_BUILD_RUSTDOC" {
+            if is_competing_wrapper_path(Path::new(&v_os))
+                && let Some(key) = k_os.to_str()
+            {
+                remove_keys.push(key.to_string());
+            }
+            continue;
+        }
+        if k_os == "CC_KNOWN_WRAPPER_CUSTOM" {
+            clear_cc_known_wrapper_custom = v_os.is_empty()
+                || v_os
+                    .to_str()
+                    .is_some_and(|s| s.trim().is_empty() || is_competing_wrapper_command(s));
+            continue;
+        }
+        let (Ok(key), Ok(val)) = (k_os.into_string(), v_os.into_string()) else {
+            continue;
+        };
+        let is_runner = key.starts_with("CARGO_TARGET_") && key.ends_with("_RUNNER");
+        let is_cc_var = matches!(
+            key.as_str(),
+            "CC" | "CXX" | "HOST_CC" | "HOST_CXX" | "TARGET_CC" | "TARGET_CXX"
+        ) || key.starts_with("CC_")
+            || key.starts_with("CXX_");
+        if (is_runner || is_cc_var) && is_competing_wrapper_command(&val) {
+            remove_keys.push(key);
+        }
+    }
+    WrapperEnvSanitization {
+        remove_keys,
+        clear_cc_known_wrapper_custom,
+    }
+}
+
 fn should_install_rustdoc_wrapper(
     bwob_enabled: bool,
     remote_rustdoc_tests: bool,
@@ -1105,6 +1230,16 @@ pub async fn run_cargo(
     let raw_exe = std::env::current_exe().context("failed to locate current executable")?;
     let exe = std::fs::canonicalize(&raw_exe).unwrap_or(raw_exe);
     cmd.env("RUSTC_WRAPPER", &exe);
+    cmd.env("RUSTC_WORKSPACE_WRAPPER", "");
+    cmd.env("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", "");
+    cmd.env_remove("CARGO_BUILD_RUSTC_WRAPPER");
+    let sanitization = plan_wrapper_env_sanitization(std::env::vars_os());
+    if sanitization.clear_cc_known_wrapper_custom {
+        cmd.env("CC_KNOWN_WRAPPER_CUSTOM", "");
+    }
+    for key in &sanitization.remove_keys {
+        cmd.env_remove(key);
+    }
     let is_fix_mode = is_cargo_fix_or_clippy_fix_invocation(cargo_args);
     if is_fix_mode {
         cmd.env("SHARDC_REMOTE_CLIPPY", "0");
@@ -1186,7 +1321,8 @@ pub async fn run_cargo(
                 let env_rustdoc = std::env::var_os("RUSTDOC").filter(|s| !s.is_empty());
                 if let Some(existing_real) =
                     std::env::var_os("SHARDC_REAL_RUSTDOC").filter(|s| !s.is_empty())
-                    && is_rustdoc_wrapper_path(Path::new(&existing_real), &wrapper_symlink, &exe)
+                    && (is_rustdoc_wrapper_path(Path::new(&existing_real), &wrapper_symlink, &exe)
+                        || is_competing_wrapper_path(Path::new(&existing_real)))
                 {
                     cmd.env_remove("SHARDC_REAL_RUSTDOC");
                 }
@@ -1196,7 +1332,8 @@ pub async fn run_cargo(
                         Path::new(&existing_rustdoc),
                         &wrapper_symlink,
                         &exe,
-                    ) {
+                    ) && !is_competing_wrapper_path(Path::new(&existing_rustdoc))
+                    {
                         cmd.env("SHARDC_REAL_RUSTDOC", existing_rustdoc);
                     }
                     cmd.env("RUSTDOC", &wrapper_symlink);
@@ -1216,6 +1353,7 @@ pub async fn run_cargo(
                     });
                     if let Some(ur) = user_rustdoc
                         && !is_rustdoc_wrapper_path(Path::new(&ur), &wrapper_symlink, &exe)
+                        && !is_competing_wrapper_path(Path::new(&ur))
                     {
                         cmd.env("SHARDC_REAL_RUSTDOC", ur);
                     }
@@ -2870,5 +3008,226 @@ mod tests {
             false,
             &vec_args(&["--version"])
         ));
+    }
+
+    #[test]
+    fn resolve_real_cargo_skips_kache_shim_and_falls_through_to_real_cargo() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        let kache_shims = tmp.path().join("home/.local/lib/kache/shims");
+        let kache_host_shims = tmp.path().join("home/.local/lib/kache/shims-host");
+        let symlink_dir = tmp.path().join("sym");
+        let kache_bin_dir = tmp.path().join("kache_bin");
+        let real_dir = tmp.path().join("real");
+        for d in [
+            &bin_dir,
+            &kache_shims,
+            &kache_host_shims,
+            &symlink_dir,
+            &kache_bin_dir,
+            &real_dir,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        let fake_self = bin_dir.join("shardc");
+        std::fs::write(&fake_self, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_self, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_kache = kache_bin_dir.join("kache");
+        std::fs::write(&fake_kache, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_kache, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        for shim in [
+            kache_shims.join("cargo"),
+            kache_host_shims.join("cargo"),
+        ] {
+            std::fs::write(&shim, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::os::unix::fs::symlink(&fake_kache, symlink_dir.join("cargo")).unwrap();
+
+        let real_cargo = real_dir.join("cargo");
+        std::fs::write(&real_cargo, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&real_cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let path_env =
+            std::env::join_paths([&kache_shims, &kache_host_shims, &symlink_dir, &real_dir])
+                .unwrap();
+        let resolved = resolve_real_cargo_with_env(
+            tmp.path(),
+            &fake_self,
+            Some(path_env.as_os_str()),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(resolved, real_cargo);
+
+        // Source checkout under .../github/kache/target/debug/cargo must NOT be treated as a shim.
+        let kache_dev_dir = tmp.path().join("github/kache/target/debug");
+        std::fs::create_dir_all(&kache_dev_dir).unwrap();
+        let dev_cargo = kache_dev_dir.join("cargo");
+        std::fs::write(&dev_cargo, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&dev_cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path_dev = std::env::join_paths([&kache_shims, &kache_dev_dir, &real_dir]).unwrap();
+        let resolved_dev = resolve_real_cargo_with_env(
+            tmp.path(),
+            &fake_self,
+            Some(path_dev.as_os_str()),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(resolved_dev, dev_cargo);
+    }
+
+    #[test]
+    fn should_inject_cc_wrapper_overrides_kache_and_sccache_but_preserves_custom_compiler() {
+        let host = "x86_64-unknown-linux-gnu";
+
+        for (key, val) in [
+            ("CC", "kache cc"),
+            ("HOST_CC", "kache cc"),
+            ("TARGET_CC", "sccache gcc"),
+            ("CC_x86_64-unknown-linux-gnu", "/home/user/.local/lib/kache/shims/cc"),
+            ("CC_x86_64_unknown_linux_gnu", "/home/user/.local/lib/kache/shims-host/cc"),
+        ] {
+            let mut env = HashMap::new();
+            env.insert(key.to_string(), val.to_string());
+            assert!(
+                should_inject_cc_wrapper_for_family(false, host, &|k| env.get(k).cloned()),
+                "expected {key}={val:?} to be overridden"
+            );
+        }
+
+        for (key, val) in [
+            ("CXX", "sccache g++"),
+            ("HOST_CXX", "kache c++"),
+            ("TARGET_CXX", "\"/usr/bin/kache\" c++"),
+            ("CXX_x86_64-unknown-linux-gnu", "sccache"),
+            ("CXX_x86_64_unknown_linux_gnu", "'/usr/local/bin/kache' c++"),
+        ] {
+            let mut env = HashMap::new();
+            env.insert(key.to_string(), val.to_string());
+            assert!(
+                should_inject_cc_wrapper_for_family(true, host, &|k| env.get(k).cloned()),
+                "expected {key}={val:?} to be overridden"
+            );
+        }
+
+        for (is_cxx, key, val) in [
+            (false, "CC", "musl-gcc"),
+            (false, "HOST_CC", "clang-19"),
+            (true, "CXX", "clang++-19"),
+            (false, "CC", "/home/user/kache-project/bin/cc"),
+        ] {
+            let mut env = HashMap::new();
+            env.insert(key.to_string(), val.to_string());
+            assert!(
+                !should_inject_cc_wrapper_for_family(is_cxx, host, &|k| env.get(k).cloned()),
+                "expected custom compiler {key}={val:?} to be preserved"
+            );
+        }
+    }
+
+    #[test]
+    fn is_competing_wrapper_command_distinguishes_kache_runner_from_qemu() {
+        for val in [
+            "kache",
+            "kache cc",
+            "kache test-runner",
+            "/usr/local/bin/kache test-runner",
+            "'/usr/local/bin/kache' test-runner",
+            "\"/usr/bin/kache\" cc",
+            "sccache",
+            "sccache gcc",
+            "/home/user/.local/lib/kache/shims/cargo",
+            "/home/user/.local/lib/kache/shims-host/cc",
+            "/usr/lib/kache/cc",
+        ] {
+            assert!(
+                is_competing_wrapper_command(val),
+                "expected {val:?} to be detected as competing wrapper"
+            );
+        }
+
+        for val in [
+            "",
+            "   \t  ",
+            "qemu-x86_64",
+            "wasmtime run",
+            "cross",
+            "sudo -E",
+            "musl-gcc",
+            "/home/user/kache-project/target/debug/cargo",
+            "/home/user/github/kache/target/debug/cargo",
+            "/usr/lib/kache-other/cc",
+            "kache-my-runner",
+        ] {
+            assert!(
+                !is_competing_wrapper_command(val),
+                "expected {val:?} NOT to be detected as competing wrapper"
+            );
+        }
+    }
+
+    #[test]
+    fn plan_wrapper_env_sanitization_strips_competing_rustdoc_and_preserves_custom_known_wrapper() {
+        use std::ffi::OsString;
+
+        let make_vars = |pairs: &[(&str, &str)]| -> Vec<(OsString, OsString)> {
+            pairs
+                .iter()
+                .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+                .collect()
+        };
+
+        // Unset CC_KNOWN_WRAPPER_CUSTOM -> cleared to "" to block ~/.cargo/config.toml [env]
+        let unset_plan = plan_wrapper_env_sanitization(make_vars(&[
+            ("RUSTDOC", "/home/user/.local/lib/kache/shims/rustdoc"),
+            ("CARGO_BUILD_RUSTDOC", "/usr/bin/sccache"),
+            ("HOST_CC", "kache cc"),
+            ("CC", "/home/user/kache-project/bin/cc"),
+            (
+                "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER",
+                "kache test-runner",
+            ),
+            (
+                "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER",
+                "kache-my-runner",
+            ),
+        ]));
+        assert!(unset_plan.clear_cc_known_wrapper_custom);
+        assert_eq!(
+            unset_plan.remove_keys,
+            vec![
+                "RUSTDOC",
+                "CARGO_BUILD_RUSTDOC",
+                "HOST_CC",
+                "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER",
+            ]
+        );
+
+        // Empty or competing CC_KNOWN_WRAPPER_CUSTOM -> cleared to ""
+        for val in ["", "   ", "kache", "/usr/bin/sccache"] {
+            let plan =
+                plan_wrapper_env_sanitization(make_vars(&[("CC_KNOWN_WRAPPER_CUSTOM", val)]));
+            assert!(
+                plan.clear_cc_known_wrapper_custom,
+                "expected CC_KNOWN_WRAPPER_CUSTOM={val:?} to be cleared"
+            );
+        }
+
+        // Legitimate non-competing CC_KNOWN_WRAPPER_CUSTOM and RUSTDOC -> preserved
+        let custom_plan = plan_wrapper_env_sanitization(make_vars(&[
+            ("CC_KNOWN_WRAPPER_CUSTOM", "/opt/wrappers/my-cc-wrapper"),
+            ("RUSTDOC", "/Users/kache/.rustup/toolchains/stable/bin/rustdoc"),
+            ("CARGO_BUILD_RUSTDOC", "/usr/local/bin/custom-rustdoc"),
+        ]));
+        assert!(!custom_plan.clear_cc_known_wrapper_custom);
+        assert!(custom_plan.remove_keys.is_empty());
     }
 }
