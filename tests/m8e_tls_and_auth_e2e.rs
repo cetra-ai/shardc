@@ -669,7 +669,7 @@ async fn m8e_e2e_https_and_bearer_token_full_build_and_status() {
     let cfg_arg = cfg_path.to_str().unwrap();
 
     let status_out = env
-        .shardc_command(ws.path(), &["--config", cfg_arg, "status"])
+        .shardc_command(ws.path(), &["--config", cfg_arg, "status", "--verbose"])
         .output()
         .await
         .unwrap();

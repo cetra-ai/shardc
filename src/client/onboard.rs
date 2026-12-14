@@ -590,18 +590,18 @@ impl Drop for TermiosEchoGuard {
 const CLOUD_TOKENS_URL: &str = "https://shardc.dev/dashboard#tokens";
 const CLOUD_BILLING_URL: &str = "https://shardc.dev/dashboard#billing";
 
-struct CliStyle {
-    reset: &'static str,
-    bold: &'static str,
-    dim: &'static str,
-    orange: &'static str,
-    green: &'static str,
-    cyan: &'static str,
-    yellow: &'static str,
+pub(crate) struct CliStyle {
+    pub(crate) reset: &'static str,
+    pub(crate) bold: &'static str,
+    pub(crate) dim: &'static str,
+    pub(crate) orange: &'static str,
+    pub(crate) green: &'static str,
+    pub(crate) cyan: &'static str,
+    pub(crate) yellow: &'static str,
 }
 
 impl CliStyle {
-    fn for_tty(is_tty: bool) -> Self {
+    pub(crate) fn for_tty(is_tty: bool) -> Self {
         let color = is_tty
             && std::env::var_os("NO_COLOR").is_none()
             && std::env::var("TERM").ok().as_deref() != Some("dumb");
@@ -629,13 +629,13 @@ impl CliStyle {
     }
 }
 
-fn is_cloud_coordinator_url(url: &str) -> bool {
+pub(crate) fn is_cloud_coordinator_url(url: &str) -> bool {
     let trimmed = url.trim().trim_end_matches('/');
     trimmed.eq_ignore_ascii_case(DEFAULT_CLOUD_COORDINATOR_URL)
         || trimmed.to_ascii_lowercase().contains("build.shardc.dev")
 }
 
-fn coordinator_display_host(url: &str) -> &str {
+pub(crate) fn coordinator_display_host(url: &str) -> &str {
     url.trim()
         .strip_prefix("https://")
         .or_else(|| url.trim().strip_prefix("http://"))
@@ -656,7 +656,7 @@ fn pretty_display_path(path: &Path) -> String {
     path.display().to_string()
 }
 
-fn format_cas_gib(bytes: u64) -> String {
+pub(crate) fn format_cas_gib(bytes: u64) -> String {
     const GIB: u64 = 1024 * 1024 * 1024;
     if bytes >= GIB && bytes.is_multiple_of(GIB) {
         format!("{} GiB", bytes / GIB)
@@ -685,19 +685,23 @@ fn format_login_cluster_summary(quotas: &crate::proto::TenantQuotasProto) -> Str
     parts.join(" · ")
 }
 
-fn render_login_banner(title_suffix: &str, style: &CliStyle) -> String {
-    let plain_len = "shardc login - ".len() + title_suffix.len();
+pub(crate) fn render_cli_banner(title: &str, title_suffix: &str, style: &CliStyle) -> String {
+    let plain_len = title.len() + " - ".len() + title_suffix.len();
     let inner_width = (plain_len + 4).max(55);
     let pad = inner_width.saturating_sub(plain_len + 2);
     let rule = "─".repeat(inner_width);
     let spaces = " ".repeat(pad);
     format!(
-        "{o}╭{rule}╮{r}\n{o}│{r}  {b}{o}shardc login{r} {d}· {title_suffix}{r}{spaces}{o}│{r}\n{o}╰{rule}╯{r}",
+        "{o}╭{rule}╮{r}\n{o}│{r}  {b}{o}{title}{r} {d}· {title_suffix}{r}{spaces}{o}│{r}\n{o}╰{rule}╯{r}",
         o = style.orange,
         b = style.bold,
         d = style.dim,
         r = style.reset,
     )
+}
+
+fn render_login_banner(title_suffix: &str, style: &CliStyle) -> String {
+    render_cli_banner("shardc login", title_suffix, style)
 }
 
 fn read_token_from_tty(coordinator_url: &str, show_banner: bool) -> anyhow::Result<String> {

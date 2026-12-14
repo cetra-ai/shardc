@@ -234,6 +234,12 @@ pub enum Command {
         tls_ca_cert: Option<PathBuf>,
         #[arg(long)]
         auth_token_file: Option<PathBuf>,
+        /// Show detailed per-worker metrics and installed toolchains
+        #[arg(short, long)]
+        verbose: bool,
+        /// Output status as structured JSON
+        #[arg(long)]
+        json: bool,
     },
     #[command(disable_help_flag = true, disable_version_flag = true)]
     Cargo {
@@ -1525,10 +1531,14 @@ mod tests {
                     coordinator,
                     tls_ca_cert,
                     auth_token_file,
+                    verbose,
+                    json,
                 } => {
                     assert_eq!(coordinator.as_deref(), Some("https://coord.example:9443"));
                     assert_eq!(tls_ca_cert, Some(PathBuf::from("/etc/mr/ca.pem")));
                     assert_eq!(auth_token_file, Some(PathBuf::from("/etc/mr/status-token")));
+                    assert!(!verbose);
+                    assert!(!json);
                 }
                 other => panic!("expected Status, got {other:?}"),
             },

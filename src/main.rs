@@ -13,7 +13,7 @@ use shardc::client::hydrate::{run_hydrate, run_rustdoc_wrapper};
 use shardc::client::onboard::{
     EnableOptions, InitOptions, LoginOptions, run_disable, run_enable, run_init, run_login,
 };
-use shardc::client::wrap::{run_status, run_wrap};
+use shardc::client::wrap::{StatusOptions, run_status_with_options, run_wrap};
 use shardc::config::Config;
 use shardc::coordinator::run_coordinator;
 use shardc::worker::run_worker;
@@ -800,6 +800,8 @@ fn run() -> anyhow::Result<i32> {
                     coordinator,
                     tls_ca_cert,
                     auth_token_file,
+                    verbose,
+                    json,
                 } => {
                     if let Some(c) = coordinator {
                         config.client.coordinator_url = c;
@@ -811,7 +813,11 @@ fn run() -> anyhow::Result<i32> {
                         config.client.auth_token_file = Some(tf);
                         config.client.auth_token_env = None;
                     }
-                    rt.block_on(run_status(&config))?;
+                    rt.block_on(run_status_with_options(
+                        &config,
+                        &cwd,
+                        StatusOptions { verbose, json },
+                    ))?;
                     Ok(0)
                 }
                 Command::Cargo { args } => {

@@ -690,7 +690,7 @@ async fn e2e_multi_worker_parallel_workspace_build() {
     let status_out = env
         .shardc_command(
             ws.path(),
-            &["status", "--coordinator", &coord.coord_url],
+            &["status", "--verbose", "--coordinator", &coord.coord_url],
         )
         .output()
         .await

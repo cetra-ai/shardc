@@ -3980,7 +3980,440 @@ pub fn format_cluster_status(coordinator_url: &str, status: &ClusterStatus) -> S
     out
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StatusOptions {
+    pub verbose: bool,
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct LocalDaemonStatusJson {
+    pub state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uptime_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_builds: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct LocalCargoStatusJson {
+    pub shim_active: bool,
+    pub shim_summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_rustc: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_rustc_supported: Option<bool>,
+}
+
+#[derive(Debug, Clone)]
+struct StatusCardData {
+    coordinator_url: String,
+    rtt_ms: u64,
+    status: ClusterStatus,
+    whoami: Option<crate::proto::WhoAmIResponse>,
+    local_cargo: LocalCargoStatusJson,
+    local_daemon: LocalDaemonStatusJson,
+    now_unix_secs: u64,
+}
+
+fn format_uptime_compact(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m{}s", secs / 60, secs % 60)
+    } else if secs < 86_400 {
+        format!("{}h{}m", secs / 3600, (secs % 3600) / 60)
+    } else {
+        format!("{}d{}h", secs / 86_400, (secs % 86_400) / 3600)
+    }
+}
+
+fn format_isolation_label(raw: &str) -> Option<&str> {
+    match raw.trim() {
+        "" => None,
+        "kvm-microvm" => Some("KVM microVM (zero-network)"),
+        "linux-ns" => Some("Linux namespace sandbox"),
+        "sandboxed" => Some("Sandboxed"),
+        "mixed" => Some("Mixed isolation"),
+        "none" => Some("Unsandboxed"),
+        other => Some(other),
+    }
+}
+
+fn effective_burst_cores(
+    status: &ClusterStatus,
+    whoami: Option<&crate::proto::WhoAmIResponse>,
+) -> u32 {
+    let tenant_cap = whoami
+        .and_then(|w| w.quotas.as_ref())
+        .map(|q| q.max_concurrent_jobs)
+        .unwrap_or(0);
+    let cluster_burst = status.advertised_burst_cores;
+    match (tenant_cap, cluster_burst) {
+        (t, c) if t > 0 && c > 0 => t.min(c),
+        (t, 0) if t > 0 => t,
+        (0, c) => c,
+        _ => 0,
+    }
+}
+
+fn probe_local_cargo_status(
+    config: &Config,
+    cwd: &Path,
+    status: &ClusterStatus,
+    local_rustc_release: Option<String>,
+) -> LocalCargoStatusJson {
+    let disabled_by_env = std::env::var("SHARDC_DISABLE")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+
+    let (shim_active, shim_summary) = if disabled_by_env {
+        (false, "disabled via SHARDC_DISABLE=1".to_string())
+    } else if config.client.cargo_shim == Some(false) {
+        (false, "shim disabled (run `shardc enable`)".to_string())
+    } else {
+        let path_env = std::env::var_os("PATH");
+        let first_cargo =
+            crate::client::onboard::first_executable_cargo_on_path(cwd, path_env.as_deref());
+        let current_exe = std::env::current_exe().ok();
+        let points_to_shardc = first_cargo
+            .as_deref()
+            .and_then(|p| std::fs::canonicalize(p).ok())
+            .zip(current_exe.as_deref().and_then(|p| std::fs::canonicalize(p).ok()))
+            .is_some_and(|(a, b)| a == b);
+        if points_to_shardc {
+            (true, "shim active".to_string())
+        } else {
+            (false, "shim not on PATH (use `shardc cargo`)".to_string())
+        }
+    };
+
+    let local_rustc_supported = local_rustc_release.as_deref().and_then(|rel| {
+        if status.workers.is_empty() {
+            return None;
+        }
+        let matched = status
+            .workers
+            .iter()
+            .any(|w| w.toolchains.iter().any(|tc| tc.rustc_release == rel));
+        Some(matched)
+    });
+
+    LocalCargoStatusJson {
+        shim_active,
+        shim_summary,
+        local_rustc: local_rustc_release,
+        local_rustc_supported,
+    }
+}
+
+async fn probe_local_daemon_status(config: &Config) -> LocalDaemonStatusJson {
+    let Ok((socket_path, _)) = config.daemon_socket_path_readonly() else {
+        return LocalDaemonStatusJson {
+            state: "idle",
+            pid: None,
+            uptime_secs: None,
+            active_builds: None,
+            detail: Some("starts automatically on next build".to_string()),
+        };
+    };
+
+    match crate::client::daemon::DaemonClient::for_socket(&socket_path)
+        .get_info(Duration::from_millis(500))
+        .await
+    {
+        Ok(info) => LocalDaemonStatusJson {
+            state: "running",
+            pid: Some(info.pid),
+            uptime_secs: Some(info.uptime_secs),
+            active_builds: Some(info.active_builds),
+            detail: None,
+        },
+        Err(
+            crate::client::daemon::DaemonGetInfoError::NotRunning(_)
+            | crate::client::daemon::DaemonGetInfoError::Io(_),
+        ) => LocalDaemonStatusJson {
+            state: "idle",
+            pid: None,
+            uptime_secs: None,
+            active_builds: None,
+            detail: Some("starts automatically on next build".to_string()),
+        },
+        Err(crate::client::daemon::DaemonGetInfoError::ProtocolMismatch(detail)) => {
+            LocalDaemonStatusJson {
+                state: "mismatch",
+                pid: None,
+                uptime_secs: None,
+                active_builds: None,
+                detail: Some(detail),
+            }
+        }
+    }
+}
+
+fn format_status_card(data: &StatusCardData, style: &crate::client::onboard::CliStyle) -> String {
+    use std::fmt::Write;
+
+    let status = &data.status;
+    let whoami = data.whoami.as_ref();
+    let is_cloud = crate::client::onboard::is_cloud_coordinator_url(&data.coordinator_url);
+    let host_display = crate::client::onboard::coordinator_display_host(&data.coordinator_url);
+
+    let suspended = whoami.is_some_and(|w| w.suspended);
+    let trial_limit_reached = whoami.is_some_and(|w| w.trial_limit_reached);
+
+    let (badge, dot_color) = if suspended {
+        ("Account Suspended", style.yellow)
+    } else if trial_limit_reached {
+        ("Trial Limit Reached", style.yellow)
+    } else if !status.workers.is_empty() {
+        ("Cluster Ready", style.green)
+    } else if status.advertised_burst_cores > 0 {
+        ("Standby (scales on build)", style.cyan)
+    } else {
+        ("No Workers Online", style.yellow)
+    };
+
+    let mut out = String::new();
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "{}",
+        crate::client::onboard::render_cli_banner("shardc status", badge, style)
+    );
+
+    // 1. Coordinator
+    let _ = writeln!(
+        out,
+        "  {}●{} Coordinator   {} {}({} ms){}",
+        dot_color, style.reset, host_display, style.dim, data.rtt_ms, style.reset
+    );
+
+    // 2. Compute
+    let burst_cores = effective_burst_cores(status, whoami);
+    let jobs_label = if status.total_active_jobs == 1 {
+        "1 active job".to_string()
+    } else {
+        format!("{} active jobs", status.total_active_jobs)
+    };
+    if burst_cores > status.cluster_cores {
+        let _ = writeln!(
+            out,
+            "  {}✓{} Compute       {} warm CPUs · bursts up to {} CPUs · {}{}{}",
+            style.green,
+            style.reset,
+            status.cluster_cores,
+            burst_cores,
+            style.dim,
+            jobs_label,
+            style.reset
+        );
+    } else {
+        let workers_label = if status.workers.len() == 1 {
+            "1 worker".to_string()
+        } else {
+            format!("{} workers", status.workers.len())
+        };
+        let icon = if status.workers.is_empty() {
+            format!("{}!{}", style.yellow, style.reset)
+        } else {
+            format!("{}✓{}", style.green, style.reset)
+        };
+        let _ = writeln!(
+            out,
+            "  {icon} Compute       {} cores {}({workers_label} online · {jobs_label}){}",
+            status.cluster_cores, style.dim, style.reset
+        );
+    }
+
+    // 3. Cache
+    let total_lookups = status
+        .action_cache_hits
+        .saturating_add(status.action_cache_misses);
+    let hit_rate = if total_lookups == 0 {
+        0.0
+    } else {
+        (status.action_cache_hits as f64) * 100.0 / (total_lookups as f64)
+    };
+    let cas_quota_bytes = whoami
+        .and_then(|w| w.quotas.as_ref())
+        .map(|q| q.max_private_cas_bytes)
+        .filter(|&b| b > 0)
+        .or(status.cas_max_bytes.filter(|&b| b > 0));
+    let used_str = format_human_bytes(status.cas_total_bytes);
+    let size_part = match cas_quota_bytes {
+        Some(quota) if status.cas_total_bytes > 0 => {
+            let pct = (status.cas_total_bytes as f64) * 100.0 / (quota as f64);
+            format!(
+                "{used_str} / {} ({pct:.1}%)",
+                crate::client::onboard::format_cas_gib(quota)
+            )
+        }
+        Some(quota) => format!(
+            "{used_str} / {}",
+            crate::client::onboard::format_cas_gib(quota)
+        ),
+        None => format!("{used_str} ({} blobs)", status.cas_blob_count),
+    };
+    let hit_part = if total_lookups == 0 && status.cas_total_bytes == 0 {
+        format!("{}no cached builds yet{}", style.dim, style.reset)
+    } else {
+        format!(
+            "{:.1}% hit rate {}({} hits, {} misses){}",
+            hit_rate, style.dim, status.action_cache_hits, status.action_cache_misses, style.reset
+        )
+    };
+    let _ = writeln!(
+        out,
+        "  {}✓{} Cache         {size_part} · {hit_part}",
+        style.green, style.reset
+    );
+
+    // 4. Local cargo + rustc
+    let rustc_mismatch = data.local_cargo.local_rustc_supported == Some(false)
+        && !status.supports_auto_install;
+    let cargo_warn = !data.local_cargo.shim_active || rustc_mismatch;
+    let cargo_icon = if cargo_warn {
+        format!("{}!{}", style.yellow, style.reset)
+    } else {
+        format!("{}✓{}", style.green, style.reset)
+    };
+    let rustc_part = match (
+        data.local_cargo.local_rustc.as_deref(),
+        data.local_cargo.local_rustc_supported,
+    ) {
+        (Some(rel), Some(true)) => format!(" · rustc {rel} supported"),
+        (Some(rel), Some(false)) if status.supports_auto_install => {
+            format!(" · rustc {rel} {}(auto-installs on build){}", style.dim, style.reset)
+        }
+        (Some(rel), Some(false)) => {
+            format!(
+                " · {}rustc {rel} not on cluster (local fallback){}",
+                style.yellow, style.reset
+            )
+        }
+        (Some(rel), None) => format!(" · rustc {rel}"),
+        (None, _) => String::new(),
+    };
+    let _ = writeln!(
+        out,
+        "  {cargo_icon} Local cargo   {}{rustc_part}",
+        data.local_cargo.shim_summary
+    );
+
+    // 5. Local daemon
+    match data.local_daemon.state {
+        "running" => {
+            let pid = data.local_daemon.pid.unwrap_or(0);
+            let up = format_uptime_compact(data.local_daemon.uptime_secs.unwrap_or(0));
+            let active = data.local_daemon.active_builds.unwrap_or(0);
+            let b_label = if active == 1 {
+                "1 active build".to_string()
+            } else {
+                format!("{active} active builds")
+            };
+            let _ = writeln!(
+                out,
+                "  {}✓{} Local daemon  running {}(pid {pid} · up {up} · {b_label}){}",
+                style.green, style.reset, style.dim, style.reset
+            );
+        }
+        "mismatch" => {
+            let _ = writeln!(
+                out,
+                "  {}!{} Local daemon  {}version mismatch (run `shardc daemon restart`){}",
+                style.yellow, style.reset, style.yellow, style.reset
+            );
+        }
+        _ => {
+            let _ = writeln!(
+                out,
+                "  {}✓{} Local daemon  {}idle (starts automatically on next build){}",
+                style.green, style.reset, style.dim, style.reset
+            );
+        }
+    }
+
+    // 6. Isolation & Priority
+    let isolation_label = format_isolation_label(&status.isolation_mode);
+    let priority_weight = whoami
+        .and_then(|w| w.quotas.as_ref())
+        .map(|q| q.fair_share_weight)
+        .filter(|&w| w > 1);
+    if isolation_label.is_some() || priority_weight.is_some() {
+        let mut parts = Vec::new();
+        if let Some(iso) = isolation_label {
+            parts.push(iso.to_string());
+        }
+        if let Some(w) = priority_weight {
+            parts.push(format!("{w}x priority"));
+        }
+        let _ = writeln!(
+            out,
+            "  {}✓{} Isolation     {}",
+            style.green,
+            style.reset,
+            parts.join(" · ")
+        );
+    }
+
+    // 7. Trial & Suspended warnings (if applicable)
+    if let Some(w) = whoami {
+        if let Some(line) = crate::client::onboard::format_trial_status_line(
+            w.trial_active_compile_ms,
+            w.trial_max_active_compile_ms,
+            w.trial_expires_at_unix_secs,
+            w.trial_limit_reached,
+            data.now_unix_secs,
+        ) {
+            let icon = if w.trial_limit_reached {
+                format!("{}!{}", style.yellow, style.reset)
+            } else {
+                format!("{}✓{}", style.green, style.reset)
+            };
+            let _ = writeln!(out, "  {icon} Trial         {line}");
+        }
+        if w.suspended {
+            let _ = writeln!(
+                out,
+                "  {}!{} Warning       {}account is suspended (check billing: https://shardc.dev/dashboard#billing){}",
+                style.yellow, style.reset, style.yellow, style.reset
+            );
+        }
+    }
+
+    let _ = writeln!(out);
+    if is_cloud {
+        let _ = writeln!(
+            out,
+            "{}Dashboard →{} {}https://shardc.dev/dashboard{}",
+            style.dim, style.reset, style.cyan, style.reset
+        );
+    }
+    let _ = writeln!(
+        out,
+        "{}Tip: Run `shardc status --verbose` for worker & toolchain details.{}",
+        style.dim, style.reset
+    );
+
+    out
+}
+
 pub async fn run_status(config: &Config) -> anyhow::Result<()> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    run_status_with_options(config, &cwd, StatusOptions::default()).await
+}
+
+pub async fn run_status_with_options(
+    config: &Config,
+    cwd: &Path,
+    opts: StatusOptions,
+) -> anyhow::Result<()> {
+    let t0 = Instant::now();
     let channel = connect_coordinator_channel(config, Duration::from_secs(5)).await?;
     let mut identity_client = IdentityServiceClient::new(channel.clone())
         .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
@@ -3989,36 +4422,117 @@ pub async fn run_status(config: &Config) -> anyhow::Result<()> {
         .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
 
-    let status = client
-        .get_cluster_status(GetClusterStatusRequest { host_triple: None })
-        .await?
-        .into_inner();
-
-    print!(
-        "{}",
-        format_cluster_status(&config.client.coordinator_url, &status)
-    );
-
-    if let Ok(Ok(whoami_resp)) = tokio::time::timeout(
+    let cwd_owned = cwd.to_path_buf();
+    let rustc_fut = tokio::task::spawn_blocking(move || {
+        let rustc_bin = std::env::var_os("RUSTC")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("rustc"));
+        crate::worker::toolchain::probe_rustc_binary_in_dir(&rustc_bin, Some(&cwd_owned))
+            .ok()
+            .flatten()
+            .map(|tc| tc.info.rustc_release)
+    });
+    let daemon_fut = probe_local_daemon_status(config);
+    let status_fut = async {
+        let res = client
+            .get_cluster_status(GetClusterStatusRequest { host_triple: None })
+            .await;
+        let elapsed_ms = t0.elapsed().as_millis() as u64;
+        (res, elapsed_ms)
+    };
+    let whoami_fut = tokio::time::timeout(
         Duration::from_secs(5),
         identity_client.who_am_i(WhoAmIRequest {}),
-    )
-    .await
-    {
-        let whoami = whoami_resp.into_inner();
-        let now_unix_secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        if let Some(line) = crate::client::onboard::format_trial_status_line(
-            whoami.trial_active_compile_ms,
-            whoami.trial_max_active_compile_ms,
-            whoami.trial_expires_at_unix_secs,
-            whoami.trial_limit_reached,
-            now_unix_secs,
-        ) {
-            println!("Trial:        {line}");
-        }
+    );
+
+    let ((status_res, rtt_ms), whoami_res, local_daemon, rustc_res) =
+        tokio::join!(status_fut, whoami_fut, daemon_fut, rustc_fut);
+
+    let status = status_res?.into_inner();
+    let whoami = whoami_res.ok().and_then(|r| r.ok()).map(|r| r.into_inner());
+    let local_rustc_release = rustc_res.ok().flatten();
+    let local_cargo = probe_local_cargo_status(config, cwd, &status, local_rustc_release);
+    let now_unix_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    if opts.json {
+        let total_lookups = status
+            .action_cache_hits
+            .saturating_add(status.action_cache_misses);
+        let hit_rate_pct = if total_lookups == 0 {
+            0.0
+        } else {
+            (status.action_cache_hits as f64) * 100.0 / (total_lookups as f64)
+        };
+        let trial_status = whoami.as_ref().and_then(|w| {
+            crate::client::onboard::format_trial_status_line(
+                w.trial_active_compile_ms,
+                w.trial_max_active_compile_ms,
+                w.trial_expires_at_unix_secs,
+                w.trial_limit_reached,
+                now_unix_secs,
+            )
+        });
+        let workers: Vec<StatusWorkerSummaryJson> = status
+            .workers
+            .iter()
+            .map(|w| StatusWorkerSummaryJson {
+                worker_id: w.worker_id.clone(),
+                cpu_cores: w.cpu_cores,
+                max_concurrent_jobs: w.max_concurrent_jobs,
+                active_jobs: w.active_jobs,
+                toolchains: w.toolchains.iter().map(|t| t.rustc_release.clone()).collect(),
+                sandbox_mode: w.sandbox_mode.clone(),
+                last_heartbeat_ms_ago: w.last_heartbeat_ms_ago,
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "coordinator_url": config.client.coordinator_url,
+            "rtt_ms": rtt_ms,
+            "workers_online": status.workers.len(),
+            "warm_cores": status.cluster_cores,
+            "burst_cores": effective_burst_cores(&status, whoami.as_ref()),
+            "active_jobs": status.total_active_jobs,
+            "isolation_mode": status.isolation_mode,
+            "cas_blob_count": status.cas_blob_count,
+            "cas_total_bytes": status.cas_total_bytes,
+            "cas_quota_bytes": whoami.as_ref().and_then(|w| w.quotas.as_ref()).map(|q| q.max_private_cas_bytes).filter(|&b| b > 0).or(status.cas_max_bytes),
+            "action_cache_entries": status.action_cache_entries,
+            "action_cache_hits": status.action_cache_hits,
+            "action_cache_misses": status.action_cache_misses,
+            "hit_rate_pct": hit_rate_pct,
+            "local_cargo": local_cargo,
+            "local_daemon": local_daemon,
+            "trial": trial_status,
+            "suspended": whoami.as_ref().map(|w| w.suspended),
+            "workers": workers,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(());
+    }
+
+    let style = crate::client::onboard::CliStyle::for_tty(std::io::stdout().is_terminal());
+    let data = StatusCardData {
+        coordinator_url: config.client.coordinator_url.clone(),
+        rtt_ms,
+        status,
+        whoami,
+        local_cargo,
+        local_daemon,
+        now_unix_secs,
+    };
+
+    print!("{}", format_status_card(&data, &style));
+
+    if opts.verbose {
+        println!();
+        print!(
+            "{}",
+            format_cluster_status(&data.coordinator_url, &data.status)
+        );
     }
 
     Ok(())
@@ -8398,6 +8912,96 @@ mod tests {
         };
         let rtt_text = format_cluster_status("http://10.0.0.1:9876", &rtt_status);
         assert!(rtt_text.contains("w-wan: 0/16 jobs, 16 cores, speed=3.62, rtt=191.0ms, glibc=n/a"));
+    }
+
+    #[test]
+    fn format_status_card_renders_option2_health_and_daemon_without_toolchain_dump() {
+        use crate::proto::{TenantQuotasProto, WhoAmIResponse, WorkerSummary};
+
+        let status = ClusterStatus {
+            workers: vec![WorkerSummary {
+                worker_id: "pool-0".to_string(),
+                cpu_cores: 4,
+                max_concurrent_jobs: 4,
+                active_jobs: 0,
+                toolchains: Vec::new(),
+                glibc_version: None,
+                speed_score: 5.38,
+                auto_install_toolchains: false,
+                last_heartbeat_ms_ago: 0,
+                rtt_ms: 0.0,
+                supports_tree_bundles: true,
+                supports_native_linking: true,
+                supports_manifest_dir_mount: true,
+                supports_out_dir_mount: true,
+                supports_workspace_layout: true,
+                clang: None,
+                supports_darwin_dsymutil: false,
+                supports_darwin_llvm_ar: false,
+                sandbox_mode: "kvm-microvm".to_string(),
+            }],
+            cluster_cores: 4,
+            total_active_jobs: 0,
+            cas_blob_count: 0,
+            cas_total_bytes: 0,
+            action_cache_entries: 0,
+            action_cache_hits: 0,
+            action_cache_misses: 0,
+            supports_crates_io_fetch: true,
+            advertised_burst_cores: 512,
+            supports_auto_install: false,
+            isolation_mode: "kvm-microvm".to_string(),
+            cas_max_bytes: None,
+        };
+        let whoami = WhoAmIResponse {
+            role: crate::proto::TokenRole::Tenant as i32,
+            token_id: "tok_1".to_string(),
+            tenant_id: "ten_1".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            multi_tenant: true,
+            suspended: false,
+            quotas: Some(TenantQuotasProto {
+                fair_share_weight: 4,
+                max_concurrent_jobs: 128,
+                max_private_cas_bytes: 100 * 1024 * 1024 * 1024,
+                max_session_pin_bytes: 0,
+                max_active_compile_ms: None,
+                trial_expires_at_unix_secs: None,
+            }),
+            ..Default::default()
+        };
+        let data = StatusCardData {
+            coordinator_url: "https://build.shardc.dev:9876".to_string(),
+            rtt_ms: 38,
+            status,
+            whoami: Some(whoami),
+            local_cargo: LocalCargoStatusJson {
+                shim_active: true,
+                shim_summary: "shim active".to_string(),
+                local_rustc: Some("1.99.1".to_string()),
+                local_rustc_supported: Some(true),
+            },
+            local_daemon: LocalDaemonStatusJson {
+                state: "running",
+                pid: Some(4242),
+                uptime_secs: Some(125),
+                active_builds: Some(1),
+                detail: None,
+            },
+            now_unix_secs: 1_800_000_000,
+        };
+        let plain = crate::client::onboard::CliStyle::for_tty(false);
+        let card = format_status_card(&data, &plain);
+        assert!(card.contains("shardc status · Cluster Ready"));
+        assert!(card.contains("build.shardc.dev:9876 (38 ms)"));
+        assert!(card.contains("4 warm CPUs · bursts up to 128 CPUs · 0 active jobs"));
+        assert!(card.contains("0 B / 100 GiB · no cached builds yet"));
+        assert!(card.contains("shim active · rustc 1.99.1 supported"));
+        assert!(card.contains("running (pid 4242 · up 2m5s · 1 active build)"));
+        assert!(card.contains("KVM microVM (zero-network) · 4x priority"));
+        assert!(card.contains("Dashboard → https://shardc.dev/dashboard"));
+        assert!(!card.contains("toolchains=["));
+        assert!(!card.contains("speed="));
     }
 
     #[test]
