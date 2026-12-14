@@ -1249,19 +1249,21 @@ async fn m10a_e2e_tenant_suspension_cancels_waiters_releases_leases_and_doctor_r
     );
     let doc_json: serde_json::Value =
         serde_json::from_slice(&doc_out.stdout).expect("parse doctor --json");
+    assert_eq!(doc_json["schema_version"], 2);
     assert_eq!(doc_json["ok"], false);
-    let auth_check = doc_json["checks"]
+    let auth_check = doc_json["sections"]
         .as_array()
-        .unwrap()
+        .expect("sections array")
         .iter()
-        .find(|c| c["name"] == "coordinator_auth")
-        .expect("coordinator_auth check present");
+        .flat_map(|s| s["checks"].as_array().into_iter().flatten())
+        .find(|c| c["id"] == "cluster.account")
+        .expect("cluster.account check present");
     assert_eq!(auth_check["status"], "fail");
     assert!(
-        auth_check["detail"]
+        auth_check["primary"]
             .as_str()
-            .is_some_and(|d| d.contains("suspended")),
-        "expected suspended detail in coordinator_auth check: {auth_check}"
+            .is_some_and(|p| p.contains("suspended")),
+        "expected suspended primary in cluster.account check: {auth_check}"
     );
 
     // Complete filler job to free the worker slot.

@@ -1621,18 +1621,20 @@ async fn m13d_doctor_macos_readiness_against_live_cluster_e2e() {
         .unwrap()
         .into_inner();
     let check_pass = evaluate_macos_cluster_readiness(&status1, Some(&tc.info.commit_hash));
-    assert_eq!(check_pass.name, "macos_cluster_readiness");
+    assert_eq!(check_pass.id, "cluster.macos_readiness");
     assert_eq!(
         check_pass.status,
         CheckStatus::Pass,
-        "expected macos_cluster_readiness Pass, got: {check_pass:?}"
+        "expected cluster.macos_readiness Pass, got: {check_pass:?}"
     );
     assert!(
         check_pass
-            .detail
+            .meta
+            .as_deref()
+            .unwrap_or("")
             .contains("stdlib=1, lld=1, dsymutil=1, clang=1"),
-        "unexpected pass detail: {}",
-        check_pass.detail
+        "unexpected pass meta: {:?}",
+        check_pass.meta
     );
 
     w1.shutdown().await;
@@ -1692,12 +1694,16 @@ async fn m13d_doctor_macos_readiness_against_live_cluster_e2e() {
     assert_eq!(
         check_warn.status,
         CheckStatus::Warn,
-        "expected macos_cluster_readiness Warn when dsymutil is missing, got: {check_warn:?}"
+        "expected cluster.macos_readiness Warn when dsymutil is missing, got: {check_warn:?}"
     );
     assert!(
-        check_warn.detail.contains("dsymutil=0"),
-        "expected dsymutil=0 in detail: {}",
-        check_warn.detail
+        check_warn
+            .meta
+            .as_deref()
+            .unwrap_or("")
+            .contains("dsymutil=0"),
+        "expected dsymutil=0 in meta: {:?}",
+        check_warn.meta
     );
 
     w2.shutdown().await;

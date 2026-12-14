@@ -1980,6 +1980,17 @@ async fn e2e_daemon_uds_trial_notice_and_cli_status_doctor() {
         "expected active trial line in status stdout:\n{status_active_stdout}"
     );
 
+    let find_check = |json: &serde_json::Value, id: &str| -> serde_json::Value {
+        json["sections"]
+            .as_array()
+            .expect("sections array")
+            .iter()
+            .flat_map(|s| s["checks"].as_array().into_iter().flatten())
+            .find(|c| c["id"] == id)
+            .unwrap_or_else(|| panic!("missing check {id} in {json}"))
+            .clone()
+    };
+
     let doc_active_out = cli_env
         .command(work_dir.path(), &["doctor", "--json"])
         .output()
@@ -1988,19 +1999,15 @@ async fn e2e_daemon_uds_trial_notice_and_cli_status_doctor() {
     assert_output_ok(&doc_active_out, "shardc doctor --json (active trial)");
     let doc_active_json: serde_json::Value =
         serde_json::from_slice(&doc_active_out.stdout).expect("parse active doctor --json");
+    assert_eq!(doc_active_json["schema_version"], 2);
     assert_eq!(doc_active_json["ok"], true);
-    let active_auth_check = doc_active_json["checks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|c| c["name"] == "coordinator_auth")
-        .expect("coordinator_auth check present");
+    let active_auth_check = find_check(&doc_active_json, "cluster.account");
     assert_eq!(active_auth_check["status"], "pass");
     assert!(
-        active_auth_check["detail"]
+        active_auth_check["meta"]
             .as_str()
-            .is_some_and(|d| d.contains("trial=") && d.contains("60.0 min used")),
-        "expected trial detail in coordinator_auth check: {active_auth_check}"
+            .is_some_and(|m| m.contains("trial=") && m.contains("60.0 min used")),
+        "expected trial meta in cluster.account check: {active_auth_check}"
     );
 
     // 2. Lower cap to 20ms and burn >= 30ms via mock worker so trial_limit_reached becomes true.
@@ -2155,33 +2162,33 @@ async fn e2e_daemon_uds_trial_notice_and_cli_status_doctor() {
     );
     let doc_limit_json: serde_json::Value =
         serde_json::from_slice(&doc_limit_out.stdout).expect("parse limit-reached doctor --json");
+    assert_eq!(doc_limit_json["schema_version"], 2);
     assert_eq!(doc_limit_json["ok"], false);
-    let checks = doc_limit_json["checks"].as_array().unwrap();
-    assert_eq!(
-        checks.len(),
-        if cfg!(target_os = "macos") { 11 } else { 8 }
-    );
-    let limit_auth_check = checks
-        .iter()
-        .find(|c| c["name"] == "coordinator_auth")
-        .expect("coordinator_auth check present");
+    let limit_auth_check = find_check(&doc_limit_json, "cluster.account");
     assert_eq!(limit_auth_check["status"], "fail");
     assert!(
-        limit_auth_check["detail"].as_str().is_some_and(|d| {
-            d.contains("free trial limit reached") && d.contains("https://shardc.dev/dashboard")
-        }),
-        "expected trial limit reached detail in coordinator_auth: {limit_auth_check}"
+        limit_auth_check["primary"]
+            .as_str()
+            .is_some_and(|p| p.contains("free trial limit reached"))
+            && limit_auth_check["meta"]
+                .as_str()
+                .is_some_and(|m| m.contains("https://shardc.dev/dashboard")),
+        "expected trial limit reached primary+meta in cluster.account: {limit_auth_check}"
     );
-    let cas_check = checks
-        .iter()
-        .find(|c| c["name"] == "cas_access")
-        .expect("cas_access check present");
+    let cas_check = find_check(&doc_limit_json, "cluster.cache");
     assert_eq!(cas_check["status"], "skip");
-    let cluster_clippy_check = checks
-        .iter()
-        .find(|c| c["name"] == "cluster_clippy")
-        .expect("cluster_clippy check present");
+    let cluster_clippy_check = find_check(&doc_limit_json, "cluster.clippy");
     assert_eq!(cluster_clippy_check["status"], "skip");
+    let cluster_section = doc_limit_json["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "cluster")
+        .expect("cluster section present");
+    assert!(
+        cluster_section["collapsed_skips"].is_object(),
+        "expected collapsed_skips on cluster section when trial limit reached: {cluster_section}"
+    );
 
     drop(w_tx);
     coord.shutdown().await;

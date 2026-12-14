@@ -426,18 +426,20 @@ async fn e2e_mcp_handshake_tools_list_and_unconfigured_status_and_doctor() {
         .await;
     let (doctor_json, doctor_err) = parse_tool_result(&doctor_resp);
     assert!(!doctor_err, "shardc_doctor must return isError=false");
-    let checks = doctor_json["checks"]
-        .as_array()
-        .expect("doctor checks array");
-    let cargo_shim_check = checks
-        .iter()
-        .find(|c| c["name"] == json!("cargo_shim"))
-        .expect("missing cargo_shim doctor check");
+    assert_eq!(doctor_json["schema_version"], json!(2));
+    let find_check = |id: &str| -> serde_json::Value {
+        doctor_json["sections"]
+            .as_array()
+            .expect("doctor sections array")
+            .iter()
+            .flat_map(|s| s["checks"].as_array().into_iter().flatten())
+            .find(|c| c["id"] == json!(id))
+            .unwrap_or_else(|| panic!("missing {id} doctor check in {doctor_json}"))
+            .clone()
+    };
+    let cargo_shim_check = find_check("setup.cargo_shim");
     assert_eq!(cargo_shim_check["status"], json!("warn"));
-    let rustc_wrapper_check = checks
-        .iter()
-        .find(|c| c["name"] == json!("rustc_wrapper"))
-        .expect("missing rustc_wrapper doctor check");
+    let rustc_wrapper_check = find_check("setup.rustc_wrapper");
     assert_eq!(rustc_wrapper_check["status"], json!("warn"));
 
     let exit_status = client.close_and_wait().await;

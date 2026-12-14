@@ -1498,6 +1498,17 @@ async fn m14c_e2e_doctor_cluster_clippy_readiness() {
         info
     };
 
+    let find_check = |json: &serde_json::Value, id: &str| -> serde_json::Value {
+        json["sections"]
+            .as_array()
+            .expect("sections array")
+            .iter()
+            .flat_map(|s| s["checks"].as_array().into_iter().flatten())
+            .find(|c| c["id"] == id)
+            .unwrap_or_else(|| panic!("missing check {id} in {json}"))
+            .clone()
+    };
+
     // 1. Worker with clippy_supported=true, rustdoc_supported=true -> Pass ("clippy=1, rustdoc=1").
     let (w1_tx, w1_rx) = connect_mock_worker(
         &coord,
@@ -1516,18 +1527,14 @@ async fn m14c_e2e_doctor_cluster_clippy_readiness() {
         .unwrap();
     assert_output_ok(&out1, "shardc doctor --json (subcase 1)");
     let json1: serde_json::Value = serde_json::from_slice(&out1.stdout).unwrap();
+    assert_eq!(json1["schema_version"], 2);
     assert_eq!(json1["ok"], true);
-    let c1 = json1["checks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|c| c["name"] == "cluster_clippy")
-        .expect("cluster_clippy check present");
+    let c1 = find_check(&json1, "cluster.clippy");
     assert_eq!(c1["status"], "pass", "subcase 1: {c1:?}");
-    let d1 = c1["detail"].as_str().unwrap();
+    let m1 = c1["meta"].as_str().unwrap_or("");
     assert!(
-        d1.contains("clippy=1, rustdoc=1"),
-        "expected clippy=1, rustdoc=1 in detail, got: {d1}"
+        m1.contains("clippy=1, rustdoc=1"),
+        "expected clippy=1, rustdoc=1 in meta, got: {m1}"
     );
     drop(w1_tx);
     drop(w1_rx);
@@ -1551,13 +1558,9 @@ async fn m14c_e2e_doctor_cluster_clippy_readiness() {
         .unwrap();
     assert_output_ok(&out2, "shardc doctor --json (subcase 2)");
     let json2: serde_json::Value = serde_json::from_slice(&out2.stdout).unwrap();
+    assert_eq!(json2["schema_version"], 2);
     assert_eq!(json2["ok"], true);
-    let c2 = json2["checks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|c| c["name"] == "cluster_clippy")
-        .expect("cluster_clippy check present");
+    let c2 = find_check(&json2, "cluster.clippy");
     assert_eq!(c2["status"], "warn", "subcase 2: {c2:?}");
     drop(w2_tx);
     drop(w2_rx);
@@ -1581,18 +1584,14 @@ async fn m14c_e2e_doctor_cluster_clippy_readiness() {
         .unwrap();
     assert_output_ok(&out3, "shardc doctor --json (subcase 3)");
     let json3: serde_json::Value = serde_json::from_slice(&out3.stdout).unwrap();
+    assert_eq!(json3["schema_version"], 2);
     assert_eq!(json3["ok"], true);
-    let c3 = json3["checks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|c| c["name"] == "cluster_clippy")
-        .expect("cluster_clippy check present");
+    let c3 = find_check(&json3, "cluster.clippy");
     assert_eq!(c3["status"], "pass", "subcase 3: {c3:?}");
-    let d3 = c3["detail"].as_str().unwrap();
+    let m3 = c3["meta"].as_str().unwrap_or("");
     assert!(
-        d3.contains("auto_install=true"),
-        "expected auto_install=true in detail, got: {d3}"
+        m3.contains("auto_install=true"),
+        "expected auto_install=true in meta, got: {m3}"
     );
 
     drop(w3_tx);

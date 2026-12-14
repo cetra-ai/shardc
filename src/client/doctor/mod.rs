@@ -1,0 +1,3136 @@
+pub mod model;
+pub mod remediate;
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use crate::client::daemon::{
+    DaemonClient, DaemonCoordinatorChannelInfo, DaemonGetInfoError,
+    compute_current_exe_fingerprint,
+};
+use crate::client::daemon_cli::DAEMON_INFO_TIMEOUT;
+use crate::client::onboard::{
+    first_executable_cargo_on_path, format_trial_status_line, is_executable_file,
+};
+use crate::config::Config;
+use crate::coordinator::admin_cli::connect_coordinator_channel;
+use crate::coordinator::auth::AuthRole;
+use crate::proto::cas_service_client::CasServiceClient;
+use crate::proto::execution_service_client::ExecutionServiceClient;
+use crate::proto::identity_service_client::IdentityServiceClient;
+use crate::proto::usage_service_client::UsageServiceClient;
+use crate::proto::{
+    ClusterStatus, EMPTY_BLAKE3_HEX, FindMissingBlobsRequest, GetClusterStatusRequest,
+    GetUsageRequest, MAX_GRPC_MESSAGE_BYTES, TokenRole, ToolchainInfo, WhoAmIRequest,
+};
+use crate::transport::{is_https_url, load_auth_token_file};
+use crate::worker::toolchain::{
+    detect_glibc_version, probe_native_linker_available, probe_rustc_binary,
+};
+
+pub use model::*;
+use remediate::{
+    FIX_CARGO_SHIM_REPAIR, FIX_CHECK_COORDINATOR, FIX_CONFIG, FIX_DAEMON_RESTART,
+    FIX_DAEMON_RESTART_FORCE, FIX_DAEMON_SOCKET_DIR, FIX_INSTALL_OR_REINSTALL,
+    FIX_LOGIN_OR_CONFIGURE, FIX_REAUTH_LOGIN, FIX_SELF_HOST_COORDINATOR, FIX_TOKEN_PERMISSIONS,
+    FIX_UNSET_DISABLE, FIX_UNSET_RUSTC_WRAPPER, FIX_UPGRADE_ACCOUNT, RemediationCollector,
+    RemediationContext,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShimEntryKind {
+    Missing,
+    HealthySymlink,
+    BrokenSymlink,
+    StaleSymlink,
+    RegularFile,
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentEnvFacts {
+    pub config_present: bool,
+    pub client_disabled: bool,
+    pub cargo_shim_disabled_in_config: bool,
+    pub shim_entry_kind: ShimEntryKind,
+    pub shim_dir_on_path: bool,
+    pub first_cargo_matches_self: bool,
+    pub first_cargo_path: Option<String>,
+    pub shim_dir_path: Option<String>,
+    pub raw_rustc_wrapper_vars: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentEnvAssessment {
+    pub cargo_shim_active: bool,
+    pub cargo_shim_detail: String,
+    pub rustc_wrapper_warning: Option<String>,
+    pub checks: Vec<DoctorCheckV2>,
+}
+
+/// Pure evaluator (zero filesystem/env I/O) for unit testing and reuse by both
+/// `shardc_status` and `shardc_doctor`.
+pub fn evaluate_agent_env(facts: &AgentEnvFacts) -> AgentEnvAssessment {
+    let shim_display = facts.shim_dir_path.as_deref().unwrap_or("~/.shardc/shims");
+
+    let (cargo_shim_active, cargo_shim_check) = if facts.client_disabled
+        || facts.cargo_shim_disabled_in_config
+    {
+        (
+            false,
+            DoctorCheckV2 {
+                id: "setup.cargo_shim".to_string(),
+                label: "Cargo shim".to_string(),
+                status: CheckStatus::Warn,
+                primary: "disabled in config".to_string(),
+                meta: Some("client.disable or cargo_shim = false".to_string()),
+                detail: Some(
+                    "cargo shim is disabled in config (client.disable or cargo_shim = false)"
+                        .to_string(),
+                ),
+                fix_id: None,
+            },
+        )
+    } else if facts.shim_entry_kind == ShimEntryKind::RegularFile {
+        (
+            false,
+            DoctorCheckV2 {
+                id: "setup.cargo_shim".to_string(),
+                label: "Cargo shim".to_string(),
+                status: CheckStatus::Warn,
+                primary: "non-symlink file at shim path".to_string(),
+                meta: Some(format!("{shim_display}/cargo")),
+                detail: Some(format!(
+                    "{shim_display}/cargo is a regular file rather than a symlink to shardc; will not be overwritten automatically"
+                )),
+                fix_id: Some(FIX_INSTALL_OR_REINSTALL.to_string()),
+            },
+        )
+    } else if matches!(
+        facts.shim_entry_kind,
+        ShimEntryKind::Missing | ShimEntryKind::BrokenSymlink | ShimEntryKind::StaleSymlink
+    ) {
+        let (primary, detail) = match facts.shim_entry_kind {
+            ShimEntryKind::Missing => (
+                "not installed".to_string(),
+                "cargo PATH shim is not installed; invoke shardc cargo ... explicitly or run shardc enable".to_string(),
+            ),
+            ShimEntryKind::BrokenSymlink => (
+                "broken symlink".to_string(),
+                format!(
+                    "cargo shim symlink at {shim_display}/cargo has a missing or non-executable target; run shardc enable"
+                ),
+            ),
+            ShimEntryKind::StaleSymlink => (
+                "stale symlink".to_string(),
+                format!(
+                    "cargo shim symlink at {shim_display}/cargo points to a different shardc binary; run shardc enable"
+                ),
+            ),
+            _ => unreachable!(),
+        };
+        (
+            false,
+            DoctorCheckV2 {
+                id: "setup.cargo_shim".to_string(),
+                label: "Cargo shim".to_string(),
+                status: CheckStatus::Warn,
+                primary,
+                meta: Some("run shardc enable".to_string()),
+                detail: Some(detail),
+                fix_id: Some(FIX_CARGO_SHIM_REPAIR.to_string()),
+            },
+        )
+    } else if facts.shim_entry_kind == ShimEntryKind::HealthySymlink && !facts.shim_dir_on_path {
+        (
+            false,
+            DoctorCheckV2 {
+                id: "setup.cargo_shim".to_string(),
+                label: "Cargo shim".to_string(),
+                status: CheckStatus::Warn,
+                primary: "shim directory not on PATH".to_string(),
+                meta: Some(shim_display.to_string()),
+                detail: Some(format!(
+                    "cargo shim symlink exists at {shim_display}/cargo, but {shim_display} is not on PATH"
+                )),
+                fix_id: Some(FIX_INSTALL_OR_REINSTALL.to_string()),
+            },
+        )
+    } else if facts.shim_entry_kind == ShimEntryKind::HealthySymlink
+        && !facts.first_cargo_matches_self
+    {
+        let other = facts.first_cargo_path.as_deref().unwrap_or("unknown");
+        (
+            false,
+            DoctorCheckV2 {
+                id: "setup.cargo_shim".to_string(),
+                label: "Cargo shim".to_string(),
+                status: CheckStatus::Warn,
+                primary: "shadowed on PATH".to_string(),
+                meta: Some(format!("{other} precedes shim")),
+                detail: Some(format!(
+                    "cargo shim exists at {shim_display} but another cargo ({other}) precedes it on PATH; run shardc enable or use shardc cargo ..."
+                )),
+                fix_id: Some(FIX_INSTALL_OR_REINSTALL.to_string()),
+            },
+        )
+    } else if !facts.config_present {
+        (
+            false,
+            DoctorCheckV2 {
+                id: "setup.cargo_shim".to_string(),
+                label: "Cargo shim".to_string(),
+                status: CheckStatus::Warn,
+                primary: "passthrough (unconfigured)".to_string(),
+                meta: Some("run shardc login or create config.toml".to_string()),
+                detail: Some(
+                    "cargo shim is on PATH but inactive (passthrough) until you run shardc login or create config.toml".to_string(),
+                ),
+                fix_id: None,
+            },
+        )
+    } else {
+        let cargo_path = facts.first_cargo_path.as_deref().unwrap_or("cargo");
+        (
+            true,
+            DoctorCheckV2 {
+                id: "setup.cargo_shim".to_string(),
+                label: "Cargo shim".to_string(),
+                status: CheckStatus::Pass,
+                primary: "active".to_string(),
+                meta: Some(cargo_path.to_string()),
+                detail: Some(format!("cargo PATH shim is active ({cargo_path})")),
+                fix_id: None,
+            },
+        )
+    };
+
+    let (rustc_wrapper_warning, rustc_wrapper_check) = if !facts.raw_rustc_wrapper_vars.is_empty()
+    {
+        let vars = facts
+            .raw_rustc_wrapper_vars
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let keys = facts
+            .raw_rustc_wrapper_vars
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let warning = format!(
+            "detected raw wrapper env var(s) pointing to shardc ({vars}); setting RUSTC_WRAPPER, RUSTC_WORKSPACE_WRAPPER, CARGO_BUILD_RUSTC_WRAPPER, or CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER directly bypasses shardc cargo -j scaling, BwoB, C/C++ caching, and rustdoc hydration"
+        );
+        (
+            Some(warning.clone()),
+            DoctorCheckV2 {
+                id: "setup.rustc_wrapper".to_string(),
+                label: "Wrapper env".to_string(),
+                status: CheckStatus::Warn,
+                primary: format!("{keys} set"),
+                meta: Some("bypasses cargo shim scaling & BwoB".to_string()),
+                detail: Some(warning),
+                fix_id: Some(FIX_UNSET_RUSTC_WRAPPER.to_string()),
+            },
+        )
+    } else {
+        (
+            None,
+            DoctorCheckV2 {
+                id: "setup.rustc_wrapper".to_string(),
+                label: "Wrapper env".to_string(),
+                status: CheckStatus::Pass,
+                primary: "clean".to_string(),
+                meta: None,
+                detail: Some("no raw RUSTC_WRAPPER env var pointing to shardc".to_string()),
+                fix_id: None,
+            },
+        )
+    };
+
+    let cargo_shim_detail = cargo_shim_check
+        .detail
+        .clone()
+        .unwrap_or_else(|| cargo_shim_check.primary.clone());
+
+    AgentEnvAssessment {
+        cargo_shim_active,
+        cargo_shim_detail,
+        rustc_wrapper_warning,
+        checks: vec![cargo_shim_check, rustc_wrapper_check],
+    }
+}
+
+fn classify_shim_entry(shim_dir: Option<&Path>, current_exe_canon: Option<&Path>) -> ShimEntryKind {
+    let Some(dir) = shim_dir else {
+        return ShimEntryKind::Missing;
+    };
+    let shim_path = dir.join("cargo");
+    match std::fs::symlink_metadata(&shim_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ShimEntryKind::Missing,
+        Err(_) => ShimEntryKind::BrokenSymlink,
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                if std::fs::metadata(&shim_path).is_err() || !is_executable_file(&shim_path) {
+                    return ShimEntryKind::BrokenSymlink;
+                }
+                let target_canon = std::fs::canonicalize(&shim_path).ok();
+                if current_exe_canon.is_some() && target_canon.as_deref() == current_exe_canon {
+                    ShimEntryKind::HealthySymlink
+                } else {
+                    ShimEntryKind::StaleSymlink
+                }
+            } else {
+                ShimEntryKind::RegularFile
+            }
+        }
+    }
+}
+
+fn path_contains_dir(cwd: &Path, path_env: Option<&std::ffi::OsStr>, target_dir: &Path) -> bool {
+    let Some(pv) = path_env.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let target_lex = crate::client::classify::lexical_normalize(target_dir);
+    let target_canon = std::fs::canonicalize(target_dir).ok();
+    for dir in std::env::split_paths(pv) {
+        let abs = if dir.as_os_str().is_empty() {
+            cwd.to_path_buf()
+        } else if dir.is_relative() {
+            cwd.join(&dir)
+        } else {
+            dir
+        };
+        let lex = crate::client::classify::lexical_normalize(&abs);
+        if lex == target_lex {
+            return true;
+        }
+        if let (Some(tc), Some(ec)) = (target_canon.as_ref(), std::fs::canonicalize(&abs).ok())
+            && tc == &ec
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn inspect_agent_env(
+    loaded_config: Option<&Config>,
+    config_present: bool,
+) -> AgentEnvAssessment {
+    const WRAPPER_ENV_VARS: [&str; 4] = [
+        "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER",
+        "CARGO_BUILD_RUSTC_WRAPPER",
+        "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+    ];
+
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let current_exe = std::env::current_exe().ok();
+    let current_exe_canon = current_exe
+        .as_ref()
+        .and_then(|p| std::fs::canonicalize(p).ok());
+
+    let shim_dir = Config::resolved_shim_dir_with_env(&|k| std::env::var(k).ok()).map(|dir| {
+        if dir.is_relative() {
+            crate::client::classify::lexical_normalize(&cwd.join(&dir))
+        } else {
+            crate::client::classify::lexical_normalize(&dir)
+        }
+    });
+    let shim_entry_kind = classify_shim_entry(shim_dir.as_deref(), current_exe_canon.as_deref());
+    let path_env = std::env::var_os("PATH");
+    let shim_dir_on_path = shim_dir
+        .as_deref()
+        .is_some_and(|dir| path_contains_dir(&cwd, path_env.as_deref(), dir));
+    let shim_dir_path = shim_dir.as_ref().map(|p| p.display().to_string());
+
+    let first_cargo = first_executable_cargo_on_path(&cwd, path_env.as_deref());
+    let first_cargo_matches_self = first_cargo
+        .as_ref()
+        .and_then(|p| std::fs::canonicalize(p).ok())
+        .zip(current_exe_canon.as_ref())
+        .is_some_and(|(a, b)| &a == b);
+    let first_cargo_path = first_cargo.as_ref().map(|p| p.display().to_string());
+
+    let client_disabled = loaded_config.map(|c| c.client.disable).unwrap_or_else(|| {
+        std::env::var("SHARDC_DISABLE")
+            .ok()
+            .and_then(|v| crate::config::parse_env_bool("SHARDC_DISABLE", v.trim()).ok())
+            .unwrap_or(false)
+    });
+    let cargo_shim_disabled_in_config = loaded_config
+        .map(|c| c.client.cargo_shim == Some(false))
+        .unwrap_or_else(|| {
+            std::env::var("SHARDC_CARGO_SHIM")
+                .ok()
+                .and_then(|v| {
+                    let t = v.trim();
+                    if t.is_empty() {
+                        None
+                    } else {
+                        crate::config::parse_env_bool("SHARDC_CARGO_SHIM", t).ok()
+                    }
+                })
+                == Some(false)
+        });
+
+    let mut raw_rustc_wrapper_vars = Vec::new();
+    for key in WRAPPER_ENV_VARS {
+        if let Ok(raw) = std::env::var(key) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let p = Path::new(trimmed);
+            let name_matches = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == "shardc" || n == "shardc.exe");
+            let canon_matches = current_exe_canon.as_ref().is_some_and(|exe| {
+                let resolved = if p.is_relative() {
+                    cwd.join(p)
+                } else {
+                    p.to_path_buf()
+                };
+                std::fs::canonicalize(&resolved).ok().as_ref() == Some(exe)
+            });
+            if name_matches || canon_matches {
+                raw_rustc_wrapper_vars.push((key.to_string(), trimmed.to_string()));
+            }
+        }
+    }
+
+    evaluate_agent_env(&AgentEnvFacts {
+        config_present,
+        client_disabled,
+        cargo_shim_disabled_in_config,
+        shim_entry_kind,
+        shim_dir_on_path,
+        first_cargo_matches_self,
+        first_cargo_path,
+        shim_dir_path,
+        raw_rustc_wrapper_vars,
+    })
+}
+
+fn first_executable_on_path(
+    cwd: &Path,
+    path_env: Option<&std::ffi::OsStr>,
+    bin_name: &str,
+) -> Option<PathBuf> {
+    let pv = path_env.filter(|s| !s.is_empty())?;
+    for dir in std::env::split_paths(pv) {
+        let base = if dir.as_os_str().is_empty() {
+            cwd.to_path_buf()
+        } else if dir.is_relative() {
+            cwd.join(&dir)
+        } else {
+            dir
+        };
+        let cand = crate::client::classify::lexical_normalize(&base.join(bin_name));
+        if is_executable_file(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn parse_macos_sdk_major(version: &str) -> Option<u32> {
+    let trimmed = version.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = trimmed.split('.');
+    let major = parts.next()?;
+    if major.is_empty() || !major.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if parts.any(|seg| seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    major.parse::<u32>().ok()
+}
+
+fn tc_matches_darwin(tc: &ToolchainInfo, local_commit_hash: Option<&str>) -> bool {
+    tc.target_triples
+        .iter()
+        .any(|t| t == "aarch64-apple-darwin")
+        && local_commit_hash
+            .filter(|h| !h.is_empty() && *h != "unknown")
+            .is_none_or(|h| tc.commit_hash == h)
+}
+
+/// Evaluates local macOS SDK path and version outputs for `shardc doctor`.
+pub fn evaluate_macos_sdk_status(
+    sdk_path_result: Result<String, String>,
+    sdk_version_result: Result<String, String>,
+) -> DoctorCheckV2 {
+    let sdk_path = match sdk_path_result {
+        Err(err) => {
+            return DoctorCheckV2 {
+                id: "setup.macos_sdk".to_string(),
+                label: "macOS SDK".to_string(),
+                status: CheckStatus::Fail,
+                primary: "missing macOS SDK".to_string(),
+                meta: Some("run xcode-select --install".to_string()),
+                detail: Some(format!(
+                    "failed to locate macOS SDK: {err} (install Xcode Command Line Tools via `xcode-select --install`)"
+                )),
+                fix_id: None,
+            };
+        }
+        Ok(path) => {
+            let trimmed = path.trim().to_string();
+            if trimmed.is_empty() {
+                return DoctorCheckV2 {
+                    id: "setup.macos_sdk".to_string(),
+                    label: "macOS SDK".to_string(),
+                    status: CheckStatus::Fail,
+                    primary: "empty macOS SDK path".to_string(),
+                    meta: Some("run xcode-select --install".to_string()),
+                    detail: Some(
+                        "xcrun returned empty macOS SDK path (install Xcode Command Line Tools via `xcode-select --install`)"
+                            .to_string(),
+                    ),
+                    fix_id: None,
+                };
+            }
+            trimmed
+        }
+    };
+
+    match sdk_version_result {
+        Err(err) => DoctorCheckV2 {
+            id: "setup.macos_sdk".to_string(),
+            label: "macOS SDK".to_string(),
+            status: CheckStatus::Warn,
+            primary: sdk_path.clone(),
+            meta: Some("version lookup failed (unable to verify macOS 13+ floor)".to_string()),
+            detail: Some(format!(
+                "macOS SDK at {sdk_path}, but failed to query version (unable to verify macOS 13+ SDK floor): {err}"
+            )),
+            fix_id: None,
+        },
+        Ok(ver) => {
+            let ver = ver.trim();
+            match parse_macos_sdk_major(ver) {
+                None => DoctorCheckV2 {
+                    id: "setup.macos_sdk".to_string(),
+                    label: "macOS SDK".to_string(),
+                    status: CheckStatus::Warn,
+                    primary: format!("macOS SDK {ver:?}"),
+                    meta: Some("unparseable version (unable to verify macOS 13+ floor)".to_string()),
+                    detail: Some(format!(
+                        "macOS SDK at {sdk_path}, but version {ver:?} is unparseable (unable to verify macOS 13+ SDK floor)"
+                    )),
+                    fix_id: None,
+                },
+                Some(major) if major < 13 => DoctorCheckV2 {
+                    id: "setup.macos_sdk".to_string(),
+                    label: "macOS SDK".to_string(),
+                    status: CheckStatus::Warn,
+                    primary: format!("macOS SDK {ver}"),
+                    meta: Some("below recommended macOS 13+ SDK floor".to_string()),
+                    detail: Some(format!(
+                        "macOS SDK {ver} at {sdk_path} is below the recommended macOS 13+ SDK floor"
+                    )),
+                    fix_id: None,
+                },
+                Some(_) => DoctorCheckV2 {
+                    id: "setup.macos_sdk".to_string(),
+                    label: "macOS SDK".to_string(),
+                    status: CheckStatus::Pass,
+                    primary: format!("macOS SDK {ver}"),
+                    meta: Some(sdk_path),
+                    detail: None,
+                    fix_id: None,
+                },
+            }
+        }
+    }
+}
+
+/// Evaluates local macOS Xcode/CLT tool availability (`tapi`, `codesign`, `clang`) for `shardc doctor`.
+pub fn evaluate_macos_tools_status(
+    tapi_ok: bool,
+    codesign_ok: bool,
+    clang_path: Option<&str>,
+) -> DoctorCheckV2 {
+    let clang_trimmed = clang_path.map(str::trim).filter(|p| !p.is_empty());
+    if tapi_ok
+        && codesign_ok
+        && let Some(clang) = clang_trimmed
+    {
+        return DoctorCheckV2 {
+            id: "setup.macos_tools".to_string(),
+            label: "macOS tools".to_string(),
+            status: CheckStatus::Pass,
+            primary: "tapi, codesign, clang".to_string(),
+            meta: Some(clang.to_string()),
+            detail: None,
+            fix_id: None,
+        };
+    }
+
+    let mut missing = Vec::new();
+    if !tapi_ok {
+        missing.push("tapi");
+    }
+    if !codesign_ok {
+        missing.push("codesign");
+    }
+    if clang_trimmed.is_none() {
+        missing.push("clang");
+    }
+    let joined = missing.join(", ");
+    DoctorCheckV2 {
+        id: "setup.macos_tools".to_string(),
+        label: "macOS tools".to_string(),
+        status: CheckStatus::Warn,
+        primary: format!("missing {joined}"),
+        meta: Some("run xcode-select --install".to_string()),
+        detail: Some(format!(
+            "missing macOS tools: {joined} (install Xcode Command Line Tools via `xcode-select --install`)"
+        )),
+        fix_id: None,
+    }
+}
+
+/// Evaluates online worker readiness for remote `clippy-driver` (and `rustdoc --test`)
+/// matching `local_target` and `local_commit_hash` (when known).
+pub fn evaluate_cluster_clippy_readiness(
+    status: &ClusterStatus,
+    local_target: Option<&str>,
+    local_commit_hash: Option<&str>,
+) -> DoctorCheckV2 {
+    let target_filter = local_target.filter(|t| !t.is_empty());
+    let commit_filter = local_commit_hash.filter(|h| !h.is_empty() && *h != "unknown");
+    let matches = |wt: &ToolchainInfo| {
+        target_filter.is_none_or(|t| wt.target_triples.iter().any(|x| x == t))
+            && commit_filter.is_none_or(|c| wt.commit_hash == c)
+    };
+
+    let mut clippy_workers = 0usize;
+    let mut rustdoc_workers = 0usize;
+    let mut auto_install_workers = 0usize;
+
+    for w in &status.workers {
+        if w.toolchains.iter().any(|wt| matches(wt) && wt.clippy_supported) {
+            clippy_workers += 1;
+        }
+        if w.toolchains.iter().any(|wt| matches(wt) && wt.rustdoc_supported) {
+            rustdoc_workers += 1;
+        }
+        if w.auto_install_toolchains {
+            auto_install_workers += 1;
+        }
+    }
+
+    let auto_install_available = status.supports_auto_install || auto_install_workers > 0;
+    let breakdown = format!(
+        "clippy={clippy_workers}, rustdoc={rustdoc_workers}, auto_install={auto_install_available}"
+    );
+    if clippy_workers > 0 {
+        DoctorCheckV2 {
+            id: "cluster.clippy".to_string(),
+            label: "Clippy".to_string(),
+            status: CheckStatus::Pass,
+            primary: "clippy ready".to_string(),
+            meta: Some(breakdown),
+            detail: None,
+            fix_id: None,
+        }
+    } else if auto_install_available {
+        DoctorCheckV2 {
+            id: "cluster.clippy".to_string(),
+            label: "Clippy".to_string(),
+            status: CheckStatus::Pass,
+            primary: "clippy via auto-install".to_string(),
+            meta: Some(breakdown),
+            detail: Some(
+                "0 pre-installed clippy workers, but bounded auto-install is available".to_string(),
+            ),
+            fix_id: None,
+        }
+    } else {
+        DoctorCheckV2 {
+            id: "cluster.clippy".to_string(),
+            label: "Clippy".to_string(),
+            status: CheckStatus::Warn,
+            primary: "clippy unavailable".to_string(),
+            meta: Some(breakdown),
+            detail: Some(
+                "no online workers advertise clippy for local toolchain; cargo clippy will fall back locally"
+                    .to_string(),
+            ),
+            fix_id: None,
+        }
+    }
+}
+
+/// Evaluates online worker readiness for `aarch64-apple-darwin` remote builds, linking, `.dSYM`, and C/C++ compiles.
+pub fn evaluate_macos_cluster_readiness(
+    status: &ClusterStatus,
+    local_commit_hash: Option<&str>,
+) -> DoctorCheckV2 {
+    let mut darwin_stdlib = 0usize;
+    let mut darwin_lld = 0usize;
+    let mut darwin_dsymutil = 0usize;
+    let mut darwin_clang = 0usize;
+
+    for w in &status.workers {
+        if w.toolchains
+            .iter()
+            .any(|tc| tc_matches_darwin(tc, local_commit_hash))
+        {
+            darwin_stdlib += 1;
+        }
+        if w.supports_tree_bundles
+            && w.toolchains
+                .iter()
+                .any(|tc| tc_matches_darwin(tc, local_commit_hash) && tc.supports_darwin_lld_linking)
+        {
+            darwin_lld += 1;
+        }
+        if w.supports_tree_bundles
+            && w.supports_darwin_dsymutil
+            && w.toolchains
+                .iter()
+                .any(|tc| tc_matches_darwin(tc, local_commit_hash) && tc.supports_darwin_lld_linking)
+        {
+            darwin_dsymutil += 1;
+        }
+        if w.clang
+            .as_ref()
+            .is_some_and(|c| c.supported_targets.iter().any(|t| t == "aarch64-apple-darwin"))
+        {
+            darwin_clang += 1;
+        }
+    }
+
+    let breakdown = format!(
+        "stdlib={darwin_stdlib}, lld={darwin_lld}, dsymutil={darwin_dsymutil}, clang={darwin_clang}"
+    );
+    if darwin_stdlib > 0 && darwin_lld > 0 && darwin_dsymutil > 0 && darwin_clang > 0 {
+        DoctorCheckV2 {
+            id: "cluster.macos_readiness".to_string(),
+            label: "macOS cluster".to_string(),
+            status: CheckStatus::Pass,
+            primary: "macOS cross-compile ready".to_string(),
+            meta: Some(breakdown),
+            detail: None,
+            fix_id: None,
+        }
+    } else {
+        DoctorCheckV2 {
+            id: "cluster.macos_readiness".to_string(),
+            label: "macOS cluster".to_string(),
+            status: CheckStatus::Warn,
+            primary: "macOS cross-compile incomplete".to_string(),
+            meta: Some(breakdown),
+            detail: Some(
+                "one or more Darwin cross-compilation capabilities missing across online workers"
+                    .to_string(),
+            ),
+            fix_id: None,
+        }
+    }
+}
+
+async fn run_cmd_stdout_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<String, String> {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn `{program}`: {e}"))?;
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Err(_) => Err(format!("`{program}` timed out after {}s", timeout.as_secs())),
+        Ok(Err(e)) => Err(format!("`{program}` failed: {e}")),
+        Ok(Ok(out)) => {
+            if out.status.success() {
+                Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+            } else {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                if stderr.is_empty() {
+                    Err(format!("`{program}` exited with {}", out.status))
+                } else {
+                    Err(format!("`{program}` exited with {}: {stderr}", out.status))
+                }
+            }
+        }
+    }
+}
+
+async fn probe_macos_sdk_check() -> DoctorCheckV2 {
+    let timeout = Duration::from_secs(5);
+    let sdk_path_result = match run_cmd_stdout_with_timeout(
+        "xcrun",
+        &["--sdk", "macosx", "--show-sdk-path"],
+        timeout,
+    )
+    .await
+    {
+        Ok(path) if path.trim().is_empty() => {
+            Err("xcrun --sdk macosx --show-sdk-path returned empty path".to_string())
+        }
+        Ok(path) if !Path::new(path.trim()).is_dir() => Err(format!(
+            "macOS SDK path {} does not exist or is not a directory",
+            path.trim()
+        )),
+        Ok(path) => Ok(path),
+        Err(e) => Err(e),
+    };
+
+    let sdk_version_result = if sdk_path_result.is_ok() {
+        run_cmd_stdout_with_timeout("xcrun", &["--sdk", "macosx", "--show-sdk-version"], timeout)
+            .await
+    } else {
+        Err("skipped because SDK path lookup failed".to_string())
+    };
+
+    evaluate_macos_sdk_status(sdk_path_result, sdk_version_result)
+}
+
+async fn probe_macos_tools_check() -> DoctorCheckV2 {
+    let timeout = Duration::from_secs(5);
+    let tapi_ok = run_cmd_stdout_with_timeout("xcrun", &["tapi", "--version"], timeout)
+        .await
+        .is_ok()
+        || run_cmd_stdout_with_timeout("tapi", &["--version"], timeout)
+            .await
+            .is_ok();
+    let codesign_ok = Path::new("/usr/bin/codesign").is_file()
+        || std::env::var_os("PATH").is_some_and(|p| {
+            std::env::split_paths(&p).any(|dir| dir.join("codesign").is_file())
+        });
+    let clang_path = run_cmd_stdout_with_timeout("xcrun", &["--find", "clang"], timeout)
+        .await
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|p| !p.is_empty() && Path::new(p).is_file());
+    evaluate_macos_tools_status(tapi_ok, codesign_ok, clang_path.as_deref())
+}
+
+fn default_daemon_runtime_dir() -> PathBuf {
+    #[cfg(unix)]
+    let uid = unsafe { libc::geteuid() };
+    #[cfg(not(unix))]
+    let uid = 0u32;
+
+    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)
+        && !dir.as_os_str().is_empty()
+        && dir.is_dir()
+    {
+        dir.join("shardc")
+    } else {
+        PathBuf::from("/tmp").join(format!("shardc-{uid}"))
+    }
+}
+
+fn list_other_daemon_sockets(runtime_dir: &Path, active_sock: &Path) -> Vec<String> {
+    let active_name = active_sock.file_name();
+    let Ok(entries) = std::fs::read_dir(runtime_dir) else {
+        return Vec::new();
+    };
+    let mut others = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if Some(name.as_os_str()) == active_name {
+            continue;
+        }
+        let s = name.to_string_lossy();
+        if s.starts_with("daemon") && s.ends_with(".sock") {
+            others.push(entry.path().display().to_string());
+        }
+    }
+    others.sort();
+    others
+}
+
+fn format_daemon_socket_detail(
+    channels: &[DaemonCoordinatorChannelInfo],
+    other_socks: &[String],
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if !channels.is_empty() {
+        let ch_list: Vec<String> = channels
+            .iter()
+            .map(|c| match c.last_rtt_ms {
+                Some(rtt) => format!("{} ({rtt:.1}ms)", c.coordinator_url),
+                None => c.coordinator_url.clone(),
+            })
+            .collect();
+        parts.push(format!("warm channels: {}", ch_list.join(", ")));
+    }
+    if !other_socks.is_empty() {
+        parts.push(format!("other daemon sockets: {}", other_socks.join(", ")));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
+    }
+}
+
+fn format_bytes_compact(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.1} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn concise_error_message(err: &anyhow::Error) -> String {
+    let root = err.root_cause().to_string();
+    let first_line = root.lines().next().unwrap_or(&root).trim();
+    if first_line.len() > 120 {
+        format!("{}...", &first_line[..117])
+    } else {
+        first_line.to_string()
+    }
+}
+
+fn skip_check(id: &str, label: &str, reason: &str) -> DoctorCheckV2 {
+    DoctorCheckV2 {
+        id: id.to_string(),
+        label: label.to_string(),
+        status: CheckStatus::Skip,
+        primary: "skipped".to_string(),
+        meta: Some(reason.to_string()),
+        detail: None,
+        fix_id: None,
+    }
+}
+
+fn push_remaining_cluster_skips(
+    checks: &mut Vec<DoctorCheckV2>,
+    include_account: bool,
+    include_macos_cluster: bool,
+    reason: &str,
+) -> CollapsedSkips {
+    let mut skipped_labels = Vec::new();
+    if include_account {
+        checks.push(skip_check("cluster.account", "Account", reason));
+        skipped_labels.push("Account".to_string());
+    }
+    let rest = [
+        ("cluster.fleet", "Fleet"),
+        ("cluster.cache", "Remote CAS"),
+        ("cluster.capabilities", "Capabilities"),
+        ("cluster.clippy", "Clippy"),
+    ];
+    for (id, label) in rest {
+        checks.push(skip_check(id, label, reason));
+        skipped_labels.push(label.to_string());
+    }
+    if include_macos_cluster {
+        checks.push(skip_check("cluster.macos_readiness", "macOS cluster", reason));
+        skipped_labels.push("macOS cluster".to_string());
+    }
+    CollapsedSkips {
+        count: skipped_labels.len(),
+        labels: skipped_labels,
+        reason: reason.to_string(),
+    }
+}
+
+struct SetupConfigEval {
+    check: DoctorCheckV2,
+    loaded_cfg: Option<Config>,
+    config_present: bool,
+    extra_fix_ids: Vec<&'static str>,
+}
+
+fn evaluate_setup_config(
+    cli_config_path: Option<&Path>,
+    opts: &DoctorOptions,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> SetupConfigEval {
+    let env_config_path = env("SHARDC_CONFIG")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let default_config_path =
+        Config::resolved_config_dir_with_env(env).map(|d| d.join("config.toml"));
+    let explicit_config = cli_config_path.is_some() || env_config_path.is_some();
+    let default_exists = default_config_path.as_ref().is_some_and(|p| p.exists());
+    let has_coordinator_env = env("SHARDC_COORDINATOR").is_some_and(|v| !v.is_empty());
+    let has_coordinator_override = opts.coordinator_override.is_some() || has_coordinator_env;
+    let display_config_path = cli_config_path
+        .map(PathBuf::from)
+        .or(env_config_path)
+        .or(default_config_path);
+    let shardc_disable_env = env("SHARDC_DISABLE")
+        .and_then(|v| crate::config::parse_env_bool("SHARDC_DISABLE", v.trim()).ok())
+        .unwrap_or(false);
+
+    match Config::load_with_env(cli_config_path, env) {
+        Err(e) => SetupConfigEval {
+            check: DoctorCheckV2 {
+                id: "setup.config".to_string(),
+                label: "Config".to_string(),
+                status: CheckStatus::Fail,
+                primary: "failed to load config.toml".to_string(),
+                meta: display_config_path.map(|p| p.display().to_string()),
+                detail: Some(format!("{e:#}")),
+                fix_id: Some(FIX_CONFIG.to_string()),
+            },
+            loaded_cfg: None,
+            config_present: false,
+            extra_fix_ids: Vec::new(),
+        },
+        Ok(mut cfg) => {
+            if let Some(ref url) = opts.coordinator_override {
+                cfg.client.coordinator_url = url.clone();
+            }
+            if let Some(ref ca) = opts.tls_ca_cert_override {
+                cfg.client.tls_ca_cert = Some(ca.clone());
+            }
+            if let Some(ref tf) = opts.auth_token_file_override {
+                cfg.client.auth_token_file = Some(tf.clone());
+                cfg.client.auth_token_env = None;
+            }
+
+            let config_present = explicit_config || default_exists || has_coordinator_override;
+            if explicit_config || default_exists {
+                let path_str = display_config_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "(unknown)".to_string());
+                let check = if cfg.client.disable && !shardc_disable_env {
+                    DoctorCheckV2 {
+                        id: "setup.config".to_string(),
+                        label: "Config".to_string(),
+                        status: CheckStatus::Warn,
+                        primary: "remote builds disabled in config.toml".to_string(),
+                        meta: Some(path_str),
+                        detail: Some(format!("coordinator={}", cfg.client.coordinator_url)),
+                        fix_id: Some(FIX_CONFIG.to_string()),
+                    }
+                } else {
+                    DoctorCheckV2 {
+                        id: "setup.config".to_string(),
+                        label: "Config".to_string(),
+                        status: CheckStatus::Pass,
+                        primary: path_str,
+                        meta: Some(format!("coordinator={}", cfg.client.coordinator_url)),
+                        detail: None,
+                        fix_id: None,
+                    }
+                };
+                SetupConfigEval {
+                    check,
+                    loaded_cfg: Some(cfg),
+                    config_present,
+                    extra_fix_ids: Vec::new(),
+                }
+            } else if has_coordinator_override {
+                SetupConfigEval {
+                    check: DoctorCheckV2 {
+                        id: "setup.config".to_string(),
+                        label: "Config".to_string(),
+                        status: CheckStatus::Pass,
+                        primary: "configured via environment".to_string(),
+                        meta: Some(format!("coordinator={}", cfg.client.coordinator_url)),
+                        detail: None,
+                        fix_id: None,
+                    },
+                    loaded_cfg: Some(cfg),
+                    config_present,
+                    extra_fix_ids: Vec::new(),
+                }
+            } else {
+                SetupConfigEval {
+                    check: DoctorCheckV2 {
+                        id: "setup.config".to_string(),
+                        label: "Config".to_string(),
+                        status: CheckStatus::Warn,
+                        primary: "no config.toml found".to_string(),
+                        meta: Some("using defaults".to_string()),
+                        detail: Some(
+                            "no config.toml found (using defaults; run `shardc login` or set SHARDC_COORDINATOR)"
+                                .to_string(),
+                        ),
+                        fix_id: Some(FIX_LOGIN_OR_CONFIGURE.to_string()),
+                    },
+                    loaded_cfg: Some(cfg),
+                    config_present,
+                    extra_fix_ids: vec![FIX_SELF_HOST_COORDINATOR],
+                }
+            }
+        }
+    }
+}
+
+async fn inspect_daemon_section(
+    loaded_cfg: Option<&Config>,
+    remediations: &mut RemediationCollector,
+    rem_ctx: &mut RemediationContext,
+) -> DoctorSection {
+    let mut checks = Vec::with_capacity(3);
+
+    let sock_info = loaded_cfg.map(|c| c.daemon_socket_path_readonly());
+    match sock_info {
+        None => {
+            let runtime_dir = default_daemon_runtime_dir();
+            let socket_check = match Config::inspect_private_dir_0700(&runtime_dir) {
+                Err(e) => {
+                    rem_ctx.socket_dir = Some(runtime_dir.clone());
+                    remediations.register_fix_id(FIX_DAEMON_SOCKET_DIR, rem_ctx);
+                    DoctorCheckV2 {
+                        id: "daemon.socket".to_string(),
+                        label: "Socket".to_string(),
+                        status: CheckStatus::Fail,
+                        primary: "unsafe runtime directory permissions".to_string(),
+                        meta: Some(runtime_dir.display().to_string()),
+                        detail: Some(format!("{e:#}")),
+                        fix_id: Some(FIX_DAEMON_SOCKET_DIR.to_string()),
+                    }
+                }
+                Ok(_) => skip_check("daemon.socket", "Socket", "config failed to load"),
+            };
+            checks.push(skip_check(
+                "daemon.process",
+                "Daemon process",
+                "config failed to load",
+            ));
+            checks.push(socket_check);
+        }
+        Some(Err(sock_err)) => {
+            let runtime_dir = default_daemon_runtime_dir();
+            let reason = format!("cannot compute socket path: {sock_err:#}");
+            let socket_check = match Config::inspect_private_dir_0700(&runtime_dir) {
+                Err(e) => {
+                    rem_ctx.socket_dir = Some(runtime_dir.clone());
+                    remediations.register_fix_id(FIX_DAEMON_SOCKET_DIR, rem_ctx);
+                    DoctorCheckV2 {
+                        id: "daemon.socket".to_string(),
+                        label: "Socket".to_string(),
+                        status: CheckStatus::Fail,
+                        primary: "unsafe runtime directory permissions".to_string(),
+                        meta: Some(runtime_dir.display().to_string()),
+                        detail: Some(format!("{e:#}")),
+                        fix_id: Some(FIX_DAEMON_SOCKET_DIR.to_string()),
+                    }
+                }
+                Ok(_) => skip_check("daemon.socket", "Socket", &reason),
+            };
+            checks.push(skip_check("daemon.process", "Daemon process", &reason));
+            checks.push(socket_check);
+        }
+        Some(Ok((sock_path, needs_private_dir_check))) => {
+            let parent_dir = sock_path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(default_daemon_runtime_dir);
+            let dir_check = if needs_private_dir_check {
+                Config::inspect_private_dir_0700(&parent_dir)
+            } else {
+                Ok(parent_dir.exists())
+            };
+
+            match dir_check {
+                Err(e) => {
+                    // MUST NOT connect to a socket inside an unsafe runtime directory.
+                    rem_ctx.socket_dir = Some(parent_dir.clone());
+                    remediations.register_fix_id(FIX_DAEMON_SOCKET_DIR, rem_ctx);
+                    checks.push(skip_check(
+                        "daemon.process",
+                        "Daemon process",
+                        "unsafe runtime directory",
+                    ));
+                    checks.push(DoctorCheckV2 {
+                        id: "daemon.socket".to_string(),
+                        label: "Socket".to_string(),
+                        status: CheckStatus::Fail,
+                        primary: "unsafe runtime directory permissions".to_string(),
+                        meta: Some(parent_dir.display().to_string()),
+                        detail: Some(format!("{e:#}")),
+                        fix_id: Some(FIX_DAEMON_SOCKET_DIR.to_string()),
+                    });
+                }
+                Ok(dir_exists) => {
+                    let other_socks = if dir_exists {
+                        list_other_daemon_sockets(&parent_dir, &sock_path)
+                    } else {
+                        Vec::new()
+                    };
+
+                    // Strictly read-only GetInfo RPC (NEVER call ping()).
+                    let t0 = Instant::now();
+                    let info_res = DaemonClient::for_socket(&sock_path)
+                        .get_info(DAEMON_INFO_TIMEOUT)
+                        .await;
+                    let ipc_rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+                    match info_res {
+                        Ok(info) => {
+                            let (_local_exe, local_blake3) =
+                                tokio::task::spawn_blocking(compute_current_exe_fingerprint)
+                                    .await
+                                    .unwrap_or((None, None));
+                            let version_mismatch = info.version != env!("CARGO_PKG_VERSION");
+                            let hash_mismatch = info.exe_blake3.is_some()
+                                && local_blake3.is_some()
+                                && info.exe_blake3 != local_blake3;
+
+                            let proc_check = if version_mismatch || hash_mismatch {
+                                if info.active_builds > 0 || info.active_conns > 0 {
+                                    remediations.register_fix_id(FIX_DAEMON_RESTART_FORCE, rem_ctx);
+                                    DoctorCheckV2 {
+                                        id: "daemon.process".to_string(),
+                                        label: "Daemon process".to_string(),
+                                        status: CheckStatus::Warn,
+                                        primary: format!(
+                                            "running mismatched binary (pid {} · v{}, active work)",
+                                            info.pid, info.version
+                                        ),
+                                        meta: Some(format!(
+                                            "CLI is v{} · {} build(s), {} conn(s)",
+                                            env!("CARGO_PKG_VERSION"),
+                                            info.active_builds,
+                                            info.active_conns
+                                        )),
+                                        detail: None,
+                                        fix_id: Some(FIX_DAEMON_RESTART_FORCE.to_string()),
+                                    }
+                                } else {
+                                    remediations.register_fix_id(FIX_DAEMON_RESTART, rem_ctx);
+                                    DoctorCheckV2 {
+                                        id: "daemon.process".to_string(),
+                                        label: "Daemon process".to_string(),
+                                        status: CheckStatus::Warn,
+                                        primary: format!(
+                                            "running mismatched binary (pid {} · v{})",
+                                            info.pid, info.version
+                                        ),
+                                        meta: Some(format!("CLI is v{}", env!("CARGO_PKG_VERSION"))),
+                                        detail: None,
+                                        fix_id: Some(FIX_DAEMON_RESTART.to_string()),
+                                    }
+                                }
+                            } else {
+                                DoctorCheckV2 {
+                                    id: "daemon.process".to_string(),
+                                    label: "Daemon process".to_string(),
+                                    status: CheckStatus::Pass,
+                                    primary: format!(
+                                        "running (pid {} · v{})",
+                                        info.pid, info.version
+                                    ),
+                                    meta: Some(format!(
+                                        "matches CLI · idle {}s · {} active",
+                                        info.idle_secs, info.active_builds
+                                    )),
+                                    detail: None,
+                                    fix_id: None,
+                                }
+                            };
+                            checks.push(proc_check);
+                            checks.push(DoctorCheckV2 {
+                                id: "daemon.socket".to_string(),
+                                label: "Socket".to_string(),
+                                status: CheckStatus::Pass,
+                                primary: sock_path.display().to_string(),
+                                meta: Some(format!(
+                                    "IPC {ipc_rtt_ms:.1}ms · {} warm channel(s)",
+                                    info.connected_coordinators.len()
+                                )),
+                                detail: format_daemon_socket_detail(
+                                    &info.connected_coordinators,
+                                    &other_socks,
+                                ),
+                                fix_id: None,
+                            });
+                        }
+                        Err(DaemonGetInfoError::NotRunning(_)) => {
+                            let proc_check = if std::fs::symlink_metadata(&sock_path).is_ok() {
+                                DoctorCheckV2 {
+                                    id: "daemon.process".to_string(),
+                                    label: "Daemon process".to_string(),
+                                    status: CheckStatus::Warn,
+                                    primary: "stale socket file".to_string(),
+                                    meta: Some(
+                                        "cleaned up automatically on next build".to_string(),
+                                    ),
+                                    detail: None,
+                                    fix_id: None,
+                                }
+                            } else {
+                                DoctorCheckV2 {
+                                    id: "daemon.process".to_string(),
+                                    label: "Daemon process".to_string(),
+                                    status: CheckStatus::Pass,
+                                    primary: "not running".to_string(),
+                                    meta: Some("auto-starts on first build".to_string()),
+                                    detail: None,
+                                    fix_id: None,
+                                }
+                            };
+                            checks.push(proc_check);
+                            let sock_meta = if needs_private_dir_check {
+                                if dir_exists {
+                                    Some("runtime dir 0700 ok".to_string())
+                                } else {
+                                    Some("not created yet".to_string())
+                                }
+                            } else {
+                                None
+                            };
+                            checks.push(DoctorCheckV2 {
+                                id: "daemon.socket".to_string(),
+                                label: "Socket".to_string(),
+                                status: CheckStatus::Pass,
+                                primary: sock_path.display().to_string(),
+                                meta: sock_meta,
+                                detail: format_daemon_socket_detail(&[], &other_socks),
+                                fix_id: None,
+                            });
+                        }
+                        Err(DaemonGetInfoError::ProtocolMismatch(detail)) => {
+                            remediations.register_fix_id(FIX_DAEMON_RESTART_FORCE, rem_ctx);
+                            checks.push(DoctorCheckV2 {
+                                id: "daemon.process".to_string(),
+                                label: "Daemon process".to_string(),
+                                status: CheckStatus::Warn,
+                                primary: "running older daemon protocol".to_string(),
+                                meta: Some("active builds cannot be verified".to_string()),
+                                detail: Some(detail),
+                                fix_id: Some(FIX_DAEMON_RESTART_FORCE.to_string()),
+                            });
+                            checks.push(DoctorCheckV2 {
+                                id: "daemon.socket".to_string(),
+                                label: "Socket".to_string(),
+                                status: CheckStatus::Pass,
+                                primary: sock_path.display().to_string(),
+                                meta: None,
+                                detail: format_daemon_socket_detail(&[], &other_socks),
+                                fix_id: None,
+                            });
+                        }
+                        Err(DaemonGetInfoError::Io(detail)) => {
+                            checks.push(DoctorCheckV2 {
+                                id: "daemon.process".to_string(),
+                                label: "Daemon process".to_string(),
+                                status: CheckStatus::Warn,
+                                primary: "daemon IPC error".to_string(),
+                                meta: None,
+                                detail: Some(detail.clone()),
+                                fix_id: None,
+                            });
+                            checks.push(DoctorCheckV2 {
+                                id: "daemon.socket".to_string(),
+                                label: "Socket".to_string(),
+                                status: CheckStatus::Warn,
+                                primary: sock_path.display().to_string(),
+                                meta: Some("IPC error".to_string()),
+                                detail: Some(detail),
+                                fix_id: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // daemon.cache_dir
+    let cache_dir = loaded_cfg
+        .map(Config::resolved_data_dir)
+        .unwrap_or_else(|| Config::default().resolved_data_dir());
+    let probe_path = cache_dir.clone();
+    let probe = tokio::task::spawn_blocking(move || probe_dir_writable_and_free_bytes(&probe_path))
+        .await
+        .unwrap_or_else(|e| DirProbeResult {
+            checked_path: cache_dir.clone(),
+            writable: false,
+            free_bytes: None,
+            error: Some(format!("probe task failed: {e}")),
+        });
+    let cache_check = if probe.writable {
+        let free_meta = probe
+            .free_bytes
+            .map(|b| format!("{:.1} GiB free", b as f64 / 1_073_741_824.0));
+        DoctorCheckV2 {
+            id: "daemon.cache_dir".to_string(),
+            label: "Cache dir".to_string(),
+            status: CheckStatus::Pass,
+            primary: cache_dir.display().to_string(),
+            meta: free_meta,
+            detail: if probe.checked_path != cache_dir {
+                Some(format!("checked ancestor {}", probe.checked_path.display()))
+            } else {
+                None
+            },
+            fix_id: None,
+        }
+    } else {
+        DoctorCheckV2 {
+            id: "daemon.cache_dir".to_string(),
+            label: "Cache dir".to_string(),
+            status: CheckStatus::Fail,
+            primary: format!("unwritable: {}", cache_dir.display()),
+            meta: Some(format!("checked {}", probe.checked_path.display())),
+            detail: probe.error,
+            fix_id: None,
+        }
+    };
+    checks.push(cache_check);
+
+    DoctorSection::new("daemon", "Local Daemon", None, checks, None)
+}
+
+async fn inspect_cluster_section(
+    loaded_cfg: Option<&Config>,
+    token_failed: bool,
+    local_tc: Option<&crate::worker::toolchain::DiscoveredToolchain>,
+    remediations: &mut RemediationCollector,
+    rem_ctx: &RemediationContext,
+) -> DoctorSection {
+    let include_macos_cluster = cfg!(target_os = "macos")
+        || local_tc.is_some_and(|t| t.info.host_triple == "aarch64-apple-darwin");
+    let mut checks = Vec::new();
+
+    if loaded_cfg.is_none() || token_failed {
+        let reason = "config or auth token check failed";
+        checks.push(skip_check("cluster.endpoint", "Endpoint", reason));
+        let mut collapsed = push_remaining_cluster_skips(
+            &mut checks,
+            true,
+            include_macos_cluster,
+            reason,
+        );
+        collapsed.count += 1;
+        collapsed.labels.insert(0, "Endpoint".to_string());
+        return DoctorSection::new("cluster", "Cluster", None, checks, Some(collapsed));
+    }
+
+    let cfg = loaded_cfg.expect("checked Some above");
+    let coord_url = cfg.client.coordinator_url.clone();
+    let proto_scheme = if is_https_url(&coord_url) {
+        "TLS"
+    } else {
+        "HTTP"
+    };
+
+    let ch = match connect_coordinator_channel(&cfg.client).await {
+        Ok(ch) => ch,
+        Err(e) => {
+            remediations.register_fix_id(FIX_CHECK_COORDINATOR, rem_ctx);
+            checks.push(DoctorCheckV2 {
+                id: "cluster.endpoint".to_string(),
+                label: "Endpoint".to_string(),
+                status: CheckStatus::Fail,
+                primary: format!("unreachable at {coord_url}"),
+                meta: Some(concise_error_message(&e)),
+                detail: Some(format!("{e:#}")),
+                fix_id: Some(FIX_CHECK_COORDINATOR.to_string()),
+            });
+            let collapsed = push_remaining_cluster_skips(
+                &mut checks,
+                true,
+                include_macos_cluster,
+                "coordinator unreachable",
+            );
+            return DoctorSection::new("cluster", "Cluster", None, checks, Some(collapsed));
+        }
+    };
+
+    let rpc_t0 = Instant::now();
+    let whoami_res = tokio::time::timeout(
+        Duration::from_secs(10),
+        IdentityServiceClient::new(ch.clone())
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .who_am_i(WhoAmIRequest {}),
+    )
+    .await;
+    let rtt_ms = rpc_t0.elapsed().as_secs_f64() * 1000.0;
+
+    let resp = match whoami_res {
+        Err(_) => {
+            remediations.register_fix_id(FIX_CHECK_COORDINATOR, rem_ctx);
+            checks.push(DoctorCheckV2 {
+                id: "cluster.endpoint".to_string(),
+                label: "Endpoint".to_string(),
+                status: CheckStatus::Fail,
+                primary: format!("unreachable at {coord_url}"),
+                meta: Some("WhoAmI timed out after 10s".to_string()),
+                detail: Some("WhoAmI timed out after 10s".to_string()),
+                fix_id: Some(FIX_CHECK_COORDINATOR.to_string()),
+            });
+            let collapsed = push_remaining_cluster_skips(
+                &mut checks,
+                true,
+                include_macos_cluster,
+                "coordinator unreachable",
+            );
+            return DoctorSection::new("cluster", "Cluster", None, checks, Some(collapsed));
+        }
+        Ok(Err(status))
+            if matches!(
+                status.code(),
+                tonic::Code::Unauthenticated | tonic::Code::PermissionDenied
+            ) =>
+        {
+            checks.push(DoctorCheckV2 {
+                id: "cluster.endpoint".to_string(),
+                label: "Endpoint".to_string(),
+                status: CheckStatus::Pass,
+                primary: coord_url,
+                meta: Some(format!("{proto_scheme} · {rtt_ms:.1}ms RTT")),
+                detail: None,
+                fix_id: None,
+            });
+            remediations.register_fix_id(FIX_REAUTH_LOGIN, rem_ctx);
+            checks.push(DoctorCheckV2 {
+                id: "cluster.account".to_string(),
+                label: "Account".to_string(),
+                status: CheckStatus::Fail,
+                primary: "authentication rejected".to_string(),
+                meta: Some(status.message().to_string()),
+                detail: Some(format!("{status}")),
+                fix_id: Some(FIX_REAUTH_LOGIN.to_string()),
+            });
+            let collapsed = push_remaining_cluster_skips(
+                &mut checks,
+                false,
+                include_macos_cluster,
+                "authentication failed",
+            );
+            return DoctorSection::new("cluster", "Cluster", None, checks, Some(collapsed));
+        }
+        Ok(Err(status)) => {
+            remediations.register_fix_id(FIX_CHECK_COORDINATOR, rem_ctx);
+            checks.push(DoctorCheckV2 {
+                id: "cluster.endpoint".to_string(),
+                label: "Endpoint".to_string(),
+                status: CheckStatus::Fail,
+                primary: format!("unreachable at {coord_url}"),
+                meta: Some(status.message().to_string()),
+                detail: Some(format!("{status}")),
+                fix_id: Some(FIX_CHECK_COORDINATOR.to_string()),
+            });
+            let collapsed = push_remaining_cluster_skips(
+                &mut checks,
+                true,
+                include_macos_cluster,
+                "coordinator unreachable",
+            );
+            return DoctorSection::new("cluster", "Cluster", None, checks, Some(collapsed));
+        }
+        Ok(Ok(r)) => r.into_inner(),
+    };
+
+    // cluster.endpoint (WhoAmI succeeded)
+    let cli_ver = env!("CARGO_PKG_VERSION");
+    let endpoint_check = match resp.coordinator_version.as_deref() {
+        Some(cv) if is_cli_older_than(cli_ver, cv) => {
+            remediations.register_fix_id(FIX_INSTALL_OR_REINSTALL, rem_ctx);
+            DoctorCheckV2 {
+                id: "cluster.endpoint".to_string(),
+                label: "Endpoint".to_string(),
+                status: CheckStatus::Warn,
+                primary: coord_url,
+                meta: Some(format!(
+                    "{proto_scheme} · {rtt_ms:.1}ms RTT · coordinator v{cv} > CLI v{cli_ver}"
+                )),
+                detail: None,
+                fix_id: Some(FIX_INSTALL_OR_REINSTALL.to_string()),
+            }
+        }
+        Some(cv) => DoctorCheckV2 {
+            id: "cluster.endpoint".to_string(),
+            label: "Endpoint".to_string(),
+            status: CheckStatus::Pass,
+            primary: coord_url,
+            meta: Some(format!(
+                "{proto_scheme} · {rtt_ms:.1}ms RTT · coordinator v{cv}"
+            )),
+            detail: None,
+            fix_id: None,
+        },
+        None => DoctorCheckV2 {
+            id: "cluster.endpoint".to_string(),
+            label: "Endpoint".to_string(),
+            status: CheckStatus::Pass,
+            primary: coord_url,
+            meta: Some(format!("{proto_scheme} · {rtt_ms:.1}ms RTT")),
+            detail: None,
+            fix_id: None,
+        },
+    };
+    checks.push(endpoint_check);
+
+    // cluster.account
+    let role_res = TokenRole::try_from(resp.role)
+        .map_err(|_| anyhow::anyhow!("unknown protobuf TokenRole {}", resp.role))
+        .and_then(AuthRole::from_proto);
+    let role = match role_res {
+        Err(e) => {
+            checks.push(DoctorCheckV2 {
+                id: "cluster.account".to_string(),
+                label: "Account".to_string(),
+                status: CheckStatus::Fail,
+                primary: "coordinator returned invalid role".to_string(),
+                meta: Some(format!("{e:#}")),
+                detail: None,
+                fix_id: None,
+            });
+            let collapsed = push_remaining_cluster_skips(
+                &mut checks,
+                false,
+                include_macos_cluster,
+                "invalid account role",
+            );
+            return DoctorSection::new("cluster", "Cluster", None, checks, Some(collapsed));
+        }
+        Ok(r) => r,
+    };
+
+    let tenant = if resp.tenant_id.is_empty() {
+        "(none)"
+    } else {
+        resp.tenant_id.as_str()
+    };
+
+    if resp.suspended {
+        remediations.register_fix_id(FIX_UPGRADE_ACCOUNT, rem_ctx);
+        checks.push(DoctorCheckV2 {
+            id: "cluster.account".to_string(),
+            label: "Account".to_string(),
+            status: CheckStatus::Fail,
+            primary: format!("account suspended (tenant {tenant})"),
+            meta: Some("check billing at https://shardc.dev/dashboard".to_string()),
+            detail: None,
+            fix_id: Some(FIX_UPGRADE_ACCOUNT.to_string()),
+        });
+        let collapsed = push_remaining_cluster_skips(
+            &mut checks,
+            false,
+            include_macos_cluster,
+            "account suspended",
+        );
+        return DoctorSection::new("cluster", "Cluster", None, checks, Some(collapsed));
+    }
+
+    if resp.trial_limit_reached {
+        remediations.register_fix_id(FIX_UPGRADE_ACCOUNT, rem_ctx);
+        checks.push(DoctorCheckV2 {
+            id: "cluster.account".to_string(),
+            label: "Account".to_string(),
+            status: CheckStatus::Fail,
+            primary: format!("free trial limit reached (tenant {tenant})"),
+            meta: Some("upgrade at https://shardc.dev/dashboard".to_string()),
+            detail: None,
+            fix_id: Some(FIX_UPGRADE_ACCOUNT.to_string()),
+        });
+        let collapsed = push_remaining_cluster_skips(
+            &mut checks,
+            false,
+            include_macos_cluster,
+            "free trial limit reached",
+        );
+        return DoctorSection::new("cluster", "Cluster", None, checks, Some(collapsed));
+    }
+
+    let now_unix_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let account_primary = if role == AuthRole::Legacy && resp.tenant_id.is_empty() {
+        "unauthenticated LAN".to_string()
+    } else if !resp.tenant_id.is_empty() {
+        format!("{} ({})", role.as_str(), resp.tenant_id)
+    } else {
+        role.as_str().to_string()
+    };
+    let mut account_meta_parts = Vec::new();
+    if let Some(ref q) = resp.quotas {
+        account_meta_parts.push(format!("{} max jobs", q.max_concurrent_jobs));
+        let cas_gib = q.max_private_cas_bytes as f64 / 1_073_741_824.0;
+        account_meta_parts.push(format!("{cas_gib:.1} GiB CAS"));
+    }
+    if let Some(trial_line) = format_trial_status_line(
+        resp.trial_active_compile_ms,
+        resp.trial_max_active_compile_ms,
+        resp.trial_expires_at_unix_secs,
+        resp.trial_limit_reached,
+        now_unix_secs,
+    ) {
+        account_meta_parts.push(format!("trial={trial_line}"));
+    }
+    let account_meta = if account_meta_parts.is_empty() {
+        None
+    } else {
+        Some(account_meta_parts.join(" · "))
+    };
+    checks.push(DoctorCheckV2 {
+        id: "cluster.account".to_string(),
+        label: "Account".to_string(),
+        status: CheckStatus::Pass,
+        primary: account_primary,
+        meta: account_meta,
+        detail: Some(format!(
+            "role={}, tenant_id={tenant}, multi_tenant={}",
+            role.as_str(),
+            resp.multi_tenant
+        )),
+        fix_id: None,
+    });
+
+    // Query GetUsage (Tenant only, soft 3s timeout), GetClusterStatus, and FindMissingBlobs concurrently.
+    let usage_fut = async {
+        if role == AuthRole::Tenant {
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                UsageServiceClient::new(ch.clone())
+                    .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+                    .get_usage(GetUsageRequest {
+                        tenant_id: None,
+                        from_unix_secs: None,
+                        to_unix_secs: None,
+                        limit_buckets: 0,
+                    }),
+            )
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .map(|r| r.into_inner())
+        } else {
+            None
+        }
+    };
+
+    let cluster_status_fut = async {
+        if role == AuthRole::Worker {
+            None
+        } else {
+            Some(
+                tokio::time::timeout(
+                    Duration::from_secs(10),
+                    ExecutionServiceClient::new(ch.clone())
+                        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+                        .get_cluster_status(GetClusterStatusRequest {
+                            host_triple: local_tc.map(|t| t.info.host_triple.clone()),
+                        }),
+                )
+                .await,
+            )
+        }
+    };
+
+    let cas_fut = async {
+        if matches!(role, AuthRole::Worker | AuthRole::Admin) {
+            None
+        } else {
+            Some(
+                tokio::time::timeout(
+                    Duration::from_secs(10),
+                    CasServiceClient::new(ch.clone()).find_missing_blobs(
+                        FindMissingBlobsRequest {
+                            digests: vec![EMPTY_BLAKE3_HEX.to_string()],
+                            crates_io_hints: vec![],
+                            session_id: String::new(),
+                        },
+                    ),
+                )
+                .await,
+            )
+        }
+    };
+
+    let (usage_opt, status_res_opt, cas_res_opt) = tokio::join!(usage_fut, cluster_status_fut, cas_fut);
+
+    // cluster.fleet
+    let mut fetched_cluster_status: Option<ClusterStatus> = None;
+    match status_res_opt {
+        None => {
+            checks.push(skip_check(
+                "cluster.fleet",
+                "Fleet",
+                "skipped for worker role (GetClusterStatus requires client/admin role)",
+            ));
+        }
+        Some(Err(_)) => {
+            checks.push(DoctorCheckV2 {
+                id: "cluster.fleet".to_string(),
+                label: "Fleet".to_string(),
+                status: CheckStatus::Fail,
+                primary: "GetClusterStatus timed out".to_string(),
+                meta: Some("timed out after 10s".to_string()),
+                detail: None,
+                fix_id: None,
+            });
+        }
+        Some(Ok(Err(e))) => {
+            checks.push(DoctorCheckV2 {
+                id: "cluster.fleet".to_string(),
+                label: "Fleet".to_string(),
+                status: CheckStatus::Fail,
+                primary: "GetClusterStatus failed".to_string(),
+                meta: Some(e.message().to_string()),
+                detail: Some(format!("{e}")),
+                fix_id: None,
+            });
+        }
+        Some(Ok(Ok(status_resp))) => {
+            let status = status_resp.into_inner();
+            let total = status.workers.len();
+            let active_jobs = usage_opt
+                .as_ref()
+                .map(|u| u.current_active_jobs)
+                .unwrap_or(status.total_active_jobs);
+
+            let mut meta_parts = Vec::new();
+            if let Some(tc) = local_tc {
+                let matching_cores = crate::client::cargo_cmd::matching_cluster_cores(
+                    &status,
+                    &tc.info.host_triple,
+                );
+                let exact_commit_match = status.workers.iter().any(|w| {
+                    w.toolchains.iter().any(|wt| {
+                        wt.commit_hash == tc.info.commit_hash
+                            && wt
+                                .target_triples
+                                .iter()
+                                .any(|t| t == &tc.info.host_triple)
+                    })
+                });
+                meta_parts.push(tc.info.host_triple.clone());
+                if !status.isolation_mode.is_empty() {
+                    meta_parts.push(format!("isolation={}", status.isolation_mode));
+                }
+                meta_parts.push(format!("{active_jobs} active"));
+
+                if total == 0 || matching_cores == 0 {
+                    checks.push(DoctorCheckV2 {
+                        id: "cluster.fleet".to_string(),
+                        label: "Fleet".to_string(),
+                        status: CheckStatus::Warn,
+                        primary: format!("0 matching workers ({total} total)"),
+                        meta: Some(meta_parts.join(" · ")),
+                        detail: None,
+                        fix_id: None,
+                    });
+                } else if !exact_commit_match && !status.supports_auto_install {
+                    let short_commit = tc
+                        .info
+                        .commit_hash
+                        .get(..8)
+                        .unwrap_or(&tc.info.commit_hash);
+                    meta_parts.push(format!("no exact rustc commit {short_commit}"));
+                    checks.push(DoctorCheckV2 {
+                        id: "cluster.fleet".to_string(),
+                        label: "Fleet".to_string(),
+                        status: CheckStatus::Warn,
+                        primary: format!("{total} worker(s), {matching_cores} core(s)"),
+                        meta: Some(meta_parts.join(" · ")),
+                        detail: None,
+                        fix_id: None,
+                    });
+                } else {
+                    if exact_commit_match {
+                        meta_parts.push(format!("rustc {} matched", tc.info.rustc_release));
+                    } else {
+                        meta_parts.push("auto-install available".to_string());
+                    }
+                    checks.push(DoctorCheckV2 {
+                        id: "cluster.fleet".to_string(),
+                        label: "Fleet".to_string(),
+                        status: CheckStatus::Pass,
+                        primary: format!("{total} worker(s), {matching_cores} core(s)"),
+                        meta: Some(meta_parts.join(" · ")),
+                        detail: None,
+                        fix_id: None,
+                    });
+                }
+            } else {
+                if !status.isolation_mode.is_empty() {
+                    meta_parts.push(format!("isolation={}", status.isolation_mode));
+                }
+                meta_parts.push(format!("{active_jobs} active"));
+                let (st, primary) = if total > 0 {
+                    (CheckStatus::Pass, format!("{total} worker(s) connected"))
+                } else {
+                    (CheckStatus::Warn, "0 workers connected".to_string())
+                };
+                checks.push(DoctorCheckV2 {
+                    id: "cluster.fleet".to_string(),
+                    label: "Fleet".to_string(),
+                    status: st,
+                    primary,
+                    meta: Some(meta_parts.join(" · ")),
+                    detail: None,
+                    fix_id: None,
+                });
+            }
+
+            fetched_cluster_status = Some(status);
+        }
+    }
+
+    // cluster.cache
+    match cas_res_opt {
+        None => {
+            checks.push(skip_check(
+                "cluster.cache",
+                "Remote CAS",
+                &format!(
+                    "skipped for {} role (FindMissingBlobs requires tenant/prewarmer/legacy role)",
+                    role.as_str()
+                ),
+            ));
+        }
+        Some(Ok(Ok(_))) => {
+            let used_bytes = if role == AuthRole::Tenant {
+                usage_opt
+                    .as_ref()
+                    .map(|u| u.current_private_cas_bytes)
+                    .or_else(|| fetched_cluster_status.as_ref().map(|s| s.cas_total_bytes))
+            } else {
+                fetched_cluster_status.as_ref().map(|s| s.cas_total_bytes)
+            };
+            let limit_bytes = if role == AuthRole::Tenant {
+                resp.quotas
+                    .as_ref()
+                    .map(|q| q.max_private_cas_bytes)
+                    .filter(|&b| b > 0)
+            } else {
+                fetched_cluster_status.as_ref().and_then(|s| s.cas_max_bytes)
+            };
+
+            let mut meta_parts = Vec::new();
+            match (used_bytes, limit_bytes) {
+                (Some(used), Some(limit)) => {
+                    meta_parts.push(format!(
+                        "{} / {} used",
+                        format_bytes_compact(used),
+                        format_bytes_compact(limit)
+                    ));
+                }
+                (Some(used), None) => {
+                    meta_parts.push(format!("{} used", format_bytes_compact(used)));
+                }
+                _ => {}
+            }
+            if let Some(ref st) = fetched_cluster_status {
+                let total_ac = st.action_cache_hits.saturating_add(st.action_cache_misses);
+                if total_ac > 0 {
+                    let rate = (st.action_cache_hits as f64 / total_ac as f64) * 100.0;
+                    meta_parts.push(format!("{rate:.1}% AC hit rate"));
+                }
+            }
+            checks.push(DoctorCheckV2 {
+                id: "cluster.cache".to_string(),
+                label: "Remote CAS".to_string(),
+                status: CheckStatus::Pass,
+                primary: "reachable".to_string(),
+                meta: if meta_parts.is_empty() {
+                    None
+                } else {
+                    Some(meta_parts.join(" · "))
+                },
+                detail: Some("read-only CAS probe succeeded".to_string()),
+                fix_id: None,
+            });
+        }
+        Some(Ok(Err(e))) => {
+            checks.push(DoctorCheckV2 {
+                id: "cluster.cache".to_string(),
+                label: "Remote CAS".to_string(),
+                status: CheckStatus::Fail,
+                primary: "CAS probe failed".to_string(),
+                meta: Some(e.message().to_string()),
+                detail: Some(format!("CAS FindMissingBlobs failed: {e}")),
+                fix_id: None,
+            });
+        }
+        Some(Err(_)) => {
+            checks.push(DoctorCheckV2 {
+                id: "cluster.cache".to_string(),
+                label: "Remote CAS".to_string(),
+                status: CheckStatus::Fail,
+                primary: "CAS probe timed out".to_string(),
+                meta: Some("timed out after 10s".to_string()),
+                detail: Some("CAS FindMissingBlobs failed: timed out after 10s".to_string()),
+                fix_id: None,
+            });
+        }
+    }
+
+    // cluster.capabilities
+    match fetched_cluster_status {
+        None => {
+            checks.push(skip_check(
+                "cluster.capabilities",
+                "Capabilities",
+                "cluster status unavailable",
+            ));
+        }
+        Some(ref status) if status.workers.is_empty() => {
+            checks.push(DoctorCheckV2 {
+                id: "cluster.capabilities".to_string(),
+                label: "Capabilities".to_string(),
+                status: CheckStatus::Warn,
+                primary: "no online workers".to_string(),
+                meta: None,
+                detail: None,
+                fix_id: None,
+            });
+        }
+        Some(ref status) => {
+            let clippy_cnt = status
+                .workers
+                .iter()
+                .filter(|w| w.toolchains.iter().any(|t| t.clippy_supported))
+                .count();
+            let rustdoc_cnt = status
+                .workers
+                .iter()
+                .filter(|w| w.toolchains.iter().any(|t| t.rustdoc_supported))
+                .count();
+            let clang_cnt = status.workers.iter().filter(|w| w.clang.is_some()).count();
+            let link_cnt = status
+                .workers
+                .iter()
+                .filter(|w| w.supports_native_linking)
+                .count();
+            let mut caps = Vec::new();
+            if clippy_cnt > 0 || status.supports_auto_install {
+                caps.push("clippy");
+            }
+            if rustdoc_cnt > 0 || status.supports_auto_install {
+                caps.push("rustdoc");
+            }
+            if clang_cnt > 0 {
+                caps.push("C/C++");
+            }
+            if link_cnt > 0 {
+                caps.push("remote-link");
+            }
+            if status.supports_crates_io_fetch {
+                caps.push("crates.io-fetch");
+            }
+            let primary = if caps.is_empty() {
+                "basic rustc".to_string()
+            } else {
+                caps.join(", ")
+            };
+            let meta = format!(
+                "clippy={clippy_cnt}, rustdoc={rustdoc_cnt}, clang={clang_cnt}, link={link_cnt}, crates_io_fetch={}",
+                status.supports_crates_io_fetch
+            );
+            checks.push(DoctorCheckV2 {
+                id: "cluster.capabilities".to_string(),
+                label: "Capabilities".to_string(),
+                status: CheckStatus::Pass,
+                primary,
+                meta: Some(meta),
+                detail: None,
+                fix_id: None,
+            });
+        }
+    }
+
+    // cluster.clippy
+    match fetched_cluster_status {
+        Some(ref status) => {
+            let local_target = local_tc.map(|t| t.info.host_triple.as_str());
+            let local_commit = local_tc.map(|t| t.info.commit_hash.as_str());
+            checks.push(evaluate_cluster_clippy_readiness(
+                status,
+                local_target,
+                local_commit,
+            ));
+        }
+        None => {
+            checks.push(skip_check(
+                "cluster.clippy",
+                "Clippy",
+                "cluster status unavailable",
+            ));
+        }
+    }
+
+    // cluster.macos_readiness (only on macOS or aarch64-apple-darwin host)
+    if include_macos_cluster {
+        match fetched_cluster_status {
+            Some(ref status) => {
+                let local_commit = local_tc.map(|t| t.info.commit_hash.as_str());
+                checks.push(evaluate_macos_cluster_readiness(status, local_commit));
+            }
+            None => {
+                checks.push(skip_check(
+                    "cluster.macos_readiness",
+                    "macOS cluster",
+                    "cluster status unavailable",
+                ));
+            }
+        }
+    }
+
+    DoctorSection::new("cluster", "Cluster", None, checks, None)
+}
+
+async fn collect_doctor_report_with_env(
+    cli_config_path: Option<&Path>,
+    opts: &DoctorOptions,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> DoctorReportV2 {
+    let report_t0 = Instant::now();
+    let mut remediations = RemediationCollector::new();
+    let mut rem_ctx = RemediationContext::default();
+
+    // 1. Setup config + agent env + binary + env overrides + token
+    let cfg_eval = evaluate_setup_config(cli_config_path, opts, env);
+    let env_config_path = env("SHARDC_CONFIG")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    rem_ctx.config_path = cli_config_path
+        .map(PathBuf::from)
+        .or(env_config_path)
+        .or_else(|| Config::resolved_config_dir_with_env(env).map(|d| d.join("config.toml")));
+
+    remediations.register_check(&cfg_eval.check, &rem_ctx);
+    for extra in &cfg_eval.extra_fix_ids {
+        remediations.register_fix_id(extra, &rem_ctx);
+    }
+
+    let loaded_cfg = cfg_eval.loaded_cfg;
+    let agent_env = inspect_agent_env(loaded_cfg.as_ref(), cfg_eval.config_present);
+    for c in &agent_env.checks {
+        remediations.register_check(c, &rem_ctx);
+    }
+
+    // setup.binary
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let path_env = std::env::var_os("PATH");
+    let binary_check = match std::env::current_exe() {
+        Err(e) => DoctorCheckV2 {
+            id: "setup.binary".to_string(),
+            label: "Binary".to_string(),
+            status: CheckStatus::Warn,
+            primary: "unknown executable path".to_string(),
+            meta: Some(e.to_string()),
+            detail: None,
+            fix_id: None,
+        },
+        Ok(exe) => {
+            let exe_canon = std::fs::canonicalize(&exe).unwrap_or(exe);
+            let exe_display = exe_canon.display().to_string();
+            match first_executable_on_path(&cwd, path_env.as_deref(), "shardc") {
+                None => DoctorCheckV2 {
+                    id: "setup.binary".to_string(),
+                    label: "Binary".to_string(),
+                    status: CheckStatus::Pass,
+                    primary: exe_display,
+                    meta: Some("not on PATH".to_string()),
+                    detail: None,
+                    fix_id: None,
+                },
+                Some(first) => {
+                    let first_canon = std::fs::canonicalize(&first).unwrap_or_else(|_| first.clone());
+                    if first_canon == exe_canon {
+                        DoctorCheckV2 {
+                            id: "setup.binary".to_string(),
+                            label: "Binary".to_string(),
+                            status: CheckStatus::Pass,
+                            primary: exe_display,
+                            meta: Some("first on PATH".to_string()),
+                            detail: None,
+                            fix_id: None,
+                        }
+                    } else {
+                        remediations.register_fix_id(FIX_INSTALL_OR_REINSTALL, &rem_ctx);
+                        DoctorCheckV2 {
+                            id: "setup.binary".to_string(),
+                            label: "Binary".to_string(),
+                            status: CheckStatus::Warn,
+                            primary: exe_display,
+                            meta: Some(format!("shadowed by {} on PATH", first.display())),
+                            detail: None,
+                            fix_id: Some(FIX_INSTALL_OR_REINSTALL.to_string()),
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    // setup.env
+    let overrides = collect_redacted_shardc_env_overrides();
+    let env_detail = if overrides.is_empty() {
+        None
+    } else {
+        Some(
+            overrides
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    };
+    let disable_env_active = env("SHARDC_DISABLE")
+        .and_then(|v| crate::config::parse_env_bool("SHARDC_DISABLE", v.trim()).ok())
+        .unwrap_or(false);
+    let env_check = if disable_env_active {
+        remediations.register_fix_id(FIX_UNSET_DISABLE, &rem_ctx);
+        DoctorCheckV2 {
+            id: "setup.env".to_string(),
+            label: "Env overrides".to_string(),
+            status: CheckStatus::Warn,
+            primary: "SHARDC_DISABLE is set (remote builds bypassed)".to_string(),
+            meta: Some(format!("{} override(s)", overrides.len())),
+            detail: env_detail,
+            fix_id: Some(FIX_UNSET_DISABLE.to_string()),
+        }
+    } else {
+        DoctorCheckV2 {
+            id: "setup.env".to_string(),
+            label: "Env overrides".to_string(),
+            status: CheckStatus::Pass,
+            primary: if overrides.is_empty() {
+                "none".to_string()
+            } else {
+                format!("{} override(s)", overrides.len())
+            },
+            meta: None,
+            detail: env_detail,
+            fix_id: None,
+        }
+    };
+
+    // setup.token
+    let mut token_failed = false;
+    let token_check = if let Some(ref cfg) = loaded_cfg {
+        if cfg.client.auth_token_env.is_some() {
+            DoctorCheckV2 {
+                id: "setup.token".to_string(),
+                label: "Auth token".to_string(),
+                status: CheckStatus::Pass,
+                primary: "SHARDC_AUTH_TOKEN env (redacted)".to_string(),
+                meta: None,
+                detail: None,
+                fix_id: None,
+            }
+        } else if let Some(ref path) = cfg.client.auth_token_file {
+            rem_ctx.token_path = Some(path.clone());
+            match (std::fs::metadata(path), load_auth_token_file(path)) {
+                (Ok(meta), Ok(_)) => {
+                    #[cfg(unix)]
+                    {
+                        let perm = meta.permissions().mode() & 0o7777;
+                        if perm & 0o077 != 0 {
+                            remediations.register_fix_id(FIX_TOKEN_PERMISSIONS, &rem_ctx);
+                            DoctorCheckV2 {
+                                id: "setup.token".to_string(),
+                                label: "Auth token".to_string(),
+                                status: CheckStatus::Warn,
+                                primary: format!("{} (mode {:04o})", path.display(), perm),
+                                meta: Some("permissive mode; should be 0600".to_string()),
+                                detail: Some(format!(
+                                    "token file {} has permissive mode {:04o}; run `chmod 600 {}`",
+                                    path.display(),
+                                    perm,
+                                    path.display()
+                                )),
+                                fix_id: Some(FIX_TOKEN_PERMISSIONS.to_string()),
+                            }
+                        } else {
+                            DoctorCheckV2 {
+                                id: "setup.token".to_string(),
+                                label: "Auth token".to_string(),
+                                status: CheckStatus::Pass,
+                                primary: path.display().to_string(),
+                                meta: Some(format!("mode {:04o}", perm)),
+                                detail: None,
+                                fix_id: None,
+                            }
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = meta;
+                        DoctorCheckV2 {
+                            id: "setup.token".to_string(),
+                            label: "Auth token".to_string(),
+                            status: CheckStatus::Pass,
+                            primary: path.display().to_string(),
+                            meta: Some("readable".to_string()),
+                            detail: None,
+                            fix_id: None,
+                        }
+                    }
+                }
+                (Err(e), _) => {
+                    token_failed = true;
+                    remediations.register_fix_id(FIX_REAUTH_LOGIN, &rem_ctx);
+                    DoctorCheckV2 {
+                        id: "setup.token".to_string(),
+                        label: "Auth token".to_string(),
+                        status: CheckStatus::Fail,
+                        primary: format!("invalid/unreadable ({})", path.display()),
+                        meta: Some(e.to_string()),
+                        detail: Some(format!("token file {} invalid/unreadable: {e}", path.display())),
+                        fix_id: Some(FIX_REAUTH_LOGIN.to_string()),
+                    }
+                }
+                (Ok(_), Err(e)) => {
+                    token_failed = true;
+                    remediations.register_fix_id(FIX_REAUTH_LOGIN, &rem_ctx);
+                    DoctorCheckV2 {
+                        id: "setup.token".to_string(),
+                        label: "Auth token".to_string(),
+                        status: CheckStatus::Fail,
+                        primary: format!("invalid token ({})", path.display()),
+                        meta: Some(concise_error_message(&e)),
+                        detail: Some(format!("token file {} invalid/unreadable: {e:#}", path.display())),
+                        fix_id: Some(FIX_REAUTH_LOGIN.to_string()),
+                    }
+                }
+            }
+        } else {
+            DoctorCheckV2 {
+                id: "setup.token".to_string(),
+                label: "Auth token".to_string(),
+                status: CheckStatus::Pass,
+                primary: "not configured".to_string(),
+                meta: Some("unauthenticated LAN mode".to_string()),
+                detail: None,
+                fix_id: None,
+            }
+        }
+    } else {
+        skip_check("setup.token", "Auth token", "config failed to load")
+    };
+
+    // 2. Concurrent local toolchain, linker, and macOS probes
+    let tc_fut = tokio::task::spawn_blocking(|| {
+        let rustc_bin = std::env::var_os("RUSTC")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("rustc"));
+        (probe_rustc_binary(&rustc_bin), detect_glibc_version())
+    });
+
+    let linker_fut = async {
+        if cfg!(target_os = "macos") {
+            run_cmd_stdout_with_timeout("xcrun", &["--find", "cc"], Duration::from_secs(2))
+                .await
+                .is_ok()
+        } else {
+            tokio::task::spawn_blocking(probe_native_linker_available)
+                .await
+                .unwrap_or(false)
+        }
+    };
+
+    let macos_probes_fut = async {
+        if cfg!(target_os = "macos") {
+            let (sdk, tools) = tokio::join!(probe_macos_sdk_check(), probe_macos_tools_check());
+            Some((sdk, tools))
+        } else {
+            None
+        }
+    };
+
+    let (tc_probe_res, linker_ok, macos_checks) =
+        tokio::join!(tc_fut, linker_fut, macos_probes_fut);
+
+    let (local_tc, toolchain_check, glibc_str_opt) = match tc_probe_res {
+        Ok((Ok(Some(tc)), glibc)) => {
+            let commit_prefix = tc
+                .info
+                .commit_hash
+                .get(..8)
+                .unwrap_or(&tc.info.commit_hash);
+            let glibc_str = if cfg!(target_os = "linux") {
+                glibc.map(|g| format!("{}.{}", g.major, g.minor))
+            } else {
+                None
+            };
+            let mut meta_parts = vec![commit_prefix.to_string(), tc.info.host_triple.clone()];
+            if let Some(ref g) = glibc_str {
+                meta_parts.push(format!("glibc {g}"));
+            }
+            let check = DoctorCheckV2 {
+                id: "setup.toolchain".to_string(),
+                label: "Toolchain".to_string(),
+                status: CheckStatus::Pass,
+                primary: format!("rustc {}", tc.info.rustc_release),
+                meta: Some(meta_parts.join(" · ")),
+                detail: None,
+                fix_id: None,
+            };
+            (Some(tc), check, glibc_str)
+        }
+        Ok((Ok(None), _)) => (
+            None,
+            DoctorCheckV2 {
+                id: "setup.toolchain".to_string(),
+                label: "Toolchain".to_string(),
+                status: CheckStatus::Fail,
+                primary: "failed to probe local rustc".to_string(),
+                meta: None,
+                detail: None,
+                fix_id: None,
+            },
+            None,
+        ),
+        Ok((Err(e), _)) => (
+            None,
+            DoctorCheckV2 {
+                id: "setup.toolchain".to_string(),
+                label: "Toolchain".to_string(),
+                status: CheckStatus::Fail,
+                primary: "failed to probe local rustc".to_string(),
+                meta: Some(concise_error_message(&e)),
+                detail: Some(format!("{e:#}")),
+                fix_id: None,
+            },
+            None,
+        ),
+        Err(e) => (
+            None,
+            DoctorCheckV2 {
+                id: "setup.toolchain".to_string(),
+                label: "Toolchain".to_string(),
+                status: CheckStatus::Fail,
+                primary: "failed to probe local rustc".to_string(),
+                meta: Some(e.to_string()),
+                detail: None,
+                fix_id: None,
+            },
+            None,
+        ),
+    };
+
+    let linker_check = if linker_ok {
+        DoctorCheckV2 {
+            id: "setup.linker".to_string(),
+            label: "Native linker".to_string(),
+            status: CheckStatus::Pass,
+            primary: "cc available".to_string(),
+            meta: None,
+            detail: None,
+            fix_id: None,
+        }
+    } else {
+        DoctorCheckV2 {
+            id: "setup.linker".to_string(),
+            label: "Native linker".to_string(),
+            status: CheckStatus::Warn,
+            primary: "native cc linker unavailable".to_string(),
+            meta: Some(if cfg!(target_os = "macos") {
+                "install Xcode Command Line Tools".to_string()
+            } else {
+                "local linking fallback may fail".to_string()
+            }),
+            detail: None,
+            fix_id: None,
+        }
+    };
+
+    let mut setup_checks = Vec::with_capacity(10);
+    setup_checks.push(binary_check);
+    setup_checks.extend(agent_env.checks);
+    setup_checks.push(cfg_eval.check);
+    setup_checks.push(env_check);
+    setup_checks.push(token_check);
+    setup_checks.push(toolchain_check);
+    setup_checks.push(linker_check);
+    if let Some((sdk_check, tools_check)) = macos_checks {
+        setup_checks.push(sdk_check);
+        setup_checks.push(tools_check);
+    }
+    let setup_section = DoctorSection::new("setup", "Setup", None, setup_checks, None);
+
+    // 3. Daemon and Cluster sections
+    let daemon_section = inspect_daemon_section(loaded_cfg.as_ref(), &mut remediations, &mut rem_ctx).await;
+    let cluster_section = inspect_cluster_section(
+        loaded_cfg.as_ref(),
+        token_failed,
+        local_tc.as_ref(),
+        &mut remediations,
+        &rem_ctx,
+    )
+    .await;
+
+    let host = HostInfo {
+        rustc_release: local_tc.as_ref().map(|t| t.info.rustc_release.clone()),
+        commit_hash: local_tc.as_ref().map(|t| t.info.commit_hash.clone()),
+        host_triple: local_tc.as_ref().map(|t| t.info.host_triple.clone()),
+        os: std::env::consts::OS.to_string(),
+        glibc_version: glibc_str_opt,
+    };
+
+    let mut report = DoctorReportV2 {
+        schema_version: DOCTOR_SCHEMA_VERSION,
+        ok: true,
+        status: DoctorOverallStatus::Ready,
+        elapsed_ms: report_t0.elapsed().as_millis() as u64,
+        cli_version: env!("CARGO_PKG_VERSION").to_string(),
+        host,
+        summary: CheckCounts::default(),
+        sections: vec![cluster_section, daemon_section, setup_section],
+        remediations: remediations.into_sorted(),
+        fixes_applied: Vec::new(),
+    };
+    report.finalize();
+    report
+}
+
+/// Collects the unified `shardc doctor` v2 diagnostic report (shared by CLI and MCP).
+pub async fn collect_doctor_report(
+    cli_config_path: Option<&Path>,
+    opts: &DoctorOptions,
+) -> DoctorReportV2 {
+    collect_doctor_report_with_env(cli_config_path, opts, &|k| std::env::var(k).ok()).await
+}
+
+fn format_plain_report(report: &DoctorReportV2) -> String {
+    let mut out = String::new();
+    let status_label = match report.status {
+        DoctorOverallStatus::Ready => "READY",
+        DoctorOverallStatus::Degraded => "DEGRADED",
+        DoctorOverallStatus::Error => "ERROR",
+    };
+    out.push_str(&format!(
+        "shardc doctor v{} ({status_label}, {}ms)\n",
+        report.cli_version, report.elapsed_ms
+    ));
+    for section in &report.sections {
+        out.push_str(&format!("\n== {} ==\n", section.title));
+        for check in &section.checks {
+            let tag = match check.status {
+                CheckStatus::Pass => "PASS",
+                CheckStatus::Warn => "WARN",
+                CheckStatus::Fail => "FAIL",
+                CheckStatus::Skip => "SKIP",
+            };
+            if let Some(ref meta) = check.meta {
+                out.push_str(&format!(
+                    "  [{tag}] {}: {} ({meta})\n",
+                    check.id, check.primary
+                ));
+            } else {
+                out.push_str(&format!("  [{tag}] {}: {}\n", check.id, check.primary));
+            }
+        }
+    }
+    if !report.remediations.is_empty() {
+        out.push_str("\nNext steps:\n");
+        for (idx, rem) in report.remediations.iter().enumerate() {
+            out.push_str(&format!(
+                "  {}. {}  # {}\n",
+                idx + 1,
+                rem.command,
+                rem.description
+            ));
+        }
+    }
+    out
+}
+
+/// Runs diagnostic checks and returns exit code `0` (zero `Fail`) or `1` (any `Fail`).
+pub async fn run_doctor(
+    cli_config_path: Option<&Path>,
+    opts: DoctorOptions,
+) -> anyhow::Result<i32> {
+    let report = collect_doctor_report(cli_config_path, &opts).await;
+    let ok = report.ok;
+
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", format_plain_report(&report));
+    }
+
+    Ok(if ok { 0 } else { 1 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_only_ci_config_does_not_warn_or_suggest_login() {
+        let tmp = tempfile::tempdir().unwrap();
+        let xdg_dir = tmp.path().join("empty-xdg");
+        std::fs::create_dir_all(&xdg_dir).unwrap();
+        let xdg_str = xdg_dir.to_string_lossy().to_string();
+
+        let opts = DoctorOptions {
+            coordinator_override: None,
+            tls_ca_cert_override: None,
+            auth_token_file_override: None,
+            json: true,
+        };
+
+        let env_ci = move |k: &str| match k {
+            "XDG_CONFIG_HOME" => Some(xdg_str.clone()),
+            "SHARDC_COORDINATOR" => Some("https://ci-coord.example:9443".to_string()),
+            _ => None,
+        };
+        let eval_ci = evaluate_setup_config(None, &opts, &env_ci);
+        assert_eq!(eval_ci.check.id, "setup.config");
+        assert_eq!(eval_ci.check.status, CheckStatus::Pass);
+        assert_eq!(eval_ci.check.primary, "configured via environment");
+        assert!(
+            eval_ci
+                .check
+                .meta
+                .as_deref()
+                .is_some_and(|m| m.contains("https://ci-coord.example:9443"))
+        );
+        assert_eq!(eval_ci.check.fix_id, None);
+        assert!(eval_ci.extra_fix_ids.is_empty());
+        assert!(eval_ci.config_present);
+
+        // Contrast with unconfigured defaults (no config.toml and no SHARDC_COORDINATOR):
+        let xdg_str2 = tmp.path().join("empty-xdg").to_string_lossy().to_string();
+        let env_none = move |k: &str| match k {
+            "XDG_CONFIG_HOME" => Some(xdg_str2.clone()),
+            _ => None,
+        };
+        let eval_none = evaluate_setup_config(None, &opts, &env_none);
+        assert_eq!(eval_none.check.status, CheckStatus::Warn);
+        assert_eq!(eval_none.check.fix_id.as_deref(), Some(FIX_LOGIN_OR_CONFIGURE));
+        assert_eq!(eval_none.extra_fix_ids, vec![FIX_SELF_HOST_COORDINATOR]);
+    }
+
+    #[test]
+    fn evaluate_agent_env_classifies_all_five_shim_states() {
+        let base = AgentEnvFacts {
+            config_present: true,
+            client_disabled: false,
+            cargo_shim_disabled_in_config: false,
+            shim_entry_kind: ShimEntryKind::HealthySymlink,
+            shim_dir_on_path: true,
+            first_cargo_matches_self: true,
+            first_cargo_path: Some("/home/user/.shardc/shims/cargo".to_string()),
+            shim_dir_path: Some("/home/user/.shardc/shims".to_string()),
+            raw_rustc_wrapper_vars: Vec::new(),
+        };
+
+        // Active healthy symlink on PATH with config -> Pass, fix_id=None
+        let active = evaluate_agent_env(&base);
+        assert!(active.cargo_shim_active);
+        assert_eq!(active.rustc_wrapper_warning, None);
+        assert_eq!(active.checks[0].id, "setup.cargo_shim");
+        assert_eq!(active.checks[0].status, CheckStatus::Pass);
+        assert_eq!(active.checks[0].fix_id, None);
+        assert_eq!(active.checks[1].id, "setup.rustc_wrapper");
+        assert_eq!(active.checks[1].status, CheckStatus::Pass);
+        assert_eq!(active.checks[1].fix_id, None);
+
+        // 1. Missing -> Warn + cargo_shim_repair
+        let missing = evaluate_agent_env(&AgentEnvFacts {
+            shim_entry_kind: ShimEntryKind::Missing,
+            first_cargo_matches_self: false,
+            first_cargo_path: Some("/usr/bin/cargo".to_string()),
+            ..base.clone()
+        });
+        assert!(!missing.cargo_shim_active);
+        assert_eq!(missing.checks[0].status, CheckStatus::Warn);
+        assert_eq!(missing.checks[0].primary, "not installed");
+        assert_eq!(missing.checks[0].fix_id.as_deref(), Some(FIX_CARGO_SHIM_REPAIR));
+
+        // 2. BrokenSymlink -> Warn + cargo_shim_repair
+        let broken = evaluate_agent_env(&AgentEnvFacts {
+            shim_entry_kind: ShimEntryKind::BrokenSymlink,
+            first_cargo_matches_self: false,
+            ..base.clone()
+        });
+        assert!(!broken.cargo_shim_active);
+        assert_eq!(broken.checks[0].status, CheckStatus::Warn);
+        assert_eq!(broken.checks[0].primary, "broken symlink");
+        assert_eq!(broken.checks[0].fix_id.as_deref(), Some(FIX_CARGO_SHIM_REPAIR));
+
+        // 3. StaleSymlink -> Warn + cargo_shim_repair
+        let stale = evaluate_agent_env(&AgentEnvFacts {
+            shim_entry_kind: ShimEntryKind::StaleSymlink,
+            first_cargo_matches_self: false,
+            ..base.clone()
+        });
+        assert!(!stale.cargo_shim_active);
+        assert_eq!(stale.checks[0].status, CheckStatus::Warn);
+        assert_eq!(stale.checks[0].primary, "stale symlink");
+        assert_eq!(stale.checks[0].fix_id.as_deref(), Some(FIX_CARGO_SHIM_REPAIR));
+
+        // 4. RegularFile -> Warn + install_or_reinstall (never overwritten by --fix)
+        let regular = evaluate_agent_env(&AgentEnvFacts {
+            shim_entry_kind: ShimEntryKind::RegularFile,
+            first_cargo_matches_self: false,
+            ..base.clone()
+        });
+        assert!(!regular.cargo_shim_active);
+        assert_eq!(regular.checks[0].status, CheckStatus::Warn);
+        assert_eq!(
+            regular.checks[0].fix_id.as_deref(),
+            Some(FIX_INSTALL_OR_REINSTALL)
+        );
+
+        // 5a. HealthySymlink but shim_dir_on_path = false -> Warn + install_or_reinstall
+        let not_on_path = evaluate_agent_env(&AgentEnvFacts {
+            shim_dir_on_path: false,
+            first_cargo_matches_self: false,
+            ..base.clone()
+        });
+        assert!(!not_on_path.cargo_shim_active);
+        assert_eq!(not_on_path.checks[0].status, CheckStatus::Warn);
+        assert_eq!(
+            not_on_path.checks[0].fix_id.as_deref(),
+            Some(FIX_INSTALL_OR_REINSTALL)
+        );
+
+        // 5b. HealthySymlink on PATH, shadowed by earlier cargo -> Warn + install_or_reinstall
+        let shadowed = evaluate_agent_env(&AgentEnvFacts {
+            first_cargo_matches_self: false,
+            first_cargo_path: Some("/usr/local/cargo/bin/cargo".to_string()),
+            ..base.clone()
+        });
+        assert!(!shadowed.cargo_shim_active);
+        assert_eq!(shadowed.checks[0].status, CheckStatus::Warn);
+        assert_eq!(
+            shadowed.checks[0].fix_id.as_deref(),
+            Some(FIX_INSTALL_OR_REINSTALL)
+        );
+
+        // Disabled in config -> Warn + fix_id=None
+        let disabled = evaluate_agent_env(&AgentEnvFacts {
+            cargo_shim_disabled_in_config: true,
+            ..base.clone()
+        });
+        assert!(!disabled.cargo_shim_active);
+        assert_eq!(disabled.checks[0].status, CheckStatus::Warn);
+        assert_eq!(disabled.checks[0].fix_id, None);
+
+        // Unconfigured passthrough -> Warn + fix_id=None
+        let passthrough = evaluate_agent_env(&AgentEnvFacts {
+            config_present: false,
+            ..base.clone()
+        });
+        assert!(!passthrough.cargo_shim_active);
+        assert_eq!(passthrough.checks[0].status, CheckStatus::Warn);
+        assert_eq!(passthrough.checks[0].fix_id, None);
+
+        // Raw RUSTC_WRAPPER -> Warn + unset_rustc_wrapper
+        let with_wrapper = evaluate_agent_env(&AgentEnvFacts {
+            raw_rustc_wrapper_vars: vec![
+                ("RUSTC_WRAPPER".to_string(), "shardc".to_string()),
+                (
+                    "CARGO_BUILD_RUSTC_WRAPPER".to_string(),
+                    "/usr/local/bin/shardc".to_string(),
+                ),
+            ],
+            ..base
+        });
+        assert!(with_wrapper.rustc_wrapper_warning.is_some());
+        assert_eq!(with_wrapper.checks[1].status, CheckStatus::Warn);
+        assert_eq!(
+            with_wrapper.checks[1].fix_id.as_deref(),
+            Some(FIX_UNSET_RUSTC_WRAPPER)
+        );
+    }
+
+    #[test]
+    fn doctor_macos_sdk_tools_and_cluster_readiness_checks() {
+        use crate::proto::{ClangToolchainInfo, WorkerSummary};
+
+        // 1. macos_sdk evaluator
+        let sdk_pass = evaluate_macos_sdk_status(
+            Ok("/Library/Developer/CommandLineTools/SDKs/MacOSX14.5.sdk".to_string()),
+            Ok("14.5".to_string()),
+        );
+        assert_eq!(sdk_pass.id, "setup.macos_sdk");
+        assert_eq!(sdk_pass.status, CheckStatus::Pass);
+
+        let sdk_floor_pass = evaluate_macos_sdk_status(
+            Ok("/Library/Developer/SDKs/MacOSX13.0.sdk".to_string()),
+            Ok("13.0".to_string()),
+        );
+        assert_eq!(sdk_floor_pass.status, CheckStatus::Pass);
+
+        let sdk_old = evaluate_macos_sdk_status(
+            Ok("/Library/Developer/SDKs/MacOSX12.3.sdk".to_string()),
+            Ok("12.3".to_string()),
+        );
+        assert_eq!(sdk_old.status, CheckStatus::Warn);
+
+        let sdk_unparseable = evaluate_macos_sdk_status(
+            Ok("/Library/Developer/SDKs/MacOSX.sdk".to_string()),
+            Ok("beta-unknown".to_string()),
+        );
+        assert_eq!(sdk_unparseable.status, CheckStatus::Warn);
+        assert!(
+            sdk_unparseable
+                .detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("macOS 13+")
+        );
+
+        let sdk_ver_err = evaluate_macos_sdk_status(
+            Ok("/Library/Developer/SDKs/MacOSX.sdk".to_string()),
+            Err("xcrun failed".to_string()),
+        );
+        assert_eq!(sdk_ver_err.status, CheckStatus::Warn);
+
+        let sdk_missing = evaluate_macos_sdk_status(
+            Err("xcode-select: error: no developer tools".to_string()),
+            Err("skipped".to_string()),
+        );
+        assert_eq!(sdk_missing.status, CheckStatus::Fail);
+
+        let sdk_empty = evaluate_macos_sdk_status(Ok("   ".to_string()), Ok("14.5".to_string()));
+        assert_eq!(sdk_empty.status, CheckStatus::Fail);
+
+        // 2. macos_tools evaluator
+        let tools_pass = evaluate_macos_tools_status(true, true, Some("/usr/bin/clang"));
+        assert_eq!(tools_pass.id, "setup.macos_tools");
+        assert_eq!(tools_pass.status, CheckStatus::Pass);
+
+        let tools_missing = evaluate_macos_tools_status(false, false, Some("   "));
+        assert_eq!(tools_missing.status, CheckStatus::Warn);
+        assert!(tools_missing.primary.contains("tapi"));
+        assert!(tools_missing.primary.contains("codesign"));
+        assert!(tools_missing.primary.contains("clang"));
+
+        // 3. macos_cluster_readiness evaluator
+        let mk_tc = |commit: &str, darwin_lld: bool, has_darwin_target: bool| ToolchainInfo {
+            rustc_release: "1.99.1".to_string(),
+            commit_hash: commit.to_string(),
+            commit_date: "2026-10-01".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "21.1.8".to_string(),
+            target_triples: if has_darwin_target {
+                vec![
+                    "x86_64-unknown-linux-gnu".to_string(),
+                    "aarch64-apple-darwin".to_string(),
+                ]
+            } else {
+                vec!["x86_64-unknown-linux-gnu".to_string()]
+            },
+            cgu_sharding_supported: true,
+            supports_sysroot_lld_linking: true,
+            bitcode_sharding_supported: true,
+            llvm_targets: vec!["x86_64".to_string(), "aarch64".to_string()],
+            parallel_frontend_supported: false,
+            cranelift_supported: false,
+            supports_darwin_lld_linking: darwin_lld,
+            clippy_supported: false,
+            rustdoc_supported: false,
+        };
+
+        let mk_worker = |id: &str,
+                         toolchains: Vec<ToolchainInfo>,
+                         tree_bundles: bool,
+                         dsymutil: bool,
+                         clang_targets: Vec<&str>| WorkerSummary {
+            worker_id: id.to_string(),
+            cpu_cores: 8,
+            max_concurrent_jobs: 8,
+            active_jobs: 0,
+            toolchains,
+            glibc_version: None,
+            speed_score: 1.0,
+            auto_install_toolchains: false,
+            last_heartbeat_ms_ago: 10,
+            rtt_ms: 1.0,
+            supports_tree_bundles: tree_bundles,
+            supports_native_linking: true,
+            supports_manifest_dir_mount: true,
+            supports_out_dir_mount: true,
+            supports_workspace_layout: true,
+            clang: if clang_targets.is_empty() {
+                None
+            } else {
+                Some(ClangToolchainInfo {
+                    clang_version: "21.1.8".to_string(),
+                    version_banner: "clang 21.1.8".to_string(),
+                    supported_targets: clang_targets.into_iter().map(String::from).collect(),
+                    supported_languages: vec!["c".to_string(), "c++".to_string()],
+                })
+            },
+            supports_darwin_dsymutil: dsymutil,
+            supports_darwin_llvm_ar: true,
+            sandbox_mode: String::new(),
+        };
+
+        let full_status = ClusterStatus {
+            workers: vec![mk_worker(
+                "w1",
+                vec![mk_tc("commit-ok", true, true), mk_tc("commit-ok", true, true)],
+                true,
+                true,
+                vec!["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"],
+            )],
+            ..Default::default()
+        };
+        let ready = evaluate_macos_cluster_readiness(&full_status, Some("commit-ok"));
+        assert_eq!(ready.id, "cluster.macos_readiness");
+        assert_eq!(ready.status, CheckStatus::Pass);
+        assert!(
+            ready
+                .meta
+                .as_deref()
+                .unwrap_or("")
+                .contains("stdlib=1, lld=1, dsymutil=1, clang=1"),
+            "meta: {:?}",
+            ready.meta
+        );
+
+        let mismatch = evaluate_macos_cluster_readiness(&full_status, Some("other-commit"));
+        assert_eq!(mismatch.status, CheckStatus::Warn);
+        assert!(
+            mismatch
+                .meta
+                .as_deref()
+                .unwrap_or("")
+                .contains("stdlib=0, lld=0, dsymutil=0, clang=1"),
+            "meta: {:?}",
+            mismatch.meta
+        );
+
+        assert_eq!(
+            evaluate_macos_cluster_readiness(&full_status, Some("unknown")).status,
+            CheckStatus::Pass
+        );
+        assert_eq!(
+            evaluate_macos_cluster_readiness(&full_status, None).status,
+            CheckStatus::Pass
+        );
+
+        let no_dsymutil = ClusterStatus {
+            workers: vec![mk_worker(
+                "w1",
+                vec![mk_tc("commit-ok", true, true)],
+                true,
+                false,
+                vec!["aarch64-apple-darwin"],
+            )],
+            ..Default::default()
+        };
+        let partial = evaluate_macos_cluster_readiness(&no_dsymutil, Some("commit-ok"));
+        assert_eq!(partial.status, CheckStatus::Warn);
+        assert!(
+            partial
+                .meta
+                .as_deref()
+                .unwrap_or("")
+                .contains("stdlib=1, lld=1, dsymutil=0, clang=1"),
+            "meta: {:?}",
+            partial.meta
+        );
+    }
+
+    #[test]
+    fn evaluate_cluster_clippy_readiness_cases() {
+        use crate::proto::WorkerSummary;
+
+        let mk_tc = |commit: &str,
+                     targets: Vec<&str>,
+                     clippy_supported: bool,
+                     rustdoc_supported: bool| ToolchainInfo {
+            rustc_release: "1.99.1".to_string(),
+            commit_hash: commit.to_string(),
+            commit_date: "2026-10-01".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "21.1.8".to_string(),
+            target_triples: targets.into_iter().map(String::from).collect(),
+            cgu_sharding_supported: true,
+            supports_sysroot_lld_linking: true,
+            bitcode_sharding_supported: true,
+            llvm_targets: vec!["x86_64".to_string()],
+            parallel_frontend_supported: false,
+            cranelift_supported: false,
+            supports_darwin_lld_linking: false,
+            clippy_supported,
+            rustdoc_supported,
+        };
+
+        let mk_worker =
+            |id: &str, toolchains: Vec<ToolchainInfo>, auto_install: bool| WorkerSummary {
+                worker_id: id.to_string(),
+                cpu_cores: 8,
+                max_concurrent_jobs: 8,
+                active_jobs: 0,
+                toolchains,
+                glibc_version: None,
+                speed_score: 1.0,
+                auto_install_toolchains: auto_install,
+                last_heartbeat_ms_ago: 10,
+                rtt_ms: 1.0,
+                supports_tree_bundles: true,
+                supports_native_linking: true,
+                supports_manifest_dir_mount: true,
+                supports_out_dir_mount: true,
+                supports_workspace_layout: true,
+                clang: None,
+                supports_darwin_dsymutil: false,
+                supports_darwin_llvm_ar: false,
+                sandbox_mode: String::new(),
+            };
+
+        let status_ready = ClusterStatus {
+            workers: vec![mk_worker(
+                "w1",
+                vec![mk_tc("commit-ok", vec!["x86_64-unknown-linux-gnu"], true, true)],
+                false,
+            )],
+            ..Default::default()
+        };
+        let check_ready = evaluate_cluster_clippy_readiness(
+            &status_ready,
+            Some("x86_64-unknown-linux-gnu"),
+            Some("commit-ok"),
+        );
+        assert_eq!(check_ready.id, "cluster.clippy");
+        assert_eq!(check_ready.status, CheckStatus::Pass);
+        assert_eq!(check_ready.primary, "clippy ready");
+        assert!(
+            check_ready
+                .meta
+                .as_deref()
+                .unwrap_or("")
+                .contains("clippy=1, rustdoc=1"),
+            "meta: {:?}",
+            check_ready.meta
+        );
+
+        let status_cluster_auto = ClusterStatus {
+            workers: vec![mk_worker(
+                "w1",
+                vec![mk_tc("commit-ok", vec!["x86_64-unknown-linux-gnu"], false, true)],
+                false,
+            )],
+            supports_auto_install: true,
+            ..Default::default()
+        };
+        let check_cluster_auto = evaluate_cluster_clippy_readiness(
+            &status_cluster_auto,
+            Some("x86_64-unknown-linux-gnu"),
+            Some("commit-ok"),
+        );
+        assert_eq!(check_cluster_auto.status, CheckStatus::Pass);
+        assert_eq!(check_cluster_auto.primary, "clippy via auto-install");
+        assert!(
+            check_cluster_auto
+                .meta
+                .as_deref()
+                .unwrap_or("")
+                .contains("auto_install=true"),
+            "meta: {:?}",
+            check_cluster_auto.meta
+        );
+
+        let status_worker_auto = ClusterStatus {
+            workers: vec![mk_worker(
+                "w1",
+                vec![mk_tc("commit-ok", vec!["x86_64-unknown-linux-gnu"], false, false)],
+                true,
+            )],
+            supports_auto_install: false,
+            ..Default::default()
+        };
+        let check_worker_auto = evaluate_cluster_clippy_readiness(
+            &status_worker_auto,
+            Some("x86_64-unknown-linux-gnu"),
+            Some("commit-ok"),
+        );
+        assert_eq!(check_worker_auto.status, CheckStatus::Pass);
+        assert!(
+            check_worker_auto
+                .meta
+                .as_deref()
+                .unwrap_or("")
+                .contains("auto_install=true"),
+            "meta: {:?}",
+            check_worker_auto.meta
+        );
+
+        let status_no_clippy = ClusterStatus {
+            workers: vec![mk_worker(
+                "w1",
+                vec![mk_tc("commit-ok", vec!["x86_64-unknown-linux-gnu"], false, false)],
+                false,
+            )],
+            supports_auto_install: false,
+            ..Default::default()
+        };
+        let check_no_clippy = evaluate_cluster_clippy_readiness(
+            &status_no_clippy,
+            Some("x86_64-unknown-linux-gnu"),
+            Some("commit-ok"),
+        );
+        assert_eq!(check_no_clippy.status, CheckStatus::Warn);
+        assert_eq!(check_no_clippy.primary, "clippy unavailable");
+        let meta_no = check_no_clippy.meta.as_deref().unwrap_or("");
+        assert!(
+            meta_no.contains("clippy=0") && meta_no.contains("auto_install=false"),
+            "meta: {meta_no}"
+        );
+
+        let check_diff_commit = evaluate_cluster_clippy_readiness(
+            &status_ready,
+            Some("x86_64-unknown-linux-gnu"),
+            Some("other-commit"),
+        );
+        assert_eq!(check_diff_commit.status, CheckStatus::Warn);
+        assert!(
+            check_diff_commit
+                .meta
+                .as_deref()
+                .unwrap_or("")
+                .contains("clippy=0")
+        );
+
+        let check_diff_target = evaluate_cluster_clippy_readiness(
+            &status_ready,
+            Some("aarch64-unknown-linux-gnu"),
+            Some("commit-ok"),
+        );
+        assert_eq!(check_diff_target.status, CheckStatus::Warn);
+        assert!(
+            check_diff_target
+                .meta
+                .as_deref()
+                .unwrap_or("")
+                .contains("clippy=0")
+        );
+
+        let check_unknown_commit = evaluate_cluster_clippy_readiness(
+            &status_ready,
+            Some("x86_64-unknown-linux-gnu"),
+            Some("unknown"),
+        );
+        assert_eq!(check_unknown_commit.status, CheckStatus::Pass);
+        assert!(
+            check_unknown_commit
+                .meta
+                .as_deref()
+                .unwrap_or("")
+                .contains("clippy=1, rustdoc=1")
+        );
+    }
+}

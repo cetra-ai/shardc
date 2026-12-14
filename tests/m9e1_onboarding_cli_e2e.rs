@@ -887,7 +887,18 @@ async fn m9e1_e2e_doctor_json_reports_all_checks_healthy_and_diagnoses_failures(
         .await;
     assert_output_ok(&login_out, "login before doctor");
 
-    // 1. All 8 checks healthy -> exit 0, ok == true (first 7 pass, cluster_clippy pass/warn).
+    // 1. Healthy v2 doctor report -> exit 0, ok == true, schema_version == 2.
+    let find_check = |json: &serde_json::Value, id: &str| -> serde_json::Value {
+        json["sections"]
+            .as_array()
+            .expect("sections array")
+            .iter()
+            .flat_map(|s| s["checks"].as_array().into_iter().flatten())
+            .find(|c| c["id"] == id)
+            .unwrap_or_else(|| panic!("missing check {id} in {json}"))
+            .clone()
+    };
+
     let doc_ok_out = env
         .command(work_dir.path(), &["doctor", "--json"])
         .output()
@@ -896,37 +907,28 @@ async fn m9e1_e2e_doctor_json_reports_all_checks_healthy_and_diagnoses_failures(
     assert_output_ok(&doc_ok_out, "shardc doctor --json (healthy)");
     let doc_ok_json: serde_json::Value =
         serde_json::from_slice(&doc_ok_out.stdout).expect("parse healthy doctor json");
+    assert_eq!(doc_ok_json["schema_version"], 2);
     assert_eq!(doc_ok_json["ok"], true);
-    let checks = doc_ok_json["checks"].as_array().expect("checks array");
-    let expected_names = [
-        "config",
-        "token_file",
-        "local_toolchain",
-        "coordinator_auth",
-        "cluster_workers",
-        "cas_access",
-        "local_daemon",
-        "cluster_clippy",
-    ];
-    assert_eq!(checks.len(), expected_names.len());
-    for (idx, name) in expected_names.iter().enumerate() {
-        assert_eq!(checks[idx]["name"], *name);
-        if *name == "cluster_clippy" {
-            assert!(
-                matches!(checks[idx]["status"].as_str(), Some("pass" | "warn")),
-                "expected cluster_clippy to be pass or warn, got {:?}",
-                checks[idx]
-            );
-        } else {
-            assert_eq!(
-                checks[idx]["status"], "pass",
-                "expected {name} to pass, got {:?}",
-                checks[idx]
-            );
-        }
+    for id in [
+        "setup.config",
+        "setup.token",
+        "setup.toolchain",
+        "cluster.endpoint",
+        "cluster.account",
+        "cluster.fleet",
+        "cluster.cache",
+        "daemon.process",
+    ] {
+        let chk = find_check(&doc_ok_json, id);
+        assert_eq!(chk["status"], "pass", "expected {id} to pass, got {chk:?}");
     }
+    let clippy_chk = find_check(&doc_ok_json, "cluster.clippy");
+    assert!(
+        matches!(clippy_chk["status"].as_str(), Some("pass" | "warn")),
+        "expected cluster.clippy to be pass or warn, got {clippy_chk:?}"
+    );
 
-    // 2. Revoke the tenant token -> exit 1, ok == false, coordinator_auth == "fail".
+    // 2. Revoke the tenant token -> exit 1, ok == false, cluster.account == "fail".
     let mut admin_client = TestCoordinator::admin_client(admin_ch);
     admin_client
         .revoke_token(RevokeTokenRequest {
@@ -949,16 +951,12 @@ async fn m9e1_e2e_doctor_json_reports_all_checks_healthy_and_diagnoses_failures(
     );
     let doc_revoked_json: serde_json::Value =
         serde_json::from_slice(&doc_revoked_out.stdout).expect("parse revoked doctor json");
+    assert_eq!(doc_revoked_json["schema_version"], 2);
     assert_eq!(doc_revoked_json["ok"], false);
-    let revoked_auth = doc_revoked_json["checks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|c| c["name"] == "coordinator_auth")
-        .expect("coordinator_auth check present");
+    let revoked_auth = find_check(&doc_revoked_json, "cluster.account");
     assert_eq!(revoked_auth["status"], "fail");
 
-    // 3. Corrupt config.toml -> exit 1, ok == false, config == "fail", local_toolchain == "pass".
+    // 3. Corrupt config.toml -> exit 1, ok == false, setup.config == "fail", setup.toolchain == "pass".
     write_file(&env.config_path(), "this is = [broken toml\n");
 
     let doc_bad_cfg_out = env
@@ -975,17 +973,11 @@ async fn m9e1_e2e_doctor_json_reports_all_checks_healthy_and_diagnoses_failures(
     );
     let doc_bad_cfg_json: serde_json::Value =
         serde_json::from_slice(&doc_bad_cfg_out.stdout).expect("parse corrupt-config doctor json");
+    assert_eq!(doc_bad_cfg_json["schema_version"], 2);
     assert_eq!(doc_bad_cfg_json["ok"], false);
-    let bad_cfg_checks = doc_bad_cfg_json["checks"].as_array().unwrap();
-    let cfg_check = bad_cfg_checks
-        .iter()
-        .find(|c| c["name"] == "config")
-        .expect("config check present");
+    let cfg_check = find_check(&doc_bad_cfg_json, "setup.config");
     assert_eq!(cfg_check["status"], "fail");
-    let tc_check = bad_cfg_checks
-        .iter()
-        .find(|c| c["name"] == "local_toolchain")
-        .expect("local_toolchain check present");
+    let tc_check = find_check(&doc_bad_cfg_json, "setup.toolchain");
     assert_eq!(tc_check["status"], "pass");
 
     worker.shutdown().await;

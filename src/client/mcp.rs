@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::client::doctor::{DoctorOptions, collect_doctor_report_with_agent_env};
+use crate::client::doctor::{DoctorOptions, collect_doctor_report};
 use crate::client::wrap::collect_status_report;
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -421,7 +421,7 @@ fn tools_list_payload() -> Value {
             },
             {
                 "name": "shardc_doctor",
-                "description": "Run shardc end-to-end diagnostic checks (config, token, local toolchain, coordinator auth, cluster workers, CAS access, local daemon, clippy readiness) plus MCP agent checks for cargo_shim and rustc_wrapper.",
+                "description": "Run shardc v2 end-to-end diagnostic checks (cluster, daemon, and setup sections including cargo_shim, rustc_wrapper, config, token, toolchain, and prioritized remediations).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {},
@@ -516,7 +516,7 @@ async fn handle_tools_call(
         "shardc_doctor" => {
             let _: EmptyToolArgs = serde_json::from_value(args_val)
                 .map_err(|e| (-32602, format!("invalid shardc_doctor arguments: {e}")))?;
-            let report = collect_doctor_report_with_agent_env(
+            let report = collect_doctor_report(
                 ctx.config_path.as_deref(),
                 &DoctorOptions {
                     coordinator_override: None,
