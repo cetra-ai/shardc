@@ -2539,65 +2539,48 @@ pub async fn collect_doctor_report(
     collect_doctor_report_with_env(cli_config_path, opts, &|k| std::env::var(k).ok()).await
 }
 
-fn format_plain_report(report: &DoctorReportV2) -> String {
-    let mut out = String::new();
-    let status_label = match report.status {
-        DoctorOverallStatus::Ready => "READY",
-        DoctorOverallStatus::Degraded => "DEGRADED",
-        DoctorOverallStatus::Error => "ERROR",
-    };
-    out.push_str(&format!(
-        "shardc doctor v{} ({status_label}, {}ms)\n",
-        report.cli_version, report.elapsed_ms
-    ));
-    for section in &report.sections {
-        out.push_str(&format!("\n== {} ==\n", section.title));
-        for check in &section.checks {
-            let tag = match check.status {
-                CheckStatus::Pass => "PASS",
-                CheckStatus::Warn => "WARN",
-                CheckStatus::Fail => "FAIL",
-                CheckStatus::Skip => "SKIP",
-            };
-            if let Some(ref meta) = check.meta {
-                out.push_str(&format!(
-                    "  [{tag}] {}: {} ({meta})\n",
-                    check.id, check.primary
-                ));
-            } else {
-                out.push_str(&format!("  [{tag}] {}: {}\n", check.id, check.primary));
-            }
-        }
-    }
-    if !report.remediations.is_empty() {
-        out.push_str("\nNext steps:\n");
-        for (idx, rem) in report.remediations.iter().enumerate() {
-            out.push_str(&format!(
-                "  {}. {}  # {}\n",
-                idx + 1,
-                rem.command,
-                rem.description
-            ));
-        }
-    }
-    out
-}
-
 /// Runs diagnostic checks and returns exit code `0` (zero `Fail`) or `1` (any `Fail`).
 pub async fn run_doctor(
     cli_config_path: Option<&Path>,
     opts: DoctorOptions,
 ) -> anyhow::Result<i32> {
-    let report = collect_doctor_report(cli_config_path, &opts).await;
-    let ok = report.ok;
+    let mut report = collect_doctor_report(cli_config_path, &opts).await;
+
+    if opts.fix && report.remediations.iter().any(|r| r.auto_fixable) {
+        let env_fn = |k: &str| std::env::var(k).ok();
+        let loaded_cfg = evaluate_setup_config(cli_config_path, &opts, &env_fn).loaded_cfg;
+        let ctx = fix::FixContext {
+            config: loaded_cfg.as_ref(),
+            dedicated_config_dir: Config::resolved_config_dir_with_env(&env_fn),
+            xdg_runtime_dir: std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+            shim_dir: Config::default_shim_dir(),
+            self_exe: std::env::current_exe()
+                .ok()
+                .map(|p| std::fs::canonicalize(&p).unwrap_or(p)),
+        };
+        let fixes = fix::apply_safe_fixes(&report, &ctx).await;
+        report = collect_doctor_report(cli_config_path, &opts).await;
+        report.fixes_applied = fixes;
+    }
 
     if opts.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        print!("{}", format_plain_report(&report));
+        let color = render::resolve_color_enabled(opts.color);
+        print!(
+            "{}",
+            render::render_doctor_report(
+                &report,
+                render::RenderOptions {
+                    color,
+                    verbose: opts.verbose,
+                    width: 78,
+                },
+            )
+        );
     }
 
-    Ok(if ok { 0 } else { 1 })
+    Ok(if report.ok { 0 } else { 1 })
 }
 
 #[cfg(test)]
@@ -2612,12 +2595,8 @@ mod tests {
         let xdg_str = xdg_dir.to_string_lossy().to_string();
 
         let opts = DoctorOptions {
-            coordinator_override: None,
-            tls_ca_cert_override: None,
-            auth_token_file_override: None,
             json: true,
-            dir: None,
-            dir_is_explicit: false,
+            ..Default::default()
         };
 
         let env_ci = move |k: &str| match k {

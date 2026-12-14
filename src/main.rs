@@ -1,10 +1,13 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use shardc::cli::{Cli, Command, DaemonCommand, Invocation, PrewarmCommand, parse_invocation};
+use shardc::cli::{
+    Cli, ColorChoice, Command, DaemonCommand, Invocation, PrewarmCommand, parse_invocation,
+};
 use shardc::client::cargo_cmd::run_cargo;
 use shardc::client::daemon::run_daemon;
 use shardc::client::daemon_cli::{run_daemon_restart, run_daemon_status, run_daemon_stop};
+use shardc::client::doctor::render::ColorMode;
 use shardc::client::doctor::{DoctorOptions, run_doctor};
 use shardc::client::hydrate::{run_hydrate, run_rustdoc_wrapper};
 use shardc::client::onboard::{
@@ -16,8 +19,7 @@ use shardc::coordinator::run_coordinator;
 use shardc::worker::run_worker;
 use tracing_subscriber::EnvFilter;
 
-fn init_tracing(is_wrapper: bool) {
-    let default_level = if is_wrapper { "warn" } else { "info" };
+fn init_tracing(default_level: &str) {
     let filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level));
     let _ = tracing_subscriber::fmt()
@@ -113,7 +115,20 @@ fn run() -> anyhow::Result<i32> {
                 ..
             })
     );
-    init_tracing(is_wrapper);
+    let default_log_level = if matches!(
+        invocation,
+        Invocation::Command(Cli {
+            command: Command::Doctor { .. },
+            ..
+        })
+    ) {
+        "error"
+    } else if is_wrapper {
+        "warn"
+    } else {
+        "info"
+    };
+    init_tracing(default_log_level);
 
     if let Invocation::Command(Cli {
         command:
@@ -267,8 +282,16 @@ fn run() -> anyhow::Result<i32> {
                         auth_token_file,
                         dir,
                         json,
+                        fix,
+                        verbose,
+                        color,
                     } => {
                         let dir_is_explicit = dir.is_some();
+                        let color = match color {
+                            ColorChoice::Auto => ColorMode::Auto,
+                            ColorChoice::Always => ColorMode::Always,
+                            ColorChoice::Never => ColorMode::Never,
+                        };
                         rt.block_on(run_doctor(
                             cli.config.as_deref(),
                             DoctorOptions {
@@ -278,6 +301,9 @@ fn run() -> anyhow::Result<i32> {
                                 json,
                                 dir,
                                 dir_is_explicit,
+                                fix,
+                                verbose,
+                                color,
                             },
                         ))
                     }

@@ -547,6 +547,9 @@ async fn handle_tools_call(
                     json: true,
                     dir,
                     dir_is_explicit,
+                    fix: false,
+                    verbose: false,
+                    color: crate::client::doctor::render::ColorMode::Never,
                 },
             )
             .await;
