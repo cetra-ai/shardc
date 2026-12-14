@@ -579,7 +579,7 @@ pub enum AssignDecision {
     Assigned(AssignedJob),
     Busy,
     NoEligibleWorker {
-        auto_install_targets: Vec<mpsc::Sender<Result<CoordinatorToWorker, Status>>>,
+        auto_install_targets: Vec<(String, mpsc::Sender<Result<CoordinatorToWorker, Status>>)>,
     },
 }
 
@@ -2620,13 +2620,36 @@ impl CoordinatorState {
         })
     }
 
+    /// Removes an in-flight auto-install reservation when sending `InstallToolchain` to the
+    /// worker's outbound channel failed (e.g. channel full/closed), preventing phantom waits
+    /// while keeping `auto_install_history` cooldown intact to avoid a hot retry spin loop.
+    pub fn rollback_failed_auto_install_send(
+        &self,
+        worker_id: &str,
+        commit_hash: &str,
+        target_triple: &str,
+        require_cranelift: bool,
+        require_clippy: bool,
+    ) {
+        let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        let key = (
+            worker_id.to_string(),
+            commit_hash.to_string(),
+            target_triple.to_string(),
+            require_cranelift,
+            require_clippy,
+        );
+        inner.in_flight_auto_installs.remove(&key);
+        inner.auto_install_notify.notify_waiters();
+    }
+
     /// Collects eligible auto-install workers that are missing the requested toolchain while
     /// another matching worker is currently busy (e.g., burst workers joining mid-build).
     pub fn collect_auto_install_targets_for_busy_request(
         &self,
         req: &ExecuteRequest,
         access: &DispatchAccess,
-    ) -> Vec<mpsc::Sender<Result<CoordinatorToWorker, Status>>> {
+    ) -> Vec<(String, mpsc::Sender<Result<CoordinatorToWorker, Status>>)> {
         if !access.allow_auto_install
             || req.rustc_commit_hash == "unknown"
             || req.rustc_commit_hash.is_empty()
@@ -2717,7 +2740,7 @@ impl CoordinatorState {
         let mut auto_install_targets = Vec::with_capacity(candidate_workers.len());
         for (worker_id, tx) in candidate_workers {
             let key = (
-                worker_id,
+                worker_id.clone(),
                 req.rustc_commit_hash.clone(),
                 req.target_triple.clone(),
                 require_cranelift,
@@ -2726,7 +2749,7 @@ impl CoordinatorState {
             if let Entry::Vacant(e) = auto_install_history.entry(key.clone()) {
                 e.insert(now);
                 in_flight_auto_installs.insert(key, now);
-                auto_install_targets.push(tx);
+                auto_install_targets.push((worker_id, tx));
             }
         }
         auto_install_targets
@@ -3058,7 +3081,7 @@ impl CoordinatorState {
                     if quota_allowed {
                         for (worker_id, tx) in candidate_workers {
                             let key = (
-                                worker_id,
+                                worker_id.clone(),
                                 req.rustc_commit_hash.clone(),
                                 req.target_triple.clone(),
                                 require_cranelift,
@@ -3067,7 +3090,7 @@ impl CoordinatorState {
                             if let Entry::Vacant(e) = auto_install_history.entry(key.clone()) {
                                 e.insert(now);
                                 in_flight_auto_installs.insert(key, now);
-                                auto_install_targets.push(tx);
+                                auto_install_targets.push((worker_id, tx));
                             }
                         }
                     }
@@ -4873,14 +4896,19 @@ impl CoordinatorState {
             };
         };
         worker.draining = true;
-        DrainWorkerOutcome {
+        let outcome = DrainWorkerOutcome {
             found: true,
             draining: true,
             active_jobs: u32::try_from(worker.active_jobs.len()).unwrap_or(u32::MAX),
             active_bitcode_tasks: u32::try_from(worker.active_bitcode_tasks.len())
                 .unwrap_or(u32::MAX),
             worker_tx: Some(worker.tx.clone()),
-        }
+        };
+        inner
+            .in_flight_auto_installs
+            .retain(|(wid, _, _, _, _), _| wid != worker_id);
+        inner.auto_install_notify.notify_waiters();
+        outcome
     }
 
     pub fn mark_worker_draining(&self, worker_id: &str, session_id: u64) -> bool {
@@ -15924,11 +15952,34 @@ mod tests {
 
         let busy_targets = state.collect_auto_install_targets_for_busy_request(&req, &access);
         assert_eq!(busy_targets.len(), 1);
+        assert_eq!(busy_targets[0].0, "w-burst-2");
+        assert!(state.has_matching_in_flight_auto_install(&req, &access));
         // Dedup: calling again returns empty (neither w-base nor w-burst-1 nor w-burst-2).
         assert!(
             state
                 .collect_auto_install_targets_for_busy_request(&req, &access)
                 .is_empty()
         );
+
+        // Rollback failed send clears in_flight_auto_installs (preventing phantom waits) while
+        // keeping auto_install_history cooldown intact so a saturated/closed worker doesn't spin.
+        state.rollback_failed_auto_install_send(
+            "w-burst-2",
+            &req.rustc_commit_hash,
+            &req.target_triple,
+            false,
+            false,
+        );
+        assert!(
+            state
+                .collect_auto_install_targets_for_busy_request(&req, &access)
+                .is_empty()
+        );
+        // w-burst-1 is still in-flight until drained.
+        assert!(state.has_matching_in_flight_auto_install(&req, &access));
+
+        // Admin/autoscaler drain_worker clears in_flight_auto_installs for drained workers.
+        assert!(state.drain_worker("w-burst-1").draining);
+        assert!(!state.has_matching_in_flight_auto_install(&req, &access));
     }
 }

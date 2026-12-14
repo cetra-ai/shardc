@@ -7055,6 +7055,9 @@ async fn run_execute_task(
                         let busy_install_targets =
                             state.collect_auto_install_targets_for_busy_request(&req, &access);
                         if !busy_install_targets.is_empty() {
+                            let require_cranelift =
+                                crate::action_key::request_requires_cranelift(&req);
+                            let require_clippy = crate::action_key::request_requires_clippy(&req);
                             let install_msg = CoordinatorToWorker {
                                 msg: Some(coordinator_to_worker::Msg::InstallToolchain(
                                     InstallToolchain {
@@ -7068,11 +7071,8 @@ async fn run_execute_task(
                                             crate::action_key::request_requires_host_abi(&req)
                                                 || req.link_mode
                                                     == LinkMode::WorkerNativeLibc as i32,
-                                        require_cranelift:
-                                            crate::action_key::request_requires_cranelift(&req),
-                                        require_clippy: crate::action_key::request_requires_clippy(
-                                            &req,
-                                        ),
+                                        require_cranelift,
+                                        require_clippy,
                                     },
                                 )),
                             };
@@ -7083,8 +7083,16 @@ async fn run_execute_task(
                                 workers = busy_install_targets.len(),
                                 "proactively propagating toolchain auto-install to busy-pool worker(s)"
                             );
-                            for target in busy_install_targets {
-                                let _ = target.try_send(Ok(install_msg.clone()));
+                            for (target_worker_id, target) in busy_install_targets {
+                                if target.try_send(Ok(install_msg.clone())).is_err() {
+                                    state.rollback_failed_auto_install_send(
+                                        &target_worker_id,
+                                        &req.rustc_commit_hash,
+                                        &req.target_triple,
+                                        require_cranelift,
+                                        require_clippy,
+                                    );
+                                }
                             }
                         }
                     }
@@ -7199,6 +7207,8 @@ async fn run_execute_task(
                     }
                     let mut triggered_install = false;
                     if attempt == 0 && !auto_install_targets.is_empty() {
+                        let require_cranelift = crate::action_key::request_requires_cranelift(&req);
+                        let require_clippy = crate::action_key::request_requires_clippy(&req);
                         let install_msg = CoordinatorToWorker {
                             msg: Some(coordinator_to_worker::Msg::InstallToolchain(
                                 InstallToolchain {
@@ -7211,10 +7221,8 @@ async fn run_execute_task(
                                     requires_host_abi: crate::action_key::request_requires_host_abi(
                                         &req,
                                     ) || req.link_mode == LinkMode::WorkerNativeLibc as i32,
-                                    require_cranelift: crate::action_key::request_requires_cranelift(
-                                        &req,
-                                    ),
-                                    require_clippy: crate::action_key::request_requires_clippy(&req),
+                                    require_cranelift,
+                                    require_clippy,
                                 },
                             )),
                         };
@@ -7225,9 +7233,17 @@ async fn run_execute_task(
                             workers = auto_install_targets.len(),
                             "requesting background toolchain auto-install on worker(s)"
                         );
-                        for target in auto_install_targets {
+                        for (target_worker_id, target) in auto_install_targets {
                             if target.try_send(Ok(install_msg.clone())).is_ok() {
                                 triggered_install = true;
+                            } else {
+                                state.rollback_failed_auto_install_send(
+                                    &target_worker_id,
+                                    &req.rustc_commit_hash,
+                                    &req.target_triple,
+                                    require_cranelift,
+                                    require_clippy,
+                                );
                             }
                         }
                     }
@@ -8033,16 +8049,31 @@ impl WorkerService for WorkerServiceImpl {
             .state
             .collect_auto_install_for_new_worker(&worker_id, session_id);
         for install in proactive_installs {
+            let commit_hash = install.commit_hash.clone();
+            let target_triple = install.target_triple.clone();
+            let require_cranelift = install.require_cranelift;
+            let require_clippy = install.require_clippy;
             tracing::info!(
                 worker_id = %worker_id,
                 rustc_release = %install.rustc_release,
-                commit_hash = %install.commit_hash,
-                target = %install.target_triple,
+                commit_hash = %commit_hash,
+                target = %target_triple,
                 "proactively propagating toolchain auto-install to newly registered worker"
             );
-            let _ = tx.try_send(Ok(CoordinatorToWorker {
-                msg: Some(coordinator_to_worker::Msg::InstallToolchain(install)),
-            }));
+            if tx
+                .try_send(Ok(CoordinatorToWorker {
+                    msg: Some(coordinator_to_worker::Msg::InstallToolchain(install)),
+                }))
+                .is_err()
+            {
+                self.state.rollback_failed_auto_install_send(
+                    &worker_id,
+                    &commit_hash,
+                    &target_triple,
+                    require_cranelift,
+                    require_clippy,
+                );
+            }
         }
 
         let state = Arc::clone(&self.state);

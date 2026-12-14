@@ -2094,10 +2094,19 @@ pub(crate) async fn try_remote_execute(
                             "coordinator is installing toolchain on cluster; waiting"
                         );
                         if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
-                            eprintln!(
-                                "shardc: installing rustc {} on cluster...",
-                                inst.rustc_release
-                            );
+                            if !inst.target_triple.is_empty()
+                                && inst.target_triple != req.host_triple
+                            {
+                                eprintln!(
+                                    "shardc: installing rustc {} ({}) on cluster...",
+                                    inst.rustc_release, inst.target_triple
+                                );
+                            } else {
+                                eprintln!(
+                                    "shardc: installing rustc {} on cluster...",
+                                    inst.rustc_release
+                                );
+                            }
                         }
                     }
                     Some(execute_event::Event::AcceptedJobId(_)) => {}

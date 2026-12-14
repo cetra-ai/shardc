@@ -379,7 +379,7 @@ pub fn probe_rustc_binary_in_dir(
     dir: Option<&Path>,
 ) -> anyhow::Result<Option<DiscoveredToolchain>> {
     let mut vv_cmd = Command::new(rustc_bin);
-    vv_cmd.arg("-vV");
+    vv_cmd.env("RUSTUP_AUTO_INSTALL", "0").arg("-vV");
     if let Some(d) = dir {
         vv_cmd.current_dir(d);
     }
@@ -397,7 +397,9 @@ pub fn probe_rustc_binary_in_dir(
     };
 
     let mut sysroot_cmd = Command::new(rustc_bin);
-    sysroot_cmd.args(["--print", "sysroot"]);
+    sysroot_cmd
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .args(["--print", "sysroot"]);
     if let Some(d) = dir {
         sysroot_cmd.current_dir(d);
     }
@@ -1022,12 +1024,18 @@ fn install_toolchain_blocking_with_bin(
         if is_floating_channel_spec(&spec) {
             continue;
         }
-        let already_exists = rustup_command(rustup_bin)
+        let which_out = rustup_command(rustup_bin)
             .args(["which", "--toolchain", &spec, "rustc"])
             .output()
-            .is_ok_and(|out| out.status.success());
-        if already_exists {
-            if let Some(mut tc) = probe_rustup_toolchain_matching(rustup_bin, &spec, req)?
+            .with_context(|| format!("failed to execute rustup which --toolchain {spec} rustc"))?;
+        if which_out.status.success() {
+            let bin_path_str = String::from_utf8_lossy(&which_out.stdout)
+                .trim()
+                .to_string();
+            if !bin_path_str.is_empty()
+                && let Ok(Some(mut tc)) = probe_rustc_binary(Path::new(&bin_path_str))
+                && tc.info.commit_hash == req.commit_hash
+                && (!req.requires_host_abi || tc.info.host_triple == req.host_triple)
                 && ensure_target_and_cranelift(rustup_bin, &mut tc, &spec, req)?
             {
                 let installed = list_installed_rustup_toolchain_names_with_bin(rustup_bin);
@@ -2577,8 +2585,6 @@ nightly-2026-11-03-x86_64-unknown-linux-gnu
     #[cfg(unix)]
     #[test]
     fn install_toolchain_blocking_disables_rustup_auto_install_on_which_probe() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path();
         let toolchains_dir = root.join("toolchains");
@@ -2667,8 +2673,7 @@ esac
             commit = commit,
         );
         std::fs::create_dir_all(&toolchains_dir).unwrap();
-        std::fs::write(&fake_rustup, script).unwrap();
-        std::fs::set_permissions(&fake_rustup, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_exec_script_via_child(&fake_rustup, &script);
 
         let req = crate::proto::InstallToolchain {
             rustc_release: "1.101.0-nightly".to_string(),
@@ -2707,10 +2712,38 @@ esac
     }
 
     #[cfg(unix)]
+    fn write_exec_script_via_child(path: &Path, content: &str) {
+        use std::io::Write as _;
+        use std::process::Stdio;
+        // Write via a short-lived child process so the test runner never holds a write FD
+        // on the script that a concurrent test thread's fork() could inherit (ETXTBSY).
+        let mut child = Command::new("sh")
+            .args([
+                "-c",
+                r#"cat > "$1" && chmod 0755 "$1""#,
+                "_",
+                path.to_str().unwrap(),
+            ])
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("spawn sh to write test script");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(content.as_bytes())
+            .expect("write test script");
+        let status = child.wait().expect("wait sh");
+        assert!(
+            status.success(),
+            "failed to write test script {}",
+            path.display()
+        );
+    }
+
+    #[cfg(unix)]
     #[test]
     fn install_toolchain_blocking_reuses_existing_matching_and_skips_mismatched_without_clobber() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path();
         let toolchains_dir = root.join("toolchains");
@@ -2739,8 +2772,7 @@ case "$*" in
 esac
 "#
             );
-            std::fs::write(&rustc, content).unwrap();
-            std::fs::set_permissions(&rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
+            write_exec_script_via_child(&rustc, &content);
         };
 
         let matching_commit = "1c3a6506966e21845b31de0b075d2527660db132";
@@ -2789,8 +2821,7 @@ esac
             root = root.display(),
             log = log_file.display(),
         );
-        std::fs::write(&fake_rustup, script).unwrap();
-        std::fs::set_permissions(&fake_rustup, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_exec_script_via_child(&fake_rustup, &script);
 
         let req = crate::proto::InstallToolchain {
             rustc_release: "1.101.0-nightly".to_string(),

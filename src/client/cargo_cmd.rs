@@ -922,17 +922,6 @@ pub fn format_auto_install_notice(
     }
 }
 
-fn is_clippy_cargo_subcommand(args: &[String]) -> bool {
-    let rest = if extract_cargo_plus_toolchain(args).is_some() {
-        &args[1..]
-    } else {
-        args
-    };
-    rest.iter()
-        .find(|a| !a.starts_with('-'))
-        .is_some_and(|sub| sub == "clippy")
-}
-
 /// Returns `true` when none of the five Cargo/`cc-rs` compiler env var spellings for
 /// the given family (`CC` or `CXX`) and `host_triple` is already set to a non-empty,
 /// non-competing compiler value.
@@ -1492,17 +1481,29 @@ pub async fn run_cargo(
     let should_amplify_jobs =
         !cargo_args_specify_jobs(cargo_args) && std::env::var_os("CARGO_BUILD_JOBS").is_none();
 
+    let is_non_project = is_non_project_cargo_invocation(cargo_args);
     let effective_no_cache = cli_no_cache || config.client.no_cache;
     let cc_wrapper_eligible = ((config.client.cache_c_compiles && !effective_no_cache)
         || config.client.remote_c_compiles)
         && !config.client.disable
         && !config.client.coordinator_url.trim().is_empty()
-        && !is_non_project_cargo_invocation(cargo_args);
+        && !is_non_project;
 
-    let daemon = DaemonClient::connect_or_spawn(config).await.ok();
+    let daemon = if !is_non_project && !config.client.coordinator_url.trim().is_empty() {
+        DaemonClient::connect_or_spawn(config).await.ok()
+    } else {
+        None
+    };
     let mut host_triple = if let Some(ref dc) = daemon {
+        let mut probe_env = client_env.clone();
+        if let Some(plus_tc) = extract_cargo_plus_toolchain(cargo_args) {
+            let tc_name = plus_tc.trim_start_matches('+');
+            if !tc_name.is_empty() {
+                probe_env.insert("RUSTUP_TOOLCHAIN".to_string(), tc_name.to_string());
+            }
+        }
         let (probe_res, status_res) = tokio::join!(
-            dc.probe_driver(Path::new(&rustc_bin), cwd, &client_env),
+            dc.probe_driver(Path::new(&rustc_bin), cwd, &probe_env),
             dc.get_cluster_status(&config.client.coordinator_url, None, CLUSTER_STATUS_TIMEOUT),
         );
         let probed_tc = match probe_res {
@@ -1515,14 +1516,18 @@ pub async fn run_cargo(
             && let Some(effective_target) =
                 resolve_effective_target(cargo_args, &client_env, Some(tc.host_triple.as_str()))
         {
-            if let Some(notice) = format_auto_install_notice(
-                &status,
-                &tc.release,
-                &tc.commit_hash,
-                &tc.host_triple,
-                &effective_target,
-                is_clippy_cargo_subcommand(cargo_args),
-            ) {
+            if std::io::IsTerminal::is_terminal(&std::io::stderr())
+                && let Some(notice) = format_auto_install_notice(
+                    &status,
+                    &tc.release,
+                    &tc.commit_hash,
+                    &tc.host_triple,
+                    &effective_target,
+                    parsed.subcommand == Some("clippy")
+                        && config.client.remote_clippy
+                        && !is_fix_mode,
+                )
+            {
                 eprintln!("{notice}");
             }
             if should_amplify_jobs {
