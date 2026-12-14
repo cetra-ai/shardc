@@ -20,12 +20,12 @@
 
 ## Why Rust engineers switch to `shardc`
 
-- **Dramatically faster cold & CI builds:** Offload compilation from your laptop and 4-core CI runners onto a shared pool of Linux servers, turning long cold and release builds into fast feedback loops.
-- **Multi-server crate & LLVM CGU sharding:** Independent crates fan out across all workers in parallel, and when a single giant binary or workspace crate bottlenecks your build, `shardc` splits its LLVM codegen units across multiple servers and links remotely.
-- **Thin local `./target` (~90 MB):** Intermediate `.rlib`, `.rmeta`, and `.o` artifacts stay in remote BLAKE3 cache while only 108-byte valid stubs and your final binaries hit disk. Run 5+ parallel Claude Code, Codex, or Cursor worktrees without burning 200+ GB of SSD.
-- **100% identical official `rustc` binaries:** Workers run the exact official `rustc` + LLVM pinned in your `rust-toolchain.toml` across Linux (`x86_64`, `aarch64`) and macOS Apple Silicon (`aarch64-apple-darwin`), including proc-macros and C/C++ `-sys` crates, with zero `Cargo.toml` changes.
-- **Silent fans, idle CPU, all-day battery:** Your laptop stays near idle while remote servers take the heat. Run 5+ parallel coding agents unplugged on MacBook or Linux without screaming fans or thermal throttling.
-- **Zero-risk acceleration:** Offline, network hiccup, or exotic local flag? `shardc` transparently falls back to local `rustc`. Worst case is always your normal local compile speed, never a failed build or broken CI.
+- **Dramatically faster cold & CI builds:** Offload builds from your laptop and 4-core CI runners onto a shared pool of Linux servers.
+- **Multi-server crate & LLVM CGU sharding:** Independent crates fan out across workers in parallel, and giant crates split their LLVM codegen units across multiple servers and link remotely.
+- **Thin local `./target` (~90 MB):** Intermediate artifacts stay in remote cache so only your final binaries hit disk. Run 5+ parallel agent worktrees without burning 200+ GB of SSD.
+- **100% identical to local builds:** Workers run the exact official `rustc` + LLVM for Linux and macOS Silicon, producing the exact same binary as compiling locally with zero `Cargo.toml` changes.
+- **Silent fans, idle CPU, all-day battery:** Remote servers take the heat so your laptop stays cool, quiet, and unplugged for hours, even with 5+ coding agents running.
+- **Zero-risk acceleration:** Offline or hitting an edge case? `shardc` transparently falls back to local `rustc`. Worst case is your normal local build, never a failed compile.
 
 ---
 
