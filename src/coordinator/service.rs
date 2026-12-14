@@ -21491,6 +21491,7 @@ mod tests {
                 link_mode: String::new(),
                 shadow_proc_macro_count: 0,
                 offload_category: String::new(),
+                dep_indices: Vec::new(),
             }],
             offload_category_counts: std::collections::HashMap::new(),
             fallback_reason_counts: std::collections::HashMap::new(),

@@ -627,6 +627,10 @@ pub struct CrateSpanWire {
     pub shadow_proc_macro_count: u32,
     #[serde(default)]
     pub offload_category: String,
+    #[serde(default)]
+    pub output_artifact_key: String,
+    #[serde(default)]
+    pub extern_artifact_keys: Vec<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -2312,10 +2316,37 @@ fn build_report_request_from_spans(
     let peak_cores = compute_peak_cores_for_spans(&spans, header.started_at_unix_ms, wall_ms);
 
     let retained = retain_bounded_spans(&spans);
+    let mut producer_by_key: HashMap<&str, u32> = HashMap::new();
+    for (idx, span) in retained.iter().enumerate() {
+        if !span.output_artifact_key.is_empty()
+            && let Ok(idx_u32) = u32::try_from(idx)
+        {
+            producer_by_key
+                .entry(span.output_artifact_key.as_str())
+                .or_insert(idx_u32);
+        }
+    }
+
     let mut remaining_stderr_bytes = MAX_BUILD_STDERR_BYTES;
     let mut proto_spans = Vec::with_capacity(retained.len());
 
-    for span in retained {
+    for (idx, span) in retained.iter().enumerate() {
+        let mut dep_indices = Vec::new();
+        if !span.extern_artifact_keys.is_empty() {
+            let self_idx = u32::try_from(idx).ok();
+            let mut seen_deps = HashSet::new();
+            for key in &span.extern_artifact_keys {
+                if let Some(&dep_idx) = producer_by_key.get(key.as_str())
+                    && Some(dep_idx) != self_idx
+                    && seen_deps.insert(dep_idx)
+                {
+                    dep_indices.push(dep_idx);
+                    if dep_indices.len() >= 256 {
+                        break;
+                    }
+                }
+            }
+        }
         let span_est_local_ms = crate::telemetry::compute_crate_estimated_local_ms(
             span.orig_compile_ms,
             span.orig_worker_speed_score,
@@ -2372,6 +2403,7 @@ fn build_report_request_from_spans(
                 &[],
                 crate::telemetry::MAX_REASON_STR_BYTES,
             ),
+            dep_indices,
         });
     }
 
@@ -28396,6 +28428,8 @@ esac
             link_mode: String::new(),
             shadow_proc_macro_count: 0,
             offload_category: String::new(),
+            output_artifact_key: String::new(),
+            extern_artifact_keys: Vec::new(),
         };
 
         // [0..100] and [100..200] back-to-back => peak 1 at t=100 (-1 before +1).
@@ -28705,6 +28739,8 @@ esac
                 link_mode: String::new(),
                 shadow_proc_macro_count: 0,
                 offload_category: "pure_rust".to_string(),
+                output_artifact_key: String::new(),
+                extern_artifact_keys: Vec::new(),
             });
         }
         // Add 6 local fallbacks (must be tallied in fallback_reason_counts, ignoring non-LocalFallback reasons)
@@ -28730,6 +28766,8 @@ esac
                 link_mode: String::new(),
                 shadow_proc_macro_count: 0,
                 offload_category: "local_fallback".to_string(),
+                output_artifact_key: String::new(),
+                extern_artifact_keys: Vec::new(),
             });
         }
         spans.push(CrateSpanWire {
@@ -28748,6 +28786,8 @@ esac
             link_mode: String::new(),
             shadow_proc_macro_count: 3,
             offload_category: "shadow_proc_macro".to_string(),
+            output_artifact_key: String::new(),
+            extern_artifact_keys: Vec::new(),
         });
         spans.push(CrateSpanWire {
             crate_name: "app_dsym".to_string(),
@@ -28765,6 +28805,8 @@ esac
             link_mode: "client_virtual_sysroot".to_string(),
             shadow_proc_macro_count: 2,
             offload_category: "remote_macho_link_dsym".to_string(),
+            output_artifact_key: String::new(),
+            extern_artifact_keys: Vec::new(),
         });
         spans.push(CrateSpanWire {
             crate_name: "c_obj".to_string(),
@@ -28782,6 +28824,8 @@ esac
             link_mode: String::new(),
             shadow_proc_macro_count: 0,
             offload_category: "remote_c_obj".to_string(),
+            output_artifact_key: String::new(),
+            extern_artifact_keys: Vec::new(),
         });
         spans.push(CrateSpanWire {
             crate_name: "broken".to_string(),
@@ -28799,6 +28843,8 @@ esac
             link_mode: String::new(),
             shadow_proc_macro_count: 0,
             offload_category: String::new(),
+            output_artifact_key: String::new(),
+            extern_artifact_keys: Vec::new(),
         });
 
         let req = build_report_request_from_spans(
@@ -28850,6 +28896,66 @@ esac
         assert_eq!(dsym_span.link_mode, "client_virtual_sysroot");
         assert_eq!(dsym_span.shadow_proc_macro_count, 2);
         assert_eq!(dsym_span.offload_category, "remote_macho_link_dsym");
+    }
+
+    #[test]
+    fn build_report_request_resolves_exact_dep_indices_across_duplicate_crate_names() {
+        use crate::proto::CrateKindProto;
+
+        let make_wire = |crate_name: &str,
+                         start_unix_ms: u64,
+                         output_artifact_key: &str,
+                         extern_artifact_keys: &[&str]| CrateSpanWire {
+            crate_name: crate_name.to_string(),
+            kind: CrateKindProto::CrateKindLib as i32,
+            outcome: CrateOutcomeProto::CrateOutcomeRemoteHit as i32,
+            start_unix_ms,
+            duration_ms: 25,
+            orig_compile_ms: 50,
+            orig_worker_speed_score: 2.0,
+            bwob_bytes_avoided: 0,
+            fallback_reason: String::new(),
+            stderr_snippet: String::new(),
+            local_cores: 8,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            link_mode: String::new(),
+            shadow_proc_macro_count: 0,
+            offload_category: "pure_rust".to_string(),
+            output_artifact_key: output_artifact_key.to_string(),
+            extern_artifact_keys: extern_artifact_keys.iter().map(|s| (*s).to_string()).collect(),
+        };
+
+        let spans = vec![
+            make_wire("syn", 1_000, "syn-1", &[]),
+            make_wire("syn", 1_010, "syn-2", &[]),
+            make_wire(
+                "app",
+                1_050,
+                "app-9",
+                &["syn-2", "app-9", "syn-2", "missing-extern"],
+            ),
+        ];
+
+        let req = build_report_request_from_spans(
+            BuildReportHeader {
+                repo: "repo".to_string(),
+                branch: "main".to_string(),
+                commit_sha: "abc".to_string(),
+                command: "cargo build".to_string(),
+                source: BuildSourceProto::BuildSourceLaptop as i32,
+                status: BuildStatusProto::BuildStatusPassed as i32,
+                started_at_unix_ms: 1_000,
+                wall_ms: 200,
+                local_cores: 8,
+            },
+            spans,
+            1.0,
+        );
+
+        assert_eq!(req.spans.len(), 3);
+        assert!(req.spans[0].dep_indices.is_empty());
+        assert!(req.spans[1].dep_indices.is_empty());
+        assert_eq!(req.spans[2].dep_indices, vec![1]);
     }
 
     #[test]

@@ -759,6 +759,7 @@ fn sample_report(repo: &str, status: BuildStatusProto) -> ReportBuildRequest {
                 link_mode: String::new(),
                 shadow_proc_macro_count: 0,
                 offload_category: String::new(),
+                dep_indices: Vec::new(),
             },
             CrateSpanProto {
                 crate_name: "app".to_string(),
@@ -774,6 +775,7 @@ fn sample_report(repo: &str, status: BuildStatusProto) -> ReportBuildRequest {
                 link_mode: String::new(),
                 shadow_proc_macro_count: 0,
                 offload_category: String::new(),
+                dep_indices: Vec::new(),
             },
         ],
         offload_category_counts: std::collections::HashMap::new(),

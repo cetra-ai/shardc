@@ -1177,6 +1177,7 @@ message CrateSpanProto {
   string link_mode = 11;
   uint32 shadow_proc_macro_count = 12;
   string offload_category = 13;
+  repeated uint32 dep_indices = 14;
 }
 
 message ReportBuildRequest {

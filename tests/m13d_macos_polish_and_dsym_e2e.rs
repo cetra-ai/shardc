@@ -1764,6 +1764,7 @@ async fn m13d_mac_offload_telemetry_report_and_get_build_e2e() {
             link_mode: "none".to_string(),
             shadow_proc_macro_count: 0,
             offload_category: "pure_rust".to_string(),
+            dep_indices: Vec::new(),
         },
         CrateSpanProto {
             crate_name: "dto_model".to_string(),
@@ -1779,6 +1780,7 @@ async fn m13d_mac_offload_telemetry_report_and_get_build_e2e() {
             link_mode: "none".to_string(),
             shadow_proc_macro_count: 2,
             offload_category: "shadow_proc_macro".to_string(),
+            dep_indices: Vec::new(),
         },
         CrateSpanProto {
             crate_name: "mac_cli".to_string(),
@@ -1794,6 +1796,7 @@ async fn m13d_mac_offload_telemetry_report_and_get_build_e2e() {
             link_mode: "client_virtual_sysroot".to_string(),
             shadow_proc_macro_count: 0,
             offload_category: "remote_macho_link_dsym".to_string(),
+            dep_indices: Vec::new(),
         },
         CrateSpanProto {
             crate_name: "zstd_sys_shim".to_string(),
@@ -1809,6 +1812,7 @@ async fn m13d_mac_offload_telemetry_report_and_get_build_e2e() {
             link_mode: String::new(),
             shadow_proc_macro_count: 0,
             offload_category: "remote_c_obj".to_string(),
+            dep_indices: Vec::new(),
         },
         CrateSpanProto {
             crate_name: "fallback_bin".to_string(),
@@ -1824,6 +1828,7 @@ async fn m13d_mac_offload_telemetry_report_and_get_build_e2e() {
             link_mode: "client_virtual_sysroot".to_string(),
             shadow_proc_macro_count: 0,
             offload_category: "local_fallback".to_string(),
+            dep_indices: Vec::new(),
         },
     ];
 

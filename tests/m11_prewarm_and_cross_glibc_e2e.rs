@@ -1207,6 +1207,7 @@ async fn m11_e2e_builds_512_span_priority_retention() {
             link_mode: String::new(),
             shadow_proc_macro_count: 0,
             offload_category: String::new(),
+            dep_indices: Vec::new(),
         });
     }
     // Span #618: CompileError
@@ -1224,6 +1225,7 @@ async fn m11_e2e_builds_512_span_priority_retention() {
         link_mode: String::new(),
         shadow_proc_macro_count: 0,
         offload_category: String::new(),
+        dep_indices: Vec::new(),
     });
     // Span #619: slow CrateKindBin (350_000ms)
     spans.push(CrateSpanProto {
@@ -1240,6 +1242,7 @@ async fn m11_e2e_builds_512_span_priority_retention() {
         link_mode: String::new(),
         shadow_proc_macro_count: 0,
         offload_category: String::new(),
+        dep_indices: Vec::new(),
     });
 
     let build_id = bt

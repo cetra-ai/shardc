@@ -1430,6 +1430,8 @@ async fn maybe_record_c_telemetry_span(
         link_mode: String::new(),
         shadow_proc_macro_count: 0,
         offload_category: offload_category.to_string(),
+        output_artifact_key: String::new(),
+        extern_artifact_keys: Vec::new(),
     };
 
     let source = if env.get("GITHUB_ACTIONS").map(String::as_str) == Some("true") {

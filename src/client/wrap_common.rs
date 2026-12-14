@@ -573,6 +573,8 @@ pub(crate) fn build_crate_span_wire(
         link_mode: link_mode.to_string(),
         shadow_proc_macro_count,
         offload_category: offload_category.to_string(),
+        output_artifact_key: trace.output_artifact_key().unwrap_or_default().to_string(),
+        extern_artifact_keys: trace.extern_artifact_keys().to_vec(),
     }
 }
 

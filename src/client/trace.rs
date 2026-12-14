@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -122,6 +123,102 @@ fn update_opt_level_from_codegen(val: &str, opt_level: &mut String) {
     {
         *opt_level = rhs.to_string();
     }
+}
+
+fn update_extra_filename_from_codegen(val: &str, extra_filename: &mut String) {
+    if let Some((key, rhs)) = val.split_once('=')
+        && key.replace('_', "-") == "extra-filename"
+    {
+        *extra_filename = rhs.to_string();
+    }
+}
+
+const MAX_ARTIFACT_DEP_KEYS: usize = 256;
+
+/// Normalizes an `--extern` artifact path to its Cargo stem (`{crate_name}{extra_filename}`).
+/// Strips directory prefix, extension (`.rlib`, `.rmeta`, `.so`, `.dylib`, `.dll`),
+/// and one leading `lib` for non-`.dll` extensions.
+pub fn normalize_extern_artifact_stem(path: &str) -> Option<String> {
+    let basename = path.rsplit(['/', '\\']).next()?;
+    let stem = if let Some(s) = basename
+        .strip_suffix(".rlib")
+        .or_else(|| basename.strip_suffix(".rmeta"))
+        .or_else(|| basename.strip_suffix(".so"))
+        .or_else(|| basename.strip_suffix(".dylib"))
+    {
+        s.strip_prefix("lib").unwrap_or(s)
+    } else {
+        basename.strip_suffix(".dll")?
+    };
+    if stem.is_empty() {
+        None
+    } else {
+        Some(stem.to_string())
+    }
+}
+
+/// Extracts `(output_artifact_key, extern_artifact_keys)` from `rustc` args without I/O.
+/// - `output_artifact_key`: `Some(format!("{crate_name}{extra_filename}"))` when `--crate-name` is present.
+/// - `extern_artifact_keys`: deduplicated normalized stems from every `--extern [<opts>:]<name>=<path>` flag (capped at 256).
+pub fn extract_artifact_dep_keys(args: &[String]) -> (Option<String>, Vec<String>) {
+    let mut crate_name: Option<String> = None;
+    let mut extra_filename = String::new();
+    let mut extern_keys: Vec<String> = Vec::new();
+    let mut seen_externs: HashSet<String> = HashSet::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+
+        if let Some((val, step)) = take_flag_value(args, i, "--crate-name") {
+            if !val.is_empty() {
+                crate_name = Some(val.to_string());
+            }
+            i += step;
+            continue;
+        }
+
+        if let Some((val, step)) = take_flag_value(args, i, "--extern") {
+            if extern_keys.len() < MAX_ARTIFACT_DEP_KEYS
+                && let Some((_, path)) = val.split_once('=')
+                && let Some(stem) = normalize_extern_artifact_stem(path)
+                && seen_externs.insert(stem.clone())
+            {
+                extern_keys.push(stem);
+            }
+            i += step;
+            continue;
+        }
+
+        if arg == "-C" || arg == "--codegen" {
+            if let Some(val) = args.get(i + 1).map(String::as_str) {
+                if val == "--" {
+                    break;
+                }
+                update_extra_filename_from_codegen(val, &mut extra_filename);
+                i += 2;
+                continue;
+            }
+        } else if let Some(val) = arg.strip_prefix("--codegen=") {
+            update_extra_filename_from_codegen(val, &mut extra_filename);
+            i += 1;
+            continue;
+        } else if let Some(val) = arg.strip_prefix("-C")
+            && !val.is_empty()
+        {
+            update_extra_filename_from_codegen(val, &mut extra_filename);
+            i += 1;
+            continue;
+        }
+
+        i += 1;
+    }
+
+    let output_artifact_key = crate_name.map(|name| format!("{name}{extra_filename}"));
+    (output_artifact_key, extern_keys)
 }
 
 /// Extracts crate identity, crate type, optimization level, and target triple from `rustc` args.
@@ -250,12 +347,15 @@ pub struct TraceSession {
     debuginfo_enabled: bool,
     is_clippy: bool,
     is_rustdoc_test: bool,
+    output_artifact_key: Option<String>,
+    extern_artifact_keys: Vec<String>,
 }
 
 impl TraceSession {
     /// Starts a new trace session from `rustc` arguments without performing filesystem I/O.
     pub fn start(path: Option<PathBuf>, args: &[String]) -> Self {
         let meta = extract_trace_crate_meta(args);
+        let (output_artifact_key, extern_artifact_keys) = extract_artifact_dep_keys(args);
         let start_unix_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -271,6 +371,8 @@ impl TraceSession {
             debuginfo_enabled: false,
             is_clippy: false,
             is_rustdoc_test: false,
+            output_artifact_key,
+            extern_artifact_keys,
             record: TraceRecord {
                 crate_name: meta.crate_name,
                 crate_type: meta.crate_type,
@@ -413,6 +515,14 @@ impl TraceSession {
 
     pub fn set_is_rustdoc_test(&mut self, is_rustdoc_test: bool) {
         self.is_rustdoc_test = is_rustdoc_test;
+    }
+
+    pub fn output_artifact_key(&self) -> Option<&str> {
+        self.output_artifact_key.as_deref()
+    }
+
+    pub fn extern_artifact_keys(&self) -> &[String] {
+        &self.extern_artifact_keys
     }
 
     pub fn add_local_exec_ms(&mut self, ms: u64) {
@@ -811,5 +921,84 @@ mod tests {
         assert_eq!(session.link_mode(), Some("client_virtual_sysroot"));
         assert_eq!(session.shadow_proc_macro_count(), 3);
         assert!(session.debuginfo_enabled());
+    }
+
+    #[test]
+    fn extract_artifact_dep_keys_handles_rlib_rmeta_so_dll_and_libc() {
+        assert_eq!(
+            normalize_extern_artifact_stem("/target/debug/deps/liblibc-1234.rlib"),
+            Some("libc-1234".to_string())
+        );
+        assert_eq!(
+            normalize_extern_artifact_stem("deps/libsyn-a.rmeta"),
+            Some("syn-a".to_string())
+        );
+        assert_eq!(
+            normalize_extern_artifact_stem("deps/libsyn-b.rlib"),
+            Some("syn-b".to_string())
+        );
+        assert_eq!(
+            normalize_extern_artifact_stem("/usr/lib/libfoo-1.so"),
+            Some("foo-1".to_string())
+        );
+        assert_eq!(
+            normalize_extern_artifact_stem("/target/libpm-9.dylib"),
+            Some("pm-9".to_string())
+        );
+        assert_eq!(
+            normalize_extern_artifact_stem(r"C:\target\debug\deps\proc-1.dll"),
+            Some("proc-1".to_string())
+        );
+        assert_eq!(
+            normalize_extern_artifact_stem(r"C:\target\debug\deps\libkeep-1.dll"),
+            Some("libkeep-1".to_string())
+        );
+        assert_eq!(normalize_extern_artifact_stem("deps/lib.rmeta"), None);
+        assert_eq!(normalize_extern_artifact_stem("deps/foo.o"), None);
+
+        let args = vec_args(&[
+            "--crate-name",
+            "app",
+            "-C",
+            "extra-filename=-abc",
+            "--extern",
+            "core",
+            "--extern",
+            "libc=/target/debug/deps/liblibc-1234.rlib",
+            "--extern",
+            "syn=/target/debug/deps/libsyn-a.rmeta",
+            "--extern=syn_v2=/target/debug/deps/libsyn-b.rlib",
+            "--extern",
+            "noprelude:foo=/target/debug/deps/libfoo-1.rlib",
+            "--extern",
+            r"proc=C:\target\debug\deps\proc-1.dll",
+            "--extern",
+            "libc_dup=/target/debug/deps/liblibc-1234.rmeta",
+            "--",
+            "--extern",
+            "ignored=/target/debug/deps/libignored-99.rlib",
+        ]);
+        let (out_key, extern_keys) = extract_artifact_dep_keys(&args);
+        assert_eq!(out_key.as_deref(), Some("app-abc"));
+        assert_eq!(
+            extern_keys,
+            vec![
+                "libc-1234".to_string(),
+                "syn-a".to_string(),
+                "syn-b".to_string(),
+                "foo-1".to_string(),
+                "proc-1".to_string(),
+            ]
+        );
+
+        let compact_args = vec_args(&[
+            "--crate-name=app_compact",
+            "-Cextra_filename=-xyz",
+            "--extern",
+            "bar=/tmp/libbar-7.dylib",
+        ]);
+        let session = TraceSession::start(None, &compact_args);
+        assert_eq!(session.output_artifact_key(), Some("app_compact-xyz"));
+        assert_eq!(session.extern_artifact_keys(), &["bar-7".to_string()]);
     }
 }
