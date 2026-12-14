@@ -4,14 +4,17 @@ set -eu
 # Installer for prebuilt shardc release binaries.
 # Options:
 #   --no-shim                Do not install the passive cargo PATH shim or edit shell rc files
+#   --disable-other-wrappers Disable detected competing wrappers (kache/sccache) with .shardc.bak backups
+#   --keep-other-wrappers    Warn about competing wrappers without prompting or modifying files
 # Environment overrides:
-#   SHARDC_REPO              GitHub owner/repo (default: cetra-ai/shardc)
-#   SHARDC_VERSION           Release tag vX.Y.Z or "latest" (default: latest)
-#   SHARDC_DOWNLOAD_BASE_URL Custom base URL (HTTPS, or HTTP for localhost only)
-#   SHARDC_INSTALL_DIR       Target bin directory (default: $XDG_BIN_HOME or $HOME/.local/bin)
-#   SHARDC_SHIM_DIR          Target cargo shim directory (default: $HOME/.shardc/shims)
-#   SHARDC_NO_SHIM           Set to 1/true/yes to skip shim installation and rc edits
-#   SHARDC_MODIFY_PATH       Set to 0/false/no to skip shell rc PATH updates (default: 0 in CI, 1 otherwise)
+#   SHARDC_REPO                  GitHub owner/repo (default: cetra-ai/shardc)
+#   SHARDC_VERSION               Release tag vX.Y.Z or "latest" (default: latest)
+#   SHARDC_DOWNLOAD_BASE_URL     Custom base URL (HTTPS, or HTTP for localhost only)
+#   SHARDC_INSTALL_DIR           Target bin directory (default: $XDG_BIN_HOME or $HOME/.local/bin)
+#   SHARDC_SHIM_DIR              Target cargo shim directory (default: $HOME/.shardc/shims)
+#   SHARDC_NO_SHIM               Set to 1/true/yes to skip shim installation and rc edits
+#   SHARDC_MODIFY_PATH           Set to 0/false/no to skip shell rc PATH updates (default: 0 in CI, 1 otherwise)
+#   SHARDC_DISABLE_OTHER_WRAPPERS Set to 1/true/yes to disable, 0/false/no to keep (default: prompt on TTY)
 
 # TTY + NO_COLOR-aware ANSI formatting (pure POSIX sh)
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-}" != "dumb" ]; then
@@ -20,6 +23,7 @@ if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-}" != "dumb" ]; then
   C_DIM="$(printf '\033[2m')"
   C_ORANGE="$(printf '\033[38;5;208m')"
   C_GREEN="$(printf '\033[32m')"
+  C_YELLOW="$(printf '\033[33m')"
   C_CYAN="$(printf '\033[36m')"
 else
   C_RESET=""
@@ -27,6 +31,7 @@ else
   C_DIM=""
   C_ORANGE=""
   C_GREEN=""
+  C_YELLOW=""
   C_CYAN=""
 fi
 
@@ -80,10 +85,19 @@ parse_bool_flag() {
 }
 
 CLI_NO_SHIM="0"
+CLI_DISABLE_OTHER_WRAPPERS=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --no-shim)
       CLI_NO_SHIM="1"
+      shift
+      ;;
+    --disable-other-wrappers)
+      CLI_DISABLE_OTHER_WRAPPERS="1"
+      shift
+      ;;
+    --keep-other-wrappers)
+      CLI_DISABLE_OTHER_WRAPPERS="0"
       shift
       ;;
     *)
@@ -131,6 +145,16 @@ elif [ -n "${CI:-}" ]; then
   MODIFY_PATH="0"
 else
   MODIFY_PATH="1"
+fi
+
+reject_multiline "SHARDC_DISABLE_OTHER_WRAPPERS" "${SHARDC_DISABLE_OTHER_WRAPPERS:-}"
+if [ -n "${SHARDC_DISABLE_OTHER_WRAPPERS:-}" ]; then
+  DISABLE_OTHER_WRAPPERS="$(parse_bool_flag SHARDC_DISABLE_OTHER_WRAPPERS "$SHARDC_DISABLE_OTHER_WRAPPERS")"
+else
+  DISABLE_OTHER_WRAPPERS="auto"
+fi
+if [ -n "$CLI_DISABLE_OTHER_WRAPPERS" ]; then
+  DISABLE_OTHER_WRAPPERS="$CLI_DISABLE_OTHER_WRAPPERS"
 fi
 
 case "$REPO" in
@@ -383,7 +407,491 @@ if [ "$NO_SHIM" != "1" ] && [ -n "$SHIM_DIR" ]; then
   mv -f -- "$TMP_SHIM_LINK" "$SHIM_DIR/cargo"
   TMP_SHIM_LINK=""
   SHIM_INSTALLED="1"
+fi
 
+SHELL_NAME="${SHELL:-}"
+SHELL_NAME="${SHELL_NAME##*/}"
+
+# Step 3: Detect (and optionally disable) competing kache/sccache wrappers before rc PATH updates
+append_comma_item() {
+  _aci_cur="$1"
+  _aci_item="$2"
+  if [ -n "$_aci_cur" ]; then
+    printf '%s, %s' "$_aci_cur" "$_aci_item"
+  else
+    printf '%s' "$_aci_item"
+  fi
+}
+
+append_space_item() {
+  _asi_cur="$1"
+  _asi_item="$2"
+  case " $_asi_cur " in
+    *" $_asi_item "*) printf '%s' "$_asi_cur" ;;
+    *)
+      if [ -n "$_asi_cur" ]; then
+        printf '%s %s' "$_asi_cur" "$_asi_item"
+      else
+        printf '%s' "$_asi_item"
+      fi
+      ;;
+  esac
+}
+
+backup_once() {
+  _bo_file="$1"
+  _bo_bak="${_bo_file}.shardc.bak"
+  if [ -e "$_bo_bak" ] || [ -L "$_bo_bak" ]; then
+    return 0
+  fi
+  if ! cp -p -- "$_bo_file" "$_bo_bak" 2>/dev/null; then
+    printf 'warning: could not create backup %s; skipping edit to %s\n' "$_bo_bak" "$_bo_file" >&2
+    return 1
+  fi
+  return 0
+}
+
+run_cargo_config_awk() {
+  _rcfg_mode="$1"
+  _rcfg_file="$2"
+  LC_ALL=C awk -v mode="$_rcfg_mode" '
+    function strip_toml_comment(line,    i, n, c, prev, in_dq, in_sq) {
+      in_dq = 0
+      in_sq = 0
+      prev = ""
+      n = length(line)
+      for (i = 1; i <= n; i++) {
+        c = substr(line, i, 1)
+        if (c == "\"" && !in_sq && prev != "\\") {
+          in_dq = !in_dq
+        } else if (c == "\047" && !in_dq) {
+          in_sq = !in_sq
+        } else if (c == "#" && !in_dq && !in_sq) {
+          return substr(line, 1, i - 1)
+        }
+        if (c == "\\" && prev == "\\") {
+          prev = ""
+        } else {
+          prev = c
+        }
+      }
+      return line
+    }
+    {
+      clean = strip_toml_comment($0)
+      matched = 0
+      if (clean ~ /^[ \t]*(rustc-wrapper|build\.rustc-wrapper|rustc-workspace-wrapper|build\.rustc-workspace-wrapper|rustdoc|build\.rustdoc|HOST_CC|HOST_CXX|CC_KNOWN_WRAPPER_CUSTOM)[ \t]*=[ \t]*.+$/) {
+        rhs = clean
+        sub(/^[ \t]*[^=]*=[ \t]*/, "", rhs)
+        if (rhs ~ /(kache|sccache)/) {
+          matched = 1
+          if (rhs ~ /kache/) k = 1
+          if (rhs ~ /sccache/) s = 1
+        }
+      }
+      if (mode == "disable") {
+        if (matched) {
+          print "# disabled by shardc: " $0
+        } else {
+          print $0
+        }
+      }
+    }
+    END {
+      if (mode == "detect") {
+        if (k) print "kache"
+        if (s) print "sccache"
+      }
+    }
+  ' "$_rcfg_file"
+}
+
+detect_cargo_config_wrappers() {
+  run_cargo_config_awk "detect" "$1"
+}
+
+disable_cargo_config_wrappers() {
+  _dcc_file="$1"
+  if [ ! -w "$_dcc_file" ]; then
+    printf 'warning: %s is read-only; skipping competing wrapper removal\n' "$_dcc_file" >&2
+    return 1
+  fi
+  if ! backup_once "$_dcc_file"; then
+    return 1
+  fi
+  if run_cargo_config_awk "disable" "$_dcc_file" > "$TMP_DIR/edit.tmp"; then
+    if ! cat -- "$TMP_DIR/edit.tmp" > "$_dcc_file" 2>/dev/null; then
+      printf 'warning: could not write updated %s; skipping\n' "$_dcc_file" >&2
+      return 1
+    fi
+  else
+    printf 'warning: failed to process %s; leaving untouched\n' "$_dcc_file" >&2
+    return 1
+  fi
+  return 0
+}
+
+run_shell_rc_awk() {
+  _rsrc_mode="$1"
+  _rsrc_file="$2"
+  LC_ALL=C awk -v mode="$_rsrc_mode" '
+    function strip_shell_comment(line,    i, n, c, prev, in_dq, in_sq) {
+      in_dq = 0
+      in_sq = 0
+      prev = ""
+      n = length(line)
+      for (i = 1; i <= n; i++) {
+        c = substr(line, i, 1)
+        if (c == "\"" && !in_sq && prev != "\\") {
+          in_dq = !in_dq
+        } else if (c == "\047" && !in_dq) {
+          in_sq = !in_sq
+        } else if (c == "#" && !in_dq && !in_sq && (i == 1 || prev ~ /[ \t]/)) {
+          return substr(line, 1, i - 1)
+        }
+        if (c == "\\" && prev == "\\") {
+          prev = ""
+        } else {
+          prev = c
+        }
+      }
+      return line
+    }
+    function classify_rc_assign(line,    clean, rhs) {
+      clean = strip_shell_comment(line)
+      if (clean ~ /^[ \t]*(export[ \t]+)?(RUSTC_WRAPPER|RUSTC_WORKSPACE_WRAPPER|CARGO_BUILD_RUSTC_WRAPPER|CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER)=.*$/) {
+        rhs = clean
+        sub(/^[ \t]*(export[ \t]+)?[^=]*=/, "", rhs)
+        if (rhs ~ /(kache|sccache)/) {
+          if (rhs ~ /kache/) k = 1
+          if (rhs ~ /sccache/) s = 1
+          return 1
+        }
+      } else if (clean ~ /^[ \t]*set[ \t]+(-[a-zA-Z]+[ \t]+)*(RUSTC_WRAPPER|RUSTC_WORKSPACE_WRAPPER|CARGO_BUILD_RUSTC_WRAPPER|CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER)[ \t]+.*$/) {
+        rhs = clean
+        sub(/^[ \t]*set[ \t]+(-[a-zA-Z]+[ \t]+)*(RUSTC_WRAPPER|RUSTC_WORKSPACE_WRAPPER|CARGO_BUILD_RUSTC_WRAPPER|CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER)[ \t]+/, "", rhs)
+        if (rhs ~ /(kache|sccache)/) {
+          if (rhs ~ /kache/) k = 1
+          if (rhs ~ /sccache/) s = 1
+          return 1
+        }
+      }
+      return 0
+    }
+    function handle_rc_line(line,    matched) {
+      matched = classify_rc_assign(line)
+      if (mode == "disable") {
+        if (matched) {
+          print "# disabled by shardc: " line
+        } else {
+          print line
+        }
+      }
+    }
+    function flush_buf(    i) {
+      for (i = 0; i < buf_count; i++) {
+        handle_rc_line(buf[i])
+      }
+      buf_count = 0
+    }
+    BEGIN {
+      in_block = ""
+      buf_count = 0
+    }
+    {
+      if (in_block == "compiler") {
+        if ($0 ~ /^[ \t]*# <<< kache compiler cache <<<[ \t]*$/) {
+          k = 1
+          in_block = ""
+          buf_count = 0
+          next
+        }
+        if ($0 ~ /^[ \t]*# >>> kache (compiler cache|test runner) >>>[ \t]*$/) {
+          flush_buf()
+          in_block = ($0 ~ /compiler cache/) ? "compiler" : "runner"
+          buf[buf_count++] = $0
+          next
+        }
+        buf[buf_count++] = $0
+        next
+      }
+      if (in_block == "runner") {
+        if ($0 ~ /^[ \t]*# <<< kache test runner <<<[ \t]*$/) {
+          k = 1
+          in_block = ""
+          buf_count = 0
+          next
+        }
+        if ($0 ~ /^[ \t]*# >>> kache (compiler cache|test runner) >>>[ \t]*$/) {
+          flush_buf()
+          in_block = ($0 ~ /compiler cache/) ? "compiler" : "runner"
+          buf[buf_count++] = $0
+          next
+        }
+        buf[buf_count++] = $0
+        next
+      }
+      if ($0 ~ /^[ \t]*# >>> kache compiler cache >>>[ \t]*$/) {
+        in_block = "compiler"
+        buf_count = 0
+        buf[buf_count++] = $0
+        next
+      }
+      if ($0 ~ /^[ \t]*# >>> kache test runner >>>[ \t]*$/) {
+        in_block = "runner"
+        buf_count = 0
+        buf[buf_count++] = $0
+        next
+      }
+      handle_rc_line($0)
+    }
+    END {
+      if (in_block != "") flush_buf()
+      if (mode == "detect") {
+        if (k) print "kache"
+        if (s) print "sccache"
+      }
+    }
+  ' "$_rsrc_file"
+}
+
+detect_shell_rc_wrappers() {
+  run_shell_rc_awk "detect" "$1"
+}
+
+disable_shell_rc_wrappers() {
+  _drc_file="$1"
+  if [ ! -w "$_drc_file" ]; then
+    printf 'warning: %s is read-only; skipping competing wrapper removal\n' "$_drc_file" >&2
+    return 1
+  fi
+  if ! backup_once "$_drc_file"; then
+    return 1
+  fi
+  if run_shell_rc_awk "disable" "$_drc_file" > "$TMP_DIR/edit.tmp"; then
+    if ! cat -- "$TMP_DIR/edit.tmp" > "$_drc_file" 2>/dev/null; then
+      printf 'warning: could not write updated %s; skipping\n' "$_drc_file" >&2
+      return 1
+    fi
+  else
+    printf 'warning: failed to process %s; leaving untouched\n' "$_drc_file" >&2
+    return 1
+  fi
+  return 0
+}
+
+CONFLICT_KACHE="0"
+CONFLICT_SCCACHE="0"
+HAS_DISK_CONFLICTS="0"
+CONFLICT_CARGO_CFG=""
+CONFLICT_SUMMARY=""
+DISABLED_SUMMARY=""
+KEPT_SUMMARY=""
+ACTIVE_CONFLICT_ENV_VARS=""
+: > "$TMP_DIR/conflict_rcs"
+: > "$TMP_DIR/conflict_shims"
+
+# 1. Cargo config detection
+_cargo_home_cand=""
+if [ -n "${CARGO_HOME:-}" ]; then
+  _cargo_home_cand="$CARGO_HOME"
+elif [ -n "${HOME:-}" ]; then
+  _cargo_home_cand="$HOME/.cargo"
+fi
+while [ "$_cargo_home_cand" != "/" ] && [ -n "$_cargo_home_cand" ]; do
+  case "$_cargo_home_cand" in
+    */) _cargo_home_cand="${_cargo_home_cand%/}" ;;
+    *) break ;;
+  esac
+done
+if [ -n "$_cargo_home_cand" ]; then
+  _cargo_cfg_cand=""
+  if [ -f "${_cargo_home_cand}/config.toml" ]; then
+    _cargo_cfg_cand="${_cargo_home_cand}/config.toml"
+  elif [ -f "${_cargo_home_cand}/config" ]; then
+    _cargo_cfg_cand="${_cargo_home_cand}/config"
+  fi
+  if [ -n "$_cargo_cfg_cand" ]; then
+    _cfg_hits="$(detect_cargo_config_wrappers "$_cargo_cfg_cand")"
+    if [ -n "$_cfg_hits" ]; then
+      HAS_DISK_CONFLICTS="1"
+      CONFLICT_CARGO_CFG="$_cargo_cfg_cand"
+      CONFLICT_SUMMARY="$(append_comma_item "$CONFLICT_SUMMARY" "$(pretty_path "$_cargo_cfg_cand")")"
+      case "$_cfg_hits" in
+        *kache*) CONFLICT_KACHE="1" ;;
+      esac
+      case "$_cfg_hits" in
+        *sccache*) CONFLICT_SCCACHE="1" ;;
+      esac
+    fi
+  fi
+fi
+
+# 2. Shell RC files detection
+: > "$TMP_DIR/rc_candidates"
+if [ -n "${ZDOTDIR:-}" ]; then
+  printf '%s\n' "${ZDOTDIR}/.zshrc" >> "$TMP_DIR/rc_candidates"
+elif [ -n "${HOME:-}" ]; then
+  printf '%s\n' "${HOME}/.zshrc" >> "$TMP_DIR/rc_candidates"
+fi
+if [ -n "${HOME:-}" ]; then
+  printf '%s\n' "${HOME}/.bashrc" >> "$TMP_DIR/rc_candidates"
+  printf '%s\n' "${HOME}/.bash_profile" >> "$TMP_DIR/rc_candidates"
+  printf '%s\n' "${HOME}/.bash_login" >> "$TMP_DIR/rc_candidates"
+  printf '%s\n' "${HOME}/.profile" >> "$TMP_DIR/rc_candidates"
+fi
+if [ -n "${XDG_CONFIG_HOME:-}" ]; then
+  printf '%s\n' "${XDG_CONFIG_HOME}/fish/config.fish" >> "$TMP_DIR/rc_candidates"
+elif [ -n "${HOME:-}" ]; then
+  printf '%s\n' "${HOME}/.config/fish/config.fish" >> "$TMP_DIR/rc_candidates"
+fi
+
+while IFS= read -r _rc_cand; do
+  [ -n "$_rc_cand" ] || continue
+  [ -f "$_rc_cand" ] || continue
+  _rc_hits="$(detect_shell_rc_wrappers "$_rc_cand")"
+  if [ -n "$_rc_hits" ]; then
+    HAS_DISK_CONFLICTS="1"
+    printf '%s\n' "$_rc_cand" >> "$TMP_DIR/conflict_rcs"
+    CONFLICT_SUMMARY="$(append_comma_item "$CONFLICT_SUMMARY" "$(pretty_path "$_rc_cand")")"
+    case "$_rc_hits" in
+      *kache*) CONFLICT_KACHE="1" ;;
+    esac
+    case "$_rc_hits" in
+      *sccache*) CONFLICT_SCCACHE="1" ;;
+    esac
+  fi
+done < "$TMP_DIR/rc_candidates"
+
+# 3. Kache shim dirs detection
+if [ -n "${HOME:-}" ]; then
+  for _shim_cand in "${HOME}/.local/lib/kache/shims" "${HOME}/.local/lib/kache/shims-host"; do
+    if [ -d "$_shim_cand" ]; then
+      HAS_DISK_CONFLICTS="1"
+      CONFLICT_KACHE="1"
+      printf '%s\n' "$_shim_cand" >> "$TMP_DIR/conflict_shims"
+      CONFLICT_SUMMARY="$(append_comma_item "$CONFLICT_SUMMARY" "$(pretty_path "$_shim_cand")")"
+    fi
+  done
+fi
+
+# 4. Active shell env detection
+check_wrapper_env_var() {
+  _cwe_name="$1"
+  _cwe_val="$2"
+  case "$_cwe_val" in
+    *kache*)
+      CONFLICT_KACHE="1"
+      ACTIVE_CONFLICT_ENV_VARS="$(append_space_item "$ACTIVE_CONFLICT_ENV_VARS" "$_cwe_name")"
+      ;;
+  esac
+  case "$_cwe_val" in
+    *sccache*)
+      CONFLICT_SCCACHE="1"
+      ACTIVE_CONFLICT_ENV_VARS="$(append_space_item "$ACTIVE_CONFLICT_ENV_VARS" "$_cwe_name")"
+      ;;
+  esac
+}
+check_wrapper_env_var "RUSTC_WRAPPER" "${RUSTC_WRAPPER:-}"
+check_wrapper_env_var "RUSTC_WORKSPACE_WRAPPER" "${RUSTC_WORKSPACE_WRAPPER:-}"
+check_wrapper_env_var "CARGO_BUILD_RUSTC_WRAPPER" "${CARGO_BUILD_RUSTC_WRAPPER:-}"
+check_wrapper_env_var "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER" "${CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER:-}"
+
+env | LC_ALL=C awk -F= '$1 ~ /^CARGO_TARGET_.*_RUNNER$/ { v = substr($0, length($1) + 2); if (v ~ /kache/) print $1 }' | LC_ALL=C sort > "$TMP_DIR/runner_vars"
+while IFS= read -r _rv; do
+  [ -n "$_rv" ] || continue
+  case "$_rv" in
+    *[!A-Za-z0-9_]*) continue ;;
+  esac
+  CONFLICT_KACHE="1"
+  ACTIVE_CONFLICT_ENV_VARS="$(append_space_item "$ACTIVE_CONFLICT_ENV_VARS" "$_rv")"
+done < "$TMP_DIR/runner_vars"
+
+if [ "$HAS_DISK_CONFLICTS" = "1" ]; then
+  _do_disable="0"
+  if [ "$DISABLE_OTHER_WRAPPERS" = "1" ]; then
+    _do_disable="1"
+  elif [ "$DISABLE_OTHER_WRAPPERS" = "0" ]; then
+    _do_disable="0"
+  else
+    if [ -z "${CI:-}" ] && ( : </dev/tty >/dev/tty ) 2>/dev/null; then
+      printf '\n  %s!%s Competing wrapper(s) detected: %s\n' "$C_YELLOW" "$C_RESET" "$CONFLICT_SUMMARY" >/dev/tty
+      printf '    Disable them cleanly now (backups saved as *.shardc.bak)? [Y/n] ' >/dev/tty
+      if IFS= read -r _ans </dev/tty; then
+        case "$_ans" in
+          ""|y|Y|yes|YES) _do_disable="1" ;;
+          *) _do_disable="0" ;;
+        esac
+      else
+        _do_disable="0"
+      fi
+    else
+      _do_disable="0"
+    fi
+  fi
+
+  if [ "$_do_disable" = "1" ]; then
+    if [ -n "$CONFLICT_CARGO_CFG" ]; then
+      if disable_cargo_config_wrappers "$CONFLICT_CARGO_CFG"; then
+        DISABLED_SUMMARY="$(append_comma_item "$DISABLED_SUMMARY" "$(pretty_path "$CONFLICT_CARGO_CFG")")"
+      else
+        KEPT_SUMMARY="$(append_comma_item "$KEPT_SUMMARY" "$(pretty_path "$CONFLICT_CARGO_CFG")")"
+      fi
+    fi
+
+    while IFS= read -r _rc_hit; do
+      [ -n "$_rc_hit" ] || continue
+      if disable_shell_rc_wrappers "$_rc_hit"; then
+        DISABLED_SUMMARY="$(append_comma_item "$DISABLED_SUMMARY" "$(pretty_path "$_rc_hit")")"
+      else
+        KEPT_SUMMARY="$(append_comma_item "$KEPT_SUMMARY" "$(pretty_path "$_rc_hit")")"
+      fi
+    done < "$TMP_DIR/conflict_rcs"
+
+    while IFS= read -r _shim_hit; do
+      [ -n "$_shim_hit" ] || continue
+      _shim_parent="$(dirname "$_shim_hit")"
+      if [ ! -w "$_shim_parent" ]; then
+        printf 'warning: %s is not writable; skipping rename of %s\n' "$_shim_parent" "$_shim_hit" >&2
+        KEPT_SUMMARY="$(append_comma_item "$KEPT_SUMMARY" "$(pretty_path "$_shim_hit")")"
+        continue
+      fi
+      _shim_target="${_shim_hit}.disabled-by-shardc"
+      if [ -e "$_shim_target" ] || [ -L "$_shim_target" ]; then
+        _shim_target="${_shim_hit}.disabled-by-shardc.$(date +%Y%m%d%H%M%S)"
+        if [ -e "$_shim_target" ] || [ -L "$_shim_target" ]; then
+          _shim_target="${_shim_target}.$$"
+        fi
+      fi
+      if mv -- "$_shim_hit" "$_shim_target" 2>/dev/null; then
+        DISABLED_SUMMARY="$(append_comma_item "$DISABLED_SUMMARY" "$(pretty_path "$_shim_hit")")"
+      else
+        printf 'warning: could not move %s to %s\n' "$_shim_hit" "$_shim_target" >&2
+        KEPT_SUMMARY="$(append_comma_item "$KEPT_SUMMARY" "$(pretty_path "$_shim_hit")")"
+      fi
+    done < "$TMP_DIR/conflict_shims"
+
+    # Best-effort stop background services
+    if [ "$CONFLICT_KACHE" = "1" ] && command -v kache >/dev/null 2>&1; then
+      kache daemon uninstall >/dev/null 2>&1 || true
+      if command -v timeout >/dev/null 2>&1; then
+        timeout 5 kache daemon stop >/dev/null 2>&1 || true
+      elif command -v gtimeout >/dev/null 2>&1; then
+        gtimeout 5 kache daemon stop >/dev/null 2>&1 || true
+      else
+        kache daemon stop >/dev/null 2>&1 || true
+      fi
+    fi
+    if [ "$CONFLICT_SCCACHE" = "1" ] && command -v sccache >/dev/null 2>&1; then
+      sccache --stop-server >/dev/null 2>&1 || true
+    fi
+  else
+    KEPT_SUMMARY="$CONFLICT_SUMMARY"
+  fi
+fi
+
+# Step 4: Shell rc PATH updates (runs after wrapper disabling so .shardc.bak is pristine)
+if [ "$SHIM_INSTALLED" = "1" ]; then
   if [ "$MODIFY_PATH" = "1" ] && [ -n "${HOME:-}" ]; then
     _path_unsafe=0
     case "$SHIM_DIR" in
@@ -430,38 +938,40 @@ if [ "$NO_SHIM" != "1" ] && [ -n "$SHIM_DIR" ]; then
       install_fish_conf_if_missing() {
         _fish_dir="$1"
         _fish_conf_dir="${_fish_dir}/conf.d"
-        _fish_file="${_fish_conf_dir}/shardc.fish"
+        _fish_file="${_fish_conf_dir}/zz-shardc.fish"
+        _fish_legacy="${_fish_conf_dir}/shardc.fish"
+        if ! { [ -f "$_fish_file" ] && grep -Fq '# shardc' "$_fish_file" 2>/dev/null; }; then
+          if [ -e "$_fish_file" ] && [ ! -w "$_fish_file" ]; then
+            printf 'warning: %s is read-only; add shardc to your Fish PATH manually\n' "$_fish_file" >&2
+          elif ! mkdir -p -- "$_fish_conf_dir" 2>/dev/null; then
+            printf 'warning: could not create %s; add shardc to your Fish PATH manually\n' "$_fish_conf_dir" >&2
+          else
+            if [ "$SHIM_DIR" != "$INSTALL_DIR" ]; then
+              _fish_args="\"${SHIM_DIR}\" \"${INSTALL_DIR}\""
+            else
+              _fish_args="\"${INSTALL_DIR}\""
+            fi
+            if (printf '# shardc\nif type -q fish_add_path\n    fish_add_path --prepend --path %s\nelse\n    set -gx PATH %s $PATH\nend\n' "$_fish_args" "$_fish_args" > "$_fish_file") 2>/dev/null; then
+              record_updated_rc "$_fish_file"
+            else
+              printf 'warning: could not update %s; add shardc to your Fish PATH manually\n' "$_fish_file" >&2
+            fi
+          fi
+        fi
         if [ -f "$_fish_file" ] && grep -Fq '# shardc' "$_fish_file" 2>/dev/null; then
-          return 0
-        fi
-        if [ -e "$_fish_file" ] && [ ! -w "$_fish_file" ]; then
-          printf 'warning: %s is read-only; add shardc to your Fish PATH manually\n' "$_fish_file" >&2
-          return 0
-        fi
-        if ! mkdir -p -- "$_fish_conf_dir" 2>/dev/null; then
-          printf 'warning: could not create %s; add shardc to your Fish PATH manually\n' "$_fish_conf_dir" >&2
-          return 0
-        fi
-        if [ "$SHIM_DIR" != "$INSTALL_DIR" ]; then
-          _fish_args="\"${SHIM_DIR}\" \"${INSTALL_DIR}\""
-        else
-          _fish_args="\"${INSTALL_DIR}\""
-        fi
-        if (printf '# shardc\nif type -q fish_add_path\n    fish_add_path --prepend --path %s\nelse\n    set -gx PATH %s $PATH\nend\n' "$_fish_args" "$_fish_args" > "$_fish_file") 2>/dev/null; then
-          record_updated_rc "$_fish_file"
-        else
-          printf 'warning: could not update %s; add shardc to your Fish PATH manually\n' "$_fish_file" >&2
+          if [ -f "$_fish_legacy" ] && grep -Fq '# shardc' "$_fish_legacy" 2>/dev/null; then
+            rm -f -- "$_fish_legacy" 2>/dev/null || true
+          fi
         fi
       }
 
-      SHELL_NAME="${SHELL:-}"
-      SHELL_NAME="${SHELL_NAME##*/}"
       FISH_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/fish"
       if [ "$SHELL_NAME" = "fish" ] || [ -d "$FISH_CONFIG_DIR" ]; then
         install_fish_conf_if_missing "$FISH_CONFIG_DIR"
       fi
-      if [ -f "$HOME/.zshrc" ] || [ "$SHELL_NAME" = "zsh" ]; then
-        append_path_if_missing "$HOME/.zshrc"
+      _zshrc_file="${ZDOTDIR:-$HOME}/.zshrc"
+      if [ -f "$_zshrc_file" ] || [ "$SHELL_NAME" = "zsh" ]; then
+        append_path_if_missing "$_zshrc_file"
       fi
       if [ -f "$HOME/.bashrc" ] || [ "$SHELL_NAME" = "bash" ]; then
         append_path_if_missing "$HOME/.bashrc"
@@ -502,6 +1012,10 @@ if [ "$SHIM_INSTALLED" = "1" ]; then
     *":$SHIM_DIR:"*) ;;
     *) PATH_ACTIVE="0" ;;
   esac
+  _resolved_cargo="$(command -v cargo 2>/dev/null || true)"
+  if [ "$_resolved_cargo" != "$SHIM_DIR/cargo" ]; then
+    PATH_ACTIVE="0"
+  fi
 fi
 
 ALREADY_LOGGED_IN="0"
@@ -557,6 +1071,20 @@ fi
 if [ -n "$UPDATED_RC_FILES" ]; then
   printf '  %s✓%s PATH        %s\n' "$C_GREEN" "$C_RESET" "$UPDATED_RC_FILES"
 fi
+if [ -n "$DISABLED_SUMMARY" ]; then
+  printf '  %s✓%s Disabled    %s %s(backups saved as *.shardc.bak)%s\n' "$C_GREEN" "$C_RESET" "$DISABLED_SUMMARY" "$C_DIM" "$C_RESET"
+fi
+if [ -n "$KEPT_SUMMARY" ]; then
+  printf '  %s!%s Conflicts   %s\n' "$C_YELLOW" "$C_RESET" "$KEPT_SUMMARY"
+fi
+if [ -n "$ACTIVE_CONFLICT_ENV_VARS" ]; then
+  printf '  %s!%s Active env  %s\n' "$C_YELLOW" "$C_RESET" "$ACTIVE_CONFLICT_ENV_VARS"
+fi
+
+if [ -n "$KEPT_SUMMARY" ]; then
+  printf '\n%sDisable competing wrappers cleanly:%s\n' "$C_BOLD" "$C_RESET"
+  printf '  %s$%s %scurl -fsSL https://shardc.dev/install.sh | sh -s -- --disable-other-wrappers%s\n' "$C_ORANGE" "$C_RESET" "$C_CYAN" "$C_RESET"
+fi
 
 if [ -n "$MANUAL_PATH_HINT" ]; then
   printf '\n%sAdd shardc to your PATH:%s\n' "$C_BOLD" "$C_RESET"
@@ -564,7 +1092,14 @@ if [ -n "$MANUAL_PATH_HINT" ]; then
 fi
 
 printf '\n%sGet started:%s\n' "$C_BOLD" "$C_RESET"
-if [ "$PATH_ACTIVE" != "1" ] && [ -z "$MANUAL_PATH_HINT" ]; then
+if [ -n "$ACTIVE_CONFLICT_ENV_VARS" ]; then
+  if [ "${SHELL_NAME:-}" = "fish" ]; then
+    printf '  %s$%s %sset -e %s%s       %s# clear competing wrapper env%s\n' "$C_ORANGE" "$C_RESET" "$C_CYAN" "$ACTIVE_CONFLICT_ENV_VARS" "$C_RESET" "$C_DIM" "$C_RESET"
+  else
+    printf '  %s$%s %sunset %s%s        %s# clear competing wrapper env%s\n' "$C_ORANGE" "$C_RESET" "$C_CYAN" "$ACTIVE_CONFLICT_ENV_VARS" "$C_RESET" "$C_DIM" "$C_RESET"
+  fi
+fi
+if [ -n "$ACTIVE_CONFLICT_ENV_VARS" ] || { [ "$PATH_ACTIVE" != "1" ] && [ -z "$MANUAL_PATH_HINT" ]; }; then
   printf '  %s$%s %sexec $SHELL%s              %s# reload PATH%s\n' "$C_ORANGE" "$C_RESET" "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
 fi
 if [ "$ALREADY_LOGGED_IN" != "1" ]; then
