@@ -1,3 +1,4 @@
+pub mod fix;
 pub mod model;
 pub mod remediate;
 
