@@ -176,12 +176,14 @@ impl DoctorReportV2 {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct DoctorOptions {
     pub coordinator_override: Option<String>,
     pub tls_ca_cert_override: Option<PathBuf>,
     pub auth_token_file_override: Option<PathBuf>,
     pub json: bool,
+    pub dir: Option<PathBuf>,
+    pub dir_is_explicit: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

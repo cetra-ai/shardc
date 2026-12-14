@@ -1130,7 +1130,7 @@ pub struct InitOptions {
     pub json: bool,
 }
 
-fn rustflags_mentions_custom_linker(val: &toml::Value) -> bool {
+pub(crate) fn rustflags_mentions_custom_linker(val: &toml::Value) -> bool {
     match val {
         toml::Value::String(s) => s.contains("linker=") || s.contains("-fuse-ld"),
         toml::Value::Array(arr) => arr.iter().any(|item| {
