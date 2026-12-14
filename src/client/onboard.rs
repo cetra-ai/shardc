@@ -587,14 +587,155 @@ impl Drop for TermiosEchoGuard {
     }
 }
 
-fn read_token_from_tty() -> anyhow::Result<String> {
+const CLOUD_TOKENS_URL: &str = "https://shardc.dev/dashboard#tokens";
+const CLOUD_BILLING_URL: &str = "https://shardc.dev/dashboard#billing";
+
+struct CliStyle {
+    reset: &'static str,
+    bold: &'static str,
+    dim: &'static str,
+    orange: &'static str,
+    green: &'static str,
+    cyan: &'static str,
+    yellow: &'static str,
+}
+
+impl CliStyle {
+    fn for_tty(is_tty: bool) -> Self {
+        let color = is_tty
+            && std::env::var_os("NO_COLOR").is_none()
+            && std::env::var("TERM").ok().as_deref() != Some("dumb");
+        if color {
+            Self {
+                reset: "\x1b[0m",
+                bold: "\x1b[1m",
+                dim: "\x1b[2m",
+                orange: "\x1b[38;5;208m",
+                green: "\x1b[32m",
+                cyan: "\x1b[36m",
+                yellow: "\x1b[33m",
+            }
+        } else {
+            Self {
+                reset: "",
+                bold: "",
+                dim: "",
+                orange: "",
+                green: "",
+                cyan: "",
+                yellow: "",
+            }
+        }
+    }
+}
+
+fn is_cloud_coordinator_url(url: &str) -> bool {
+    let trimmed = url.trim().trim_end_matches('/');
+    trimmed.eq_ignore_ascii_case(DEFAULT_CLOUD_COORDINATOR_URL)
+        || trimmed.to_ascii_lowercase().contains("build.shardc.dev")
+}
+
+fn coordinator_display_host(url: &str) -> &str {
+    url.trim()
+        .strip_prefix("https://")
+        .or_else(|| url.trim().strip_prefix("http://"))
+        .unwrap_or(url.trim())
+        .trim_end_matches('/')
+}
+
+fn pretty_display_path(path: &Path) -> String {
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        let home_path = Path::new(&home);
+        if path == home_path {
+            return "~".to_string();
+        }
+        if let Ok(rel) = path.strip_prefix(home_path) {
+            return format!("~/{}", rel.display());
+        }
+    }
+    path.display().to_string()
+}
+
+fn format_cas_gib(bytes: u64) -> String {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if bytes >= GIB && bytes.is_multiple_of(GIB) {
+        format!("{} GiB", bytes / GIB)
+    } else if bytes >= GIB {
+        format!("{:.1} GiB", bytes as f64 / GIB as f64)
+    } else {
+        const MIB: u64 = 1024 * 1024;
+        format!("{} MiB", (bytes / MIB).max(1))
+    }
+}
+
+fn format_login_cluster_summary(quotas: &crate::proto::TenantQuotasProto) -> String {
+    let mut parts = Vec::new();
+    if quotas.max_concurrent_jobs > 0 {
+        parts.push(format!("{} cloud CPUs", quotas.max_concurrent_jobs));
+    }
+    if quotas.max_private_cas_bytes > 0 {
+        parts.push(format!(
+            "{} private CAS",
+            format_cas_gib(quotas.max_private_cas_bytes)
+        ));
+    }
+    if quotas.fair_share_weight > 1 {
+        parts.push(format!("{}x priority", quotas.fair_share_weight));
+    }
+    parts.join(" · ")
+}
+
+fn render_login_banner(title_suffix: &str, style: &CliStyle) -> String {
+    let plain_len = "shardc login - ".len() + title_suffix.len();
+    let inner_width = (plain_len + 4).max(55);
+    let pad = inner_width.saturating_sub(plain_len + 2);
+    let rule = "─".repeat(inner_width);
+    let spaces = " ".repeat(pad);
+    format!(
+        "{o}╭{rule}╮{r}\n{o}│{r}  {b}{o}shardc login{r} {d}· {title_suffix}{r}{spaces}{o}│{r}\n{o}╰{rule}╯{r}",
+        o = style.orange,
+        b = style.bold,
+        d = style.dim,
+        r = style.reset,
+    )
+}
+
+fn read_token_from_tty(coordinator_url: &str, show_banner: bool) -> anyhow::Result<String> {
     let stdin = std::io::stdin();
     anyhow::ensure!(
         stdin.is_terminal(),
         "stdin is not a TTY; pass --token-stdin or --token-file"
     );
 
-    eprint!("Auth token: ");
+    let is_cloud = is_cloud_coordinator_url(coordinator_url);
+    let style = CliStyle::for_tty(std::io::stderr().is_terminal());
+
+    if show_banner {
+        let suffix = if is_cloud {
+            "Connect to shardc Cloud"
+        } else {
+            "Connect to Coordinator"
+        };
+        eprintln!();
+        eprintln!("{}", render_login_banner(suffix, &style));
+        if is_cloud {
+            eprintln!(
+                "  {}Create or copy an API token →{} {}{}{}",
+                style.dim, style.reset, style.cyan, CLOUD_TOKENS_URL, style.reset
+            );
+        } else {
+            eprintln!(
+                "  {}Coordinator:{} {}{}{}",
+                style.dim, style.reset, style.cyan, coordinator_url, style.reset
+            );
+        }
+        eprintln!();
+    }
+
+    eprint!(
+        "  {}Paste API token{} {}(hidden):{} ",
+        style.bold, style.reset, style.dim, style.reset
+    );
     std::io::stderr().flush()?;
 
     #[cfg(unix)]
@@ -622,7 +763,14 @@ fn read_token_from_tty() -> anyhow::Result<String> {
     anyhow::ensure!(bytes_read > 0, "cancelled: no token provided on TTY");
 
     let trimmed = line.trim_end_matches(&['\r', '\n'][..]).trim().to_string();
-    anyhow::ensure!(!trimmed.is_empty(), "auth token must not be empty");
+    if trimmed.is_empty() {
+        if is_cloud {
+            anyhow::bail!(
+                "no API token entered — create one at {CLOUD_TOKENS_URL} and run `shardc login` again"
+            );
+        }
+        anyhow::bail!("auth token must not be empty");
+    }
     Ok(trimmed)
 }
 
@@ -927,6 +1075,7 @@ pub async fn run_login(
         );
     }
 
+    let interactive_tty = !opts.token_stdin && opts.token_file_in.is_none();
     let secret: AuthTokenSecret = if opts.token_stdin {
         let raw = tokio::task::spawn_blocking(|| -> anyhow::Result<String> {
             let mut buf = Vec::new();
@@ -943,9 +1092,24 @@ pub async fn run_login(
     } else if let Some(ref src) = opts.token_file_in {
         load_auth_token_file(src)?
     } else {
-        let raw = tokio::task::spawn_blocking(read_token_from_tty).await??;
+        let coord_for_prompt = coordinator_url.clone();
+        let show_banner = !opts.json;
+        let raw = tokio::task::spawn_blocking(move || {
+            read_token_from_tty(&coord_for_prompt, show_banner)
+        })
+        .await??;
         AuthTokenSecret::new(raw)?
     };
+
+    if interactive_tty && !opts.json {
+        let err_style = CliStyle::for_tty(std::io::stderr().is_terminal());
+        eprintln!(
+            "  {}Verifying token with {}...{}",
+            err_style.dim,
+            coordinator_display_host(&coordinator_url),
+            err_style.reset
+        );
+    }
 
     let probe_cfg = ClientConfig {
         coordinator_url: coordinator_url.clone(),
@@ -1070,21 +1234,40 @@ pub async fn run_login(
         };
         println!("{}", serde_json::to_string_pretty(&out)?);
     } else {
-        println!("Logged in to {coordinator_url} ({rtt_ms} ms)");
-        println!("Role: {role}");
-        if let Some(ref tid) = tenant_id {
-            println!("Tenant ID: {tid}");
+        let style = CliStyle::for_tty(std::io::stdout().is_terminal());
+        let is_cloud = is_cloud_coordinator_url(&coordinator_url);
+        if !interactive_tty {
+            let suffix = if is_cloud {
+                "Connect to shardc Cloud"
+            } else {
+                "Connect to Coordinator"
+            };
+            println!();
+            println!("{}", render_login_banner(suffix, &style));
+        } else {
+            println!();
         }
-        if let Some(ref tok_id) = token_id {
-            println!("Token ID: {tok_id}");
-        }
-        if !resp.allowed_pools.is_empty() {
-            println!("Allowed pools: {}", resp.allowed_pools.join(", "));
-        }
+
+        let host_display = coordinator_display_host(&coordinator_url);
+        println!(
+            "  {}✓{} Connected   {} {}({} ms){}",
+            style.green, style.reset, host_display, style.dim, rtt_ms, style.reset
+        );
         if let Some(ref quotas) = resp.quotas {
+            let summary = format_login_cluster_summary(quotas);
+            if !summary.is_empty() {
+                println!(
+                    "  {}✓{} Cluster     {}",
+                    style.green, style.reset, summary
+                );
+            }
+        }
+        if resp.allowed_pools.len() > 1 {
             println!(
-                "Quotas: max_concurrent_jobs={}, fair_share_weight={}",
-                quotas.max_concurrent_jobs, quotas.fair_share_weight
+                "  {}✓{} Pools       {}",
+                style.green,
+                style.reset,
+                resp.allowed_pools.join(", ")
             );
         }
         let now_unix_secs = std::time::SystemTime::now()
@@ -1098,23 +1281,68 @@ pub async fn run_login(
             resp.trial_limit_reached,
             now_unix_secs,
         ) {
-            println!("Trial: {line}");
+            println!("  {}✓{} Trial       {}", style.green, style.reset, line);
         }
         if resp.suspended {
-            println!("WARNING: tenant account is currently suspended (check billing status)");
-        }
-        println!("Config written: {}", config_path.display());
-        println!("Token stored (0600): {}", token_out_path.display());
-        if daemons_stopped > 0 {
-            println!("Stopped stale local daemon(s): {daemons_stopped}");
-        }
-        if Config::default_shim_dir()
-            .map(|d| d.join("cargo"))
-            .is_some_and(|p| p.exists())
-            && new_cfg.client.cargo_shim != Some(false)
-        {
             println!(
-                "Cargo shim active: plain 'cargo build' will use shardc (disable with 'shardc disable' or SHARDC_DISABLE=1)"
+                "  {}!{} Warning     {}account is suspended (check billing: {}){}",
+                style.yellow, style.reset, style.yellow, CLOUD_BILLING_URL, style.reset
+            );
+        }
+        println!(
+            "  {}✓{} Config      {}",
+            style.green,
+            style.reset,
+            pretty_display_path(&config_path)
+        );
+        println!(
+            "  {}✓{} Token       {} {}(0600){}",
+            style.green,
+            style.reset,
+            pretty_display_path(&token_out_path),
+            style.dim,
+            style.reset
+        );
+        if daemons_stopped > 0 {
+            println!(
+                "  {}✓{} Daemon      {}restarted ({daemons_stopped} stale session cleared){}",
+                style.green, style.reset, style.dim, style.reset
+            );
+        }
+        let shim_path = Config::default_shim_dir().map(|d| d.join("cargo"));
+        let shim_active = shim_path.as_ref().is_some_and(|p| p.exists())
+            && new_cfg.client.cargo_shim != Some(false);
+        if shim_active && let Some(ref sp) = shim_path {
+            println!(
+                "  {}✓{} Cargo shim  active {}({}){}",
+                style.green,
+                style.reset,
+                style.dim,
+                pretty_display_path(sp),
+                style.reset
+            );
+        }
+
+        println!();
+        if shim_active {
+            println!(
+                "{}Ready!{} Run {}{}cargo build --release{}{} inside any Rust workspace.",
+                style.bold, style.reset, style.cyan, style.bold, style.reset, style.reset
+            );
+        } else {
+            println!(
+                "{}Ready!{} Run {}{}shardc cargo build --release{}{} inside any Rust workspace.",
+                style.bold, style.reset, style.cyan, style.bold, style.reset, style.reset
+            );
+        }
+        if let Some(ref tid) = tenant_id {
+            let tok_part = token_id
+                .as_deref()
+                .map(|t| format!(" · token {t}"))
+                .unwrap_or_default();
+            println!(
+                "{}Role: {role} · tenant {tid}{tok_part}{}",
+                style.dim, style.reset
             );
         }
     }
@@ -1825,6 +2053,52 @@ k = 1";
                 &local_default
             ),
             "https://cli.example:9876"
+        );
+    }
+
+    #[test]
+    fn login_ui_helpers_format_banner_and_cluster_summary() {
+        assert!(is_cloud_coordinator_url(DEFAULT_CLOUD_COORDINATOR_URL));
+        assert!(is_cloud_coordinator_url("https://build.shardc.dev:9876/"));
+        assert!(!is_cloud_coordinator_url("https://build.internal:9876"));
+
+        assert_eq!(
+            coordinator_display_host("https://build.shardc.dev:9876/"),
+            "build.shardc.dev:9876"
+        );
+
+        let plain = CliStyle::for_tty(false);
+        let banner = render_login_banner("Connect to shardc Cloud", &plain);
+        let lines: Vec<&str> = banner.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].chars().count(), lines[1].chars().count());
+        assert_eq!(lines[0].chars().count(), lines[2].chars().count());
+        assert!(lines[1].contains("shardc login · Connect to shardc Cloud"));
+
+        let pro = crate::proto::TenantQuotasProto {
+            fair_share_weight: 4,
+            max_concurrent_jobs: 128,
+            max_private_cas_bytes: 100 * 1024 * 1024 * 1024,
+            max_session_pin_bytes: 0,
+            max_active_compile_ms: None,
+            trial_expires_at_unix_secs: None,
+        };
+        assert_eq!(
+            format_login_cluster_summary(&pro),
+            "128 cloud CPUs · 100 GiB private CAS · 4x priority"
+        );
+
+        let starter = crate::proto::TenantQuotasProto {
+            fair_share_weight: 1,
+            max_concurrent_jobs: 32,
+            max_private_cas_bytes: 20 * 1024 * 1024 * 1024,
+            max_session_pin_bytes: 0,
+            max_active_compile_ms: None,
+            trial_expires_at_unix_secs: None,
+        };
+        assert_eq!(
+            format_login_cluster_summary(&starter),
+            "32 cloud CPUs · 20 GiB private CAS"
         );
     }
 }

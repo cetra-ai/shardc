@@ -98,10 +98,14 @@ with open(".github/actions/setup-shardc/action.yml", "r", encoding="utf-8") as f
 
 assert isinstance(action, dict), "action.yml must parse to a mapping"
 inputs = action.get("inputs", {})
-for req_input in ("coordinator-url", "token"):
-    assert req_input in inputs and inputs[req_input].get("required") is True, (
-        f"action.yml must require input {req_input!r}"
-    )
+assert "token" in inputs and inputs["token"].get("required") is True, (
+    "action.yml must require input 'token'"
+)
+assert (
+    "coordinator-url" in inputs
+    and inputs["coordinator-url"].get("required") is False
+    and inputs["coordinator-url"].get("default") == "https://build.shardc.dev:9876"
+), "action.yml must default 'coordinator-url' to https://build.shardc.dev:9876"
 
 outputs = action.get("outputs", {})
 for req_output in ("binary-path", "config-path", "token-file"):
@@ -261,6 +265,7 @@ HAPPY_DIR="$TMP_DIR/bin"
 HAPPY_HOME="$TMP_DIR/home"
 mkdir -p "$HAPPY_HOME"
 HOME="$HAPPY_HOME" \
+XDG_CONFIG_HOME="$HAPPY_HOME/.config" \
 CI="" \
 SHELL="/bin/bash" \
 SHARDC_DOWNLOAD_BASE_URL="$BASE_URL" \
@@ -315,6 +320,7 @@ fi
 
 # Re-run install.sh with the same HOME to verify idempotency
 HOME="$HAPPY_HOME" \
+XDG_CONFIG_HOME="$HAPPY_HOME/.config" \
 CI="" \
 SHELL="/bin/bash" \
 SHARDC_DOWNLOAD_BASE_URL="$BASE_URL" \
@@ -465,6 +471,7 @@ mkdir -p "$RO_HOME"
 printf '# existing read-only bashrc\n' > "$RO_HOME/.bashrc"
 chmod 0444 "$RO_HOME/.bashrc"
 HOME="$RO_HOME" \
+XDG_CONFIG_HOME="$RO_HOME/.config" \
 CI="" \
 SHELL="/bin/bash" \
 SHARDC_DOWNLOAD_BASE_URL="$BASE_URL" \
@@ -480,7 +487,47 @@ if grep -Fq '# shardc' "$RO_HOME/.bashrc"; then
   echo "ERROR: read-only .bashrc should not have been modified" >&2
   exit 1
 fi
-echo "PASS: --no-shim, SHARDC_NO_SHIM, CI mode, and read-only rc checks passed"
+
+# 4e. Fish shell conf.d installation, syntax check, and idempotency
+FISH_DIR="$TMP_DIR/bin-fish"
+FISH_HOME="$TMP_DIR/home-fish"
+mkdir -p "$FISH_HOME"
+HOME="$FISH_HOME" \
+XDG_CONFIG_HOME="$FISH_HOME/.config" \
+CI="" \
+SHELL="/usr/bin/fish" \
+SHARDC_DOWNLOAD_BASE_URL="$BASE_URL" \
+SHARDC_VERSION="v0.1.0" \
+SHARDC_INSTALL_DIR="$FISH_DIR" \
+  sh scripts/install.sh
+
+FISH_CONF="$FISH_HOME/.config/fish/conf.d/shardc.fish"
+if [ ! -f "$FISH_CONF" ]; then
+  echo "Expected Fish conf.d file at $FISH_CONF" >&2
+  exit 1
+fi
+if ! grep -Fq "$FISH_HOME/.shardc/shims" "$FISH_CONF" || ! grep -Fq "$FISH_DIR" "$FISH_CONF"; then
+  echo "ERROR: $FISH_CONF missing shim or install dir" >&2
+  cat "$FISH_CONF" >&2
+  exit 1
+fi
+if command -v fish >/dev/null 2>&1; then
+  fish -n "$FISH_CONF"
+fi
+# Re-run to verify idempotency
+HOME="$FISH_HOME" \
+XDG_CONFIG_HOME="$FISH_HOME/.config" \
+CI="" \
+SHELL="/usr/bin/fish" \
+SHARDC_DOWNLOAD_BASE_URL="$BASE_URL" \
+SHARDC_VERSION="v0.1.0" \
+SHARDC_INSTALL_DIR="$FISH_DIR" \
+  sh scripts/install.sh
+if [ "$(grep -Fc '# shardc' "$FISH_CONF")" -ne 1 ]; then
+  echo "ERROR: $FISH_CONF should remain idempotent on re-run" >&2
+  exit 1
+fi
+echo "PASS: --no-shim, SHARDC_NO_SHIM, CI mode, read-only rc, and Fish conf.d checks passed"
 
 echo "=== Check 5: Dockerfile, .dockerignore & docs/DEPLOY_CLOUD.md structural checks ==="
 python3 - <<'PY'
