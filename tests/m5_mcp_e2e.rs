@@ -654,3 +654,111 @@ async fn e2e_mcp_status_against_live_coordinator() {
         "expected exit 0, got {exit_status:?}"
     );
 }
+
+#[tokio::test]
+async fn e2e_mcp_doctor_inspects_explicit_dir_and_handles_non_cargo_dir() {
+    let env = McpTestEnv::new();
+    let ws = env._root.path().join("ws");
+    let empty_dir = env._root.path().join("empty_dir");
+    fs::create_dir_all(ws.join("src")).expect("create ws/src");
+    fs::create_dir_all(&empty_dir).expect("create empty_dir");
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"mcp-doc-ws\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("write Cargo.toml");
+    fs::write(ws.join("src").join("lib.rs"), "pub fn ping() -> u32 { 1 }\n")
+        .expect("write src/lib.rs");
+
+    let host_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
+    let rustup_home = std::env::var("RUSTUP_HOME").ok().or_else(|| {
+        std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(|h| PathBuf::from(h).join(".rustup").to_string_lossy().into_owned())
+    });
+    let mut extra_env: Vec<(&str, &str)> = vec![("PATH", &host_path)];
+    if let Some(ref rh) = rustup_home {
+        extra_env.push(("RUSTUP_HOME", rh));
+    }
+
+    let mut client = env.spawn_mcp(&[], &extra_env);
+
+    let init_resp = client
+        .request(
+            1,
+            "initialize",
+            Some(json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "m5-e2e", "version": "0.1.0" }
+            })),
+        )
+        .await;
+    assert_eq!(init_resp["result"]["protocolVersion"], json!("2024-11-05"));
+    client.notify("notifications/initialized", None).await;
+
+    let find_check = |report: &Value, id: &str| -> Value {
+        report["sections"]
+            .as_array()
+            .expect("doctor sections array")
+            .iter()
+            .flat_map(|s| s["checks"].as_array().into_iter().flatten())
+            .find(|c| c["id"] == json!(id))
+            .unwrap_or_else(|| panic!("missing {id} doctor check in {report}"))
+            .clone()
+    };
+
+    // 1. Omitted `dir` in empty `work_dir` -> workspace.project is "skip".
+    let implicit_resp = client
+        .request(
+            2,
+            "tools/call",
+            Some(json!({
+                "name": "shardc_doctor"
+            })),
+        )
+        .await;
+    let (implicit_json, implicit_err) = parse_tool_result(&implicit_resp);
+    assert!(!implicit_err, "shardc_doctor must return isError=false");
+    let proj_implicit = find_check(&implicit_json, "workspace.project");
+    assert_eq!(proj_implicit["status"], json!("skip"));
+    assert_eq!(proj_implicit["primary"], json!("Not in a Cargo workspace"));
+
+    // 2. Explicit `dir` pointing to Cargo workspace -> workspace.project is "pass".
+    let ws_resp = client
+        .request(
+            3,
+            "tools/call",
+            Some(json!({
+                "name": "shardc_doctor",
+                "arguments": { "dir": ws.to_str().expect("UTF-8 ws") }
+            })),
+        )
+        .await;
+    let (ws_json, ws_err) = parse_tool_result(&ws_resp);
+    assert!(!ws_err, "shardc_doctor must return isError=false");
+    let proj_ws = find_check(&ws_json, "workspace.project");
+    assert_eq!(proj_ws["status"], json!("pass"), "proj_ws={proj_ws}");
+
+    // 3. Explicit `dir` pointing to non-Cargo directory -> workspace.project is "fail".
+    let empty_resp = client
+        .request(
+            4,
+            "tools/call",
+            Some(json!({
+                "name": "shardc_doctor",
+                "arguments": { "dir": empty_dir.to_str().expect("UTF-8 empty_dir") }
+            })),
+        )
+        .await;
+    let (empty_json, empty_err) = parse_tool_result(&empty_resp);
+    assert!(!empty_err, "shardc_doctor must return isError=false");
+    let proj_empty = find_check(&empty_json, "workspace.project");
+    assert_eq!(proj_empty["status"], json!("fail"), "proj_empty={proj_empty}");
+
+    let exit_status = client.close_and_wait().await;
+    assert!(
+        exit_status.success(),
+        "expected exit 0, got {exit_status:?}"
+    );
+}
