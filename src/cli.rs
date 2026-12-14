@@ -233,10 +233,14 @@ pub enum Command {
         args: Vec<String>,
     },
     Daemon {
-        #[arg(long)]
+        /// Override Unix socket path
+        #[arg(long, global = true)]
         socket: Option<PathBuf>,
+        /// Idle shutdown timeout in seconds (applies to foreground daemon or restart)
         #[arg(long)]
         idle_timeout: Option<u64>,
+        #[command(subcommand)]
+        action: Option<DaemonCommand>,
     },
     Hydrate {
         path: Option<PathBuf>,
@@ -342,6 +346,49 @@ pub enum Command {
         /// Maximum execution timeout in seconds for shardc_cargo (default 300, max 1800)
         #[arg(long, default_value_t = 300)]
         default_timeout_secs: u64,
+    },
+}
+
+#[derive(Debug, Clone, clap::Subcommand)]
+pub enum DaemonCommand {
+    /// Show live status of the local shardc daemon
+    Status {
+        /// Output daemon info as JSON
+        #[arg(long)]
+        json: bool,
+        /// Override TLS CA certificate path (affects socket fingerprint)
+        #[arg(long)]
+        tls_ca_cert: Option<PathBuf>,
+        /// Override auth token file path (affects socket fingerprint)
+        #[arg(long)]
+        auth_token_file: Option<PathBuf>,
+    },
+    /// Gracefully stop the local shardc daemon
+    Stop {
+        /// Stop even if active builds or client connections exist, or if the daemon speaks an older protocol
+        #[arg(long)]
+        force: bool,
+        /// Override TLS CA certificate path (affects socket fingerprint)
+        #[arg(long)]
+        tls_ca_cert: Option<PathBuf>,
+        /// Override auth token file path (affects socket fingerprint)
+        #[arg(long)]
+        auth_token_file: Option<PathBuf>,
+    },
+    /// Gracefully restart the local shardc daemon
+    Restart {
+        /// Restart even if active builds or client connections exist, or if the daemon speaks an older protocol
+        #[arg(long)]
+        force: bool,
+        /// Override idle timeout in seconds for the newly started daemon
+        #[arg(long)]
+        idle_timeout: Option<u64>,
+        /// Override TLS CA certificate path (affects socket fingerprint)
+        #[arg(long)]
+        tls_ca_cert: Option<PathBuf>,
+        /// Override auth token file path (affects socket fingerprint)
+        #[arg(long)]
+        auth_token_file: Option<PathBuf>,
     },
 }
 
@@ -895,9 +942,11 @@ mod tests {
                 Command::Daemon {
                     socket,
                     idle_timeout,
+                    action,
                 } => {
                     assert_eq!(socket, Some(PathBuf::from("/tmp/custom.sock")));
                     assert_eq!(idle_timeout, Some(120));
+                    assert!(action.is_none());
                 }
                 other => panic!("expected Daemon, got {other:?}"),
             },
@@ -911,6 +960,123 @@ mod tests {
             | Invocation::CcWrapper { .. }
             | Invocation::CargoShim { .. } => panic!("expected Command"),
         }
+    }
+
+    #[test]
+    fn cli_parses_daemon_lifecycle_subcommands() {
+        match parse_invocation(&args(&["shardc", "daemon", "status"]), false).unwrap() {
+            Invocation::Command(cli) => match cli.command {
+                Command::Daemon {
+                    socket,
+                    idle_timeout,
+                    action:
+                        Some(DaemonCommand::Status {
+                            json,
+                            tls_ca_cert,
+                            auth_token_file,
+                        }),
+                } => {
+                    assert_eq!(socket, None);
+                    assert_eq!(idle_timeout, None);
+                    assert!(!json);
+                    assert_eq!(tls_ca_cert, None);
+                    assert_eq!(auth_token_file, None);
+                }
+                other => panic!("expected Daemon status, got {other:?}"),
+            },
+            other => panic!("expected Command, got {other:?}"),
+        }
+
+        match parse_invocation(
+            &args(&["shardc", "daemon", "status", "--socket", "/tmp/a.sock", "--json"]),
+            false,
+        )
+        .unwrap()
+        {
+            Invocation::Command(cli) => match cli.command {
+                Command::Daemon {
+                    socket,
+                    action: Some(DaemonCommand::Status { json, .. }),
+                    ..
+                } => {
+                    assert_eq!(socket, Some(PathBuf::from("/tmp/a.sock")));
+                    assert!(json);
+                }
+                other => panic!("expected Daemon status, got {other:?}"),
+            },
+            other => panic!("expected Command, got {other:?}"),
+        }
+
+        match parse_invocation(
+            &args(&["shardc", "daemon", "--socket", "/tmp/a.sock", "status"]),
+            false,
+        )
+        .unwrap()
+        {
+            Invocation::Command(cli) => match cli.command {
+                Command::Daemon {
+                    socket,
+                    action: Some(DaemonCommand::Status { json, .. }),
+                    ..
+                } => {
+                    assert_eq!(socket, Some(PathBuf::from("/tmp/a.sock")));
+                    assert!(!json);
+                }
+                other => panic!("expected Daemon status, got {other:?}"),
+            },
+            other => panic!("expected Command, got {other:?}"),
+        }
+
+        match parse_invocation(&args(&["shardc", "daemon", "stop", "--force"]), false).unwrap() {
+            Invocation::Command(cli) => match cli.command {
+                Command::Daemon {
+                    action: Some(DaemonCommand::Stop { force, .. }),
+                    ..
+                } => assert!(force),
+                other => panic!("expected Daemon stop, got {other:?}"),
+            },
+            other => panic!("expected Command, got {other:?}"),
+        }
+
+        match parse_invocation(
+            &args(&[
+                "shardc",
+                "daemon",
+                "restart",
+                "--idle-timeout",
+                "30",
+                "--force",
+            ]),
+            false,
+        )
+        .unwrap()
+        {
+            Invocation::Command(cli) => match cli.command {
+                Command::Daemon {
+                    action:
+                        Some(DaemonCommand::Restart {
+                            force,
+                            idle_timeout,
+                            ..
+                        }),
+                    ..
+                } => {
+                    assert!(force);
+                    assert_eq!(idle_timeout, Some(30));
+                }
+                other => panic!("expected Daemon restart, got {other:?}"),
+            },
+            other => panic!("expected Command, got {other:?}"),
+        }
+
+        assert!(
+            parse_invocation(
+                &args(&["shardc", "daemon", "status", "--idle-timeout", "30"]),
+                false
+            )
+            .is_err(),
+            "daemon status must reject --idle-timeout"
+        );
     }
 
     #[test]

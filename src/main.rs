@@ -1,9 +1,10 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use shardc::cli::{Cli, Command, Invocation, PrewarmCommand, parse_invocation};
+use shardc::cli::{Cli, Command, DaemonCommand, Invocation, PrewarmCommand, parse_invocation};
 use shardc::client::cargo_cmd::run_cargo;
 use shardc::client::daemon::run_daemon;
+use shardc::client::daemon_cli::{run_daemon_restart, run_daemon_status, run_daemon_stop};
 use shardc::client::doctor::{DoctorOptions, run_doctor};
 use shardc::client::hydrate::{run_hydrate, run_rustdoc_wrapper};
 use shardc::client::onboard::{
@@ -105,6 +106,9 @@ fn run() -> anyhow::Result<i32> {
                     | Command::Tenant { .. }
                     | Command::Prewarm {
                         action: PrewarmCommand::Stats { .. } | PrewarmCommand::GenerateSeed { .. },
+                    }
+                    | Command::Daemon {
+                        action: Some(_), ..
                     },
                 ..
             })
@@ -212,6 +216,9 @@ fn run() -> anyhow::Result<i32> {
                     | Command::Enable { .. }
                     | Command::Disable { .. }
                     | Command::Mcp { .. }
+                    | Command::Daemon {
+                        action: Some(_), ..
+                    }
             ) {
                 return match cli.command {
                     Command::Login {
@@ -302,6 +309,61 @@ fn run() -> anyhow::Result<i32> {
                             },
                         ))?;
                         Ok(0)
+                    }
+                    Command::Daemon {
+                        socket,
+                        idle_timeout: top_idle_timeout,
+                        action: Some(action),
+                    } => match action {
+                        DaemonCommand::Status {
+                            json,
+                            tls_ca_cert,
+                            auth_token_file,
+                        } => {
+                            if top_idle_timeout.is_some() {
+                                anyhow::bail!(
+                                    "--idle-timeout is only valid for `shardc daemon` or `shardc daemon restart`"
+                                );
+                            }
+                            rt.block_on(run_daemon_status(
+                                cli.config.as_deref(),
+                                socket.as_deref(),
+                                tls_ca_cert.or(cli.tls_ca_cert),
+                                auth_token_file.or(cli.auth_token_file),
+                                json,
+                            ))
+                        }
+                        DaemonCommand::Stop {
+                            force,
+                            tls_ca_cert,
+                            auth_token_file,
+                        } => {
+                            if top_idle_timeout.is_some() {
+                                anyhow::bail!(
+                                    "--idle-timeout is only valid for `shardc daemon` or `shardc daemon restart`"
+                                );
+                            }
+                            rt.block_on(run_daemon_stop(
+                                cli.config.as_deref(),
+                                socket.as_deref(),
+                                tls_ca_cert.or(cli.tls_ca_cert),
+                                auth_token_file.or(cli.auth_token_file),
+                                force,
+                            ))
+                        }
+                        DaemonCommand::Restart {
+                            force,
+                            idle_timeout,
+                            tls_ca_cert,
+                            auth_token_file,
+                        } => rt.block_on(run_daemon_restart(
+                            cli.config.as_deref(),
+                            socket.as_deref(),
+                            idle_timeout.or(top_idle_timeout),
+                            tls_ca_cert.or(cli.tls_ca_cert),
+                            auth_token_file.or(cli.auth_token_file),
+                            force,
+                        )),
                     }
                     _ => unreachable!(),
                 };
@@ -726,6 +788,7 @@ fn run() -> anyhow::Result<i32> {
                 Command::Daemon {
                     socket,
                     idle_timeout,
+                    action: None,
                 } => {
                     rt.block_on(run_daemon(&config, socket.as_deref(), idle_timeout))?;
                     Ok(0)
@@ -897,7 +960,10 @@ fn run() -> anyhow::Result<i32> {
                 | Command::Doctor { .. }
                 | Command::Enable { .. }
                 | Command::Disable { .. }
-                | Command::Mcp { .. } => {
+                | Command::Mcp { .. }
+                | Command::Daemon {
+                    action: Some(_), ..
+                } => {
                     unreachable!("handled before Config::load")
                 }
             }
