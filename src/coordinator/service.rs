@@ -23,7 +23,8 @@ use crate::action_key::{
 };
 use crate::cas::{
     CasBlobKey, CasError, CasStore, CasWriter, HotChunkCache, PinGuard, ZSTD_LEVEL_DEFAULT,
-    adaptive_zstd_level, compress_chunk_level, decode_inline_blob, decompress_chunk,
+    adaptive_zstd_level, compress_chunk_level, decode_inline_blob, decode_inline_blobs_bounded,
+    decompress_chunk,
     encode_inline_blob, hot_chunks_from_inline_blob, inline_blob_from_hot_chunks,
     resolve_download_zstd_level, spawn_stream_encode_file_chunks_with_level,
 };
@@ -74,7 +75,8 @@ use crate::proto::{
     LeasePrewarmSpecsResponse, LinkFallbackEvent, LinkMode, ListAdminEventsRequest,
     ListAdminEventsResponse, ListBuildsRequest, ListBuildsResponse, ListTokensRequest,
     ListTokensResponse, ListWorkersRequest, ListWorkersResponse, MAX_GRPC_MESSAGE_BYTES,
-    MAX_INLINE_INPUT_FILE_BYTES, MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES,
+    MAX_INLINE_INPUT_BLOBS, MAX_INLINE_INPUT_FILE_BYTES, MAX_INLINE_INPUT_TOTAL_BYTES,
+    MAX_INLINE_OUTPUT_BLOBS, MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES,
     MissingBlobsEvent, OutputFile, PROTOCOL_VERSION, PipelinedMetadataEvent, PoolQueueDepth,
     PrepareActionRequest, PrepareActionResponse, PresignedBlobUrl, PrewarmReportOutcomeProto,
     PutCObjectResultRequest, PutCObjectResultResponse, ReleaseSessionLeaseRequest,
@@ -368,6 +370,34 @@ fn record_visibility_blobs_batch_anyhow(
     Ok(())
 }
 
+fn record_ingested_inline_pairs(
+    state: &CoordinatorState,
+    caller_namespace: &str,
+    worker_token_id: Option<&str>,
+    pairs: &[(String, u64)],
+    is_client_upload: bool,
+) -> anyhow::Result<()> {
+    if pairs.is_empty() {
+        return Ok(());
+    }
+    if let Some(tid) = worker_token_id {
+        for (digest, _) in pairs {
+            state.record_worker_uploaded_digest(tid, digest);
+        }
+    }
+    record_visibility_blobs_batch_anyhow(state, caller_namespace, pairs)?;
+    for (d, sz) in pairs {
+        state.enqueue_s3_spill(d.clone(), *sz);
+    }
+    if is_client_upload {
+        let total_bytes: u64 = pairs
+            .iter()
+            .fold(0u64, |acc, (_, sz)| acc.saturating_add(*sz));
+        state.usage.record_cas_upload(caller_namespace, total_bytes);
+    }
+    Ok(())
+}
+
 fn record_ingested_inline_blobs(
     state: &CoordinatorState,
     caller_namespace: &str,
@@ -378,26 +408,17 @@ fn record_ingested_inline_blobs(
     if verified_bytes.is_empty() {
         return Ok(());
     }
-    if let Some(tid) = worker_token_id {
-        for digest in verified_bytes.keys() {
-            state.record_worker_uploaded_digest(tid, digest);
-        }
-    }
     let pairs: Vec<(String, u64)> = verified_bytes
         .iter()
         .map(|(d, raw)| (d.clone(), raw.len() as u64))
         .collect();
-    record_visibility_blobs_batch_anyhow(state, caller_namespace, &pairs)?;
-    for (d, sz) in &pairs {
-        state.enqueue_s3_spill(d.clone(), *sz);
-    }
-    if is_client_upload {
-        let total_bytes: u64 = pairs
-            .iter()
-            .fold(0u64, |acc, (_, sz)| acc.saturating_add(*sz));
-        state.usage.record_cas_upload(caller_namespace, total_bytes);
-    }
-    Ok(())
+    record_ingested_inline_pairs(
+        state,
+        caller_namespace,
+        worker_token_id,
+        &pairs,
+        is_client_upload,
+    )
 }
 
 fn non_system_tenant_opt(ns: &str) -> Option<String> {
@@ -552,18 +573,127 @@ fn assign_max_cached_binary_bytes(
 }
 
 type IngestedInlineBlobs = (Vec<PinGuard>, HashMap<String, Vec<u8>>);
+type IngestedInlineInputMeta = (Vec<PinGuard>, Vec<(String, u64)>);
 
-fn ingest_inline_blobs_blocking(
+/// Streams untrusted client `inline_inputs` into CAS while enforcing strict
+/// count, per-blob, cumulative decoded byte, and uniqueness bounds.
+/// Two-phase: decodes and verifies *all* blobs first so a failing blob never
+/// leaves partial unaccounted writes in coordinator CAS, then persists each
+/// verified blob and drops its `Vec<u8>` immediately.
+fn ingest_inline_inputs_blocking(
     cas: Arc<CasStore>,
     blobs: Vec<InlineBlob>,
-) -> anyhow::Result<IngestedInlineBlobs> {
-    let mut pins = Vec::with_capacity(blobs.len());
-    let mut verified_bytes = HashMap::with_capacity(blobs.len());
-    for blob in blobs {
-        let (digest, raw) = decode_inline_blob(blob, MAX_INLINE_OUTPUT_TOTAL_BYTES)?;
-        if verified_bytes.contains_key(&digest) {
-            continue;
+) -> anyhow::Result<IngestedInlineInputMeta> {
+    let decoded = decode_inline_blobs_bounded(
+        blobs,
+        MAX_INLINE_INPUT_BLOBS,
+        MAX_INLINE_INPUT_FILE_BYTES,
+        MAX_INLINE_INPUT_TOTAL_BYTES,
+    )?;
+    let mut pins = Vec::with_capacity(decoded.len());
+    let mut ingested_meta = Vec::with_capacity(decoded.len());
+
+    for (digest, raw) in decoded {
+        let raw_len = raw.len();
+        let key = CasBlobKey::new(&digest, false);
+        let pin = match cas.pin(&key, CAS_PIN_GRACE) {
+            Ok(pin) => pin,
+            Err(_) => {
+                let (_digest, pin) =
+                    cas.put_bytes_and_pin(Some(&digest), false, &raw, CAS_PIN_GRACE)?;
+                pin
+            }
+        };
+        drop(raw);
+        pins.push(pin);
+        ingested_meta.push((digest, raw_len as u64));
+    }
+    Ok((pins, ingested_meta))
+}
+
+/// Builds a digest -> `size_bytes` lookup map from declared worker outputs,
+/// rejecting conflicting `size_bytes` for the same digest.
+fn build_expected_output_sizes(outputs: &[OutputFile]) -> anyhow::Result<HashMap<String, u64>> {
+    let mut expected = HashMap::with_capacity(outputs.len());
+    for out in outputs {
+        if let Some(&prev) = expected.get(&out.digest) {
+            anyhow::ensure!(
+                prev == out.size_bytes,
+                "conflicting declared output size_bytes for digest {}: {prev} vs {}",
+                out.digest,
+                out.size_bytes
+            );
+        } else {
+            expected.insert(out.digest.clone(), out.size_bytes);
         }
+    }
+    Ok(expected)
+}
+
+/// Ingests worker-emitted `inline_outputs` into CAS under strict count,
+/// per-blob, cumulative decoded byte, uniqueness, output-membership, and
+/// exact-size bounds.
+/// Two-phase: verifies all blobs against `expected_outputs` before writing any
+/// blob to coordinator CAS so a failing batch leaves zero unaccounted blobs.
+fn ingest_inline_outputs_blocking(
+    cas: Arc<CasStore>,
+    blobs: Vec<InlineBlob>,
+    expected_outputs: &[OutputFile],
+) -> anyhow::Result<IngestedInlineBlobs> {
+    anyhow::ensure!(
+        blobs.len() <= MAX_INLINE_OUTPUT_BLOBS,
+        "inline_outputs count {} exceeds MAX_INLINE_OUTPUT_BLOBS ({MAX_INLINE_OUTPUT_BLOBS})",
+        blobs.len()
+    );
+    let expected = build_expected_output_sizes(expected_outputs)?;
+    for blob in &blobs {
+        let Some(&expected_size) = expected.get(&blob.digest) else {
+            anyhow::bail!(
+                "inline_outputs digest {} is not referenced by declared outputs",
+                blob.digest
+            );
+        };
+        anyhow::ensure!(
+            expected_size <= MAX_INLINE_OUTPUT_FILE_BYTES as u64,
+            "inline_outputs digest {} declared size {expected_size} exceeds MAX_INLINE_OUTPUT_FILE_BYTES ({MAX_INLINE_OUTPUT_FILE_BYTES})",
+            blob.digest
+        );
+        anyhow::ensure!(
+            blob.data.len() <= MAX_INLINE_OUTPUT_FILE_BYTES,
+            "inline_outputs digest {} wire size {} exceeds MAX_INLINE_OUTPUT_FILE_BYTES ({MAX_INLINE_OUTPUT_FILE_BYTES})",
+            blob.digest,
+            blob.data.len()
+        );
+        let declared_len = if blob.is_zstd {
+            blob.raw_len
+        } else {
+            blob.data.len() as u64
+        };
+        anyhow::ensure!(
+            declared_len == expected_size,
+            "inline_outputs digest {} declared length {declared_len} does not match expected size_bytes {expected_size}",
+            blob.digest
+        );
+    }
+
+    let decoded = decode_inline_blobs_bounded(
+        blobs,
+        MAX_INLINE_OUTPUT_BLOBS,
+        MAX_INLINE_OUTPUT_FILE_BYTES,
+        MAX_INLINE_OUTPUT_TOTAL_BYTES,
+    )?;
+    for (digest, raw) in &decoded {
+        let expected_size = expected[digest];
+        anyhow::ensure!(
+            raw.len() as u64 == expected_size,
+            "inline_outputs digest {digest} decoded length {} does not match expected size_bytes {expected_size}",
+            raw.len()
+        );
+    }
+
+    let mut pins = Vec::with_capacity(decoded.len());
+    let mut verified_bytes = HashMap::with_capacity(decoded.len());
+    for (digest, raw) in decoded {
         let key = CasBlobKey::new(&digest, false);
         let pin = match cas.pin(&key, CAS_PIN_GRACE) {
             Ok(pin) => pin,
@@ -591,6 +721,9 @@ fn collect_inline_outputs_blocking(
     let mut running_total = 0usize;
     let mut inline_blobs = Vec::new();
     for out in outputs {
+        if inline_blobs.len() >= MAX_INLINE_OUTPUT_BLOBS {
+            break;
+        }
         if omit_stub_eligible && crate::stub::is_stub_eligible_output(&out.rel_path) {
             continue;
         }
@@ -3606,6 +3739,12 @@ impl ExecutionService for ExecutionServiceImpl {
                     obj.size_bytes
                 )));
             }
+            if inline.data.len() > MAX_INLINE_OUTPUT_FILE_BYTES {
+                return Err(Status::invalid_argument(format!(
+                    "inline_object wire size {} exceeds MAX_INLINE_OUTPUT_FILE_BYTES ({MAX_INLINE_OUTPUT_FILE_BYTES})",
+                    inline.data.len()
+                )));
+            }
             let declared_len = if inline.is_zstd {
                 inline.raw_len
             } else {
@@ -3723,8 +3862,8 @@ impl ExecutionService for ExecutionServiceImpl {
         let max_pin_bytes = principal_max_pin_bytes(&principal);
         let access = self.state.dispatch_access_for_principal(&principal);
 
-        let _input_pin = if let Some(inline) = req.inline_preprocessed.clone() {
-            if inline.digest != req.preprocessed_digest {
+        let _input_pin = if let Some(ref inline_ref) = req.inline_preprocessed {
+            if inline_ref.digest != req.preprocessed_digest {
                 return Err(Status::invalid_argument(
                     "inline_preprocessed digest does not match preprocessed_digest",
                 ));
@@ -3735,10 +3874,16 @@ impl ExecutionService for ExecutionServiceImpl {
                     req.preprocessed_size_bytes
                 )));
             }
-            let declared_len = if inline.is_zstd {
-                inline.raw_len
+            if inline_ref.data.len() > MAX_INLINE_INPUT_FILE_BYTES {
+                return Err(Status::invalid_argument(format!(
+                    "inline_preprocessed wire size {} exceeds MAX_INLINE_INPUT_FILE_BYTES ({MAX_INLINE_INPUT_FILE_BYTES})",
+                    inline_ref.data.len()
+                )));
+            }
+            let declared_len = if inline_ref.is_zstd {
+                inline_ref.raw_len
             } else {
-                inline.data.len() as u64
+                inline_ref.data.len() as u64
             };
             if declared_len != req.preprocessed_size_bytes {
                 return Err(Status::invalid_argument(format!(
@@ -3746,6 +3891,7 @@ impl ExecutionService for ExecutionServiceImpl {
                     req.preprocessed_size_bytes
                 )));
             }
+            let inline = inline_ref.clone();
 
             let cas = Arc::clone(&self.state.cas);
             let admin_events = Arc::clone(&self.state.admin_events);
@@ -4089,6 +4235,7 @@ impl ExecutionService for ExecutionServiceImpl {
                     let _output_pin = if let Some(ref inline) = inline_object {
                         if inline.digest != obj.digest
                             || obj.size_bytes > MAX_INLINE_OUTPUT_FILE_BYTES as u64
+                            || inline.data.len() > MAX_INLINE_OUTPUT_FILE_BYTES
                         {
                             return Ok(Response::new(ExecuteCResponse {
                                 fallback_reason: "unverified_worker_output".to_string(),
@@ -4338,22 +4485,28 @@ impl ExecutionService for ExecutionServiceImpl {
         require_trial_within_limits(&self.state, &principal)?;
         register_principal_cas_quota(&self.state, &principal);
         let req = request.into_inner();
-        let Some(base_req) = req.base_request.clone() else {
-            return Err(Status::invalid_argument("missing base_request"));
-        };
-        if base_req.protocol_version != PROTOCOL_VERSION {
-            return Err(Status::invalid_argument(format!(
-                "unsupported protocol_version {}, expected {}",
-                base_req.protocol_version, PROTOCOL_VERSION
-            )));
+        {
+            let Some(base_ref) = req.base_request.as_ref() else {
+                return Err(Status::invalid_argument("missing base_request"));
+            };
+            if base_ref.protocol_version != PROTOCOL_VERSION {
+                return Err(Status::invalid_argument(format!(
+                    "unsupported protocol_version {}, expected {}",
+                    base_ref.protocol_version, PROTOCOL_VERSION
+                )));
+            }
+            validate_input_manifest(
+                &base_ref.input_manifest,
+                base_ref.link_mode,
+                &base_ref.target_triple,
+            )?;
         }
-        validate_input_manifest(
-            &base_req.input_manifest,
-            base_req.link_mode,
-            &base_req.target_triple,
-        )?;
         crate::coordinator::validate::validate_execute_shards_request(&req)
             .map_err(Status::invalid_argument)?;
+        let base_req = req
+            .base_request
+            .clone()
+            .expect("base_request validated above");
 
         let (tx, rx) = mpsc::channel(16);
         let state = Arc::clone(&self.state);
@@ -4436,15 +4589,15 @@ async fn run_execute_shards_task(
     let _inline_input_pins = if !base_req.inline_inputs.is_empty() {
         let cas = Arc::clone(&state.cas);
         let inline_inputs = base_req.inline_inputs.clone();
-        match tokio::task::spawn_blocking(move || ingest_inline_blobs_blocking(cas, inline_inputs))
+        match tokio::task::spawn_blocking(move || ingest_inline_inputs_blocking(cas, inline_inputs))
             .await
         {
-            Ok(Ok((pins, verified_bytes))) => {
-                if let Err(err) = record_ingested_inline_blobs(
+            Ok(Ok((pins, ingested_meta))) => {
+                if let Err(err) = record_ingested_inline_pairs(
                     &state,
                     &caller_namespace,
                     None,
-                    &verified_bytes,
+                    &ingested_meta,
                     true,
                 ) {
                     let _ = send_execute_shards_event(
@@ -4456,7 +4609,8 @@ async fn run_execute_shards_task(
                     .await;
                     return;
                 }
-                let skip_digests: Vec<String> = verified_bytes.keys().cloned().collect();
+                let skip_digests: Vec<String> =
+                    ingested_meta.into_iter().map(|(d, _)| d).collect();
                 post_record_visibility_quota_check(&state, &caller_namespace, skip_digests).await;
                 pins
             }
@@ -4734,8 +4888,13 @@ async fn run_execute_shards_task(
                                 let verified_bytes = if !sc.inline_outputs.is_empty() {
                                     let cas = Arc::clone(&state.cas);
                                     let inline_outputs = sc.inline_outputs;
+                                    let expected_outputs = shard_files.clone();
                                     match tokio::task::spawn_blocking(move || {
-                                        ingest_inline_blobs_blocking(cas, inline_outputs)
+                                        ingest_inline_outputs_blocking(
+                                            cas,
+                                            inline_outputs,
+                                            &expected_outputs,
+                                        )
                                     })
                                     .await
                                     {
@@ -5116,8 +5275,9 @@ async fn handle_w0_terminal_event(
 
             let (_inline_output_pins, verified_inline_map) = if !inline_outputs.is_empty() {
                 let cas = Arc::clone(&state.cas);
+                let expected_outputs = result.outputs.clone();
                 match tokio::task::spawn_blocking(move || {
-                    ingest_inline_blobs_blocking(cas, inline_outputs)
+                    ingest_inline_outputs_blocking(cas, inline_outputs, &expected_outputs)
                 })
                 .await
                 {
@@ -5444,6 +5604,7 @@ async fn run_bitcode_sharded_attempt(
         Arc::new(std::sync::Mutex::new(HashSet::new()));
     let peer_cpu_ms = Arc::new(AtomicU64::new(0));
     let mut emit_closed = false;
+    let mut seen_cgu_ids: HashSet<String> = HashSet::new();
 
     loop {
         tokio::select! {
@@ -5466,6 +5627,64 @@ async fn run_bitcode_sharded_attempt(
                     emit_closed = true;
                     continue;
                 };
+                if !crate::worker::bitcode::validate_bitcode_cgu_id(&emit.cgu_id) {
+                    tracing::warn!(
+                        parent_job_id = %parent_job_id,
+                        cgu_id_len = emit.cgu_id.len(),
+                        "bitcode shard0 emitted invalid cgu_id; ignoring"
+                    );
+                    continue;
+                }
+                if seen_cgu_ids.contains(&emit.cgu_id) {
+                    tracing::warn!(
+                        parent_job_id = %parent_job_id,
+                        cgu_id = %emit.cgu_id,
+                        "bitcode shard0 emitted duplicate cgu_id; ignoring"
+                    );
+                    continue;
+                }
+                if seen_cgu_ids.len() >= crate::worker::bitcode::MAX_WATCHED_BITCODE_CGUS {
+                    tracing::warn!(
+                        parent_job_id = %parent_job_id,
+                        cgu_id = %emit.cgu_id,
+                        count = seen_cgu_ids.len(),
+                        "bitcode shard0 exceeded MAX_WATCHED_BITCODE_CGUS; falling back locally"
+                    );
+                    send_local_bitcode_result(&shard0_tx, &parent_job_id, &emit.cgu_id).await;
+                    continue;
+                }
+                seen_cgu_ids.insert(emit.cgu_id.clone());
+                if CasStore::validate_digest(&emit.bc_digest).is_err() {
+                    tracing::warn!(
+                        parent_job_id = %parent_job_id,
+                        cgu_id = %emit.cgu_id,
+                        bc_digest = %emit.bc_digest,
+                        "bitcode shard0 emitted invalid bc_digest; falling back locally"
+                    );
+                    send_local_bitcode_result(&shard0_tx, &parent_job_id, &emit.cgu_id).await;
+                    continue;
+                }
+                if !emit.bc_zstd_inline.is_empty() {
+                    let raw_ok = emit.bc_raw_size > 0
+                        && emit.bc_raw_size
+                            <= crate::worker::bitcode::BITCODE_INLINE_MAX_RAW_BYTES as u64;
+                    let wire_ok = raw_ok
+                        && emit.bc_zstd_inline.len()
+                            <= crate::worker::bitcode::bitcode_inline_max_wire_bytes(
+                                emit.bc_raw_size as usize,
+                            );
+                    if !wire_ok {
+                        tracing::warn!(
+                            parent_job_id = %parent_job_id,
+                            cgu_id = %emit.cgu_id,
+                            inline_len = emit.bc_zstd_inline.len(),
+                            bc_raw_size = emit.bc_raw_size,
+                            "bitcode shard0 emitted invalid/bloated inline bc payload; falling back locally"
+                        );
+                        send_local_bitcode_result(&shard0_tx, &parent_job_id, &emit.cgu_id).await;
+                        continue;
+                    }
+                }
                 let task_state = Arc::clone(state);
                 let task_access = access.clone();
                 let task_caller_namespace = caller_namespace.to_string();
@@ -5483,15 +5702,6 @@ async fn run_bitcode_sharded_attempt(
 
                 broker_tasks.spawn(async move {
                     let _bc_pin = if emit.bc_zstd_inline.is_empty() {
-                        if CasStore::validate_digest(&emit.bc_digest).is_err() {
-                            send_local_bitcode_result(
-                                &task_shard0_tx,
-                                &task_parent_job_id,
-                                &emit.cgu_id,
-                            )
-                            .await;
-                            return None;
-                        }
                         let shard0_tids: Vec<&str> =
                             task_shard0_owner_token.as_deref().into_iter().collect();
                         if !task_state.verify_worker_output_provenance(
@@ -5634,6 +5844,26 @@ async fn run_bitcode_sharded_attempt(
                                         }
                                     }
                                 } else {
+                                    let raw_ok = done.obj_raw_size
+                                        <= crate::worker::bitcode::BITCODE_INLINE_MAX_RAW_BYTES
+                                            as u64;
+                                    let wire_ok = raw_ok
+                                        && done.obj_zstd_inline.len()
+                                            <= crate::worker::bitcode::bitcode_inline_max_wire_bytes(
+                                                done.obj_raw_size as usize,
+                                            );
+                                    if !wire_ok {
+                                        tracing::warn!(
+                                            parent_job_id = %task_parent_job_id,
+                                            cgu_id = %emit.cgu_id,
+                                            worker_id = %remote_worker_id,
+                                            inline_len = done.obj_zstd_inline.len(),
+                                            obj_raw_size = done.obj_raw_size,
+                                            "peer bitcode CGU worker returned invalid/bloated inline obj payload; retrying"
+                                        );
+                                        exclude = Some(remote_worker_id);
+                                        continue;
+                                    }
                                     None
                                 };
                                 if let Some(ref peer_tid) = peer_owner_token {
@@ -5739,8 +5969,13 @@ async fn run_bitcode_sharded_attempt(
 
                         let (_inline_output_pins, verified_inline_map) = if !inline_outputs.is_empty() {
                             let cas = Arc::clone(&state.cas);
+                            let expected_outputs = result.outputs.clone();
                             match tokio::task::spawn_blocking(move || {
-                                ingest_inline_blobs_blocking(cas, inline_outputs)
+                                ingest_inline_outputs_blocking(
+                                    cas,
+                                    inline_outputs,
+                                    &expected_outputs,
+                                )
                             })
                             .await
                             {
@@ -6191,8 +6426,13 @@ async fn run_sharded_attempt(
                                 let verified_bytes = if !sc.inline_outputs.is_empty() {
                                     let cas = Arc::clone(&state.cas);
                                     let inline_outputs = sc.inline_outputs;
+                                    let expected_outputs = shard_files.clone();
                                     match tokio::task::spawn_blocking(move || {
-                                        ingest_inline_blobs_blocking(cas, inline_outputs)
+                                        ingest_inline_outputs_blocking(
+                                            cas,
+                                            inline_outputs,
+                                            &expected_outputs,
+                                        )
                                     })
                                     .await
                                     {
@@ -6590,15 +6830,15 @@ async fn run_execute_task(
     let _inline_input_pins = if !req.inline_inputs.is_empty() {
         let cas = Arc::clone(&state.cas);
         let inline_inputs = req.inline_inputs.clone();
-        match tokio::task::spawn_blocking(move || ingest_inline_blobs_blocking(cas, inline_inputs))
+        match tokio::task::spawn_blocking(move || ingest_inline_inputs_blocking(cas, inline_inputs))
             .await
         {
-            Ok(Ok((pins, verified_bytes))) => {
-                if let Err(err) = record_ingested_inline_blobs(
+            Ok(Ok((pins, ingested_meta))) => {
+                if let Err(err) = record_ingested_inline_pairs(
                     &state,
                     &caller_namespace,
                     None,
-                    &verified_bytes,
+                    &ingested_meta,
                     true,
                 ) {
                     let _ = send_execute_event(
@@ -6610,7 +6850,8 @@ async fn run_execute_task(
                     .await;
                     return;
                 }
-                let skip_digests: Vec<String> = verified_bytes.keys().cloned().collect();
+                let skip_digests: Vec<String> =
+                    ingested_meta.into_iter().map(|(d, _)| d).collect();
                 post_record_visibility_quota_check(&state, &caller_namespace, skip_digests).await;
                 pins
             }
@@ -7036,19 +7277,32 @@ async fn run_execute_task(
                         && crate::stub::is_stub_eligible_output(&meta.rel_path);
                     let mut out_inline: Vec<InlineBlob> = Vec::new();
                     if let Some(inline) = pm.inline_blob {
-                        if inline.digest != meta.digest {
+                        let declared_len = if inline.is_zstd {
+                            inline.raw_len
+                        } else {
+                            inline.data.len() as u64
+                        };
+                        if inline.digest != meta.digest
+                            || meta.size_bytes > MAX_INLINE_OUTPUT_FILE_BYTES as u64
+                            || inline.data.len() > MAX_INLINE_OUTPUT_FILE_BYTES
+                            || declared_len != meta.size_bytes
+                        {
                             tracing::warn!(
                                 %action_key,
                                 %worker_id,
                                 meta_digest = %meta.digest,
                                 inline_digest = %inline.digest,
-                                "worker pipelined inline metadata mismatch"
+                                meta_size = meta.size_bytes,
+                                declared_len,
+                                wire_len = inline.data.len(),
+                                "worker pipelined inline metadata mismatch or oversized"
                             );
                             continue;
                         }
                         let cas = Arc::clone(&state.cas);
+                        let expected_outputs = vec![meta.clone()];
                         match tokio::task::spawn_blocking(move || {
-                            ingest_inline_blobs_blocking(cas, vec![inline])
+                            ingest_inline_outputs_blocking(cas, vec![inline], &expected_outputs)
                         })
                         .await
                         {
@@ -7228,8 +7482,13 @@ async fn run_execute_task(
                     if result.exit_code == 0 {
                         let (_inline_output_pins, verified_inline_map) = if !inline_outputs.is_empty() {
                             let cas = Arc::clone(&state.cas);
+                            let expected_outputs = result.outputs.clone();
                             match tokio::task::spawn_blocking(move || {
-                                ingest_inline_blobs_blocking(cas, inline_outputs)
+                                ingest_inline_outputs_blocking(
+                                    cas,
+                                    inline_outputs,
+                                    &expected_outputs,
+                                )
                             })
                             .await
                             {
@@ -23161,5 +23420,356 @@ mod tests {
         assert_eq!(modes.get("w-none").map(String::as_str), Some("none"));
         assert_eq!(modes.get("w-ns").map(String::as_str), Some("linux-ns"));
         assert_eq!(modes.get("w-kvm").map(String::as_str), Some("kvm-microvm"));
+    }
+
+    #[test]
+    fn ingest_inline_inputs_and_outputs_enforce_strict_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(
+            dir.path().join("cas"),
+            crate::cas::CasKeyMode::DigestOnly,
+            32 * 1024 * 1024,
+        )
+        .unwrap();
+
+        // 1. Inputs: 8 * 64 KiB = 512 KiB exact boundary succeeds and writes to CAS.
+        let mut ok_inputs = Vec::new();
+        for i in 0..8u8 {
+            let mut raw = vec![i; MAX_INLINE_INPUT_FILE_BYTES];
+            raw[0] = i;
+            let digest = blake3::hash(&raw).to_hex().to_string();
+            ok_inputs.push(encode_inline_blob(digest, raw));
+        }
+        let (pins, meta) =
+            ingest_inline_inputs_blocking(Arc::clone(&cas), ok_inputs.clone()).unwrap();
+        assert_eq!(pins.len(), 8);
+        assert_eq!(meta.len(), 8);
+        for (digest, sz) in &meta {
+            assert_eq!(*sz, MAX_INLINE_INPUT_FILE_BYTES as u64);
+            assert!(cas.touch_if_present(&CasBlobKey::new(digest, false)));
+        }
+
+        // 2. Inputs: 9 * 64 KiB = 576 KiB zip-bomb rejected on cumulative decoded cap.
+        let mut bomb_inputs = ok_inputs;
+        let extra_raw = vec![0x99u8; MAX_INLINE_INPUT_FILE_BYTES];
+        let extra_digest = blake3::hash(&extra_raw).to_hex().to_string();
+        bomb_inputs.push(encode_inline_blob(extra_digest.clone(), extra_raw));
+        let err = ingest_inline_inputs_blocking(Arc::clone(&cas), bomb_inputs).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds") || err.to_string().contains("too large"),
+            "{err:#}"
+        );
+        assert!(!cas.touch_if_present(&CasBlobKey::new(&extra_digest, false)));
+
+        // 3. Inputs: per-blob > 64 KiB rejected even if total <= 512 KiB.
+        let oversized_in = vec![0x55u8; MAX_INLINE_INPUT_FILE_BYTES + 1];
+        let oversized_in_digest = blake3::hash(&oversized_in).to_hex().to_string();
+        assert!(
+            ingest_inline_inputs_blocking(
+                Arc::clone(&cas),
+                vec![encode_inline_blob(oversized_in_digest, oversized_in)]
+            )
+            .is_err()
+        );
+
+        // 4. Inputs: count > MAX_INLINE_INPUT_BLOBS rejected.
+        let mut too_many = Vec::with_capacity(MAX_INLINE_INPUT_BLOBS + 1);
+        for i in 0..=MAX_INLINE_INPUT_BLOBS {
+            let raw = format!("b{i}").into_bytes();
+            let d = blake3::hash(&raw).to_hex().to_string();
+            too_many.push(encode_inline_blob(d, raw));
+        }
+        let err_count = ingest_inline_inputs_blocking(Arc::clone(&cas), too_many).unwrap_err();
+        assert!(
+            err_count.to_string().contains("exceeds limit"),
+            "{err_count:#}"
+        );
+
+        // 5. Outputs: 4 * 256 KiB = 1 MiB succeeds; 5th 256 KiB rejected; >256 KiB single blob rejected.
+        let make_out_file = |idx: usize, digest: &str, size_bytes: u64| OutputFile {
+            rel_path: format!("out_{idx}.rlib"),
+            digest: digest.to_string(),
+            size_bytes,
+            is_executable: false,
+        };
+        let mut ok_outputs = Vec::new();
+        let mut ok_expected = Vec::new();
+        for i in 0..4u8 {
+            let mut raw = vec![i; MAX_INLINE_OUTPUT_FILE_BYTES];
+            raw[0] = i;
+            let d = blake3::hash(&raw).to_hex().to_string();
+            ok_expected.push(make_out_file(i as usize, &d, raw.len() as u64));
+            ok_outputs.push(encode_inline_blob(d, raw));
+        }
+        let (out_pins, out_map) =
+            ingest_inline_outputs_blocking(Arc::clone(&cas), ok_outputs.clone(), &ok_expected)
+                .unwrap();
+        assert_eq!(out_pins.len(), 4);
+        assert_eq!(out_map.len(), 4);
+
+        let mut bomb_outputs = ok_outputs;
+        let mut bomb_expected = ok_expected;
+        let extra_out = vec![0x77u8; MAX_INLINE_OUTPUT_FILE_BYTES];
+        let extra_out_digest = blake3::hash(&extra_out).to_hex().to_string();
+        bomb_expected.push(make_out_file(4, &extra_out_digest, extra_out.len() as u64));
+        bomb_outputs.push(encode_inline_blob(extra_out_digest, extra_out));
+        assert!(
+            ingest_inline_outputs_blocking(Arc::clone(&cas), bomb_outputs, &bomb_expected).is_err()
+        );
+
+        let single_big_out = vec![0x66u8; MAX_INLINE_OUTPUT_FILE_BYTES + 1];
+        let single_big_digest = blake3::hash(&single_big_out).to_hex().to_string();
+        let single_big_expected = vec![make_out_file(
+            0,
+            &single_big_digest,
+            single_big_out.len() as u64,
+        )];
+        assert!(
+            ingest_inline_outputs_blocking(
+                Arc::clone(&cas),
+                vec![encode_inline_blob(single_big_digest, single_big_out)],
+                &single_big_expected,
+            )
+            .is_err()
+        );
+
+        // 6. Outputs: count > MAX_INLINE_OUTPUT_BLOBS, duplicate digest, unreferenced digest,
+        //    and size mismatch all rejected.
+        let mut too_many_out = Vec::with_capacity(MAX_INLINE_OUTPUT_BLOBS + 1);
+        let mut too_many_expected = Vec::with_capacity(MAX_INLINE_OUTPUT_BLOBS + 1);
+        for i in 0..=MAX_INLINE_OUTPUT_BLOBS {
+            let raw = format!("out{i}").into_bytes();
+            let d = blake3::hash(&raw).to_hex().to_string();
+            too_many_expected.push(make_out_file(i, &d, raw.len() as u64));
+            too_many_out.push(encode_inline_blob(d, raw));
+        }
+        assert!(
+            ingest_inline_outputs_blocking(Arc::clone(&cas), too_many_out, &too_many_expected)
+                .is_err()
+        );
+
+        let dup_raw = b"dup-output".to_vec();
+        let dup_d = blake3::hash(&dup_raw).to_hex().to_string();
+        let dup_expected = vec![make_out_file(0, &dup_d, dup_raw.len() as u64)];
+        let dup_blob = encode_inline_blob(dup_d, dup_raw);
+        assert!(
+            ingest_inline_outputs_blocking(
+                Arc::clone(&cas),
+                vec![dup_blob.clone(), dup_blob],
+                &dup_expected,
+            )
+            .is_err()
+        );
+
+        // 7. Two-phase atomicity & membership/size enforcement on a FRESH CAS:
+        //    a failing second blob, unreferenced digest, or mismatched size_bytes
+        //    must NEVER persist any blob into CAS (prevents quota-bypass partial writes).
+        let fresh_dir = tempfile::tempdir().unwrap();
+        let fresh_cas = CasStore::open(
+            fresh_dir.path().join("cas"),
+            crate::cas::CasKeyMode::DigestOnly,
+            32 * 1024 * 1024,
+        )
+        .unwrap();
+        let good_raw = vec![0xABu8; MAX_INLINE_INPUT_FILE_BYTES];
+        let good_digest = blake3::hash(&good_raw).to_hex().to_string();
+        let bad_blob = InlineBlob {
+            digest: "1".repeat(64),
+            data: b"wrong-digest-bytes".to_vec(),
+            is_zstd: false,
+            raw_len: 0,
+        };
+        assert!(
+            ingest_inline_inputs_blocking(
+                Arc::clone(&fresh_cas),
+                vec![
+                    encode_inline_blob(good_digest.clone(), good_raw.clone()),
+                    bad_blob.clone(),
+                ],
+            )
+            .is_err()
+        );
+        assert!(
+            !fresh_cas.touch_if_present(&CasBlobKey::new(&good_digest, false)),
+            "failed inline_inputs batch must not leave partial blob in CAS"
+        );
+
+        // Unreferenced output digest rejected without writing to CAS.
+        assert!(
+            ingest_inline_outputs_blocking(
+                Arc::clone(&fresh_cas),
+                vec![encode_inline_blob(good_digest.clone(), good_raw.clone())],
+                &[],
+            )
+            .is_err()
+        );
+        assert!(
+            !fresh_cas.touch_if_present(&CasBlobKey::new(&good_digest, false)),
+            "unreferenced inline_output must not persist in CAS"
+        );
+
+        // Declared size mismatch (e.g. malicious pipelined metadata claiming size=1 for 64 KiB blob)
+        // rejected without writing to CAS.
+        let wrong_size_expected = vec![make_out_file(0, &good_digest, 1)];
+        assert!(
+            ingest_inline_outputs_blocking(
+                Arc::clone(&fresh_cas),
+                vec![encode_inline_blob(good_digest.clone(), good_raw.clone())],
+                &wrong_size_expected,
+            )
+            .is_err()
+        );
+        assert!(
+            !fresh_cas.touch_if_present(&CasBlobKey::new(&good_digest, false)),
+            "size-mismatched inline_output must not persist in CAS"
+        );
+
+        // Batch atomicity: blob 0 valid + blob 1 tampered digest -> blob 0 not written to CAS.
+        let pair_expected = vec![
+            make_out_file(0, &good_digest, good_raw.len() as u64),
+            make_out_file(1, &bad_blob.digest, bad_blob.data.len() as u64),
+        ];
+        assert!(
+            ingest_inline_outputs_blocking(
+                Arc::clone(&fresh_cas),
+                vec![encode_inline_blob(good_digest.clone(), good_raw), bad_blob],
+                &pair_expected,
+            )
+            .is_err()
+        );
+        assert!(
+            !fresh_cas.touch_if_present(&CasBlobKey::new(&good_digest, false)),
+            "failed inline_outputs batch must not leave partial blob in CAS"
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_and_execute_shards_reject_inline_input_zip_bomb_before_cas() {
+        let coord = spawn_test_coordinator().await;
+        let mut exec = exec_client(coord.channel.clone());
+
+        // Build 9 zstd-compressed 64 KiB blobs (576 KiB decoded > 512 KiB cap, < 1 KiB on wire).
+        let mut manifest = Vec::new();
+        let mut inline_inputs = Vec::new();
+        for i in 0..9u8 {
+            let mut raw = vec![i; MAX_INLINE_INPUT_FILE_BYTES];
+            raw[0] = i;
+            let digest = blake3::hash(&raw).to_hex().to_string();
+            manifest.push(InputFile {
+                canonical_path: format!("src/f{i}.rs"),
+                kind: InputKind::Regular as i32,
+                is_executable: false,
+                digest: digest.clone(),
+                symlink_target: String::new(),
+            });
+            inline_inputs.push(encode_inline_blob(digest, raw));
+        }
+
+        let mut req = sample_execute_request(manifest, None);
+        req.inline_inputs = inline_inputs;
+
+        let err = exec.execute(req.clone()).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert!(
+            err.message().contains("MAX_INLINE_INPUT_TOTAL_BYTES"),
+            "{}",
+            err.message()
+        );
+
+        let shards_req = ExecuteShardsRequest {
+            base_request: Some(req.clone()),
+            remap_overrides: Vec::new(),
+            explicit_codegen_units: None,
+            inject_lto_off: false,
+            ..Default::default()
+        };
+        let err_shards = exec.execute_shards(shards_req).await.unwrap_err();
+        assert_eq!(err_shards.code(), tonic::Code::InvalidArgument);
+        assert!(
+            err_shards.message().contains("MAX_INLINE_INPUT_TOTAL_BYTES"),
+            "{}",
+            err_shards.message()
+        );
+
+        // Verify none of the rejected blobs were written into coordinator CAS.
+        for blob in &req.inline_inputs {
+            assert!(
+                !coord
+                    .state
+                    .cas
+                    .touch_if_present(&CasBlobKey::new(&blob.digest, false)),
+                "rejected inline blob {} must not be persisted in CAS",
+                blob.digest
+            );
+        }
+
+        // End-to-end atomicity: 1 valid 64 KiB inline input + 1 tampered-digest inline input
+        // passes validate_inline_inputs, fails in ingest_inline_inputs_blocking, and leaves
+        // ZERO blobs persisted in coordinator CAS.
+        let valid_raw = vec![0xCDu8; MAX_INLINE_INPUT_FILE_BYTES];
+        let valid_digest = blake3::hash(&valid_raw).to_hex().to_string();
+        let bad_digest = "2".repeat(64);
+        let mut partial_req = sample_execute_request(
+            vec![
+                InputFile {
+                    canonical_path: "src/good.rs".to_string(),
+                    kind: InputKind::Regular as i32,
+                    is_executable: false,
+                    digest: valid_digest.clone(),
+                    symlink_target: String::new(),
+                },
+                InputFile {
+                    canonical_path: "src/bad.rs".to_string(),
+                    kind: InputKind::Regular as i32,
+                    is_executable: false,
+                    digest: bad_digest.clone(),
+                    symlink_target: String::new(),
+                },
+            ],
+            None,
+        );
+        partial_req.inline_inputs = vec![
+            encode_inline_blob(valid_digest.clone(), valid_raw),
+            InlineBlob {
+                digest: bad_digest,
+                data: b"tampered".to_vec(),
+                is_zstd: false,
+                raw_len: 0,
+            },
+        ];
+        let mut stream = exec.execute(partial_req).await.unwrap().into_inner();
+        assert!(matches!(
+            recv_terminal_event(&mut stream).await,
+            execute_event::Event::UnavailableReason(r) if r.contains("invalid inline input blob")
+        ));
+        assert!(
+            !coord
+                .state
+                .cas
+                .touch_if_present(&CasBlobKey::new(&valid_digest, false)),
+            "valid blob 0 must not persist in CAS when blob 1 fails verification"
+        );
+
+        // ExecuteC rejects zstd wire bloat before cloning/queuing.
+        let c_small_digest = blake3::hash(b"int x = 1;").to_hex().to_string();
+        let c_req = ExecuteCRequest {
+            protocol_version: PROTOCOL_VERSION,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            language: "c".to_string(),
+            compile_flags: vec!["-O2".to_string()],
+            preprocessed_digest: c_small_digest.clone(),
+            preprocessed_size_bytes: 10,
+            output_rel_path: "foo.o".to_string(),
+            inline_preprocessed: Some(InlineBlob {
+                digest: c_small_digest,
+                data: vec![0u8; MAX_INLINE_INPUT_FILE_BYTES + 1],
+                is_zstd: true,
+                raw_len: 10,
+            }),
+            ..Default::default()
+        };
+        let c_err = exec.execute_c(c_req).await.unwrap_err();
+        assert_eq!(c_err.code(), tonic::Code::InvalidArgument);
+        assert!(c_err.message().contains("wire size"), "{}", c_err.message());
     }
 }

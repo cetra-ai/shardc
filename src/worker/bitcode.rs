@@ -215,8 +215,18 @@ pub fn compress_bitcode_inline(raw: &[u8]) -> anyhow::Result<Option<Vec<u8>>> {
     }
 }
 
+/// Maximum permitted compressed wire size for an inline zstd bitcode/object
+/// payload of `raw_len` bytes (prevents skippable-frame wire bloat while
+/// accommodating incompressible zstd frame overhead up to `BITCODE_INLINE_MAX_COMPRESSED_BYTES`).
+pub fn bitcode_inline_max_wire_bytes(raw_len: usize) -> usize {
+    raw_len
+        .saturating_add(raw_len >> 8)
+        .saturating_add(128)
+        .min(BITCODE_INLINE_MAX_COMPRESSED_BYTES)
+}
+
 /// Decompresses an inline zstd-compressed `.bc` or `.o` payload (`0 < raw_len <= BITCODE_INLINE_MAX_RAW_BYTES`,
-/// `0 < zstd_data.len() <= BITCODE_INLINE_MAX_COMPRESSED_BYTES`) via `zstd::bulk::decompress`,
+/// `0 < zstd_data.len() <= bitcode_inline_max_wire_bytes(raw_len)`) via `zstd::bulk::decompress`,
 /// verifying exact output length == `raw_len`.
 /// (Does NOT use `crate::cas::decompress_chunk`, which rejects payloads > 1 MiB `CHUNK_SIZE_BYTES`!)
 pub fn decompress_bitcode_inline(zstd_data: &[u8], raw_len: usize) -> anyhow::Result<Vec<u8>> {
@@ -224,9 +234,10 @@ pub fn decompress_bitcode_inline(zstd_data: &[u8], raw_len: usize) -> anyhow::Re
         raw_len > 0 && raw_len <= BITCODE_INLINE_MAX_RAW_BYTES,
         "invalid inline bitcode raw_len {raw_len} (must be 1..={BITCODE_INLINE_MAX_RAW_BYTES})"
     );
+    let max_wire = bitcode_inline_max_wire_bytes(raw_len);
     anyhow::ensure!(
-        !zstd_data.is_empty() && zstd_data.len() <= BITCODE_INLINE_MAX_COMPRESSED_BYTES,
-        "invalid inline bitcode compressed size {} (must be 1..={BITCODE_INLINE_MAX_COMPRESSED_BYTES})",
+        !zstd_data.is_empty() && zstd_data.len() <= max_wire,
+        "invalid inline bitcode compressed size {} (must be 1..={max_wire} for raw_len={raw_len})",
         zstd_data.len()
     );
     let out = zstd::bulk::decompress(zstd_data, raw_len)
@@ -2108,6 +2119,8 @@ mod tests {
             )
             .is_err()
         );
+        // Proportional wire-bloat check: 16-byte raw_len cannot carry 4 KiB of zstd skippable frames.
+        assert!(decompress_bitcode_inline(&vec![0u8; 4096], 16).is_err());
         assert!(decompress_bitcode_inline(&compressed, raw.len() + 1).is_err());
     }
 

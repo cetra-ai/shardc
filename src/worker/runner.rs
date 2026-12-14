@@ -14,8 +14,9 @@ use uuid::Uuid;
 use crate::action_key::{request_link_mode, request_requires_host_abi};
 use crate::cas::{
     CasBlobKey, CasError, CasStore, CasWriter, PinGuard, adaptive_zstd_level, decode_inline_blob,
-    decompress_chunk, encode_blob_chunks, encode_inline_blob, resolve_download_zstd_level,
-    spawn_stream_encode_file_chunks, spawn_stream_encode_file_chunks_with_level,
+    decode_inline_blobs_bounded, decompress_chunk, encode_blob_chunks, encode_inline_blob,
+    resolve_download_zstd_level, spawn_stream_encode_file_chunks,
+    spawn_stream_encode_file_chunks_with_level,
 };
 use crate::config::{
     Config, SANDBOX_MODE_LINUX_NS, is_microvm_mode, is_sandboxed_mode,
@@ -37,7 +38,8 @@ use crate::proto::{
     GlibcVersion, HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputFile,
     InputKind, JobCompleted, JobExecutionError, JobLinkFallback, JobPipelinedMetadata,
     JobSlotsReleased, JobSlotsRequest, LinkMode, MAX_CONCURRENT_CAS_TRANSFERS,
-    MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_INPUT_FILE_BYTES, MAX_INLINE_OUTPUT_FILE_BYTES,
+    MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_INPUT_BLOBS, MAX_INLINE_INPUT_FILE_BYTES,
+    MAX_INLINE_INPUT_TOTAL_BYTES, MAX_INLINE_OUTPUT_BLOBS, MAX_INLINE_OUTPUT_FILE_BYTES,
     MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile, PresignedUploadItem,
     RequestPresignedUploadUrlsRequest, ShardCompileError, ShardCompleted, ShardRole, ShardSpec,
     ToolchainInfo, UpdateToolchains, UploadBlobLiveAck, UploadBlobLiveStage, WorkerDraining,
@@ -5181,13 +5183,125 @@ async fn run_assemble_mailbox_collector(
             return;
         }
 
+        let mut validated_artifacts = Vec::with_capacity(msg.artifacts.len());
+        let mut expected_inline_sizes: HashMap<String, u64> =
+            HashMap::with_capacity(msg.artifacts.len());
+
+        for art in msg.artifacts {
+            if !is_safe_filename(&art.cgu_name) {
+                send_barrier_decision(
+                    &decision_slot,
+                    BarrierDecision::Abort(format!("unsafe CGU name {:?}", art.cgu_name)),
+                );
+                return;
+            }
+            if !seen_cgu_names.insert(art.cgu_name.clone()) {
+                send_barrier_decision(
+                    &decision_slot,
+                    BarrierDecision::Abort(format!("duplicate CGU name {:?}", art.cgu_name)),
+                );
+                return;
+            }
+            let Some(obj) = art.object else {
+                send_barrier_decision(
+                    &decision_slot,
+                    BarrierDecision::Abort(format!(
+                        "missing object in artifact {:?}",
+                        art.cgu_name
+                    )),
+                );
+                return;
+            };
+            for out in [
+                Some(&obj),
+                art.global_asm_object.as_ref(),
+                art.dwarf_object.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let Err(err) = CasStore::validate_digest(&out.digest) {
+                    send_barrier_decision(
+                        &decision_slot,
+                        BarrierDecision::Abort(format!(
+                            "invalid digest {:?} in artifact {:?}: {err}",
+                            out.digest, art.cgu_name
+                        )),
+                    );
+                    return;
+                }
+                if let Some(&prev) = expected_inline_sizes.get(&out.digest) {
+                    if prev != out.size_bytes {
+                        send_barrier_decision(
+                            &decision_slot,
+                            BarrierDecision::Abort(format!(
+                                "conflicting size_bytes for shard digest {}: {prev} vs {}",
+                                out.digest, out.size_bytes
+                            )),
+                        );
+                        return;
+                    }
+                } else {
+                    expected_inline_sizes.insert(out.digest.clone(), out.size_bytes);
+                }
+            }
+            validated_artifacts.push((art.cgu_name, obj, art.global_asm_object, art.dwarf_object));
+        }
+
         if !msg.inline_outputs.is_empty() {
             let cas_c = Arc::clone(&sandbox_mgr.cas);
             let inline_owned = msg.inline_outputs;
+            let expected_sizes = expected_inline_sizes;
             let ingest_res = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-                for blob in inline_owned {
-                    let (digest, raw) =
-                        decode_inline_blob(blob, MAX_INLINE_OUTPUT_TOTAL_BYTES)?;
+                anyhow::ensure!(
+                    inline_owned.len() <= MAX_INLINE_OUTPUT_BLOBS,
+                    "inline shard output count {} exceeds MAX_INLINE_OUTPUT_BLOBS ({MAX_INLINE_OUTPUT_BLOBS})",
+                    inline_owned.len()
+                );
+                for blob in &inline_owned {
+                    let Some(&expected_size) = expected_sizes.get(&blob.digest) else {
+                        anyhow::bail!(
+                            "inline shard output digest {} is not referenced by delivered artifacts",
+                            blob.digest
+                        );
+                    };
+                    anyhow::ensure!(
+                        expected_size <= MAX_INLINE_OUTPUT_FILE_BYTES as u64,
+                        "inline shard output digest {} size {expected_size} exceeds MAX_INLINE_OUTPUT_FILE_BYTES ({MAX_INLINE_OUTPUT_FILE_BYTES})",
+                        blob.digest
+                    );
+                    anyhow::ensure!(
+                        blob.data.len() <= MAX_INLINE_OUTPUT_FILE_BYTES,
+                        "inline shard output digest {} wire size {} exceeds MAX_INLINE_OUTPUT_FILE_BYTES ({MAX_INLINE_OUTPUT_FILE_BYTES})",
+                        blob.digest,
+                        blob.data.len()
+                    );
+                    let declared_len = if blob.is_zstd {
+                        blob.raw_len
+                    } else {
+                        blob.data.len() as u64
+                    };
+                    anyhow::ensure!(
+                        declared_len == expected_size,
+                        "inline shard output digest {} declared length {declared_len} != expected {expected_size}",
+                        blob.digest
+                    );
+                }
+                let decoded = decode_inline_blobs_bounded(
+                    inline_owned,
+                    MAX_INLINE_OUTPUT_BLOBS,
+                    MAX_INLINE_OUTPUT_FILE_BYTES,
+                    MAX_INLINE_OUTPUT_TOTAL_BYTES,
+                )?;
+                for (digest, raw) in &decoded {
+                    let expected_size = expected_sizes[digest];
+                    anyhow::ensure!(
+                        raw.len() as u64 == expected_size,
+                        "inline shard output digest {digest} decoded length {} != expected {expected_size}",
+                        raw.len()
+                    );
+                }
+                for (digest, raw) in decoded {
                     let key = CasBlobKey::new(&digest, false);
                     if cas_c.pin(&key, CAS_PIN_GRACE).is_err() {
                         cas_c.put_bytes(Some(&digest), false, &raw, CAS_PIN_GRACE)?;
@@ -5217,35 +5331,11 @@ async fn run_assemble_mailbox_collector(
             }
         }
 
-        let mut to_stage = Vec::with_capacity(msg.artifacts.len());
+        let mut to_stage = Vec::with_capacity(validated_artifacts.len());
         let mut missing_keys: Vec<CasBlobKey> = Vec::new();
         let mut missing_seen: HashSet<String> = HashSet::new();
 
-        for art in msg.artifacts {
-            if !is_safe_filename(&art.cgu_name) {
-                send_barrier_decision(
-                    &decision_slot,
-                    BarrierDecision::Abort(format!("unsafe CGU name {:?}", art.cgu_name)),
-                );
-                return;
-            }
-            if !seen_cgu_names.insert(art.cgu_name.clone()) {
-                send_barrier_decision(
-                    &decision_slot,
-                    BarrierDecision::Abort(format!("duplicate CGU name {:?}", art.cgu_name)),
-                );
-                return;
-            }
-            let Some(obj) = art.object else {
-                send_barrier_decision(
-                    &decision_slot,
-                    BarrierDecision::Abort(format!(
-                        "missing object in artifact {:?}",
-                        art.cgu_name
-                    )),
-                );
-                return;
-            };
+        for (cgu_name, obj, global_asm_object, dwarf_object) in validated_artifacts {
             if let Err(reason) = try_pin_or_queue_shard_blob(
                 &obj.digest,
                 &sandbox_mgr.cas,
@@ -5257,7 +5347,7 @@ async fn run_assemble_mailbox_collector(
                 send_barrier_decision(&decision_slot, BarrierDecision::Abort(reason));
                 return;
             }
-            let asm_digest = if let Some(asm) = art.global_asm_object {
+            let asm_digest = if let Some(asm) = global_asm_object {
                 if let Err(reason) = try_pin_or_queue_shard_blob(
                     &asm.digest,
                     &sandbox_mgr.cas,
@@ -5273,7 +5363,7 @@ async fn run_assemble_mailbox_collector(
             } else {
                 None
             };
-            let dwo_digest = if let Some(dwo) = art.dwarf_object {
+            let dwo_digest = if let Some(dwo) = dwarf_object {
                 if let Err(reason) = try_pin_or_queue_shard_blob(
                     &dwo.digest,
                     &sandbox_mgr.cas,
@@ -5291,7 +5381,7 @@ async fn run_assemble_mailbox_collector(
             };
 
             to_stage.push(StagedArtifactSpec {
-                cgu_name: art.cgu_name,
+                cgu_name,
                 object_digest: obj.digest,
                 asm_digest,
                 dwo_digest,
@@ -7940,14 +8030,21 @@ async fn pull_missing_inputs_with_pool_opts(
     } = if !inline_inputs.is_empty() {
         let cas_clone = Arc::clone(cas);
         let tree_cache_clone = Arc::clone(tree_cache);
+        anyhow::ensure!(
+            inline_inputs.len() <= MAX_INLINE_INPUT_BLOBS,
+            "inline_inputs count {} exceeds MAX_INLINE_INPUT_BLOBS ({MAX_INLINE_INPUT_BLOBS})",
+            inline_inputs.len()
+        );
         let inline_owned = inline_inputs.to_vec();
         tokio::task::spawn_blocking(move || -> anyhow::Result<InlineIngestSummary> {
-            let mut inline_map: HashMap<String, Vec<u8>> =
-                HashMap::with_capacity(inline_owned.len());
-            for blob in inline_owned {
-                let (digest, raw) = decode_inline_blob(blob, MAX_INLINE_OUTPUT_TOTAL_BYTES)?;
-                inline_map.entry(digest).or_insert(raw);
-            }
+            let inline_map: HashMap<String, Vec<u8>> = decode_inline_blobs_bounded(
+                inline_owned,
+                MAX_INLINE_INPUT_BLOBS,
+                MAX_INLINE_INPUT_FILE_BYTES,
+                MAX_INLINE_INPUT_TOTAL_BYTES,
+            )?
+            .into_iter()
+            .collect();
 
             let mut pins = Vec::with_capacity(keys.len());
             let mut missing_keys = Vec::new();

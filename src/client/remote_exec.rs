@@ -10,7 +10,9 @@ use anyhow::Context;
 use tonic::Code;
 
 use crate::action_key::compute_action_key;
-use crate::cas::{CasStore, decode_inline_blob, decompress_chunk, encode_blob_chunks};
+use crate::cas::{
+    CasStore, decode_inline_blobs_bounded, decompress_chunk, encode_blob_chunks,
+};
 use crate::client::classify::{SearchDir, lexical_normalize};
 use crate::client::collect::append_in_target_native_so_stubs_sync;
 use crate::client::daemon::{
@@ -853,12 +855,22 @@ pub(crate) async fn finalize_remote_success(
     host_build_recipe: Option<&BuildRecipe>,
     shadow_taint_record: Option<&ShadowTaintRecord>,
 ) -> Result<WrapOutput, MaterializeError> {
-    let mut preloaded: HashMap<String, Vec<u8>> = HashMap::with_capacity(inline_blobs.len());
-    for blob in inline_blobs {
-        let (digest, raw) = decode_inline_blob(blob.clone(), MAX_INLINE_OUTPUT_TOTAL_BYTES)
-            .map_err(|e| MaterializeError::Other(e.into()))?;
-        preloaded.entry(digest).or_insert(raw);
+    if inline_blobs.len() > crate::proto::MAX_INLINE_OUTPUT_BLOBS {
+        return Err(MaterializeError::Other(anyhow::anyhow!(
+            "inline_blobs count {} exceeds MAX_INLINE_OUTPUT_BLOBS ({})",
+            inline_blobs.len(),
+            crate::proto::MAX_INLINE_OUTPUT_BLOBS
+        )));
     }
+    let mut preloaded: HashMap<String, Vec<u8>> = decode_inline_blobs_bounded(
+        inline_blobs.to_vec(),
+        crate::proto::MAX_INLINE_OUTPUT_BLOBS,
+        crate::proto::MAX_INLINE_OUTPUT_FILE_BYTES,
+        MAX_INLINE_OUTPUT_TOTAL_BYTES,
+    )
+    .map_err(MaterializeError::Other)?
+    .into_iter()
+    .collect();
 
     let mut output_blobs: HashMap<String, Vec<u8>> = HashMap::new();
     for output in &result.outputs {

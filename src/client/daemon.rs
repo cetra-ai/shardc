@@ -23,8 +23,8 @@ use uuid::Uuid;
 use crate::action_key::{compute_action_key, request_has_tree_bundles};
 use crate::cas::{
     ADAPTIVE_ZSTD_FAST_THRESHOLD_BYTES, CasError, CasStore, decode_inline_blob,
-    decompress_chunk, encode_blob_chunks, encode_inline_blob, hash_file_streaming,
-    spawn_stream_encode_file_chunks,
+    decode_inline_blobs_bounded, decompress_chunk, encode_blob_chunks, encode_inline_blob,
+    hash_file_streaming, spawn_stream_encode_file_chunks,
 };
 use crate::client::cache::{
     CRATE_TIME_MIN_SAMPLE_MS, CachedToolchainProbe, CrateTimeStore, DepFileInfo, FileHashCache,
@@ -46,8 +46,9 @@ use crate::proto::{
     FindMissingBlobsRequest, GetActionResultRequest, GetCObjectResultRequest,
     GetClusterStatusRequest, GlibcVersion, HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES,
     InlineBlob, InputKind, MAX_CONCURRENT_CAS_TRANSFERS, MAX_GRPC_MESSAGE_BYTES,
-    MAX_INLINE_INPUT_FILE_BYTES, MAX_INLINE_INPUT_TOTAL_BYTES, MAX_INLINE_OUTPUT_FILE_BYTES,
-    MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile, PrepareActionRequest, PutCObjectResultRequest,
+    MAX_INLINE_INPUT_BLOBS, MAX_INLINE_INPUT_FILE_BYTES, MAX_INLINE_INPUT_TOTAL_BYTES,
+    MAX_INLINE_OUTPUT_BLOBS, MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES,
+    OutputFile, PrepareActionRequest, PutCObjectResultRequest,
     ReleaseSessionLeaseRequest, RemapOverride, RenewSessionLeaseRequest, ReportBuildRequest,
     ShardObjectsEvent, batch_download_blob_event, execute_event, execute_shards_event,
     ExecuteCRequest,
@@ -6840,7 +6841,8 @@ fn classify_inline_inputs_blocking(
             InputSource::InMemory(bytes) => bytes.len() as u64,
             InputSource::Stub => unreachable!("handled above"),
         };
-        if size <= MAX_INLINE_INPUT_FILE_BYTES as u64
+        if small_sources.len() < MAX_INLINE_INPUT_BLOBS
+            && size <= MAX_INLINE_INPUT_FILE_BYTES as u64
             && inline_total.saturating_add(size) <= MAX_INLINE_INPUT_TOTAL_BYTES as u64
         {
             inline_total += size;
@@ -6917,21 +6919,34 @@ fn read_inline_inputs_blocking(
     small_sources: Vec<(String, InputSource)>,
     tree_cache: Arc<TreeBundleCache>,
 ) -> Result<Vec<InlineBlob>, String> {
-    let mut out = Vec::with_capacity(small_sources.len());
+    let mut out = Vec::with_capacity(small_sources.len().min(MAX_INLINE_INPUT_BLOBS));
+    let mut total_raw = 0usize;
     for (digest, source) in small_sources {
+        if out.len() >= MAX_INLINE_INPUT_BLOBS {
+            break;
+        }
         let data = resolve_input_bytes_blocking(&digest, &source, &tree_cache)?;
+        if data.len() > MAX_INLINE_INPUT_FILE_BYTES
+            || total_raw.saturating_add(data.len()) > MAX_INLINE_INPUT_TOTAL_BYTES
+        {
+            continue;
+        }
+        total_raw += data.len();
         out.push(encode_inline_blob(digest, data));
     }
     Ok(out)
 }
 
-fn verify_inline_blobs(inline_blobs: Vec<InlineBlob>) -> Result<HashMap<String, Vec<u8>>, anyhow::Error> {
-    let mut map = HashMap::with_capacity(inline_blobs.len());
-    for blob in inline_blobs {
-        let (digest, raw) = decode_inline_blob(blob, MAX_INLINE_OUTPUT_TOTAL_BYTES)?;
-        map.entry(digest).or_insert(raw);
-    }
-    Ok(map)
+fn verify_inline_blobs(
+    inline_blobs: Vec<InlineBlob>,
+) -> Result<HashMap<String, Vec<u8>>, anyhow::Error> {
+    let decoded = decode_inline_blobs_bounded(
+        inline_blobs,
+        MAX_INLINE_OUTPUT_BLOBS,
+        MAX_INLINE_OUTPUT_FILE_BYTES,
+        MAX_INLINE_OUTPUT_TOTAL_BYTES,
+    )?;
+    Ok(decoded.into_iter().collect())
 }
 
 fn collect_unique_input_sources(
@@ -32005,5 +32020,49 @@ esac
         assert_eq!(prepare_calls.load(Ordering::SeqCst), 1);
 
         server_task.abort();
+    }
+
+    #[test]
+    fn classify_inline_inputs_respects_max_inline_input_blobs_count() {
+        let mut entries = Vec::with_capacity(MAX_INLINE_INPUT_BLOBS + 25);
+        for i in 0..(MAX_INLINE_INPUT_BLOBS + 25) {
+            let bytes = format!("fn tiny_{i}() {{}}").into_bytes();
+            let digest = blake3::hash(&bytes).to_hex().to_string();
+            entries.push((digest, InputSource::InMemory(Arc::new(bytes))));
+        }
+        let classified = classify_inline_inputs_blocking(entries, &HashSet::new()).unwrap();
+        assert_eq!(classified.small_sources.len(), MAX_INLINE_INPUT_BLOBS);
+        assert_eq!(classified.non_inlined_digests.len(), 25);
+    }
+
+    #[test]
+    fn verify_inline_blobs_rejects_oversized_and_excess_count() {
+        let mut too_many = Vec::with_capacity(MAX_INLINE_OUTPUT_BLOBS + 1);
+        for i in 0..=MAX_INLINE_OUTPUT_BLOBS {
+            let raw = format!("o{i}").into_bytes();
+            let d = blake3::hash(&raw).to_hex().to_string();
+            too_many.push(encode_inline_blob(d, raw));
+        }
+        assert!(verify_inline_blobs(too_many).is_err());
+
+        let mut bomb = Vec::new();
+        for i in 0..5u8 {
+            let mut raw = vec![i; MAX_INLINE_OUTPUT_FILE_BYTES];
+            raw[0] = i;
+            let d = blake3::hash(&raw).to_hex().to_string();
+            bomb.push(encode_inline_blob(d, raw));
+        }
+        assert!(verify_inline_blobs(bomb).is_err());
+
+        // Single blob exceeding MAX_INLINE_OUTPUT_FILE_BYTES (even though <= 1 MiB total) rejected.
+        let single_big = vec![0x42u8; MAX_INLINE_OUTPUT_FILE_BYTES + 1];
+        let single_big_digest = blake3::hash(&single_big).to_hex().to_string();
+        assert!(verify_inline_blobs(vec![encode_inline_blob(single_big_digest, single_big)]).is_err());
+
+        // Duplicate digests rejected.
+        let dup_raw = b"dup-client-inline".to_vec();
+        let dup_digest = blake3::hash(&dup_raw).to_hex().to_string();
+        let dup_blob = encode_inline_blob(dup_digest, dup_raw);
+        assert!(verify_inline_blobs(vec![dup_blob.clone(), dup_blob]).is_err());
     }
 }

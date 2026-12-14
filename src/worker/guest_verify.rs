@@ -18,7 +18,8 @@ use crate::path_leak::{
 };
 use crate::proto::{
     ActionResult, CANONICAL_PREFIX, EMPTY_BLAKE3_HEX, GlibcVersion, LinkMode,
-    MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile,
+    MAX_INLINE_OUTPUT_BLOBS, MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES,
+    OutputFile,
 };
 use crate::worker::bitcode::{
     MAX_BITCODE_INPUT_BYTES, MAX_BITCODE_OBJECT_BYTES, MAX_WATCHED_BITCODE_CGUS,
@@ -1071,7 +1072,8 @@ impl HostOutputBlobReceiver {
                     };
                     match blob.payload {
                         ReceivedBlobPayload::Bytes(data) => {
-                            if data.len() <= MAX_INLINE_OUTPUT_FILE_BYTES
+                            if inline_outputs.len() < MAX_INLINE_OUTPUT_BLOBS
+                                && data.len() <= MAX_INLINE_OUTPUT_FILE_BYTES
                                 && inline_total_bytes.saturating_add(data.len())
                                     <= MAX_INLINE_OUTPUT_TOTAL_BYTES
                             {
@@ -2805,5 +2807,42 @@ mod tests {
                 .unwrap();
         assert_eq!(verified_obj.obj_digest, elf_digest);
         assert_eq!(verified_obj.duration_ms, 7);
+    }
+
+    #[test]
+    fn rustc_verifier_spills_excess_inline_outputs_past_max_inline_output_blobs() {
+        let mut r = HostOutputBlobReceiver::new(None);
+        let mut outputs = Vec::with_capacity(MAX_INLINE_OUTPUT_BLOBS + 1);
+        for i in 0..=MAX_INLINE_OUTPUT_BLOBS {
+            let bytes = format!("small-output-{i}").into_bytes();
+            let digest = blake3::hash(&bytes).to_hex().to_string();
+            r.begin_blob(digest.clone(), false, bytes.len() as u64)
+                .unwrap();
+            r.push_chunk(&bytes, true).unwrap();
+            outputs.push(OutputFile {
+                rel_path: format!("f{i}.d"),
+                digest,
+                size_bytes: bytes.len() as u64,
+                is_executable: false,
+            });
+        }
+        let done = RustcJobDone {
+            outcome_kind: RustcOutcomeKind::Completed as i32,
+            exit_code: 0,
+            outputs,
+            error_or_fallback_reason: String::new(),
+            missing_native_libs: Vec::new(),
+            duration_ms: 5,
+        };
+        let verified = r
+            .finish_and_verify_rustc(done, &default_rustc_spec())
+            .unwrap();
+        assert_eq!(verified.blobs_to_upload.len(), 1);
+        match verified.outcome {
+            ExecutionOutcome::Completed { inline_outputs, .. } => {
+                assert_eq!(inline_outputs.len(), MAX_INLINE_OUTPUT_BLOBS);
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
     }
 }

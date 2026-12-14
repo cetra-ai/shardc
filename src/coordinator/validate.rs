@@ -1,8 +1,10 @@
+use std::collections::HashSet;
 use std::path::Path;
 
 use crate::proto::{
-    CANONICAL_PREFIX, DriverKind, EnvVar, ExecuteRequest, ExecuteShardsRequest, InputFile,
-    InputKind, LinkMode, RemapOverride, RustdocMergeMode,
+    CANONICAL_PREFIX, DriverKind, EnvVar, ExecuteRequest, ExecuteShardsRequest, InlineBlob,
+    InputFile, InputKind, LinkMode, MAX_INLINE_INPUT_BLOBS, MAX_INLINE_INPUT_FILE_BYTES,
+    MAX_INLINE_INPUT_TOTAL_BYTES, RemapOverride, RustdocMergeMode,
 };
 
 const CANONICAL_EMIT_DIR: &str = "/__shardc__/emit";
@@ -215,6 +217,7 @@ pub fn validate_execute_request_args_and_env(req: &ExecuteRequest) -> Result<(),
     }
 
     validate_clippy_conf_manifest(&req.input_manifest, driver_kind)?;
+    validate_inline_inputs(&req.input_manifest, &req.inline_inputs)?;
     if driver_kind == DriverKind::RustdocTest {
         validate_rustdoc_normalized_args(
             &req.normalized_args,
@@ -267,6 +270,102 @@ pub fn validate_clippy_conf_manifest(
                 return Err("duplicate clippy_conf manifest entry".to_string());
             }
             seen_clippy_conf = true;
+        }
+    }
+    Ok(())
+}
+
+/// Validates untrusted `inline_inputs` on `ExecuteRequest` / `ExecuteShardsRequest`
+/// before any decompression, worker dispatch, or CAS write:
+/// - cardinality `<= MAX_INLINE_INPUT_BLOBS`
+/// - valid 64-hex BLAKE3 digests, no duplicates
+/// - every digest referenced by a `Regular` or `TreeBundle` entry in `input_manifest`
+/// - wire payload per blob `<= MAX_INLINE_INPUT_FILE_BYTES` and cumulative wire bytes `<= MAX_INLINE_INPUT_TOTAL_BYTES`
+/// - declared raw size per blob `<= MAX_INLINE_INPUT_FILE_BYTES` and cumulative raw bytes `<= MAX_INLINE_INPUT_TOTAL_BYTES`
+pub fn validate_inline_inputs(
+    manifest: &[InputFile],
+    inline_inputs: &[InlineBlob],
+) -> Result<(), String> {
+    if inline_inputs.is_empty() {
+        return Ok(());
+    }
+    if inline_inputs.len() > MAX_INLINE_INPUT_BLOBS {
+        return Err(format!(
+            "inline_inputs count {} exceeds MAX_INLINE_INPUT_BLOBS ({MAX_INLINE_INPUT_BLOBS})",
+            inline_inputs.len()
+        ));
+    }
+
+    let manifest_digests: HashSet<&str> = manifest
+        .iter()
+        .filter(|entry| {
+            matches!(
+                InputKind::try_from(entry.kind),
+                Ok(InputKind::Regular | InputKind::TreeBundle)
+            ) && !entry.digest.is_empty()
+        })
+        .map(|entry| entry.digest.as_str())
+        .collect();
+
+    let mut seen: HashSet<&str> = HashSet::with_capacity(inline_inputs.len());
+    let mut total_wire_bytes: usize = 0;
+    let mut total_declared_bytes: usize = 0;
+
+    for blob in inline_inputs {
+        crate::cas::CasStore::validate_digest(&blob.digest)
+            .map_err(|e| format!("invalid inline_inputs digest {:?}: {e}", blob.digest))?;
+        if !seen.insert(blob.digest.as_str()) {
+            return Err(format!("duplicate inline_inputs digest {:?}", blob.digest));
+        }
+        if !manifest_digests.contains(blob.digest.as_str()) {
+            return Err(format!(
+                "inline_inputs digest {:?} is not referenced by input_manifest",
+                blob.digest
+            ));
+        }
+        if blob.data.len() > MAX_INLINE_INPUT_FILE_BYTES {
+            return Err(format!(
+                "inline_inputs blob {:?} wire size {} exceeds MAX_INLINE_INPUT_FILE_BYTES ({MAX_INLINE_INPUT_FILE_BYTES})",
+                blob.digest,
+                blob.data.len()
+            ));
+        }
+        total_wire_bytes = total_wire_bytes.saturating_add(blob.data.len());
+        if total_wire_bytes > MAX_INLINE_INPUT_TOTAL_BYTES {
+            return Err(format!(
+                "inline_inputs total wire bytes {total_wire_bytes} exceeds MAX_INLINE_INPUT_TOTAL_BYTES ({MAX_INLINE_INPUT_TOTAL_BYTES})"
+            ));
+        }
+
+        let declared_raw = if blob.is_zstd {
+            if blob.raw_len > MAX_INLINE_INPUT_FILE_BYTES as u64 {
+                return Err(format!(
+                    "inline_inputs blob {:?} raw_len {} exceeds MAX_INLINE_INPUT_FILE_BYTES ({MAX_INLINE_INPUT_FILE_BYTES})",
+                    blob.digest, blob.raw_len
+                ));
+            }
+            if blob.raw_len == 0 && !blob.data.is_empty() {
+                return Err(format!(
+                    "inline_inputs blob {:?} has non-empty zstd data for raw_len=0",
+                    blob.digest
+                ));
+            }
+            if blob.raw_len > 0 && blob.data.is_empty() {
+                return Err(format!(
+                    "inline_inputs blob {:?} has empty zstd data for raw_len={}",
+                    blob.digest, blob.raw_len
+                ));
+            }
+            blob.raw_len as usize
+        } else {
+            blob.data.len()
+        };
+
+        total_declared_bytes = total_declared_bytes.saturating_add(declared_raw);
+        if total_declared_bytes > MAX_INLINE_INPUT_TOTAL_BYTES {
+            return Err(format!(
+                "inline_inputs total declared bytes {total_declared_bytes} exceeds MAX_INLINE_INPUT_TOTAL_BYTES ({MAX_INLINE_INPUT_TOTAL_BYTES})"
+            ));
         }
     }
     Ok(())
@@ -1828,6 +1927,42 @@ pub fn validate_execute_c_request(req: &crate::proto::ExecuteCRequest) -> Result
         ));
     }
     validate_c_compile_flags(&req.compile_flags)?;
+    if let Some(ref inline) = req.inline_preprocessed {
+        if inline.digest != req.preprocessed_digest {
+            return Err(
+                "inline_preprocessed digest does not match preprocessed_digest".to_string(),
+            );
+        }
+        if req.preprocessed_size_bytes > MAX_INLINE_INPUT_FILE_BYTES as u64 {
+            return Err(format!(
+                "inline_preprocessed size {} exceeds MAX_INLINE_INPUT_FILE_BYTES ({MAX_INLINE_INPUT_FILE_BYTES})",
+                req.preprocessed_size_bytes
+            ));
+        }
+        if inline.data.len() > MAX_INLINE_INPUT_FILE_BYTES {
+            return Err(format!(
+                "inline_preprocessed wire size {} exceeds MAX_INLINE_INPUT_FILE_BYTES ({MAX_INLINE_INPUT_FILE_BYTES})",
+                inline.data.len()
+            ));
+        }
+        if inline.is_zstd && inline.raw_len == 0 && !inline.data.is_empty() {
+            return Err("inline_preprocessed has non-empty zstd data for raw_len=0".to_string());
+        }
+        if inline.is_zstd && inline.raw_len > 0 && inline.data.is_empty() {
+            return Err("inline_preprocessed has empty zstd data for non-zero raw_len".to_string());
+        }
+        let declared_len = if inline.is_zstd {
+            inline.raw_len
+        } else {
+            inline.data.len() as u64
+        };
+        if declared_len != req.preprocessed_size_bytes {
+            return Err(format!(
+                "inline_preprocessed declared length {declared_len} does not match preprocessed_size_bytes {}",
+                req.preprocessed_size_bytes
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -3205,5 +3340,238 @@ mod tests {
 
         // Non-overlapping sibling prefix (/ws/out vs /ws/out2) accepted.
         assert!(!mount_paths_overlap(Path::new("/ws/out"), Path::new("/ws/out2")));
+    }
+
+    #[test]
+    fn validate_inline_inputs_enforces_count_size_total_membership_and_dedup() {
+        use crate::cas::encode_inline_blob;
+
+        let make_regular = |path: &str, digest: &str| InputFile {
+            canonical_path: path.to_string(),
+            kind: InputKind::Regular as i32,
+            is_executable: false,
+            digest: digest.to_string(),
+            symlink_target: String::new(),
+        };
+
+        // 1. Valid Regular + TreeBundle inline inputs right at exact 512 KiB total (8 * 64 KiB)
+        //    including zstd-compressed payloads.
+        let mut req_ok = base_valid_request();
+        req_ok.input_manifest.clear();
+        for i in 0..8u8 {
+            let mut payload = vec![i; MAX_INLINE_INPUT_FILE_BYTES];
+            payload[0] = i;
+            let digest = blake3::hash(&payload).to_hex().to_string();
+            req_ok.input_manifest.push(InputFile {
+                canonical_path: if i == 0 {
+                    "src".to_string()
+                } else {
+                    format!("deps/f{i}.rs")
+                },
+                kind: if i == 0 {
+                    InputKind::TreeBundle as i32
+                } else {
+                    InputKind::Regular as i32
+                },
+                is_executable: false,
+                digest: digest.clone(),
+                symlink_target: String::new(),
+            });
+            let blob = encode_inline_blob(digest, payload);
+            assert!(blob.is_zstd, "compressible 64 KiB blob should use zstd");
+            req_ok.inline_inputs.push(blob);
+        }
+        assert_eq!(validate_execute_request_args_and_env(&req_ok), Ok(()));
+
+        // 2. Zip-bomb total: 9 * 64 KiB = 576 KiB (> 512 KiB) compressed to a few hundred bytes
+        //    must be rejected on both ExecuteRequest and ExecuteShardsRequest.
+        let mut req_bomb = req_ok.clone();
+        let bomb_payload = vec![0xEEu8; MAX_INLINE_INPUT_FILE_BYTES];
+        let bomb_digest = blake3::hash(&bomb_payload).to_hex().to_string();
+        req_bomb
+            .input_manifest
+            .push(make_regular("deps/bomb.rs", &bomb_digest));
+        req_bomb
+            .inline_inputs
+            .push(encode_inline_blob(bomb_digest, bomb_payload));
+        let err = validate_execute_request_args_and_env(&req_bomb).unwrap_err();
+        assert!(err.contains("MAX_INLINE_INPUT_TOTAL_BYTES"), "{err}");
+
+        let shards_bomb = ExecuteShardsRequest {
+            base_request: Some(req_bomb),
+            remap_overrides: Vec::new(),
+            explicit_codegen_units: None,
+            inject_lto_off: false,
+            ..Default::default()
+        };
+        let err_shards = validate_execute_shards_request(&shards_bomb).unwrap_err();
+        assert!(
+            err_shards.contains("MAX_INLINE_INPUT_TOTAL_BYTES"),
+            "{err_shards}"
+        );
+
+        // 3. Exact MAX_INLINE_INPUT_BLOBS (256) tiny blobs accepted; 257 rejected.
+        let mut req_max_count = base_valid_request();
+        req_max_count.input_manifest.clear();
+        for i in 0..MAX_INLINE_INPUT_BLOBS {
+            let payload = format!("fn f{i}() {{}}").into_bytes();
+            let digest = blake3::hash(&payload).to_hex().to_string();
+            req_max_count
+                .input_manifest
+                .push(make_regular(&format!("src/f{i}.rs"), &digest));
+            req_max_count
+                .inline_inputs
+                .push(encode_inline_blob(digest, payload));
+        }
+        assert_eq!(
+            validate_execute_request_args_and_env(&req_max_count),
+            Ok(())
+        );
+        let extra = b"fn extra() {}".to_vec();
+        let extra_digest = blake3::hash(&extra).to_hex().to_string();
+        req_max_count
+            .input_manifest
+            .push(make_regular("src/extra.rs", &extra_digest));
+        req_max_count
+            .inline_inputs
+            .push(encode_inline_blob(extra_digest, extra));
+        let err_count = validate_execute_request_args_and_env(&req_max_count).unwrap_err();
+        assert!(
+            err_count.contains("MAX_INLINE_INPUT_BLOBS"),
+            "{err_count}"
+        );
+
+        // 4. Single blob exceeding MAX_INLINE_INPUT_FILE_BYTES (raw or zstd raw_len).
+        let big_payload = vec![0x42u8; MAX_INLINE_INPUT_FILE_BYTES + 1];
+        let big_digest = blake3::hash(&big_payload).to_hex().to_string();
+        let mut req_big_zstd = base_valid_request();
+        req_big_zstd.input_manifest = vec![make_regular("src/big.rs", &big_digest)];
+        req_big_zstd.inline_inputs = vec![encode_inline_blob(big_digest.clone(), big_payload.clone())];
+        let err_big_zstd = validate_execute_request_args_and_env(&req_big_zstd).unwrap_err();
+        assert!(
+            err_big_zstd.contains("MAX_INLINE_INPUT_FILE_BYTES"),
+            "{err_big_zstd}"
+        );
+
+        let mut req_big_raw = base_valid_request();
+        req_big_raw.input_manifest = vec![make_regular("src/big.rs", &big_digest)];
+        req_big_raw.inline_inputs = vec![InlineBlob {
+            digest: big_digest.clone(),
+            data: big_payload,
+            is_zstd: false,
+            raw_len: 0,
+        }];
+        let err_big_raw = validate_execute_request_args_and_env(&req_big_raw).unwrap_err();
+        assert!(
+            err_big_raw.contains("MAX_INLINE_INPUT_FILE_BYTES"),
+            "{err_big_raw}"
+        );
+
+        // 5. Duplicate digest rejected.
+        let small = b"fn dup() {}".to_vec();
+        let small_digest = blake3::hash(&small).to_hex().to_string();
+        let mut req_dup = base_valid_request();
+        req_dup.input_manifest = vec![make_regular("src/dup.rs", &small_digest)];
+        req_dup.inline_inputs = vec![
+            encode_inline_blob(small_digest.clone(), small.clone()),
+            encode_inline_blob(small_digest.clone(), small.clone()),
+        ];
+        let err_dup = validate_execute_request_args_and_env(&req_dup).unwrap_err();
+        assert!(err_dup.contains("duplicate"), "{err_dup}");
+
+        // 6. Unreferenced digest (and symlink-only digest) rejected.
+        let mut req_unref = base_valid_request();
+        req_unref.input_manifest = vec![InputFile {
+            canonical_path: "src/link".to_string(),
+            kind: InputKind::Symlink as i32,
+            is_executable: false,
+            digest: small_digest.clone(),
+            symlink_target: "other".to_string(),
+        }];
+        req_unref.inline_inputs = vec![encode_inline_blob(small_digest.clone(), small)];
+        let err_unref = validate_execute_request_args_and_env(&req_unref).unwrap_err();
+        assert!(err_unref.contains("not referenced"), "{err_unref}");
+
+        // 7. Invalid digest & non-empty zstd data for raw_len=0 rejected.
+        let mut req_bad_digest = base_valid_request();
+        req_bad_digest.inline_inputs = vec![InlineBlob {
+            digest: "not-hex".to_string(),
+            data: vec![1, 2, 3],
+            is_zstd: false,
+            raw_len: 0,
+        }];
+        assert!(validate_execute_request_args_and_env(&req_bad_digest).is_err());
+
+        let mut req_bad_zstd_zero = base_valid_request();
+        req_bad_zstd_zero.input_manifest = vec![make_regular("src/z.rs", &small_digest)];
+        req_bad_zstd_zero.inline_inputs = vec![InlineBlob {
+            digest: small_digest.clone(),
+            data: vec![1, 2, 3],
+            is_zstd: true,
+            raw_len: 0,
+        }];
+        assert!(validate_execute_request_args_and_env(&req_bad_zstd_zero).is_err());
+
+        // 8. is_zstd with raw_len > 0 and empty data rejected synchronously.
+        let mut req_bad_zstd_empty = base_valid_request();
+        req_bad_zstd_empty.input_manifest = vec![make_regular("src/z.rs", &small_digest)];
+        req_bad_zstd_empty.inline_inputs = vec![InlineBlob {
+            digest: small_digest.clone(),
+            data: Vec::new(),
+            is_zstd: true,
+            raw_len: 16,
+        }];
+        assert!(validate_execute_request_args_and_env(&req_bad_zstd_empty).is_err());
+
+        // 9. is_zstd with wire bloat (> MAX_INLINE_INPUT_FILE_BYTES) despite small raw_len rejected.
+        let mut req_zstd_wire_bloat = base_valid_request();
+        req_zstd_wire_bloat.input_manifest = vec![make_regular("src/z.rs", &small_digest)];
+        req_zstd_wire_bloat.inline_inputs = vec![InlineBlob {
+            digest: small_digest.clone(),
+            data: vec![0u8; MAX_INLINE_INPUT_FILE_BYTES + 1],
+            is_zstd: true,
+            raw_len: 16,
+        }];
+        let err_wire = validate_execute_request_args_and_env(&req_zstd_wire_bloat).unwrap_err();
+        assert!(err_wire.contains("wire size"), "{err_wire}");
+
+        // 10. Cumulative wire bytes > MAX_INLINE_INPUT_TOTAL_BYTES despite small raw_len rejected.
+        let mut req_wire_total = base_valid_request();
+        req_wire_total.input_manifest.clear();
+        for i in 0..9u8 {
+            let d = format!("{i:02x}{}", "a".repeat(62));
+            req_wire_total
+                .input_manifest
+                .push(make_regular(&format!("src/w{i}.rs"), &d));
+            req_wire_total.inline_inputs.push(InlineBlob {
+                digest: d,
+                data: vec![0u8; MAX_INLINE_INPUT_FILE_BYTES],
+                is_zstd: true,
+                raw_len: 16,
+            });
+        }
+        let err_wire_total = validate_execute_request_args_and_env(&req_wire_total).unwrap_err();
+        assert!(err_wire_total.contains("total wire bytes"), "{err_wire_total}");
+
+        // 11. ExecuteCRequest rejects zstd wire bloat on inline_preprocessed before cloning.
+        let c_req = crate::proto::ExecuteCRequest {
+            protocol_version: crate::proto::PROTOCOL_VERSION,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            language: "c".to_string(),
+            compile_flags: vec!["-O2".to_string()],
+            preprocessed_digest: small_digest.clone(),
+            preprocessed_size_bytes: 16,
+            output_rel_path: "foo.o".to_string(),
+            deployment_target: String::new(),
+            inline_preprocessed: Some(InlineBlob {
+                digest: small_digest,
+                data: vec![0u8; MAX_INLINE_INPUT_FILE_BYTES + 1],
+                is_zstd: true,
+                raw_len: 16,
+            }),
+            ..Default::default()
+        };
+        let err_c = validate_execute_c_request(&c_req).unwrap_err();
+        assert!(err_c.contains("wire size"), "{err_c}");
     }
 }

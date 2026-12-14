@@ -14,7 +14,8 @@ use walkdir::WalkDir;
 use crate::cas::encode_inline_blob;
 use crate::proto::{
     ActionResult, CANONICAL_PREFIX, EnvVar, GlibcVersion, InlineBlob, LinkMode,
-    MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile, ShardCguArtifact,
+    MAX_INLINE_OUTPUT_BLOBS, MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES,
+    OutputFile, ShardCguArtifact,
 };
 use crate::worker::bwrap::{BwrapMountSpec, WorkerSandboxMode, build_bwrap_rustc_command};
 use crate::worker::codegen_plugin::{
@@ -729,6 +730,7 @@ async fn collect_shard_blob(
     let shard_dir_c = shard_dir.to_path_buf();
     let filename_c = filename.to_string();
     let inline_budget = MAX_INLINE_OUTPUT_TOTAL_BYTES.saturating_sub(*inline_total_bytes);
+    let can_inline_more = inline_outputs.len() < MAX_INLINE_OUTPUT_BLOBS;
 
     let (maybe_inline_data, digest, actual_size) = tokio::task::spawn_blocking(move || {
         let mut file = safe_fs::open_confined_regular_file(&shard_dir_c, Path::new(&filename_c))
@@ -737,7 +739,10 @@ async fn collect_shard_blob(
             .metadata()
             .map_err(|e| format!("failed stating shard artifact {filename_c}: {e}"))?
             .len();
-        if size_bytes <= MAX_INLINE_OUTPUT_FILE_BYTES as u64 && size_bytes <= inline_budget as u64 {
+        if can_inline_more
+            && size_bytes <= MAX_INLINE_OUTPUT_FILE_BYTES as u64
+            && size_bytes <= inline_budget as u64
+        {
             let data = safe_fs::read_opened_file_bounded(&mut file, MAX_INLINE_OUTPUT_FILE_BYTES)
                 .map_err(|e| format!("failed reading shard artifact {filename_c}: {e}"))?;
             let digest = blake3::hash(&data).to_hex().to_string();
@@ -754,7 +759,8 @@ async fn collect_shard_blob(
 
     if seen_digests.insert(digest.clone()) {
         if let Some(data) = maybe_inline_data {
-            if data.len() <= MAX_INLINE_OUTPUT_FILE_BYTES
+            if inline_outputs.len() < MAX_INLINE_OUTPUT_BLOBS
+                && data.len() <= MAX_INLINE_OUTPUT_FILE_BYTES
                 && inline_total_bytes.saturating_add(data.len()) <= MAX_INLINE_OUTPUT_TOTAL_BYTES
             {
                 *inline_total_bytes += data.len();
@@ -4705,7 +4711,8 @@ impl Executor for LocalProcessExecutor {
                     let digest = blake3::hash(&data).to_hex().to_string();
                     let size_bytes = data.len() as u64;
                     if seen_digests.insert(digest.clone()) {
-                        if data.len() <= MAX_INLINE_OUTPUT_FILE_BYTES
+                        if inline_outputs.len() < MAX_INLINE_OUTPUT_BLOBS
+                            && data.len() <= MAX_INLINE_OUTPUT_FILE_BYTES
                             && inline_total_bytes.saturating_add(data.len())
                                 <= MAX_INLINE_OUTPUT_TOTAL_BYTES
                         {

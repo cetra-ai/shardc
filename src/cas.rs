@@ -1419,7 +1419,7 @@ pub fn inline_blob_from_hot_chunks(
             raw_len: 0,
         });
     }
-    if c.zstd_data.is_empty() {
+    if c.zstd_data.is_empty() || c.zstd_data.len() as u64 > expected_size {
         return None;
     }
     Some(InlineBlob {
@@ -1464,6 +1464,17 @@ pub fn decode_inline_blob(
             actual: blob.raw_len,
             max: max_raw_bytes,
         })?;
+        let max_wire = if raw_len == 0 {
+            0
+        } else {
+            raw_len.saturating_add(raw_len >> 8).saturating_add(128)
+        };
+        if blob.data.len() > max_wire {
+            return Err(CasError::ChunkTooLarge {
+                actual: blob.data.len() as u64,
+                max: max_wire,
+            });
+        }
         decompress_chunk(&blob.data, raw_len)?
     } else {
         if blob.data.len() > max_raw_bytes {
@@ -1482,6 +1493,43 @@ pub fn decode_inline_blob(
         });
     }
     Ok((blob.digest, raw))
+}
+
+/// Decodes and verifies a batch of `InlineBlob`s under strict cardinality,
+/// per-blob, cumulative decoded byte, and uniqueness bounds. Checks digest
+/// validity and rejects duplicates *before* decompressing to prevent CPU
+/// amplification, and verifies every blob before returning so callers can
+/// perform atomic CAS writes without partial persistence on failure.
+pub fn decode_inline_blobs_bounded(
+    blobs: Vec<InlineBlob>,
+    max_count: usize,
+    max_file_bytes: usize,
+    max_total_bytes: usize,
+) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
+    anyhow::ensure!(
+        blobs.len() <= max_count,
+        "inline blob count {} exceeds limit ({max_count})",
+        blobs.len()
+    );
+    let mut seen: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(blobs.len());
+    let mut out = Vec::with_capacity(blobs.len());
+    let mut total_decoded: usize = 0;
+
+    for blob in blobs {
+        CasStore::validate_digest(&blob.digest)?;
+        anyhow::ensure!(
+            seen.insert(blob.digest.clone()),
+            "duplicate inline blob digest {}",
+            blob.digest
+        );
+        let remaining = max_total_bytes.saturating_sub(total_decoded);
+        let per_blob_cap = max_file_bytes.min(remaining);
+        let (digest, raw) = decode_inline_blob(blob, per_blob_cap)?;
+        total_decoded += raw.len();
+        out.push((digest, raw));
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2777,5 +2825,50 @@ mod tests {
         // Non-existent digest is neither pinned nor deletable.
         assert!(!store.is_pinned(&"0".repeat(64)));
         assert!(!store.delete_if_unpinned_if(&"0".repeat(64), || true));
+    }
+
+    #[test]
+    fn decode_inline_blob_rejects_zstd_wire_bloat_and_bounded_batch_enforces_caps() {
+        // 1. Zstd skippable-frame wire bloat (valid 16-byte raw_len, huge compressed data) rejected.
+        let small = b"hello-wire-bloat".to_vec();
+        let digest = blake3::hash(&small).to_hex().to_string();
+        let mut bloated_wire = Vec::new();
+        // Zstd skippable frame magic 0x184D2A50 + 4 KiB payload + real zstd frame
+        bloated_wire.extend_from_slice(&0x184D2A50u32.to_le_bytes());
+        bloated_wire.extend_from_slice(&4096u32.to_le_bytes());
+        bloated_wire.resize(bloated_wire.len() + 4096, 0u8);
+        let compressed = zstd::bulk::compress(&small, 1).unwrap();
+        bloated_wire.extend_from_slice(&compressed);
+
+        let bloated_blob = InlineBlob {
+            digest: digest.clone(),
+            data: bloated_wire,
+            is_zstd: true,
+            raw_len: small.len() as u64,
+        };
+        assert!(matches!(
+            decode_inline_blob(bloated_blob, 1024),
+            Err(CasError::ChunkTooLarge { .. })
+        ));
+
+        // 2. decode_inline_blobs_bounded enforces count, per-blob, total, and duplicate rejection.
+        let b1 = encode_inline_blob(digest.clone(), small.clone());
+        let dup_err =
+            decode_inline_blobs_bounded(vec![b1.clone(), b1.clone()], 4, 64, 256).unwrap_err();
+        assert!(dup_err.to_string().contains("duplicate"), "{dup_err:#}");
+
+        let count_err = decode_inline_blobs_bounded(vec![b1.clone(), b1], 1, 64, 256).unwrap_err();
+        assert!(count_err.to_string().contains("count"), "{count_err:#}");
+
+        let p2 = vec![0xAAu8; 40];
+        let d2 = blake3::hash(&p2).to_hex().to_string();
+        let p3 = vec![0xBBu8; 40];
+        let d3 = blake3::hash(&p3).to_hex().to_string();
+        let b2 = encode_inline_blob(d2, p2);
+        let b3 = encode_inline_blob(d3, p3);
+        // 40 + 40 = 80 > 64 total cap
+        assert!(decode_inline_blobs_bounded(vec![b2.clone(), b3], 4, 64, 64).is_err());
+        // Single blob 40 > 32 per-blob cap
+        assert!(decode_inline_blobs_bounded(vec![b2], 4, 32, 256).is_err());
     }
 }
