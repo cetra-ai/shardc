@@ -51,12 +51,11 @@ Detailed breakdowns: [shardc vs sccache](https://shardc.dev/vs/sccache) · [shar
 
 Run the entire distributed build cluster on your own Linux servers, homelab, or Tailscale network.
 
-**Prerequisites:** Linux (`x86_64` or `aarch64`) hosts with `rustup` installed (plus `protoc` when building `shardc` from source). Client workstations can run Linux or macOS Apple Silicon.
+**Prerequisites:** Linux (`x86_64` or `aarch64`) hosts with `rustup` installed. Client workstations can run Linux or macOS Apple Silicon.
 
 ```bash
-# 1. Compile from source on your machines (or download a prebuilt binary from Releases)
-cargo build --release
-# Binary is at ./target/release/shardc
+# 1. Install shardc on your Coordinator, Workers, and dev machine
+curl -fsSL https://shardc.dev/install.sh | sh
 
 # 2. Start the Coordinator on an always-on Linux machine on your LAN / Tailscale
 shardc coordinator --listen 0.0.0.0:9876
@@ -67,12 +66,8 @@ shardc worker \
   --worker-id "$(hostname)"
 
 # 4. Verify your cluster and build any Cargo workspace
-shardc status --coordinator http://192.168.1.10:9876
 export SHARDC_COORDINATOR=http://192.168.1.10:9876
-shardc cargo build --release
-
-# Alternative: use RUSTC_WRAPPER directly (skips automatic cluster -j scaling, C/C++ caching, and rustdoc hydration)
-export RUSTC_WRAPPER=shardc
+shardc status
 cargo build --release
 ```
 
