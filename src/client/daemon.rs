@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{BufWriter, Write as _};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -601,6 +601,7 @@ pub enum DaemonRequest {
         exit_code: i32,
         wall_ms: u64,
     },
+    GetInfo,
     Shutdown,
 }
 
@@ -854,8 +855,99 @@ pub enum DaemonResponse {
         user_notice: Option<String>,
     },
     Ack,
+    Info(DaemonInfo),
     ShutdownAck,
     Error { message: String },
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DaemonCoordinatorChannelInfo {
+    pub coordinator_url: String,
+    pub last_rtt_ms: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DaemonInfo {
+    pub pid: u32,
+    pub version: String,
+    pub exe_path: Option<PathBuf>,
+    pub exe_blake3: Option<String>,
+    pub started_at_unix_secs: u64,
+    pub uptime_secs: u64,
+    pub idle_secs: u64,
+    pub idle_timeout_secs: u64,
+    pub active_builds: usize,
+    pub active_conns: usize,
+    pub bg_c_puts_in_flight: usize,
+    pub bg_telemetry_in_flight: usize,
+    pub connected_coordinators: Vec<DaemonCoordinatorChannelInfo>,
+    pub in_memory_cache_entries: usize,
+    pub in_memory_cache_bytes: usize,
+    pub data_dir: PathBuf,
+    pub socket_path: PathBuf,
+    pub transport_fingerprint: String,
+}
+
+#[derive(Debug, Clone)]
+struct DaemonRuntimeMeta {
+    pid: u32,
+    version: String,
+    exe_path: Option<PathBuf>,
+    exe_blake3: Option<String>,
+    started_at: Instant,
+    started_at_unix_secs: u64,
+    idle_timeout_secs: u64,
+    data_dir: PathBuf,
+    socket_path: PathBuf,
+}
+
+#[cfg(test)]
+impl DaemonRuntimeMeta {
+    fn for_test() -> Self {
+        Self {
+            pid: std::process::id(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            exe_path: None,
+            exe_blake3: None,
+            started_at: Instant::now(),
+            started_at_unix_secs: current_unix_secs(),
+            idle_timeout_secs: 600,
+            data_dir: PathBuf::from("/tmp/shardc-test"),
+            socket_path: PathBuf::from("/tmp/shardc-test.sock"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum DaemonGetInfoError {
+    /// Socket does not exist or refused connection (no live daemon).
+    NotRunning(String),
+    /// Connected to a live daemon that failed `GetInfo` (e.g., older protocol / EOF / deserialize error).
+    ProtocolMismatch(String),
+    /// Timed out or encountered an unexpected I/O error.
+    Io(String),
+}
+
+impl std::fmt::Display for DaemonGetInfoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotRunning(msg) => write!(f, "daemon is not running: {msg}"),
+            Self::ProtocolMismatch(msg) => write!(f, "daemon protocol mismatch: {msg}"),
+            Self::Io(msg) => write!(f, "daemon I/O error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for DaemonGetInfoError {}
+
+pub fn compute_current_exe_fingerprint() -> (Option<PathBuf>, Option<String>) {
+    let exe_path = std::env::current_exe()
+        .ok()
+        .map(|p| std::fs::canonicalize(&p).unwrap_or(p));
+    let exe_blake3 = exe_path
+        .as_ref()
+        .and_then(|path| hash_file_streaming(path).ok().map(|(hex, _)| hex));
+    (exe_path, exe_blake3)
 }
 
 #[derive(Debug)]
@@ -2723,6 +2815,7 @@ struct DaemonState {
     wan_zstd_level: u32,
     shadow_negative_cache: ShadowNegativeCache,
     last_trial_notice_at: std::sync::Mutex<Option<Instant>>,
+    runtime_meta: DaemonRuntimeMeta,
 }
 
 type ShadowNegativeCache = std::sync::Mutex<HashMap<(String, String, String), (String, Instant)>>;
@@ -3984,26 +4077,37 @@ fn should_prewarm_sysroot_for_host(host_os: &str, target_triple: &str) -> bool {
 
 struct ConnGuard {
     state: Arc<DaemonState>,
+    record_activity: bool,
 }
 
 impl ConnGuard {
     fn new(state: Arc<DaemonState>) -> Self {
         state.active_conns.fetch_add(1, Ordering::SeqCst);
-        *state
-            .last_activity
-            .lock()
-            .expect("daemon last_activity mutex poisoned") = Instant::now();
-        Self { state }
+        Self {
+            state,
+            record_activity: false,
+        }
     }
-}
 
-impl Drop for ConnGuard {
-    fn drop(&mut self) {
+    fn mark_active(&mut self) {
+        self.record_activity = true;
         *self
             .state
             .last_activity
             .lock()
             .expect("daemon last_activity mutex poisoned") = Instant::now();
+    }
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        if self.record_activity {
+            *self
+                .state
+                .last_activity
+                .lock()
+                .expect("daemon last_activity mutex poisoned") = Instant::now();
+        }
         self.state.active_conns.fetch_sub(1, Ordering::SeqCst);
     }
 }
@@ -4126,10 +4230,24 @@ pub async fn run_daemon_with_shutdown(
         let _ = sweep_stale_staging_files(&staging_dir_bg);
     });
 
-    let local_speed_score =
-        tokio::task::spawn_blocking(crate::worker::runner::measure_cpu_speed_score)
-            .await
-            .unwrap_or(1.0);
+    let (speed_res, exe_res) = tokio::join!(
+        tokio::task::spawn_blocking(crate::worker::runner::measure_cpu_speed_score),
+        tokio::task::spawn_blocking(compute_current_exe_fingerprint),
+    );
+    let local_speed_score = speed_res.unwrap_or(1.0);
+    let (exe_path, exe_blake3) = exe_res.unwrap_or((None, None));
+    let started_at = Instant::now();
+    let runtime_meta = DaemonRuntimeMeta {
+        pid: std::process::id(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        exe_path,
+        exe_blake3,
+        started_at,
+        started_at_unix_secs: current_unix_secs(),
+        idle_timeout_secs: idle_timeout.as_secs(),
+        data_dir: config.resolved_data_dir(),
+        socket_path: socket_path.clone(),
+    };
 
     let (rpc_shutdown_tx, mut rpc_shutdown_rx) = watch::channel(false);
     let direct_cas_ca_pem = transport.ca_cert_pem().map(|b| Arc::new(b.to_vec()));
@@ -4149,7 +4267,7 @@ pub async fn run_daemon_with_shutdown(
         control_channels: Mutex::new(HashMap::new()),
         next_channel_gen: AtomicU64::new(1),
         active_conns: AtomicUsize::new(0),
-        last_activity: std::sync::Mutex::new(Instant::now()),
+        last_activity: std::sync::Mutex::new(started_at),
         rpc_shutdown_tx,
         local_speed_score,
         pending_local_claims: Arc::new(AtomicUsize::new(0)),
@@ -4200,6 +4318,7 @@ pub async fn run_daemon_with_shutdown(
         wan_zstd_level: config.client.wan_zstd_level,
         shadow_negative_cache: std::sync::Mutex::new(HashMap::new()),
         last_trial_notice_at: std::sync::Mutex::new(None),
+        runtime_meta,
     });
 
     let tick_interval = idle_timeout
@@ -4222,11 +4341,13 @@ pub async fn run_daemon_with_shutdown(
             accept_res = listener.accept() => {
                 match accept_res {
                     Ok((stream, _addr)) => {
-                        let conn_guard = ConnGuard::new(state.clone());
+                        let mut guard = ConnGuard::new(state.clone());
                         let conn_state = state.clone();
                         tokio::spawn(async move {
-                            let _guard = conn_guard;
-                            if let Err(err) = handle_connection(conn_state, stream).await {
+                            if let Err(err) =
+                                handle_connection_with_guard(conn_state, stream, Some(&mut guard))
+                                    .await
+                            {
                                 tracing::debug!(error = %err, "daemon UDS connection closed");
                             }
                         });
@@ -4377,11 +4498,25 @@ async fn serve_granted_local_permit(
     Ok(())
 }
 
+#[cfg(test)]
 async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyhow::Result<()> {
+    handle_connection_with_guard(state, stream, None).await
+}
+
+async fn handle_connection_with_guard(
+    state: Arc<DaemonState>,
+    stream: UnixStream,
+    conn_guard: Option<&mut ConnGuard>,
+) -> anyhow::Result<()> {
     let (mut read_half, mut write_half) = stream.into_split();
     let Some(req) = read_json_frame_opt::<_, DaemonRequest>(&mut read_half).await? else {
         return Ok(());
     };
+    if !matches!(req, DaemonRequest::GetInfo)
+        && let Some(g) = conn_guard
+    {
+        g.mark_active();
+    }
 
     match req {
         DaemonRequest::AcquireLocalPermit => {
@@ -5524,6 +5659,78 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                 upload_build_report(&state, &coordinator_url, req).await;
             }
             write_json_frame(&mut write_half, &DaemonResponse::Ack).await?;
+        }
+
+        DaemonRequest::GetInfo => {
+            let mut connected_urls = BTreeSet::new();
+            {
+                let channels = state.channels.lock().await;
+                for (url, _fp) in channels.keys() {
+                    connected_urls.insert(url.clone());
+                }
+            }
+            {
+                let control_channels = state.control_channels.lock().await;
+                for (url, _fp) in control_channels.keys() {
+                    connected_urls.insert(url.clone());
+                }
+            }
+            let active_builds = {
+                let guard = state.build_telemetry.lock().await;
+                guard.explicit_builds.len() + guard.implicit_builds.len()
+            };
+            let idle_secs = state
+                .last_activity
+                .lock()
+                .expect("daemon last_activity mutex poisoned")
+                .elapsed()
+                .as_secs();
+            let (in_memory_cache_entries, in_memory_cache_bytes) = {
+                let blobs = state
+                    .in_memory_blobs
+                    .read()
+                    .expect("daemon in_memory_blobs rwlock poisoned");
+                (blobs.entries.len(), blobs.total_bytes)
+            };
+            let rtt_map = state
+                .coordinator_rtt_ms
+                .lock()
+                .expect("daemon coordinator_rtt_ms mutex poisoned")
+                .clone();
+            let connected_coordinators = connected_urls
+                .into_iter()
+                .map(|coordinator_url| {
+                    let last_rtt_ms = rtt_map.get(&coordinator_url).copied();
+                    DaemonCoordinatorChannelInfo {
+                        coordinator_url,
+                        last_rtt_ms,
+                    }
+                })
+                .collect();
+            let active_conns = state.active_conns.load(Ordering::SeqCst).saturating_sub(1);
+            let bg_c_puts_in_flight = state.bg_c_puts_in_flight.load(Ordering::Acquire);
+            let bg_telemetry_in_flight = state.bg_telemetry_in_flight.load(Ordering::Acquire);
+            let info = DaemonInfo {
+                pid: state.runtime_meta.pid,
+                version: state.runtime_meta.version.clone(),
+                exe_path: state.runtime_meta.exe_path.clone(),
+                exe_blake3: state.runtime_meta.exe_blake3.clone(),
+                started_at_unix_secs: state.runtime_meta.started_at_unix_secs,
+                uptime_secs: state.runtime_meta.started_at.elapsed().as_secs(),
+                idle_secs,
+                idle_timeout_secs: state.runtime_meta.idle_timeout_secs,
+                active_builds,
+                active_conns,
+                bg_c_puts_in_flight,
+                bg_telemetry_in_flight,
+                connected_coordinators,
+                in_memory_cache_entries,
+                in_memory_cache_bytes,
+                data_dir: state.runtime_meta.data_dir.clone(),
+                socket_path: state.runtime_meta.socket_path.clone(),
+                transport_fingerprint: state.transport.fingerprint().to_string(),
+            };
+            write_json_frame(&mut write_half, &DaemonResponse::Info(info)).await?;
         }
 
         DaemonRequest::Shutdown => {
@@ -11109,6 +11316,10 @@ impl DaemonClient {
         }
     }
 
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
     pub async fn acquire_local_permit(&self) -> anyhow::Result<LocalPermitHandle> {
         self.acquire_permit_with(&DaemonRequest::AcquireLocalPermit)
             .await
@@ -12516,6 +12727,77 @@ impl DaemonClient {
         }
     }
 
+    pub async fn get_info(&self, timeout: Duration) -> Result<DaemonInfo, DaemonGetInfoError> {
+        let classify_rpc_err = |err: anyhow::Error| -> DaemonGetInfoError {
+            let is_mismatch = err.chain().any(|cause| {
+                cause.is::<serde_json::Error>()
+                    || cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                        matches!(
+                            io.kind(),
+                            std::io::ErrorKind::UnexpectedEof
+                                | std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::BrokenPipe
+                        )
+                    })
+            });
+            if is_mismatch {
+                DaemonGetInfoError::ProtocolMismatch(format!("{err:#}"))
+            } else {
+                DaemonGetInfoError::Io(format!("{err:#}"))
+            }
+        };
+
+        match tokio::time::timeout(timeout, async {
+            let mut stream = match UnixStream::connect(&self.socket_path).await {
+                Ok(s) => s,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    return Err(DaemonGetInfoError::NotRunning(format!(
+                        "cannot connect to daemon socket {}: {err}",
+                        self.socket_path.display()
+                    )));
+                }
+                Err(err) => {
+                    return Err(DaemonGetInfoError::Io(format!(
+                        "failed to connect to daemon socket {}: {err}",
+                        self.socket_path.display()
+                    )));
+                }
+            };
+            write_json_frame(&mut stream, &DaemonRequest::GetInfo)
+                .await
+                .map_err(classify_rpc_err)?;
+            match read_json_frame_opt::<_, DaemonResponse>(&mut stream)
+                .await
+                .map_err(classify_rpc_err)?
+            {
+                Some(DaemonResponse::Info(info)) => Ok(info),
+                None => Err(DaemonGetInfoError::ProtocolMismatch(
+                    "daemon closed connection without responding to GetInfo".to_string(),
+                )),
+                Some(DaemonResponse::Error { message }) => Err(
+                    DaemonGetInfoError::ProtocolMismatch(format!("daemon rejected GetInfo: {message}")),
+                ),
+                Some(other) => Err(DaemonGetInfoError::ProtocolMismatch(format!(
+                    "unexpected daemon response for GetInfo: {other:?}"
+                ))),
+            }
+        })
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => Err(DaemonGetInfoError::Io(format!(
+                "timed out after {}ms querying daemon info at {}",
+                timeout.as_millis(),
+                self.socket_path.display()
+            ))),
+        }
+    }
+
     pub async fn shutdown(&self) -> anyhow::Result<()> {
         let mut stream = UnixStream::connect(&self.socket_path)
             .await
@@ -12530,6 +12812,17 @@ impl DaemonClient {
             DaemonResponse::ShutdownAck => Ok(()),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn shutdown_with_timeout(&self, rpc_timeout: Duration) -> anyhow::Result<()> {
+        match tokio::time::timeout(rpc_timeout, self.shutdown()).await {
+            Ok(res) => res,
+            Err(_) => anyhow::bail!(
+                "timed out after {}ms waiting for daemon shutdown at {}",
+                rpc_timeout.as_millis(),
+                self.socket_path.display()
+            ),
         }
     }
 }
@@ -12822,6 +13115,158 @@ esac
             .unwrap();
 
         assert!(!socket_path.exists());
+    }
+
+    #[tokio::test]
+    async fn daemon_get_info_reports_metadata_and_does_not_reset_idle_timer() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket_path = dir.path().join("get-info-idle.sock");
+        let cfg = test_config(dir.path(), Some(1));
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+
+        let daemon_sock = socket_path.clone();
+        let daemon_task = tokio::spawn(async move {
+            run_daemon_with_shutdown(
+                &cfg,
+                daemon_sock,
+                Duration::from_millis(500),
+                shutdown_rx,
+            )
+            .await
+        });
+
+        let client = DaemonClient::for_socket(&socket_path);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut ok_count = 0usize;
+        let mut exited_not_running = false;
+
+        while Instant::now() < deadline {
+            match client.get_info(Duration::from_secs(2)).await {
+                Ok(info) => {
+                    ok_count += 1;
+                    assert_eq!(info.pid, std::process::id());
+                    assert_eq!(info.version, env!("CARGO_PKG_VERSION"));
+                    assert_eq!(info.active_conns, 0);
+                    assert_eq!(info.active_builds, 0);
+                    assert!(info.idle_secs <= info.uptime_secs);
+                    assert!(info.exe_blake3.is_some());
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(DaemonGetInfoError::NotRunning(_)) if ok_count == 0 => {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Err(DaemonGetInfoError::NotRunning(_)) => {
+                    exited_not_running = true;
+                    break;
+                }
+                Err(DaemonGetInfoError::ProtocolMismatch(_)) => {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Err(DaemonGetInfoError::Io(err)) => {
+                    panic!("unexpected GetInfo Io error: {err}");
+                }
+            }
+        }
+
+        assert!(
+            exited_not_running,
+            "daemon did not exit within 4s deadline (ok_count={ok_count})"
+        );
+        assert!(
+            ok_count >= 2,
+            "expected at least 2 successful GetInfo replies before idle exit, got {ok_count}"
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), daemon_task)
+            .await
+            .expect("daemon task should finish promptly after socket removal")
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn daemon_get_info_counts_other_active_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket_path = dir.path().join("get-info-conns.sock");
+        let cfg = test_config(dir.path(), Some(1));
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+
+        let daemon_sock = socket_path.clone();
+        let daemon_task = tokio::spawn(async move {
+            run_daemon_with_shutdown(&cfg, daemon_sock, Duration::from_secs(10), shutdown_rx).await
+        });
+
+        let client = DaemonClient::for_socket(&socket_path);
+        let ready_deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match client.get_info(Duration::from_secs(2)).await {
+                Ok(_) => break,
+                Err(DaemonGetInfoError::NotRunning(_)) if Instant::now() < ready_deadline => {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Err(e) => panic!("daemon failed to become ready for get_info: {e}"),
+            }
+        }
+
+        let extra_stream = UnixStream::connect(&socket_path).await.unwrap();
+        let mut saw_active = false;
+        let conn_deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < conn_deadline {
+            let info = client.get_info(Duration::from_secs(2)).await.unwrap();
+            if info.active_conns == 1 {
+                saw_active = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(saw_active, "expected active_conns == 1 while extra UnixStream is open");
+
+        drop(extra_stream);
+        let mut saw_zero = false;
+        let drop_deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < drop_deadline {
+            let info = client.get_info(Duration::from_secs(2)).await.unwrap();
+            if info.active_conns == 0 {
+                saw_zero = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(saw_zero, "expected active_conns == 0 after dropping extra UnixStream");
+
+        client.shutdown().await.unwrap();
+        daemon_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn daemon_get_info_maps_not_running_and_protocol_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_sock = dir.path().join("missing.sock");
+        let missing_err = DaemonClient::for_socket(&missing_sock)
+            .get_info(Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(missing_err, DaemonGetInfoError::NotRunning(_)),
+            "expected NotRunning for missing socket, got {missing_err:?}"
+        );
+
+        let mismatch_sock = dir.path().join("mismatch.sock");
+        let listener = UnixListener::bind(&mismatch_sock).unwrap();
+        let accept_task = tokio::spawn(async move {
+            let (stream, _addr) = listener.accept().await.unwrap();
+            drop(stream);
+        });
+
+        let mismatch_err = DaemonClient::for_socket(&mismatch_sock)
+            .get_info(Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(mismatch_err, DaemonGetInfoError::ProtocolMismatch(_)),
+            "expected ProtocolMismatch when peer drops connection, got {mismatch_err:?}"
+        );
+        accept_task.await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -13175,6 +13620,7 @@ esac
             wan_zstd_level: 5,
             shadow_negative_cache: std::sync::Mutex::new(HashMap::new()),
             last_trial_notice_at: std::sync::Mutex::new(None),
+            runtime_meta: DaemonRuntimeMeta::for_test(),
         };
 
         let (c1, slots1) = state.try_claim_local_slot().expect("first claim");
@@ -13289,6 +13735,7 @@ esac
             wan_zstd_level: 5,
             shadow_negative_cache: std::sync::Mutex::new(HashMap::new()),
             last_trial_notice_at: std::sync::Mutex::new(None),
+            runtime_meta: DaemonRuntimeMeta::for_test(),
         });
 
         // 1. Speculative permit blocks while a normal permit is held and wakes immediately on release.
@@ -13477,6 +13924,7 @@ esac
             wan_zstd_level: 5,
             shadow_negative_cache: std::sync::Mutex::new(HashMap::new()),
             last_trial_notice_at: std::sync::Mutex::new(None),
+            runtime_meta: DaemonRuntimeMeta::for_test(),
         };
 
         // 1. Unit behavior: mark, check, forget, clear, and bounding.
@@ -14537,6 +14985,7 @@ esac
             wan_zstd_level: 5,
             shadow_negative_cache: std::sync::Mutex::new(HashMap::new()),
             last_trial_notice_at: std::sync::Mutex::new(None),
+            runtime_meta: DaemonRuntimeMeta::for_test(),
         })
     }
 
