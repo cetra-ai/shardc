@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use shardc::action_cache::PUBLIC_NAMESPACE;
 use shardc::cas::{decode_inline_blob, decompress_chunk, encode_blob_chunks};
-use shardc::client::onboard::{CheckStatus, evaluate_macos_cluster_readiness};
+use shardc::client::doctor::{CheckStatus, evaluate_macos_cluster_readiness};
 use shardc::client::sysroot::darwin::build_darwin_base_sysroot_from_sdk_dir;
 use shardc::client::sysroot::{BaseSysrootCacheData, SysrootFlavor};
 use shardc::config::{Config, SANDBOX_MODE_LINUX_NS, SANDBOX_MODE_NONE};

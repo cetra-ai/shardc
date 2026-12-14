@@ -4,10 +4,10 @@ use std::process::ExitCode;
 use shardc::cli::{Cli, Command, Invocation, PrewarmCommand, parse_invocation};
 use shardc::client::cargo_cmd::run_cargo;
 use shardc::client::daemon::run_daemon;
+use shardc::client::doctor::{DoctorOptions, run_doctor};
 use shardc::client::hydrate::{run_hydrate, run_rustdoc_wrapper};
 use shardc::client::onboard::{
-    DoctorOptions, EnableOptions, InitOptions, LoginOptions, run_disable, run_doctor, run_enable,
-    run_init, run_login,
+    EnableOptions, InitOptions, LoginOptions, run_disable, run_enable, run_init, run_login,
 };
 use shardc::client::wrap::{run_status, run_wrap};
 use shardc::config::Config;

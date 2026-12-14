@@ -4090,7 +4090,7 @@ pub async fn collect_status_report(
     let mut cfg = match Config::load(cli_config_path) {
         Ok(cfg) => cfg,
         Err(e) => {
-            let env_assessment = crate::client::onboard::inspect_agent_env(None, false);
+            let env_assessment = crate::client::doctor::inspect_agent_env(None, false);
             return StatusReportJson {
                 reachable: false,
                 coordinator_url: None,
@@ -4134,7 +4134,7 @@ pub async fn collect_status_report(
     }
 
     let has_coordinator_env = std::env::var_os("SHARDC_COORDINATOR").is_some_and(|v| !v.is_empty());
-    let env_assessment = crate::client::onboard::inspect_agent_env(
+    let env_assessment = crate::client::doctor::inspect_agent_env(
         Some(&cfg),
         config_loaded || coordinator_override.is_some() || has_coordinator_env,
     );

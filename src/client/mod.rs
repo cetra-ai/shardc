@@ -5,6 +5,7 @@ pub mod classify;
 pub mod collect;
 pub mod dag;
 pub mod daemon;
+pub mod doctor;
 pub mod env;
 pub mod hydrate;
 pub mod linker_script;

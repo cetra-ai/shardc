@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::client::onboard::{DoctorOptions, collect_doctor_report_with_agent_env};
+use crate::client::doctor::{DoctorOptions, collect_doctor_report_with_agent_env};
 use crate::client::wrap::collect_status_report;
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
