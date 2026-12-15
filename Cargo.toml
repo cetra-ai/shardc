@@ -1,6 +1,6 @@
 [package]
 name = "shardc"
-version = "0.3.10"
+version = "0.3.11"
 edition = "2024"
 license = "FSL-1.1-ALv2"
 
