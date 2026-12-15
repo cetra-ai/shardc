@@ -381,7 +381,7 @@ pub enum Command {
     },
     /// Uninstall shardc, remove its passive cargo shim and shell PATH entries, and stop the local daemon.
     Uninstall {
-        /// Also remove configuration and credentials (~/.config/shardc).
+        /// Also remove configuration and credentials (~/.config/shardc or ~/Library/Application Support/shardc).
         #[arg(long)]
         purge: bool,
         /// Skip interactive confirmation prompt.

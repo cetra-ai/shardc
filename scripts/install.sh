@@ -12,8 +12,9 @@ set -eu
 #     PATH (`.zshrc`, `.bashrc`, `.profile`, or `fish/conf.d/zz-shardc.fish`)
 #     with a `# shardc` marker.
 #   - Detects competing wrappers (`kache`, `sccache`) and prompts before
-#     disabling them (saving `*.shardc.bak` backups; use `--keep-other-wrappers`
-#     to skip).
+#     disabling them (config/rc files are backed up as `*.shardc.bak`, and
+#     competing shim directories are renamed to `*.disabled-by-shardc`; use
+#     `--keep-other-wrappers` to skip).
 #
 # Why a passive `cargo` shim instead of only `RUSTC_WRAPPER=shardc`:
 #   - Plain `RUSTC_WRAPPER` only intercepts individual `rustc` calls, leaving
@@ -27,10 +28,11 @@ set -eu
 # How to toggle or uninstall anytime:
 #   - `shardc disable` / `shardc enable` toggles the passive shim (explicit
 #     `shardc cargo ...` always works).
-#   - `shardc uninstall` (or `shardc uninstall --purge` to also remove
-#     `~/.config/shardc`) cleanly stops the daemon, removes the shim, strips
-#     `# shardc` PATH lines from shell rc files, clears `~/.cache/shardc`, and
-#     removes the `shardc` binary.
+#   - `shardc uninstall` (or `shardc uninstall --purge` to also remove config
+#     in `~/.config/shardc` on Linux or `~/Library/Application Support/shardc`
+#     on macOS) cleanly stops the daemon, removes the shim, strips `# shardc`
+#     PATH lines from shell rc files, clears cache (`~/.cache/shardc` on Linux
+#     or `~/Library/Caches/shardc` on macOS), and removes the `shardc` binary.
 #
 # Options:
 #   --no-shim                Do not install the passive cargo PATH shim or edit shell rc files

@@ -1,14 +1,19 @@
 use std::collections::HashSet;
 use std::ffi::OsStr;
-use std::io::{IsTerminal, Write};
+use std::io::{BufRead, ErrorKind, IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::Context;
 use tempfile::NamedTempFile;
 
+use crate::client::daemon::{DaemonClient, DaemonGetInfoError};
 use crate::client::daemon_cli::{StopDaemonOutcome, stop_daemon_at_socket};
 use crate::client::update::detect_external_package_manager;
 use crate::config::Config;
+
+const DRY_RUN_DAEMON_PROBE_TIMEOUT: Duration = Duration::from_millis(200);
+const MAX_SHIM_WRAPPER_SCRIPT_BYTES: u64 = 4096;
 
 #[derive(Debug, Clone)]
 pub struct UninstallOptions {
@@ -41,12 +46,9 @@ struct UninstallEnv {
 
 impl UninstallEnv {
     fn from_system(cli_config_path: Option<&Path>) -> Self {
-        let cfg = Config::load(cli_config_path).ok();
-        let daemon_socket_path = cfg
-            .as_ref()
-            .and_then(|c| c.daemon_socket_path_readonly().ok())
-            .map(|(p, _)| p);
-        let data_dir = cfg.unwrap_or_default().resolved_data_dir();
+        let cfg = Config::load(cli_config_path).unwrap_or_default();
+        let daemon_socket_path = cfg.daemon_socket_path_readonly().ok().map(|(p, _)| p);
+        let data_dir = cfg.resolved_data_dir();
         let config_dir = Config::resolved_config_dir_with_env(&|k| std::env::var(k).ok());
         let shim_dir = Config::default_shim_dir();
         let home_dir = std::env::var_os("HOME")
@@ -88,8 +90,40 @@ fn format_package_manager_note(pm: &str) -> String {
     }
 }
 
+fn check_confirmation<R: BufRead, W: Write>(
+    opts: &UninstallOptions,
+    stdin_is_tty: bool,
+    reader: &mut R,
+    err_writer: &mut W,
+) -> anyhow::Result<bool> {
+    if opts.yes || opts.dry_run {
+        return Ok(true);
+    }
+    if opts.json || !stdin_is_tty {
+        anyhow::bail!(
+            "refusing to uninstall without confirmation in non-interactive/--json mode; pass --yes (or --dry-run to preview)"
+        );
+    }
+    let prompt = if opts.purge {
+        "Uninstall shardc and delete configuration/credentials? [y/N] "
+    } else {
+        "Uninstall shardc? [y/N] "
+    };
+    write!(err_writer, "{prompt}")?;
+    err_writer.flush()?;
+    let mut answer = String::new();
+    reader.read_line(&mut answer)?;
+    let trimmed = answer.trim().to_ascii_lowercase();
+    if trimmed != "y" && trimmed != "yes" {
+        writeln!(err_writer, "Aborted.")?;
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 fn is_shardc_rc_line(line: &str) -> bool {
-    line.trim_end().ends_with("# shardc") && line.contains("shardc")
+    let trimmed = line.trim();
+    trimmed.starts_with("export PATH=") && trimmed.ends_with("# shardc")
 }
 
 fn strip_shardc_lines(content: &str) -> (String, bool) {
@@ -105,20 +139,7 @@ fn strip_shardc_lines(content: &str) -> (String, bool) {
     (out, changed)
 }
 
-fn clean_shell_rc_file(path: &Path, dry_run: bool) -> anyhow::Result<bool> {
-    if !path.is_file() {
-        return Ok(false);
-    }
-    let content = std::fs::read_to_string(path)
-        .with_context(|| format!("failed to read shell rc file {}", path.display()))?;
-    let (stripped, changed) = strip_shardc_lines(&content);
-    if !changed {
-        return Ok(false);
-    }
-    if dry_run {
-        return Ok(true);
-    }
-
+fn rewrite_file_atomically(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
     let perms = std::fs::metadata(path)
         .with_context(|| format!("failed to stat shell rc file {}", path.display()))?
         .permissions();
@@ -133,7 +154,7 @@ fn clean_shell_rc_file(path: &Path, dry_run: bool) -> anyhow::Result<bool> {
             path.display()
         )
     })?;
-    tmp.write_all(stripped.as_bytes())
+    tmp.write_all(contents)
         .with_context(|| format!("failed to write updated {}", path.display()))?;
     tmp.as_file()
         .sync_all()
@@ -144,6 +165,81 @@ fn clean_shell_rc_file(path: &Path, dry_run: bool) -> anyhow::Result<bool> {
         anyhow::Error::new(e.error)
             .context(format!("failed to replace {} atomically", path.display()))
     })?;
+    Ok(())
+}
+
+fn clean_shell_rc_file(path: &Path, dry_run: bool) -> anyhow::Result<bool> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).with_context(|| format!("failed to stat {}", path.display())),
+    };
+
+    let write_target = if meta.file_type().is_symlink() {
+        let target = match std::fs::canonicalize(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                eprintln!("warning: skipping {}: broken symlink", path.display());
+                return Ok(false);
+            }
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("failed to resolve symlink target for {}", path.display())
+                });
+            }
+        };
+        if target.to_string_lossy().contains("/nix/store/") {
+            eprintln!(
+                "warning: skipping {} (symlink target {} is in /nix/store/)",
+                path.display(),
+                target.display()
+            );
+            return Ok(false);
+        }
+        let target_meta = match std::fs::metadata(&target) {
+            Ok(m) => m,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                eprintln!(
+                    "warning: skipping {} (symlink target {} missing)",
+                    path.display(),
+                    target.display()
+                );
+                return Ok(false);
+            }
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("failed to stat symlink target {}", target.display()));
+            }
+        };
+        if !target_meta.is_file() {
+            return Ok(false);
+        }
+        if target_meta.permissions().readonly() {
+            eprintln!(
+                "warning: skipping {} (symlink target {} is read-only)",
+                path.display(),
+                target.display()
+            );
+            return Ok(false);
+        }
+        target
+    } else if meta.file_type().is_file() {
+        path.to_path_buf()
+    } else {
+        return Ok(false);
+    };
+
+    let content = std::fs::read_to_string(&write_target)
+        .with_context(|| format!("failed to read shell rc file {}", write_target.display()))?;
+    let (stripped, changed) = strip_shardc_lines(&content);
+    if !changed {
+        return Ok(false);
+    }
+    if dry_run {
+        return Ok(true);
+    }
+
+    rewrite_file_atomically(&write_target, stripped.as_bytes())?;
     Ok(true)
 }
 
@@ -151,10 +247,9 @@ fn shell_rc_candidates(env: &UninstallEnv) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(ref zdotdir) = env.zdotdir {
         candidates.push(zdotdir.join(".zshrc"));
-    } else if let Some(ref home) = env.home_dir {
-        candidates.push(home.join(".zshrc"));
     }
     if let Some(ref home) = env.home_dir {
+        candidates.push(home.join(".zshrc"));
         candidates.push(home.join(".bashrc"));
         candidates.push(home.join(".bash_profile"));
         candidates.push(home.join(".bash_login"));
@@ -167,14 +262,33 @@ fn shell_rc_candidates(env: &UninstallEnv) -> Vec<PathBuf> {
 }
 
 fn fish_conf_candidates(env: &UninstallEnv) -> Vec<PathBuf> {
-    let conf_dir = if let Some(ref xdg) = env.xdg_config_home {
-        xdg.join("fish").join("conf.d")
-    } else if let Some(ref home) = env.home_dir {
-        home.join(".config").join("fish").join("conf.d")
-    } else {
-        return Vec::new();
-    };
-    vec![conf_dir.join("zz-shardc.fish"), conf_dir.join("shardc.fish")]
+    let mut conf_dirs = Vec::new();
+    if let Some(ref xdg) = env.xdg_config_home {
+        conf_dirs.push(xdg.join("fish").join("conf.d"));
+    }
+    if let Some(ref home) = env.home_dir {
+        conf_dirs.push(home.join(".config").join("fish").join("conf.d"));
+    }
+
+    let mut candidates = Vec::new();
+    let mut seen = HashSet::new();
+    for conf_dir in conf_dirs {
+        for name in ["zz-shardc.fish", "shardc.fish"] {
+            let path = conf_dir.join(name);
+            if seen.insert(path.clone()) {
+                candidates.push(path);
+            }
+        }
+    }
+    candidates
+}
+
+fn is_real_dir(path: &Path) -> anyhow::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => Ok(meta.file_type().is_dir()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("failed to stat {}", path.display())),
+    }
 }
 
 fn dir_would_be_empty(dir: &Path, removed_child: Option<&OsStr>) -> bool {
@@ -192,29 +306,100 @@ fn dir_would_be_empty(dir: &Path, removed_child: Option<&OsStr>) -> bool {
     true
 }
 
+fn is_verified_shardc_shim(
+    shim_cargo: &Path,
+    meta: &std::fs::Metadata,
+    current_exe: Option<&Path>,
+) -> bool {
+    if meta.file_type().is_symlink() {
+        let Ok(link_target) = std::fs::read_link(shim_cargo) else {
+            return false;
+        };
+        if link_target.file_name().and_then(|n| n.to_str()) == Some("shardc") {
+            return true;
+        }
+        let resolved = if link_target.is_absolute() {
+            link_target
+        } else {
+            shim_cargo
+                .parent()
+                .map(|p| p.join(&link_target))
+                .unwrap_or(link_target)
+        };
+        let canonical_resolved = std::fs::canonicalize(&resolved).ok();
+        if canonical_resolved
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            == Some("shardc")
+        {
+            return true;
+        }
+        if let Some(exe) = current_exe {
+            if resolved == exe {
+                return true;
+            }
+            let canonical_exe = std::fs::canonicalize(exe).ok();
+            if let Some(ref cr) = canonical_resolved
+                && (cr == exe || canonical_exe.as_ref().is_some_and(|ce| cr == ce))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    if meta.file_type().is_file() && meta.len() < MAX_SHIM_WRAPPER_SCRIPT_BYTES {
+        let Ok(content) = std::fs::read_to_string(shim_cargo) else {
+            return false;
+        };
+        return content.starts_with("#!/bin/sh")
+            && content.contains("exec ")
+            && content.contains("shardc");
+    }
+
+    false
+}
+
 fn remove_shim_and_empty_dirs(
     shim_dir: &Path,
+    current_exe: Option<&Path>,
     dry_run: bool,
     removed_paths: &mut Vec<String>,
 ) -> anyhow::Result<()> {
     let shim_cargo = shim_dir.join("cargo");
-    let cargo_exists = shim_cargo.symlink_metadata().is_ok();
-    if cargo_exists {
-        if !dry_run {
-            std::fs::remove_file(&shim_cargo).with_context(|| {
-                format!("failed to remove cargo shim at {}", shim_cargo.display())
-            })?;
+    let mut removed_verified_shim = false;
+
+    match std::fs::symlink_metadata(&shim_cargo) {
+        Ok(meta) => {
+            if is_verified_shardc_shim(&shim_cargo, &meta, current_exe) {
+                if !dry_run {
+                    std::fs::remove_file(&shim_cargo).with_context(|| {
+                        format!("failed to remove cargo shim at {}", shim_cargo.display())
+                    })?;
+                }
+                removed_paths.push(shim_cargo.display().to_string());
+                removed_verified_shim = true;
+            } else {
+                eprintln!(
+                    "warning: skipping {}: does not appear to be a shardc shim",
+                    shim_cargo.display()
+                );
+            }
         }
-        removed_paths.push(shim_cargo.display().to_string());
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e).with_context(|| format!("failed to stat {}", shim_cargo.display()));
+        }
     }
 
-    let should_prune_shim_dir =
-        cargo_exists || shim_dir.file_name() == Some(OsStr::new("shims"));
+    let should_prune_shim_dir = removed_verified_shim
+        || shim_dir.parent().and_then(|p| p.file_name()) == Some(OsStr::new(".shardc"));
     if should_prune_shim_dir
-        && shim_dir.is_dir()
+        && is_real_dir(shim_dir)?
         && dir_would_be_empty(
             shim_dir,
-            if dry_run && cargo_exists {
+            if dry_run && removed_verified_shim {
                 Some(OsStr::new("cargo"))
             } else {
                 None
@@ -223,14 +408,17 @@ fn remove_shim_and_empty_dirs(
     {
         if !dry_run {
             std::fs::remove_dir(shim_dir).with_context(|| {
-                format!("failed to remove empty shim directory {}", shim_dir.display())
+                format!(
+                    "failed to remove empty shim directory {}",
+                    shim_dir.display()
+                )
             })?;
         }
         removed_paths.push(shim_dir.display().to_string());
 
         if let Some(parent) = shim_dir.parent()
             && parent.file_name() == Some(OsStr::new(".shardc"))
-            && parent.is_dir()
+            && is_real_dir(parent)?
             && dir_would_be_empty(parent, if dry_run { shim_dir.file_name() } else { None })
         {
             if !dry_run {
@@ -250,8 +438,10 @@ fn is_shardc_named_dir(path: &Path) -> bool {
 }
 
 fn remove_shardc_dir_if_safe(dir: &Path, dry_run: bool) -> anyhow::Result<bool> {
-    let Ok(meta) = std::fs::symlink_metadata(dir) else {
-        return Ok(false);
+    let meta = match std::fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).with_context(|| format!("failed to stat {}", dir.display())),
     };
     if !is_shardc_named_dir(dir) {
         tracing::warn!(
@@ -281,20 +471,41 @@ async fn run_uninstall_with_env(
     let mut package_manager_note = None;
 
     // 1. Stop local daemon (force=true for uninstall; ignore if not running).
-    let daemon_stopped = if opts.dry_run {
-        false
-    } else if let Some(ref socket_path) = env.daemon_socket_path {
-        matches!(
-            stop_daemon_at_socket(socket_path, true).await,
-            Ok(StopDaemonOutcome::Stopped)
-        )
+    let daemon_stopped = if let Some(ref socket_path) = env.daemon_socket_path {
+        if opts.dry_run {
+            let probe = DaemonClient::for_socket(socket_path)
+                .get_info(DRY_RUN_DAEMON_PROBE_TIMEOUT)
+                .await;
+            matches!(probe, Ok(_) | Err(DaemonGetInfoError::ProtocolMismatch(_)))
+        } else {
+            match stop_daemon_at_socket(socket_path, true).await {
+                Ok(StopDaemonOutcome::Stopped) => true,
+                Ok(
+                    StopDaemonOutcome::NotRunning
+                    | StopDaemonOutcome::RefusedActiveWork { .. }
+                    | StopDaemonOutcome::RefusedProtocolMismatch { .. },
+                ) => false,
+                Err(e) => {
+                    eprintln!(
+                        "warning: failed to stop local shardc daemon at {}: {e:#}",
+                        socket_path.display()
+                    );
+                    false
+                }
+            }
+        }
     } else {
         false
     };
 
     // 2. Remove passive shim and empty ~/.shardc/shims / ~/.shardc directories.
     if let Some(ref shim_dir) = env.shim_dir {
-        remove_shim_and_empty_dirs(shim_dir, opts.dry_run, &mut removed_paths)?;
+        remove_shim_and_empty_dirs(
+            shim_dir,
+            env.current_exe.as_deref(),
+            opts.dry_run,
+            &mut removed_paths,
+        )?;
     }
 
     // 3. Strip `# shardc` lines from shell rc files and remove Fish conf files.
@@ -304,17 +515,24 @@ async fn run_uninstall_with_env(
         }
     }
     for fish_path in fish_conf_candidates(&env) {
-        if fish_path.is_file() {
-            let content = std::fs::read_to_string(&fish_path).with_context(|| {
-                format!("failed to read fish conf file {}", fish_path.display())
-            })?;
-            if content.contains("# shardc") {
-                if !opts.dry_run {
-                    std::fs::remove_file(&fish_path).with_context(|| {
-                        format!("failed to remove fish conf file {}", fish_path.display())
-                    })?;
+        match std::fs::symlink_metadata(&fish_path) {
+            Ok(meta) if meta.file_type().is_file() => {
+                let content = std::fs::read_to_string(&fish_path).with_context(|| {
+                    format!("failed to read fish conf file {}", fish_path.display())
+                })?;
+                if content.contains("# shardc") {
+                    if !opts.dry_run {
+                        std::fs::remove_file(&fish_path).with_context(|| {
+                            format!("failed to remove fish conf file {}", fish_path.display())
+                        })?;
+                    }
+                    removed_paths.push(fish_path.display().to_string());
                 }
-                removed_paths.push(fish_path.display().to_string());
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| format!("failed to stat {}", fish_path.display()));
             }
         }
     }
@@ -338,16 +556,25 @@ async fn run_uninstall_with_env(
         let canonical_exe = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.clone());
         if let Some(pm) = detect_external_package_manager(&canonical_exe) {
             package_manager_note = Some(format_package_manager_note(pm));
-        } else if canonical_exe.symlink_metadata().is_ok() {
-            if !opts.dry_run {
-                std::fs::remove_file(&canonical_exe).with_context(|| {
-                    format!(
-                        "failed to remove shardc binary at {}",
-                        canonical_exe.display()
-                    )
-                })?;
+        } else {
+            match std::fs::symlink_metadata(&canonical_exe) {
+                Ok(_) => {
+                    if !opts.dry_run {
+                        std::fs::remove_file(&canonical_exe).with_context(|| {
+                            format!(
+                                "failed to remove shardc binary at {}",
+                                canonical_exe.display()
+                            )
+                        })?;
+                    }
+                    removed_paths.push(canonical_exe.display().to_string());
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("failed to stat {}", canonical_exe.display()));
+                }
             }
-            removed_paths.push(canonical_exe.display().to_string());
         }
     }
 
@@ -383,7 +610,11 @@ fn print_uninstall_output(output: &UninstallJsonOutput, json: bool) -> anyhow::R
     }
 
     if output.daemon_stopped {
-        println!("Stopped local shardc daemon.");
+        if output.dry_run {
+            println!("Would stop local shardc daemon.");
+        } else {
+            println!("Stopped local shardc daemon.");
+        }
     }
     for path in &output.removed_paths {
         println!("{action_prefix}: {path}");
@@ -421,16 +652,12 @@ pub async fn run_uninstall(
     cli_config_path: Option<&Path>,
     opts: UninstallOptions,
 ) -> anyhow::Result<()> {
-    if !opts.yes && !opts.dry_run && !opts.json && std::io::stdin().is_terminal() {
-        eprint!("Uninstall shardc? [y/N] ");
-        std::io::stderr().flush()?;
-        let mut answer = String::new();
-        std::io::stdin().read_line(&mut answer)?;
-        let trimmed = answer.trim().to_ascii_lowercase();
-        if trimmed != "y" && trimmed != "yes" {
-            eprintln!("Aborted.");
-            return Ok(());
-        }
+    let stdin = std::io::stdin();
+    let is_tty = stdin.is_terminal();
+    let mut stdin_lock = stdin.lock();
+    let mut stderr = std::io::stderr();
+    if !check_confirmation(&opts, is_tty, &mut stdin_lock, &mut stderr)? {
+        return Ok(());
     }
 
     let env = UninstallEnv::from_system(cli_config_path);
@@ -441,33 +668,114 @@ pub async fn run_uninstall(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
     use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::symlink;
 
     #[test]
     fn strip_shardc_lines_preserves_other_rc_content() {
         let initial = "\
 # Personal zshrc
+# shardc
 export EDITOR=vim
+export FOO=bar # shardc
 export PATH=\"/home/user/.shardc/shims:/home/user/.local/bin:$PATH\" # shardc
 # Keep comment mentioning shardc without marker
 alias ll='ls -la'
-export PATH=\"/custom/bin:$PATH\"   # shardc   
+export PATH=\"/custom/bin:$PATH\"   # shardc   \r
 ";
         let (stripped, changed) = strip_shardc_lines(initial);
         assert!(changed);
         let expected = "\
 # Personal zshrc
+# shardc
 export EDITOR=vim
+export FOO=bar # shardc
 # Keep comment mentioning shardc without marker
 alias ll='ls -la'
 ";
         assert_eq!(stripped, expected);
         assert!(stripped.ends_with('\n'));
 
+        // Preserves CRLF lines and files without a trailing newline.
+        let crlf_no_trailing = "export A=1\r\nexport PATH=\"/a:$PATH\" # shardc\r\nexport B=2";
+        let (stripped_crlf, changed_crlf) = strip_shardc_lines(crlf_no_trailing);
+        assert!(changed_crlf);
+        assert_eq!(stripped_crlf, "export A=1\r\nexport B=2");
+
         // Idempotent: second pass makes no changes.
         let (again, changed_again) = strip_shardc_lines(&stripped);
         assert!(!changed_again);
         assert_eq!(again, expected);
+    }
+
+    #[test]
+    fn non_tty_and_json_refuse_without_yes() {
+        let mut stderr_buf = Vec::new();
+
+        // Non-TTY without --yes or --dry-run must fail closed.
+        let err_non_tty = check_confirmation(
+            &UninstallOptions {
+                purge: false,
+                yes: false,
+                dry_run: false,
+                json: false,
+            },
+            false,
+            &mut Cursor::new(b""),
+            &mut stderr_buf,
+        )
+        .unwrap_err();
+        assert!(err_non_tty.to_string().contains("--yes"));
+
+        // --json without --yes or --dry-run must fail closed even on a TTY.
+        let err_json = check_confirmation(
+            &UninstallOptions {
+                purge: false,
+                yes: false,
+                dry_run: false,
+                json: true,
+            },
+            true,
+            &mut Cursor::new(b"y\n"),
+            &mut stderr_buf,
+        )
+        .unwrap_err();
+        assert!(err_json.to_string().contains("--yes"));
+
+        // TTY with --purge uses purge confirmation prompt and accepts "y".
+        let mut purge_err = Vec::new();
+        let confirmed = check_confirmation(
+            &UninstallOptions {
+                purge: true,
+                yes: false,
+                dry_run: false,
+                json: false,
+            },
+            true,
+            &mut Cursor::new(b"y\n"),
+            &mut purge_err,
+        )
+        .unwrap();
+        assert!(confirmed);
+        let prompt_str = String::from_utf8(purge_err).unwrap();
+        assert!(prompt_str.contains("configuration/credentials"));
+
+        // TTY answering "n" aborts cleanly.
+        let mut abort_err = Vec::new();
+        let declined = check_confirmation(
+            &UninstallOptions {
+                purge: false,
+                yes: false,
+                dry_run: false,
+                json: false,
+            },
+            true,
+            &mut Cursor::new(b"n\n"),
+            &mut abort_err,
+        )
+        .unwrap();
+        assert!(!declined);
     }
 
     #[tokio::test]
@@ -489,7 +797,8 @@ alias ll='ls -la'
         std::fs::create_dir_all(&fish_conf_dir).unwrap();
         std::fs::create_dir_all(fake_bin.parent().unwrap()).unwrap();
 
-        std::fs::write(&shim_cargo, "#!/bin/sh\nexec shardc cargo \"$@\"\n").unwrap();
+        std::fs::write(&fake_bin, "fake-binary").unwrap();
+        symlink(&fake_bin, &shim_cargo).unwrap();
         std::fs::write(cache_dir.join("update-check.json"), "{}").unwrap();
         std::fs::write(config_dir.join("shardc.toml"), "[client]\n").unwrap();
         std::fs::write(
@@ -503,7 +812,6 @@ alias ll='ls -la'
         )
         .unwrap();
         std::fs::set_permissions(&zshrc, std::fs::Permissions::from_mode(0o640)).unwrap();
-        std::fs::write(&fake_bin, "fake-binary").unwrap();
 
         let make_env = || UninstallEnv {
             home_dir: Some(home.clone()),
@@ -544,7 +852,7 @@ alias ll='ls -la'
         assert!(!dry_out.removed_paths.contains(&config_dir.display().to_string()));
 
         // Verify nothing was modified on disk.
-        assert!(shim_cargo.exists());
+        assert!(shim_cargo.symlink_metadata().is_ok());
         assert!(fish_conf.exists());
         assert!(cache_dir.exists());
         assert!(config_dir.exists());
@@ -567,7 +875,7 @@ alias ll='ls -la'
         assert!(!out.dry_run);
         assert!(!out.purge);
         assert_eq!(out.cleaned_rc_files, vec![zshrc.display().to_string()]);
-        assert!(!shim_cargo.exists());
+        assert!(shim_cargo.symlink_metadata().is_err());
         assert!(!shim_dir.exists());
         assert!(!home.join(".shardc").exists());
         assert!(!fish_conf.exists());
@@ -596,6 +904,98 @@ alias ll='ls -la'
         assert!(purge_out.purge);
         assert!(purge_out.removed_paths.contains(&config_dir.display().to_string()));
         assert!(!config_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn symlinked_zshrc_updates_target_and_preserves_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let dotfiles = tmp.path().join("dotfiles");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&dotfiles).unwrap();
+
+        let target_zshrc = dotfiles.join("zshrc");
+        let home_zshrc = home.join(".zshrc");
+        std::fs::write(
+            &target_zshrc,
+            "export EDITOR=nvim\nexport PATH=\"$HOME/.shardc/shims:$PATH\" # shardc\n",
+        )
+        .unwrap();
+        symlink(&target_zshrc, &home_zshrc).unwrap();
+
+        let out = run_uninstall_with_env(
+            &UninstallOptions {
+                purge: false,
+                yes: true,
+                dry_run: false,
+                json: false,
+            },
+            UninstallEnv {
+                home_dir: Some(home.clone()),
+                zdotdir: None,
+                xdg_config_home: None,
+                shim_dir: None,
+                data_dir: tmp.path().join("nonexistent").join("shardc"),
+                config_dir: None,
+                daemon_socket_path: None,
+                current_exe: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(out.cleaned_rc_files, vec![home_zshrc.display().to_string()]);
+        assert!(
+            home_zshrc
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "symlink at ~/.zshrc must be preserved"
+        );
+        assert_eq!(
+            std::fs::read_link(&home_zshrc).unwrap(),
+            target_zshrc
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target_zshrc).unwrap(),
+            "export EDITOR=nvim\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_shardc_cargo_in_shim_dir_is_not_deleted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let custom_shim_dir = tmp.path().join("custom-bin");
+        std::fs::create_dir_all(&custom_shim_dir).unwrap();
+        let real_cargo = custom_shim_dir.join("cargo");
+        std::fs::write(&real_cargo, b"\x7fELF-not-a-shardc-shim").unwrap();
+
+        let out = run_uninstall_with_env(
+            &UninstallOptions {
+                purge: false,
+                yes: true,
+                dry_run: false,
+                json: false,
+            },
+            UninstallEnv {
+                home_dir: None,
+                zdotdir: None,
+                xdg_config_home: None,
+                shim_dir: Some(custom_shim_dir.clone()),
+                data_dir: tmp.path().join("nonexistent").join("shardc"),
+                config_dir: None,
+                daemon_socket_path: None,
+                current_exe: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(real_cargo.exists());
+        assert!(custom_shim_dir.exists());
+        assert!(!out.removed_paths.contains(&real_cargo.display().to_string()));
+        assert!(!out.removed_paths.contains(&custom_shim_dir.display().to_string()));
     }
 
     #[tokio::test]
@@ -636,13 +1036,14 @@ alias ll='ls -la'
     }
 
     #[tokio::test]
-    async fn externally_managed_binary_is_preserved_with_note() {
+    async fn externally_managed_binaries_are_preserved_with_note() {
         let tmp = tempfile::tempdir().unwrap();
+
         let brew_bin = tmp.path().join("opt").join("homebrew").join("bin").join("shardc");
         std::fs::create_dir_all(brew_bin.parent().unwrap()).unwrap();
         std::fs::write(&brew_bin, "brew-binary").unwrap();
 
-        let out = run_uninstall_with_env(
+        let brew_out = run_uninstall_with_env(
             &UninstallOptions {
                 purge: false,
                 yes: true,
@@ -664,10 +1065,48 @@ alias ll='ls -la'
         .unwrap();
 
         assert!(brew_bin.exists());
-        assert!(!out.removed_paths.contains(&brew_bin.display().to_string()));
+        assert!(!brew_out.removed_paths.contains(&brew_bin.display().to_string()));
         assert_eq!(
-            out.package_manager_note.as_deref(),
+            brew_out.package_manager_note.as_deref(),
             Some("Binary is managed by Homebrew; run 'brew uninstall shardc' to remove it.")
+        );
+
+        let nix_bin = tmp
+            .path()
+            .join("nix")
+            .join("store")
+            .join("abc123-shardc-0.3.6")
+            .join("bin")
+            .join("shardc");
+        std::fs::create_dir_all(nix_bin.parent().unwrap()).unwrap();
+        std::fs::write(&nix_bin, "nix-binary").unwrap();
+
+        let nix_out = run_uninstall_with_env(
+            &UninstallOptions {
+                purge: false,
+                yes: true,
+                dry_run: false,
+                json: false,
+            },
+            UninstallEnv {
+                home_dir: None,
+                zdotdir: None,
+                xdg_config_home: None,
+                shim_dir: None,
+                data_dir: tmp.path().join("nonexistent").join("shardc"),
+                config_dir: None,
+                daemon_socket_path: None,
+                current_exe: Some(nix_bin.clone()),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(nix_bin.exists());
+        assert!(!nix_out.removed_paths.contains(&nix_bin.display().to_string()));
+        assert_eq!(
+            nix_out.package_manager_note.as_deref(),
+            Some("Binary is managed by Nix; remove it via your Nix flake/channel instead.")
         );
     }
 }
