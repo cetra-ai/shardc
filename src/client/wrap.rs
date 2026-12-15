@@ -49,9 +49,9 @@ use crate::client::hydrate::{
     resolve_hydration_log_target_root,
 };
 use crate::client::rewrite::{
-    PathMapping, extract_missing_compile_env_keys, find_manifest_path_env_dep_in_lines,
-    rewrite_dep_info_paths, rewrite_stderr, rewrite_stderr_with_rules,
-    should_fallback_on_compile_error, verify_env_dep_lines,
+    PathMapping, build_extra_filename_emit_renames, extract_missing_compile_env_keys,
+    find_manifest_path_env_dep_in_lines, rewrite_dep_info_paths, rewrite_stderr,
+    rewrite_stderr_with_rules, should_fallback_on_compile_error, verify_env_dep_lines,
 };
 use crate::client::trace::TraceSession;
 use crate::config::Config;
@@ -2574,6 +2574,10 @@ async fn run_wrap_traced(
                 canonical_ws_root: ws_rel.as_ref().map(|_| lexical_normalize(cwd)),
                 clippy_conf_root: clippy_conf_root.clone(),
                 synthetic_clippy_conf_dir: canonical_clippy_conf_dir.map(str::to_string),
+                emit_renames: build_extra_filename_emit_renames(
+                    classified.crate_name.as_deref(),
+                    classified.extra_filename.as_deref(),
+                ),
             };
 
             const MAX_REACTIVE_ENV_RETRIES: u8 = 2;
@@ -3698,6 +3702,10 @@ async fn run_wrap_traced(
         rustdoc_merge_mode: crate::proto::RustdocMergeMode::RustdocMergeDefault as i32,
     };
 
+    let emit_renames = build_extra_filename_emit_renames(
+        classified.crate_name.as_deref(),
+        classified.extra_filename.as_deref(),
+    );
     let mut mapping = PathMapping {
         src_root: collected.client_src_root,
         out_dir_root: out_dir_env_norm.clone(),
@@ -3708,6 +3716,7 @@ async fn run_wrap_traced(
         canonical_ws_root: None,
         clippy_conf_root,
         synthetic_clippy_conf_dir: canonical_clippy_conf_dir.map(str::to_string),
+        emit_renames,
     };
 
     let direct_manifest_env_ctx = DirectManifestEnvCtx {
@@ -7076,6 +7085,7 @@ async fn try_client_assembler_sharding(
             canonical_ws_root: None,
             clippy_conf_root: None,
             synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
         };
 
         let mut shards_stream = match dc
@@ -8064,6 +8074,7 @@ mod tests {
             canonical_ws_root: None,
             clippy_conf_root: None,
             synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
         };
 
         let stderr_in = b"error: mismatch\n --> /__shardc__/src/lib.rs:2:5\n  note: /__shardc__/src2/other.rs /__shardc__/emit/libfoo.rlib\n";
@@ -8537,6 +8548,7 @@ mod tests {
             canonical_ws_root: None,
             clippy_conf_root: None,
             synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
         };
         let dag_store = DagStore::new(cfg.client_dag_dir());
         let fin_res = finalize_remote_success(
@@ -10408,6 +10420,7 @@ mod tests {
             canonical_ws_root: None,
             clippy_conf_root: None,
             synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
         };
         let direct_deps = vec![DepEntry {
             filename: "libupstream.rlib".to_string(),
@@ -10739,6 +10752,7 @@ mod tests {
             canonical_ws_root: None,
             clippy_conf_root: None,
             synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
         };
         let direct_deps = vec![DepEntry {
             filename: "libsyn.rlib".to_string(),
@@ -10876,6 +10890,7 @@ mod tests {
             canonical_ws_root: None,
             clippy_conf_root: None,
             synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
         };
 
         let empty_staged = HashMap::new();
@@ -11477,6 +11492,7 @@ mod tests {
             requires_external_native_linking: false,
             has_user_src_remap: false,
             debuginfo_enabled: false,
+            extra_filename: None,
             normalized_args: Vec::new(),
         };
 
@@ -11839,6 +11855,7 @@ mod tests {
             canonical_ws_root: None,
             clippy_conf_root: None,
             synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
         };
         let mut client_env = HashMap::new();
         client_env.insert("FOO".to_string(), "bar".to_string());
@@ -12031,6 +12048,7 @@ mod tests {
             canonical_ws_root: None,
             clippy_conf_root: None,
             synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
         };
 
         let mut client_env = HashMap::new();
@@ -12376,6 +12394,7 @@ mod tests {
             canonical_ws_root: None,
             clippy_conf_root: None,
             synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
         };
 
         let real_path = src_root.to_string_lossy().into_owned();
@@ -12519,6 +12538,7 @@ mod tests {
             canonical_ws_root: None,
             clippy_conf_root: None,
             synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
         };
 
         let mut client_env = HashMap::new();
@@ -13584,6 +13604,7 @@ mod tests {
             canonical_ws_root: None,
             clippy_conf_root: None,
             synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
         };
         let cfg = Config {
             data_dir: Some(tmp.path().join("data")),
@@ -13737,6 +13758,7 @@ mod tests {
             requires_external_native_linking: false,
             has_user_src_remap: false,
             debuginfo_enabled: false,
+            extra_filename: None,
             normalized_args: Vec::new(),
         };
         let pm_classified = ClassifiedRemote {
@@ -14569,6 +14591,7 @@ mod tests {
             canonical_ws_root: None,
             clippy_conf_root: None,
             synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
         };
         let client_env = HashMap::new();
 
@@ -14809,6 +14832,7 @@ mod tests {
             canonical_ws_root: None,
             clippy_conf_root: None,
             synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
         };
         let pipelined_emitted = EmittedPipelinedMetadata {
             rel_path: PathBuf::from("liba.rmeta"),
@@ -15758,6 +15782,7 @@ mod tests {
             canonical_ws_root: None,
             clippy_conf_root: None,
             synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
         };
         let out = materialize_remote_outputs(
             &result,

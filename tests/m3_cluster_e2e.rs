@@ -1602,3 +1602,171 @@ async fn e2e_speculative_hedge_killed_cleanly_when_remote_wins() {
     env.shutdown_daemon().await;
     w_remote.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_extra_filename_normalization_shares_action_cache_and_links_downstream() {
+    let mut coord = TestCoordinator::start().await;
+    let worker = RealWorkerHandle::spawn(&coord.coord_url, Some("worker-ef"), 2);
+    coord.wait_for_worker_count(1).await;
+
+    let env = ClientTestEnv::new().await;
+    let proj = TempDir::new().unwrap();
+    let src_dir = proj.path().join("src");
+    let out1 = proj.path().join("out1");
+    let out2 = proj.path().join("out2");
+    let bin_out = proj.path().join("bin_out");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&out1).unwrap();
+    fs::create_dir_all(&out2).unwrap();
+    fs::create_dir_all(&bin_out).unwrap();
+
+    write_file(&src_dir.join("lib.rs"), "pub fn magic_number() -> i32 { 42 }\n");
+    write_file(
+        &src_dir.join("main.rs"),
+        "fn main() {\n    println!(\"magic:{}\", foo::magic_number());\n}\n",
+    );
+
+    // 1. First build with -C extra-filename=-aaa111 populates Action Cache.
+    let build1 = env
+        .shardc_command(
+            proj.path(),
+            &[
+                "wrap",
+                "rustc",
+                "--crate-name",
+                "foo",
+                "--crate-type",
+                "rlib",
+                "--edition",
+                "2021",
+                "--emit=dep-info,metadata,link",
+                "--error-format=json",
+                "--json=diagnostic-rendered-ansi,artifacts,future-incompat",
+                "-C",
+                "metadata=meta1",
+                "-C",
+                "extra-filename=-aaa111",
+                "--out-dir",
+                out1.to_str().unwrap(),
+                "src/lib.rs",
+            ],
+        )
+        .env("SHARDC_COORDINATOR", &coord.coord_url)
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(&build1, "first remote lib build with -aaa111");
+    assert!(out1.join("libfoo-aaa111.rlib").is_file());
+    assert!(out1.join("libfoo-aaa111.rmeta").is_file());
+    assert!(out1.join("foo-aaa111.d").is_file());
+
+    let st1 = coord.status().await;
+    assert_eq!(st1.action_cache_entries, 1);
+    assert_eq!(st1.action_cache_hits, 0);
+
+    // 2. Second build with different -C extra-filename=-bbb222 and -C link-arg=-fuse-ld=mold
+    //    must hit the same Action Cache entry and materialize -bbb222 files + paths.
+    let build2 = env
+        .shardc_command(
+            proj.path(),
+            &[
+                "wrap",
+                "rustc",
+                "--crate-name",
+                "foo",
+                "--crate-type",
+                "rlib",
+                "--edition",
+                "2021",
+                "--emit=dep-info,metadata,link",
+                "--error-format=json",
+                "--json=diagnostic-rendered-ansi,artifacts,future-incompat",
+                "-C",
+                "metadata=meta1",
+                "-C",
+                "extra-filename=-bbb222",
+                "-C",
+                "link-arg=-fuse-ld=mold",
+                "--out-dir",
+                out2.to_str().unwrap(),
+                "src/lib.rs",
+            ],
+        )
+        .env("SHARDC_COORDINATOR", &coord.coord_url)
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(&build2, "second remote lib build with -bbb222");
+
+    let st2 = coord.status().await;
+    assert_eq!(
+        st2.action_cache_hits, 1,
+        "expected Action Cache HIT on second build with different -C extra-filename"
+    );
+    assert_eq!(st2.action_cache_entries, 1);
+
+    let rlib2 = out2.join("libfoo-bbb222.rlib");
+    let rmeta2 = out2.join("libfoo-bbb222.rmeta");
+    let dep2 = out2.join("foo-bbb222.d");
+    assert!(rlib2.is_file(), "missing {}", rlib2.display());
+    assert!(rmeta2.is_file(), "missing {}", rmeta2.display());
+    assert!(dep2.is_file(), "missing {}", dep2.display());
+    assert!(!out2.join("libfoo.rlib").exists());
+    assert!(!out2.join("libfoo-aaa111.rlib").exists());
+
+    let dep2_text = fs::read_to_string(&dep2).unwrap();
+    assert!(
+        dep2_text.contains("libfoo-bbb222.rlib:") && dep2_text.contains("libfoo-bbb222.rmeta:"),
+        "expected rewritten -bbb222 targets in .d:\n{dep2_text}"
+    );
+    assert!(
+        !dep2_text.contains("/__shardc__/emit"),
+        "canonical emit prefix leaked into .d:\n{dep2_text}"
+    );
+
+    let stderr2 = String::from_utf8_lossy(&build2.stderr);
+    assert!(
+        stderr2.contains("libfoo-bbb222.rmeta") && stderr2.contains("libfoo-bbb222.rlib"),
+        "expected rewritten -bbb222 artifact paths in JSON stderr:\n{stderr2}"
+    );
+    assert!(
+        !stderr2.contains("/__shardc__/emit"),
+        "canonical emit prefix leaked into stderr:\n{stderr2}"
+    );
+
+    // 3. Downstream binary compiles and links cleanly against libfoo-bbb222.rlib.
+    let extern_arg = format!("foo={}", rlib2.display());
+    let dep_search_arg = format!("dependency={}", out2.display());
+    let bin_build = env
+        .shardc_command(
+            proj.path(),
+            &[
+                "wrap",
+                "rustc",
+                "--crate-name",
+                "app",
+                "--crate-type",
+                "bin",
+                "--edition",
+                "2021",
+                "--extern",
+                &extern_arg,
+                "-L",
+                &dep_search_arg,
+                "--out-dir",
+                bin_out.to_str().unwrap(),
+                "src/main.rs",
+            ],
+        )
+        .env("SHARDC_COORDINATOR", &coord.coord_url)
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(&bin_build, "downstream binary link against libfoo-bbb222.rlib");
+
+    let app_bin = bin_out.join("app");
+    assert_eq!(run_binary_stdout(&app_bin).await, "magic:42");
+
+    env.shutdown_daemon().await;
+    worker.shutdown().await;
+}

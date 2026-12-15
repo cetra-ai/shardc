@@ -23,9 +23,45 @@ pub struct PathMapping {
     /// Synthetic `CLIPPY_CONF_DIR` injected into remote `clippy-driver` env
     /// (`"/__shardc__/src"` or `"/__shardc__/clippy_conf"`).
     pub synthetic_clippy_conf_dir: Option<String>,
+    /// Exact filename renames under `/__shardc__/emit/` when `-C extra-filename`
+    /// was normalized away on `RemoteEligible` crates: `(remote_rel, client_rel)`.
+    pub emit_renames: Vec<(String, String)>,
+}
+
+/// Builds `(remote_rel, client_rel)` filename pairs for remapping normalized
+/// non-linking crate outputs back to the client's `-C extra-filename` suffix.
+pub fn build_extra_filename_emit_renames(
+    crate_name: Option<&str>,
+    extra_filename: Option<&str>,
+) -> Vec<(String, String)> {
+    let (Some(cname), Some(ef)) = (crate_name, extra_filename) else {
+        return Vec::new();
+    };
+    if cname.is_empty() || ef.is_empty() {
+        return Vec::new();
+    }
+    vec![
+        (format!("lib{cname}.rlib"), format!("lib{cname}{ef}.rlib")),
+        (format!("lib{cname}.rmeta"), format!("lib{cname}{ef}.rmeta")),
+        (format!("{cname}.d"), format!("{cname}{ef}.d")),
+    ]
 }
 
 impl PathMapping {
+    /// Remaps an emitted relative path under `/__shardc__/emit/` back to the
+    /// client's expected `-C extra-filename` filename when configured.
+    pub fn remap_emit_rel_path(&self, rel_path: &Path) -> PathBuf {
+        if let Some(name) = rel_path.to_str()
+            && let Some((_, to_rel)) = self
+                .emit_renames
+                .iter()
+                .find(|(from_rel, _)| from_rel == name)
+        {
+            return PathBuf::from(to_rel);
+        }
+        rel_path.to_path_buf()
+    }
+
     /// Builds canonical prefix replacement pairs sorted longest-prefix-first
     /// so `deps/10` is always matched before `deps/1` and `/__shardc__/ws/testing`
     /// is always matched before `/__shardc__/ws`.
@@ -36,7 +72,8 @@ impl PathMapping {
                 + usize::from(self.canonical_ws_root.is_some())
                 + usize::from(self.clippy_conf_root.is_some())
                 + self.dep_dirs.len()
-                + self.native_dirs.len(),
+                + self.native_dirs.len()
+                + self.emit_renames.len(),
         );
         pairs.push((
             format!("{CANONICAL_PREFIX}/src").into_bytes(),
@@ -74,6 +111,16 @@ impl PathMapping {
             format!("{CANONICAL_PREFIX}/emit").into_bytes(),
             self.emit_root.as_os_str().as_encoded_bytes().to_vec(),
         ));
+        for (from_rel, to_rel) in &self.emit_renames {
+            pairs.push((
+                format!("{CANONICAL_PREFIX}/emit/{from_rel}").into_bytes(),
+                self.emit_root
+                    .join(to_rel)
+                    .as_os_str()
+                    .as_encoded_bytes()
+                    .to_vec(),
+            ));
+        }
         for (idx, dir) in &self.dep_dirs {
             pairs.push((
                 format!("{CANONICAL_PREFIX}/deps/{idx}").into_bytes(),
@@ -865,6 +912,7 @@ mod tests {
             canonical_ws_root: None,
             clippy_conf_root: None,
             synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
         }
     }
 
@@ -1580,6 +1628,7 @@ mod tests {
             canonical_ws_root: Some(PathBuf::from("/home/u/ws")),
             clippy_conf_root: None,
             synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
         };
 
         let stderr_in = b"error: in /__shardc__/ws/testing/Cargo.toml and /__shardc__/ws/foo\n";
@@ -1609,6 +1658,7 @@ mod tests {
             canonical_ws_root: None,
             clippy_conf_root: Some(PathBuf::from("/home/u/ws")),
             synthetic_clippy_conf_dir: Some("/__shardc__/clippy_conf".to_string()),
+            emit_renames: Vec::new(),
         };
 
         // 1. Rewrites /__shardc__/clippy_conf in stderr and .d file deps; accepts synthetic
@@ -1710,5 +1760,50 @@ mod tests {
             mdir,
             &client_env,
         ));
+    }
+
+    #[test]
+    fn path_mapping_emit_renames_rewrites_dep_info_json_artifacts_and_rel_paths() {
+        let mut mapping = sample_mapping();
+        mapping.emit_root = PathBuf::from("/client/proj/target/debug/deps");
+        mapping.emit_renames =
+            build_extra_filename_emit_renames(Some("foo"), Some("-abc123"));
+
+        assert_eq!(
+            mapping.remap_emit_rel_path(Path::new("libfoo.rlib")),
+            PathBuf::from("libfoo-abc123.rlib")
+        );
+        assert_eq!(
+            mapping.remap_emit_rel_path(Path::new("libfoo.rmeta")),
+            PathBuf::from("libfoo-abc123.rmeta")
+        );
+        assert_eq!(
+            mapping.remap_emit_rel_path(Path::new("foo.d")),
+            PathBuf::from("foo-abc123.d")
+        );
+        assert_eq!(
+            mapping.remap_emit_rel_path(Path::new("other.txt")),
+            PathBuf::from("other.txt")
+        );
+
+        let dep_in = b"/__shardc__/emit/libfoo.rlib: /__shardc__/src/src/lib.rs\n/__shardc__/emit/foo.d: /__shardc__/src/src/lib.rs\n";
+        let dep_out = rewrite_dep_info_and_verify_env(dep_in, &mapping, &HashMap::new()).unwrap();
+        assert_eq!(
+            String::from_utf8(dep_out).unwrap(),
+            "/client/proj/target/debug/deps/libfoo-abc123.rlib: /client/my\\ proj/src/lib.rs\n/client/proj/target/debug/deps/foo-abc123.d: /client/my\\ proj/src/lib.rs\n"
+        );
+
+        let json_stderr = b"{\"$message_type\":\"artifact\",\"artifact\":\"/__shardc__/emit/libfoo.rmeta\",\"emit\":\"metadata\"}\n";
+        let stderr_out = rewrite_stderr(json_stderr, &mapping);
+        let val: serde_json::Value =
+            serde_json::from_slice(stderr_out.trim_ascii()).unwrap();
+        assert_eq!(
+            val["artifact"].as_str(),
+            Some("/client/proj/target/debug/deps/libfoo-abc123.rmeta")
+        );
+
+        assert!(build_extra_filename_emit_renames(None, Some("-abc")).is_empty());
+        assert!(build_extra_filename_emit_renames(Some("foo"), None).is_empty());
+        assert!(build_extra_filename_emit_renames(Some("foo"), Some("")).is_empty());
     }
 }
