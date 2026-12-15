@@ -319,12 +319,7 @@ pub fn render_synthetic_cargo_toml(
     }
 
     match profile {
-        PrewarmProfile::Dev => {}
-        PrewarmProfile::ReleaseUnwind => {
-            out.push_str(
-                "\n[profile.release]\nopt-level = 3\npanic = \"unwind\"\ncodegen-units = 16\nlto = false\n",
-            );
-        }
+        PrewarmProfile::Dev | PrewarmProfile::ReleaseUnwind => {}
         PrewarmProfile::ReleaseAbort => {
             out.push_str(
                 "\n[profile.release]\nopt-level = 3\npanic = \"abort\"\ncodegen-units = 1\nlto = \"fat\"\n",
@@ -1138,7 +1133,6 @@ pub(crate) async fn run_shardc_cargo_build(
     for key in [
         "CARGO_BUILD_TARGET",
         "CARGO_BUILD_RUSTFLAGS",
-        "CARGO_ENCODED_RUSTFLAGS",
         "CARGO_BUILD_INCREMENTAL",
         "CARGO_BUILD_TARGET_DIR",
         "CARGO_BUILD_RUSTC",
@@ -1155,6 +1149,7 @@ pub(crate) async fn run_shardc_cargo_build(
     }
     cmd.env("CARGO_TARGET_DIR", temp_dir.path().join("target"))
         .env("CARGO_INCREMENTAL", "0")
+        .env("CARGO_ENCODED_RUSTFLAGS", "")
         .env("SHARDC_TELEMETRY", "0");
     if let Some(tc) = rustup_toolchain {
         cmd.env("RUSTUP_TOOLCHAIN", tc);
@@ -1277,6 +1272,14 @@ pub async fn run_seed(
     let whoami = id_client.who_am_i(WhoAmIRequest {}).await?.into_inner();
     validate_prewarmer_whoami(whoami.role, whoami.multi_tenant)?;
 
+    let effective_target = if target.is_some() {
+        let (_, local_host_triple) =
+            detect_local_rustc_release_and_host_with_toolchain(toolchain).await?;
+        effective_prewarm_target(target, &local_host_triple)
+    } else {
+        None
+    };
+
     let start = Instant::now();
     let mut seeded_batches: usize = 0;
     let mut individual_fallbacks: usize = 0;
@@ -1290,7 +1293,7 @@ pub async fn run_seed(
                 batch,
                 profile,
                 toolchain,
-                target,
+                effective_target,
                 SEED_BATCH_TIMEOUT,
             )
             .await?;
@@ -1313,7 +1316,7 @@ pub async fn run_seed(
                         std::slice::from_ref(dep),
                         profile,
                         toolchain,
-                        target,
+                        effective_target,
                         SEED_SINGLE_TIMEOUT,
                     )
                     .await?;
@@ -1447,11 +1450,24 @@ fn resolve_prewarmer_worker_id(worker_id: Option<String>) -> anyhow::Result<Stri
     }
 }
 
-async fn detect_local_rustc_release_and_host() -> anyhow::Result<(String, String)> {
-    let out = tokio::process::Command::new("rustc")
-        .arg("-vV")
+fn effective_prewarm_target<'a>(
+    target: Option<&'a str>,
+    local_host_triple: &str,
+) -> Option<&'a str> {
+    target.filter(|t| *t != local_host_triple)
+}
+
+async fn detect_local_rustc_release_and_host_with_toolchain(
+    rustup_toolchain: Option<&str>,
+) -> anyhow::Result<(String, String)> {
+    let mut cmd = tokio::process::Command::new("rustc");
+    cmd.arg("-vV")
         .env_remove("SHARDC_AUTH_TOKEN")
-        .stdin(Stdio::null())
+        .stdin(Stdio::null());
+    if let Some(tc) = rustup_toolchain {
+        cmd.env("RUSTUP_TOOLCHAIN", tc);
+    }
+    let out = cmd
         .output()
         .await
         .context("failed to execute `rustc -vV`")?;
@@ -1465,6 +1481,10 @@ async fn detect_local_rustc_release_and_host() -> anyhow::Result<(String, String
     let (release, _, _, host_triple, _) = crate::worker::toolchain::parse_rustc_vv(&stdout)
         .context("failed to parse `rustc -vV` output")?;
     Ok((release, host_triple))
+}
+
+async fn detect_local_rustc_release_and_host() -> anyhow::Result<(String, String)> {
+    detect_local_rustc_release_and_host_with_toolchain(None).await
 }
 
 fn validate_leased_spec(spec: &PrewarmSpecProto) -> anyhow::Result<(SyntheticDep, PrewarmProfile)> {
@@ -1602,8 +1622,10 @@ pub async fn run_prewarm_daemon(
                 Ok((dep, profile)) => {
                     let rustup_toolchain = (spec.rustc_release != local_rustc_release)
                         .then_some(spec.rustc_release.as_str());
-                    let target_triple = (spec.target_triple != local_host_triple)
-                        .then_some(spec.target_triple.as_str());
+                    let target_triple = effective_prewarm_target(
+                        Some(spec.target_triple.as_str()),
+                        &local_host_triple,
+                    );
                     match run_shardc_cargo_build(
                         client_cfg,
                         &[dep],
@@ -1837,9 +1859,9 @@ mod tests {
         let unwind_toml =
             render_synthetic_cargo_toml(&deps, PrewarmProfile::ReleaseUnwind).unwrap();
         assert!(unwind_toml.contains("version = \"=1.0.219\""));
-        assert!(unwind_toml.contains("panic = \"unwind\""));
-        assert!(unwind_toml.contains("codegen-units = 16"));
-        assert!(unwind_toml.contains("lto = false"));
+        assert!(!unwind_toml.contains("[profile.release]"));
+        assert!(!unwind_toml.contains("codegen-units = 16"));
+        let _: toml::Value = toml::from_str(&unwind_toml).unwrap();
 
         let abort_toml =
             render_synthetic_cargo_toml(&deps, PrewarmProfile::ReleaseAbort).unwrap();
@@ -2188,6 +2210,29 @@ mod tests {
             )
             .await
             .is_err()
+        );
+    }
+
+    #[test]
+    fn effective_prewarm_target_omits_native_host_triple_and_keeps_cross_target() {
+        assert_eq!(
+            effective_prewarm_target(
+                Some("x86_64-unknown-linux-gnu"),
+                "x86_64-unknown-linux-gnu",
+            ),
+            None
+        );
+        assert_eq!(
+            effective_prewarm_target(Some("aarch64-apple-darwin"), "aarch64-apple-darwin"),
+            None
+        );
+        assert_eq!(
+            effective_prewarm_target(Some("aarch64-apple-darwin"), "x86_64-unknown-linux-gnu"),
+            Some("aarch64-apple-darwin")
+        );
+        assert_eq!(
+            effective_prewarm_target(None, "x86_64-unknown-linux-gnu"),
+            None
         );
     }
 }
