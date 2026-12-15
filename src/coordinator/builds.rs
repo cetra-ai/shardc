@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS builds (
     spans_json TEXT NOT NULL,
     offload_category_counts_json TEXT NOT NULL DEFAULT '{}',
     fallback_reason_counts_json TEXT NOT NULL DEFAULT '{}',
+    client_version TEXT NOT NULL DEFAULT '',
     created_at_unix_secs INTEGER NOT NULL,
     PRIMARY KEY (tenant_id, build_id)
 );
@@ -84,7 +85,8 @@ SELECT
     bwob_bytes_skipped,
     peak_cores,
     offload_category_counts_json,
-    fallback_reason_counts_json
+    fallback_reason_counts_json,
+    client_version
  FROM builds
  WHERE (?1 IS NULL OR started_at_unix_ms >= ?1)
    AND (?2 IS NULL OR source = ?2)
@@ -117,7 +119,8 @@ SELECT
     bwob_bytes_skipped,
     peak_cores,
     offload_category_counts_json,
-    fallback_reason_counts_json
+    fallback_reason_counts_json,
+    client_version
  FROM builds
  WHERE status = ?1
    AND (?2 IS NULL OR started_at_unix_ms >= ?2)
@@ -262,6 +265,10 @@ fn migrate_builds_schema(conn: &Connection) -> anyhow::Result<()> {
             "fallback_reason_counts_json",
             "ALTER TABLE builds ADD COLUMN fallback_reason_counts_json TEXT NOT NULL DEFAULT '{}'",
         ),
+        (
+            "client_version",
+            "ALTER TABLE builds ADD COLUMN client_version TEXT NOT NULL DEFAULT ''",
+        ),
     ] {
         if !existing_cols.contains(col) {
             conn.execute(ddl, [])?;
@@ -307,6 +314,7 @@ fn summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BuildSummaryPro
     let peak_cores: i64 = row.get(14)?;
     let offload_category_counts_json: String = row.get(15)?;
     let fallback_reason_counts_json: String = row.get(16)?;
+    let client_version: String = row.get(17)?;
     let offload_category_counts: HashMap<String, u32> =
         serde_json::from_str(&offload_category_counts_json).unwrap_or_default();
     let fallback_reason_counts: HashMap<String, u32> =
@@ -330,6 +338,7 @@ fn summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BuildSummaryPro
         peak_cores: u32::try_from(peak_cores.max(0)).unwrap_or(u32::MAX),
         offload_category_counts,
         fallback_reason_counts,
+        client_version,
     })
 }
 
@@ -455,6 +464,9 @@ impl BuildStore {
         let command = scrub_secrets_and_paths(&req.command, &[], MAX_COMMAND_STR_BYTES);
         let source = normalize_build_source(req.source);
         let status = normalize_build_status(req.status);
+        let mut client_version =
+            crate::version::normalize_version_string(&req.client_version).unwrap_or_default();
+        client_version.truncate(32);
 
         let started_at_unix_ms = clamp_u64_to_i64(req.started_at_unix_ms);
         let wall_ms = clamp_u64_to_i64(req.wall_ms.clamp(1, MAX_BUILD_WALL_MS));
@@ -620,8 +632,9 @@ impl BuildStore {
                 spans_json,
                 created_at_unix_secs,
                 offload_category_counts_json,
-                fallback_reason_counts_json
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+                fallback_reason_counts_json,
+                client_version
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
             params![
                 tenant_id,
                 build_id,
@@ -643,6 +656,7 @@ impl BuildStore {
                 created_at_unix_secs,
                 offload_category_counts_json,
                 fallback_reason_counts_json,
+                client_version,
             ],
         )?;
 
@@ -753,7 +767,8 @@ impl BuildStore {
                 bwob_bytes_skipped,
                 peak_cores,
                 offload_category_counts_json,
-                fallback_reason_counts_json
+                fallback_reason_counts_json,
+                client_version
              FROM builds
              WHERE tenant_id = ?1
                AND (?2 IS NULL OR started_at_unix_ms >= ?2)
@@ -917,11 +932,12 @@ impl BuildStore {
                     peak_cores,
                     offload_category_counts_json,
                     fallback_reason_counts_json,
+                    client_version,
                     spans_json
                  FROM builds
                  WHERE tenant_id = ?1 AND build_id = ?2",
                 params![tenant_id, build_id],
-                |row| Ok((summary_from_row(row)?, row.get::<_, String>(17)?)),
+                |row| Ok((summary_from_row(row)?, row.get::<_, String>(18)?)),
             )
             .optional()?;
 
@@ -1006,6 +1022,7 @@ mod tests {
             }],
             offload_category_counts: std::collections::HashMap::new(),
             fallback_reason_counts: std::collections::HashMap::new(),
+            client_version: String::new(),
         }
     }
 
@@ -2006,5 +2023,102 @@ mod tests {
         assert_ne!(slow_pos, 515);
         assert_eq!(spans[slow_pos].dep_indices, vec![fast_5_pos as u32]);
         assert_eq!(bin_span.dep_indices, vec![slow_pos as u32]);
+    }
+
+    #[test]
+    fn client_version_persists_and_migrates() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy_builds.db");
+
+        // 1. Seed a legacy builds table without the `client_version` column.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE builds (
+                    tenant_id TEXT NOT NULL,
+                    build_id TEXT NOT NULL,
+                    repo TEXT NOT NULL,
+                    branch TEXT NOT NULL,
+                    commit_sha TEXT NOT NULL,
+                    command TEXT NOT NULL,
+                    source INTEGER NOT NULL,
+                    status INTEGER NOT NULL,
+                    started_at_unix_ms INTEGER NOT NULL,
+                    wall_ms INTEGER NOT NULL,
+                    estimated_local_ms INTEGER NOT NULL,
+                    cache_hits INTEGER NOT NULL,
+                    total_crates INTEGER NOT NULL,
+                    bwob_bytes_skipped INTEGER NOT NULL,
+                    peak_cores INTEGER NOT NULL,
+                    crate_names_index TEXT NOT NULL,
+                    spans_json TEXT NOT NULL,
+                    offload_category_counts_json TEXT NOT NULL DEFAULT '{}',
+                    fallback_reason_counts_json TEXT NOT NULL DEFAULT '{}',
+                    created_at_unix_secs INTEGER NOT NULL,
+                    PRIMARY KEY (tenant_id, build_id)
+                );
+                INSERT INTO builds (
+                    tenant_id, build_id, repo, branch, commit_sha, command,
+                    source, status, started_at_unix_ms, wall_ms, estimated_local_ms,
+                    cache_hits, total_crates, bwob_bytes_skipped, peak_cores,
+                    crate_names_index, spans_json, created_at_unix_secs
+                ) VALUES (
+                    'acme', 'bld_legacy', 'org/repo', 'main', 'abc', 'cargo build',
+                    1, 1, 1700000000000, 100, 200,
+                    1, 1, 0, 4,
+                    'alpha', '[]', 1700000000
+                );",
+            )
+            .unwrap();
+        }
+
+        // 2. BuildStore::open migrates the legacy table and defaults existing rows to "".
+        let store = BuildStore::open(&db_path).unwrap();
+        let (legacy_summary, _) = store.get_build("acme", "bld_legacy").unwrap().unwrap();
+        assert_eq!(legacy_summary.client_version, "");
+
+        // 3. Round-trip normalized, capped, and invalid client_version values.
+        let mut req_norm = sample_req("org/norm", 1_700_000_001_000);
+        req_norm.client_version = "  v0.3.6-rc1  ".to_string();
+        let id_norm = store.record_build("acme", req_norm).unwrap();
+
+        let mut req_invalid = sample_req("org/bad", 1_700_000_002_000);
+        req_invalid.client_version = "not a version".to_string();
+        let id_invalid = store.record_build("acme", req_invalid).unwrap();
+
+        let mut req_long = sample_req("org/long", 1_700_000_003_000);
+        req_long.client_version = format!("0.3.6-{}", "x".repeat(40));
+        let id_long = store.record_build("acme", req_long).unwrap();
+
+        let (got_norm, _) = store.get_build("acme", &id_norm).unwrap().unwrap();
+        assert_eq!(got_norm.client_version, "0.3.6-rc1");
+
+        let (got_invalid, _) = store.get_build("acme", &id_invalid).unwrap().unwrap();
+        assert_eq!(got_invalid.client_version, "");
+
+        let (got_long, _) = store.get_build("acme", &id_long).unwrap().unwrap();
+        assert_eq!(got_long.client_version.len(), 32);
+        assert!(got_long.client_version.starts_with("0.3.6-"));
+
+        let (listed, _) = store.list_builds("acme", 10, None, None, None, None).unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .find(|b| b.build_id == id_norm)
+                .unwrap()
+                .client_version,
+            "0.3.6-rc1"
+        );
+        let (all_listed, _) = store
+            .list_builds_all_tenants(10, None, None, None, None)
+            .unwrap();
+        assert_eq!(
+            all_listed
+                .iter()
+                .find(|b| b.build_id == id_norm)
+                .unwrap()
+                .client_version,
+            "0.3.6-rc1"
+        );
     }
 }

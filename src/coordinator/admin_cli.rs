@@ -1360,6 +1360,8 @@ mod tests {
             trial_expires_at_unix_secs: 0,
             trial_limit_reached: false,
             coordinator_version: None,
+            latest_client_version: None,
+            min_client_version: None,
         };
         let rendered = format_whoami_response(&tenant_resp);
         assert_eq!(
@@ -1391,6 +1393,8 @@ ActionKey version: 2
             trial_expires_at_unix_secs: 0,
             trial_limit_reached: false,
             coordinator_version: None,
+            latest_client_version: None,
+            min_client_version: None,
         };
         let rendered_legacy = format_whoami_response(&legacy_resp);
         assert_eq!(
@@ -1507,6 +1511,8 @@ ActionKey version: 2
             trial_expires_at_unix_secs: 0,
             trial_limit_reached: false,
             coordinator_version: None,
+            latest_client_version: None,
+            min_client_version: None,
         };
         assert!(!format_whoami_response(&active_resp).contains("Suspended:"));
 

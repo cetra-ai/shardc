@@ -1263,6 +1263,7 @@ async fn m11_e2e_builds_512_span_priority_retention() {
             spans,
             offload_category_counts: std::collections::HashMap::new(),
             fallback_reason_counts: std::collections::HashMap::new(),
+            client_version: String::new(),
         })
         .await
         .unwrap()

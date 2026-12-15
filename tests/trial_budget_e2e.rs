@@ -1204,6 +1204,7 @@ async fn e2e_trial_compile_cap_gates_compile_cache_cas_and_allows_status_usage_t
             spans: Vec::new(),
             offload_category_counts: Default::default(),
             fallback_reason_counts: Default::default(),
+            client_version: String::new(),
         })
         .await
         .unwrap()

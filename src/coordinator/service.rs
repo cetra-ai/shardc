@@ -190,6 +190,40 @@ fn require_not_suspended(principal: &AuthPrincipal) -> Result<(), Status> {
     }
 }
 
+fn require_min_client_version(
+    state: &CoordinatorState,
+    principal: &AuthPrincipal,
+    metadata: &tonic::metadata::MetadataMap,
+) -> Result<(), Status> {
+    let Some(min_ver) = state.config.min_client_version.as_deref() else {
+        return Ok(());
+    };
+    if matches!(
+        principal.role(),
+        AuthRole::Admin | AuthRole::Worker | AuthRole::Prewarmer
+    ) {
+        return Ok(());
+    }
+    let raw_header = metadata
+        .get(crate::version::CLIENT_VERSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let ok = raw_header
+        .and_then(|cv| {
+            crate::version::parse_semver_tuple(cv)
+                .map(|_| !crate::version::is_version_older_than(cv, min_ver))
+        })
+        .unwrap_or(false);
+    if ok {
+        return Ok(());
+    }
+    let detected = raw_header.unwrap_or("unknown");
+    Err(Status::failed_precondition(format!(
+        "shardc CLI v{min_ver} or newer is required (detected: {detected}). Run `shardc update` or `curl -fsSL https://shardc.dev/install.sh | sh`."
+    )))
+}
+
 fn trial_violation_to_status(v: TrialLimitViolation) -> Status {
     match v {
         TrialLimitViolation::CompileCap { .. } => Status::resource_exhausted(
@@ -3463,6 +3497,7 @@ impl ExecutionService for ExecutionServiceImpl {
             "ExecutionService/GetActionResult",
         )?;
         require_not_suspended(&principal)?;
+        require_min_client_version(&self.state, &principal, request.metadata())?;
         require_trial_within_limits(&self.state, &principal)?;
         let req = request.into_inner();
         let ns = principal_namespace(&principal);
@@ -3513,6 +3548,7 @@ impl ExecutionService for ExecutionServiceImpl {
             "ExecutionService/PrepareAction",
         )?;
         require_not_suspended(&principal)?;
+        require_min_client_version(&self.state, &principal, request.metadata())?;
         require_trial_within_limits(&self.state, &principal)?;
         let req = request.into_inner();
         let ns = principal_namespace(&principal);
@@ -3600,6 +3636,7 @@ impl ExecutionService for ExecutionServiceImpl {
             "ExecutionService/GetCObjectResult",
         )?;
         require_not_suspended(&principal)?;
+        require_min_client_version(&self.state, &principal, request.metadata())?;
         require_trial_within_limits(&self.state, &principal)?;
         let req = request.into_inner();
         let ns = principal_namespace(&principal);
@@ -3667,6 +3704,7 @@ impl ExecutionService for ExecutionServiceImpl {
             "ExecutionService/PutCObjectResult",
         )?;
         require_not_suspended(&principal)?;
+        require_min_client_version(&self.state, &principal, request.metadata())?;
         require_trial_within_limits(&self.state, &principal)?;
         register_principal_cas_quota(&self.state, &principal);
         let req = request.into_inner();
@@ -3851,6 +3889,7 @@ impl ExecutionService for ExecutionServiceImpl {
             "ExecutionService/ExecuteC",
         )?;
         require_not_suspended(&principal)?;
+        require_min_client_version(&self.state, &principal, request.metadata())?;
         require_trial_within_limits(&self.state, &principal)?;
         register_principal_cas_quota(&self.state, &principal);
 
@@ -4431,6 +4470,7 @@ impl ExecutionService for ExecutionServiceImpl {
             "ExecutionService/Execute",
         )?;
         require_not_suspended(&principal)?;
+        require_min_client_version(&self.state, &principal, request.metadata())?;
         require_trial_within_limits(&self.state, &principal)?;
         register_principal_cas_quota(&self.state, &principal);
         let req = request.into_inner();
@@ -4482,6 +4522,7 @@ impl ExecutionService for ExecutionServiceImpl {
             "ExecutionService/ExecuteShards",
         )?;
         require_not_suspended(&principal)?;
+        require_min_client_version(&self.state, &principal, request.metadata())?;
         require_trial_within_limits(&self.state, &principal)?;
         register_principal_cas_quota(&self.state, &principal);
         let req = request.into_inner();
@@ -8403,6 +8444,8 @@ impl IdentityService for IdentityServiceImpl {
             trial_expires_at_unix_secs: trial_status.expires_at_unix_secs,
             trial_limit_reached: trial_status.limit_reached,
             coordinator_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            latest_client_version: Some(self.state.config.effective_latest_client_version()),
+            min_client_version: self.state.config.min_client_version.clone(),
         }))
     }
 }
@@ -21495,6 +21538,7 @@ mod tests {
             }],
             offload_category_counts: std::collections::HashMap::new(),
             fallback_reason_counts: std::collections::HashMap::new(),
+            client_version: String::new(),
         };
 
         // 1. Role checks: Worker & Prewarmer denied on all 3 RPCs; Admin denied on ReportBuild.
@@ -24054,5 +24098,265 @@ mod tests {
         let c_err = exec.execute_c(c_req).await.unwrap_err();
         assert_eq!(c_err.code(), tonic::Code::InvalidArgument);
         assert!(c_err.message().contains("wire size"), "{}", c_err.message());
+    }
+
+    #[tokio::test]
+    async fn min_client_version_gate() {
+        use crate::proto::identity_service_client::IdentityServiceClient;
+
+        // 1. When min_client_version is unset, missing and old headers are allowed.
+        let unset_coord = spawn_test_coordinator().await;
+        let mut unset_exec = exec_client(unset_coord.channel.clone());
+        let resp = unset_exec
+            .get_action_result(GetActionResultRequest {
+                action_key: "0".repeat(64),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!resp.hit);
+        let mut old_req = Request::new(GetActionResultRequest {
+            action_key: "0".repeat(64),
+            ..Default::default()
+        });
+        old_req.metadata_mut().insert(
+            crate::version::CLIENT_VERSION_HEADER,
+            tonic::metadata::MetadataValue::from_static("0.0.1"),
+        );
+        assert!(!unset_exec.get_action_result(old_req).await.unwrap().into_inner().hit);
+
+        // 2. When min_client_version = "0.3.6", missing and older headers fail with FailedPrecondition.
+        let gated_coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.min_client_version = Some("0.3.6".to_string());
+        })
+        .await;
+        let mut gated_exec = exec_client(gated_coord.channel.clone());
+        let mut gated_id = IdentityServiceClient::new(gated_coord.channel.clone());
+
+        // who_am_i and get_cluster_status remain ungated even with missing header.
+        let who = gated_id.who_am_i(WhoAmIRequest {}).await.unwrap().into_inner();
+        assert_eq!(who.min_client_version.as_deref(), Some("0.3.6"));
+        gated_exec
+            .get_cluster_status(GetClusterStatusRequest { host_triple: None })
+            .await
+            .unwrap();
+
+        let make_req_with_ver = |ver: Option<&'static str>| {
+            let mut req = Request::new(GetActionResultRequest {
+                action_key: "0".repeat(64),
+                ..Default::default()
+            });
+            if let Some(v) = ver {
+                req.metadata_mut().insert(
+                    crate::version::CLIENT_VERSION_HEADER,
+                    tonic::metadata::MetadataValue::from_static(v),
+                );
+            }
+            req
+        };
+
+        let missing_err = gated_exec
+            .get_action_result(make_req_with_ver(None))
+            .await
+            .unwrap_err();
+        assert_eq!(missing_err.code(), Code::FailedPrecondition);
+        assert!(missing_err.message().contains("shardc update"));
+        assert!(missing_err.message().contains("unknown"));
+
+        let old_err = gated_exec
+            .get_action_result(make_req_with_ver(Some("0.3.5")))
+            .await
+            .unwrap_err();
+        assert_eq!(old_err.code(), Code::FailedPrecondition);
+        assert!(old_err.message().contains("shardc update"));
+        assert!(old_err.message().contains("0.3.5"));
+
+        // Exact match and newer versions pass the gate.
+        assert!(
+            !gated_exec
+                .get_action_result(make_req_with_ver(Some("0.3.6")))
+                .await
+                .unwrap()
+                .into_inner()
+                .hit
+        );
+        assert!(
+            !gated_exec
+                .get_action_result(make_req_with_ver(Some("0.4.0")))
+                .await
+                .unwrap()
+                .into_inner()
+                .hit
+        );
+
+        // Verify the other 6 execution/cache RPCs are also gated.
+        let prep_err = gated_exec
+            .prepare_action(PrepareActionRequest {
+                skip_action_cache: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(prep_err.code(), Code::FailedPrecondition);
+
+        let exec_err = gated_exec
+            .execute(sample_execute_request(Vec::new(), None))
+            .await
+            .unwrap_err();
+        assert_eq!(exec_err.code(), Code::FailedPrecondition);
+
+        let shards_err = gated_exec
+            .execute_shards(ExecuteShardsRequest {
+                base_request: Some(sample_execute_request(Vec::new(), None)),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(shards_err.code(), Code::FailedPrecondition);
+
+        let exec_c_err = gated_exec
+            .execute_c(ExecuteCRequest {
+                protocol_version: PROTOCOL_VERSION,
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                language: "c".to_string(),
+                preprocessed_digest: "0".repeat(64),
+                preprocessed_size_bytes: 1,
+                output_rel_path: "a.o".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(exec_c_err.code(), Code::FailedPrecondition);
+
+        let get_c_err = gated_exec
+            .get_c_object_result(GetCObjectResultRequest {
+                cache_key: "0".repeat(64),
+                session_id: String::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(get_c_err.code(), Code::FailedPrecondition);
+
+        let put_c_err = gated_exec
+            .put_c_object_result(PutCObjectResultRequest {
+                cache_key: "0".repeat(64),
+                result: None,
+                inline_object: None,
+                session_id: String::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(put_c_err.code(), Code::FailedPrecondition);
+
+        // 3. Direct role-exemption check: Admin, Worker, and Prewarmer are exempt even with no header.
+        let empty_meta = tonic::metadata::MetadataMap::new();
+        for exempt_principal in [
+            AuthPrincipal::Admin {
+                token_id: "adm".to_string(),
+            },
+            AuthPrincipal::Worker {
+                token_id: "wrk".to_string(),
+                worker_id_prefix: None,
+                allowed_pools: vec!["default".to_string()],
+            },
+            AuthPrincipal::Prewarmer {
+                token_id: "pw".to_string(),
+                allowed_pools: vec!["default".to_string()],
+            },
+        ] {
+            require_min_client_version(&gated_coord.state, &exempt_principal, &empty_meta)
+                .expect("Admin/Worker/Prewarmer must be exempt from min_client_version");
+        }
+        let tenant_principal = AuthPrincipal::Tenant {
+            token_id: "t1".to_string(),
+            tenant_id: "acme".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            quotas: TenantQuotas::default(),
+            suspended: false,
+        };
+        let tenant_err =
+            require_min_client_version(&gated_coord.state, &tenant_principal, &empty_meta)
+                .unwrap_err();
+        assert_eq!(tenant_err.code(), Code::FailedPrecondition);
+    }
+
+    #[tokio::test]
+    async fn who_am_i_and_cluster_status_advertise_latest_client_version() {
+        use crate::proto::identity_service_client::IdentityServiceClient;
+
+        // Default equals CARGO_PKG_VERSION.
+        let default_coord = spawn_test_coordinator().await;
+        let mut id = IdentityServiceClient::new(default_coord.channel.clone());
+        let who = id.who_am_i(WhoAmIRequest {}).await.unwrap().into_inner();
+        assert_eq!(
+            who.latest_client_version.as_deref(),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
+        assert_eq!(who.min_client_version, None);
+
+        let filtered = default_coord
+            .state
+            .cluster_status_for_principal(&AuthPrincipal::Legacy, None)
+            .unwrap();
+        assert_eq!(
+            filtered.latest_client_version.as_deref(),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
+        let mut default_exec = exec_client(default_coord.channel.clone());
+        let grpc_status = default_exec
+            .get_cluster_status(GetClusterStatusRequest { host_triple: None })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            grpc_status.latest_client_version.as_deref(),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
+        let tenant_principal = AuthPrincipal::Tenant {
+            token_id: "t1".to_string(),
+            tenant_id: "acme".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            quotas: TenantQuotas::default(),
+            suspended: false,
+        };
+        let for_tenant = default_coord
+            .state
+            .cluster_status_for_principal(&tenant_principal, None)
+            .unwrap();
+        assert_eq!(
+            for_tenant.latest_client_version.as_deref(),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
+
+        // Explicit override returns override in WhoAmI, cluster_status_filtered (via Legacy), and cluster_status_for_principal (via Tenant).
+        let override_coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.latest_client_version = Some("9.8.7".to_string());
+        })
+        .await;
+        let mut override_id = IdentityServiceClient::new(override_coord.channel.clone());
+        let override_who = override_id
+            .who_am_i(WhoAmIRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(override_who.latest_client_version.as_deref(), Some("9.8.7"));
+
+        let override_filtered = override_coord
+            .state
+            .cluster_status_for_principal(&AuthPrincipal::Legacy, None)
+            .unwrap();
+        assert_eq!(
+            override_filtered.latest_client_version.as_deref(),
+            Some("9.8.7")
+        );
+        let override_for_tenant = override_coord
+            .state
+            .cluster_status_for_principal(&tenant_principal, None)
+            .unwrap();
+        assert_eq!(
+            override_for_tenant.latest_client_version.as_deref(),
+            Some("9.8.7")
+        );
     }
 }

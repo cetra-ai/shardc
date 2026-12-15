@@ -280,6 +280,8 @@ message ClusterStatus {
   // Configured coordinator local disk CAS cap in bytes (Legacy/Admin only; omitted for
   // Tenant callers, S3-only zero-local-cap mode, or older coordinators).
   optional uint64 cas_max_bytes = 13;
+  // Latest recommended shardc CLI version advertised by coordinator.
+  optional string latest_client_version = 14;
 }
 
 message GetActionResultRequest {
@@ -850,6 +852,8 @@ message WhoAmIResponse {
   bool trial_limit_reached = 13;
   // Coordinator package version (e.g. "0.1.0"); omitted by older coordinators.
   optional string coordinator_version = 14;
+  optional string latest_client_version = 15;
+  optional string min_client_version = 16;
 }
 
 service IdentityService {
@@ -1197,6 +1201,7 @@ message ReportBuildRequest {
   repeated CrateSpanProto spans = 14;
   map<string, uint32> offload_category_counts = 15;
   map<string, uint32> fallback_reason_counts = 16;
+  string client_version = 17;
 }
 
 message ReportBuildResponse {
@@ -1221,6 +1226,7 @@ message BuildSummaryProto {
   uint32 peak_cores = 15;
   map<string, uint32> offload_category_counts = 16;
   map<string, uint32> fallback_reason_counts = 17;
+  string client_version = 18;
 }
 
 message BuildAggregatesProto {

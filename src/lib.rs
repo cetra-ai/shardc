@@ -20,5 +20,6 @@ pub mod stub;
 pub mod telemetry;
 pub mod transport;
 pub mod tree_bundle;
+pub mod version;
 pub mod vmm_launcher;
 pub mod worker;

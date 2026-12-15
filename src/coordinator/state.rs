@@ -4503,6 +4503,7 @@ impl CoordinatorState {
             supports_auto_install,
             isolation_mode,
             cas_max_bytes,
+            latest_client_version: Some(self.config.effective_latest_client_version()),
         })
     }
 
@@ -4867,6 +4868,7 @@ impl CoordinatorState {
                     supports_auto_install,
                     isolation_mode,
                     cas_max_bytes: None,
+                    latest_client_version: Some(self.config.effective_latest_client_version()),
                 })
             }
         }

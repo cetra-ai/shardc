@@ -415,6 +415,7 @@ fn sample_build_report(
         }],
         offload_category_counts: std::collections::HashMap::new(),
         fallback_reason_counts: std::collections::HashMap::new(),
+        client_version: String::new(),
     }
 }
 

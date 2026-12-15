@@ -1792,6 +1792,7 @@ mod tests {
             supports_auto_install: false,
             isolation_mode: String::new(),
             cas_max_bytes: None,
+            latest_client_version: None,
         };
 
         assert_eq!(
@@ -2025,6 +2026,7 @@ mod tests {
             supports_auto_install: false,
             isolation_mode: String::new(),
             cas_max_bytes: None,
+            latest_client_version: None,
         };
 
         assert_eq!(

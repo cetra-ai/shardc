@@ -270,6 +270,8 @@ pub struct CoordinatorConfig {
     #[serde(skip)]
     pub s3_session_token: Option<crate::transport::AuthTokenSecret>,
     pub tenant_auto_install_max_per_day: u32,
+    pub latest_client_version: Option<String>,
+    pub min_client_version: Option<String>,
 }
 
 impl Default for CoordinatorConfig {
@@ -331,6 +333,8 @@ impl Default for CoordinatorConfig {
             s3_secret_access_key: None,
             s3_session_token: None,
             tenant_auto_install_max_per_day: DEFAULT_TENANT_AUTO_INSTALL_MAX_PER_DAY,
+            latest_client_version: None,
+            min_client_version: None,
         }
     }
 }
@@ -339,6 +343,29 @@ impl CoordinatorConfig {
     pub fn resolved_require_sandboxed_workers(&self) -> bool {
         self.require_sandboxed_workers.unwrap_or(self.multi_tenant)
     }
+
+    pub fn effective_latest_client_version(&self) -> String {
+        self.latest_client_version
+            .clone()
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
+    }
+}
+
+pub fn normalize_optional_version_setting(
+    name: &str,
+    raw: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let normalized = crate::version::normalize_version_string(trimmed).ok_or_else(|| {
+        anyhow::anyhow!("invalid {name} {trimmed:?}: expected semver (e.g. 0.3.6 or v0.3.6)")
+    })?;
+    Ok(Some(normalized))
 }
 
 pub fn default_worker_max_concurrent_jobs() -> u32 {
@@ -515,6 +542,15 @@ impl Config {
         } else {
             Config::default()
         };
+
+        config.coordinator.latest_client_version = normalize_optional_version_setting(
+            "coordinator.latest_client_version",
+            config.coordinator.latest_client_version.as_deref(),
+        )?;
+        config.coordinator.min_client_version = normalize_optional_version_setting(
+            "coordinator.min_client_version",
+            config.coordinator.min_client_version.as_deref(),
+        )?;
 
         if let Some(coord) = env("SHARDC_COORDINATOR").filter(|s| !s.is_empty()) {
             config.client.coordinator_url = coord.clone();
@@ -958,6 +994,18 @@ impl Config {
             config.coordinator.tenant_auto_install_max_per_day = parse_env_int(
                 "SHARDC_COORDINATOR_TENANT_AUTO_INSTALL_MAX_PER_DAY",
                 &val,
+            )?;
+        }
+        if let Some(val) = env("SHARDC_COORDINATOR_LATEST_CLIENT_VERSION") {
+            config.coordinator.latest_client_version = normalize_optional_version_setting(
+                "SHARDC_COORDINATOR_LATEST_CLIENT_VERSION",
+                Some(&val),
+            )?;
+        }
+        if let Some(val) = env("SHARDC_COORDINATOR_MIN_CLIENT_VERSION") {
+            config.coordinator.min_client_version = normalize_optional_version_setting(
+                "SHARDC_COORDINATOR_MIN_CLIENT_VERSION",
+                Some(&val),
             )?;
         }
         if let Some(val) = env("SHARDC_COORDINATOR_S3_BUCKET") {
@@ -5431,5 +5479,68 @@ async_c_cache_puts = false
         assert!((env_pool_cfg.worker.vm_free_ram_watermark_fraction - 0.25).abs() < f64::EPSILON);
         assert_eq!(env_pool_cfg.worker.vm_max_lifetime_secs, 3600);
         assert_eq!(env_pool_cfg.worker.vm_max_jobs, 1000);
+    }
+
+    #[test]
+    fn coordinator_version_gate_settings_from_toml_and_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            "[coordinator]\nlatest_client_version = \"v0.3.7\"\nmin_client_version = \"0.3.5\"\n",
+        )
+        .unwrap();
+        let loaded = Config::load_with_env(Some(&cfg_path), &|_| None).unwrap();
+        assert_eq!(
+            loaded.coordinator.latest_client_version.as_deref(),
+            Some("0.3.7")
+        );
+        assert_eq!(
+            loaded.coordinator.min_client_version.as_deref(),
+            Some("0.3.5")
+        );
+        assert_eq!(loaded.coordinator.effective_latest_client_version(), "0.3.7");
+
+        // Empty env var clears TOML value to None.
+        let cleared = Config::load_with_env(Some(&cfg_path), &|k| match k {
+            "SHARDC_COORDINATOR_LATEST_CLIENT_VERSION" => Some("".to_string()),
+            "SHARDC_COORDINATOR_MIN_CLIENT_VERSION" => Some("   ".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(cleared.coordinator.latest_client_version, None);
+        assert_eq!(cleared.coordinator.min_client_version, None);
+        assert_eq!(
+            cleared.coordinator.effective_latest_client_version(),
+            env!("CARGO_PKG_VERSION")
+        );
+
+        // Env overrides normalize leading 'v'.
+        let overridden = Config::load_with_env(Some(&cfg_path), &|k| match k {
+            "SHARDC_COORDINATOR_LATEST_CLIENT_VERSION" => Some("V0.4.0-rc1".to_string()),
+            "SHARDC_COORDINATOR_MIN_CLIENT_VERSION" => Some("v0.3.6".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            overridden.coordinator.latest_client_version.as_deref(),
+            Some("0.4.0-rc1")
+        );
+        assert_eq!(
+            overridden.coordinator.min_client_version.as_deref(),
+            Some("0.3.6")
+        );
+
+        // Invalid TOML or env value returns Err.
+        let bad_toml = dir.path().join("bad.toml");
+        std::fs::write(&bad_toml, "[coordinator]\nmin_client_version = \"nope\"\n").unwrap();
+        assert!(Config::load_with_env(Some(&bad_toml), &|_| None).is_err());
+
+        assert!(
+            Config::load_with_env(None, &|k| {
+                (k == "SHARDC_COORDINATOR_LATEST_CLIENT_VERSION").then(|| "not-semver".to_string())
+            })
+            .is_err()
+        );
     }
 }

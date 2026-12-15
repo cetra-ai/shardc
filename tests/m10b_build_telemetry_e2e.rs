@@ -780,6 +780,7 @@ fn sample_report(repo: &str, status: BuildStatusProto) -> ReportBuildRequest {
         ],
         offload_category_counts: std::collections::HashMap::new(),
         fallback_reason_counts: std::collections::HashMap::new(),
+        client_version: String::new(),
     }
 }
 

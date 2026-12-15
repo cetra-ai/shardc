@@ -105,6 +105,10 @@ pub enum Command {
         s3_presign_ttl_secs: Option<u64>,
         #[arg(long)]
         tenant_auto_install_max_per_day: Option<u32>,
+        #[arg(long, value_name = "SEMVER")]
+        latest_client_version: Option<String>,
+        #[arg(long, value_name = "SEMVER")]
+        min_client_version: Option<String>,
     },
     Worker {
         #[arg(long)]
@@ -1455,6 +1459,8 @@ mod tests {
                     s3_tier_threshold_bytes,
                     s3_presign_ttl_secs,
                     tenant_auto_install_max_per_day,
+                    latest_client_version,
+                    min_client_version,
                 } => {
                     assert_eq!(listen.as_deref(), Some("0.0.0.0:9443"));
                     assert!(data_dir.is_none());
@@ -1474,6 +1480,8 @@ mod tests {
                     assert!(s3_tier_threshold_bytes.is_none());
                     assert!(s3_presign_ttl_secs.is_none());
                     assert!(tenant_auto_install_max_per_day.is_none());
+                    assert!(latest_client_version.is_none());
+                    assert!(min_client_version.is_none());
                 }
                 other => panic!("expected Coordinator, got {other:?}"),
             },

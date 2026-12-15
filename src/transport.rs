@@ -100,6 +100,10 @@ impl Interceptor for BearerAuthInterceptor {
         if let Some(ref val) = self.header_value {
             req.metadata_mut().insert("authorization", val.clone());
         }
+        req.metadata_mut().insert(
+            crate::version::CLIENT_VERSION_HEADER,
+            MetadataValue::from_static(env!("CARGO_PKG_VERSION")),
+        );
         Ok(req)
     }
 }
@@ -961,5 +965,31 @@ mod tests {
             assert!(WAN_HTTP2_STREAM_WINDOW_BYTES < crate::proto::HTTP2_STREAM_WINDOW_BYTES);
             assert!(WAN_HTTP2_CONN_WINDOW_BYTES < crate::proto::HTTP2_CONN_WINDOW_BYTES);
         }
+    }
+
+    #[test]
+    fn bearer_interceptor_injects_client_version_header() {
+        let mut unauth = BearerAuthInterceptor::none();
+        let req_no_auth = unauth.call(Request::new(())).unwrap();
+        assert!(req_no_auth.metadata().get("authorization").is_none());
+        assert_eq!(
+            req_no_auth
+                .metadata()
+                .get(crate::version::CLIENT_VERSION_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
+
+        let secret = AuthTokenSecret::new("my-secret-token-123".to_string()).unwrap();
+        let mut authed = BearerAuthInterceptor::from_optional_token(Some(&secret)).unwrap();
+        let req_with_auth = authed.call(Request::new(())).unwrap();
+        assert!(req_with_auth.metadata().get("authorization").is_some());
+        assert_eq!(
+            req_with_auth
+                .metadata()
+                .get(crate::version::CLIENT_VERSION_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
     }
 }

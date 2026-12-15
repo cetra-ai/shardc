@@ -2438,6 +2438,7 @@ fn build_report_request_from_spans(
         spans: proto_spans,
         offload_category_counts,
         fallback_reason_counts,
+        client_version: env!("CARGO_PKG_VERSION").to_string(),
     }
 }
 
@@ -14374,6 +14375,7 @@ esac
             supports_auto_install: false,
             isolation_mode: String::new(),
             cas_max_bytes: None,
+            latest_client_version: None,
         };
 
         let snap = ClusterHostSnapshot::from_status(&linux_only);
@@ -14536,6 +14538,7 @@ esac
             supports_auto_install: false,
             isolation_mode: String::new(),
             cas_max_bytes: None,
+            latest_client_version: None,
         };
         let snap = ClusterHostSnapshot::from_status(&status);
 
@@ -17029,6 +17032,7 @@ esac
                     supports_auto_install: false,
                     isolation_mode: String::new(),
                     cas_max_bytes: None,
+                    latest_client_version: None,
                 }))
             }
 
@@ -19633,6 +19637,7 @@ esac
                     supports_auto_install: false,
                     isolation_mode: String::new(),
                     cas_max_bytes: None,
+                    latest_client_version: None,
                 }))
             }
 
@@ -20074,6 +20079,7 @@ esac
             supports_auto_install: false,
             isolation_mode: String::new(),
             cas_max_bytes: None,
+            latest_client_version: None,
         };
         assert_eq!(
             ClusterCapabilities::from_status(&empty),
@@ -20120,6 +20126,7 @@ esac
             supports_auto_install: false,
             isolation_mode: String::new(),
             cas_max_bytes: None,
+            latest_client_version: None,
         };
         assert_eq!(
             ClusterCapabilities::from_status(&gated_status),
@@ -20227,6 +20234,7 @@ esac
             supports_auto_install: false,
             isolation_mode: String::new(),
             cas_max_bytes: None,
+            latest_client_version: None,
         };
         assert_eq!(
             ClusterCapabilities::from_status(&mixed_status),
@@ -20467,6 +20475,7 @@ esac
             supports_auto_install: false,
             isolation_mode: String::new(),
             cas_max_bytes: None,
+            latest_client_version: None,
         };
         let caps_none = ClusterCapabilities::from_status(&no_clippy_status);
         assert!(!caps_none.has_clippy_worker);
@@ -20595,6 +20604,7 @@ esac
             supports_auto_install: false,
             isolation_mode: String::new(),
             cas_max_bytes: None,
+            latest_client_version: None,
         };
         let caps_none = ClusterCapabilities::from_status(&no_rustdoc_status);
         assert!(!caps_none.has_rustdoc_worker);
@@ -22277,6 +22287,7 @@ esac
                     supports_auto_install: false,
                     isolation_mode: String::new(),
                     cas_max_bytes: None,
+                    latest_client_version: None,
                 }))
             }
 
@@ -22552,6 +22563,7 @@ esac
                     supports_auto_install: false,
                     isolation_mode: String::new(),
                     cas_max_bytes: None,
+                    latest_client_version: None,
                 }))
             }
 
@@ -22850,6 +22862,7 @@ esac
                     supports_auto_install: false,
                     isolation_mode: String::new(),
                     cas_max_bytes: None,
+                    latest_client_version: None,
                 }))
             }
 
@@ -29805,6 +29818,7 @@ esac
                     supports_auto_install: false,
                     isolation_mode: String::new(),
                     cas_max_bytes: None,
+                    latest_client_version: None,
                 }))
             }
 
