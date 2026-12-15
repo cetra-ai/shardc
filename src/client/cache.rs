@@ -29,6 +29,137 @@ pub struct CachedToolchainProbe {
     pub is_rustdoc: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NativeTargetCpuResolution {
+    /// Concrete LLVM CPU name parsed from `rustc --print=target-cpus` (e.g., `"znver2"`, `"apple-m3"`).
+    pub cpu: String,
+    /// Deterministic sorted comma-separated feature delta (e.g., `"-avx512f,-avx512vl,+sha"`),
+    /// or `None` when `native` and `cpu` have identical `target_feature` sets.
+    pub feature_delta: Option<String>,
+}
+
+/// Parses the concrete host CPU name from `rustc --print=target-cpus` stdout.
+pub fn parse_native_target_cpu_from_target_cpus(stdout: &str) -> Option<String> {
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("native") else {
+            continue;
+        };
+        if !rest.chars().next().is_some_and(|c| c.is_ascii_whitespace()) {
+            continue;
+        }
+        let (_, after) = rest.split_once("(currently ")?;
+        let (raw_cpu, _) = after.split_once(')')?;
+        let cpu = raw_cpu.trim();
+        if cpu.is_empty()
+            || cpu.eq_ignore_ascii_case("native")
+            || cpu.chars().any(|c| !c.is_ascii_graphic())
+        {
+            return None;
+        }
+        return Some(cpu.to_string());
+    }
+    None
+}
+
+fn extract_target_features(cfg_stdout: &str) -> BTreeSet<String> {
+    cfg_stdout
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            let feat = trimmed
+                .strip_prefix("target_feature=\"")?
+                .strip_suffix('"')?;
+            if feat.is_empty() {
+                None
+            } else {
+                Some(feat.to_string())
+            }
+        })
+        .collect()
+}
+
+/// Computes the deterministic sorted `target_feature` delta between
+/// `rustc -C target-cpu=native --print=cfg` and `rustc -C target-cpu=<cpu> --print=cfg`.
+pub fn compute_target_feature_delta(
+    native_cfg_stdout: &str,
+    cpu_cfg_stdout: &str,
+) -> Option<String> {
+    let native_set = extract_target_features(native_cfg_stdout);
+    let cpu_set = extract_target_features(cpu_cfg_stdout);
+    let mut parts = Vec::new();
+    for feat in cpu_set.difference(&native_set) {
+        parts.push(format!("-{feat}"));
+    }
+    for feat in native_set.difference(&cpu_set) {
+        parts.push(format!("+{feat}"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(","))
+    }
+}
+
+/// Probes the local `rustc` / `clippy-driver` binary for `-C target-cpu=native` resolution.
+pub async fn probe_native_target_cpu_local(
+    driver_path: &Path,
+    cwd: &Path,
+    client_env: &HashMap<String, String>,
+    inherit_os_env: bool,
+) -> Option<NativeTargetCpuResolution> {
+    let build_cmd = || {
+        let mut cmd = tokio::process::Command::new(driver_path);
+        cmd.current_dir(cwd)
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        if !inherit_os_env {
+            cmd.env_clear().envs(client_env);
+        }
+        cmd.env_remove("SHARDC_AUTH_TOKEN")
+            .env_remove("CLIPPY_ARGS")
+            .env_remove("RUSTDOCFLAGS")
+            .env("RUSTUP_AUTO_INSTALL", "0");
+        cmd
+    };
+
+    let target_cpus_out = build_cmd()
+        .arg("--print=target-cpus")
+        .output()
+        .await
+        .ok()?;
+    if !target_cpus_out.status.success() {
+        return None;
+    }
+    let target_cpus_stdout = String::from_utf8_lossy(&target_cpus_out.stdout);
+    let cpu = parse_native_target_cpu_from_target_cpus(&target_cpus_stdout)?;
+
+    let native_cfg_out = build_cmd()
+        .args(["-C", "target-cpu=native", "--print=cfg"])
+        .output()
+        .await
+        .ok()?;
+    if !native_cfg_out.status.success() {
+        return None;
+    }
+
+    let cpu_cfg_flag = format!("target-cpu={cpu}");
+    let cpu_cfg_out = build_cmd()
+        .args(["-C", &cpu_cfg_flag, "--print=cfg"])
+        .output()
+        .await
+        .ok()?;
+    if !cpu_cfg_out.status.success() {
+        return None;
+    }
+
+    let native_cfg_stdout = String::from_utf8_lossy(&native_cfg_out.stdout);
+    let cpu_cfg_stdout = String::from_utf8_lossy(&cpu_cfg_out.stdout);
+    let feature_delta = compute_target_feature_delta(&native_cfg_stdout, &cpu_cfg_stdout);
+
+    Some(NativeTargetCpuResolution { cpu, feature_delta })
+}
+
 /// Extracts the short commit hash from `clippy-driver -V` stdout (e.g.
 /// `clippy 0.1.88 (6b00bc388 2025-06-23)` -> `Some("6b00bc388")`).
 pub fn parse_clippy_short_commit_from_v(v_stdout: &str) -> Option<&str> {
@@ -447,8 +578,114 @@ struct ProbeCacheEntry {
     probed_at: Instant,
 }
 
+struct NativeCpuCacheEntry {
+    result: Option<NativeTargetCpuResolution>,
+    probed_at: Instant,
+    settings_toml_path: Option<PathBuf>,
+    settings_toml_stat: Option<FileStatStamp>,
+    toolchain_file: Option<(PathBuf, FileStatStamp)>,
+}
+
+struct ValidatedDriverProbe {
+    driver_path: PathBuf,
+    canonical_path: PathBuf,
+    driver_kind: ProbeDriverKind,
+    is_rustup_shim: bool,
+    key: ProbeCacheKey,
+}
+
+fn validate_driver_for_probe(
+    rustc_path: &Path,
+    cwd: &Path,
+    client_env: &HashMap<String, String>,
+    allow_rustdoc: bool,
+) -> Option<ValidatedDriverProbe> {
+    let requested_name = rustc_path.file_name().and_then(|n| n.to_str())?;
+    let driver_kind = match requested_name {
+        "rustc" => ProbeDriverKind::Rustc,
+        "clippy-driver" => ProbeDriverKind::Clippy,
+        "rustdoc" if allow_rustdoc => ProbeDriverKind::Rustdoc,
+        _ => return None,
+    };
+
+    let driver_path = resolve_driver_path(rustc_path, cwd, client_env)?;
+    if driver_path.file_name().and_then(|n| n.to_str()) != Some(requested_name) {
+        return None;
+    }
+
+    let canonical_path = std::fs::canonicalize(&driver_path).ok()?;
+    let canonical_name = canonical_path.file_name().and_then(|n| n.to_str())?;
+    let allowed_canonical = match driver_kind {
+        ProbeDriverKind::Clippy => {
+            canonical_name == "clippy-driver"
+                || canonical_name == "rustup"
+                || canonical_name.starts_with("clippy-driver-")
+                || canonical_name.starts_with("rustup")
+        }
+        ProbeDriverKind::Rustc => {
+            canonical_name == "rustc"
+                || canonical_name == "rustup"
+                || canonical_name.starts_with("rustc-")
+                || canonical_name.starts_with("rustup")
+        }
+        ProbeDriverKind::Rustdoc => {
+            canonical_name == "rustdoc"
+                || canonical_name == "rustup"
+                || canonical_name.starts_with("rustdoc-")
+                || canonical_name.starts_with("rustup")
+        }
+    };
+    if !allowed_canonical {
+        return None;
+    }
+
+    let driver_stat = FileStatStamp::from_regular_file(&driver_path)?;
+    let is_rustup_shim = canonical_name == "rustup"
+        || canonical_name.starts_with("rustup")
+        || driver_path
+            .parent()
+            .map(|p| p.join("rustup"))
+            .and_then(|p| FileStatStamp::from_regular_file(&p))
+            .is_some_and(|st| st.dev == driver_stat.dev && st.ino == driver_stat.ino);
+
+    let key = ProbeCacheKey {
+        driver_path: driver_path.clone(),
+        dev: driver_stat.dev,
+        ino: driver_stat.ino,
+        full_mtime_nsec: driver_stat.full_mtime_nsec,
+        size: driver_stat.size,
+        rustup_toolchain: client_env.get("RUSTUP_TOOLCHAIN").cloned(),
+        rustup_home: client_env.get("RUSTUP_HOME").cloned(),
+        home: client_env.get("HOME").cloned(),
+        cwd: cwd.to_path_buf(),
+        driver_kind,
+    };
+
+    Some(ValidatedDriverProbe {
+        driver_path,
+        canonical_path,
+        driver_kind,
+        is_rustup_shim,
+        key,
+    })
+}
+
+fn cache_env_fresh(
+    probed_at: Instant,
+    ttl: Duration,
+    settings_toml_path: Option<&Path>,
+    settings_toml_stat: Option<FileStatStamp>,
+    toolchain_file: &Option<(PathBuf, FileStatStamp)>,
+    cwd: &Path,
+) -> bool {
+    probed_at.elapsed() < ttl
+        && settings_toml_path.and_then(FileStatStamp::from_regular_file) == settings_toml_stat
+        && &find_nearest_toolchain_file(cwd) == toolchain_file
+}
+
 pub struct ProbeCache {
     inner: Mutex<LruMap<ProbeCacheKey, ProbeCacheEntry>>,
+    native_cpu_cache: Mutex<LruMap<ProbeCacheKey, NativeCpuCacheEntry>>,
     ttl: Duration,
     max_entries: usize,
     glibc: OnceLock<Option<GlibcVersion>>,
@@ -458,6 +695,7 @@ impl ProbeCache {
     pub fn new(ttl: Duration) -> Self {
         Self {
             inner: Mutex::new(LruMap::new()),
+            native_cpu_cache: Mutex::new(LruMap::new()),
             ttl,
             max_entries: PROBE_CACHE_MAX_ENTRIES,
             glibc: OnceLock::new(),
@@ -470,71 +708,11 @@ impl ProbeCache {
         cwd: &Path,
         client_env: &HashMap<String, String>,
     ) -> Option<CachedToolchainProbe> {
-        let requested_name = rustc_path.file_name().and_then(|n| n.to_str())?;
-        let driver_kind = match requested_name {
-            "rustc" => ProbeDriverKind::Rustc,
-            "clippy-driver" => ProbeDriverKind::Clippy,
-            "rustdoc" => ProbeDriverKind::Rustdoc,
-            _ => return None,
-        };
-
-        let driver_path = resolve_driver_path(rustc_path, cwd, client_env)?;
-        if driver_path.file_name().and_then(|n| n.to_str()) != Some(requested_name) {
-            return None;
-        }
-
-        let canonical_path = std::fs::canonicalize(&driver_path).ok()?;
-        let canonical_name = canonical_path.file_name().and_then(|n| n.to_str())?;
-        let allowed_canonical = match driver_kind {
-            ProbeDriverKind::Clippy => {
-                canonical_name == "clippy-driver"
-                    || canonical_name == "rustup"
-                    || canonical_name.starts_with("clippy-driver-")
-                    || canonical_name.starts_with("rustup")
-            }
-            ProbeDriverKind::Rustc => {
-                canonical_name == "rustc"
-                    || canonical_name == "rustup"
-                    || canonical_name.starts_with("rustc-")
-                    || canonical_name.starts_with("rustup")
-            }
-            ProbeDriverKind::Rustdoc => {
-                canonical_name == "rustdoc"
-                    || canonical_name == "rustup"
-                    || canonical_name.starts_with("rustdoc-")
-                    || canonical_name.starts_with("rustup")
-            }
-        };
-        if !allowed_canonical {
-            return None;
-        }
-
-        let driver_stat = FileStatStamp::from_regular_file(&driver_path)?;
-        let is_rustup_shim = canonical_name == "rustup"
-            || canonical_name.starts_with("rustup")
-            || driver_path
-                .parent()
-                .map(|p| p.join("rustup"))
-                .and_then(|p| FileStatStamp::from_regular_file(&p))
-                .is_some_and(|st| st.dev == driver_stat.dev && st.ino == driver_stat.ino);
-
-        let key = ProbeCacheKey {
-            driver_path: driver_path.clone(),
-            dev: driver_stat.dev,
-            ino: driver_stat.ino,
-            full_mtime_nsec: driver_stat.full_mtime_nsec,
-            size: driver_stat.size,
-            rustup_toolchain: client_env.get("RUSTUP_TOOLCHAIN").cloned(),
-            rustup_home: client_env.get("RUSTUP_HOME").cloned(),
-            home: client_env.get("HOME").cloned(),
-            cwd: cwd.to_path_buf(),
-            driver_kind,
-        };
+        let validated = validate_driver_for_probe(rustc_path, cwd, client_env, true)?;
 
         {
             let mut cache = self.inner.lock().expect("probe cache mutex poisoned");
-            if let Some(entry) = cache.get_mut(&key) {
-                let ttl_ok = entry.probed_at.elapsed() < self.ttl;
+            if let Some(entry) = cache.get_mut(&validated.key) {
                 let sysroot_ok = match &entry.result {
                     Some(probe) => {
                         FileStatStamp::from_regular_file(&probe.sysroot_rustc)
@@ -542,17 +720,19 @@ impl ProbeCache {
                     }
                     None => entry.sysroot_rustc_stat.is_none(),
                 };
-                let settings_ok = entry
-                    .settings_toml_path
-                    .as_deref()
-                    .and_then(FileStatStamp::from_regular_file)
-                    == entry.settings_toml_stat;
-                let toolchain_ok = find_nearest_toolchain_file(cwd) == entry.toolchain_file;
-
-                if ttl_ok && sysroot_ok && settings_ok && toolchain_ok {
+                if sysroot_ok
+                    && cache_env_fresh(
+                        entry.probed_at,
+                        self.ttl,
+                        entry.settings_toml_path.as_deref(),
+                        entry.settings_toml_stat,
+                        &entry.toolchain_file,
+                        cwd,
+                    )
+                {
                     return entry.result.clone();
                 }
-                cache.remove(&key);
+                cache.remove(&validated.key);
             }
         }
 
@@ -564,12 +744,12 @@ impl ProbeCache {
         let probed_at = Instant::now();
 
         let (result, sysroot_rustc_stat) = match execute_driver_probe(
-            &driver_path,
-            &canonical_path,
+            &validated.driver_path,
+            &validated.canonical_path,
             cwd,
             client_env,
-            driver_kind,
-            is_rustup_shim,
+            validated.driver_kind,
+            validated.is_rustup_shim,
         )
         .await
         {
@@ -579,7 +759,7 @@ impl ProbeCache {
 
         let mut cache = self.inner.lock().expect("probe cache mutex poisoned");
         cache.insert(
-            key,
+            validated.key,
             ProbeCacheEntry {
                 result: result.clone(),
                 sysroot_rustc_stat,
@@ -587,6 +767,63 @@ impl ProbeCache {
                 settings_toml_stat,
                 toolchain_file,
                 probed_at,
+            },
+            self.max_entries,
+        );
+
+        result
+    }
+
+    pub async fn probe_native_target_cpu(
+        &self,
+        rustc_path: &Path,
+        cwd: &Path,
+        client_env: &HashMap<String, String>,
+    ) -> Option<NativeTargetCpuResolution> {
+        let validated = validate_driver_for_probe(rustc_path, cwd, client_env, false)?;
+
+        {
+            let mut cache = self
+                .native_cpu_cache
+                .lock()
+                .expect("native cpu cache mutex poisoned");
+            if let Some(entry) = cache.get_mut(&validated.key) {
+                if cache_env_fresh(
+                    entry.probed_at,
+                    self.ttl,
+                    entry.settings_toml_path.as_deref(),
+                    entry.settings_toml_stat,
+                    &entry.toolchain_file,
+                    cwd,
+                ) {
+                    return entry.result.clone();
+                }
+                cache.remove(&validated.key);
+            }
+        }
+
+        let settings_toml_path = resolve_settings_toml_path(cwd, client_env);
+        let settings_toml_stat = settings_toml_path
+            .as_deref()
+            .and_then(FileStatStamp::from_regular_file);
+        let toolchain_file = find_nearest_toolchain_file(cwd);
+        let probed_at = Instant::now();
+
+        let result =
+            probe_native_target_cpu_local(&validated.driver_path, cwd, client_env, false).await;
+
+        let mut cache = self
+            .native_cpu_cache
+            .lock()
+            .expect("native cpu cache mutex poisoned");
+        cache.insert(
+            validated.key,
+            NativeCpuCacheEntry {
+                result: result.clone(),
+                probed_at,
+                settings_toml_path,
+                settings_toml_stat,
+                toolchain_file,
             },
             self.max_entries,
         );
@@ -2182,6 +2419,219 @@ esac
         assert_eq!(
             cache
                 .probe_driver(Path::new("rustdoc"), &project_dir, &env)
+                .await,
+            None
+        );
+    }
+
+    #[test]
+    fn parse_native_target_cpu_parses_standard_line_and_rejects_invalid() {
+        let std_out = "\
+Available CPUs for this target:
+    native                  - Select the CPU of the current host (currently znver2).
+    alderlake
+";
+        assert_eq!(
+            parse_native_target_cpu_from_target_cpus(std_out),
+            Some("znver2".to_string())
+        );
+
+        let apple_out = "    native\t- Select the CPU (currently  apple-m3 ).\n";
+        assert_eq!(
+            parse_native_target_cpu_from_target_cpus(apple_out),
+            Some("apple-m3".to_string())
+        );
+
+        assert_eq!(parse_native_target_cpu_from_target_cpus(""), None);
+        assert_eq!(
+            parse_native_target_cpu_from_target_cpus("    native - no parens here\n"),
+            None
+        );
+        assert_eq!(
+            parse_native_target_cpu_from_target_cpus("    native - (currently   )\n"),
+            None
+        );
+        assert_eq!(
+            parse_native_target_cpu_from_target_cpus("    native - (currently native)\n"),
+            None
+        );
+        assert_eq!(
+            parse_native_target_cpu_from_target_cpus("    native - (currently NATIVE)\n"),
+            None
+        );
+        assert_eq!(
+            parse_native_target_cpu_from_target_cpus("    native - (currently bad cpu)\n"),
+            None
+        );
+        assert_eq!(
+            parse_native_target_cpu_from_target_cpus("    native - (currently café)\n"),
+            None
+        );
+        assert_eq!(
+            parse_native_target_cpu_from_target_cpus("    native - (currently znver2\x07)\n"),
+            None
+        );
+        assert_eq!(
+            parse_native_target_cpu_from_target_cpus("    native-foo - (currently znver2)\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn compute_target_feature_delta_produces_deterministic_sorted_minus_then_plus() {
+        let native_same = "\
+target_arch=\"x86_64\"
+target_feature=\"avx2\"
+target_feature=\"sse2\"
+";
+        let cpu_same = "\
+target_feature=\"sse2\"
+target_feature=\"avx2\"
+unix
+";
+        assert_eq!(compute_target_feature_delta(native_same, cpu_same), None);
+
+        let native_diff = "\
+target_feature=\"\"
+target_feature=\"sha\"
+target_feature=\"avx2\"
+target_feature=\"adx\"
+";
+        let cpu_diff = "\
+target_feature=\"avx512vl\"
+target_feature=\"avx2\"
+target_feature=\"avx512f\"
+";
+        assert_eq!(
+            compute_target_feature_delta(native_diff, cpu_diff),
+            Some("-avx512f,-avx512vl,+adx,+sha".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_native_target_cpu_local_resolves_local_rustc() {
+        let cwd = std::env::current_dir().unwrap();
+        let empty_env = HashMap::new();
+        let res = probe_native_target_cpu_local(Path::new("rustc"), &cwd, &empty_env, true)
+            .await
+            .expect("host rustc should resolve native target-cpu");
+        assert!(!res.cpu.is_empty());
+        assert!(!res.cpu.eq_ignore_ascii_case("native"));
+        assert!(res.cpu.chars().all(|c| c.is_ascii_graphic()));
+        if let Some(delta) = res.feature_delta {
+            assert!(!delta.is_empty());
+            for tok in delta.split(',') {
+                assert!(tok.starts_with('-') || tok.starts_with('+'));
+                assert!(tok.len() > 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_cache_native_target_cpu_caches_and_rejects_rustdoc() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        let project_dir = dir.path().join("project");
+        let home_dir = dir.path().join("home");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::create_dir_all(&home_dir).unwrap();
+
+        let probe_count_file = dir.path().join("native_probe_count.txt");
+        let fake_rustc = bin_dir.join("rustc");
+        let rustc_script = format!(
+            r#"#!/bin/sh
+if [ "${{RUSTUP_AUTO_INSTALL:-}}" != "0" ]; then
+  exit 91
+fi
+if [ -n "${{SHARDC_AUTH_TOKEN+x}}" ] || [ -n "${{CLIPPY_ARGS+x}}" ] || [ -n "${{RUSTDOCFLAGS+x}}" ]; then
+  exit 92
+fi
+case "$*" in
+  "--print=target-cpus")
+    echo "1" >> "{count_file}"
+    echo "Available CPUs for this target:"
+    echo "    native                  - Select the CPU of the current host (currently znver4)."
+    ;;
+  "-C target-cpu=native --print=cfg")
+    echo 'target_feature="avx2"'
+    echo 'target_feature="sha"'
+    ;;
+  "-C target-cpu=znver4 --print=cfg")
+    echo 'target_feature="avx2"'
+    echo 'target_feature="avx512f"'
+    echo 'target_feature="avx512vl"'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+            count_file = probe_count_file.display(),
+        );
+        std::fs::write(&fake_rustc, rustc_script).unwrap();
+        std::fs::set_permissions(&fake_rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_rustdoc = bin_dir.join("rustdoc");
+        std::fs::write(&fake_rustdoc, "#!/bin/sh\nexit 99\n").unwrap();
+        std::fs::set_permissions(&fake_rustdoc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let toolchain_toml = project_dir.join("rust-toolchain.toml");
+        std::fs::write(&toolchain_toml, "[toolchain]\nchannel = \"1.88.0\"\n").unwrap();
+
+        let mut env = HashMap::new();
+        env.insert("PATH".to_string(), bin_dir.to_string_lossy().into_owned());
+        env.insert("HOME".to_string(), home_dir.to_string_lossy().into_owned());
+        env.insert("SHARDC_AUTH_TOKEN".to_string(), "secret".to_string());
+        env.insert("CLIPPY_ARGS".to_string(), "bad".to_string());
+        env.insert("RUSTDOCFLAGS".to_string(), "bad".to_string());
+
+        let cache = ProbeCache::new(Duration::from_secs(30));
+
+        // 1. Cold miss -> executes probe (count = 1).
+        let r1 = cache
+            .probe_native_target_cpu(Path::new("rustc"), &project_dir, &env)
+            .await
+            .expect("fake rustc native cpu probe should succeed");
+        assert_eq!(
+            r1,
+            NativeTargetCpuResolution {
+                cpu: "znver4".to_string(),
+                feature_delta: Some("-avx512f,-avx512vl,+sha".to_string()),
+            }
+        );
+        assert_eq!(
+            std::fs::read_to_string(&probe_count_file).unwrap().lines().count(),
+            1
+        );
+
+        // 2. Warm hit -> does not re-execute probe (count stays 1).
+        let r2 = cache
+            .probe_native_target_cpu(Path::new("rustc"), &project_dir, &env)
+            .await
+            .expect("cached native cpu probe should succeed");
+        assert_eq!(r2, r1);
+        assert_eq!(
+            std::fs::read_to_string(&probe_count_file).unwrap().lines().count(),
+            1
+        );
+
+        // 3. Edit rust-toolchain.toml -> invalidated and re-probed (count = 2).
+        std::fs::write(&toolchain_toml, "[toolchain]\nchannel = \"nightly\"\n").unwrap();
+        let r3 = cache
+            .probe_native_target_cpu(Path::new("rustc"), &project_dir, &env)
+            .await
+            .expect("re-probe after toolchain edit should succeed");
+        assert_eq!(r3, r1);
+        assert_eq!(
+            std::fs::read_to_string(&probe_count_file).unwrap().lines().count(),
+            2
+        );
+
+        // 4. Rustdoc is rejected by ProbeCache::probe_native_target_cpu.
+        assert_eq!(
+            cache
+                .probe_native_target_cpu(Path::new("rustdoc"), &project_dir, &env)
                 .await,
             None
         );

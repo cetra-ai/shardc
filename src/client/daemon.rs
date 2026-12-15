@@ -28,7 +28,7 @@ use crate::cas::{
 };
 use crate::client::cache::{
     CRATE_TIME_MIN_SAMPLE_MS, CachedToolchainProbe, CrateTimeStore, DepFileInfo, FileHashCache,
-    LearnedEnvStore, ProbeCache, prune_expired_dag_files,
+    LearnedEnvStore, NativeTargetCpuResolution, ProbeCache, prune_expired_dag_files,
 };
 use crate::client::classify::lexical_normalize;
 use crate::client::collect::TreeBundleSpec;
@@ -430,6 +430,11 @@ pub enum DaemonRequest {
         cwd: PathBuf,
         client_env: HashMap<String, String>,
     },
+    ProbeNativeTargetCpu {
+        rustc_path: PathBuf,
+        cwd: PathBuf,
+        client_env: HashMap<String, String>,
+    },
     HashFiles {
         paths: Vec<PathBuf>,
     },
@@ -721,6 +726,9 @@ pub enum DaemonResponse {
     ProbeResult {
         toolchain: Option<CachedToolchainProbe>,
         glibc: Option<(u32, u32)>,
+    },
+    NativeTargetCpuResult {
+        resolution: Option<NativeTargetCpuResolution>,
     },
     HashedFiles { digests: Vec<Option<String>> },
     InspectedDepFiles { entries: Vec<Option<DepFileInfo>> },
@@ -4661,6 +4669,22 @@ async fn handle_connection_with_guard(
             write_json_frame(
                 &mut write_half,
                 &DaemonResponse::ProbeResult { toolchain, glibc },
+            )
+            .await?;
+        }
+
+        DaemonRequest::ProbeNativeTargetCpu {
+            rustc_path,
+            cwd,
+            client_env,
+        } => {
+            let resolution = state
+                .probe_cache
+                .probe_native_target_cpu(&rustc_path, &cwd, &client_env)
+                .await;
+            write_json_frame(
+                &mut write_half,
+                &DaemonResponse::NativeTargetCpuResult { resolution },
             )
             .await?;
         }
@@ -11436,6 +11460,36 @@ impl DaemonClient {
         }
     }
 
+    pub async fn probe_native_target_cpu(
+        &self,
+        rustc_path: &Path,
+        cwd: &Path,
+        client_env: &HashMap<String, String>,
+    ) -> anyhow::Result<Option<NativeTargetCpuResolution>> {
+        let mut stream = UnixStream::connect(&self.socket_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to connect to daemon socket {}",
+                    self.socket_path.display()
+                )
+            })?;
+        write_json_frame(
+            &mut stream,
+            &DaemonRequest::ProbeNativeTargetCpu {
+                rustc_path: rustc_path.to_path_buf(),
+                cwd: cwd.to_path_buf(),
+                client_env: client_env.clone(),
+            },
+        )
+        .await?;
+        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            DaemonResponse::NativeTargetCpuResult { resolution } => Ok(resolution),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
     pub async fn hash_files(&self, paths: &[PathBuf]) -> anyhow::Result<Vec<Option<String>>> {
         let mut stream = UnixStream::connect(&self.socket_path)
             .await
@@ -13068,6 +13122,96 @@ esac
             .unwrap();
         let expected_hash = blake3::hash(payload).to_hex().to_string();
         assert_eq!(hashes, vec![Some(expected_hash), None]);
+
+        client.shutdown().await.unwrap();
+        daemon_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn daemon_probe_native_target_cpu_rpc_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        let project_dir = dir.path().join("project");
+        let home_dir = dir.path().join("home");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::create_dir_all(&home_dir).unwrap();
+
+        let probe_count_file = dir.path().join("native_cpu_count.txt");
+        let fake_rustc = bin_dir.join("rustc");
+        let script = format!(
+            r#"#!/bin/sh
+case "$*" in
+  "--print=target-cpus")
+    echo "1" >> "{count_file}"
+    echo "Available CPUs for this target:"
+    echo "    native                  - Select the CPU of the current host (currently znver2)."
+    ;;
+  "-C target-cpu=native --print=cfg")
+    echo 'target_feature="avx2"'
+    ;;
+  "-C target-cpu=znver2 --print=cfg")
+    echo 'target_feature="avx2"'
+    echo 'target_feature="rdseed"'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+            count_file = probe_count_file.display(),
+        );
+        std::fs::write(&fake_rustc, script).unwrap();
+        std::fs::set_permissions(&fake_rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let socket_path = dir.path().join("daemon.sock");
+        let cfg = test_config(dir.path(), Some(2));
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+        let daemon_sock = socket_path.clone();
+        let daemon_task = tokio::spawn(async move {
+            run_daemon_with_shutdown(&cfg, daemon_sock, Duration::from_secs(30), shutdown_rx).await
+        });
+        wait_socket_ready(&socket_path).await;
+
+        let client = DaemonClient::for_socket(&socket_path);
+        let mut env = HashMap::new();
+        env.insert("PATH".to_string(), bin_dir.to_string_lossy().into_owned());
+        env.insert("HOME".to_string(), home_dir.to_string_lossy().into_owned());
+
+        let res1 = client
+            .probe_native_target_cpu(Path::new("rustc"), &project_dir, &env)
+            .await
+            .unwrap()
+            .expect("native target cpu probe should succeed");
+        assert_eq!(
+            res1,
+            NativeTargetCpuResolution {
+                cpu: "znver2".to_string(),
+                feature_delta: Some("-rdseed".to_string()),
+            }
+        );
+
+        let res2 = client
+            .probe_native_target_cpu(Path::new("rustc"), &project_dir, &env)
+            .await
+            .unwrap()
+            .expect("cached native target cpu probe should succeed");
+        assert_eq!(res2, res1);
+        assert_eq!(
+            std::fs::read_to_string(&probe_count_file)
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+
+        assert_eq!(
+            client
+                .probe_native_target_cpu(Path::new("rustdoc"), &project_dir, &env)
+                .await
+                .unwrap(),
+            None
+        );
 
         client.shutdown().await.unwrap();
         daemon_task.await.unwrap().unwrap();
