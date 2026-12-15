@@ -19,6 +19,7 @@ pub(crate) mod rustdoc_wrap;
 pub mod shadow;
 pub mod sysroot;
 pub mod trace;
+pub mod update;
 pub mod update_nudge;
 pub mod wrap;
 pub(crate) mod wrap_common;

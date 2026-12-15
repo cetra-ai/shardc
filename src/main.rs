@@ -101,6 +101,7 @@ fn run() -> anyhow::Result<i32> {
                     | Command::Doctor { .. }
                     | Command::Enable { .. }
                     | Command::Disable { .. }
+                    | Command::Update { .. }
                     | Command::Mcp { .. }
                     | Command::Usage { .. }
                     | Command::Whoami { .. }
@@ -230,6 +231,7 @@ fn run() -> anyhow::Result<i32> {
                     | Command::Doctor { .. }
                     | Command::Enable { .. }
                     | Command::Disable { .. }
+                    | Command::Update { .. }
                     | Command::Mcp { .. }
                     | Command::Daemon {
                         action: Some(_), ..
@@ -324,6 +326,23 @@ fn run() -> anyhow::Result<i32> {
                     }
                     Command::Disable { json } => {
                         run_disable(cli.config.as_deref(), json)?;
+                        Ok(0)
+                    }
+                    Command::Update {
+                        version,
+                        check,
+                        force,
+                        json,
+                    } => {
+                        rt.block_on(shardc::client::update::run_update(
+                            cli.config.as_deref(),
+                            shardc::client::update::UpdateOptions {
+                                version,
+                                check,
+                                force,
+                                json,
+                            },
+                        ))?;
                         Ok(0)
                     }
                     Command::Mcp {
@@ -1014,6 +1033,7 @@ fn run() -> anyhow::Result<i32> {
                 | Command::Doctor { .. }
                 | Command::Enable { .. }
                 | Command::Disable { .. }
+                | Command::Update { .. }
                 | Command::Mcp { .. }
                 | Command::Daemon {
                     action: Some(_), ..

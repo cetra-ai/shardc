@@ -364,6 +364,21 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Update the shardc CLI to the latest (or a specific) GitHub release.
+    Update {
+        /// Specific release tag to install (e.g. "v0.3.6" or "0.3.6"). Defaults to latest.
+        #[arg(long)]
+        version: Option<String>,
+        /// Check whether a newer version is available without modifying the binary.
+        #[arg(long)]
+        check: bool,
+        /// Reinstall even if already on the target version.
+        #[arg(long)]
+        force: bool,
+        /// Print machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
     /// Run a local stdio MCP (Model Context Protocol) server for AI coding agents
     Mcp {
         /// Optional default working directory for shardc_cargo tool invocations
@@ -645,6 +660,7 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "usage",
     "enable",
     "disable",
+    "update",
     "mcp",
     "help",
 ];
