@@ -243,35 +243,10 @@ pub fn collect_redacted_shardc_env_overrides() -> Vec<(String, String)> {
     collect_redacted_shardc_env_overrides_from(std::env::vars())
 }
 
-fn parse_leading_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
-    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
-    let core = trimmed.split(['-', '+']).next()?.trim();
-    if core.is_empty() {
-        return None;
-    }
-    let mut parts = core.split('.');
-    let major = parts.next()?.parse::<u64>().ok()?;
-    let minor = match parts.next() {
-        Some(s) => s.parse::<u64>().ok()?,
-        None => 0,
-    };
-    let patch = match parts.next() {
-        Some(s) => s.parse::<u64>().ok()?,
-        None => 0,
-    };
-    Some((major, minor, patch))
-}
-
 /// Returns `true` when `cli_ver` parses to a strictly smaller `(major, minor, patch)` tuple
 /// than `coord_ver`. Returns `false` if either version cannot be parsed.
 pub fn is_cli_older_than(cli_ver: &str, coord_ver: &str) -> bool {
-    match (
-        parse_leading_semver_tuple(cli_ver),
-        parse_leading_semver_tuple(coord_ver),
-    ) {
-        (Some(cli), Some(coord)) => cli < coord,
-        _ => false,
-    }
+    crate::version::is_version_older_than(cli_ver, coord_ver)
 }
 
 /// Strictly read-only writability and free-space probe for `path`.

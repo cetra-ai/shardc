@@ -1494,6 +1494,7 @@ pub async fn run_cargo(
     } else {
         None
     };
+    let mut latest_client_version: Option<String> = None;
     let mut host_triple = if let Some(ref dc) = daemon {
         let mut probe_env = client_env.clone();
         if let Some(plus_tc) = extract_cargo_plus_toolchain(cargo_args) {
@@ -1506,6 +1507,11 @@ pub async fn run_cargo(
             dc.probe_driver(Path::new(&rustc_bin), cwd, &probe_env),
             dc.get_cluster_status(&config.client.coordinator_url, None, CLUSTER_STATUS_TIMEOUT),
         );
+        latest_client_version = status_res
+            .as_ref()
+            .ok()
+            .and_then(|opt| opt.as_ref())
+            .and_then(|status| status.latest_client_version.clone());
         let probed_tc = match probe_res {
             Ok((Some(tc), _)) => Some(tc),
             _ => None,
@@ -1679,6 +1685,22 @@ pub async fn run_cargo(
         if let Some(line) = format_cargo_hydration_summary_line(&report, force_summary) {
             eprintln!("{line}");
         }
+    }
+
+    let now_unix_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Some(line) = crate::client::update_nudge::maybe_format_update_nudge(
+        &config.resolved_data_dir(),
+        env!("CARGO_PKG_VERSION"),
+        latest_client_version.as_deref(),
+        now_unix_secs,
+        std::io::stderr().is_terminal(),
+        std::env::var("CI").ok().as_deref(),
+        std::env::var("SHARDC_NO_UPDATE_CHECK").ok().as_deref(),
+    ) {
+        eprintln!("{line}");
     }
 
     Ok(exit_code)

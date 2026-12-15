@@ -1682,6 +1682,53 @@ async fn inspect_daemon_section(loaded_cfg: Option<&Config>) -> (DoctorSection, 
     )
 }
 
+fn evaluate_cluster_endpoint_check(
+    coord_url: String,
+    proto_scheme: &str,
+    rtt_ms: f64,
+    cli_ver: &str,
+    latest_client_version: Option<&str>,
+    coordinator_version: Option<&str>,
+) -> DoctorCheckV2 {
+    fn strip_v(s: &str) -> &str {
+        s.trim().trim_start_matches(['v', 'V'])
+    }
+    let target_ver = latest_client_version
+        .map(strip_v)
+        .filter(|s| !s.is_empty())
+        .or_else(|| coordinator_version.map(strip_v).filter(|s| !s.is_empty()));
+    let coord_tag = coordinator_version
+        .map(strip_v)
+        .filter(|s| !s.is_empty())
+        .map(|cv| format!(" · coordinator v{cv}"))
+        .unwrap_or_default();
+    let cli_display = strip_v(cli_ver);
+    match target_ver {
+        Some(tv) if is_cli_older_than(cli_ver, tv) => DoctorCheckV2 {
+            id: "cluster.endpoint".to_string(),
+            label: "Endpoint".to_string(),
+            status: CheckStatus::Warn,
+            primary: coord_url,
+            meta: Some(format!(
+                "{proto_scheme} · {rtt_ms:.1}ms RTT · CLI v{cli_display} < v{tv} (run 'shardc update')"
+            )),
+            detail: Some(format!(
+                "latest CLI v{tv} available (current v{cli_display}{coord_tag}); run 'shardc update'"
+            )),
+            fix_id: Some(FIX_INSTALL_OR_REINSTALL.to_string()),
+        },
+        _ => DoctorCheckV2 {
+            id: "cluster.endpoint".to_string(),
+            label: "Endpoint".to_string(),
+            status: CheckStatus::Pass,
+            primary: coord_url,
+            meta: Some(format!("{proto_scheme} · {rtt_ms:.1}ms RTT{coord_tag}")),
+            detail: None,
+            fix_id: None,
+        },
+    }
+}
+
 async fn inspect_cluster_section(
     loaded_cfg: Option<&Config>,
     token_failed: bool,
@@ -1834,39 +1881,14 @@ async fn inspect_cluster_section(
 
     // cluster.endpoint (WhoAmI succeeded)
     let cli_ver = env!("CARGO_PKG_VERSION");
-    let endpoint_check = match resp.coordinator_version.as_deref() {
-        Some(cv) if is_cli_older_than(cli_ver, cv) => DoctorCheckV2 {
-            id: "cluster.endpoint".to_string(),
-            label: "Endpoint".to_string(),
-            status: CheckStatus::Warn,
-            primary: coord_url,
-            meta: Some(format!(
-                "{proto_scheme} · {rtt_ms:.1}ms RTT · coordinator v{cv} > CLI v{cli_ver}"
-            )),
-            detail: None,
-            fix_id: Some(FIX_INSTALL_OR_REINSTALL.to_string()),
-        },
-        Some(cv) => DoctorCheckV2 {
-            id: "cluster.endpoint".to_string(),
-            label: "Endpoint".to_string(),
-            status: CheckStatus::Pass,
-            primary: coord_url,
-            meta: Some(format!(
-                "{proto_scheme} · {rtt_ms:.1}ms RTT · coordinator v{cv}"
-            )),
-            detail: None,
-            fix_id: None,
-        },
-        None => DoctorCheckV2 {
-            id: "cluster.endpoint".to_string(),
-            label: "Endpoint".to_string(),
-            status: CheckStatus::Pass,
-            primary: coord_url,
-            meta: Some(format!("{proto_scheme} · {rtt_ms:.1}ms RTT")),
-            detail: None,
-            fix_id: None,
-        },
-    };
+    let endpoint_check = evaluate_cluster_endpoint_check(
+        coord_url,
+        proto_scheme,
+        rtt_ms,
+        cli_ver,
+        resp.latest_client_version.as_deref(),
+        resp.coordinator_version.as_deref(),
+    );
     checks.push(endpoint_check);
 
     // cluster.account
@@ -3704,5 +3726,69 @@ HOST_CC = "musl-gcc"
         assert_eq!(mixed.chars().count(), 125);
         let msg_mixed = concise_error_message(&anyhow::anyhow!("{mixed}"));
         assert_eq!(msg_mixed, format!("{}{}...", "a".repeat(115), "éé"));
+    }
+
+    #[test]
+    fn warns_when_latest_client_version_newer_than_cli() {
+        // Prefers latest_client_version over coordinator_version when newer than CLI.
+        let warn_from_latest = evaluate_cluster_endpoint_check(
+            "https://coord.example:9876".to_string(),
+            "TLS",
+            12.3,
+            "0.3.6",
+            Some("0.3.8"),
+            Some("0.3.6"),
+        );
+        assert_eq!(warn_from_latest.id, "cluster.endpoint");
+        assert_eq!(warn_from_latest.status, CheckStatus::Warn);
+        assert_eq!(
+            warn_from_latest.fix_id.as_deref(),
+            Some(FIX_INSTALL_OR_REINSTALL)
+        );
+        let meta = warn_from_latest.meta.as_deref().unwrap_or("");
+        assert!(meta.contains("v0.3.8"), "meta: {meta}");
+        assert!(meta.contains("run 'shardc update'"), "meta: {meta}");
+
+        // Prefers latest_client_version even when coordinator_version is newer than CLI.
+        let pass_when_latest_matches = evaluate_cluster_endpoint_check(
+            "https://coord.example:9876".to_string(),
+            "TLS",
+            10.0,
+            "0.3.6",
+            Some("0.3.6"),
+            Some("0.3.9"),
+        );
+        assert_eq!(pass_when_latest_matches.status, CheckStatus::Pass);
+        assert_eq!(pass_when_latest_matches.fix_id, None);
+
+        // Falls back to coordinator_version when latest_client_version is None.
+        let warn_from_fallback = evaluate_cluster_endpoint_check(
+            "http://127.0.0.1:9876".to_string(),
+            "HTTP",
+            1.5,
+            "0.3.6",
+            None,
+            Some("0.3.7"),
+        );
+        assert_eq!(warn_from_fallback.status, CheckStatus::Warn);
+        assert!(
+            warn_from_fallback
+                .meta
+                .as_deref()
+                .unwrap_or("")
+                .contains("run 'shardc update'")
+        );
+
+        // Passes when both are None.
+        let pass_none = evaluate_cluster_endpoint_check(
+            "http://127.0.0.1:9876".to_string(),
+            "HTTP",
+            1.5,
+            "0.3.6",
+            None,
+            None,
+        );
+        assert_eq!(pass_none.status, CheckStatus::Pass);
+        assert_eq!(pass_none.meta.as_deref(), Some("HTTP · 1.5ms RTT"));
     }
 }
