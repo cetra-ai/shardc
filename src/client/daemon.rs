@@ -637,6 +637,16 @@ pub struct CrateSpanWire {
     pub output_artifact_key: String,
     #[serde(default)]
     pub extern_artifact_keys: Vec<String>,
+    #[serde(default)]
+    pub upload_ms: u64,
+    #[serde(default)]
+    pub queue_ms: u64,
+    #[serde(default)]
+    pub compile_ms: u64,
+    #[serde(default)]
+    pub download_ms: u64,
+    #[serde(default)]
+    pub download_bytes: u64,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -2412,6 +2422,11 @@ fn build_report_request_from_spans(
                 crate::telemetry::MAX_REASON_STR_BYTES,
             ),
             dep_indices,
+            upload_ms: span.upload_ms,
+            queue_ms: span.queue_ms,
+            compile_ms: span.compile_ms,
+            download_ms: span.download_ms,
+            download_bytes: span.download_bytes,
         });
     }
 
@@ -28589,6 +28604,11 @@ esac
             offload_category: String::new(),
             output_artifact_key: String::new(),
             extern_artifact_keys: Vec::new(),
+            upload_ms: 0,
+            queue_ms: 0,
+            compile_ms: 0,
+            download_ms: 0,
+            download_bytes: 0,
         };
 
         // [0..100] RemoteHit must NOT count toward remote peak_cores (CAS lookup, not worker CPU).
@@ -28966,6 +28986,11 @@ esac
                 offload_category: "pure_rust".to_string(),
                 output_artifact_key: String::new(),
                 extern_artifact_keys: Vec::new(),
+                upload_ms: 0,
+                queue_ms: 0,
+                compile_ms: 0,
+                download_ms: 0,
+                download_bytes: 0,
             });
         }
         // Add 6 local fallbacks (must be tallied in fallback_reason_counts, ignoring non-LocalFallback reasons)
@@ -28993,6 +29018,11 @@ esac
                 offload_category: "local_fallback".to_string(),
                 output_artifact_key: String::new(),
                 extern_artifact_keys: Vec::new(),
+                upload_ms: 0,
+                queue_ms: 0,
+                compile_ms: 0,
+                download_ms: 0,
+                download_bytes: 0,
             });
         }
         spans.push(CrateSpanWire {
@@ -29013,6 +29043,11 @@ esac
             offload_category: "shadow_proc_macro".to_string(),
             output_artifact_key: String::new(),
             extern_artifact_keys: Vec::new(),
+            upload_ms: 0,
+            queue_ms: 0,
+            compile_ms: 0,
+            download_ms: 0,
+            download_bytes: 0,
         });
         spans.push(CrateSpanWire {
             crate_name: "app_dsym".to_string(),
@@ -29032,6 +29067,11 @@ esac
             offload_category: "remote_macho_link_dsym".to_string(),
             output_artifact_key: String::new(),
             extern_artifact_keys: Vec::new(),
+            upload_ms: 0,
+            queue_ms: 0,
+            compile_ms: 0,
+            download_ms: 0,
+            download_bytes: 0,
         });
         spans.push(CrateSpanWire {
             crate_name: "c_obj".to_string(),
@@ -29051,6 +29091,11 @@ esac
             offload_category: "remote_c_obj".to_string(),
             output_artifact_key: String::new(),
             extern_artifact_keys: Vec::new(),
+            upload_ms: 0,
+            queue_ms: 0,
+            compile_ms: 0,
+            download_ms: 0,
+            download_bytes: 0,
         });
         spans.push(CrateSpanWire {
             crate_name: "broken".to_string(),
@@ -29070,6 +29115,11 @@ esac
             offload_category: String::new(),
             output_artifact_key: String::new(),
             extern_artifact_keys: Vec::new(),
+            upload_ms: 0,
+            queue_ms: 0,
+            compile_ms: 0,
+            download_ms: 0,
+            download_bytes: 0,
         });
 
         let req = build_report_request_from_spans(
@@ -29148,6 +29198,11 @@ esac
             offload_category: "pure_rust".to_string(),
             output_artifact_key: output_artifact_key.to_string(),
             extern_artifact_keys: extern_artifact_keys.iter().map(|s| (*s).to_string()).collect(),
+            upload_ms: 0,
+            queue_ms: 0,
+            compile_ms: 0,
+            download_ms: 0,
+            download_bytes: 0,
         };
 
         let spans = vec![
@@ -29181,6 +29236,59 @@ esac
         assert!(req.spans[0].dep_indices.is_empty());
         assert!(req.spans[1].dep_indices.is_empty());
         assert_eq!(req.spans[2].dep_indices, vec![1]);
+    }
+
+    #[test]
+    fn build_report_request_preserves_phase_timings() {
+        use crate::proto::CrateKindProto;
+
+        let spans = vec![CrateSpanWire {
+            crate_name: "app_bin".to_string(),
+            kind: CrateKindProto::CrateKindBin as i32,
+            outcome: CrateOutcomeProto::CrateOutcomeRemoteMiss as i32,
+            start_unix_ms: 1_050,
+            duration_ms: 2_500,
+            orig_compile_ms: 4_000,
+            orig_worker_speed_score: 2.0,
+            thin_target_bytes_avoided: 0,
+            fallback_reason: String::new(),
+            stderr_snippet: String::new(),
+            local_cores: 8,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            link_mode: String::new(),
+            shadow_proc_macro_count: 0,
+            offload_category: "pure_rust".to_string(),
+            output_artifact_key: String::new(),
+            extern_artifact_keys: Vec::new(),
+            upload_ms: 140,
+            queue_ms: 75,
+            compile_ms: 1_650,
+            download_ms: 610,
+            download_bytes: 52_428_800,
+        }];
+
+        let req = build_report_request_from_spans(
+            BuildReportHeader {
+                repo: "repo".to_string(),
+                branch: "main".to_string(),
+                commit_sha: "abc".to_string(),
+                command: "cargo build".to_string(),
+                source: BuildSourceProto::BuildSourceLaptop as i32,
+                status: BuildStatusProto::BuildStatusPassed as i32,
+                started_at_unix_ms: 1_000,
+                wall_ms: 2_600,
+                local_cores: 8,
+            },
+            spans,
+            1.0,
+        );
+
+        assert_eq!(req.spans.len(), 1);
+        assert_eq!(req.spans[0].upload_ms, 140);
+        assert_eq!(req.spans[0].queue_ms, 75);
+        assert_eq!(req.spans[0].compile_ms, 1_650);
+        assert_eq!(req.spans[0].download_ms, 610);
+        assert_eq!(req.spans[0].download_bytes, 52_428_800);
     }
 
     #[test]

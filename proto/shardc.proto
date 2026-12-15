@@ -1198,6 +1198,11 @@ message CrateSpanProto {
   uint32 shadow_proc_macro_count = 12;
   string offload_category = 13;
   repeated uint32 dep_indices = 14;
+  uint64 upload_ms = 15;
+  uint64 queue_ms = 16;
+  uint64 compile_ms = 17;
+  uint64 download_ms = 18;
+  uint64 download_bytes = 19;
 }
 
 message ReportBuildRequest {

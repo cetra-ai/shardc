@@ -1434,6 +1434,11 @@ async fn maybe_record_c_telemetry_span(
         offload_category: offload_category.to_string(),
         output_artifact_key: String::new(),
         extern_artifact_keys: Vec::new(),
+        upload_ms: 0,
+        queue_ms: 0,
+        compile_ms: 0,
+        download_ms: 0,
+        download_bytes: 0,
     };
 
     let source = crate::telemetry::detect_build_source_from_env(|k| env.get(k).map(String::as_str));

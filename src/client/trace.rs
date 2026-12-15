@@ -526,6 +526,26 @@ impl TraceSession {
         &self.extern_artifact_keys
     }
 
+    pub fn upload_ms(&self) -> u64 {
+        self.record.upload_ms
+    }
+
+    pub fn queue_wait_ms(&self) -> u64 {
+        self.record.queue_wait_ms
+    }
+
+    pub fn remote_exec_ms(&self) -> u64 {
+        self.record.remote_exec_ms
+    }
+
+    pub fn download_ms(&self) -> u64 {
+        self.record.download_ms
+    }
+
+    pub fn bytes_downloaded(&self) -> u64 {
+        self.record.bytes_downloaded
+    }
+
     pub fn add_local_exec_ms(&mut self, ms: u64) {
         self.record.local_exec_ms = self.record.local_exec_ms.saturating_add(ms);
     }

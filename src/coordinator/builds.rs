@@ -277,6 +277,10 @@ fn paginate_builds(
     }
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct StoredCrateSpan {
     crate_name: String,
@@ -298,6 +302,16 @@ struct StoredCrateSpan {
     offload_category: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     dep_indices: Vec<u32>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    upload_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    queue_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    compile_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    download_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    download_bytes: u64,
 }
 
 struct TokenBucket {
@@ -749,6 +763,11 @@ impl BuildStore {
                     MAX_REASON_STR_BYTES,
                 ),
                 dep_indices,
+                upload_ms: span.upload_ms.min(MAX_BUILD_WALL_MS),
+                queue_ms: span.queue_ms.min(MAX_BUILD_WALL_MS),
+                compile_ms: span.compile_ms.min(MAX_BUILD_WALL_MS),
+                download_ms: span.download_ms.min(MAX_BUILD_WALL_MS),
+                download_bytes: span.download_bytes.min(MAX_THIN_TARGET_BYTES_SKIPPED),
             });
         }
         let crate_names_index = crate_names.into_iter().collect::<Vec<_>>().join(" ");
@@ -1142,6 +1161,11 @@ impl BuildStore {
                 shadow_proc_macro_count: s.shadow_proc_macro_count,
                 offload_category: s.offload_category,
                 dep_indices: s.dep_indices,
+                upload_ms: s.upload_ms,
+                queue_ms: s.queue_ms,
+                compile_ms: s.compile_ms,
+                download_ms: s.download_ms,
+                download_bytes: s.download_bytes,
             })
             .collect();
 
@@ -1197,6 +1221,11 @@ mod tests {
                 shadow_proc_macro_count: 0,
                 offload_category: String::new(),
                 dep_indices: Vec::new(),
+                upload_ms: 0,
+                queue_ms: 0,
+                compile_ms: 0,
+                download_ms: 0,
+                download_bytes: 0,
             }],
             offload_category_counts: std::collections::HashMap::new(),
             fallback_reason_counts: std::collections::HashMap::new(),
@@ -1272,6 +1301,11 @@ mod tests {
                 shadow_proc_macro_count: 0,
                 offload_category: String::new(),
                 dep_indices: Vec::new(),
+                upload_ms: 0,
+                queue_ms: 0,
+                compile_ms: 0,
+                download_ms: 0,
+                download_bytes: 0,
             },
             CrateSpanProto {
                 crate_name: "Special_Crate%Name".to_string(),
@@ -1288,6 +1322,11 @@ mod tests {
                 shadow_proc_macro_count: 0,
                 offload_category: String::new(),
                 dep_indices: Vec::new(),
+                upload_ms: 0,
+                queue_ms: 0,
+                compile_ms: 0,
+                download_ms: 0,
+                download_bytes: 0,
             },
         ];
         let id2 = store.record_build("acme", req2).unwrap();
@@ -1439,6 +1478,11 @@ mod tests {
                 shadow_proc_macro_count: 0,
                 offload_category: String::new(),
                 dep_indices: Vec::new(),
+                upload_ms: 0,
+                queue_ms: 0,
+                compile_ms: 0,
+                download_ms: 0,
+                download_bytes: 0,
             });
         }
         // 5 slow library crates beyond index 512.
@@ -1458,6 +1502,11 @@ mod tests {
                 shadow_proc_macro_count: 0,
                 offload_category: String::new(),
                 dep_indices: Vec::new(),
+                upload_ms: 0,
+                queue_ms: 0,
+                compile_ms: 0,
+                download_ms: 0,
+                download_bytes: 0,
             });
         }
         // 2 late compile errors, plus final bin and test targets with tiny durations.
@@ -1476,6 +1525,11 @@ mod tests {
             shadow_proc_macro_count: 0,
             offload_category: String::new(),
             dep_indices: Vec::new(),
+            upload_ms: 0,
+            queue_ms: 0,
+            compile_ms: 0,
+            download_ms: 0,
+            download_bytes: 0,
         });
         req.spans.push(CrateSpanProto {
             crate_name: "late_err_bin".to_string(),
@@ -1492,6 +1546,11 @@ mod tests {
             shadow_proc_macro_count: 0,
             offload_category: String::new(),
             dep_indices: Vec::new(),
+            upload_ms: 0,
+            queue_ms: 0,
+            compile_ms: 0,
+            download_ms: 0,
+            download_bytes: 0,
         });
         req.spans.push(CrateSpanProto {
             crate_name: "final_app_bin".to_string(),
@@ -1508,6 +1567,11 @@ mod tests {
             shadow_proc_macro_count: 0,
             offload_category: String::new(),
             dep_indices: Vec::new(),
+            upload_ms: 0,
+            queue_ms: 0,
+            compile_ms: 0,
+            download_ms: 0,
+            download_bytes: 0,
         });
         req.spans.push(CrateSpanProto {
             crate_name: "final_int_test".to_string(),
@@ -1524,6 +1588,11 @@ mod tests {
             shadow_proc_macro_count: 0,
             offload_category: String::new(),
             dep_indices: Vec::new(),
+            upload_ms: 0,
+            queue_ms: 0,
+            compile_ms: 0,
+            download_ms: 0,
+            download_bytes: 0,
         });
 
         let build_id = store.record_build("acme", req).unwrap();
@@ -1583,6 +1652,11 @@ mod tests {
                     "rust_rlib_remote".to_string()
                 },
                 dep_indices: Vec::new(),
+                upload_ms: 0,
+                queue_ms: 0,
+                compile_ms: 0,
+                download_ms: 0,
+                download_bytes: 0,
             });
         }
         synth_req.spans.push(CrateSpanProto {
@@ -1600,6 +1674,11 @@ mod tests {
             shadow_proc_macro_count: 3,
             offload_category: "darwin_dsym_fallback".to_string(),
             dep_indices: Vec::new(),
+            upload_ms: 0,
+            queue_ms: 0,
+            compile_ms: 0,
+            download_ms: 0,
+            download_bytes: 0,
         });
 
         let synth_id = store.record_build("acme", synth_req).unwrap();
@@ -1652,6 +1731,11 @@ mod tests {
             shadow_proc_macro_count: 0,
             offload_category: "c_object_remote".to_string(),
             dep_indices: Vec::new(),
+            upload_ms: 0,
+            queue_ms: 0,
+            compile_ms: 0,
+            download_ms: 0,
+            download_bytes: 0,
         }];
         let c_id = store.record_build("acme", c_req).unwrap();
         let (_, c_spans) = store.get_build("acme", &c_id).unwrap().unwrap();
@@ -2088,6 +2172,11 @@ mod tests {
                 shadow_proc_macro_count: 0,
                 offload_category: "pure_rust".to_string(),
                 dep_indices: Vec::new(),
+                upload_ms: 0,
+                queue_ms: 0,
+                compile_ms: 0,
+                download_ms: 0,
+                download_bytes: 0,
             });
         }
         // CrateKindClippy span.
@@ -2106,6 +2195,11 @@ mod tests {
             shadow_proc_macro_count: 0,
             offload_category: "remote_clippy".to_string(),
             dep_indices: Vec::new(),
+            upload_ms: 0,
+            queue_ms: 0,
+            compile_ms: 0,
+            download_ms: 0,
+            download_bytes: 0,
         });
         // CrateKindRustdocTest span with tiny duration (1ms) after >512 CrateKindLib spans;
         // must still be retained ahead of CrateKindLib spans.
@@ -2124,6 +2218,11 @@ mod tests {
             shadow_proc_macro_count: 1,
             offload_category: "remote_rustdoc_test".to_string(),
             dep_indices: Vec::new(),
+            upload_ms: 0,
+            queue_ms: 0,
+            compile_ms: 0,
+            download_ms: 0,
+            download_bytes: 0,
         });
 
         let build_id = store.record_build("acme", req).unwrap();
@@ -2189,6 +2288,11 @@ mod tests {
                 shadow_proc_macro_count: 0,
                 offload_category: String::new(),
                 dep_indices: Vec::new(),
+                upload_ms: 0,
+                queue_ms: 0,
+                compile_ms: 0,
+                download_ms: 0,
+                download_bytes: 0,
             });
         }
         // Index 515: slow lib starting at t=100, which will be retained and sorted
@@ -2208,6 +2312,11 @@ mod tests {
             shadow_proc_macro_count: 0,
             offload_category: String::new(),
             dep_indices: vec![5, 0, 515, 9999, 5],
+            upload_ms: 0,
+            queue_ms: 0,
+            compile_ms: 0,
+            download_ms: 0,
+            download_bytes: 0,
         });
         // Index 516: final bin starting at t=200, depending on dropped (0), kept+reordered (515),
         // duplicate (515), self-edge (516), and out-of-bounds (9999).
@@ -2226,6 +2335,11 @@ mod tests {
             shadow_proc_macro_count: 0,
             offload_category: String::new(),
             dep_indices: vec![0, 515, 515, 516, 9999],
+            upload_ms: 0,
+            queue_ms: 0,
+            compile_ms: 0,
+            download_ms: 0,
+            download_bytes: 0,
         });
 
         let build_id = store.record_build("acme", req).unwrap();
@@ -2586,5 +2700,141 @@ mod tests {
             .unwrap();
         let (new_sum, _) = reopened.get_build("acme", &new_id).unwrap().unwrap();
         assert_eq!(new_sum.thin_target_bytes_skipped, 2048);
+    }
+
+    #[test]
+    fn phase_timings_round_trip_and_clamp() {
+        let store = BuildStore::in_memory();
+        let mut req = sample_req("org/phases", 1_700_000_070_000);
+        req.spans = vec![
+            CrateSpanProto {
+                crate_name: "normal_miss".to_string(),
+                kind: CrateKindProto::CrateKindBin as i32,
+                outcome: CrateOutcomeProto::CrateOutcomeRemoteMiss as i32,
+                start_ms: 0,
+                duration_ms: 13_780,
+                estimated_local_ms: 45_000,
+                fallback_reason: String::new(),
+                stderr_snippet: String::new(),
+                fix_hint: String::new(),
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                link_mode: String::new(),
+                shadow_proc_macro_count: 0,
+                offload_category: "pure_rust".to_string(),
+                dep_indices: Vec::new(),
+                upload_ms: 420,
+                queue_ms: 310,
+                compile_ms: 10_900,
+                download_ms: 2_150,
+                download_bytes: 68_157_440,
+            },
+            CrateSpanProto {
+                crate_name: "clamped_and_zero".to_string(),
+                kind: CrateKindProto::CrateKindLib as i32,
+                outcome: CrateOutcomeProto::CrateOutcomeRemoteHit as i32,
+                start_ms: 100,
+                duration_ms: 500,
+                estimated_local_ms: 2_000,
+                fallback_reason: String::new(),
+                stderr_snippet: String::new(),
+                fix_hint: String::new(),
+                target_triple: String::new(),
+                link_mode: String::new(),
+                shadow_proc_macro_count: 0,
+                offload_category: String::new(),
+                dep_indices: Vec::new(),
+                upload_ms: 0,
+                queue_ms: u64::MAX,
+                compile_ms: 0,
+                download_ms: MAX_BUILD_WALL_MS + 999,
+                download_bytes: u64::MAX,
+            },
+        ];
+
+        let build_id = store.record_build("acme", req).unwrap();
+        let (_, spans) = store.get_build("acme", &build_id).unwrap().unwrap();
+        assert_eq!(spans.len(), 2);
+
+        assert_eq!(spans[0].upload_ms, 420);
+        assert_eq!(spans[0].queue_ms, 310);
+        assert_eq!(spans[0].compile_ms, 10_900);
+        assert_eq!(spans[0].download_ms, 2_150);
+        assert_eq!(spans[0].download_bytes, 68_157_440);
+
+        assert_eq!(spans[1].upload_ms, 0);
+        assert_eq!(spans[1].queue_ms, MAX_BUILD_WALL_MS);
+        assert_eq!(spans[1].compile_ms, 0);
+        assert_eq!(spans[1].download_ms, MAX_BUILD_WALL_MS);
+        assert_eq!(spans[1].download_bytes, MAX_THIN_TARGET_BYTES_SKIPPED);
+
+        // Zero fields must be omitted from serialized spans_json.
+        let spans_json: String = {
+            let conn = store.db.lock().unwrap();
+            conn.query_row(
+                "SELECT spans_json FROM builds WHERE tenant_id = 'acme' AND build_id = ?1",
+                params![build_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        let raw: Vec<serde_json::Value> = serde_json::from_str(&spans_json).unwrap();
+        let zero_obj = raw[1].as_object().unwrap();
+        assert!(!zero_obj.contains_key("upload_ms"));
+        assert!(!zero_obj.contains_key("compile_ms"));
+        assert!(zero_obj.contains_key("queue_ms"));
+        assert!(zero_obj.contains_key("download_ms"));
+        assert!(zero_obj.contains_key("download_bytes"));
+    }
+
+    #[test]
+    fn legacy_spans_json_without_phase_fields_deserializes_to_zero() {
+        let legacy_json = r#"[{
+            "crate_name": "legacy_crate",
+            "kind": 1,
+            "outcome": 1,
+            "start_ms": 0,
+            "duration_ms": 150,
+            "estimated_local_ms": 900,
+            "fallback_reason": "",
+            "stderr_snippet": "",
+            "fix_hint": ""
+        }]"#;
+        let parsed: Vec<StoredCrateSpan> = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].upload_ms, 0);
+        assert_eq!(parsed[0].queue_ms, 0);
+        assert_eq!(parsed[0].compile_ms, 0);
+        assert_eq!(parsed[0].download_ms, 0);
+        assert_eq!(parsed[0].download_bytes, 0);
+
+        let store = BuildStore::in_memory();
+        {
+            let conn = store.db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO builds (
+                    tenant_id, build_id, repo, branch, commit_sha, command,
+                    source, status, started_at_unix_ms, wall_ms, estimated_local_ms,
+                    cache_hits, total_crates, thin_target_bytes_skipped, peak_cores,
+                    crate_names_index, spans_json, created_at_unix_secs
+                ) VALUES (
+                    'acme', 'bld_legacy_phases', 'org/app', 'main', 'abc123', 'cargo build',
+                    1, 1, 1700000000000, 150, 900,
+                    1, 1, 0, 4,
+                    'legacy_crate', ?1, 1700000000
+                )",
+                params![legacy_json],
+            )
+            .unwrap();
+        }
+        let (_, spans) = store
+            .get_build("acme", "bld_legacy_phases")
+            .unwrap()
+            .unwrap();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].upload_ms, 0);
+        assert_eq!(spans[0].queue_ms, 0);
+        assert_eq!(spans[0].compile_ms, 0);
+        assert_eq!(spans[0].download_ms, 0);
+        assert_eq!(spans[0].download_bytes, 0);
     }
 }

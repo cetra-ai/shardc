@@ -616,6 +616,19 @@ pub(crate) fn build_crate_span_wire(
         "pure_rust"
     };
 
+    let is_local_fallback = outcome_enum == CrateOutcomeProto::CrateOutcomeLocalFallback;
+    let (upload_ms, queue_ms, compile_ms, download_ms, download_bytes) = if is_local_fallback {
+        (0, 0, 0, 0, 0)
+    } else {
+        (
+            trace.upload_ms(),
+            trace.queue_wait_ms(),
+            trace.remote_exec_ms(),
+            trace.download_ms(),
+            trace.bytes_downloaded(),
+        )
+    };
+
     CrateSpanWire {
         crate_name: meta.crate_name.unwrap_or_else(|| "unknown".to_string()),
         kind,
@@ -634,6 +647,11 @@ pub(crate) fn build_crate_span_wire(
         offload_category: offload_category.to_string(),
         output_artifact_key: trace.output_artifact_key().unwrap_or_default().to_string(),
         extern_artifact_keys: trace.extern_artifact_keys().to_vec(),
+        upload_ms,
+        queue_ms,
+        compile_ms,
+        download_ms,
+        download_bytes,
     }
 }
 
@@ -848,5 +866,75 @@ esac
             CrateOutcomeProto::CrateOutcomeCompileError as i32
         );
         assert_eq!(err_span.offload_category, "");
+    }
+
+    #[test]
+    fn build_crate_span_wire_populates_phases_for_remote_and_zeroes_local_fallback() {
+        use crate::client::trace::RemoteTraceStats;
+
+        let cwd = Path::new("/ws");
+        let env = HashMap::new();
+        let ok_out = WrapOutput {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        };
+        let args = vec!["--crate-name".to_string(), "phase_crate".to_string()];
+
+        // 1. Remote miss populates all 5 phase fields from merged RemoteTraceStats.
+        let mut miss = TraceSession::start(None, &args);
+        miss.merge_remote_stats(&RemoteTraceStats {
+            upload_ms: 120,
+            queue_wait_ms: 45,
+            remote_exec_ms: 3_400,
+            download_ms: 890,
+            bytes_downloaded: 12_345_678,
+            ..Default::default()
+        });
+        miss.set_outcome("remote_miss", None);
+        let miss_span = build_crate_span_wire(&miss, &ok_out, cwd, &env);
+        assert_eq!(miss_span.upload_ms, 120);
+        assert_eq!(miss_span.queue_ms, 45);
+        assert_eq!(miss_span.compile_ms, 3_400);
+        assert_eq!(miss_span.download_ms, 890);
+        assert_eq!(miss_span.download_bytes, 12_345_678);
+
+        // 2. Remote hit populates download_ms and download_bytes.
+        let mut hit = TraceSession::start(None, &args);
+        hit.merge_remote_stats(&RemoteTraceStats {
+            download_ms: 210,
+            bytes_downloaded: 4_194_304,
+            from_action_cache: true,
+            ..Default::default()
+        });
+        hit.set_outcome("remote_hit", None);
+        let hit_span = build_crate_span_wire(&hit, &ok_out, cwd, &env);
+        assert_eq!(hit_span.upload_ms, 0);
+        assert_eq!(hit_span.queue_ms, 0);
+        assert_eq!(hit_span.compile_ms, 0);
+        assert_eq!(hit_span.download_ms, 210);
+        assert_eq!(hit_span.download_bytes, 4_194_304);
+
+        // 3. Local fallback zeroes all 5 fields even if partial remote stats were merged prior to fallback.
+        let mut fb = TraceSession::start(None, &args);
+        fb.merge_remote_stats(&RemoteTraceStats {
+            upload_ms: 80,
+            queue_wait_ms: 15,
+            remote_exec_ms: 500,
+            download_ms: 30,
+            bytes_downloaded: 1_024,
+            ..Default::default()
+        });
+        fb.set_fallback("worker_rpc_timeout");
+        let fb_span = build_crate_span_wire(&fb, &ok_out, cwd, &env);
+        assert_eq!(
+            fb_span.outcome,
+            CrateOutcomeProto::CrateOutcomeLocalFallback as i32
+        );
+        assert_eq!(fb_span.upload_ms, 0);
+        assert_eq!(fb_span.queue_ms, 0);
+        assert_eq!(fb_span.compile_ms, 0);
+        assert_eq!(fb_span.download_ms, 0);
+        assert_eq!(fb_span.download_bytes, 0);
     }
 }
