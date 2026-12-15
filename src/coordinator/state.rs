@@ -162,7 +162,7 @@ struct LiveUploadInner {
     ring_start_offset: u64,
     written_bytes: u64,
     terminal: Option<LiveUploadTerminal>,
-    authorized_namespaces: HashSet<String>,
+    authorized_namespaces: HashMap<String, bool>,
     committing: bool,
 }
 
@@ -211,11 +211,16 @@ impl LiveUploadEntry {
     }
 
     /// Marks this entry as committing (blocking further namespace authorizations) and
-    /// returns the snapshot of namespaces authorized to observe its committed blob.
-    pub fn begin_commit_namespaces(&self) -> Vec<String> {
+    /// returns the snapshot of `(namespace, is_linked_binary)` pairs authorized to observe
+    /// its committed blob.
+    pub fn begin_commit_namespaces(&self) -> Vec<(String, bool)> {
         let mut guard = self.inner.lock().expect("live_upload inner lock");
         guard.committing = true;
-        guard.authorized_namespaces.iter().cloned().collect()
+        guard
+            .authorized_namespaces
+            .iter()
+            .map(|(ns, is_bin)| (ns.clone(), *is_bin))
+            .collect()
     }
 
     pub fn push_chunk(&self, mut chunk: BlobChunk, new_written_bytes: u64) {
@@ -374,7 +379,10 @@ impl LiveUploadRegistry {
         chunk0.session_id.clear();
         let chunk0_zstd_len = chunk0.zstd_data.len();
         let chunk0_raw_len = chunk0.raw_len as u64;
-        let authorized_namespaces = initial_namespace.into_iter().collect();
+        let authorized_namespaces = initial_namespace
+            .into_iter()
+            .map(|ns| (ns, false))
+            .collect();
         let entry = Arc::new(LiveUploadEntry {
             upload_id,
             digest: digest.clone(),
@@ -418,6 +426,7 @@ impl LiveUploadRegistry {
 
     /// Verifies that an active, non-committing live upload owned by one of `worker_token_ids`
     /// matches `(digest, expected_size)` and authorizes `namespace` on that entry alone.
+    /// Duplicate authorizations combine `is_linked_binary` via `&=` to preserve `MIN` semantics.
     pub fn verify_and_authorize_for_worker(
         &self,
         digest: &str,
@@ -425,6 +434,7 @@ impl LiveUploadRegistry {
         worker_token_ids: &[&str],
         namespace: &str,
         multi_tenant: bool,
+        is_linked_binary: bool,
     ) -> bool {
         let active = self.active.lock().expect("live_uploads lock");
         let Some(entries) = active.get(digest) else {
@@ -444,7 +454,11 @@ impl LiveUploadRegistry {
             }
             let mut inner = entry.inner.lock().expect("live_upload inner lock");
             if !inner.committing && inner.terminal.is_none() {
-                inner.authorized_namespaces.insert(namespace.to_string());
+                inner
+                    .authorized_namespaces
+                    .entry(namespace.to_string())
+                    .and_modify(|existing| *existing &= is_linked_binary)
+                    .or_insert(is_linked_binary);
                 return true;
             }
         }
@@ -460,7 +474,7 @@ impl LiveUploadRegistry {
         let entries = active.get(digest)?;
         for entry in entries.iter().rev() {
             let inner = entry.inner.lock().expect("live_upload inner lock");
-            if inner.terminal.is_none() && inner.authorized_namespaces.contains(namespace) {
+            if inner.terminal.is_none() && inner.authorized_namespaces.contains_key(namespace) {
                 return Some(Arc::clone(entry));
             }
         }
@@ -6228,9 +6242,94 @@ impl CoordinatorState {
                 .remove(&digest);
         }
     }
+    /// Immediately reclaims unreferenced binary-only output blobs from evicted linked-binary
+    /// ActionCache entries in `namespace`, removing them from `cas_visibility`, local `CasStore`,
+    /// `hot_cache`, and eagerly claiming `S3InflightGuard` slots + removing local S3 index entries.
+    pub(crate) fn reclaim_evicted_binary_blobs(
+        &self,
+        namespace: &str,
+        evicted_results: &[ActionResult],
+        retained_digests: &HashSet<String>,
+    ) -> (u64, Vec<S3InflightGuard>) {
+        let Some(ref vis) = self.cas_visibility else {
+            return (0, Vec::new());
+        };
+        let mut reclaimed_bytes = 0u64;
+        let mut s3_guards = Vec::new();
+        let mut seen = HashSet::new();
+
+        for res in evicted_results {
+            for out in &res.outputs {
+                let digest = out.digest.as_str();
+                if digest.is_empty() || !seen.insert(digest) {
+                    continue;
+                }
+                if retained_digests.contains(digest) {
+                    continue;
+                }
+                if self.cas.is_pinned(digest) || self.is_session_s3_pinned(digest) {
+                    continue;
+                }
+                match vis.remove_namespace_digest_if_linked_binary(namespace, digest) {
+                    Ok(Some((size_bytes, is_now_unreferenced))) => {
+                        reclaimed_bytes = reclaimed_bytes.saturating_add(size_bytes);
+                        if is_now_unreferenced {
+                            if self
+                                .cas
+                                .delete_if_unpinned_if(digest, || !vis.is_referenced(digest))
+                            {
+                                self.hot_cache.remove(digest);
+                            }
+                            if let Some(ref s3) = self.s3_cas
+                                && s3.contains(digest)
+                                && !self.is_session_s3_pinned(digest)
+                                && !self.cas.is_pinned(digest)
+                                && !vis.is_referenced(digest)
+                            {
+                                let claimed = self
+                                    .s3_spill_inflight
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .insert(digest.to_string());
+                                if claimed {
+                                    let guard = S3InflightGuard {
+                                        digest: digest.to_string(),
+                                        inflight: Arc::clone(&self.s3_spill_inflight),
+                                    };
+                                    match s3.remove_digest(digest) {
+                                        Ok(()) => s3_guards.push(guard),
+                                        Err(err) => {
+                                            drop(guard);
+                                            tracing::warn!(
+                                                namespace,
+                                                %digest,
+                                                error = %err,
+                                                "failed to remove S3 CAS index entry during evicted binary blob reclamation"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            namespace,
+                            %digest,
+                            error = %err,
+                            "failed to remove evicted binary blob from cas_visibility"
+                        );
+                    }
+                }
+            }
+        }
+
+        (reclaimed_bytes, s3_guards)
+    }
 }
 
-fn extract_crate_name_from_execute_request(req: &ExecuteRequest) -> String {
+pub(crate) fn extract_crate_name_from_execute_request(req: &ExecuteRequest) -> String {
     let mut args = req.normalized_args.iter();
     while let Some(arg) = args.next() {
         if arg == "--" {
@@ -9975,14 +10074,16 @@ mod tests {
             99,
             &["tok_w2"],
             "tenant-b",
-            true
+            true,
+            false
         ));
         assert!(!state.live_uploads.verify_and_authorize_for_worker(
             &live_digest,
             8,
             &["tok_w3"],
             "tenant-b",
-            true
+            true,
+            false
         ));
 
         // Authorize W2 for tenant-b; W1 cannot be read by tenant-b or tenant-a.
@@ -9991,7 +10092,17 @@ mod tests {
             8,
             &["tok_w2"],
             "tenant-b",
+            true,
             true
+        ));
+        // Duplicate authorization with is_linked_binary=false downgrades to false (MIN semantics).
+        assert!(state.live_uploads.verify_and_authorize_for_worker(
+            &live_digest,
+            8,
+            &["tok_w2"],
+            "tenant-b",
+            true,
+            false
         ));
         assert_eq!(
             state
@@ -10016,13 +10127,14 @@ mod tests {
 
         // begin_commit_namespaces blocks further authorizations on W2.
         let ns_list = e_w2.begin_commit_namespaces();
-        assert_eq!(ns_list, vec!["tenant-b".to_string()]);
+        assert_eq!(ns_list, vec![("tenant-b".to_string(), false)]);
         assert!(!state.live_uploads.verify_and_authorize_for_worker(
             &live_digest,
             8,
             &["tok_w2"],
             "tenant-c",
-            true
+            true,
+            false
         ));
         e_w2.mark_committed(&state.live_uploads);
         assert!(state.live_uploads.get_for_namespace(&live_digest, "tenant-b").is_none());
@@ -16605,5 +16717,195 @@ mod tests {
             }),
             "expected AdminEvent for purge_tenant_cache, got {events:?}"
         );
+    }
+
+    #[test]
+    fn reclaim_evicted_binary_blobs_frees_unreferenced_and_preserves_retained_and_non_binary() {
+        // 1. Single-tenant mode (cas_visibility: None) returns (0, []) cleanly.
+        let single_dir = TempDir::new().unwrap();
+        let single_cfg = Config {
+            data_dir: Some(single_dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: false,
+                cas_max_bytes: 64 * 1024 * 1024,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let single_state = CoordinatorState::open(&single_cfg).unwrap();
+        assert!(single_state.cas_visibility.is_none());
+        let dummy_res = ActionResult {
+            outputs: vec![OutputFile {
+                rel_path: "app".to_string(),
+                digest: "deadbeef".to_string(),
+                size_bytes: 128,
+                is_executable: true,
+            }],
+            ..Default::default()
+        };
+        let (reclaimed_single, guards_single) = single_state.reclaim_evicted_binary_blobs(
+            LEGACY_NAMESPACE,
+            std::slice::from_ref(&dummy_res),
+            &HashSet::new(),
+        );
+        assert_eq!(reclaimed_single, 0);
+        assert!(guards_single.is_empty());
+
+        // 2. Multi-tenant mode: test reclamation & binary-first quota eviction.
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                cas_max_bytes: 64 * 1024 * 1024,
+                session_lease_ttl_secs: 60,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+        let vis = state.cas_visibility.as_ref().unwrap();
+        let ns = "ten-reclaim";
+
+        // (a) Unreferenced binary-only blob -> removed from vis, CasStore, hot_cache; stats reduced.
+        let bin_only_bytes = b"binary-only-evicted-blob-payload".to_vec();
+        let bin_only_digest = state
+            .cas
+            .put_bytes(None, false, &bin_only_bytes, Duration::from_secs(60))
+            .unwrap();
+        vis.record_blob_with_kind(ns, &bin_only_digest, bin_only_bytes.len() as u64, true)
+            .unwrap();
+        state.hot_cache.insert(
+            bin_only_digest.clone(),
+            Arc::new(vec![BlobChunk {
+                digest: bin_only_digest.clone(),
+                total_size: bin_only_bytes.len() as u64,
+                offset: 0,
+                zstd_data: vec![1, 2, 3],
+                raw_len: bin_only_bytes.len() as u32,
+                session_id: String::new(),
+            }]),
+        );
+
+        // (b) Retained blob (still referenced by a kept binary) -> preserved.
+        let retained_bytes = b"retained-binary-blob-payload".to_vec();
+        let retained_digest = state
+            .cas
+            .put_bytes(None, false, &retained_bytes, Duration::from_secs(60))
+            .unwrap();
+        vis.record_blob_with_kind(ns, &retained_digest, retained_bytes.len() as u64, true)
+            .unwrap();
+
+        // (c) Pinned binary-only blob -> preserved.
+        let pinned_bytes = b"pinned-binary-blob-payload".to_vec();
+        let (pinned_digest, _pin_guard) = state
+            .cas
+            .put_bytes_and_pin(None, false, &pinned_bytes, Duration::from_secs(60))
+            .unwrap();
+        vis.record_blob_with_kind(ns, &pinned_digest, pinned_bytes.len() as u64, true)
+            .unwrap();
+
+        // (d) Non-binary blob (is_linked_binary == 0) -> preserved.
+        let non_bin_bytes = b"shared-rlib-or-dep-blob-payload".to_vec();
+        let non_bin_digest = state
+            .cas
+            .put_bytes(None, false, &non_bin_bytes, Duration::from_secs(60))
+            .unwrap();
+        vis.record_blob_with_kind(ns, &non_bin_digest, non_bin_bytes.len() as u64, false)
+            .unwrap();
+
+        let stats_before = vis.namespace_stats(ns);
+        let expected_total_before = (bin_only_bytes.len()
+            + retained_bytes.len()
+            + pinned_bytes.len()
+            + non_bin_bytes.len()) as u64;
+        assert_eq!(stats_before, (4, expected_total_before));
+
+        let evicted = vec![ActionResult {
+            outputs: vec![
+                OutputFile {
+                    rel_path: "bin".to_string(),
+                    digest: bin_only_digest.clone(),
+                    size_bytes: bin_only_bytes.len() as u64,
+                    is_executable: true,
+                },
+                OutputFile {
+                    rel_path: "bin.d".to_string(),
+                    digest: retained_digest.clone(),
+                    size_bytes: retained_bytes.len() as u64,
+                    is_executable: false,
+                },
+                OutputFile {
+                    rel_path: "pinned".to_string(),
+                    digest: pinned_digest.clone(),
+                    size_bytes: pinned_bytes.len() as u64,
+                    is_executable: true,
+                },
+                OutputFile {
+                    rel_path: "dep.rlib".to_string(),
+                    digest: non_bin_digest.clone(),
+                    size_bytes: non_bin_bytes.len() as u64,
+                    is_executable: false,
+                },
+            ],
+            ..Default::default()
+        }];
+        let mut retained_set = HashSet::new();
+        retained_set.insert(retained_digest.clone());
+
+        let (reclaimed, guards) =
+            state.reclaim_evicted_binary_blobs(ns, &evicted, &retained_set);
+        assert_eq!(reclaimed, bin_only_bytes.len() as u64);
+        assert!(guards.is_empty());
+
+        // Only bin_only_digest was removed.
+        assert!(!vis.is_visible(ns, &bin_only_digest));
+        assert!(!state.cas.touch_if_present(&CasBlobKey::new(&bin_only_digest, false)));
+        assert!(state.hot_cache.get(&bin_only_digest).is_none());
+
+        assert!(vis.is_visible(ns, &retained_digest));
+        assert!(state.cas.touch_if_present(&CasBlobKey::new(&retained_digest, false)));
+        assert!(vis.is_visible(ns, &pinned_digest));
+        assert!(state.cas.touch_if_present(&CasBlobKey::new(&pinned_digest, false)));
+        assert!(vis.is_visible(ns, &non_bin_digest));
+        assert!(state.cas.touch_if_present(&CasBlobKey::new(&non_bin_digest, false)));
+
+        let stats_after = vis.namespace_stats(ns);
+        assert_eq!(
+            stats_after,
+            (3, expected_total_before - bin_only_bytes.len() as u64)
+        );
+
+        // 3. End-to-end binary-first quota eviction via enforce_tenant_private_cas_quota.
+        drop(_pin_guard);
+        let q_ns = "ten-quota-order";
+        let old_rlib_bytes = b"older-rlib-blob-data-0123456789".to_vec();
+        let old_rlib_digest = state
+            .cas
+            .put_bytes(None, false, &old_rlib_bytes, Duration::from_secs(60))
+            .unwrap();
+        vis.record_blob_with_kind(q_ns, &old_rlib_digest, old_rlib_bytes.len() as u64, false)
+            .unwrap();
+
+        let new_bin_bytes = b"newer-linked-binary-blob-data-0123456789".to_vec();
+        let new_bin_digest = state
+            .cas
+            .put_bytes(None, false, &new_bin_bytes, Duration::from_secs(60))
+            .unwrap();
+        vis.record_blob_with_kind(q_ns, &new_bin_digest, new_bin_bytes.len() as u64, true)
+            .unwrap();
+
+        // Cap at old_rlib_bytes.len(): enforcing quota must evict the newer linked binary first,
+        // leaving the older rlib intact.
+        let evicted_count = state.enforce_tenant_private_cas_quota(
+            q_ns,
+            old_rlib_bytes.len() as u64,
+            &[],
+        );
+        assert_eq!(evicted_count, 1);
+        assert!(!vis.is_visible(q_ns, &new_bin_digest));
+        assert!(!state.cas.touch_if_present(&CasBlobKey::new(&new_bin_digest, false)));
+        assert!(vis.is_visible(q_ns, &old_rlib_digest));
+        assert!(state.cas.touch_if_present(&CasBlobKey::new(&old_rlib_digest, false)));
     }
 }

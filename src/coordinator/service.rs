@@ -43,7 +43,8 @@ use crate::coordinator::state::{
     AdminWorkerSnapshot, AssignCJobOutcome, AssignDecision, AssignedCJob, AssignedJob, AssignedShard,
     CAS_PIN_GRACE, ClientShardsAssignment, CoordinatorState, DispatchAccess, JobEvent,
     LiveReadStep, LiveUploadEntry, LiveUploadRegistry, LiveUploadTerminal, QueueWaiterGuard,
-    SessionLeaseError, ShardedAssignment, WorkerDigestLease,
+    S3InflightGuard, SessionLeaseError, ShardedAssignment, WorkerDigestLease,
+    extract_crate_name_from_execute_request,
 };
 use crate::coordinator::usage::UsageCounters;
 use crate::proto::admin_service_server::{AdminService, AdminServiceServer};
@@ -397,10 +398,19 @@ fn record_visibility_blobs_batch_anyhow(
     namespace: &str,
     blobs: &[(String, u64)],
 ) -> anyhow::Result<()> {
+    record_visibility_blobs_batch_with_kind_anyhow(state, namespace, blobs, false)
+}
+
+fn record_visibility_blobs_batch_with_kind_anyhow(
+    state: &CoordinatorState,
+    namespace: &str,
+    blobs: &[(String, u64)],
+    is_linked_binary: bool,
+) -> anyhow::Result<()> {
     if let Some(vis) = &state.cas_visibility
         && !blobs.is_empty()
     {
-        vis.record_blobs_batch(namespace, blobs)?;
+        vis.record_blobs_batch_with_kind(namespace, blobs, is_linked_binary)?;
     }
     Ok(())
 }
@@ -411,6 +421,7 @@ fn record_ingested_inline_pairs(
     worker_token_id: Option<&str>,
     pairs: &[(String, u64)],
     is_client_upload: bool,
+    is_linked_binary: bool,
 ) -> anyhow::Result<()> {
     if pairs.is_empty() {
         return Ok(());
@@ -420,7 +431,12 @@ fn record_ingested_inline_pairs(
             state.record_worker_uploaded_digest(tid, digest);
         }
     }
-    record_visibility_blobs_batch_anyhow(state, caller_namespace, pairs)?;
+    record_visibility_blobs_batch_with_kind_anyhow(
+        state,
+        caller_namespace,
+        pairs,
+        is_linked_binary,
+    )?;
     for (d, sz) in pairs {
         state.enqueue_s3_spill(d.clone(), *sz);
     }
@@ -439,6 +455,7 @@ fn record_ingested_inline_blobs(
     worker_token_id: Option<&str>,
     verified_bytes: &HashMap<String, Vec<u8>>,
     is_client_upload: bool,
+    is_linked_binary: bool,
 ) -> anyhow::Result<()> {
     if verified_bytes.is_empty() {
         return Ok(());
@@ -453,6 +470,7 @@ fn record_ingested_inline_blobs(
         worker_token_id,
         &pairs,
         is_client_upload,
+        is_linked_binary,
     )
 }
 
@@ -500,6 +518,7 @@ fn verify_and_pin_outputs_or_live(
     worker_token_ids: &[&str],
     outputs: &[OutputFile],
     allow_live: bool,
+    is_linked_binary: bool,
 ) -> Result<VerifiedOutputs, CasError> {
     let mut pins = Vec::with_capacity(outputs.len());
     let mut committed_outputs = Vec::with_capacity(outputs.len());
@@ -530,6 +549,7 @@ fn verify_and_pin_outputs_or_live(
             worker_token_ids,
             caller_namespace,
             state.is_multi_tenant(),
+            is_linked_binary,
         ) {
             continue;
         }
@@ -551,6 +571,118 @@ fn verify_and_pin_outputs_or_live(
         return Err(CasError::NotFound(output.digest.clone()));
     }
     Ok((pins, committed_outputs))
+}
+
+fn spawn_s3_delete_guards(state: &Arc<CoordinatorState>, s3_guards: Vec<S3InflightGuard>) {
+    if s3_guards.is_empty() {
+        return;
+    }
+    let Some(s3) = state.s3_cas.clone() else {
+        drop(s3_guards);
+        return;
+    };
+    let state_bg = Arc::clone(state);
+    tokio::spawn(async move {
+        let sem = Arc::new(tokio::sync::Semaphore::new(8));
+        let mut join_set = JoinSet::new();
+        let mut deleted = 0u64;
+        let mut skipped = 0u64;
+        let mut failed = 0u64;
+        for guard in s3_guards {
+            while let Some(res) = join_set.try_join_next() {
+                match res {
+                    Ok(Ok(true)) => deleted += 1,
+                    Ok(Ok(false)) => skipped += 1,
+                    Ok(Err(_)) | Err(_) => failed += 1,
+                }
+            }
+            let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
+                break;
+            };
+            let s3 = Arc::clone(&s3);
+            let state_bg = Arc::clone(&state_bg);
+            join_set.spawn(async move {
+                let _permit = permit;
+                let _guard = guard;
+                let digest = _guard.digest();
+                let still_unreferenced = state_bg
+                    .cas_visibility
+                    .as_ref()
+                    .is_some_and(|vis| !vis.is_referenced(digest));
+                let still_safe = still_unreferenced
+                    && !state_bg.is_session_s3_pinned(digest)
+                    && !state_bg.cas.is_pinned(digest)
+                    && !s3.contains(digest);
+                if !still_safe {
+                    return Ok::<bool, anyhow::Error>(false);
+                }
+                if let Err(err) = s3.delete_object(digest).await {
+                    tracing::warn!(
+                        %digest,
+                        error = %err,
+                        "failed to delete S3 CAS object during evicted binary blob reclamation"
+                    );
+                    return Err(err);
+                }
+                Ok(true)
+            });
+        }
+        while let Some(res) = join_set.join_next().await {
+            match res {
+                Ok(Ok(true)) => deleted += 1,
+                Ok(Ok(false)) => skipped += 1,
+                Ok(Err(_)) | Err(_) => failed += 1,
+            }
+        }
+        if deleted > 0 || failed > 0 {
+            tracing::debug!(
+                deleted,
+                skipped,
+                failed,
+                "completed background S3 CAS deletion for evicted binary blobs"
+            );
+        }
+    });
+}
+
+fn store_linked_binary_action_cache_entry(
+    state: &Arc<CoordinatorState>,
+    caller_namespace: &str,
+    action_key: &str,
+    req: &ExecuteRequest,
+    result: &ActionResult,
+) {
+    let crate_name = extract_crate_name_from_execute_request(req);
+    let binary_group = if !crate_name.is_empty() && !req.target_triple.is_empty() {
+        format!("{crate_name}@{}", req.target_triple)
+    } else {
+        String::new()
+    };
+    match state.action_cache.put_in_linked_binary(
+        caller_namespace,
+        action_key,
+        result,
+        &binary_group,
+        state.config.max_cached_binaries_per_target,
+    ) {
+        Ok(outcome) => {
+            if !outcome.evicted_results.is_empty() {
+                let (_reclaimed_bytes, s3_guards) = state.reclaim_evicted_binary_blobs(
+                    caller_namespace,
+                    &outcome.evicted_results,
+                    &outcome.retained_group_digests,
+                );
+                spawn_s3_delete_guards(state, s3_guards);
+            }
+        }
+        Err(e) => {
+            tracing::warn!(
+                %action_key,
+                error = %e,
+                "failed to store linked-binary action cache entry"
+            );
+        }
+    }
 }
 
 fn total_output_bytes(outputs: &[OutputFile]) -> u64 {
@@ -894,7 +1026,7 @@ async fn try_lookup_single_key_in(
             return Ok(None);
         }
     }
-    match verify_and_pin_outputs_or_live(state, hit_ns, &[], &result.outputs, false) {
+    match verify_and_pin_outputs_or_live(state, hit_ns, &[], &result.outputs, false, false) {
         Ok((_pins, _committed)) => {
             let cas = Arc::clone(&state.cas);
             let hot_cache = Arc::clone(&state.hot_cache);
@@ -1568,9 +1700,14 @@ impl CasService for CasServiceImpl {
                 ))) => {
                     let bound_namespaces = live_entry.begin_commit_namespaces();
                     if let Some(vis) = &state.cas_visibility {
-                        for ns in &bound_namespaces {
+                        for (ns, is_linked_binary) in &bound_namespaces {
                             if !ns.is_empty()
-                                && let Err(err) = vis.record_blob(ns, &digest, committed_bytes)
+                                && let Err(err) = vis.record_blob_with_kind(
+                                    ns,
+                                    &digest,
+                                    committed_bytes,
+                                    *is_linked_binary,
+                                )
                             {
                                 let status = Status::internal(format!(
                                     "failed to persist live upload visibility: {err}"
@@ -1586,7 +1723,7 @@ impl CasService for CasServiceImpl {
                     if is_legacy {
                         state.pin_digests_for_session(&session_id, [digest.as_str()]);
                     }
-                    for ns in &bound_namespaces {
+                    for (ns, _) in &bound_namespaces {
                         if !ns.is_empty() {
                             post_record_visibility_quota_check(
                                 &state,
@@ -4652,6 +4789,7 @@ async fn run_execute_shards_task(
                     None,
                     &ingested_meta,
                     true,
+                    false,
                 ) {
                     let _ = send_execute_shards_event(
                         &tx,
@@ -4958,6 +5096,7 @@ async fn run_execute_shards_task(
                                                 shard_owner_token,
                                                 &bytes,
                                                 false,
+                                                false,
                                             ) {
                                                 let reason = format!(
                                                     "shard {shard_idx} worker {remote_worker_id} inline output visibility failed: {err}"
@@ -5034,6 +5173,7 @@ async fn run_execute_shards_task(
                                     &caller_namespace,
                                     &shard_tids,
                                     &shard_files,
+                                    false,
                                     false,
                                 ) {
                                     Ok((pins, committed)) => {
@@ -5341,6 +5481,7 @@ async fn handle_w0_terminal_event(
                             w0_owner_token,
                             &bytes,
                             false,
+                            false,
                         ) {
                             let reason = format!(
                                 "assembler inline output CAS visibility failed: {err}"
@@ -5388,6 +5529,7 @@ async fn handle_w0_terminal_event(
                 caller_namespace,
                 &worker_tids,
                 &result.outputs,
+                false,
                 false,
             ) {
                 Ok(pair) => pair,
@@ -6020,6 +6162,7 @@ async fn run_bitcode_sharded_attempt(
                             return ShardedAttemptOutcome::Done;
                         }
 
+                        let is_linked_bin = request_is_linked_binary(req);
                         let (_inline_output_pins, verified_inline_map) = if !inline_outputs.is_empty() {
                             let cas = Arc::clone(&state.cas);
                             let expected_outputs = result.outputs.clone();
@@ -6039,6 +6182,7 @@ async fn run_bitcode_sharded_attempt(
                                         shard0_owner_token.as_deref(),
                                         &bytes,
                                         false,
+                                        is_linked_bin,
                                     ) {
                                         let reason = format!(
                                             "bitcode shard0 inline output CAS visibility failed: {err}"
@@ -6112,6 +6256,7 @@ async fn run_bitcode_sharded_attempt(
                             &worker_tids,
                             &result.outputs,
                             allow_live,
+                            is_linked_bin,
                         ) {
                             Ok(pair) => pair,
                             Err(err) => {
@@ -6124,10 +6269,11 @@ async fn run_bitcode_sharded_attempt(
                                 };
                             }
                         };
-                        if let Err(err) = record_visibility_blobs_batch_anyhow(
+                        if let Err(err) = record_visibility_blobs_batch_with_kind_anyhow(
                             state,
                             caller_namespace,
                             &committed_outputs,
+                            is_linked_bin,
                         ) {
                             tracing::warn!(worker_id = %shard0_worker_id, error = %err, "failed to persist bitcode shard0 CAS visibility");
                             return ShardedAttemptOutcome::FallbackUnsharded {
@@ -6150,13 +6296,20 @@ async fn run_bitcode_sharded_attempt(
                         result.orig_compile_ms = total_cpu_ms;
                         result.orig_worker_speed_score = exec_speed;
 
-                        if should_write_ac
-                            && let Some(bk) = bitcode_key
-                            && let Err(e) = state
-                                .action_cache
-                                .put_in(caller_namespace, bk, &result)
-                        {
-                            tracing::warn!(cache_key = %bk, error = %e, "failed to store bitcode sharded action cache entry");
+                        if should_write_ac && let Some(bk) = bitcode_key {
+                            if is_linked_bin {
+                                store_linked_binary_action_cache_entry(
+                                    state,
+                                    caller_namespace,
+                                    bk,
+                                    req,
+                                    &result,
+                                );
+                            } else if let Err(e) =
+                                state.action_cache.put_in(caller_namespace, bk, &result)
+                            {
+                                tracing::warn!(cache_key = %bk, error = %e, "failed to store bitcode sharded action cache entry");
+                            }
                         }
                         maybe_record_prewarm_miss(state, is_tenant, req, total_cpu_ms);
 
@@ -6496,6 +6649,7 @@ async fn run_sharded_attempt(
                                                 shard_owner_token,
                                                 &bytes,
                                                 false,
+                                                false,
                                             ) {
                                                 let reason = format!(
                                                     "shard {shard_idx} worker {remote_worker_id} inline output CAS visibility failed: {err}"
@@ -6554,6 +6708,7 @@ async fn run_sharded_attempt(
                                     caller_namespace,
                                     &shard_tids,
                                     &shard_files,
+                                    false,
                                     false,
                                 ) {
                                     Ok((pins, committed)) => {
@@ -6893,6 +7048,7 @@ async fn run_execute_task(
                     None,
                     &ingested_meta,
                     true,
+                    false,
                 ) {
                     let _ = send_execute_event(
                         &tx,
@@ -7651,6 +7807,7 @@ async fn run_execute_task(
                     duration_ms,
                 }) => {
                     if result.exit_code == 0 {
+                        let is_linked_bin = request_is_linked_binary(&req);
                         let (_inline_output_pins, verified_inline_map) = if !inline_outputs.is_empty() {
                             let cas = Arc::clone(&state.cas);
                             let expected_outputs = result.outputs.clone();
@@ -7670,6 +7827,7 @@ async fn run_execute_task(
                                         worker_owner_token.as_deref(),
                                         &bytes,
                                         false,
+                                        is_linked_bin,
                                     ) {
                                         tracing::warn!(%action_key, %worker_id, error = %err, "failed to persist inline output CAS visibility");
                                         state.usage.record_job(&caller_namespace, true, 0, 0);
@@ -7750,12 +7908,14 @@ async fn run_execute_task(
                             &worker_tids,
                             &result.outputs,
                             allow_live,
+                            is_linked_bin,
                         ) {
                             Ok((_output_pins, committed_outputs)) => {
-                                if let Err(err) = record_visibility_blobs_batch_anyhow(
+                                if let Err(err) = record_visibility_blobs_batch_with_kind_anyhow(
                                     &state,
                                     &caller_namespace,
                                     &committed_outputs,
+                                    is_linked_bin,
                                 ) {
                                     tracing::warn!(%action_key, %worker_id, error = %err, "failed to persist completed job CAS visibility");
                                     state.usage.record_job(&caller_namespace, true, 0, 0);
@@ -7768,26 +7928,6 @@ async fn run_execute_task(
                                     .await;
                                     return;
                                 }
-                                let committed_skip: Vec<String> = committed_outputs
-                                    .iter()
-                                    .map(|(d, _)| d.clone())
-                                    .collect();
-                                post_record_visibility_quota_check(
-                                    &state,
-                                    &caller_namespace,
-                                    committed_skip,
-                                )
-                                .await;
-                                let committed_set: HashSet<&str> = committed_outputs
-                                    .iter()
-                                    .map(|(d, _)| d.as_str())
-                                    .collect();
-                                state.pin_digests_for_session_in(
-                                    &caller_namespace,
-                                    &req.session_id,
-                                    max_pin_bytes,
-                                    committed_outputs.iter().map(|(d, _)| d.as_str()),
-                                );
                                 let exec_speed = state
                                     .worker_speed_score(&worker_id)
                                     .unwrap_or(assigned_speed_score);
@@ -7821,6 +7961,14 @@ async fn run_execute_task(
                                         {
                                             tracing::warn!(%action_key, error = %e, "failed to store cross-glibc proc-macro action cache entry");
                                         }
+                                    } else if is_linked_bin {
+                                        store_linked_binary_action_cache_entry(
+                                            &state,
+                                            &caller_namespace,
+                                            &action_key,
+                                            &req,
+                                            &result,
+                                        );
                                     } else if let Err(e) = state.action_cache.put_in(
                                         &caller_namespace,
                                         &action_key,
@@ -7829,6 +7977,26 @@ async fn run_execute_task(
                                         tracing::warn!(%action_key, error = %e, "failed to store action cache entry");
                                     }
                                 }
+                                let committed_set: HashSet<&str> = committed_outputs
+                                    .iter()
+                                    .map(|(d, _)| d.as_str())
+                                    .collect();
+                                state.pin_digests_for_session_in(
+                                    &caller_namespace,
+                                    &req.session_id,
+                                    max_pin_bytes,
+                                    committed_outputs.iter().map(|(d, _)| d.as_str()),
+                                );
+                                let committed_skip: Vec<String> = committed_outputs
+                                    .iter()
+                                    .map(|(d, _)| d.clone())
+                                    .collect();
+                                post_record_visibility_quota_check(
+                                    &state,
+                                    &caller_namespace,
+                                    committed_skip,
+                                )
+                                .await;
                                 maybe_record_prewarm_miss(&state, is_tenant, &req, cpu_ms);
                                 let cas = Arc::clone(&state.cas);
                                 let hot_cache = Arc::clone(&state.hot_cache);
@@ -16011,6 +16179,7 @@ mod tests {
                 &[],
                 std::slice::from_ref(&live_out),
                 false,
+                false,
             ),
             Err(CasError::NotFound(_))
         ));
@@ -16022,6 +16191,7 @@ mod tests {
                 &[],
                 std::slice::from_ref(&live_out),
                 true,
+                false,
             )
             .is_ok()
         );
@@ -16035,6 +16205,7 @@ mod tests {
                 &[],
                 &[bad_size_out],
                 true,
+                false,
             ),
             Err(CasError::NotFound(_))
         ));
@@ -16058,6 +16229,7 @@ mod tests {
             &[],
             &[live_out],
             true,
+            false,
         )
         .unwrap();
         assert_eq!(pins.len(), 1);
@@ -16090,6 +16262,7 @@ mod tests {
                 &[],
                 &[abort_out],
                 true,
+                false,
             ),
             Err(CasError::NotFound(_))
         ));
