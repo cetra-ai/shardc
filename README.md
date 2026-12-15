@@ -21,11 +21,20 @@
 
 ## Why Rust engineers switch to `shardc`
 
-- **Dramatically faster local & CI builds:** Burst up to 512 CPUs from your laptop or 4-core CI runners on every `cargo` command.
-- **Shared cloud cache, ~90 MB local `./target`:** Never compile the same crate twice across your laptop, worktrees, and CI. Intermediate artifacts stay in the cloud so only your final binary hits disk. Run 5+ parallel agent worktrees without burning 200+ GB of SSD.
-- **Parallelizes even a single giant crate (LLVM CGU sharding):** `shardc` fans out independent crates across workers and splits your biggest crate's LLVM codegen units across multiple servers, then links remotely.
-- **100% identical to local builds:** Workers run the exact official `rustc` + LLVM for Linux and macOS Silicon, producing the exact same binary as compiling locally with zero `Cargo.toml` changes.
-- **Silent fans, idle CPU, all-day battery:** Remote servers take the heat so your laptop stays cool, quiet, and unplugged for hours, even with 5+ coding agents running.
+- **Dramatically faster local & CI builds**<br />
+  Burst up to **512 CPUs** from your laptop or 4-core CI runners on every `cargo` command.
+
+- **Shared cloud cache, ~90 MB local `./target`**<br />
+  Never compile the same crate twice across your laptop, worktrees, and CI. Intermediate artifacts stay in the cloud so only your final binary hits disk. Run **5+ parallel agent worktrees** without burning **200+ GB** of SSD.
+
+- **Parallelizes even a single giant crate (LLVM CGU sharding)**<br />
+  `shardc` fans out independent crates across workers and splits your biggest crate's LLVM codegen units across multiple servers, then links remotely.
+
+- **100% identical to local builds**<br />
+  Workers run the exact official `rustc` + LLVM for Linux and macOS Silicon, producing the exact same binary as compiling locally with **zero `Cargo.toml` changes**.
+
+- **Silent fans, idle CPU, all-day battery**<br />
+  Remote servers take the heat so your laptop stays cool, quiet, and unplugged for hours, even with **5+ coding agents** running.
 
 See the **[interactive architecture diagram](https://shardc.dev/#how-it-works)** for how crate fan-out, LLVM CGU sharding, KVM microVMs, and thin `./target` work end to end.
 
