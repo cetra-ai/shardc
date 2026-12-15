@@ -1729,6 +1729,32 @@ fn evaluate_cluster_endpoint_check(
     }
 }
 
+fn format_fleet_primary(
+    multi_tenant: bool,
+    plan_cap: u32,
+    advertised_burst_cores: u32,
+    total_workers: usize,
+    matching_cores: Option<u32>,
+) -> String {
+    if multi_tenant {
+        let burst_cap = match (plan_cap, advertised_burst_cores) {
+            (p, b) if p > 0 && b > 0 => p.min(b),
+            (p, _) if p > 0 => p,
+            (_, b) if b > 0 => b,
+            _ => 0,
+        };
+        if burst_cap > 0 {
+            format!("ready · autoscales up to {burst_cap} CPUs")
+        } else {
+            "ready".to_string()
+        }
+    } else if let Some(cores) = matching_cores {
+        format!("{total_workers} worker(s), {cores} core(s)")
+    } else {
+        format!("{total_workers} worker(s) connected")
+    }
+}
+
 async fn inspect_cluster_section(
     loaded_cfg: Option<&Config>,
     token_failed: bool,
@@ -2117,6 +2143,11 @@ async fn inspect_cluster_section(
                 .as_ref()
                 .map(|u| u.current_active_jobs)
                 .unwrap_or(status.total_active_jobs);
+            let plan_cap = resp
+                .quotas
+                .as_ref()
+                .map(|q| q.max_concurrent_jobs)
+                .unwrap_or(0);
 
             let mut meta_parts = Vec::new();
             if let Some(tc) = local_tc {
@@ -2136,17 +2167,22 @@ async fn inspect_cluster_section(
                 let auto_install_available = status.supports_auto_install
                     || status.workers.iter().any(|w| w.auto_install_toolchains);
                 meta_parts.push(tc.host_triple.clone());
-                if !status.isolation_mode.is_empty() {
+                if !resp.multi_tenant && !status.isolation_mode.is_empty() {
                     meta_parts.push(format!("isolation={}", status.isolation_mode));
                 }
                 meta_parts.push(format!("{active_jobs} active"));
 
                 if total == 0 || matching_cores == 0 {
+                    let primary = if resp.multi_tenant {
+                        "scaling from zero".to_string()
+                    } else {
+                        format!("0 matching workers ({total} total)")
+                    };
                     checks.push(DoctorCheckV2 {
                         id: "cluster.fleet".to_string(),
                         label: "Fleet".to_string(),
                         status: CheckStatus::Warn,
-                        primary: format!("0 matching workers ({total} total)"),
+                        primary,
                         meta: Some(meta_parts.join(" · ")),
                         detail: None,
                         fix_id: None,
@@ -2161,7 +2197,13 @@ async fn inspect_cluster_section(
                         id: "cluster.fleet".to_string(),
                         label: "Fleet".to_string(),
                         status: CheckStatus::Warn,
-                        primary: format!("{total} worker(s), {matching_cores} core(s)"),
+                        primary: format_fleet_primary(
+                            resp.multi_tenant,
+                            plan_cap,
+                            status.advertised_burst_cores,
+                            total,
+                            Some(matching_cores),
+                        ),
                         meta: Some(meta_parts.join(" · ")),
                         detail: None,
                         fix_id: None,
@@ -2176,19 +2218,36 @@ async fn inspect_cluster_section(
                         id: "cluster.fleet".to_string(),
                         label: "Fleet".to_string(),
                         status: CheckStatus::Pass,
-                        primary: format!("{total} worker(s), {matching_cores} core(s)"),
+                        primary: format_fleet_primary(
+                            resp.multi_tenant,
+                            plan_cap,
+                            status.advertised_burst_cores,
+                            total,
+                            Some(matching_cores),
+                        ),
                         meta: Some(meta_parts.join(" · ")),
                         detail: None,
                         fix_id: None,
                     });
                 }
             } else {
-                if !status.isolation_mode.is_empty() {
+                if !resp.multi_tenant && !status.isolation_mode.is_empty() {
                     meta_parts.push(format!("isolation={}", status.isolation_mode));
                 }
                 meta_parts.push(format!("{active_jobs} active"));
                 let (st, primary) = if total > 0 {
-                    (CheckStatus::Pass, format!("{total} worker(s) connected"))
+                    (
+                        CheckStatus::Pass,
+                        format_fleet_primary(
+                            resp.multi_tenant,
+                            plan_cap,
+                            status.advertised_burst_cores,
+                            total,
+                            None,
+                        ),
+                    )
+                } else if resp.multi_tenant {
+                    (CheckStatus::Warn, "scaling from zero".to_string())
                 } else {
                     (CheckStatus::Warn, "0 workers connected".to_string())
                 };
@@ -3790,5 +3849,31 @@ HOST_CC = "musl-gcc"
         );
         assert_eq!(pass_none.status, CheckStatus::Pass);
         assert_eq!(pass_none.meta.as_deref(), Some("HTTP · 1.5ms RTT"));
+    }
+
+    #[test]
+    fn format_fleet_primary_cloud_vs_self_hosted() {
+        assert_eq!(
+            format_fleet_primary(true, 128, 512, 2, Some(128)),
+            "ready · autoscales up to 128 CPUs"
+        );
+        assert_eq!(
+            format_fleet_primary(true, 0, 512, 2, Some(52)),
+            "ready · autoscales up to 512 CPUs"
+        );
+        assert_eq!(
+            format_fleet_primary(true, 32, 0, 2, Some(32)),
+            "ready · autoscales up to 32 CPUs"
+        );
+        assert_eq!(format_fleet_primary(true, 0, 0, 2, Some(4)), "ready");
+
+        assert_eq!(
+            format_fleet_primary(false, 128, 512, 2, Some(52)),
+            "2 worker(s), 52 core(s)"
+        );
+        assert_eq!(
+            format_fleet_primary(false, 128, 512, 2, None),
+            "2 worker(s) connected"
+        );
     }
 }
