@@ -342,25 +342,20 @@ pub fn render_doctor_report(report: &DoctorReportV2, opts: RenderOptions) -> Str
         out.push('\n');
     }
 
-    let left_plain = format!("◆ shardc doctor v{}", report.cli_version);
-    let left_styled = format!(
-        "{} {}",
-        ansi.brand("◆"),
-        ansi.bold(&format!("shardc doctor v{}", report.cli_version))
-    );
     let (pill_plain, pill_styled) = format_status_pill(report, &ansi);
-    let gap = width
-        .saturating_sub(left_plain.chars().count() + pill_plain.chars().count())
-        .max(2);
-    out.push_str(&format!(
-        "{left_styled}{}{pill_styled}\n",
-        " ".repeat(gap)
-    ));
-
     let host_summary = format_host_summary(&report.host);
-    if !host_summary.is_empty() {
-        out.push_str(&format!("  {}\n", ansi.dim(&host_summary)));
-    }
+    let cli_style = crate::client::onboard::CliStyle::for_color(opts.color);
+    let banner = crate::client::onboard::render_cli_card_banner(
+        "shardc doctor",
+        &report.cli_version,
+        &pill_plain,
+        &pill_styled,
+        (!host_summary.is_empty()).then_some(host_summary.as_str()),
+        width,
+        &cli_style,
+    );
+    out.push_str(&banner);
+    out.push('\n');
 
     for section in &report.sections {
         out.push('\n');
@@ -397,7 +392,11 @@ pub fn render_doctor_report(report: &DoctorReportV2, opts: RenderOptions) -> Str
 
     out.push('\n');
     let passed_str = ansi.ok(&format!("{} passed", report.summary.passed));
-    let warned_raw = format!("{} warnings", report.summary.warned);
+    let warned_raw = if report.summary.warned == 1 {
+        "1 warning".to_string()
+    } else {
+        format!("{} warnings", report.summary.warned)
+    };
     let warned_str = if report.summary.warned > 0 {
         ansi.warn(&warned_raw)
     } else {
@@ -718,7 +717,9 @@ mod tests {
         assert!(broken_plain.ends_with('\n'));
         assert!(!broken_plain.contains("\x1b["));
         assert!(broken_plain.contains(" 1 FAILED · 1 WARN "));
-        assert!(broken_plain.contains("  linux\n"));
+        assert!(broken_plain.contains("│  linux"));
+        assert!(broken_plain.contains("╭"));
+        assert!(broken_plain.contains("╰"));
         assert!(broken_plain.contains("  – Skipped (2)     Account, Fleet  · coordinator unreachable"));
         assert!(!broken_plain.contains("detail only visible in verbose"));
         assert!(!broken_plain.contains("tcp connect 127.0.0.1:9 failed"));
@@ -728,7 +729,7 @@ mod tests {
         assert!(broken_plain.contains(
             "  Run shardc doctor --fix to automatically repair 1 local issue(s)."
         ));
-        assert!(broken_plain.contains("0 passed · 1 warnings · 1 failed · 2 skipped"));
+        assert!(broken_plain.contains("0 passed · 1 warning · 1 failed · 2 skipped"));
 
         // Verbose expands collapsed skips and detail lines
         let broken_verbose = render_doctor_report(

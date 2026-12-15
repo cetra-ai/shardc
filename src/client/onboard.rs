@@ -598,22 +598,29 @@ pub(crate) struct CliStyle {
     pub(crate) green: &'static str,
     pub(crate) cyan: &'static str,
     pub(crate) yellow: &'static str,
+    pub(crate) red: &'static str,
+    pub(crate) pill_ready: &'static str,
+    pub(crate) pill_warn: &'static str,
+    pub(crate) pill_fail: &'static str,
+    pub(crate) pill_info: &'static str,
 }
 
 impl CliStyle {
-    pub(crate) fn for_tty(is_tty: bool) -> Self {
-        let color = is_tty
-            && std::env::var_os("NO_COLOR").is_none()
-            && std::env::var("TERM").ok().as_deref() != Some("dumb");
+    pub(crate) fn for_color(color: bool) -> Self {
         if color {
             Self {
                 reset: "\x1b[0m",
                 bold: "\x1b[1m",
                 dim: "\x1b[2m",
                 orange: "\x1b[38;5;208m",
-                green: "\x1b[32m",
+                green: "\x1b[1;32m",
                 cyan: "\x1b[36m",
-                yellow: "\x1b[33m",
+                yellow: "\x1b[1;33m",
+                red: "\x1b[1;31m",
+                pill_ready: "\x1b[1;7;32m",
+                pill_warn: "\x1b[1;7;33m",
+                pill_fail: "\x1b[1;7;31m",
+                pill_info: "\x1b[1;7;36m",
             }
         } else {
             Self {
@@ -624,8 +631,20 @@ impl CliStyle {
                 green: "",
                 cyan: "",
                 yellow: "",
+                red: "",
+                pill_ready: "",
+                pill_warn: "",
+                pill_fail: "",
+                pill_info: "",
             }
         }
+    }
+
+    pub(crate) fn for_tty(is_tty: bool) -> Self {
+        let color = is_tty
+            && std::env::var_os("NO_COLOR").is_none()
+            && std::env::var("TERM").ok().as_deref() != Some("dumb");
+        Self::for_color(color)
     }
 }
 
@@ -686,7 +705,7 @@ fn format_login_cluster_summary(quotas: &crate::proto::TenantQuotasProto) -> Str
 }
 
 pub(crate) fn render_cli_banner(title: &str, title_suffix: &str, style: &CliStyle) -> String {
-    let plain_len = title.len() + " - ".len() + title_suffix.len();
+    let plain_len = title.chars().count() + " · ".chars().count() + title_suffix.chars().count();
     let inner_width = (plain_len + 4).max(55);
     let pad = inner_width.saturating_sub(plain_len + 2);
     let rule = "─".repeat(inner_width);
@@ -698,6 +717,78 @@ pub(crate) fn render_cli_banner(title: &str, title_suffix: &str, style: &CliStyl
         d = style.dim,
         r = style.reset,
     )
+}
+
+/// Renders the unified rounded-orange CLI card banner shared by `shardc status` and `shardc doctor`:
+/// ```text
+/// ╭────────────────────────────────────────────────────────────────────────────╮
+/// │  ◆ shardc doctor v0.3.5                                            1 WARN  │
+/// │  rustc 1.101.0-nightly (1c3a6506) · x86_64-unknown-linux-gnu · glibc 2.43  │
+/// ╰────────────────────────────────────────────────────────────────────────────╯
+/// ```
+pub(crate) fn render_cli_card_banner(
+    title: &str,
+    version: &str,
+    pill_plain: &str,
+    pill_styled: &str,
+    subtitle: Option<&str>,
+    target_width: usize,
+    style: &CliStyle,
+) -> String {
+    let left_plain = if version.is_empty() {
+        format!("◆ {title}")
+    } else {
+        format!("◆ {title} v{version}")
+    };
+    let left_styled = if version.is_empty() {
+        format!(
+            "{b}{o}◆ {title}{r}",
+            b = style.bold,
+            o = style.orange,
+            r = style.reset
+        )
+    } else {
+        format!(
+            "{b}{o}◆ {title}{r} {d}v{version}{r}",
+            b = style.bold,
+            o = style.orange,
+            d = style.dim,
+            r = style.reset
+        )
+    };
+    let line1_min_inner = 2 + left_plain.chars().count() + 2 + pill_plain.chars().count() + 2;
+    let line2_min_inner = subtitle
+        .filter(|s| !s.is_empty())
+        .map_or(0, |s| 2 + s.chars().count() + 2);
+    let inner_width = target_width
+        .saturating_sub(2)
+        .max(line1_min_inner)
+        .max(line2_min_inner);
+    let rule = "─".repeat(inner_width);
+    let gap = inner_width.saturating_sub(2 + left_plain.chars().count() + pill_plain.chars().count() + 2);
+
+    let mut out = format!(
+        "{o}╭{rule}╮{r}\n{o}│{r}  {left_styled}{spaces}{pill_styled}  {o}│{r}",
+        o = style.orange,
+        r = style.reset,
+        spaces = " ".repeat(gap),
+    );
+    if let Some(sub) = subtitle.filter(|s| !s.is_empty()) {
+        let sub_pad = inner_width.saturating_sub(2 + sub.chars().count() + 2);
+        out.push_str(&format!(
+            "\n{o}│{r}  {d}{sub}{r}{sub_spaces}  {o}│{r}",
+            o = style.orange,
+            d = style.dim,
+            r = style.reset,
+            sub_spaces = " ".repeat(sub_pad),
+        ));
+    }
+    out.push_str(&format!(
+        "\n{o}╰{rule}╯{r}",
+        o = style.orange,
+        r = style.reset,
+    ));
+    out
 }
 
 fn render_login_banner(title_suffix: &str, style: &CliStyle) -> String {

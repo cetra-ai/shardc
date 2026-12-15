@@ -4166,35 +4166,56 @@ fn format_status_card(data: &StatusCardData, style: &crate::client::onboard::Cli
     let suspended = whoami.is_some_and(|w| w.suspended);
     let trial_limit_reached = whoami.is_some_and(|w| w.trial_limit_reached);
 
-    let (badge, dot_color) = if suspended {
-        ("Account Suspended", style.yellow)
+    let (pill_plain, pill_ansi, dot_color) = if suspended {
+        (" SUSPENDED ", style.pill_fail, style.red)
     } else if trial_limit_reached {
-        ("Trial Limit Reached", style.yellow)
+        (" TRIAL LIMIT ", style.pill_warn, style.yellow)
     } else if !status.workers.is_empty() {
-        ("Cluster Ready", style.green)
+        (" READY ", style.pill_ready, style.green)
     } else if status.advertised_burst_cores > 0 {
-        ("Standby (scales on build)", style.cyan)
+        (" STANDBY ", style.pill_info, style.cyan)
     } else {
-        ("No Workers Online", style.yellow)
+        (" NO WORKERS ", style.pill_warn, style.yellow)
     };
+    let pill_styled = format!("{pill_ansi}{pill_plain}{}", style.reset);
+
+    let burst_cores = effective_burst_cores(status, whoami);
+    let compute_sub = if burst_cores > status.cluster_cores {
+        format!(
+            "{} warm CPUs (bursts to {burst_cores})",
+            status.cluster_cores
+        )
+    } else if status.workers.is_empty() {
+        "0 workers online".to_string()
+    } else {
+        format!("{} CPUs online", status.cluster_cores)
+    };
+    let subtitle = format!("{host_display} · {}ms · {compute_sub}", data.rtt_ms);
 
     let mut out = String::new();
     let _ = writeln!(out);
     let _ = writeln!(
         out,
         "{}",
-        crate::client::onboard::render_cli_banner("shardc status", badge, style)
+        crate::client::onboard::render_cli_card_banner(
+            "shardc status",
+            env!("CARGO_PKG_VERSION"),
+            pill_plain,
+            &pill_styled,
+            Some(&subtitle),
+            78,
+            style,
+        )
     );
 
     // 1. Coordinator
     let _ = writeln!(
         out,
-        "  {}●{} Coordinator   {} {}({} ms){}",
+        "  {}●{} Coordinator     {}  {}· {}ms{}",
         dot_color, style.reset, host_display, style.dim, data.rtt_ms, style.reset
     );
 
     // 2. Compute
-    let burst_cores = effective_burst_cores(status, whoami);
     let jobs_label = if status.total_active_jobs == 1 {
         "1 active job".to_string()
     } else {
@@ -4203,7 +4224,7 @@ fn format_status_card(data: &StatusCardData, style: &crate::client::onboard::Cli
     if burst_cores > status.cluster_cores {
         let _ = writeln!(
             out,
-            "  {}✓{} Compute       {} warm CPUs · bursts up to {} CPUs · {}{}{}",
+            "  {}✓{} Compute         {} warm CPUs · bursts up to {} CPUs  {}· {}{}",
             style.green,
             style.reset,
             status.cluster_cores,
@@ -4225,7 +4246,7 @@ fn format_status_card(data: &StatusCardData, style: &crate::client::onboard::Cli
         };
         let _ = writeln!(
             out,
-            "  {icon} Compute       {} cores {}({workers_label} online · {jobs_label}){}",
+            "  {icon} Compute         {} cores  {}· {workers_label} online · {jobs_label}{}",
             status.cluster_cores, style.dim, style.reset
         );
     }
@@ -4269,7 +4290,7 @@ fn format_status_card(data: &StatusCardData, style: &crate::client::onboard::Cli
     };
     let _ = writeln!(
         out,
-        "  {}✓{} Cache         {size_part} · {hit_part}",
+        "  {}✓{} Cache           {size_part} · {hit_part}",
         style.green, style.reset
     );
 
@@ -4301,7 +4322,7 @@ fn format_status_card(data: &StatusCardData, style: &crate::client::onboard::Cli
     };
     let _ = writeln!(
         out,
-        "  {cargo_icon} Local cargo   {}{rustc_part}",
+        "  {cargo_icon} Local cargo     {}{rustc_part}",
         data.local_cargo.shim_summary
     );
 
@@ -4318,21 +4339,21 @@ fn format_status_card(data: &StatusCardData, style: &crate::client::onboard::Cli
             };
             let _ = writeln!(
                 out,
-                "  {}✓{} Local daemon  running {}(pid {pid} · up {up} · {b_label}){}",
+                "  {}✓{} Local daemon    running  {}· pid {pid} · up {up} · {b_label}{}",
                 style.green, style.reset, style.dim, style.reset
             );
         }
         "mismatch" => {
             let _ = writeln!(
                 out,
-                "  {}!{} Local daemon  {}version mismatch (run `shardc daemon restart`){}",
+                "  {}!{} Local daemon    {}version mismatch (run `shardc daemon restart`){}",
                 style.yellow, style.reset, style.yellow, style.reset
             );
         }
         _ => {
             let _ = writeln!(
                 out,
-                "  {}✓{} Local daemon  {}idle (starts automatically on next build){}",
+                "  {}✓{} Local daemon    {}idle · starts automatically on next build{}",
                 style.green, style.reset, style.dim, style.reset
             );
         }
@@ -4354,7 +4375,7 @@ fn format_status_card(data: &StatusCardData, style: &crate::client::onboard::Cli
         }
         let _ = writeln!(
             out,
-            "  {}✓{} Isolation     {}",
+            "  {}✓{} Isolation       {}",
             style.green,
             style.reset,
             parts.join(" · ")
@@ -4375,12 +4396,12 @@ fn format_status_card(data: &StatusCardData, style: &crate::client::onboard::Cli
             } else {
                 format!("{}✓{}", style.green, style.reset)
             };
-            let _ = writeln!(out, "  {icon} Trial         {line}");
+            let _ = writeln!(out, "  {icon} Trial           {line}");
         }
         if w.suspended {
             let _ = writeln!(
                 out,
-                "  {}!{} Warning       {}account is suspended (check billing: https://shardc.dev/dashboard#billing){}",
+                "  {}!{} Warning         {}account is suspended (check billing: https://shardc.dev/dashboard#billing){}",
                 style.yellow, style.reset, style.yellow, style.reset
             );
         }
@@ -4390,15 +4411,16 @@ fn format_status_card(data: &StatusCardData, style: &crate::client::onboard::Cli
     if is_cloud {
         let _ = writeln!(
             out,
-            "{}Dashboard →{} {}https://shardc.dev/dashboard{}",
-            style.dim, style.reset, style.cyan, style.reset
+            "{}Dashboard →{} {}https://shardc.dev/dashboard{}  {}·  run `shardc status --verbose` or `shardc doctor`{}",
+            style.dim, style.reset, style.cyan, style.reset, style.dim, style.reset
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "{}Tip: run `shardc status --verbose` or `shardc doctor` for full diagnostics.{}",
+            style.dim, style.reset
         );
     }
-    let _ = writeln!(
-        out,
-        "{}Tip: Run `shardc status --verbose` for worker & toolchain details.{}",
-        style.dim, style.reset
-    );
 
     out
 }
@@ -8992,12 +9014,15 @@ mod tests {
         };
         let plain = crate::client::onboard::CliStyle::for_tty(false);
         let card = format_status_card(&data, &plain);
-        assert!(card.contains("shardc status · Cluster Ready"));
-        assert!(card.contains("build.shardc.dev:9876 (38 ms)"));
-        assert!(card.contains("4 warm CPUs · bursts up to 128 CPUs · 0 active jobs"));
+        assert!(card.contains("◆ shardc status v"));
+        assert!(card.contains(" READY "));
+        assert!(card.contains("╭"));
+        assert!(card.contains("╰"));
+        assert!(card.contains("build.shardc.dev:9876  · 38ms"));
+        assert!(card.contains("4 warm CPUs · bursts up to 128 CPUs  · 0 active jobs"));
         assert!(card.contains("0 B / 100 GiB · no cached builds yet"));
         assert!(card.contains("shim active · rustc 1.99.1 supported"));
-        assert!(card.contains("running (pid 4242 · up 2m5s · 1 active build)"));
+        assert!(card.contains("running  · pid 4242 · up 2m5s · 1 active build"));
         assert!(card.contains("KVM microVM (zero-network) · 4x priority"));
         assert!(card.contains("Dashboard → https://shardc.dev/dashboard"));
         assert!(!card.contains("toolchains=["));
