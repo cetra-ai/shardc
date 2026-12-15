@@ -21,12 +21,11 @@
 
 ## Why Rust engineers switch to `shardc`
 
-- **Dramatically faster cold & CI builds:** Offload builds from your laptop and 4-core CI runners onto a shared pool of Linux servers.
-- **Multi-server crate & LLVM CGU sharding:** Independent crates fan out across workers in parallel, and giant crates split their LLVM codegen units across multiple servers and link remotely.
-- **Thin local `./target` (~90 MB):** Intermediate artifacts stay in remote cache so only your final binaries hit disk. Run 5+ parallel agent worktrees without burning 200+ GB of SSD.
+- **Dramatically faster local & CI builds:** Burst up to 512 CPUs from your laptop or 4-core CI runners on every `cargo` command.
+- **Shared cloud cache, ~90 MB local `./target`:** Never compile the same crate twice across your laptop, worktrees, and CI. Intermediate artifacts stay in the cloud so only your final binary hits disk. Run 5+ parallel agent worktrees without burning 200+ GB of SSD.
+- **Parallelizes even a single giant crate (LLVM CGU sharding):** `shardc` fans out independent crates across workers and splits your biggest crate's LLVM codegen units across multiple servers, then links remotely.
 - **100% identical to local builds:** Workers run the exact official `rustc` + LLVM for Linux and macOS Silicon, producing the exact same binary as compiling locally with zero `Cargo.toml` changes.
 - **Silent fans, idle CPU, all-day battery:** Remote servers take the heat so your laptop stays cool, quiet, and unplugged for hours, even with 5+ coding agents running.
-- **Zero-risk acceleration:** Offline or hitting an edge case? `shardc` transparently falls back to local `rustc`. Worst case is your normal local build, never a failed compile.
 
 See the **[interactive architecture diagram](https://shardc.dev/#how-it-works)** for how crate fan-out, LLVM CGU sharding, KVM microVMs, and thin `./target` work end to end.
 
