@@ -442,10 +442,10 @@ fn run() -> anyhow::Result<i32> {
             if cli.no_cache {
                 config.client.no_cache = true;
             }
-            if cli.bwob {
-                config.client.bwob = Some(true);
-            } else if cli.no_bwob {
-                config.client.bwob = Some(false);
+            if cli.thin_target {
+                config.client.thin_target = Some(true);
+            } else if cli.no_thin_target {
+                config.client.thin_target = Some(false);
             }
             if let Some(ca_cert) = cli.tls_ca_cert {
                 config.client.tls_ca_cert = Some(ca_cert.clone());

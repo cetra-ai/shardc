@@ -39,7 +39,7 @@ TRACE_RECORD_FIELDS: tuple[str, ...] = (
     "local_exec_ms",
     "bytes_uploaded",
     "bytes_downloaded",
-    "bwob_bytes_avoided",
+    "thin_target_bytes_avoided",
     "input_files",
     "output_files",
     "outcome",
@@ -144,8 +144,8 @@ def classify_proc_role(argv: list[str], proc_name: str = "shardc") -> str | None
                 continue
             if tok.startswith("--config=") or tok in (
                 "--no-cache",
-                "--bwob",
-                "--no-bwob",
+                "--thin-target",
+                "--no-thin-target",
             ):
                 idx += 1
                 continue
@@ -542,7 +542,7 @@ def build_diagnostic_report(
     effective_parallelism = (sum_crate_ms / wall_span_ms) if wall_span_ms > 0 else 0.0
     total_uploaded = sum(int(r.get("bytes_uploaded", 0)) for r in records)
     total_downloaded = sum(int(r.get("bytes_downloaded", 0)) for r in records)
-    total_bwob_avoided = sum(int(r.get("bwob_bytes_avoided", 0)) for r in records)
+    total_thin_target_avoided = sum(int(r.get("thin_target_bytes_avoided", 0)) for r in records)
 
     # 1. Summary Table
     lines.extend(
@@ -557,7 +557,7 @@ def build_diagnostic_report(
             f"| Effective parallelism | {effective_parallelism:.2f}x |",
             f"| Bytes uploaded | {_fmt_bytes(total_uploaded)} |",
             f"| Bytes downloaded | {_fmt_bytes(total_downloaded)} |",
-            f"| BwoB bytes avoided | {_fmt_bytes(total_bwob_avoided)} |",
+            f"| Thin ./target bytes avoided | {_fmt_bytes(total_thin_target_avoided)} |",
             "",
             "### Outcome Breakdown",
             "",
@@ -609,7 +609,7 @@ def build_diagnostic_report(
         [
             "## 3. Top 15 Slowest Crates",
             "",
-            "| Crate | Type | Outcome | Total (ms) | Dominant Phase | Remote (ms) | Upload (ms) | Download (ms) | Queue (ms) | Local (ms) | Uploaded (B) | Downloaded (B) | BwoB Avoided (B) |",
+            "| Crate | Type | Outcome | Total (ms) | Dominant Phase | Remote (ms) | Upload (ms) | Download (ms) | Queue (ms) | Local (ms) | Uploaded (B) | Downloaded (B) | Thin ./target Avoided (B) |",
             "|---|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|",
         ]
     )
@@ -624,7 +624,7 @@ def build_diagnostic_report(
             f"{int(rec.get('upload_ms', 0)):,} | {int(rec.get('download_ms', 0)):,} | "
             f"{int(rec.get('queue_wait_ms', 0)):,} | {int(rec.get('local_exec_ms', 0)):,} | "
             f"{int(rec.get('bytes_uploaded', 0)):,} | {int(rec.get('bytes_downloaded', 0)):,} | "
-            f"{int(rec.get('bwob_bytes_avoided', 0)):,} |"
+            f"{int(rec.get('thin_target_bytes_avoided', 0)):,} |"
         )
     if not top15:
         lines.append("| *(no records)* | - | - | 0 | - | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |")
@@ -807,7 +807,7 @@ class BenchDiagnoseSelfTests(unittest.TestCase):
             "local_exec_ms": 0,
             "bytes_uploaded": 1024,
             "bytes_downloaded": 2048,
-            "bwob_bytes_avoided": 4096,
+            "thin_target_bytes_avoided": 4096,
             "input_files": 12,
             "output_files": 2,
             "outcome": "remote_miss",
@@ -886,7 +886,7 @@ class BenchDiagnoseSelfTests(unittest.TestCase):
                     local_exec_ms=0,
                     bytes_uploaded=100 * (idx + 1),
                     bytes_downloaded=200 * (idx + 1),
-                    bwob_bytes_avoided=300 * (idx + 1),
+                    thin_target_bytes_avoided=300 * (idx + 1),
                     outcome="remote_hit" if idx % 2 == 0 else "remote_miss",
                     from_action_cache=(idx % 2 == 0),
                 )
@@ -1091,7 +1091,7 @@ class BenchDiagnoseSelfTests(unittest.TestCase):
                     "--config",
                     "/etc/mr.toml",
                     "--no-cache",
-                    "--bwob",
+                    "--thin-target",
                     "worker",
                     "--coordinator",
                     "127.0.0.1:9000",
@@ -1101,7 +1101,7 @@ class BenchDiagnoseSelfTests(unittest.TestCase):
         )
         self.assertEqual(
             classify_proc_role(
-                ["shardc", "--config=/etc/mr.toml", "--no-bwob", "daemon"]
+                ["shardc", "--config=/etc/mr.toml", "--no-thin-target", "daemon"]
             ),
             "daemon",
         )

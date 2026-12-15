@@ -12,7 +12,7 @@ pub struct Config {
     pub worker: WorkerConfig,
 }
 
-pub const DEFAULT_BWOB_MAX_EXTERNAL_STATIC_BYTES: u64 = 64 * 1024 * 1024;
+pub const DEFAULT_THIN_TARGET_MAX_EXTERNAL_STATIC_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_CLIENT_CAS_POOL_SIZE: usize = 4;
 pub const DEFAULT_MAX_CACHED_BINARY_BYTES: u64 = 128 * 1024 * 1024;
 pub const DEFAULT_MAX_CACHED_C_OBJECT_BYTES: u64 = 64 * 1024 * 1024;
@@ -98,11 +98,11 @@ pub struct ClientConfig {
     pub exclude_crates: Vec<String>,
     pub forward_env: Vec<String>,
     pub cgu_sharding: bool,
-    pub bwob: Option<bool>,
-    pub bwob_local_overflow: bool,
-    pub bwob_hydrate_crates: Vec<String>,
-    pub bwob_max_local_hydrate_bytes: u64,
-    pub bwob_max_external_static_bytes: u64,
+    pub thin_target: Option<bool>,
+    pub thin_target_local_overflow: bool,
+    pub thin_target_hydrate_crates: Vec<String>,
+    pub thin_target_max_local_hydrate_bytes: u64,
+    pub thin_target_max_external_static_bytes: u64,
     pub out_dir_hygiene: bool,
     pub deterministic_build_scripts: bool,
     pub trace_file: Option<PathBuf>,
@@ -145,11 +145,11 @@ impl Default for ClientConfig {
             exclude_crates: Vec::new(),
             forward_env: Vec::new(),
             cgu_sharding: true,
-            bwob: None,
-            bwob_local_overflow: false,
-            bwob_hydrate_crates: Vec::new(),
-            bwob_max_local_hydrate_bytes: 4 * 1024 * 1024,
-            bwob_max_external_static_bytes: DEFAULT_BWOB_MAX_EXTERNAL_STATIC_BYTES,
+            thin_target: None,
+            thin_target_local_overflow: false,
+            thin_target_hydrate_crates: Vec::new(),
+            thin_target_max_local_hydrate_bytes: 4 * 1024 * 1024,
+            thin_target_max_external_static_bytes: DEFAULT_THIN_TARGET_MAX_EXTERNAL_STATIC_BYTES,
             out_dir_hygiene: true,
             deterministic_build_scripts: true,
             trace_file: None,
@@ -224,7 +224,7 @@ pub struct CoordinatorConfig {
     pub crates_io_fetch: bool,
     pub crates_io_base_url: String,
     pub max_source_bytes: u64,
-    pub bwob_queue_wait_ms: u64,
+    pub thin_target_queue_wait_ms: u64,
     pub session_lease_ttl_secs: u64,
     pub session_lease_max_fraction: f64,
     pub enable_bitcode_sharding: bool,
@@ -291,7 +291,7 @@ impl Default for CoordinatorConfig {
             crates_io_fetch: true,
             crates_io_base_url: DEFAULT_CRATES_IO_BASE_URL.to_string(),
             max_source_bytes: DEFAULT_COORDINATOR_MAX_SOURCE_BYTES,
-            bwob_queue_wait_ms: 300_000,
+            thin_target_queue_wait_ms: 300_000,
             session_lease_ttl_secs: 300,
             session_lease_max_fraction: 0.50,
             enable_bitcode_sharding: true,
@@ -587,9 +587,9 @@ impl Config {
             config.coordinator.auto_install_wait_secs =
                 parse_env_int("SHARDC_COORDINATOR_AUTO_INSTALL_WAIT_SECS", &val)?;
         }
-        if let Some(val) = env("SHARDC_COORDINATOR_BWOB_QUEUE_WAIT_MS") {
-            config.coordinator.bwob_queue_wait_ms =
-                parse_env_int("SHARDC_COORDINATOR_BWOB_QUEUE_WAIT_MS", &val)?;
+        if let Some(val) = env("SHARDC_COORDINATOR_THIN_TARGET_QUEUE_WAIT_MS") {
+            config.coordinator.thin_target_queue_wait_ms =
+                parse_env_int("SHARDC_COORDINATOR_THIN_TARGET_QUEUE_WAIT_MS", &val)?;
         }
         if let Some(val) = env("SHARDC_COORDINATOR_SESSION_LEASE_TTL_SECS") {
             config.coordinator.session_lease_ttl_secs =
@@ -686,25 +686,25 @@ impl Config {
         if let Some(val) = env("SHARDC_CGU_SHARDING") {
             config.client.cgu_sharding = parse_env_bool("SHARDC_CGU_SHARDING", &val)?;
         }
-        if let Some(val) = env("SHARDC_BWOB") {
-            config.client.bwob = Some(parse_env_bool("SHARDC_BWOB", &val)?);
+        if let Some(val) = env("SHARDC_THIN_TARGET") {
+            config.client.thin_target = Some(parse_env_bool("SHARDC_THIN_TARGET", &val)?);
         }
-        if let Some(val) = env("SHARDC_BWOB_LOCAL_OVERFLOW") {
-            config.client.bwob_local_overflow =
-                parse_env_bool("SHARDC_BWOB_LOCAL_OVERFLOW", &val)?;
+        if let Some(val) = env("SHARDC_THIN_TARGET_LOCAL_OVERFLOW") {
+            config.client.thin_target_local_overflow =
+                parse_env_bool("SHARDC_THIN_TARGET_LOCAL_OVERFLOW", &val)?;
         }
-        config.client.bwob_hydrate_crates =
-            normalize_crate_name_list(config.client.bwob_hydrate_crates);
+        config.client.thin_target_hydrate_crates =
+            normalize_crate_name_list(config.client.thin_target_hydrate_crates);
         if let Some(val) = env("SHARDC_HYDRATE_CRATES") {
-            config.client.bwob_hydrate_crates = normalize_crate_name_list(val.split(','));
+            config.client.thin_target_hydrate_crates = normalize_crate_name_list(val.split(','));
         }
-        if let Some(val) = env("SHARDC_BWOB_MAX_LOCAL_HYDRATE_BYTES") {
-            config.client.bwob_max_local_hydrate_bytes =
-                parse_env_int("SHARDC_BWOB_MAX_LOCAL_HYDRATE_BYTES", &val)?;
+        if let Some(val) = env("SHARDC_THIN_TARGET_MAX_LOCAL_HYDRATE_BYTES") {
+            config.client.thin_target_max_local_hydrate_bytes =
+                parse_env_int("SHARDC_THIN_TARGET_MAX_LOCAL_HYDRATE_BYTES", &val)?;
         }
-        if let Some(val) = env("SHARDC_BWOB_MAX_EXTERNAL_STATIC_BYTES") {
-            config.client.bwob_max_external_static_bytes =
-                parse_env_int("SHARDC_BWOB_MAX_EXTERNAL_STATIC_BYTES", &val)?;
+        if let Some(val) = env("SHARDC_THIN_TARGET_MAX_EXTERNAL_STATIC_BYTES") {
+            config.client.thin_target_max_external_static_bytes =
+                parse_env_int("SHARDC_THIN_TARGET_MAX_EXTERNAL_STATIC_BYTES", &val)?;
         }
         if let Some(val) = env("SHARDC_WORKER_CGU_SHARDING") {
             config.worker.enable_cgu_sharding =
@@ -1646,10 +1646,10 @@ impl Config {
             .join("codegen-plugins")
     }
 
-    /// Resolves whether BwoB is enabled: `client.bwob` when explicitly set (TOML/env/CLI),
+    /// Resolves whether thin `./target` is enabled: `client.thin_target` when explicitly set (TOML/env/CLI),
     /// otherwise `true` for `shardc cargo` and `false` for direct raw `RUSTC_WRAPPER`.
-    pub fn resolved_bwob(&self, is_cargo_subcommand: bool) -> bool {
-        self.client.bwob.unwrap_or(is_cargo_subcommand)
+    pub fn resolved_thin_target(&self, is_cargo_subcommand: bool) -> bool {
+        self.client.thin_target.unwrap_or(is_cargo_subcommand)
     }
 
     pub fn client_bin_dir(&self) -> PathBuf {
@@ -2602,11 +2602,11 @@ max_source_bytes = 1048576
     }
 
     #[test]
-    fn config_bwob_defaults_env_toml_and_bin_dir() {
+    fn config_thin_target_defaults_env_toml_and_bin_dir() {
         let mut cfg = Config::default();
-        assert_eq!(cfg.client.bwob, None);
-        assert!(cfg.resolved_bwob(true));
-        assert!(!cfg.resolved_bwob(false));
+        assert_eq!(cfg.client.thin_target, None);
+        assert!(cfg.resolved_thin_target(true));
+        assert!(!cfg.resolved_thin_target(false));
 
         cfg.data_dir = Some(PathBuf::from("/var/lib/shardc"));
         assert_eq!(
@@ -2619,42 +2619,42 @@ max_source_bytes = 1048576
         );
 
         let mut tmp_false = tempfile::NamedTempFile::new().unwrap();
-        writeln!(tmp_false, "[client]\nbwob = false\n").unwrap();
+        writeln!(tmp_false, "[client]\nthin_target = false\n").unwrap();
         let toml_false = Config::load_with_env(Some(tmp_false.path()), &|_| None).unwrap();
-        assert_eq!(toml_false.client.bwob, Some(false));
-        assert!(!toml_false.resolved_bwob(true));
-        assert!(!toml_false.resolved_bwob(false));
+        assert_eq!(toml_false.client.thin_target, Some(false));
+        assert!(!toml_false.resolved_thin_target(true));
+        assert!(!toml_false.resolved_thin_target(false));
 
         let mut tmp_true = tempfile::NamedTempFile::new().unwrap();
-        writeln!(tmp_true, "[client]\nbwob = true\n").unwrap();
+        writeln!(tmp_true, "[client]\nthin_target = true\n").unwrap();
         let toml_true = Config::load_with_env(Some(tmp_true.path()), &|_| None).unwrap();
-        assert_eq!(toml_true.client.bwob, Some(true));
-        assert!(toml_true.resolved_bwob(true));
-        assert!(toml_true.resolved_bwob(false));
+        assert_eq!(toml_true.client.thin_target, Some(true));
+        assert!(toml_true.resolved_thin_target(true));
+        assert!(toml_true.resolved_thin_target(false));
 
-        // SHARDC_BWOB=0 overrides TOML bwob = true.
+        // SHARDC_THIN_TARGET=0 overrides TOML thin_target = true.
         let env_zero = Config::load_with_env(Some(tmp_true.path()), &|k| match k {
-            "SHARDC_BWOB" => Some("0".to_string()),
+            "SHARDC_THIN_TARGET" => Some("0".to_string()),
             _ => None,
         })
         .unwrap();
-        assert_eq!(env_zero.client.bwob, Some(false));
-        assert!(!env_zero.resolved_bwob(true));
-        assert!(!env_zero.resolved_bwob(false));
+        assert_eq!(env_zero.client.thin_target, Some(false));
+        assert!(!env_zero.resolved_thin_target(true));
+        assert!(!env_zero.resolved_thin_target(false));
 
-        // SHARDC_BWOB=1 overrides TOML bwob = false.
+        // SHARDC_THIN_TARGET=1 overrides TOML thin_target = false.
         let env_one = Config::load_with_env(Some(tmp_false.path()), &|k| match k {
-            "SHARDC_BWOB" => Some("1".to_string()),
+            "SHARDC_THIN_TARGET" => Some("1".to_string()),
             _ => None,
         })
         .unwrap();
-        assert_eq!(env_one.client.bwob, Some(true));
-        assert!(env_one.resolved_bwob(true));
-        assert!(env_one.resolved_bwob(false));
+        assert_eq!(env_one.client.thin_target, Some(true));
+        assert!(env_one.resolved_thin_target(true));
+        assert!(env_one.resolved_thin_target(false));
 
         // Invalid boolean rejected.
         let err = Config::load_with_env(None, &|k| match k {
-            "SHARDC_BWOB" => Some("maybe".to_string()),
+            "SHARDC_THIN_TARGET" => Some("maybe".to_string()),
             _ => None,
         });
         assert!(err.is_err());
@@ -2663,10 +2663,10 @@ max_source_bytes = 1048576
     #[test]
     fn config_m6b2_defaults_env_overrides_and_validation() {
         let cfg = Config::default();
-        assert!(!cfg.client.bwob_local_overflow);
-        assert!(cfg.client.bwob_hydrate_crates.is_empty());
-        assert_eq!(cfg.client.bwob_max_local_hydrate_bytes, 4 * 1024 * 1024);
-        assert_eq!(cfg.coordinator.bwob_queue_wait_ms, 300_000);
+        assert!(!cfg.client.thin_target_local_overflow);
+        assert!(cfg.client.thin_target_hydrate_crates.is_empty());
+        assert_eq!(cfg.client.thin_target_max_local_hydrate_bytes, 4 * 1024 * 1024);
+        assert_eq!(cfg.coordinator.thin_target_queue_wait_ms, 300_000);
         assert_eq!(cfg.coordinator.session_lease_ttl_secs, 300);
         assert_eq!(cfg.coordinator.session_lease_max_fraction, 0.50);
 
@@ -2675,33 +2675,33 @@ max_source_bytes = 1048576
             tmp,
             r#"
 [client]
-bwob_local_overflow = true
-bwob_hydrate_crates = ["my-crate", " goblin ", ""]
-bwob_max_local_hydrate_bytes = 1048576
+thin_target_local_overflow = true
+thin_target_hydrate_crates = ["my-crate", " goblin ", ""]
+thin_target_max_local_hydrate_bytes = 1048576
 
 [coordinator]
-bwob_queue_wait_ms = 60000
+thin_target_queue_wait_ms = 60000
 session_lease_ttl_secs = 120
 session_lease_max_fraction = 0.25
 "#
         )
         .unwrap();
         let toml_cfg = Config::load_with_env(Some(tmp.path()), &|_| None).unwrap();
-        assert!(toml_cfg.client.bwob_local_overflow);
+        assert!(toml_cfg.client.thin_target_local_overflow);
         assert_eq!(
-            toml_cfg.client.bwob_hydrate_crates,
+            toml_cfg.client.thin_target_hydrate_crates,
             vec!["my_crate", "goblin"]
         );
-        assert_eq!(toml_cfg.client.bwob_max_local_hydrate_bytes, 1_048_576);
-        assert_eq!(toml_cfg.coordinator.bwob_queue_wait_ms, 60_000);
+        assert_eq!(toml_cfg.client.thin_target_max_local_hydrate_bytes, 1_048_576);
+        assert_eq!(toml_cfg.coordinator.thin_target_queue_wait_ms, 60_000);
         assert_eq!(toml_cfg.coordinator.session_lease_ttl_secs, 120);
         assert_eq!(toml_cfg.coordinator.session_lease_max_fraction, 0.25);
 
         let mut vars = HashMap::new();
-        vars.insert("SHARDC_BWOB_LOCAL_OVERFLOW", "0");
+        vars.insert("SHARDC_THIN_TARGET_LOCAL_OVERFLOW", "0");
         vars.insert("SHARDC_HYDRATE_CRATES", "foo-bar, baz , ");
-        vars.insert("SHARDC_BWOB_MAX_LOCAL_HYDRATE_BYTES", "8388608");
-        vars.insert("SHARDC_COORDINATOR_BWOB_QUEUE_WAIT_MS", "450000");
+        vars.insert("SHARDC_THIN_TARGET_MAX_LOCAL_HYDRATE_BYTES", "8388608");
+        vars.insert("SHARDC_COORDINATOR_THIN_TARGET_QUEUE_WAIT_MS", "450000");
         vars.insert("SHARDC_COORDINATOR_SESSION_LEASE_TTL_SECS", "900");
         vars.insert("SHARDC_COORDINATOR_SESSION_LEASE_MAX_FRACTION", "0.75");
 
@@ -2709,10 +2709,10 @@ session_lease_max_fraction = 0.25
             vars.get(k).map(|v| (*v).to_string())
         })
         .unwrap();
-        assert!(!env_cfg.client.bwob_local_overflow);
-        assert_eq!(env_cfg.client.bwob_hydrate_crates, vec!["foo_bar", "baz"]);
-        assert_eq!(env_cfg.client.bwob_max_local_hydrate_bytes, 8_388_608);
-        assert_eq!(env_cfg.coordinator.bwob_queue_wait_ms, 450_000);
+        assert!(!env_cfg.client.thin_target_local_overflow);
+        assert_eq!(env_cfg.client.thin_target_hydrate_crates, vec!["foo_bar", "baz"]);
+        assert_eq!(env_cfg.client.thin_target_max_local_hydrate_bytes, 8_388_608);
+        assert_eq!(env_cfg.coordinator.thin_target_queue_wait_ms, 450_000);
         assert_eq!(env_cfg.coordinator.session_lease_ttl_secs, 900);
         assert_eq!(env_cfg.coordinator.session_lease_max_fraction, 0.75);
 
@@ -2722,7 +2722,7 @@ session_lease_max_fraction = 0.25
             _ => None,
         })
         .unwrap();
-        assert!(cleared_cfg.client.bwob_hydrate_crates.is_empty());
+        assert!(cleared_cfg.client.thin_target_hydrate_crates.is_empty());
 
         // Validation: session_lease_ttl_secs = 0 rejected (env and TOML).
         assert!(
@@ -2761,38 +2761,38 @@ session_lease_max_fraction = 0.25
     }
 
     #[test]
-    fn config_bwob_max_external_static_bytes_default_toml_and_env() {
+    fn config_thin_target_max_external_static_bytes_default_toml_and_env() {
         let cfg = Config::default();
         assert_eq!(
-            cfg.client.bwob_max_external_static_bytes,
-            DEFAULT_BWOB_MAX_EXTERNAL_STATIC_BYTES
+            cfg.client.thin_target_max_external_static_bytes,
+            DEFAULT_THIN_TARGET_MAX_EXTERNAL_STATIC_BYTES
         );
-        assert_eq!(cfg.client.bwob_max_external_static_bytes, 64 * 1024 * 1024);
+        assert_eq!(cfg.client.thin_target_max_external_static_bytes, 64 * 1024 * 1024);
 
         let mut tmp = tempfile::NamedTempFile::new().unwrap();
         writeln!(
             tmp,
-            "[client]\nbwob_max_external_static_bytes = 12582912\n"
+            "[client]\nthin_target_max_external_static_bytes = 12582912\n"
         )
         .unwrap();
         let toml_cfg = Config::load_with_env(Some(tmp.path()), &|_| None).unwrap();
-        assert_eq!(toml_cfg.client.bwob_max_external_static_bytes, 12_582_912);
+        assert_eq!(toml_cfg.client.thin_target_max_external_static_bytes, 12_582_912);
 
         let env_cfg = Config::load_with_env(Some(tmp.path()), &|k| match k {
-            "SHARDC_BWOB_MAX_EXTERNAL_STATIC_BYTES" => Some("33554432".to_string()),
+            "SHARDC_THIN_TARGET_MAX_EXTERNAL_STATIC_BYTES" => Some("33554432".to_string()),
             _ => None,
         })
         .unwrap();
-        assert_eq!(env_cfg.client.bwob_max_external_static_bytes, 33_554_432);
+        assert_eq!(env_cfg.client.thin_target_max_external_static_bytes, 33_554_432);
 
         for bad in ["not-an-int", "-1", ""] {
             assert!(
                 Config::load_with_env(None, &|k| match k {
-                    "SHARDC_BWOB_MAX_EXTERNAL_STATIC_BYTES" => Some(bad.to_string()),
+                    "SHARDC_THIN_TARGET_MAX_EXTERNAL_STATIC_BYTES" => Some(bad.to_string()),
                     _ => None,
                 })
                 .is_err(),
-                "expected error for SHARDC_BWOB_MAX_EXTERNAL_STATIC_BYTES={bad:?}"
+                "expected error for SHARDC_THIN_TARGET_MAX_EXTERNAL_STATIC_BYTES={bad:?}"
             );
         }
     }

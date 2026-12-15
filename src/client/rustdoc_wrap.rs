@@ -1845,7 +1845,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
         in_target_native_dirs: &in_target_native_dirs,
         needs_external_sysroot,
         proactive_libs: &proactive_libs,
-        max_external_static_bytes: config.client.bwob_max_external_static_bytes,
+        max_external_static_bytes: config.client.thin_target_max_external_static_bytes,
         min_macos_version_override: min_macos_version_override.as_deref(),
     };
     let Some(prepared) = prepare_daemon_remote_link_sysroot(&sysroot_req).await else {
@@ -1882,12 +1882,12 @@ pub(crate) async fn run_rustdoc_test_wrapper(
         config.client.no_cache,
         config.client.cache_linked_binaries,
     );
-    let bwob_enabled = config.resolved_bwob(false);
+    let thin_target_enabled = config.resolved_thin_target(false);
     let prefer_remote_queue = should_prefer_remote_queue(
-        bwob_enabled,
-        config.client.bwob_local_overflow,
+        thin_target_enabled,
+        config.client.thin_target_local_overflow,
         resolved_deps.stub_bytes_to_hydrate,
-        config.client.bwob_max_local_hydrate_bytes,
+        config.client.thin_target_max_local_hydrate_bytes,
     );
     let is_workspace_crate = detect_is_workspace_crate(manifest_dir, &client_env);
 

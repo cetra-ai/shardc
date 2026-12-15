@@ -1749,7 +1749,7 @@ pub(crate) async fn try_remote_execute(
                     &in_target_native_paths,
                     &effective_libs,
                     !is_proc_macro_crate,
-                    config.client.bwob_max_external_static_bytes,
+                    config.client.thin_target_max_external_static_bytes,
                     min_macos_version,
                     &mut stub_cache,
                 )
@@ -2356,7 +2356,7 @@ pub(crate) async fn try_remote_execute(
                                 &in_target_native_paths,
                                 &effective_libs,
                                 !is_proc_macro_crate,
-                                config.client.bwob_max_external_static_bytes,
+                                config.client.thin_target_max_external_static_bytes,
                                 min_macos_version,
                                 &mut stub_cache,
                             )

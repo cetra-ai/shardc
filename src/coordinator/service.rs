@@ -4072,7 +4072,7 @@ impl ExecutionService for ExecutionServiceImpl {
             let effective_queue_wait_ms = if req.prefer_remote_queue && req.local_idle_slots == 0 {
                 self.state
                     .config
-                    .bwob_queue_wait_ms
+                    .thin_target_queue_wait_ms
                     .max(self.state.config.queue_wait_ms)
             } else {
                 self.state.config.queue_wait_ms
@@ -7052,7 +7052,7 @@ async fn run_execute_task(
 
     'attempt: loop {
         let effective_queue_wait_ms = if req.prefer_remote_queue && req.local_idle_slots == 0 {
-            state.config.bwob_queue_wait_ms.max(state.config.queue_wait_ms)
+            state.config.thin_target_queue_wait_ms.max(state.config.queue_wait_ms)
         } else {
             state.config.queue_wait_ms
         };
@@ -11608,7 +11608,7 @@ mod tests {
 
         let (w_tx, mut w_rx) = connect_mock_worker_opts(
             coord.channel.clone(),
-            "w-bwob-omit",
+            "w-thin-target-omit",
             2,
             4.0,
             false,
@@ -11633,16 +11633,16 @@ mod tests {
             other => panic!("expected AssignJob, got {other:?}"),
         };
 
-        let rmeta_bytes = b"bwob-pipelined-rmeta-bytes-".repeat(64);
+        let rmeta_bytes = b"thin-target-pipelined-rmeta-bytes-".repeat(64);
         let rmeta_digest = blake3::hash(&rmeta_bytes).to_hex().to_string();
-        let json_line = b"{\"$message_type\":\"artifact\",\"artifact\":\"/__shardc__/emit/libbwob.rmeta\",\"emit\":\"metadata\"}\n".to_vec();
+        let json_line = b"{\"$message_type\":\"artifact\",\"artifact\":\"/__shardc__/emit/libthin_target.rmeta\",\"emit\":\"metadata\"}\n".to_vec();
 
         w_tx.send(WorkerToCoordinator {
             msg: Some(worker_to_coordinator::Msg::JobPipelinedMetadata(
                 JobPipelinedMetadata {
                     job_id: assign.job_id.clone(),
                     metadata: Some(OutputFile {
-                        rel_path: "libbwob.rmeta".to_string(),
+                        rel_path: "libthin_target.rmeta".to_string(),
                         digest: rmeta_digest.clone(),
                         size_bytes: rmeta_bytes.len() as u64,
                         is_executable: false,
@@ -11675,7 +11675,7 @@ mod tests {
         }
         let (pm, pm_blobs) = got_pipelined.expect("expected PipelinedMetadata event");
         let pm_meta = pm.metadata.unwrap();
-        assert_eq!(pm_meta.rel_path, "libbwob.rmeta");
+        assert_eq!(pm_meta.rel_path, "libthin_target.rmeta");
         assert_eq!(pm_meta.digest, rmeta_digest);
         assert_eq!(pm_meta.size_bytes, rmeta_bytes.len() as u64);
         assert_eq!(pm.json_artifact_line, json_line);
@@ -11683,7 +11683,7 @@ mod tests {
             pm_blobs.is_empty(),
             "omit_output_blobs=true must omit stub-eligible .rmeta inline blob from PipelinedMetadata"
         );
-        // Metadata must still be ingested into CAS and hot_cache for non-BwoB cache hits.
+        // Metadata must still be ingested into CAS and hot_cache for non-thin-target cache hits.
         assert_eq!(
             coord
                 .state
@@ -11694,9 +11694,9 @@ mod tests {
         );
         assert!(coord.state.hot_cache.get(&rmeta_digest).is_some());
 
-        let rlib_bytes = b"bwob-final-rlib-bytes".to_vec();
+        let rlib_bytes = b"thin-target-final-rlib-bytes".to_vec();
         let rlib_digest = blake3::hash(&rlib_bytes).to_hex().to_string();
-        let dep_bytes = b"/__shardc__/emit/libbwob.rlib: src/lib.rs\n".to_vec();
+        let dep_bytes = b"/__shardc__/emit/libthin_target.rlib: src/lib.rs\n".to_vec();
         let dep_digest = blake3::hash(&dep_bytes).to_hex().to_string();
 
         w_tx.send(WorkerToCoordinator {
@@ -11708,19 +11708,19 @@ mod tests {
                     stderr: json_line,
                     outputs: vec![
                         OutputFile {
-                            rel_path: "libbwob.rmeta".to_string(),
+                            rel_path: "libthin_target.rmeta".to_string(),
                             digest: rmeta_digest.clone(),
                             size_bytes: rmeta_bytes.len() as u64,
                             is_executable: false,
                         },
                         OutputFile {
-                            rel_path: "libbwob.rlib".to_string(),
+                            rel_path: "libthin_target.rlib".to_string(),
                             digest: rlib_digest.clone(),
                             size_bytes: rlib_bytes.len() as u64,
                             is_executable: false,
                         },
                         OutputFile {
-                            rel_path: "libbwob.d".to_string(),
+                            rel_path: "libthin_target.d".to_string(),
                             digest: dep_digest.clone(),
                             size_bytes: dep_bytes.len() as u64,
                             is_executable: false,
@@ -14206,14 +14206,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prefer_remote_queue_uses_extended_bwob_queue_wait_ms() {
+    async fn prefer_remote_queue_uses_extended_thin_target_queue_wait_ms() {
         let coord = spawn_test_coordinator_with_config(|cfg| {
             cfg.coordinator.queue_wait_ms = 50;
-            cfg.coordinator.bwob_queue_wait_ms = 600;
+            cfg.coordinator.thin_target_queue_wait_ms = 600;
         })
         .await;
         let mut exec = exec_client(coord.channel.clone());
-        let (w_tx, mut w_rx) = connect_mock_worker(coord.channel.clone(), "w-bwob", None).await;
+        let (w_tx, mut w_rx) = connect_mock_worker(coord.channel.clone(), "w-thin-target", None).await;
 
         // Hold the single worker slot with j1.
         let mut s_hold1 = exec
@@ -21669,7 +21669,7 @@ mod tests {
             estimated_local_ms: 6000,
             cache_hits: 2,
             total_crates: 4,
-            bwob_bytes_skipped: 4096,
+            thin_target_bytes_skipped: 4096,
             peak_cores: 8,
             spans: vec![CrateSpanProto {
                 crate_name: "my_crate".to_string(),

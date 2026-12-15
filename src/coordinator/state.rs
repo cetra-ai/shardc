@@ -13745,7 +13745,7 @@ mod tests {
         assert!(reopened_vis.is_visible("acme", &s3_only_unpinned));
         assert!(!reopened_vis.is_visible("acme", &dangling_digest));
 
-        // Active BwoB session S3-only pin works even when cas_max_bytes == 0,
+        // Active thin ./target session S3-only pin works even when cas_max_bytes == 0,
         // deduplicates repeated pins in the same session, and survives soft-LRU quota eviction.
         let t0 = Instant::now();
         assert_eq!(reopened.renew_session_lease_in("acme", "s1", t0), Ok(60));

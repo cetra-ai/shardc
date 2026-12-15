@@ -329,7 +329,7 @@ pub fn hydrate_stub_atomic(
     Ok(true)
 }
 
-/// Atomically replaces an on-disk BwoB stub at `stub_path` using an already-downloaded,
+/// Atomically replaces an on-disk thin `./target` stub at `stub_path` using an already-downloaded,
 /// digest-verified staged file at `staged_path` without loading the blob into RAM.
 ///
 /// Returns `Ok(false)` without consuming `staged_path` if `stub_path` was already hydrated.

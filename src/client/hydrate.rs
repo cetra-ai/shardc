@@ -13,7 +13,7 @@ use tokio::net::UnixStream;
 use walkdir::WalkDir;
 
 use crate::client::cache::{DepFileInfo, inspect_dep_file_uncached};
-use crate::client::cargo_cmd::{is_rustdoc_wrapper_path, resolve_cargo_bwob_target_dir};
+use crate::client::cargo_cmd::{is_rustdoc_wrapper_path, resolve_cargo_thin_target_dir};
 use crate::client::classify::{expand_response_files, lexical_normalize};
 use crate::client::dag::{ArtifactKind, DagStore, DepEntry, RlibPair, RmetaPair, ShadowTaintRecord};
 use crate::client::daemon::{DaemonClient, HydrateOutcome, HydrateTarget};
@@ -96,7 +96,7 @@ pub fn format_hydration_reason(raw_reason: &str) -> String {
         "manifest_env_dep:CARGO_MANIFEST_PATH" => {
             "crate uses env!(\"CARGO_MANIFEST_PATH\")".to_string()
         }
-        "remote_link_disabled" => "remote linking disabled (BwoB off)".to_string(),
+        "remote_link_disabled" => "remote linking disabled (thin ./target off)".to_string(),
         "shardable_local_link" => {
             "local linking required (custom linker or unsupported crate type)".to_string()
         }
@@ -174,10 +174,10 @@ pub fn resolve_hydration_log_target_root(
         if anc.parent().is_none() || anc.as_os_str().is_empty() {
             break;
         }
-        if matches!(
-            anc.file_name().and_then(|n| n.to_str()),
-            Some("bwob" | "target")
-        ) {
+        if anc.file_name() == Some(OsStr::new("target"))
+            || (anc.file_name() == Some(OsStr::new("shardc"))
+                && anc.parent().and_then(|p| p.file_name()) == Some(OsStr::new("target")))
+        {
             return Some(anc.to_path_buf());
         }
     }
@@ -442,7 +442,7 @@ fn resolve_overlay_dir_in_map<'a>(
 }
 
 /// Isolated per-invocation overlay directory and rewritten compiler/driver arguments
-/// for shadow-tainted local fallbacks. Keeps shared `target/bwob/*/deps` stubs and
+/// for shadow-tainted local fallbacks. Keeps shared `target/shardc/*/deps` stubs and
 /// `DagStore` entries untouched.
 #[derive(Debug)]
 pub struct LocalInvocationOverlay {
@@ -450,7 +450,7 @@ pub struct LocalInvocationOverlay {
     /// `_scratch_dir` when exceeding 64 KiB) pointing `--extern` and `-L` / `--library-path` at overlay dirs.
     pub rewritten_args: Vec<String>,
     /// Map from normalized (and canonical, when distinct) original dep directory
-    /// (e.g. `target/bwob/debug/deps`) to its isolated overlay directory inside `_scratch_dir`.
+    /// (e.g. `target/shardc/debug/deps`) to its isolated overlay directory inside `_scratch_dir`.
     pub overlay_dir_map: HashMap<PathBuf, PathBuf>,
     /// Keeps the overlay `TempDir` alive for the lifetime of the local child process.
     _scratch_dir: tempfile::TempDir,
@@ -3017,7 +3017,7 @@ async fn rebuild_shadow_tainted_closure_isolated(
 
 /// Pre-local hydration entry point for automatic local fallbacks (`rustc`, `clippy-driver`,
 /// `rustdoc`). Rebuilds any M13a shadow-tainted closure into an isolated per-invocation overlay
-/// `TempDir` with rewritten `--extern`/`-L`/`--library-path` args, leaving `target/bwob/*/deps`
+/// `TempDir` with rewritten `--extern`/`-L`/`--library-path` args, leaving `target/shardc/*/deps`
 /// stubs and `DagStore` entries untouched.
 pub async fn hydrate_for_local_invocation_isolated(
     config: &Config,
@@ -3230,7 +3230,7 @@ pub fn format_evicted_stubs_error(
     cleanup: &StaleStubCleanupReport,
 ) -> String {
     let mut msg = String::from(
-        "shardc: missing CAS stub artifact(s) — cannot proceed because one or more BwoB stubs are missing from Coordinator CAS:\n",
+        "shardc: missing CAS stub artifact(s) — cannot proceed because one or more thin ./target stubs are missing from Coordinator CAS:\n",
     );
     for (digest, path) in missing {
         if path.as_os_str().is_empty() {
@@ -3475,11 +3475,11 @@ async fn resolve_hydrate_target_root(path: Option<&Path>, cwd: &Path) -> (PathBu
         return (lexical_normalize(&cwd.join(Path::new(&env_dir))), false);
     }
 
-    if let Some(bwob_dir) = resolve_cargo_bwob_target_dir(cwd, None, None).await {
-        return (bwob_dir, false);
+    if let Some(thin_target_dir) = resolve_cargo_thin_target_dir(cwd, None, None).await {
+        return (thin_target_dir, false);
     }
 
-    (lexical_normalize(&cwd.join("target/bwob")), false)
+    (lexical_normalize(&cwd.join("target/shardc")), false)
 }
 
 fn resolve_walk_root(mut root: PathBuf) -> PathBuf {
@@ -3554,8 +3554,8 @@ async fn discover_stubs_recursively(root: PathBuf) -> Vec<HydrateTarget> {
 /// - When `why` is `true`: read-only inspection of `<target_root>/.shardc-hydration.jsonl`
 ///   (never downloads stubs), printing either JSON (`--json`) or human-readable breakdown.
 /// - When `why` is `false`: recursively discovers all `MRSTUB01` stubs under `path`
-///   (or defaults to `CARGO_TARGET_DIR` / `resolve_cargo_bwob_target_dir(cwd, None, None)` /
-///   `cwd.join("target/bwob")`), batch-hydrates them via the shared non-spawning
+///   (or defaults to `CARGO_TARGET_DIR` / `resolve_cargo_thin_target_dir(cwd, None, None)` /
+///   `cwd.join("target/shardc")`), batch-hydrates them via the shared non-spawning
 ///   `connect_running_daemon(config)` helper, otherwise calling `hydrate_stubs_direct` directly.
 ///
 /// Returns `Ok(1)` if an explicit `path` does not exist or if any stub is missing from Coordinator CAS;
@@ -4418,7 +4418,7 @@ mod tests {
         });
 
         let dir = tempfile::tempdir().unwrap();
-        let target_dir = dir.path().join("target/bwob/debug");
+        let target_dir = dir.path().join("target/shardc/debug");
         let deps_dir = target_dir.join("deps");
         fs::create_dir_all(&deps_dir).unwrap();
 
@@ -4733,7 +4733,7 @@ mod tests {
         );
         assert_eq!(
             format_hydration_reason("remote_link_disabled"),
-            "remote linking disabled (BwoB off)"
+            "remote linking disabled (thin ./target off)"
         );
         assert_eq!(
             format_hydration_reason("shardable_local_link"),
@@ -4811,7 +4811,7 @@ mod tests {
     #[test]
     fn append_and_load_hydration_why_report_groups_and_sorts_by_bytes() {
         let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("target/bwob");
+        let target = dir.path().join("target/shardc");
         fs::create_dir_all(&target).unwrap();
 
         // 0-byte record is a no-op and must not create the file.
@@ -4926,7 +4926,7 @@ mod tests {
 
     #[test]
     fn format_cargo_hydration_summary_line_threshold_and_build_script_exclusion() {
-        let target = PathBuf::from("/tmp/target/bwob");
+        let target = PathBuf::from("/tmp/target/shardc");
         let empty = HydrationWhyReport {
             target_root: target.clone(),
             total_hydrated_count: 0,
@@ -5031,7 +5031,7 @@ mod tests {
     #[test]
     fn resolve_hydration_log_target_root_handles_override_markers_and_structural_fallback() {
         let dir = tempfile::tempdir().unwrap();
-        let cargo_target = dir.path().join("target/bwob");
+        let cargo_target = dir.path().join("target/shardc");
         let custom_target = dir.path().join("custom-out");
         let custom_deps = custom_target.join("debug/deps");
         fs::create_dir_all(&cargo_target).unwrap();
@@ -5054,10 +5054,22 @@ mod tests {
         );
 
         // Structural fallback when markers don't exist yet.
-        let uninit_bwob = dir.path().join("other/bwob/debug/deps");
+        let uninit_thin = dir.path().join("other/target/shardc/debug/deps");
         assert_eq!(
-            resolve_hydration_log_target_root(None, Some(&uninit_bwob)),
-            Some(dir.path().join("other/bwob"))
+            resolve_hydration_log_target_root(None, Some(&uninit_thin)),
+            Some(dir.path().join("other/target/shardc"))
+        );
+
+        // A repo root literally named `shardc` (without parent `target`) is NOT misidentified.
+        let repo_named_shardc = dir.path().join("shardc/custom-out/debug/deps");
+        assert_eq!(
+            resolve_hydration_log_target_root(None, Some(&repo_named_shardc)),
+            None
+        );
+        let repo_named_shardc_target = dir.path().join("shardc/target/debug/deps");
+        assert_eq!(
+            resolve_hydration_log_target_root(None, Some(&repo_named_shardc_target)),
+            Some(dir.path().join("shardc/target"))
         );
     }
 
@@ -6158,13 +6170,13 @@ pub fn extra_marker_for_svh_diff(_input: TokenStream) -> TokenStream {
                 "--crate-name",
                 "my_crate",
                 "--library-path",
-                "target/bwob/debug/deps",
-                "--library-path=dependency=target/bwob/debug",
+                "target/shardc/debug/deps",
+                "--library-path=dependency=target/shardc/debug",
                 "--library-path=crate=target/crates",
                 "--library-path",
                 "framework=/System/Library/Frameworks",
                 "--extern",
-                "foo=target/bwob/debug/deps/libfoo.rlib",
+                "foo=target/shardc/debug/deps/libfoo.rlib",
                 "src/lib.rs",
             ]),
             cwd,
@@ -6173,14 +6185,14 @@ pub fn extra_marker_for_svh_diff(_input: TokenStream) -> TokenStream {
         assert_eq!(
             rustdoc_parsed.search_dirs,
             vec![
-                cwd.join("target/bwob/debug/deps"),
-                cwd.join("target/bwob/debug"),
+                cwd.join("target/shardc/debug/deps"),
+                cwd.join("target/shardc/debug"),
                 cwd.join("target/crates"),
             ]
         );
         assert_eq!(
             rustdoc_parsed.direct_externs,
-            vec![cwd.join("target/bwob/debug/deps/libfoo.rlib")]
+            vec![cwd.join("target/shardc/debug/deps/libfoo.rlib")]
         );
 
         // Trailing bare `--library-path` terminates cleanly.
@@ -6354,7 +6366,7 @@ pub fn extra_marker_for_svh_diff(_input: TokenStream) -> TokenStream {
             let _ = serve_coordinator_on_listener(listener, state).await;
         });
 
-        let deps_dir = dir.path().join("target/bwob/debug/deps");
+        let deps_dir = dir.path().join("target/shardc/debug/deps");
         fs::create_dir_all(&deps_dir).unwrap();
         let pure_rlib = deps_dir.join("libpure_dep-000.rlib");
         let t_pure = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_050);

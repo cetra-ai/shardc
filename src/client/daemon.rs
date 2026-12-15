@@ -620,7 +620,8 @@ pub struct CrateSpanWire {
     pub duration_ms: u64,
     pub orig_compile_ms: u64,
     pub orig_worker_speed_score: f64,
-    pub bwob_bytes_avoided: u64,
+    #[serde(default)]
+    pub thin_target_bytes_avoided: u64,
     pub fallback_reason: String,
     pub stderr_snippet: String,
     pub local_cores: u32,
@@ -2272,7 +2273,7 @@ fn build_report_request_from_spans(
     let wall_ms = header.wall_ms.max(1);
     let total_crates = u32::try_from(spans.len()).unwrap_or(u32::MAX);
     let mut cache_hits = 0u32;
-    let mut bwob_bytes_skipped = 0u64;
+    let mut thin_target_bytes_skipped = 0u64;
     let mut crate_estimates = Vec::with_capacity(spans.len());
     let mut offload_category_counts: HashMap<String, u32> = HashMap::new();
     let mut fallback_reason_counts: HashMap<String, u32> = HashMap::new();
@@ -2281,7 +2282,8 @@ fn build_report_request_from_spans(
         if span.outcome == CrateOutcomeProto::CrateOutcomeRemoteHit as i32 {
             cache_hits = cache_hits.saturating_add(1);
         }
-        bwob_bytes_skipped = bwob_bytes_skipped.saturating_add(span.bwob_bytes_avoided);
+        thin_target_bytes_skipped =
+            thin_target_bytes_skipped.saturating_add(span.thin_target_bytes_avoided);
         crate_estimates.push(crate::telemetry::compute_crate_estimated_local_ms(
             span.orig_compile_ms,
             span.orig_worker_speed_score,
@@ -2441,7 +2443,7 @@ fn build_report_request_from_spans(
         estimated_local_ms,
         cache_hits,
         total_crates,
-        bwob_bytes_skipped,
+        thin_target_bytes_skipped,
         peak_cores,
         spans: proto_spans,
         offload_category_counts,
@@ -7191,7 +7193,7 @@ async fn try_complete_from_ac_hit(
     match dl_res {
         Ok(dl) => {
             stats.bytes_downloaded = dl.bytes_downloaded;
-            stats.bwob_bytes_avoided = dl.bwob_bytes_avoided;
+            stats.thin_target_bytes_avoided = dl.thin_target_bytes_avoided;
             stats.output_files = result.outputs.len() as u32;
             stats.from_action_cache = true;
             stats.orig_compile_ms = result.orig_compile_ms;
@@ -8128,7 +8130,7 @@ async fn execute_remote_pipeline(
                             Ok(dl) => {
                                 stats.from_action_cache = is_ac_hit;
                                 stats.bytes_downloaded = dl.bytes_downloaded;
-                                stats.bwob_bytes_avoided = dl.bwob_bytes_avoided;
+                                stats.thin_target_bytes_avoided = dl.thin_target_bytes_avoided;
                                 stats.output_files = result.outputs.len() as u32;
                                 stats.orig_compile_ms = if result.orig_compile_ms > 0 {
                                     result.orig_compile_ms
@@ -8680,7 +8682,7 @@ async fn run_execute_shards_uds(
                         .download_ms
                         .saturating_add(dl_started.elapsed().as_millis() as u64);
                     let blobs = match dl_res {
-                        Ok((b, _bwob_avoided)) => b,
+                        Ok((b, _thin_target_avoided)) => b,
                         Err(OutputDownloadError::NotFound(digest)) => {
                             state.forget_remote_digests(
                                 coordinator_url,
@@ -9439,11 +9441,12 @@ async fn download_action_outputs(
     let mut expected_sizes: HashMap<String, u64> = HashMap::with_capacity(result.outputs.len());
     let mut unique_outputs: Vec<(String, u64)> = Vec::with_capacity(result.outputs.len());
     let mut skipped_digests: HashSet<&str> = HashSet::new();
-    let mut bwob_bytes_avoided: u64 = 0;
+    let mut thin_target_bytes_avoided: u64 = 0;
     for output in &result.outputs {
         if omit_stub_eligible && is_stub_eligible_output(&output.rel_path) {
             if skipped_digests.insert(output.digest.as_str()) {
-                bwob_bytes_avoided = bwob_bytes_avoided.saturating_add(output.size_bytes);
+                thin_target_bytes_avoided =
+                    thin_target_bytes_avoided.saturating_add(output.size_bytes);
             }
             continue;
         }
@@ -9558,7 +9561,7 @@ async fn download_action_outputs(
         })??;
         output_blobs.insert(d, data);
     }
-    Ok((output_blobs, bwob_bytes_avoided))
+    Ok((output_blobs, thin_target_bytes_avoided))
 }
 
 async fn open_download_blob_stream<T>(
@@ -10341,7 +10344,7 @@ struct DownloadedActionOutputs {
     output_blobs: HashMap<String, Vec<u8>>,
     staged_output_files: HashMap<String, PathBuf>,
     bytes_downloaded: u64,
-    bwob_bytes_avoided: u64,
+    thin_target_bytes_avoided: u64,
 }
 
 async fn download_outputs_for_pipeline(
@@ -10366,7 +10369,7 @@ async fn download_outputs_for_pipeline(
         )
         .await
     } else {
-        let (output_blobs, bwob_bytes_avoided) = download_action_outputs(
+        let (output_blobs, thin_target_bytes_avoided) = download_action_outputs(
             cas_pool,
             result,
             preloaded,
@@ -10380,7 +10383,7 @@ async fn download_outputs_for_pipeline(
             output_blobs,
             staged_output_files: HashMap::new(),
             bytes_downloaded,
-            bwob_bytes_avoided,
+            thin_target_bytes_avoided,
         })
     }
 }
@@ -10399,11 +10402,12 @@ async fn download_action_outputs_staged(
     let mut expected_sizes: HashMap<String, u64> = HashMap::with_capacity(result.outputs.len());
     let mut unique_outputs: Vec<(String, u64)> = Vec::with_capacity(result.outputs.len());
     let mut skipped_digests: HashSet<&str> = HashSet::new();
-    let mut bwob_bytes_avoided: u64 = 0;
+    let mut thin_target_bytes_avoided: u64 = 0;
     for output in &result.outputs {
         if omit_stub_eligible && is_stub_eligible_output(&output.rel_path) {
             if skipped_digests.insert(output.digest.as_str()) {
-                bwob_bytes_avoided = bwob_bytes_avoided.saturating_add(output.size_bytes);
+                thin_target_bytes_avoided =
+                    thin_target_bytes_avoided.saturating_add(output.size_bytes);
             }
             continue;
         }
@@ -10548,7 +10552,7 @@ async fn download_action_outputs_staged(
         output_blobs,
         staged_output_files,
         bytes_downloaded,
-        bwob_bytes_avoided,
+        thin_target_bytes_avoided,
     })
 }
 
@@ -13682,7 +13686,7 @@ esac
             embeds_canonical_src_path: false,
             embeds_canonical_out_path: false,
         };
-        let (downloaded, bwob_avoided) =
+        let (downloaded, thin_target_avoided) =
             download_action_outputs(&cas_pool, &result, HashMap::new(), false, None, 0)
                 .await
                 .map_err(|e| match e {
@@ -13692,7 +13696,7 @@ esac
                 })
                 .unwrap();
         assert_eq!(downloaded, expected);
-        assert_eq!(bwob_avoided, 0);
+        assert_eq!(thin_target_avoided, 0);
 
         // Duplicate digest size mismatch fails fast with OutputDownloadError::Other.
         let mut bad_size_outputs = outputs.clone();
@@ -17761,14 +17765,14 @@ esac
         use tonic::transport::server::TcpIncoming;
 
         #[derive(Clone)]
-        struct BwobOutputMockCas {
+        struct ThinTargetOutputMockCas {
             cas_d_digest: String,
             cas_d_bytes: Vec<u8>,
             download_requests: Arc<std::sync::Mutex<Vec<String>>>,
         }
 
         #[tonic::async_trait]
-        impl CasService for BwobOutputMockCas {
+        impl CasService for ThinTargetOutputMockCas {
             async fn find_missing_blobs(
                 &self,
                 _request: tonic::Request<FindMissingBlobsRequest>,
@@ -17898,7 +17902,7 @@ esac
         }
 
         #[derive(Clone)]
-        struct BwobOutputMockExec {
+        struct ThinTargetOutputMockExec {
             rmeta_output: OutputFile,
             rlib_output: OutputFile,
             inline_d_output: OutputFile,
@@ -17909,7 +17913,7 @@ esac
         }
 
         #[tonic::async_trait]
-        impl ExecutionService for BwobOutputMockExec {
+        impl ExecutionService for ThinTargetOutputMockExec {
             async fn get_cluster_status(
                 &self,
                 _request: tonic::Request<GetClusterStatusRequest>,
@@ -18077,12 +18081,12 @@ esac
         let recorded_gar = Arc::new(std::sync::Mutex::new(Vec::new()));
         let recorded_exec = Arc::new(std::sync::Mutex::new(Vec::new()));
 
-        let mock_cas = BwobOutputMockCas {
+        let mock_cas = ThinTargetOutputMockCas {
             cas_d_digest: cas_d_digest.clone(),
             cas_d_bytes: cas_d_bytes.clone(),
             download_requests: Arc::clone(&download_requests),
         };
-        let mock_exec = BwobOutputMockExec {
+        let mock_exec = ThinTargetOutputMockExec {
             rmeta_output,
             rlib_output,
             inline_d_output,
@@ -23256,7 +23260,7 @@ esac
     }
 
     #[tokio::test]
-    async fn execute_remote_pipeline_populates_trace_stats_on_miss_hit_and_bwob() {
+    async fn execute_remote_pipeline_populates_trace_stats_on_miss_hit_and_thin_target() {
         use crate::proto::cas_service_server::{CasService, CasServiceServer};
         use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
         use crate::proto::{
@@ -23313,7 +23317,7 @@ esac
                     size_bytes: rmeta_bytes.len() as u64,
                     is_executable: false,
                 },
-                // Duplicate skipped digest must not be double-counted in bwob_bytes_avoided.
+                // Duplicate skipped digest must not be double-counted in thin_target_bytes_avoided.
                 OutputFile {
                     rel_path: "out/libfoo_dup.rmeta".to_string(),
                     digest: rmeta_digest.clone(),
@@ -23660,9 +23664,9 @@ esac
         let empty_specs = HashMap::new();
         let empty_stubs = HashMap::new();
         let action_key = compute_action_key(&req);
-        let expected_bwob_avoided = (rlib_bytes.len() + rmeta_bytes.len()) as u64;
+        let expected_thin_target_avoided = (rlib_bytes.len() + rmeta_bytes.len()) as u64;
 
-        // 1. Remote miss with non-inline upload + BwoB skipped outputs.
+        // 1. Remote miss with non-inline upload + thin ./target skipped outputs.
         match execute_remote_pipeline(
             &state,
             &coord_url,
@@ -23686,7 +23690,7 @@ esac
                 assert!(!stats.from_action_cache);
                 assert_eq!(stats.bytes_uploaded, src_bytes.len() as u64);
                 assert_eq!(stats.bytes_downloaded, dep_bytes.len() as u64);
-                assert_eq!(stats.bwob_bytes_avoided, expected_bwob_avoided);
+                assert_eq!(stats.thin_target_bytes_avoided, expected_thin_target_avoided);
                 assert_eq!(stats.output_files, 4);
                 assert_eq!(stats.remote_exec_ms, 42);
                 assert!(!stats.was_sharded);
@@ -23694,7 +23698,7 @@ esac
             other => panic!("expected Completed on miss, got {other:?}"),
         }
 
-        // 2. GetActionResult cache hit with BwoB skipped outputs (fresh daemon state so
+        // 2. GetActionResult cache hit with thin ./target skipped outputs (fresh daemon state so
         //    the large input is not skipped as known and Step 2 GetActionResult runs).
         *mode.lock().unwrap() = MockExecMode::GarHit;
         let state_gar = make_daemon_state_for_test(dir.path());
@@ -23721,7 +23725,7 @@ esac
                 assert!(stats.from_action_cache);
                 assert_eq!(stats.bytes_uploaded, 0);
                 assert_eq!(stats.bytes_downloaded, dep_bytes.len() as u64);
-                assert_eq!(stats.bwob_bytes_avoided, expected_bwob_avoided);
+                assert_eq!(stats.thin_target_bytes_avoided, expected_thin_target_avoided);
                 assert_eq!(stats.output_files, 4);
                 assert_eq!(stats.remote_exec_ms, 0);
             }
@@ -23753,7 +23757,7 @@ esac
                 assert!(stats.from_action_cache);
                 assert_eq!(stats.bytes_uploaded, 0);
                 assert_eq!(stats.bytes_downloaded, dep_bytes.len() as u64);
-                assert_eq!(stats.bwob_bytes_avoided, expected_bwob_avoided);
+                assert_eq!(stats.thin_target_bytes_avoided, expected_thin_target_avoided);
                 assert_eq!(stats.remote_exec_ms, 0);
             }
             other => panic!("expected Completed on Execute-stream AC hit, got {other:?}"),
@@ -28566,7 +28570,7 @@ esac
                          duration_ms: u64,
                          orig_compile_ms: u64,
                          orig_worker_speed_score: f64,
-                         bwob_bytes_avoided: u64,
+                         thin_target_bytes_avoided: u64,
                          stderr_snippet: String| CrateSpanWire {
             crate_name: name.to_string(),
             kind: kind as i32,
@@ -28575,7 +28579,7 @@ esac
             duration_ms,
             orig_compile_ms,
             orig_worker_speed_score,
-            bwob_bytes_avoided,
+            thin_target_bytes_avoided,
             fallback_reason: String::new(),
             stderr_snippet,
             local_cores: 4,
@@ -28684,7 +28688,7 @@ esac
         assert_eq!(req.status, BuildStatusProto::BuildStatusPassed as i32);
         assert_eq!(req.total_crates, 5);
         assert_eq!(req.cache_hits, 1);
-        assert_eq!(req.bwob_bytes_skipped, 5120);
+        assert_eq!(req.thin_target_bytes_skipped, 5120);
         assert_eq!(req.peak_cores, 3);
         assert_eq!(req.estimated_local_ms, 8_000);
         // start_ms is clamped to wall_ms = 300
@@ -28952,7 +28956,7 @@ esac
                 duration_ms: 5,
                 orig_compile_ms: 50,
                 orig_worker_speed_score: 2.0,
-                bwob_bytes_avoided: 0,
+                thin_target_bytes_avoided: 0,
                 fallback_reason: String::new(),
                 stderr_snippet: String::new(),
                 local_cores: 8,
@@ -28975,7 +28979,7 @@ esac
                 duration_ms: 1,
                 orig_compile_ms: 0,
                 orig_worker_speed_score: 0.0,
-                bwob_bytes_avoided: 0,
+                thin_target_bytes_avoided: 0,
                 fallback_reason: if idx < 4 {
                     "darwin_debuginfo_local_link".to_string()
                 } else {
@@ -28999,7 +29003,7 @@ esac
             duration_ms: 200,
             orig_compile_ms: 400,
             orig_worker_speed_score: 2.0,
-            bwob_bytes_avoided: 0,
+            thin_target_bytes_avoided: 0,
             fallback_reason: "should_not_count_as_local_fallback".to_string(),
             stderr_snippet: String::new(),
             local_cores: 8,
@@ -29018,7 +29022,7 @@ esac
             duration_ms: 300,
             orig_compile_ms: 500,
             orig_worker_speed_score: 2.0,
-            bwob_bytes_avoided: 0,
+            thin_target_bytes_avoided: 0,
             fallback_reason: String::new(),
             stderr_snippet: String::new(),
             local_cores: 8,
@@ -29037,7 +29041,7 @@ esac
             duration_ms: 50,
             orig_compile_ms: 0,
             orig_worker_speed_score: 0.0,
-            bwob_bytes_avoided: 0,
+            thin_target_bytes_avoided: 0,
             fallback_reason: String::new(),
             stderr_snippet: String::new(),
             local_cores: 8,
@@ -29056,7 +29060,7 @@ esac
             duration_ms: 100,
             orig_compile_ms: 0,
             orig_worker_speed_score: 0.0,
-            bwob_bytes_avoided: 0,
+            thin_target_bytes_avoided: 0,
             fallback_reason: "should_not_count_on_error".to_string(),
             stderr_snippet: "error: nope".to_string(),
             local_cores: 8,
@@ -29134,7 +29138,7 @@ esac
             duration_ms: 25,
             orig_compile_ms: 50,
             orig_worker_speed_score: 2.0,
-            bwob_bytes_avoided: 0,
+            thin_target_bytes_avoided: 0,
             fallback_reason: String::new(),
             stderr_snippet: String::new(),
             local_cores: 8,

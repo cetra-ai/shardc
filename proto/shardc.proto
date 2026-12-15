@@ -348,7 +348,7 @@ message ExecuteRequest {
   bool omit_output_blobs = 20; // non-keyed; never hashed into ActionKey
   // Optional client CAS session lease ID; pins referenced/emitted digests while active (non-keyed).
   string session_id = 21;
-  // When true (with local_idle_slots == 0), Coordinator waits up to bwob_queue_wait_ms instead of queue_wait_ms (non-keyed).
+  // When true (with local_idle_slots == 0), Coordinator waits up to thin_target_queue_wait_ms instead of queue_wait_ms (non-keyed).
   bool prefer_remote_queue = 22;
   LinkMode link_mode = 23;
   optional GlibcVersion min_worker_glibc = 24;
@@ -1212,7 +1212,7 @@ message ReportBuildRequest {
   uint64 estimated_local_ms = 9;
   uint32 cache_hits = 10;
   uint32 total_crates = 11;
-  uint64 bwob_bytes_skipped = 12;
+  uint64 thin_target_bytes_skipped = 12;
   uint32 peak_cores = 13;
   repeated CrateSpanProto spans = 14;
   map<string, uint32> offload_category_counts = 15;
@@ -1238,7 +1238,7 @@ message BuildSummaryProto {
   uint64 estimated_local_ms = 11;
   uint32 cache_hits = 12;
   uint32 total_crates = 13;
-  uint64 bwob_bytes_skipped = 14;
+  uint64 thin_target_bytes_skipped = 14;
   uint32 peak_cores = 15;
   map<string, uint32> offload_category_counts = 16;
   map<string, uint32> fallback_reason_counts = 17;
@@ -1249,7 +1249,7 @@ message BuildAggregatesProto {
   uint64 total_builds = 1;
   uint64 total_wall_ms = 2;
   uint64 total_estimated_local_ms = 3;
-  uint64 total_bwob_bytes_skipped = 4;
+  uint64 total_thin_target_bytes_skipped = 4;
   uint32 peak_burst_cores = 5;
 }
 

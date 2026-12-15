@@ -24,7 +24,7 @@ const DEFAULT_LIST_LIMIT: u32 = 50;
 const MAX_LIST_LIMIT: u32 = 200;
 const MAX_BUILD_WALL_MS: u64 = 86_400_000;
 const MAX_BUILD_ESTIMATED_LOCAL_MS: u64 = 86_400_000 * 1024;
-const MAX_BWOB_BYTES_SKIPPED: u64 = 100 * 1024 * 1024 * 1024;
+const MAX_THIN_TARGET_BYTES_SKIPPED: u64 = 100 * 1024 * 1024 * 1024;
 const MAX_COUNT_MAP_KEYS: usize = 32;
 const MAX_DEPS_PER_SPAN: usize = 256;
 pub const MAX_LIST_CURSOR_BYTES: usize = 512;
@@ -48,7 +48,7 @@ CREATE TABLE IF NOT EXISTS builds (
     estimated_local_ms INTEGER NOT NULL,
     cache_hits INTEGER NOT NULL,
     total_crates INTEGER NOT NULL,
-    bwob_bytes_skipped INTEGER NOT NULL,
+    thin_target_bytes_skipped INTEGER NOT NULL,
     peak_cores INTEGER NOT NULL,
     crate_names_index TEXT NOT NULL,
     spans_json TEXT NOT NULL,
@@ -89,7 +89,7 @@ SELECT
     estimated_local_ms,
     cache_hits,
     total_crates,
-    bwob_bytes_skipped,
+    thin_target_bytes_skipped,
     peak_cores,
     offload_category_counts_json,
     fallback_reason_counts_json,
@@ -129,7 +129,7 @@ SELECT
     estimated_local_ms,
     cache_hits,
     total_crates,
-    bwob_bytes_skipped,
+    thin_target_bytes_skipped,
     peak_cores,
     offload_category_counts_json,
     fallback_reason_counts_json,
@@ -397,6 +397,14 @@ fn migrate_builds_schema(conn: &Connection) -> anyhow::Result<()> {
     let existing_cols: std::collections::HashSet<String> = stmt
         .query_map([], |row| row.get::<_, String>(1))?
         .collect::<Result<_, _>>()?;
+    if existing_cols.contains("bwob_bytes_skipped")
+        && !existing_cols.contains("thin_target_bytes_skipped")
+    {
+        conn.execute(
+            "ALTER TABLE builds RENAME COLUMN bwob_bytes_skipped TO thin_target_bytes_skipped",
+            [],
+        )?;
+    }
     for (col, ddl) in [
         (
             "offload_category_counts_json",
@@ -451,7 +459,7 @@ fn summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BuildSummaryPro
     let estimated_local_ms: i64 = row.get(10)?;
     let cache_hits: i64 = row.get(11)?;
     let total_crates: i64 = row.get(12)?;
-    let bwob_bytes_skipped: i64 = row.get(13)?;
+    let thin_target_bytes_skipped: i64 = row.get(13)?;
     let peak_cores: i64 = row.get(14)?;
     let offload_category_counts_json: String = row.get(15)?;
     let fallback_reason_counts_json: String = row.get(16)?;
@@ -475,7 +483,7 @@ fn summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BuildSummaryPro
         estimated_local_ms: u64::try_from(estimated_local_ms.max(0)).unwrap_or(0),
         cache_hits: u32::try_from(cache_hits.max(0)).unwrap_or(u32::MAX),
         total_crates: u32::try_from(total_crates.max(0)).unwrap_or(u32::MAX),
-        bwob_bytes_skipped: u64::try_from(bwob_bytes_skipped.max(0)).unwrap_or(0),
+        thin_target_bytes_skipped: u64::try_from(thin_target_bytes_skipped.max(0)).unwrap_or(0),
         peak_cores: u32::try_from(peak_cores.max(0)).unwrap_or(u32::MAX),
         offload_category_counts,
         fallback_reason_counts,
@@ -615,8 +623,8 @@ impl BuildStore {
             req.estimated_local_ms
                 .clamp(1, MAX_BUILD_ESTIMATED_LOCAL_MS),
         );
-        let bwob_bytes_skipped =
-            clamp_u64_to_i64(req.bwob_bytes_skipped.min(MAX_BWOB_BYTES_SKIPPED));
+        let thin_target_bytes_skipped =
+            clamp_u64_to_i64(req.thin_target_bytes_skipped.min(MAX_THIN_TARGET_BYTES_SKIPPED));
         let cache_hits = i64::from(req.cache_hits.min(req.total_crates));
         let total_crates = i64::from(req.total_crates);
         let peak_cores = i64::from(req.peak_cores.min(65_536));
@@ -767,7 +775,7 @@ impl BuildStore {
                 estimated_local_ms,
                 cache_hits,
                 total_crates,
-                bwob_bytes_skipped,
+                thin_target_bytes_skipped,
                 peak_cores,
                 crate_names_index,
                 spans_json,
@@ -790,7 +798,7 @@ impl BuildStore {
                 estimated_local_ms,
                 cache_hits,
                 total_crates,
-                bwob_bytes_skipped,
+                thin_target_bytes_skipped,
                 peak_cores,
                 crate_names_index,
                 spans_json,
@@ -858,13 +866,13 @@ impl BuildStore {
             .lock()
             .map_err(|_| anyhow::anyhow!("builds db mutex poisoned"))?;
 
-        let (total_builds_i64, total_wall_i64, total_est_i64, total_bwob_i64, peak_burst_i64) =
+        let (total_builds_i64, total_wall_i64, total_est_i64, total_thin_target_i64, peak_burst_i64) =
             conn.query_row(
                 "SELECT
                     COUNT(*),
                     COALESCE(SUM(wall_ms), 0),
                     COALESCE(SUM(estimated_local_ms), 0),
-                    COALESCE(SUM(bwob_bytes_skipped), 0),
+                    COALESCE(SUM(thin_target_bytes_skipped), 0),
                     COALESCE(MAX(peak_cores), 0)
                  FROM builds
                  WHERE tenant_id = ?1
@@ -888,9 +896,9 @@ impl BuildStore {
                 total_est_i64,
                 "total_estimated_local_ms",
             )?,
-            total_bwob_bytes_skipped: nonneg_i64_to_u64(
-                total_bwob_i64,
-                "total_bwob_bytes_skipped",
+            total_thin_target_bytes_skipped: nonneg_i64_to_u64(
+                total_thin_target_i64,
+                "total_thin_target_bytes_skipped",
             )?,
             peak_burst_cores: nonneg_i64_to_u32(peak_burst_i64, "peak_burst_cores")?,
         };
@@ -910,7 +918,7 @@ impl BuildStore {
                 estimated_local_ms,
                 cache_hits,
                 total_crates,
-                bwob_bytes_skipped,
+                thin_target_bytes_skipped,
                 peak_cores,
                 offload_category_counts_json,
                 fallback_reason_counts_json,
@@ -999,13 +1007,13 @@ impl BuildStore {
             .lock()
             .map_err(|_| anyhow::anyhow!("builds db mutex poisoned"))?;
 
-        let (total_builds_i64, total_wall_i64, total_est_i64, total_bwob_i64, peak_burst_i64) =
+        let (total_builds_i64, total_wall_i64, total_est_i64, total_thin_target_i64, peak_burst_i64) =
             conn.query_row(
                 "SELECT
                     COUNT(*),
                     COALESCE(SUM(wall_ms), 0),
                     COALESCE(SUM(estimated_local_ms), 0),
-                    COALESCE(SUM(bwob_bytes_skipped), 0),
+                    COALESCE(SUM(thin_target_bytes_skipped), 0),
                     COALESCE(MAX(peak_cores), 0)
                  FROM builds
                  WHERE (?1 IS NULL OR started_at_unix_ms >= ?1)",
@@ -1028,9 +1036,9 @@ impl BuildStore {
                 total_est_i64,
                 "total_estimated_local_ms",
             )?,
-            total_bwob_bytes_skipped: nonneg_i64_to_u64(
-                total_bwob_i64,
-                "total_bwob_bytes_skipped",
+            total_thin_target_bytes_skipped: nonneg_i64_to_u64(
+                total_thin_target_i64,
+                "total_thin_target_bytes_skipped",
             )?,
             peak_burst_cores: nonneg_i64_to_u32(peak_burst_i64, "peak_burst_cores")?,
         };
@@ -1098,7 +1106,7 @@ impl BuildStore {
                     estimated_local_ms,
                     cache_hits,
                     total_crates,
-                    bwob_bytes_skipped,
+                    thin_target_bytes_skipped,
                     peak_cores,
                     offload_category_counts_json,
                     fallback_reason_counts_json,
@@ -1172,7 +1180,7 @@ mod tests {
             estimated_local_ms: 4800,
             cache_hits: 3,
             total_crates: 5,
-            bwob_bytes_skipped: 2048,
+            thin_target_bytes_skipped: 2048,
             peak_cores: 8,
             spans: vec![CrateSpanProto {
                 crate_name: "alpha_crate".to_string(),
@@ -1206,7 +1214,7 @@ mod tests {
         assert_eq!(empty_agg.total_builds, 0);
         assert_eq!(empty_agg.total_wall_ms, 0);
         assert_eq!(empty_agg.total_estimated_local_ms, 0);
-        assert_eq!(empty_agg.total_bwob_bytes_skipped, 0);
+        assert_eq!(empty_agg.total_thin_target_bytes_skipped, 0);
         assert_eq!(empty_agg.peak_burst_cores, 0);
 
         // File-backed store checks 0o600 permissions, WAL, reload, sanitization, and search.
@@ -1236,7 +1244,7 @@ mod tests {
         req1.status = -7; // unknown -> normalized to 0
         req1.wall_ms = 0; // clamped to 1
         req1.cache_hits = 99; // clamped to total_crates (5)
-        req1.bwob_bytes_skipped = u64::MAX; // clamped to 100 GiB
+        req1.thin_target_bytes_skipped = u64::MAX; // clamped to 100 GiB
         req1.spans[0].kind = 42; // unknown -> normalized to 0
         req1.spans[0].outcome = 77; // unknown -> normalized to 0
         req1.spans[0].stderr_snippet = "Authorization: Bearer tok_999".to_string();
@@ -1299,7 +1307,7 @@ mod tests {
         assert_eq!(sum1.status, 0);
         assert_eq!(sum1.wall_ms, 1);
         assert_eq!(sum1.cache_hits, 5);
-        assert_eq!(sum1.bwob_bytes_skipped, MAX_BWOB_BYTES_SKIPPED);
+        assert_eq!(sum1.thin_target_bytes_skipped, MAX_THIN_TARGET_BYTES_SKIPPED);
         assert_eq!(spans1.len(), 1);
         assert_eq!(spans1[0].kind, 0);
         assert_eq!(spans1[0].outcome, 0);
@@ -1761,6 +1769,7 @@ mod tests {
             .unwrap();
         assert!(legacy_sum.offload_category_counts.is_empty());
         assert!(legacy_sum.fallback_reason_counts.is_empty());
+        assert_eq!(legacy_sum.thin_target_bytes_skipped, 0);
         assert_eq!(legacy_spans.len(), 1);
         assert_eq!(legacy_spans[0].crate_name, "old_crate");
         assert_eq!(legacy_spans[0].target_triple, "");
@@ -1789,25 +1798,25 @@ mod tests {
         assert_eq!(empty_agg.total_builds, 0);
         assert_eq!(empty_agg.total_wall_ms, 0);
         assert_eq!(empty_agg.total_estimated_local_ms, 0);
-        assert_eq!(empty_agg.total_bwob_bytes_skipped, 0);
+        assert_eq!(empty_agg.total_thin_target_bytes_skipped, 0);
         assert_eq!(empty_agg.peak_burst_cores, 0);
 
         let mut acme_early = sample_req("acme/early", 1_700_000_001_000);
         acme_early.wall_ms = 100;
         acme_early.estimated_local_ms = 500;
-        acme_early.bwob_bytes_skipped = 1024;
+        acme_early.thin_target_bytes_skipped = 1024;
         acme_early.peak_cores = 4;
 
         let mut beta_mid = sample_req("beta/mid", 1_700_000_002_000);
         beta_mid.wall_ms = 250;
         beta_mid.estimated_local_ms = 1_250;
-        beta_mid.bwob_bytes_skipped = 4096;
+        beta_mid.thin_target_bytes_skipped = 4096;
         beta_mid.peak_cores = 32;
 
         let mut acme_late = sample_req("acme/late", 1_700_000_003_000);
         acme_late.wall_ms = 400;
         acme_late.estimated_local_ms = 2_000;
-        acme_late.bwob_bytes_skipped = 2048;
+        acme_late.thin_target_bytes_skipped = 2048;
         acme_late.peak_cores = 16;
 
         let id_acme_early = store.record_build("acme", acme_early).unwrap();
@@ -1829,7 +1838,7 @@ mod tests {
         assert_eq!(agg.total_builds, 3);
         assert_eq!(agg.total_wall_ms, 750);
         assert_eq!(agg.total_estimated_local_ms, 3_750);
-        assert_eq!(agg.total_bwob_bytes_skipped, 7_168);
+        assert_eq!(agg.total_thin_target_bytes_skipped, 7_168);
         assert_eq!(agg.peak_burst_cores, 32);
     }
 
@@ -1848,7 +1857,7 @@ mod tests {
         req_acme.source = BuildSourceProto::BuildSourceLaptop as i32;
         req_acme.wall_ms = 300;
         req_acme.estimated_local_ms = 1_000;
-        req_acme.bwob_bytes_skipped = 512;
+        req_acme.thin_target_bytes_skipped = 512;
         req_acme.peak_cores = 8;
         req_acme.spans[0].crate_name = "alpha_crate".to_string();
         let id_acme = store.record_build("acme", req_acme).unwrap();
@@ -1858,7 +1867,7 @@ mod tests {
         req_beta.source = BuildSourceProto::BuildSourceGithubActions as i32;
         req_beta.wall_ms = 700;
         req_beta.estimated_local_ms = 3_500;
-        req_beta.bwob_bytes_skipped = 4096;
+        req_beta.thin_target_bytes_skipped = 4096;
         req_beta.peak_cores = 24;
         req_beta.spans[0].crate_name = "Special_Crate%Name".to_string();
         let id_beta = store.record_build("beta_org", req_beta).unwrap();
@@ -1957,7 +1966,7 @@ mod tests {
         assert_eq!(recent_agg.total_builds, 1);
         assert_eq!(recent_agg.total_wall_ms, 700);
         assert_eq!(recent_agg.total_estimated_local_ms, 3_500);
-        assert_eq!(recent_agg.total_bwob_bytes_skipped, 4096);
+        assert_eq!(recent_agg.total_thin_target_bytes_skipped, 4096);
         assert_eq!(recent_agg.peak_burst_cores, 24);
 
         // Limit clamping: 0 -> 50 (DEFAULT_LIST_LIMIT), >200 -> 200 (MAX_LIST_LIMIT).
@@ -2447,7 +2456,7 @@ mod tests {
                     "INSERT INTO builds (
                         tenant_id, build_id, repo, branch, commit_sha, command,
                         source, status, started_at_unix_ms, wall_ms, estimated_local_ms,
-                        cache_hits, total_crates, bwob_bytes_skipped, peak_cores,
+                        cache_hits, total_crates, thin_target_bytes_skipped, peak_cores,
                         crate_names_index, spans_json, created_at_unix_secs
                     ) VALUES (?1, ?2, 'org/r', 'main', 'abc', 'cargo build',
                         1, ?3, ?4, 100, 200, 1, 1, 0, 4, '', '[]', 1700000000)",
@@ -2497,5 +2506,85 @@ mod tests {
                 ("beta".to_string(), "bld_other".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn builds_store_migrates_legacy_bwob_bytes_skipped_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy_bwob_col.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE builds (
+                    tenant_id TEXT NOT NULL,
+                    build_id TEXT NOT NULL,
+                    repo TEXT NOT NULL,
+                    branch TEXT NOT NULL,
+                    commit_sha TEXT NOT NULL,
+                    command TEXT NOT NULL,
+                    source INTEGER NOT NULL,
+                    status INTEGER NOT NULL,
+                    started_at_unix_ms INTEGER NOT NULL,
+                    wall_ms INTEGER NOT NULL,
+                    estimated_local_ms INTEGER NOT NULL,
+                    cache_hits INTEGER NOT NULL,
+                    total_crates INTEGER NOT NULL,
+                    bwob_bytes_skipped INTEGER NOT NULL,
+                    peak_cores INTEGER NOT NULL,
+                    crate_names_index TEXT NOT NULL,
+                    spans_json TEXT NOT NULL,
+                    offload_category_counts_json TEXT NOT NULL DEFAULT '{}',
+                    fallback_reason_counts_json TEXT NOT NULL DEFAULT '{}',
+                    client_version TEXT NOT NULL DEFAULT '',
+                    created_at_unix_secs INTEGER NOT NULL,
+                    PRIMARY KEY (tenant_id, build_id)
+                );
+                INSERT INTO builds (
+                    tenant_id, build_id, repo, branch, commit_sha, command,
+                    source, status, started_at_unix_ms, wall_ms, estimated_local_ms,
+                    cache_hits, total_crates, bwob_bytes_skipped, peak_cores,
+                    crate_names_index, spans_json, created_at_unix_secs
+                ) VALUES (
+                    'acme', 'bld_legacy_bwob', 'org/app', 'main', 'abc123', 'cargo check',
+                    1, 1, 1700000000000, 250, 1200,
+                    3, 5, 987654, 16,
+                    'alpha', '[]', 1700000000
+                );",
+            )
+            .unwrap();
+        }
+
+        let store = BuildStore::open(&db_path).unwrap();
+        let (summary, _) = store
+            .get_build("acme", "bld_legacy_bwob")
+            .unwrap()
+            .expect("migrated row must still be readable");
+        assert_eq!(summary.thin_target_bytes_skipped, 987_654);
+
+        let page = store
+            .list_builds("acme", 10, None, None, None, None, None)
+            .unwrap();
+        assert_eq!(page.aggregates.total_thin_target_bytes_skipped, 987_654);
+
+        // Verify column rename via PRAGMA table_info and re-open idempotency.
+        {
+            let conn = store.db.lock().unwrap();
+            let mut stmt = conn.prepare("PRAGMA table_info(builds)").unwrap();
+            let cols: std::collections::HashSet<String> = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert!(cols.contains("thin_target_bytes_skipped"));
+            assert!(!cols.contains("bwob_bytes_skipped"));
+        }
+        drop(store);
+
+        let reopened = BuildStore::open(&db_path).unwrap();
+        let new_id = reopened
+            .record_build("acme", sample_req("org/new", 1_700_000_010_000))
+            .unwrap();
+        let (new_sum, _) = reopened.get_build("acme", &new_id).unwrap().unwrap();
+        assert_eq!(new_sum.thin_target_bytes_skipped, 2048);
     }
 }

@@ -19,7 +19,7 @@ set -eu
 # Why a passive `cargo` shim instead of only `RUSTC_WRAPPER=shardc`:
 #   - Plain `RUSTC_WRAPPER` only intercepts individual `rustc` calls, leaving
 #     Cargo capped at your local CPU cores instead of bursting to 32-512 cloud
-#     CPUs, skipping daemon prewarm & BwoB hydration summaries, missing
+#     CPUs, skipping daemon prewarm & thin ./target hydration summaries, missing
 #     build-level waterfall telemetry & exact DAG critical paths, and risking
 #     conflicts with existing `sccache`/`kache` configs.
 #   - The shim forwards `cargo ...` to `shardc cargo ...` (and falls back

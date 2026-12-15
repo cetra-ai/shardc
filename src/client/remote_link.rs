@@ -40,15 +40,17 @@ pub(crate) fn should_set_no_cache_for_remote_link(
     }
 }
 
-/// Returns whether remote execution should wait in the extended BwoB remote queue rather than
+/// Returns whether remote execution should wait in the extended thin `./target` remote queue rather than
 /// overflowing to local execution (`thin-client` mode or stub hydration above the local threshold).
 pub(crate) fn should_prefer_remote_queue(
-    bwob_enabled: bool,
-    bwob_local_overflow: bool,
+    thin_target_enabled: bool,
+    thin_target_local_overflow: bool,
     stub_bytes_to_hydrate: u64,
-    bwob_max_local_hydrate_bytes: u64,
+    thin_target_max_local_hydrate_bytes: u64,
 ) -> bool {
-    bwob_enabled && (!bwob_local_overflow || stub_bytes_to_hydrate > bwob_max_local_hydrate_bytes)
+    thin_target_enabled
+        && (!thin_target_local_overflow
+            || stub_bytes_to_hydrate > thin_target_max_local_hydrate_bytes)
 }
 
 pub(crate) fn is_split_debuginfo_remote_supported(

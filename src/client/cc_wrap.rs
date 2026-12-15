@@ -12,7 +12,9 @@ use anyhow::Context;
 use crate::client::classify::lexical_normalize;
 use crate::client::daemon::{CObjectGetOutcome, CrateSpanWire, DaemonClient, ExecuteCRemoteOutcome};
 use crate::config::{Config, MAX_C_OBJECT_STDIO_BYTES};
-use crate::proto::{BuildSourceProto, CrateKindProto, CrateOutcomeProto};
+#[cfg(test)]
+use crate::proto::BuildSourceProto;
+use crate::proto::{CrateKindProto, CrateOutcomeProto};
 use crate::worker::codegen_plugin::is_safe_filename;
 
 const CC_CACHE_KEY_DOMAIN: &str = "shardc-cc-key-v1";
@@ -1422,7 +1424,7 @@ async fn maybe_record_c_telemetry_span(
         duration_ms: (start_instant.elapsed().as_millis() as u64).max(1),
         orig_compile_ms: 0,
         orig_worker_speed_score: 0.0,
-        bwob_bytes_avoided: 0,
+        thin_target_bytes_avoided: 0,
         fallback_reason: fallback_reason_str,
         stderr_snippet,
         local_cores,

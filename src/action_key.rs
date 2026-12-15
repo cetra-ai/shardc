@@ -468,7 +468,7 @@ pub fn should_skip_action_cache(req: &ExecuteRequest) -> bool {
 
 /// Overlapped live upload (`M7c-2`) is strictly restricted to uncached, materialized
 /// outputs (`!req.omit_output_blobs`): cached actions must commit to CAS before AC write,
-/// and BwoB stub actions (`omit_output_blobs = true`) are not downloaded by the client and
+/// and thin `./target` stub actions (`omit_output_blobs = true`) are not downloaded by the client and
 /// could race downstream dependent crates' `FindMissingBlobs` if not yet committed.
 pub fn should_allow_overlapped_upload(req: &ExecuteRequest) -> bool {
     should_skip_action_cache(req) && !req.omit_output_blobs
@@ -2200,7 +2200,7 @@ mod tests {
     }
 
     #[test]
-    fn should_allow_overlapped_upload_gates_on_uncached_and_non_bwob() {
+    fn should_allow_overlapped_upload_gates_on_uncached_and_non_thin_target() {
         // 1. WorkerNativeLibc non-proc-macro binary (omit_output_blobs = false) -> true.
         let mut native_link_bin = sample_request();
         native_link_bin.link_mode = crate::proto::LinkMode::WorkerNativeLibc as i32;
@@ -2226,7 +2226,7 @@ mod tests {
         assert!(!should_skip_action_cache(&client_link_bin));
         assert!(!should_allow_overlapped_upload(&client_link_bin));
 
-        // 2. no_cache = true non-BwoB build -> true.
+        // 2. no_cache = true non-thin-target build -> true.
         let mut no_cache_rlib = sample_request();
         no_cache_rlib.no_cache = true;
         no_cache_rlib.omit_output_blobs = false;
@@ -2250,12 +2250,12 @@ mod tests {
         assert!(!should_skip_action_cache(&cached_proc_macro));
         assert!(!should_allow_overlapped_upload(&cached_proc_macro));
 
-        // 5. no_cache = true with omit_output_blobs = true (BwoB stub action) -> false.
-        let mut no_cache_bwob = sample_request();
-        no_cache_bwob.no_cache = true;
-        no_cache_bwob.omit_output_blobs = true;
-        assert!(should_skip_action_cache(&no_cache_bwob));
-        assert!(!should_allow_overlapped_upload(&no_cache_bwob));
+        // 5. no_cache = true with omit_output_blobs = true (thin-target stub action) -> false.
+        let mut no_cache_thin_target = sample_request();
+        no_cache_thin_target.no_cache = true;
+        no_cache_thin_target.omit_output_blobs = true;
+        assert!(should_skip_action_cache(&no_cache_thin_target));
+        assert!(!should_allow_overlapped_upload(&no_cache_thin_target));
     }
 
     #[test]

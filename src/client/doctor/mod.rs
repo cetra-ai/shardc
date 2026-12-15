@@ -343,7 +343,7 @@ pub fn evaluate_agent_env(facts: &AgentEnvFacts) -> AgentEnvAssessment {
             .collect::<Vec<_>>()
             .join(", ");
         let warning = format!(
-            "detected raw wrapper env var(s) pointing to shardc ({vars}); setting RUSTC_WRAPPER, RUSTC_WORKSPACE_WRAPPER, CARGO_BUILD_RUSTC_WRAPPER, or CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER directly bypasses shardc cargo -j scaling, BwoB, C/C++ caching, and rustdoc hydration"
+            "detected raw wrapper env var(s) pointing to shardc ({vars}); setting RUSTC_WRAPPER, RUSTC_WORKSPACE_WRAPPER, CARGO_BUILD_RUSTC_WRAPPER, or CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER directly bypasses shardc cargo -j scaling, thin ./target, C/C++ caching, and rustdoc hydration"
         );
         (
             Some(warning.clone()),
@@ -352,7 +352,7 @@ pub fn evaluate_agent_env(facts: &AgentEnvFacts) -> AgentEnvAssessment {
                 label: "Wrapper env".to_string(),
                 status: CheckStatus::Warn,
                 primary: format!("{keys} set"),
-                meta: Some("bypasses cargo shim scaling & BwoB".to_string()),
+                meta: Some("bypasses cargo shim scaling & thin ./target".to_string()),
                 detail: Some(warning),
                 fix_id: Some(FIX_UNSET_RUSTC_WRAPPER.to_string()),
             },

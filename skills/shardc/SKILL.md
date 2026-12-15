@@ -39,11 +39,11 @@ shardc doctor
   ```
   `shardc cargo` automatically:
   1. Scales `CARGO_BUILD_JOBS` to `cluster_cores + local_cores`
-  2. Enables Build-Without-Bytes (BwoB) lazy artifact hydration for fast `check` / `test`
+  2. Enables Thin `./target` (`--thin-target`) lazy artifact hydration for fast `check` / `test`
   3. Injects C/C++ caching wrappers (`HOST_CC` / `HOST_CXX` / `CC_<triple>`)
   4. Wraps `rustdoc` hydration and records build telemetry
 
-- **Do NOT set bare `RUSTC_WRAPPER=shardc` directly.** Setting `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`, `CARGO_BUILD_RUSTC_WRAPPER`, or `CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER` bypasses `-j` scaling, BwoB, C/C++ caching, and `rustdoc` wrapping. If you use `shardc mcp`, `shardc_cargo` automatically strips those variables before invoking `shardc cargo`.
+- **Do NOT set bare `RUSTC_WRAPPER=shardc` directly.** Setting `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`, `CARGO_BUILD_RUSTC_WRAPPER`, or `CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER` bypasses `-j` scaling, Thin `./target`, C/C++ caching, and `rustdoc` wrapping. If you use `shardc mcp`, `shardc_cargo` automatically strips those variables before invoking `shardc cargo`.
 
 ## Using the Native MCP Server (`shardc mcp`)
 
@@ -76,7 +76,7 @@ Optional flags: `--default-cwd <DIR>` (default working directory for `shardc_car
 ## Troubleshooting
 
 - **Local fallback / coordinator unreachable**: `shardc` transparently falls back to local `rustc` execution if the coordinator is offline or unreachable (`SHARDC_DISABLE=1` or `client.disable = true` also forces local execution, whereas `shardc --no-cache cargo ...` or `SHARDC_NO_CACHE=1` bypasses remote Action Cache hits while still compiling remotely). Run `shardc doctor` (or `shardc_doctor`) to inspect connectivity, auth token validity, and daemon status.
-- **Build-Without-Bytes (BwoB) stubs**: With BwoB enabled, unreferenced `.rlib`/`.rmeta` artifacts in `target/` may remain lightweight stubs until needed by linking, `rustdoc`, or `test`. To inspect why stubs were or were not hydrated in a target directory, run:
+- **Thin `./target` stubs**: With `--thin-target` enabled, unreferenced `.rlib`/`.rmeta` artifacts in `target/shardc/` may remain lightweight stubs until needed by linking, `rustdoc`, or `test`. To inspect why stubs were or were not hydrated in a target directory, run:
   ```bash
   shardc hydrate --why
   ```

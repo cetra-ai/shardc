@@ -24,7 +24,7 @@ pub const TARGET_SCAN_ENTRY_BUDGET: usize = 50_000;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetDirScanStats {
     pub scanned_path: PathBuf,
-    pub is_bwob_dir: bool,
+    pub is_thin_target_dir: bool,
     pub exists: bool,
     pub local_bytes: u64,
     pub stub_count: usize,
@@ -396,26 +396,26 @@ pub fn resolve_scan_target_dir(
     if cargo_target_dir_env.is_some_and(|v| !v.is_empty()) {
         return (target_directory.to_path_buf(), false);
     }
-    if target_directory.file_name() == Some(OsStr::new("bwob")) {
+    if target_directory.file_name() == Some(OsStr::new("shardc")) {
         return (target_directory.to_path_buf(), true);
     }
-    let bwob_dir = target_directory.join("bwob");
-    if bwob_dir.is_dir() {
-        return (bwob_dir, true);
+    let thin_target_dir = target_directory.join("shardc");
+    if thin_target_dir.is_dir() {
+        return (thin_target_dir, true);
     }
     (target_directory.to_path_buf(), false)
 }
 
 pub fn scan_target_dir_bounded(
     scan_root: &Path,
-    is_bwob_dir: bool,
+    is_thin_target_dir: bool,
     time_budget: Duration,
     entry_budget: usize,
 ) -> TargetDirScanStats {
     if !scan_root.exists() {
         return TargetDirScanStats {
             scanned_path: scan_root.to_path_buf(),
-            is_bwob_dir,
+            is_thin_target_dir,
             exists: false,
             local_bytes: 0,
             stub_count: 0,
@@ -430,7 +430,7 @@ pub fn scan_target_dir_bounded(
     if entry_budget == 0 {
         return TargetDirScanStats {
             scanned_path: scan_root.to_path_buf(),
-            is_bwob_dir,
+            is_thin_target_dir,
             exists: true,
             local_bytes: 0,
             stub_count: 0,
@@ -488,7 +488,7 @@ pub fn scan_target_dir_bounded(
     let saved_bytes = offloaded_bytes.saturating_sub(stub_on_disk_bytes);
     TargetDirScanStats {
         scanned_path: scan_root.to_path_buf(),
-        is_bwob_dir,
+        is_thin_target_dir,
         exists: true,
         local_bytes,
         stub_count,
@@ -721,12 +721,12 @@ pub(crate) async fn collect_workspace_local_inspection(
     };
 
     let cargo_target_dir_env = std::env::var_os("CARGO_TARGET_DIR");
-    let (scan_root, is_bwob_dir) =
+    let (scan_root, is_thin_target_dir) =
         resolve_scan_target_dir(&target_directory, cargo_target_dir_env.as_deref());
     let scan_fut = tokio::task::spawn_blocking(move || {
         scan_target_dir_bounded(
             &scan_root,
-            is_bwob_dir,
+            is_thin_target_dir,
             TARGET_SCAN_TIME_BUDGET,
             TARGET_SCAN_ENTRY_BUDGET,
         )
@@ -741,7 +741,7 @@ pub(crate) async fn collect_workspace_local_inspection(
 
     let target_scan = scan_res.unwrap_or(TargetDirScanStats {
         scanned_path: target_directory,
-        is_bwob_dir: false,
+        is_thin_target_dir: false,
         exists: false,
         local_bytes: 0,
         stub_count: 0,
@@ -1016,8 +1016,8 @@ mod tests {
     #[test]
     fn scan_target_dir_bounded_computes_exact_stub_savings_and_enforces_entry_cap() {
         let tmp = tempfile::tempdir().unwrap();
-        let bwob = tmp.path().join("target").join("bwob");
-        let deps = bwob.join("debug").join("deps");
+        let thin_target = tmp.path().join("target").join("shardc");
+        let deps = thin_target.join("debug").join("deps");
         std::fs::create_dir_all(&deps).unwrap();
 
         let stub_meta = StubMetadata {
@@ -1039,9 +1039,9 @@ mod tests {
         fake_108[0..8].copy_from_slice(b"NOTASTUB");
         std::fs::write(deps.join("fake108.bin"), fake_108).unwrap();
 
-        let stats = scan_target_dir_bounded(&bwob, true, Duration::from_secs(5), 10_000);
+        let stats = scan_target_dir_bounded(&thin_target, true, Duration::from_secs(5), 10_000);
         assert!(stats.exists);
-        assert!(stats.is_bwob_dir);
+        assert!(stats.is_thin_target_dir);
         assert!(!stats.truncated);
         assert_eq!(stats.stub_count, 2);
         assert_eq!(stats.stub_on_disk_bytes, (STUB_FILE_LEN * 2) as u64);
@@ -1055,52 +1055,52 @@ mod tests {
             (STUB_FILE_LEN * 3) as u64 + regular_payload.len() as u64
         );
 
-        let capped = scan_target_dir_bounded(&bwob, true, Duration::from_secs(5), 2);
+        let capped = scan_target_dir_bounded(&thin_target, true, Duration::from_secs(5), 2);
         assert!(capped.exists);
         assert!(capped.truncated);
         assert_eq!(capped.entries_visited, 2);
 
         // Exact entry_budget == total entries -> truncated == false; entry_budget + 1 entries -> truncated == true.
-        let exact = scan_target_dir_bounded(&bwob, true, Duration::from_secs(5), stats.entries_visited);
+        let exact = scan_target_dir_bounded(&thin_target, true, Duration::from_secs(5), stats.entries_visited);
         assert!(exact.exists);
         assert!(!exact.truncated);
         assert_eq!(exact.entries_visited, stats.entries_visited);
 
         let one_over =
-            scan_target_dir_bounded(&bwob, true, Duration::from_secs(5), stats.entries_visited - 1);
+            scan_target_dir_bounded(&thin_target, true, Duration::from_secs(5), stats.entries_visited - 1);
         assert!(one_over.exists);
         assert!(one_over.truncated);
         assert_eq!(one_over.entries_visited, stats.entries_visited - 1);
     }
 
     #[test]
-    fn resolve_scan_target_dir_prefers_bwob_unless_cargo_target_dir_set() {
+    fn resolve_scan_target_dir_prefers_thin_target_unless_cargo_target_dir_set() {
         let tmp = tempfile::tempdir().unwrap();
         let target = tmp.path().join("target");
         std::fs::create_dir_all(&target).unwrap();
 
-        // 1. No CARGO_TARGET_DIR and no target/bwob -> fallback to target
-        let (path1, bwob1) = resolve_scan_target_dir(&target, None);
+        // 1. No CARGO_TARGET_DIR and no target/shardc -> fallback to target
+        let (path1, thin1) = resolve_scan_target_dir(&target, None);
         assert_eq!(path1, target);
-        assert!(!bwob1);
+        assert!(!thin1);
 
-        // 2. target/bwob exists -> prefers target/bwob
-        let bwob_dir = target.join("bwob");
-        std::fs::create_dir_all(&bwob_dir).unwrap();
-        let (path2, bwob2) = resolve_scan_target_dir(&target, None);
-        assert_eq!(path2, bwob_dir);
-        assert!(bwob2);
+        // 2. target/shardc exists -> prefers target/shardc
+        let thin_target_dir = target.join("shardc");
+        std::fs::create_dir_all(&thin_target_dir).unwrap();
+        let (path2, thin2) = resolve_scan_target_dir(&target, None);
+        assert_eq!(path2, thin_target_dir);
+        assert!(thin2);
 
-        // 2b. target_directory already ends with bwob -> uses as-is
-        let (path2b, bwob2b) = resolve_scan_target_dir(&bwob_dir, Some(OsStr::new("")));
-        assert_eq!(path2b, bwob_dir);
-        assert!(bwob2b);
+        // 2b. target_directory already ends with shardc -> uses as-is
+        let (path2b, thin2b) = resolve_scan_target_dir(&thin_target_dir, Some(OsStr::new("")));
+        assert_eq!(path2b, thin_target_dir);
+        assert!(thin2b);
 
-        // 3. Non-empty CARGO_TARGET_DIR set -> uses target_directory directly (not bwob)
+        // 3. Non-empty CARGO_TARGET_DIR set -> uses target_directory directly (not shardc)
         let custom = tmp.path().join("custom-target");
-        let (path3, bwob3) = resolve_scan_target_dir(&custom, Some(OsStr::new("/tmp/custom")));
+        let (path3, thin3) = resolve_scan_target_dir(&custom, Some(OsStr::new("/tmp/custom")));
         assert_eq!(path3, custom);
-        assert!(!bwob3);
+        assert!(!thin3);
     }
 
     #[test]
@@ -1291,7 +1291,7 @@ mod tests {
                 }),
                 target_scan: Some(TargetDirScanStats {
                     scanned_path: PathBuf::from("/tmp/external-target"),
-                    is_bwob_dir: false,
+                    is_thin_target_dir: false,
                     exists: true,
                     local_bytes: 1024 * 1024,
                     stub_count: 0,

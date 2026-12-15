@@ -624,7 +624,7 @@ pub(crate) fn build_crate_span_wire(
         duration_ms: trace.elapsed_ms().max(1),
         orig_compile_ms: trace.orig_compile_ms(),
         orig_worker_speed_score: trace.orig_worker_speed_score(),
-        bwob_bytes_avoided: trace.bwob_bytes_avoided(),
+        thin_target_bytes_avoided: trace.thin_target_bytes_avoided(),
         fallback_reason,
         stderr_snippet,
         local_cores,

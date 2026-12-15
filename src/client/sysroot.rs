@@ -242,7 +242,7 @@ pub struct AugmentedSysrootRequest<'a> {
     /// True for `bin`/`--test` (allows `.so`/`.dylib` stubs & GNU linker scripts);
     /// False for `proc-macro` (static `.a` archives ONLY — rejects any external `.so`!).
     pub allow_external_dylibs: bool,
-    /// Cap on total unique external static `.a` archive bytes (e.g. `bwob_max_external_static_bytes`).
+    /// Cap on total unique external static `.a` archive bytes (e.g. `thin_target_max_external_static_bytes`).
     pub max_external_static_bytes: u64,
     /// Optional Darwin deployment-target override (e.g. from `MACOSX_DEPLOYMENT_TARGET`).
     pub min_macos_version: Option<&'a str>,

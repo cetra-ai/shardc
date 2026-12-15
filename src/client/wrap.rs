@@ -481,8 +481,8 @@ fn should_keep_incremental_local(client_env: &HashMap<String, String>) -> bool {
 fn should_allow_speculative_hedge(
     colocated_worker: bool,
     speculative_hedge_delay_ms: u64,
-    bwob_enabled: bool,
-    bwob_local_overflow: bool,
+    thin_target_enabled: bool,
+    thin_target_local_overflow: bool,
     stub_bytes_to_hydrate: u64,
     has_direct_externs: bool,
     any_direct_extern_stub: bool,
@@ -490,27 +490,27 @@ fn should_allow_speculative_hedge(
     !colocated_worker
         && speculative_hedge_delay_ms > 0
         && stub_bytes_to_hydrate == 0
-        && !(bwob_enabled && !bwob_local_overflow)
-        && !(bwob_enabled && has_direct_externs)
+        && !(thin_target_enabled && !thin_target_local_overflow)
+        && !(thin_target_enabled && has_direct_externs)
         && !any_direct_extern_stub
 }
 
 /// Returns whether remote execution should omit stub-eligible output blobs (`.rlib`/`.rmeta`),
-/// returning `false` when BwoB is disabled, for non-proc-macro remote links, or when `crate_name`
-/// matches an entry in `bwob_hydrate_crates`.
+/// returning `false` when thin `./target` is disabled, for non-proc-macro remote links, or when
+/// `crate_name` matches an entry in `thin_target_hydrate_crates`.
 fn should_omit_output_blobs(
-    bwob_enabled: bool,
+    thin_target_enabled: bool,
     is_remote_link: bool,
     is_proc_macro_crate: bool,
     crate_name: Option<&str>,
-    bwob_hydrate_crates: &[String],
+    thin_target_hydrate_crates: &[String],
 ) -> bool {
-    if !bwob_enabled || (is_remote_link && !is_proc_macro_crate) {
+    if !thin_target_enabled || (is_remote_link && !is_proc_macro_crate) {
         return false;
     }
     if let Some(name) = crate_name {
         let norm = name.trim().replace('-', "_");
-        if bwob_hydrate_crates
+        if thin_target_hydrate_crates
             .iter()
             .any(|entry| entry.trim().replace('-', "_") == norm)
         {
@@ -1134,7 +1134,7 @@ async fn run_wrap_traced(
     let out_dir_env = out_dir_env_norm.as_deref();
     let cargo_target_dir_env = cargo_target_dir_norm.as_deref();
 
-    let bwob_enabled = config.resolved_bwob(false);
+    let thin_target_enabled = config.resolved_thin_target(false);
 
     let mut pre_probed_driver: Option<(ProbedToolchain, Option<Option<GlibcVersion>>)> = None;
     let mut classify_args: Cow<'_, [String]> = if args_contain_target_cpu_native(args) {
@@ -1205,7 +1205,7 @@ async fn run_wrap_traced(
         } => {
             let want_remote_link = match remote.remote_link_kind {
                 RemoteLinkKind::ProcMacro => true,
-                RemoteLinkKind::Bin | RemoteLinkKind::Test => bwob_enabled,
+                RemoteLinkKind::Bin | RemoteLinkKind::Test => thin_target_enabled,
                 RemoteLinkKind::None => false,
             };
             if !want_remote_link {
@@ -2140,7 +2140,7 @@ async fn run_wrap_traced(
             in_target_native_dirs: &in_target_native_dirs,
             needs_external_sysroot,
             proactive_libs: &proactive_libs,
-            max_external_static_bytes: config.client.bwob_max_external_static_bytes,
+            max_external_static_bytes: config.client.thin_target_max_external_static_bytes,
             min_macos_version_override: min_macos_version_override.as_deref(),
         };
         let Some(prepared) = prepare_daemon_remote_link_sysroot(&sysroot_req).await else {
@@ -2389,11 +2389,11 @@ async fn run_wrap_traced(
 
     let is_proc_macro_crate = classified.is_proc_macro_crate;
     let omit_output_blobs = should_omit_output_blobs(
-        bwob_enabled,
+        thin_target_enabled,
         is_remote_link,
         is_proc_macro_crate,
         classified.crate_name.as_deref(),
-        &config.client.bwob_hydrate_crates,
+        &config.client.thin_target_hydrate_crates,
     );
     let no_cache = should_set_no_cache_for_remote_link(
         is_remote_link,
@@ -2424,10 +2424,10 @@ async fn run_wrap_traced(
     };
     let stub_bytes_to_hydrate = resolved_deps.stub_bytes_to_hydrate;
     let prefer_remote_queue = should_prefer_remote_queue(
-        bwob_enabled,
-        config.client.bwob_local_overflow,
+        thin_target_enabled,
+        config.client.thin_target_local_overflow,
         stub_bytes_to_hydrate,
-        config.client.bwob_max_local_hydrate_bytes,
+        config.client.thin_target_max_local_hydrate_bytes,
     );
 
     if let Some(dc) = daemon {
@@ -2675,8 +2675,8 @@ async fn run_wrap_traced(
                     && should_allow_speculative_hedge(
                         config.client.colocated_worker,
                         config.client.speculative_hedge_delay_ms,
-                        bwob_enabled,
-                        config.client.bwob_local_overflow,
+                        thin_target_enabled,
+                        config.client.thin_target_local_overflow,
                         stub_bytes_to_hydrate,
                         !classified.direct_externs.is_empty(),
                         false,
@@ -3549,7 +3549,7 @@ async fn run_wrap_traced(
                                     proactive_libs: &proactive_libs,
                                     max_external_static_bytes: config
                                         .client
-                                        .bwob_max_external_static_bytes,
+                                        .thin_target_max_external_static_bytes,
                                     min_macos_version_override: min_macos_version_override
                                         .as_deref(),
                                 },
@@ -10440,7 +10440,7 @@ mod tests {
         let rmeta_digest = blake3::hash(&rmeta_bytes).to_hex().to_string();
 
         let dep_bytes =
-            b"/__shardc__/emit/libbwob_dep.rlib: /__shardc__/src/lib.rs\n# env-dep:EXPECTED_FLAG=yes\n"
+            b"/__shardc__/emit/libthin_target_dep.rlib: /__shardc__/src/lib.rs\n# env-dep:EXPECTED_FLAG=yes\n"
                 .to_vec();
         let dep_digest = blake3::hash(&dep_bytes).to_hex().to_string();
 
@@ -10453,19 +10453,19 @@ mod tests {
             stderr: b"note: /__shardc__/src/lib.rs\n".to_vec(),
             outputs: vec![
                 OutputFile {
-                    rel_path: "libbwob_dep.rlib".to_string(),
+                    rel_path: "libthin_target_dep.rlib".to_string(),
                     digest: rlib_digest.clone(),
                     size_bytes: rlib_bytes.len() as u64,
                     is_executable: false,
                 },
                 OutputFile {
-                    rel_path: "libbwob_dep.rmeta".to_string(),
+                    rel_path: "libthin_target_dep.rmeta".to_string(),
                     digest: rmeta_digest.clone(),
                     size_bytes: rmeta_bytes.len() as u64,
                     is_executable: false,
                 },
                 OutputFile {
-                    rel_path: "bwob_dep.d".to_string(),
+                    rel_path: "thin_target_dep.d".to_string(),
                     digest: dep_digest.clone(),
                     size_bytes: output_blobs[&dep_digest].len() as u64,
                     is_executable: false,
@@ -10520,9 +10520,9 @@ mod tests {
             None,
         );
         assert!(matches!(err_res, Err(MaterializeError::EnvDepMismatch(_))));
-        assert!(!emit_root.join("libbwob_dep.rlib").exists());
-        assert!(!emit_root.join("libbwob_dep.rmeta").exists());
-        assert!(!emit_root.join("bwob_dep.d").exists());
+        assert!(!emit_root.join("libthin_target_dep.rlib").exists());
+        assert!(!emit_root.join("libthin_target_dep.rmeta").exists());
+        assert!(!emit_root.join("thin_target_dep.d").exists());
 
         // 2. Matching env writes MRSTUB01 stubs for `.rlib`/`.rmeta`, real rewritten `.d`, and bidirectional DAG.
         let mut ok_env = HashMap::new();
@@ -10553,23 +10553,23 @@ mod tests {
             format!("note: {}/lib.rs\n", src_root.display())
         );
 
-        let rlib_stub = read_stub_file(&emit_root.join("libbwob_dep.rlib"))
+        let rlib_stub = read_stub_file(&emit_root.join("libthin_target_dep.rlib"))
             .unwrap()
             .expect(".rlib must be written as MRSTUB01 stub");
         assert_eq!(rlib_stub.digest, rlib_digest);
         assert_eq!(rlib_stub.size_bytes, rlib_bytes.len() as u64);
         assert_eq!(rlib_stub.artifact_kind, StubArtifactKind::Rlib);
 
-        let rmeta_stub = read_stub_file(&emit_root.join("libbwob_dep.rmeta"))
+        let rmeta_stub = read_stub_file(&emit_root.join("libthin_target_dep.rmeta"))
             .unwrap()
             .expect(".rmeta must be written as MRSTUB01 stub");
         assert_eq!(rmeta_stub.digest, rmeta_digest);
         assert_eq!(rmeta_stub.size_bytes, rmeta_bytes.len() as u64);
         assert_eq!(rmeta_stub.artifact_kind, StubArtifactKind::Rmeta);
 
-        assert_eq!(read_stub_file(&emit_root.join("bwob_dep.d")).unwrap(), None);
-        let written_dep = fs::read_to_string(emit_root.join("bwob_dep.d")).unwrap();
-        assert!(written_dep.contains(&format!("{}/libbwob_dep.rlib", emit_root.display())));
+        assert_eq!(read_stub_file(&emit_root.join("thin_target_dep.d")).unwrap(), None);
+        let written_dep = fs::read_to_string(emit_root.join("thin_target_dep.d")).unwrap();
+        assert!(written_dep.contains(&format!("{}/libthin_target_dep.rlib", emit_root.display())));
         assert!(written_dep.contains(&format!("{}/lib.rs", src_root.display())));
 
         assert_eq!(dag_store.load(&rlib_digest).unwrap(), Some(direct_deps.clone()));
@@ -10656,7 +10656,7 @@ mod tests {
             ..Config::default()
         };
         cfg.client.coordinator_url = coord_url;
-        cfg.client.bwob = Some(true);
+        cfg.client.thin_target = Some(true);
 
         let dag_store = DagStore::new(cfg.client_dag_dir());
         dag_store
@@ -10715,11 +10715,11 @@ mod tests {
     }
 
     #[test]
-    fn bwob_overflow_gate_and_thin_client_hedge_policy() {
+    fn thin_target_overflow_gate_and_thin_client_hedge_policy() {
         const MIB: u64 = 1024 * 1024;
         const DEFAULT_CAP: u64 = 4 * MIB;
 
-        // 1. bwob_local_overflow = true, 2 MiB <= 4 MiB -> prefer_remote_queue = false.
+        // 1. thin_target_local_overflow = true, 2 MiB <= 4 MiB -> prefer_remote_queue = false.
         assert!(!should_prefer_remote_queue(true, true, 2 * MIB, DEFAULT_CAP));
         assert!(!should_prefer_remote_queue(true, true, DEFAULT_CAP, DEFAULT_CAP));
         assert!(!should_allow_speculative_hedge(
@@ -10732,7 +10732,7 @@ mod tests {
             false
         ));
 
-        // 2. bwob_local_overflow = true, 5 MiB > 4 MiB -> prefer_remote_queue = true.
+        // 2. thin_target_local_overflow = true, 5 MiB > 4 MiB -> prefer_remote_queue = true.
         assert!(should_prefer_remote_queue(true, true, 5 * MIB, DEFAULT_CAP));
         assert!(!should_allow_speculative_hedge(
             false,
@@ -10744,7 +10744,7 @@ mod tests {
             false
         ));
 
-        // 3. Thin-client mode (bwob_local_overflow = false), 0 stub bytes ->
+        // 3. Thin-client mode (thin_target_local_overflow = false), 0 stub bytes ->
         //    prefer_remote_queue = true AND speculative hedge suppressed even on 0-extern leaf!
         assert!(should_prefer_remote_queue(true, false, 0, DEFAULT_CAP));
         assert!(!should_allow_speculative_hedge(
@@ -10757,8 +10757,8 @@ mod tests {
             false
         ));
 
-        // 4. Control: BwoB enabled with local overflow and 0-extern leaf allows hedging;
-        //    BwoB disabled sets prefer_remote_queue = false and allows hedging when delay > 0.
+        // 4. Control: thin ./target enabled with local overflow and 0-extern leaf allows hedging;
+        //    thin ./target disabled sets prefer_remote_queue = false and allows hedging when delay > 0.
         assert!(!should_prefer_remote_queue(true, true, 0, DEFAULT_CAP));
         assert!(should_allow_speculative_hedge(
             false, 20, true, true, 0, false, false
@@ -10828,7 +10828,7 @@ mod tests {
             artifact_kind: ArtifactKind::Rlib,
         }];
 
-        // 1. emit_stubs = true (BwoB proc-macro): stub `.so` carries linked_glibc == (2, 35),
+        // 1. emit_stubs = true (thin ./target proc-macro): stub `.so` carries linked_glibc == (2, 35),
         //    DagStore records empty edges [] and `.glibc.json == (2, 35)`.
         let empty_blobs = HashMap::new();
         let empty_staged = HashMap::new();
@@ -10866,7 +10866,7 @@ mod tests {
         assert_eq!(dag_store.load_native_libs(&so_digest).unwrap(), Some(Vec::new()));
         assert_eq!(dag_store.load_linked_glibc(&so_digest).unwrap(), Some((2, 35)));
 
-        // 2. emit_stubs = false (non-BwoB proc-macro): real `.so` written with mode 0o755,
+        // 2. emit_stubs = false (non-thin-target proc-macro): real `.so` written with mode 0o755,
         //    DagStore still records empty edges [] and `.glibc.json == (2, 35)`.
         let dag_store2 = DagStore::new(tmp.path().join("dag2"));
         let emit_root2 = tmp.path().join("emit2");
@@ -13544,10 +13544,10 @@ mod tests {
     }
 
     #[test]
-    fn should_omit_output_blobs_respects_bwob_hydrate_crates_normalization() {
+    fn should_omit_output_blobs_respects_thin_target_hydrate_crates_normalization() {
         let hydrate = vec!["goblin".to_string(), " my-crate ".to_string()];
 
-        // BwoB disabled -> always false.
+        // Thin ./target disabled -> always false.
         assert!(!should_omit_output_blobs(
             false,
             false,
@@ -13565,7 +13565,7 @@ mod tests {
             &hydrate
         ));
 
-        // Proc-macro remote link still respects BwoB + hydrate opt-in.
+        // Proc-macro remote link still respects thin ./target + hydrate opt-in.
         assert!(should_omit_output_blobs(
             true,
             true,
@@ -13604,7 +13604,7 @@ mod tests {
             &hydrate
         ));
 
-        // Non-matching or missing crate name omits output blobs when BwoB is enabled.
+        // Non-matching or missing crate name omits output blobs when thin ./target is enabled.
         assert!(should_omit_output_blobs(
             true,
             false,

@@ -16,7 +16,7 @@ pub struct RemoteTraceStats {
     pub download_ms: u64,
     pub bytes_uploaded: u64,
     pub bytes_downloaded: u64,
-    pub bwob_bytes_avoided: u64,
+    pub thin_target_bytes_avoided: u64,
     pub output_files: u32,
     pub from_action_cache: bool,
     pub was_sharded: bool,
@@ -35,9 +35,9 @@ impl RemoteTraceStats {
         self.download_ms = self.download_ms.saturating_add(other.download_ms);
         self.bytes_uploaded = self.bytes_uploaded.saturating_add(other.bytes_uploaded);
         self.bytes_downloaded = self.bytes_downloaded.saturating_add(other.bytes_downloaded);
-        self.bwob_bytes_avoided = self
-            .bwob_bytes_avoided
-            .saturating_add(other.bwob_bytes_avoided);
+        self.thin_target_bytes_avoided = self
+            .thin_target_bytes_avoided
+            .saturating_add(other.thin_target_bytes_avoided);
         self.output_files = other.output_files;
         self.from_action_cache = other.from_action_cache;
         self.was_sharded = self.was_sharded || other.was_sharded;
@@ -87,7 +87,8 @@ pub struct TraceRecord {
     pub local_exec_ms: u64,
     pub bytes_uploaded: u64,
     pub bytes_downloaded: u64,
-    pub bwob_bytes_avoided: u64,
+    #[serde(default)]
+    pub thin_target_bytes_avoided: u64,
     pub input_files: u32,
     pub output_files: u32,
     /// One of: "remote_hit", "remote_miss", "sharded", "local_fallback", "local_only", "disabled", "error".
@@ -395,7 +396,7 @@ impl TraceSession {
                 local_exec_ms: 0,
                 bytes_uploaded: 0,
                 bytes_downloaded: 0,
-                bwob_bytes_avoided: 0,
+                thin_target_bytes_avoided: 0,
                 input_files: 0,
                 output_files: 0,
                 outcome: String::new(),
@@ -435,8 +436,8 @@ impl TraceSession {
         self.record.fallback_reason.as_deref()
     }
 
-    pub fn bwob_bytes_avoided(&self) -> u64 {
-        self.record.bwob_bytes_avoided
+    pub fn thin_target_bytes_avoided(&self) -> u64 {
+        self.record.thin_target_bytes_avoided
     }
 
     pub fn orig_compile_ms(&self) -> u64 {
@@ -556,10 +557,10 @@ impl TraceSession {
             .record
             .bytes_downloaded
             .saturating_add(stats.bytes_downloaded);
-        self.record.bwob_bytes_avoided = self
+        self.record.thin_target_bytes_avoided = self
             .record
-            .bwob_bytes_avoided
-            .saturating_add(stats.bwob_bytes_avoided);
+            .thin_target_bytes_avoided
+            .saturating_add(stats.thin_target_bytes_avoided);
         self.record.output_files = stats.output_files;
         self.record.cgu_sharded |= stats.was_sharded;
         self.record.from_action_cache = stats.from_action_cache;
@@ -766,7 +767,7 @@ mod tests {
                         local_exec_ms: 0,
                         bytes_uploaded: 1024,
                         bytes_downloaded: 2048,
-                        bwob_bytes_avoided: 4096,
+                        thin_target_bytes_avoided: 4096,
                         input_files: 10,
                         output_files: 2,
                         outcome: "remote_miss".to_string(),
@@ -810,7 +811,7 @@ mod tests {
             download_ms: 50,
             bytes_uploaded: 100,
             bytes_downloaded: 200,
-            bwob_bytes_avoided: 300,
+            thin_target_bytes_avoided: 300,
             output_files: 2,
             from_action_cache: true,
             was_sharded: false,
@@ -826,7 +827,7 @@ mod tests {
             download_ms: 5,
             bytes_uploaded: 10,
             bytes_downloaded: 20,
-            bwob_bytes_avoided: 30,
+            thin_target_bytes_avoided: 30,
             output_files: 5,
             from_action_cache: false,
             was_sharded: true,
@@ -845,7 +846,7 @@ mod tests {
                 download_ms: 55,
                 bytes_uploaded: 110,
                 bytes_downloaded: 220,
-                bwob_bytes_avoided: 330,
+                thin_target_bytes_avoided: 330,
                 output_files: 5,
                 from_action_cache: false,
                 was_sharded: true,
@@ -857,9 +858,10 @@ mod tests {
 
     #[test]
     fn trace_record_deserializes_legacy_json_without_ac_lookup_ms() {
-        let legacy_json = r#"{"crate_name":"legacy","crate_type":"lib","opt_level":"2","target_triple":"x86_64-unknown-linux-gnu","is_build_script":false,"is_proc_macro":false,"pid":1,"start_unix_ms":1700000000000,"total_ms":42,"exit_code":0,"classify_ms":1,"collect_ms":2,"find_missing_ms":3,"upload_ms":4,"queue_wait_ms":5,"remote_exec_ms":20,"download_ms":7,"local_exec_ms":0,"bytes_uploaded":1024,"bytes_downloaded":2048,"bwob_bytes_avoided":0,"input_files":10,"output_files":2,"outcome":"remote_miss","fallback_reason":null,"cgu_sharded":false,"from_action_cache":false,"link_mode":null}"#;
+        let legacy_json = r#"{"crate_name":"legacy","crate_type":"lib","opt_level":"2","target_triple":"x86_64-unknown-linux-gnu","is_build_script":false,"is_proc_macro":false,"pid":1,"start_unix_ms":1700000000000,"total_ms":42,"exit_code":0,"classify_ms":1,"collect_ms":2,"find_missing_ms":3,"upload_ms":4,"queue_wait_ms":5,"remote_exec_ms":20,"download_ms":7,"local_exec_ms":0,"bytes_uploaded":1024,"bytes_downloaded":2048,"input_files":10,"output_files":2,"outcome":"remote_miss","fallback_reason":null,"cgu_sharded":false,"from_action_cache":false,"link_mode":null}"#;
         let rec: TraceRecord = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(rec.ac_lookup_ms, 0);
+        assert_eq!(rec.thin_target_bytes_avoided, 0);
         assert_eq!(rec.find_missing_ms, 3);
     }
 
@@ -889,11 +891,11 @@ mod tests {
         telemetry_only.merge_remote_stats(&RemoteTraceStats {
             orig_compile_ms: 1200,
             orig_worker_speed_score: 3.0,
-            bwob_bytes_avoided: 512,
+            thin_target_bytes_avoided: 512,
             ..Default::default()
         });
         assert!(telemetry_only.crate_meta().is_test);
-        assert_eq!(telemetry_only.bwob_bytes_avoided(), 512);
+        assert_eq!(telemetry_only.thin_target_bytes_avoided(), 512);
         assert_eq!(telemetry_only.orig_compile_ms(), 1200);
         telemetry_only.set_fallback("materialize_failed");
         assert_eq!(telemetry_only.orig_compile_ms(), 0);

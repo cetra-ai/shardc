@@ -45,10 +45,10 @@ pub struct Cli {
     pub config: Option<PathBuf>,
     #[arg(long, global = false)]
     pub no_cache: bool,
-    #[arg(long, global = false, conflicts_with = "no_bwob")]
-    pub bwob: bool,
-    #[arg(long, global = false, conflicts_with = "bwob")]
-    pub no_bwob: bool,
+    #[arg(long, global = false, conflicts_with = "no_thin_target")]
+    pub thin_target: bool,
+    #[arg(long, global = false, conflicts_with = "thin_target")]
+    pub no_thin_target: bool,
     #[arg(long, global = false)]
     pub tls_ca_cert: Option<PathBuf>,
     #[arg(long, global = false)]
@@ -1301,7 +1301,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_dispatches_shardc_rustdoc_before_wrapper_mode_and_parses_bwob_hydrate() {
+    fn cli_dispatches_shardc_rustdoc_before_wrapper_mode_and_parses_thin_target_hydrate() {
         let rustdoc_inv = parse_invocation(
             &args(&["/some/dir/shardc-rustdoc", "--test", "src/lib.rs"]),
             true,
@@ -1314,40 +1314,40 @@ mod tests {
             other => panic!("expected Invocation::Rustdoc, got {other:?}"),
         }
 
-        let no_bwob_inv =
-            parse_invocation(&args(&["shardc", "--no-bwob", "cargo", "build"]), false).unwrap();
-        match no_bwob_inv {
+        let no_thin_target_inv =
+            parse_invocation(&args(&["shardc", "--no-thin-target", "cargo", "build"]), false).unwrap();
+        match no_thin_target_inv {
             Invocation::Command(cli) => {
-                assert!(!cli.bwob);
-                assert!(cli.no_bwob);
+                assert!(!cli.thin_target);
+                assert!(cli.no_thin_target);
                 assert!(matches!(cli.command, Command::Cargo { .. }));
             }
             other => panic!("expected Invocation::Command, got {other:?}"),
         }
 
-        let bwob_inv =
-            parse_invocation(&args(&["shardc", "--bwob", "cargo", "build"]), false).unwrap();
-        match bwob_inv {
+        let thin_target_inv =
+            parse_invocation(&args(&["shardc", "--thin-target", "cargo", "build"]), false).unwrap();
+        match thin_target_inv {
             Invocation::Command(cli) => {
-                assert!(cli.bwob);
-                assert!(!cli.no_bwob);
+                assert!(cli.thin_target);
+                assert!(!cli.no_thin_target);
             }
             other => panic!("expected Invocation::Command, got {other:?}"),
         }
 
         let conflict_err = parse_invocation(
-            &args(&["shardc", "--bwob", "--no-bwob", "cargo", "build"]),
+            &args(&["shardc", "--thin-target", "--no-thin-target", "cargo", "build"]),
             false,
         )
         .unwrap_err();
         assert_eq!(conflict_err.kind(), clap::error::ErrorKind::ArgumentConflict);
 
         let hydrate_path_inv =
-            parse_invocation(&args(&["shardc", "hydrate", "target/bwob"]), false).unwrap();
+            parse_invocation(&args(&["shardc", "hydrate", "target/shardc"]), false).unwrap();
         match hydrate_path_inv {
             Invocation::Command(cli) => match cli.command {
                 Command::Hydrate { path, why, json } => {
-                    assert_eq!(path, Some(PathBuf::from("target/bwob")));
+                    assert_eq!(path, Some(PathBuf::from("target/shardc")));
                     assert!(!why);
                     assert!(!json);
                 }

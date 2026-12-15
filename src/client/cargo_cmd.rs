@@ -744,15 +744,15 @@ struct CargoMetadataTargetDir {
     target_directory: Option<PathBuf>,
 }
 
-/// Resolves `<target_directory>/bwob` by running `cargo [+toolchain] metadata --no-deps
+/// Resolves `<target_directory>/shardc` by running `cargo [+toolchain] metadata --no-deps
 /// --format-version 1 [--manifest-path <p>]` with a 5-second timeout.
 /// MUST explicitly neutralize `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`,
 /// `CARGO_BUILD_RUSTC_WRAPPER`, and `CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER` (setting to `""`)
 /// and set `.stdin(Stdio::null()).kill_on_drop(true)` so inherited parent wrapper env vars or
 /// global Cargo config cannot interfere with metadata probing.
 /// Returns `None` outside a Cargo project or on error.
-/// If `target_directory` already ends with component `"bwob"`, returns it as-is.
-pub async fn resolve_cargo_bwob_target_dir(
+/// If `target_directory` already ends with component `"shardc"`, returns it as-is.
+pub async fn resolve_cargo_thin_target_dir(
     cwd: &Path,
     manifest_path: Option<&Path>,
     plus_toolchain: Option<&str>,
@@ -794,10 +794,10 @@ pub async fn resolve_cargo_bwob_target_dir(
     let target_dir = meta
         .target_directory
         .filter(|p| !p.as_os_str().is_empty())?;
-    if target_dir.components().next_back() == Some(Component::Normal(OsStr::new("bwob"))) {
+    if target_dir.components().next_back() == Some(Component::Normal(OsStr::new("shardc"))) {
         Some(target_dir)
     } else {
-        Some(target_dir.join("bwob"))
+        Some(target_dir.join("shardc"))
     }
 }
 
@@ -1053,12 +1053,12 @@ fn resolve_effective_target(
 
 fn prewarm_target_for_cargo_on_host(
     host_os: &str,
-    bwob_enabled: bool,
+    thin_target_enabled: bool,
     cargo_args: &[String],
     client_env: &HashMap<String, String>,
     host_triple: Option<&str>,
 ) -> Option<String> {
-    if !bwob_enabled || is_non_project_cargo_invocation(cargo_args) {
+    if !thin_target_enabled || is_non_project_cargo_invocation(cargo_args) {
         return None;
     }
     let host = host_triple?;
@@ -1073,14 +1073,14 @@ fn prewarm_target_for_cargo_on_host(
 }
 
 fn prewarm_target_for_cargo(
-    bwob_enabled: bool,
+    thin_target_enabled: bool,
     cargo_args: &[String],
     client_env: &HashMap<String, String>,
     host_triple: Option<&str>,
 ) -> Option<String> {
     prewarm_target_for_cargo_on_host(
         std::env::consts::OS,
-        bwob_enabled,
+        thin_target_enabled,
         cargo_args,
         client_env,
         host_triple,
@@ -1228,12 +1228,12 @@ where
 }
 
 fn should_install_rustdoc_wrapper(
-    bwob_enabled: bool,
+    thin_target_enabled: bool,
     remote_rustdoc_tests: bool,
     disable: bool,
     cargo_args: &[String],
 ) -> bool {
-    (bwob_enabled || remote_rustdoc_tests)
+    (thin_target_enabled || remote_rustdoc_tests)
         && !disable
         && !is_non_project_cargo_invocation(cargo_args)
 }
@@ -1312,15 +1312,15 @@ pub async fn run_cargo(
         cmd.env("ZERO_AR_DATE", "1");
     }
 
-    let bwob_configured = config.resolved_bwob(true);
-    let bwob_enabled = bwob_configured && !is_fix_mode;
-    cmd.env("SHARDC_BWOB", if bwob_enabled { "1" } else { "0" });
+    let thin_target_configured = config.resolved_thin_target(true);
+    let thin_target_enabled = thin_target_configured && !is_fix_mode;
+    cmd.env("SHARDC_THIN_TARGET", if thin_target_enabled { "1" } else { "0" });
 
-    let mut effective_bwob_target_dir: Option<PathBuf> = None;
+    let mut effective_thin_target_dir: Option<PathBuf> = None;
     let mut hydration_run_id: Option<String> = None;
 
     if is_fix_mode
-        && bwob_configured
+        && thin_target_configured
         && !is_non_project_cargo_invocation(cargo_args)
         && let Some(explicit_td) = resolve_explicit_cargo_target_dir(cargo_args, cwd)
         && explicit_td.exists()
@@ -1331,15 +1331,15 @@ pub async fn run_cargo(
         }
     }
 
-    if bwob_enabled && !is_non_project_cargo_invocation(cargo_args) {
+    if thin_target_enabled && !is_non_project_cargo_invocation(cargo_args) {
         let run_id = uuid::Uuid::new_v4().to_string();
         cmd.env(HYDRATION_RUN_ID_ENV, &run_id);
         hydration_run_id = Some(run_id);
 
         if let Some(explicit_td) = resolve_explicit_cargo_target_dir(cargo_args, cwd) {
-            effective_bwob_target_dir = Some(explicit_td);
+            effective_thin_target_dir = Some(explicit_td);
         } else if !cargo_args_specify_target_dir(cargo_args)
-            && let Some(bwob_target_dir) = resolve_cargo_bwob_target_dir(
+            && let Some(thin_target_dir) = resolve_cargo_thin_target_dir(
                 cwd,
                 extract_cargo_manifest_path(cargo_args).as_deref(),
                 extract_cargo_plus_toolchain(cargo_args).as_deref(),
@@ -1347,7 +1347,7 @@ pub async fn run_cargo(
             .await
         {
             if parsed.is_builtin_subcommand
-                && let Some(td_str) = bwob_target_dir.to_str()
+                && let Some(td_str) = thin_target_dir.to_str()
             {
                 injected_configs.push("--config".to_string());
                 injected_configs.push(format_cargo_config_string_override(
@@ -1356,14 +1356,14 @@ pub async fn run_cargo(
                     td_str,
                 ));
             } else {
-                cmd.env("CARGO_TARGET_DIR", &bwob_target_dir);
+                cmd.env("CARGO_TARGET_DIR", &thin_target_dir);
             }
-            effective_bwob_target_dir = Some(bwob_target_dir);
+            effective_thin_target_dir = Some(thin_target_dir);
         }
     }
 
     if should_install_rustdoc_wrapper(
-        bwob_enabled,
+        thin_target_enabled,
         config.client.remote_rustdoc_tests,
         config.client.disable,
         cargo_args,
@@ -1545,7 +1545,7 @@ pub async fn run_cargo(
                 )
                 .unwrap_or(u32::MAX);
 
-                let thin_client = bwob_enabled && !config.client.bwob_local_overflow;
+                let thin_client = thin_target_enabled && !config.client.thin_target_local_overflow;
                 if let Some(jobs) = compute_cargo_build_jobs(
                     cluster_cores,
                     local_cores,
@@ -1559,7 +1559,7 @@ pub async fn run_cargo(
         }
 
         if let Some(target_triple) = prewarm_target_for_cargo(
-            bwob_enabled,
+            thin_target_enabled,
             cargo_args,
             &client_env,
             host_triple.as_deref(),
@@ -1672,10 +1672,12 @@ pub async fn run_cargo(
         .ok()
         .and_then(|v| crate::config::parse_env_bool("SHARDC_SUMMARY", v.trim()).ok())
         .unwrap_or(false);
-    if bwob_enabled
+    if thin_target_enabled
         && (std::io::stderr().is_terminal() || force_summary)
-        && let (Some(target_root), Some(run_id)) =
-            (effective_bwob_target_dir.as_ref(), hydration_run_id.as_deref())
+        && let (Some(target_root), Some(run_id)) = (
+            effective_thin_target_dir.as_ref(),
+            hydration_run_id.as_deref(),
+        )
     {
         let report = load_hydration_why_report(target_root, Some(run_id));
         if let Some(line) = format_cargo_hydration_summary_line(&report, force_summary) {
@@ -2058,7 +2060,7 @@ mod tests {
     }
 
     #[test]
-    fn cargo_bwob_arg_parsers_and_non_project_detection() {
+    fn cargo_thin_target_arg_parsers_and_non_project_detection() {
         assert!(cargo_args_specify_target_dir(&vec_args(&[
             "build",
             "--target-dir",
@@ -2152,7 +2154,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolve_cargo_bwob_target_dir_respects_workspace_root_and_non_project() {
+    async fn resolve_cargo_thin_target_dir_respects_workspace_root_and_non_project() {
         let ws = tempfile::tempdir().unwrap();
         let sub_dir = ws.path().join("crates/sub");
         std::fs::create_dir_all(sub_dir.join("src")).unwrap();
@@ -2172,25 +2174,25 @@ mod tests {
             std::env::var_os("CARGO_TARGET_DIR").filter(|s| !s.is_empty())
         {
             let p = PathBuf::from(existing);
-            if p.components().next_back() == Some(Component::Normal(OsStr::new("bwob"))) {
+            if p.components().next_back() == Some(Component::Normal(OsStr::new("shardc"))) {
                 p
             } else {
-                p.join("bwob")
+                p.join("shardc")
             }
         } else {
-            ws.path().canonicalize().unwrap().join("target/bwob")
+            ws.path().canonicalize().unwrap().join("target/shardc")
         };
 
-        let resolved_from_sub = resolve_cargo_bwob_target_dir(&sub_dir, None, None).await;
+        let resolved_from_sub = resolve_cargo_thin_target_dir(&sub_dir, None, None).await;
         assert_eq!(resolved_from_sub.as_deref(), Some(expected.as_path()));
 
         let unrelated = tempfile::tempdir().unwrap();
         let manifest = sub_dir.join("Cargo.toml");
         let resolved_via_manifest =
-            resolve_cargo_bwob_target_dir(unrelated.path(), Some(&manifest), None).await;
+            resolve_cargo_thin_target_dir(unrelated.path(), Some(&manifest), None).await;
         assert_eq!(resolved_via_manifest.as_deref(), Some(expected.as_path()));
 
-        let resolved_non_project = resolve_cargo_bwob_target_dir(unrelated.path(), None, None).await;
+        let resolved_non_project = resolve_cargo_thin_target_dir(unrelated.path(), None, None).await;
         assert_eq!(resolved_non_project, None);
     }
 
@@ -2253,7 +2255,7 @@ mod tests {
     }
 
     #[test]
-    fn prewarm_target_for_cargo_gates_native_linux_gnu_bwob() {
+    fn prewarm_target_for_cargo_gates_native_linux_gnu_thin_target() {
         let empty_env = HashMap::new();
         let host = "x86_64-unknown-linux-gnu";
         let expected_native = if cfg!(target_os = "linux") {
