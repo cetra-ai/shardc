@@ -912,10 +912,23 @@ if [ -n "${HOME:-}" ]; then
   printf '%s\n' "${HOME}/.bash_login" >> "$TMP_DIR/rc_candidates"
   printf '%s\n' "${HOME}/.profile" >> "$TMP_DIR/rc_candidates"
 fi
+_fish_cfg_root=""
 if [ -n "${XDG_CONFIG_HOME:-}" ]; then
-  printf '%s\n' "${XDG_CONFIG_HOME}/fish/config.fish" >> "$TMP_DIR/rc_candidates"
+  _fish_cfg_root="${XDG_CONFIG_HOME}/fish"
 elif [ -n "${HOME:-}" ]; then
-  printf '%s\n' "${HOME}/.config/fish/config.fish" >> "$TMP_DIR/rc_candidates"
+  _fish_cfg_root="${HOME}/.config/fish"
+fi
+if [ -n "$_fish_cfg_root" ]; then
+  printf '%s\n' "${_fish_cfg_root}/config.fish" >> "$TMP_DIR/rc_candidates"
+  if [ -d "${_fish_cfg_root}/conf.d" ]; then
+    for _fish_conf in "${_fish_cfg_root}/conf.d/"*.fish; do
+      [ -f "$_fish_conf" ] || continue
+      case "$(basename "$_fish_conf")" in
+        zz-shardc.fish|shardc.fish) continue ;;
+      esac
+      printf '%s\n' "$_fish_conf" >> "$TMP_DIR/rc_candidates"
+    done
+  fi
 fi
 
 while IFS= read -r _rc_cand; do

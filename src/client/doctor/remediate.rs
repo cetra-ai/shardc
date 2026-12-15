@@ -28,6 +28,7 @@ pub struct RemediationContext {
     pub workspace_cargo_config_path: Option<PathBuf>,
     pub global_cargo_config_path: Option<PathBuf>,
     pub wrapper_env_vars: Vec<String>,
+    pub is_fish_shell: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -192,10 +193,11 @@ pub fn build_remediation(fix_id: &str, ctx: &RemediationContext) -> Option<Remed
             description: "Install/update shardc CLI and configure PATH shim".to_string(),
         },
         FIX_UNSET_RUSTC_WRAPPER => {
+            let unset_verb = if ctx.is_fish_shell { "set -e" } else { "unset" };
             let command = if ctx.wrapper_env_vars.is_empty() {
-                "unset RUSTC_WRAPPER".to_string()
+                format!("{unset_verb} RUSTC_WRAPPER")
             } else {
-                format!("unset {}", ctx.wrapper_env_vars.join(" "))
+                format!("{unset_verb} {}", ctx.wrapper_env_vars.join(" "))
             };
             Remediation {
                 id: FIX_UNSET_RUSTC_WRAPPER.to_string(),
@@ -205,13 +207,16 @@ pub fn build_remediation(fix_id: &str, ctx: &RemediationContext) -> Option<Remed
                 description: "Remove conflicting wrapper environment variable(s)".to_string(),
             }
         }
-        FIX_UNSET_DISABLE => Remediation {
-            id: FIX_UNSET_DISABLE.to_string(),
-            priority: 42,
-            auto_fixable: false,
-            command: "unset SHARDC_DISABLE".to_string(),
-            description: "Re-enable remote compilation".to_string(),
-        },
+        FIX_UNSET_DISABLE => {
+            let unset_verb = if ctx.is_fish_shell { "set -e" } else { "unset" };
+            Remediation {
+                id: FIX_UNSET_DISABLE.to_string(),
+                priority: 42,
+                auto_fixable: false,
+                command: format!("{unset_verb} SHARDC_DISABLE"),
+                description: "Re-enable remote compilation".to_string(),
+            }
+        }
         FIX_GLOBAL_CARGO_CONFIG => {
             let cfg_str = ctx
                 .global_cargo_config_path
@@ -262,6 +267,7 @@ mod tests {
             workspace_cargo_config_path: None,
             global_cargo_config_path: None,
             wrapper_env_vars: Vec::new(),
+            is_fish_shell: false,
         };
         let mut collector = RemediationCollector::new();
         collector.register_fix_id(FIX_UNSET_DISABLE, &ctx);
@@ -349,6 +355,7 @@ mod tests {
                 "RUSTC_WRAPPER".to_string(),
                 "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER".to_string(),
             ],
+            is_fish_shell: false,
         };
 
         assert_eq!(
@@ -394,6 +401,7 @@ mod tests {
             workspace_cargo_config_path: Some(PathBuf::from("/src/app/.cargo/config.toml")),
             global_cargo_config_path: Some(PathBuf::from("/home/alice/.cargo/config.toml")),
             wrapper_env_vars: Vec::new(),
+            is_fish_shell: false,
         };
         assert_eq!(
             build_remediation(FIX_TOKEN_PERMISSIONS, &ctx_clean)
@@ -412,6 +420,24 @@ mod tests {
                 .unwrap()
                 .command,
             "unset RUSTC_WRAPPER"
+        );
+
+        let ctx_fish = RemediationContext {
+            wrapper_env_vars: vec!["CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER".to_string()],
+            is_fish_shell: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            build_remediation(FIX_UNSET_RUSTC_WRAPPER, &ctx_fish)
+                .unwrap()
+                .command,
+            "set -e CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER"
+        );
+        assert_eq!(
+            build_remediation(FIX_UNSET_DISABLE, &ctx_fish)
+                .unwrap()
+                .command,
+            "set -e SHARDC_DISABLE"
         );
     }
 }

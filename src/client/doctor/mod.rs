@@ -2481,7 +2481,12 @@ async fn collect_doctor_report_with_env(
 ) -> DoctorReportV2 {
     let report_t0 = Instant::now();
     let mut remediations = RemediationCollector::new();
-    let mut rem_ctx = RemediationContext::default();
+    let mut rem_ctx = RemediationContext {
+        is_fish_shell: env("SHELL")
+            .as_deref()
+            .is_some_and(|s| s == "fish" || s.ends_with("/fish")),
+        ..RemediationContext::default()
+    };
 
     // 1. Setup config + agent env + binary + env overrides + token
     let cfg_eval = evaluate_setup_config(cli_config_path, opts, env);
