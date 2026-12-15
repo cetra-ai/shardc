@@ -4692,7 +4692,7 @@ impl CoordinatorState {
                     }
                     (map, any_auto_install, sandbox_modes)
                 };
-                let isolation_mode = compute_cluster_isolation_mode(
+                let mut isolation_mode = compute_cluster_isolation_mode(
                     worker_sandbox_modes.iter().map(String::as_str),
                     access.require_microvm,
                     access.require_sandboxed,
@@ -4831,9 +4831,77 @@ impl CoordinatorState {
                     .iter()
                     .map(|&i| raw_slots_per_group[i] as u64)
                     .sum();
-                let cluster_cores = match slot_cap {
+                let raw_cluster_cores = match slot_cap {
                     Some(cap) => matching_raw_slots.min(cap as u64) as u32,
                     None => u32::try_from(matching_raw_slots).unwrap_or(u32::MAX),
+                };
+                let advertised_burst_cores = effective_advertised_burst_cores(
+                    self.config.advertised_burst_cores,
+                    raw_cluster_cores,
+                    slot_cap,
+                );
+                let elastic_tenant = matches!(principal, AuthPrincipal::Tenant { .. })
+                    && self.config.advertised_burst_cores > 0;
+                let cluster_cores = if elastic_tenant {
+                    // Clamp every worker group first so non-matching groups and scaled-to-zero /
+                    // mismatched-host responses never expose raw warm-pool worker or core counts.
+                    for w in &mut workers {
+                        w.cpu_cores = 1;
+                        w.max_concurrent_jobs = 1;
+                    }
+                    if advertised_burst_cores > 0
+                        && !matching_indices.is_empty()
+                        && matching_indices.len() < advertised_burst_cores as usize
+                    {
+                        let total_raw: u64 = matching_indices
+                            .iter()
+                            .map(|&i| raw_slots_per_group[i] as u64)
+                            .sum::<u64>()
+                            .max(1);
+                        for &i in &matching_indices {
+                            let share = ((raw_slots_per_group[i] as u64
+                                * advertised_burst_cores as u64)
+                                / total_raw)
+                                .max(1) as u32;
+                            workers[i].max_concurrent_jobs = share;
+                            workers[i].cpu_cores = share;
+                        }
+                        let mut sum: u64 = matching_indices
+                            .iter()
+                            .map(|&i| workers[i].max_concurrent_jobs as u64)
+                            .sum();
+                        while sum < advertised_burst_cores as u64 {
+                            for &i in &matching_indices {
+                                if sum >= advertised_burst_cores as u64 {
+                                    break;
+                                }
+                                workers[i].max_concurrent_jobs += 1;
+                                workers[i].cpu_cores += 1;
+                                sum += 1;
+                            }
+                        }
+                        while sum > advertised_burst_cores as u64 {
+                            let mut progressed = false;
+                            for &i in matching_indices.iter().rev() {
+                                if sum <= advertised_burst_cores as u64 {
+                                    break;
+                                }
+                                if workers[i].max_concurrent_jobs > 1 {
+                                    workers[i].max_concurrent_jobs -= 1;
+                                    workers[i].cpu_cores -= 1;
+                                    sum -= 1;
+                                    progressed = true;
+                                }
+                            }
+                            if !progressed {
+                                break;
+                            }
+                        }
+                    }
+                    isolation_mode = String::new();
+                    advertised_burst_cores
+                } else {
+                    raw_cluster_cores
                 };
 
                 let ns = match principal {
@@ -4860,11 +4928,7 @@ impl CoordinatorState {
                     action_cache_hits,
                     action_cache_misses,
                     supports_crates_io_fetch: self.crates_io_fetcher.is_some(),
-                    advertised_burst_cores: effective_advertised_burst_cores(
-                        self.config.advertised_burst_cores,
-                        cluster_cores,
-                        slot_cap,
-                    ),
+                    advertised_burst_cores,
                     supports_auto_install,
                     isolation_mode,
                     cas_max_bytes: None,
@@ -15983,5 +16047,213 @@ mod tests {
         // Admin/autoscaler drain_worker clears in_flight_auto_installs for drained workers.
         assert!(state.drain_worker("w-burst-1").draining);
         assert!(!state.has_matching_in_flight_auto_install(&req, &access));
+    }
+
+    #[test]
+    fn cluster_status_for_principal_virtualizes_elastic_tenant_pool() {
+        use crate::config::SANDBOX_MODE_LINUX_NS;
+        use crate::coordinator::auth::TenantQuotas;
+
+        let dir = TempDir::new().unwrap();
+        let make_state = |sub: &str| {
+            let mut cfg = Config {
+                data_dir: Some(dir.path().join(sub)),
+                ..Config::default()
+            };
+            cfg.coordinator.advertised_burst_cores = 512;
+            cfg.coordinator.multi_tenant = true;
+            cfg.coordinator.require_sandboxed_workers = Some(false);
+            CoordinatorState::open(&cfg).unwrap()
+        };
+
+        let tc_x86 = ToolchainInfo {
+            rustc_release: "1.99.0".to_string(),
+            commit_hash: "abcdef1234567890".to_string(),
+            commit_date: "2026-11-03".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "21.1".to_string(),
+            target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+            ..Default::default()
+        };
+        let worker_tok = AuthPrincipal::Worker {
+            token_id: "tok_w".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            worker_id_prefix: None,
+        };
+        let admin = AuthPrincipal::Admin {
+            token_id: "tok_admin".to_string(),
+        };
+        let prewarmer = AuthPrincipal::Prewarmer {
+            token_id: "tok_pw".to_string(),
+            allowed_pools: vec!["default".to_string()],
+        };
+        let make_tenant = |id: &str, quotas: TenantQuotas| AuthPrincipal::Tenant {
+            token_id: format!("tok_{id}"),
+            tenant_id: id.to_string(),
+            allowed_pools: vec!["default".to_string()],
+            quotas,
+            suspended: false,
+        };
+        let starter = make_tenant("starter", TenantQuotas::starter());
+        let pro = make_tenant("pro", TenantQuotas::pro());
+        let scale = make_tenant("scale", TenantQuotas::scale());
+
+        // 1. Single 4-core linux-ns worker with advertised_burst_cores = 512.
+        let state = make_state("single");
+        let (tx, _rx) = mpsc::channel(8);
+        let (sd_tx, _sd_rx) = oneshot::channel();
+        state
+            .register_worker_for_principal(
+                &worker_tok,
+                state.alloc_session_id(),
+                WorkerRegister {
+                    worker_id: "w-warm".to_string(),
+                    cpu_cores: 4,
+                    max_concurrent_jobs: 4,
+                    toolchains: vec![tc_x86.clone()],
+                    tenant_pool: "default".to_string(),
+                    sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
+                    ..Default::default()
+                },
+                tx,
+                sd_tx,
+            )
+            .unwrap();
+
+        for (principal, expected_cores) in [(&starter, 32u32), (&pro, 128u32), (&scale, 512u32)] {
+            let st = state
+                .cluster_status_for_principal(principal, Some("x86_64-unknown-linux-gnu"))
+                .unwrap();
+            assert_eq!(st.cluster_cores, expected_cores);
+            assert_eq!(st.advertised_burst_cores, expected_cores);
+            assert_eq!(st.workers.len(), 1);
+            assert_eq!(st.workers[0].cpu_cores, expected_cores);
+            assert_eq!(st.workers[0].max_concurrent_jobs, expected_cores);
+            assert_eq!(st.isolation_mode, "");
+
+            // Mismatched host_triple returns 0 cluster_cores/advertised_burst_cores,
+            // clamps non-matching worker entries to 1, and redacts isolation_mode.
+            let mismatched = state
+                .cluster_status_for_principal(principal, Some("aarch64-unknown-linux-gnu"))
+                .unwrap();
+            assert_eq!(mismatched.cluster_cores, 0);
+            assert_eq!(mismatched.advertised_burst_cores, 0);
+            assert_eq!(mismatched.workers.len(), 1);
+            assert_eq!(mismatched.workers[0].cpu_cores, 1);
+            assert_eq!(mismatched.workers[0].max_concurrent_jobs, 1);
+            assert_eq!(mismatched.isolation_mode, "");
+        }
+
+        // Admin / Prewarmer / Legacy are unchanged.
+        for principal in [&admin, &prewarmer, &AuthPrincipal::Legacy] {
+            let st = state
+                .cluster_status_for_principal(principal, Some("x86_64-unknown-linux-gnu"))
+                .unwrap();
+            assert_eq!(st.cluster_cores, 4);
+            assert_eq!(st.workers[0].cpu_cores, 4);
+            assert_eq!(st.isolation_mode, SANDBOX_MODE_LINUX_NS);
+        }
+
+        // Draining sole worker yields 0 cluster_cores, 0 advertised_burst_cores, redacted isolation_mode.
+        assert!(state.drain_worker("w-warm").draining);
+        let drained_st = state
+            .cluster_status_for_principal(&pro, Some("x86_64-unknown-linux-gnu"))
+            .unwrap();
+        assert_eq!(drained_st.cluster_cores, 0);
+        assert_eq!(drained_st.advertised_burst_cores, 0);
+        assert!(drained_st.workers.is_empty());
+        assert_eq!(drained_st.isolation_mode, "");
+
+        // 2. Two heterogeneous capability groups (4 cores + 48 cores) with Pro (slot_cap = 128).
+        let state_het = make_state("het");
+        let mut tc_x86_alt = tc_x86.clone();
+        tc_x86_alt.cgu_sharding_supported = true;
+        for (id, cores, tc) in [("w-small", 4, tc_x86.clone()), ("w-big", 48, tc_x86_alt)] {
+            let (tx_h, _rx_h) = mpsc::channel(8);
+            let (sd_h, _sdr_h) = oneshot::channel();
+            state_het
+                .register_worker_for_principal(
+                    &worker_tok,
+                    state_het.alloc_session_id(),
+                    WorkerRegister {
+                        worker_id: id.to_string(),
+                        cpu_cores: cores,
+                        max_concurrent_jobs: cores,
+                        toolchains: vec![tc],
+                        tenant_pool: "default".to_string(),
+                        sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
+                        ..Default::default()
+                    },
+                    tx_h,
+                    sd_h,
+                )
+                .unwrap();
+        }
+        let het_st = state_het
+            .cluster_status_for_principal(&pro, Some("x86_64-unknown-linux-gnu"))
+            .unwrap();
+        assert_eq!(het_st.workers.len(), 2);
+        assert_eq!(het_st.cluster_cores, 128);
+        assert_eq!(het_st.advertised_burst_cores, 128);
+        assert_eq!(
+            het_st.workers.iter().map(|w| w.cpu_cores).sum::<u32>(),
+            128
+        );
+        assert_eq!(
+            het_st
+                .workers
+                .iter()
+                .map(|w| w.max_concurrent_jobs)
+                .sum::<u32>(),
+            128
+        );
+        assert_eq!(het_st.isolation_mode, "");
+
+        // 3. matching_indices.len() > advertised_burst_cores (3 groups with slot_cap = 2):
+        //    no underflow/panic, each group gets 1, cluster_cores == 2.
+        let state_tiny = make_state("tiny");
+        for (idx, (cgu, clippy)) in [(false, false), (true, false), (false, true)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut tc_g = tc_x86.clone();
+            tc_g.cgu_sharding_supported = cgu;
+            tc_g.clippy_supported = clippy;
+            let (tx_t, _rx_t) = mpsc::channel(8);
+            let (sd_t, _sdr_t) = oneshot::channel();
+            state_tiny
+                .register_worker_for_principal(
+                    &worker_tok,
+                    state_tiny.alloc_session_id(),
+                    WorkerRegister {
+                        worker_id: format!("w-tiny-{idx}"),
+                        cpu_cores: 8,
+                        max_concurrent_jobs: 8,
+                        toolchains: vec![tc_g],
+                        tenant_pool: "default".to_string(),
+                        sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
+                        ..Default::default()
+                    },
+                    tx_t,
+                    sd_t,
+                )
+                .unwrap();
+        }
+        let tiny_tenant = make_tenant(
+            "tiny",
+            TenantQuotas {
+                max_concurrent_jobs: 2,
+                ..TenantQuotas::starter()
+            },
+        );
+        let tiny_st = state_tiny
+            .cluster_status_for_principal(&tiny_tenant, Some("x86_64-unknown-linux-gnu"))
+            .unwrap();
+        assert_eq!(tiny_st.workers.len(), 3);
+        assert_eq!(tiny_st.cluster_cores, 2);
+        assert_eq!(tiny_st.advertised_burst_cores, 2);
+        assert!(tiny_st.workers.iter().all(|w| w.cpu_cores == 1));
+        assert!(tiny_st.workers.iter().all(|w| w.max_concurrent_jobs == 1));
+        assert_eq!(tiny_st.isolation_mode, "");
     }
 }

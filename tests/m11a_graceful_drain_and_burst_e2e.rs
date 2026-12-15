@@ -1066,7 +1066,7 @@ async fn e2e_advertised_burst_cores_clamped_by_tenant_plan_and_zero_when_drainin
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(starter_status.cluster_cores, 4);
+    assert_eq!(starter_status.cluster_cores, 32);
     assert_eq!(starter_status.advertised_burst_cores, 32);
     assert_eq!(
         effective_cluster_cores_for_build(&starter_status, &tc.host_triple),
@@ -1078,7 +1078,7 @@ async fn e2e_advertised_burst_cores_clamped_by_tenant_plan_and_zero_when_drainin
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(pro_status.cluster_cores, 4);
+    assert_eq!(pro_status.cluster_cores, 128);
     assert_eq!(pro_status.advertised_burst_cores, 128);
     assert_eq!(
         effective_cluster_cores_for_build(&pro_status, &tc.host_triple),
