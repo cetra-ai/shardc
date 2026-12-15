@@ -70,6 +70,7 @@ pub struct ClassifiedRemote {
     pub has_user_src_remap: bool,
     /// True when `-g` or `-C debuginfo=<non-zero>` is active (last flag wins).
     pub debuginfo_enabled: bool,
+    pub extra_filename: Option<String>,
     pub normalized_args: Vec<String>,
 }
 
@@ -592,6 +593,19 @@ fn is_linker_only_codegen_val(val: &str) -> bool {
     )
 }
 
+fn extract_extra_filename_codegen_val(val: &str) -> Option<&str> {
+    let (k, v) = val.split_once('=')?;
+    let key_norm = k.replace('_', "-");
+    (key_norm == "extra-filename").then_some(v)
+}
+
+fn is_safe_extra_filename(val: &str) -> bool {
+    !val.contains('/')
+        && !val.contains('\\')
+        && !val.contains("..")
+        && !val.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f)
+}
+
 fn is_unsafe_link_arg_token(tok: &str) -> bool {
     tok == "-static-libgcc" || !is_allowed_link_arg_token(tok)
 }
@@ -1023,6 +1037,8 @@ pub fn classify_driver_args_for_host(
     let mut remote_link_value_replacements: Vec<(usize, String)> = Vec::new();
     let mut linker_only_indices: Vec<usize> = Vec::new();
     let mut linker_only_codegen_indices: Vec<usize> = Vec::new();
+    let mut extra_filename_indices: Vec<usize> = Vec::new();
+    let mut last_extra_filename: Option<String> = None;
     let mut last_emit_val_idx: Option<usize> = None;
     let mut explicit_lto: Option<String> = None;
     let mut linker_plugin_lto = false;
@@ -1268,6 +1284,14 @@ pub fn classify_driver_args_for_host(
                 linker_only_codegen_indices.push(normalized_args.len());
                 linker_only_codegen_indices.push(normalized_args.len() + 1);
             }
+            if let Some(ef_val) = extract_extra_filename_codegen_val(val) {
+                if !is_safe_extra_filename(ef_val) {
+                    local_only!("unsafe -C extra-filename value");
+                }
+                extra_filename_indices.push(normalized_args.len());
+                extra_filename_indices.push(normalized_args.len() + 1);
+                last_extra_filename = (!ef_val.is_empty()).then(|| ef_val.to_string());
+            }
             normalized_args.push(arg.clone());
             normalized_args.push(val.clone());
             i += 2;
@@ -1300,6 +1324,13 @@ pub fn classify_driver_args_for_host(
                 linker_only_indices.push(normalized_args.len());
                 linker_only_codegen_indices.push(normalized_args.len());
             }
+            if let Some(ef_val) = extract_extra_filename_codegen_val(val) {
+                if !is_safe_extra_filename(ef_val) {
+                    local_only!("unsafe -C extra-filename value");
+                }
+                extra_filename_indices.push(normalized_args.len());
+                last_extra_filename = (!ef_val.is_empty()).then(|| ef_val.to_string());
+            }
             normalized_args.push(arg.clone());
             i += 1;
             continue;
@@ -1330,6 +1361,13 @@ pub fn classify_driver_args_for_host(
             if is_linker_only_codegen_val(val) {
                 linker_only_indices.push(normalized_args.len());
                 linker_only_codegen_indices.push(normalized_args.len());
+            }
+            if let Some(ef_val) = extract_extra_filename_codegen_val(val) {
+                if !is_safe_extra_filename(ef_val) {
+                    local_only!("unsafe -C extra-filename value");
+                }
+                extra_filename_indices.push(normalized_args.len());
+                last_extra_filename = (!ef_val.is_empty()).then(|| ef_val.to_string());
             }
             normalized_args.push(arg.clone());
             i += 1;
@@ -1785,9 +1823,16 @@ pub fn classify_driver_args_for_host(
         else {
             local_only!("missing bundling static library in target native search dirs");
         };
+        let mut strip_indices = linker_only_codegen_indices;
+        let stripped_extra_filename = if crate_name.is_some() {
+            strip_indices.extend_from_slice(&extra_filename_indices);
+            last_extra_filename
+        } else {
+            None
+        };
         normalized_args = strip_indices_and_remap(
             &normalized_args,
-            &linker_only_codegen_indices,
+            &strip_indices,
             &mut input_rs_arg_idx,
             &mut direct_externs,
             None,
@@ -1828,6 +1873,7 @@ pub fn classify_driver_args_for_host(
             requires_external_native_linking: false,
             has_user_src_remap,
             debuginfo_enabled,
+            extra_filename: stripped_extra_filename,
             normalized_args,
         });
     }
@@ -1842,9 +1888,16 @@ pub fn classify_driver_args_for_host(
         else {
             local_only!("missing bundling static library in target native search dirs");
         };
+        let mut strip_indices = linker_only_codegen_indices;
+        let stripped_extra_filename = if crate_name.is_some() {
+            strip_indices.extend_from_slice(&extra_filename_indices);
+            last_extra_filename
+        } else {
+            None
+        };
         normalized_args = strip_indices_and_remap(
             &normalized_args,
-            &linker_only_codegen_indices,
+            &strip_indices,
             &mut input_rs_arg_idx,
             &mut direct_externs,
             None,
@@ -1885,6 +1938,7 @@ pub fn classify_driver_args_for_host(
             requires_external_native_linking: false,
             has_user_src_remap,
             debuginfo_enabled,
+            extra_filename: stripped_extra_filename,
             normalized_args,
         });
     }
@@ -2038,6 +2092,7 @@ pub fn classify_driver_args_for_host(
                 requires_external_native_linking: false,
                 has_user_src_remap,
                 debuginfo_enabled,
+                extra_filename: None,
                 normalized_args: filtered_args,
             },
             dag_ctx: shard_dag_ctx,
@@ -2118,6 +2173,7 @@ pub fn classify_driver_args_for_host(
             requires_external_native_linking,
             has_user_src_remap,
             debuginfo_enabled,
+            extra_filename: None,
             normalized_args,
         };
 
@@ -4886,6 +4942,140 @@ mod tests {
                     "expected LocalOnly for clippy --rustc/--fix {clippy_local_args:?}, got {other:?}"
                 ),
             }
+        }
+    }
+
+    #[test]
+    fn remote_eligible_strips_extra_filename_and_preserves_for_linkable() {
+        let dir = TempDir::new().unwrap();
+        let cwd = dir.path();
+        fs::create_dir_all(cwd.join("src")).unwrap();
+        fs::create_dir_all(cwd.join("deps")).unwrap();
+        fs::write(cwd.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+        fs::write(cwd.join("src/main.rs"), "fn main() {}\n").unwrap();
+        fs::write(cwd.join("deps/libdep.rlib"), b"rlib").unwrap();
+
+        // 1. Multiple forms (-C extra-filename=..., --codegen extra_filename=..., -Cextra-filename=...)
+        //    on RemoteEligible rlib: last wins, all stripped, input_rs_arg_idx and direct_externs remapped.
+        let rlib_args = s(&[
+            "--crate-name",
+            "foo",
+            "--crate-type",
+            "rlib",
+            "-C",
+            "extra-filename=-abc",
+            "--codegen",
+            "extra_filename=-def",
+            "-Cextra-filename=-ghi",
+            "--extern",
+            "dep=deps/libdep.rlib",
+            "src/lib.rs",
+        ]);
+        match classify_rustc_args(&rlib_args, cwd, Some(cwd), None, None, &[]) {
+            Classification::RemoteEligible(remote) => {
+                assert_eq!(remote.extra_filename.as_deref(), Some("-ghi"));
+                assert!(
+                    !remote
+                        .normalized_args
+                        .iter()
+                        .any(|a| a.contains("extra-filename") || a.contains("extra_filename")),
+                    "expected all extra-filename flags stripped: {:?}",
+                    remote.normalized_args
+                );
+                assert_eq!(remote.normalized_args[remote.input_rs_arg_idx], "src/lib.rs");
+                assert_eq!(remote.direct_externs.len(), 1);
+                let ext = &remote.direct_externs[0];
+                assert!(
+                    remote.normalized_args[ext.arg_idx].starts_with("dep="),
+                    "expected remapped direct_extern idx {} in {:?}",
+                    ext.arg_idx,
+                    remote.normalized_args
+                );
+            }
+            other => panic!("expected RemoteEligible for rlib, got {other:?}"),
+        }
+
+        // 2. Metadata-only RemoteEligible strips --codegen=extra-filename=... as well,
+        //    and empty `-C extra-filename=` resets to None while still stripping.
+        let meta_args = s(&[
+            "--crate-name",
+            "foo",
+            "--emit=dep-info,metadata",
+            "--codegen=extra-filename=-xyz",
+            "-C",
+            "extra-filename=",
+            "src/lib.rs",
+        ]);
+        match classify_rustc_args(&meta_args, cwd, Some(cwd), None, None, &[]) {
+            Classification::RemoteEligible(remote) => {
+                assert!(remote.is_metadata_only);
+                assert_eq!(remote.extra_filename, None);
+                assert!(
+                    !remote
+                        .normalized_args
+                        .iter()
+                        .any(|a| a.contains("extra-filename")),
+                    "expected empty extra-filename stripped too: {:?}",
+                    remote.normalized_args
+                );
+                assert_eq!(remote.normalized_args[remote.input_rs_arg_idx], "src/lib.rs");
+            }
+            other => panic!("expected RemoteEligible for metadata-only, got {other:?}"),
+        }
+
+        // 3. Unsafe `-C extra-filename=../x` is rejected as LocalOnly.
+        for bad in ["-C", "--codegen="] {
+            let unsafe_args = if bad == "-C" {
+                s(&[
+                    "--crate-name",
+                    "foo",
+                    "--crate-type",
+                    "lib",
+                    "-C",
+                    "extra-filename=../x",
+                    "src/lib.rs",
+                ])
+            } else {
+                s(&[
+                    "--crate-name",
+                    "foo",
+                    "--crate-type",
+                    "lib",
+                    "--codegen=extra-filename=../x",
+                    "src/lib.rs",
+                ])
+            };
+            match classify_rustc_args(&unsafe_args, cwd, Some(cwd), None, None, &[]) {
+                Classification::LocalOnly { reason, .. } => {
+                    assert_eq!(reason, "unsafe -C extra-filename value");
+                }
+                other => panic!("expected LocalOnly for unsafe extra-filename, got {other:?}"),
+            }
+        }
+
+        // 4. RemoteLinkable preserves `-C extra-filename` verbatim and sets extra_filename == None.
+        let bin_args = s(&[
+            "--crate-name",
+            "app",
+            "--crate-type",
+            "bin",
+            "-C",
+            "extra-filename=-bin123",
+            "src/main.rs",
+        ]);
+        match classify_rustc_args(&bin_args, cwd, Some(cwd), None, None, &[]) {
+            Classification::RemoteLinkable { remote, .. } => {
+                assert_eq!(remote.extra_filename, None);
+                assert!(
+                    remote
+                        .normalized_args
+                        .windows(2)
+                        .any(|w| w == ["-C", "extra-filename=-bin123"]),
+                    "expected RemoteLinkable to preserve -C extra-filename: {:?}",
+                    remote.normalized_args
+                );
+            }
+            other => panic!("expected RemoteLinkable for bin, got {other:?}"),
         }
     }
 }

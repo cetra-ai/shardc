@@ -372,7 +372,7 @@ pub(crate) fn handle_pipelined_metadata(
     shadow_taint_record: Option<&ShadowTaintRecord>,
     stream_stdio: bool,
 ) -> Option<EmittedPipelinedMetadata> {
-    let rel_path = validate_output_rel_path(&delivery.rel_path).ok()?;
+    let rel_path = mapping.remap_emit_rel_path(&validate_output_rel_path(&delivery.rel_path).ok()?);
     let rewritten_line = rewrite_stderr(&delivery.json_artifact_line, mapping);
     let val = serde_json::from_slice::<serde_json::Value>(rewritten_line.trim_ascii()).ok()?;
     if val.get("$message_type").and_then(|v| v.as_str()) != Some("artifact")
@@ -506,7 +506,7 @@ pub(crate) fn materialize_remote_outputs(
 
     // Validate digests and rewrite every `.d` `# env-dep:` BEFORE persisting any file or stub.
     for output in &result.outputs {
-        let rel_path = validate_output_rel_path(&output.rel_path)?;
+        let rel_path = mapping.remap_emit_rel_path(&validate_output_rel_path(&output.rel_path)?);
         let kind = ArtifactKind::from_path(&rel_path);
         let is_pipelined = pipelined_emitted
             .is_some_and(|pm| rel_path == pm.rel_path && output.digest == pm.digest);

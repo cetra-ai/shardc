@@ -1001,6 +1001,7 @@ pub(crate) fn classify_rustdoc_test_args(
         requires_external_native_linking,
         has_user_src_remap,
         debuginfo_enabled,
+        extra_filename: None,
         normalized_args,
     };
 
@@ -2122,6 +2123,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
             canonical_ws_root: ws_rel.as_ref().map(|_| lexical_normalize(cwd)),
             clippy_conf_root: None,
             synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
         };
 
         let mut req = ExecuteRequest {
