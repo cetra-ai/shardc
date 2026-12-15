@@ -18,6 +18,7 @@ use crate::client::classify::{
     Classification, ClassifiedLocalLink, ClassifiedRemote, CrateTimeKind, DagLocalContext,
     RemoteLinkKind, args_contain_target_cpu_native, classify_driver_args_for_host,
     crate_time_key, expand_response_files, lexical_normalize, rewrite_target_cpu_native_args,
+    strip_incremental_codegen_args,
 };
 use crate::client::collect::{
     ClippyConfigSource, CollectOptions, append_in_target_native_so_stubs_daemon,
@@ -458,6 +459,22 @@ pub async fn run_wrap_captured(
     }
 
     run_wrap_with_env(config, rustc_path, args, cwd, &client_env).await
+}
+
+/// Returns whether the user explicitly opted into local incremental compilation via env.
+fn should_keep_incremental_local(client_env: &HashMap<String, String>) -> bool {
+    [
+        "CARGO_INCREMENTAL",
+        "CARGO_BUILD_INCREMENTAL",
+        "SHARDC_KEEP_INCREMENTAL",
+    ]
+    .iter()
+    .any(|key| {
+        client_env.get(*key).is_some_and(|v| {
+            let trimmed = v.trim();
+            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+        })
+    })
 }
 
 /// Returns whether speculative local hedging is permitted for a remote-eligible invocation.
@@ -1120,7 +1137,7 @@ async fn run_wrap_traced(
     let bwob_enabled = config.resolved_bwob(false);
 
     let mut pre_probed_driver: Option<(ProbedToolchain, Option<Option<GlibcVersion>>)> = None;
-    let classify_args: Cow<'_, [String]> = if args_contain_target_cpu_native(args) {
+    let mut classify_args: Cow<'_, [String]> = if args_contain_target_cpu_native(args) {
         match probe_driver_with_daemon_or_local(
             daemon,
             rustc_path,
@@ -1154,6 +1171,11 @@ async fn run_wrap_traced(
     } else {
         Cow::Borrowed(args)
     };
+    if !should_keep_incremental_local(client_env)
+        && let Some(stripped) = strip_incremental_codegen_args(&classify_args)
+    {
+        classify_args = Cow::Owned(stripped);
+    }
 
     let classify_started = trace.is_some().then(Instant::now);
     let classification = classify_driver_args_for_host(
@@ -16342,6 +16364,510 @@ exit 0
             fs::read_to_string(&local_log).expect("probe-failure fallback must invoke rustc");
         let logged_fail_lines: Vec<String> = logged_fail.lines().map(ToOwned::to_owned).collect();
         assert_eq!(logged_fail_lines, host_args);
+
+        let _ = shutdown_tx.send(());
+        let _ = daemon_task.await;
+        server_task.abort();
+    }
+
+    #[test]
+    fn should_keep_incremental_local_respects_explicit_env_opt_in() {
+        let empty = HashMap::new();
+        assert!(!should_keep_incremental_local(&empty));
+
+        for key in [
+            "CARGO_INCREMENTAL",
+            "CARGO_BUILD_INCREMENTAL",
+            "SHARDC_KEEP_INCREMENTAL",
+        ] {
+            for falsy in ["0", "false", "FALSE", "", "   ", "yes", "no"] {
+                let env = HashMap::from([(key.to_string(), falsy.to_string())]);
+                assert!(
+                    !should_keep_incremental_local(&env),
+                    "expected false for {key}={falsy:?}"
+                );
+            }
+        }
+
+        for (key, val) in [
+            ("CARGO_INCREMENTAL", "1"),
+            ("CARGO_INCREMENTAL", "true"),
+            ("CARGO_INCREMENTAL", " 1 "),
+            ("CARGO_BUILD_INCREMENTAL", "TRUE"),
+            ("CARGO_BUILD_INCREMENTAL", " True "),
+            ("SHARDC_KEEP_INCREMENTAL", "1"),
+            ("SHARDC_KEEP_INCREMENTAL", "true"),
+        ] {
+            let env = HashMap::from([(key.to_string(), val.to_string())]);
+            assert!(
+                should_keep_incremental_local(&env),
+                "expected true for {key}={val:?}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wrap_strips_incremental_unless_explicitly_opted_in() {
+        use crate::client::daemon::run_daemon_with_shutdown;
+        use crate::coordinator::validate::validate_execute_request_args_and_env;
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
+        use crate::proto::{
+            BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
+            BlobChunk, FindMissingBlobsResponse, GetActionResultResponse, UploadBlobResponse,
+            WorkerSummary,
+        };
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        #[derive(Clone)]
+        struct IncrementalMockExec {
+            recorded_executes: Arc<std::sync::Mutex<Vec<ExecuteRequest>>>,
+        }
+
+        #[tonic::async_trait]
+        impl ExecutionService for IncrementalMockExec {
+            async fn get_cluster_status(
+                &self,
+                _request: tonic::Request<GetClusterStatusRequest>,
+            ) -> Result<tonic::Response<ClusterStatus>, tonic::Status> {
+                Ok(tonic::Response::new(ClusterStatus {
+                    workers: vec![WorkerSummary {
+                        worker_id: "w-inc".to_string(),
+                        cpu_cores: 4,
+                        max_concurrent_jobs: 4,
+                        active_jobs: 0,
+                        toolchains: Vec::new(),
+                        glibc_version: None,
+                        speed_score: 1.0,
+                        auto_install_toolchains: false,
+                        last_heartbeat_ms_ago: 0,
+                        rtt_ms: 0.0,
+                        supports_tree_bundles: false,
+                        supports_native_linking: false,
+                        supports_manifest_dir_mount: false,
+                        supports_out_dir_mount: false,
+                        supports_workspace_layout: false,
+                        clang: None,
+                        supports_darwin_dsymutil: false,
+                        supports_darwin_llvm_ar: false,
+                        sandbox_mode: String::new(),
+                    }],
+                    cluster_cores: 4,
+                    total_active_jobs: 0,
+                    cas_blob_count: 0,
+                    cas_total_bytes: 0,
+                    action_cache_entries: 0,
+                    action_cache_hits: 0,
+                    action_cache_misses: 0,
+                    supports_crates_io_fetch: false,
+                    advertised_burst_cores: 0,
+                    supports_auto_install: false,
+                    isolation_mode: String::new(),
+                    cas_max_bytes: None,
+                    latest_client_version: None,
+                }))
+            }
+
+            async fn get_action_result(
+                &self,
+                _request: tonic::Request<GetActionResultRequest>,
+            ) -> Result<tonic::Response<GetActionResultResponse>, tonic::Status> {
+                Ok(tonic::Response::new(GetActionResultResponse {
+                    hit: false,
+                    result: None,
+                    inline_blobs: Vec::new(),
+                }))
+            }
+
+            async fn prepare_action(
+                &self,
+                _request: tonic::Request<crate::proto::PrepareActionRequest>,
+            ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn get_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::GetCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::GetCObjectResultResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn put_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::PutCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::PutCObjectResultResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn execute_c(
+                &self,
+                _request: tonic::Request<crate::proto::ExecuteCRequest>,
+            ) -> Result<tonic::Response<crate::proto::ExecuteCResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            type ExecuteStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::ExecuteEvent, tonic::Status>,
+            >;
+
+            async fn execute(
+                &self,
+                request: tonic::Request<ExecuteRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteStream>, tonic::Status> {
+                self.recorded_executes
+                    .lock()
+                    .unwrap()
+                    .push(request.into_inner());
+                let (tx, rx) = tokio::sync::mpsc::channel(4);
+                tokio::spawn(async move {
+                    let _ = tx
+                        .send(Ok(crate::proto::ExecuteEvent {
+                            event: Some(execute_event::Event::Completed(ActionResult {
+                                exit_code: 0,
+                                stdout: b"ok-inc-remote\n".to_vec(),
+                                stderr: Vec::new(),
+                                outputs: Vec::new(),
+                                linked_glibc: None,
+                                orig_compile_ms: 0,
+                                orig_worker_speed_score: 0.0,
+                                embeds_canonical_src_path: false,
+                                embeds_canonical_out_path: false,
+                            })),
+                            inline_blobs: Vec::new(),
+                            slow_spillover: false,
+                            remote_duration_ms: 5,
+                            is_sharded: false,
+                            was_sharded: false,
+                            executed_speed_score: 0.0,
+                            direct_blob_hints: Vec::new(),
+                        }))
+                        .await;
+                });
+                Ok(tonic::Response::new(
+                    tokio_stream::wrappers::ReceiverStream::new(rx),
+                ))
+            }
+
+            type ExecuteShardsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::ExecuteShardsEvent, tonic::Status>,
+            >;
+
+            async fn execute_shards(
+                &self,
+                _request: tonic::Request<crate::proto::ExecuteShardsRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteShardsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+        }
+
+        #[derive(Clone)]
+        struct IncrementalMockCas;
+
+        #[tonic::async_trait]
+        impl CasService for IncrementalMockCas {
+            async fn find_missing_blobs(
+                &self,
+                _request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                Ok(tonic::Response::new(FindMissingBlobsResponse {
+                    missing_digests: Vec::new(),
+                }))
+            }
+
+            async fn upload_blob(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::UploadBlobLiveAck, tonic::Status>,
+            >;
+
+            async fn upload_blob_live(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            type DownloadBlobStream =
+                tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+            async fn download_blob(
+                &self,
+                _request: tonic::Request<crate::proto::DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                Err(tonic::Status::not_found("not used"))
+            }
+
+            async fn batch_upload_blobs(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<BatchUploadBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            type BatchDownloadBlobsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<BatchDownloadBlobEvent, tonic::Status>,
+            >;
+
+            async fn batch_download_blobs(
+                &self,
+                _request: tonic::Request<BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn renew_session_lease(
+                &self,
+                _request: tonic::Request<crate::proto::RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::RenewSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn release_session_lease(
+                &self,
+                _request: tonic::Request<crate::proto::ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let sysroot_dir = tmp.path().join("sysroot");
+        let bin_dir = sysroot_dir.join("bin");
+        let pkg_dir = tmp.path().join("pkg");
+        let out_dir = tmp.path().join("target/debug/deps");
+        let local_log = tmp.path().join("local_rustc_args.log");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(pkg_dir.join("src")).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::write(
+            pkg_dir.join("Cargo.toml"),
+            "[package]\nname = \"inc_crate\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(pkg_dir.join("src/lib.rs"), "pub fn v() -> i32 { 42 }\n").unwrap();
+
+        let fake_rustc = bin_dir.join("rustc");
+        let fake_script = format!(
+            r#"#!/bin/sh
+case "$*" in
+  "-V")
+    echo "rustc 1.88.0 (0123456789abcdef 2025-05-01)"
+    exit 0
+    ;;
+  "-vV")
+    echo "rustc 1.88.0 (0123456789abcdef 2025-05-01)"
+    echo "binary: rustc"
+    echo "commit-hash: 0123456789abcdef0123456789abcdef01234567"
+    echo "commit-date: 2025-05-01"
+    echo "host: x86_64-unknown-linux-gnu"
+    echo "release: 1.88.0"
+    echo "LLVM version: 20.1.0"
+    exit 0
+    ;;
+  "--print sysroot")
+    echo "{}"
+    exit 0
+    ;;
+esac
+if [ -n "${{FAKE_RUSTC_LOG:-}}" ]; then
+  printf '%s\n' "$@" > "$FAKE_RUSTC_LOG"
+fi
+exit 0
+"#,
+            sysroot_dir.display()
+        );
+        fs::write(&fake_rustc, fake_script).unwrap();
+        fs::set_permissions(&fake_rustc, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let recorded_executes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mock_exec = IncrementalMockExec {
+            recorded_executes: Arc::clone(&recorded_executes),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let server_task = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(ExecutionServiceServer::new(mock_exec))
+                .add_service(CasServiceServer::new(IncrementalMockCas))
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        });
+
+        let sock_path = tmp.path().join("daemon.sock");
+        let mut cfg = Config {
+            data_dir: Some(tmp.path().join("data")),
+            ..Config::default()
+        };
+        cfg.client.coordinator_url = coord_url;
+        cfg.client.speculative_hedge_delay_ms = 0;
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let daemon_cfg = cfg.clone();
+        let daemon_sock = sock_path.clone();
+        let daemon_task = tokio::spawn(async move {
+            run_daemon_with_shutdown(&daemon_cfg, daemon_sock, Duration::from_secs(30), shutdown_rx)
+                .await
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while tokio::net::UnixStream::connect(&sock_path).await.is_err() {
+            assert!(Instant::now() < deadline, "daemon socket never became ready");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let daemon_client = DaemonClient::for_socket(&sock_path);
+
+        let mut env = base_test_env();
+        env.insert("PATH".to_string(), bin_dir.to_string_lossy().into_owned());
+        env.insert(
+            "CARGO_MANIFEST_DIR".to_string(),
+            pkg_dir.to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "FAKE_RUSTC_LOG".to_string(),
+            local_log.to_string_lossy().into_owned(),
+        );
+
+        let args = vec_args(&[
+            "--crate-name",
+            "inc_crate",
+            "--crate-type",
+            "rlib",
+            "--edition",
+            "2021",
+            "-C",
+            "incremental=/tmp/inc",
+            "--out-dir",
+            &out_dir.to_string_lossy(),
+            "src/lib.rs",
+        ]);
+
+        // 1. With incremental env unset, `-C incremental=/tmp/inc` is stripped and runs remotely.
+        let out_remote = run_wrap_with_daemon(
+            &cfg,
+            Path::new("rustc"),
+            &args,
+            &pkg_dir,
+            &env,
+            Some(&daemon_client),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_remote.exit_code, 0);
+        assert_eq!(out_remote.stdout, b"ok-inc-remote\n");
+        assert!(!local_log.exists(), "should have executed remotely");
+        {
+            let reqs = recorded_executes.lock().unwrap();
+            assert_eq!(reqs.len(), 1);
+            assert_eq!(validate_execute_request_args_and_env(&reqs[0]), Ok(()));
+            assert!(
+                !reqs[0]
+                    .normalized_args
+                    .iter()
+                    .any(|a| a.contains("incremental")),
+                "incremental flag must be stripped before remote execution: {:?}",
+                reqs[0].normalized_args
+            );
+        }
+
+        // 2. With CARGO_INCREMENTAL=1, `-C incremental=/tmp/inc` is preserved (`LocalOnly`)
+        //    and local rustc receives the untouched raw args.
+        let mut opt_in_env = env.clone();
+        opt_in_env.insert("CARGO_INCREMENTAL".to_string(), "1".to_string());
+        let out_local = run_wrap_with_daemon(
+            &cfg,
+            Path::new("rustc"),
+            &args,
+            &pkg_dir,
+            &opt_in_env,
+            Some(&daemon_client),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_local.exit_code, 0);
+        assert_eq!(
+            recorded_executes.lock().unwrap().len(),
+            1,
+            "explicit CARGO_INCREMENTAL=1 must stay LocalOnly"
+        );
+        let logged = fs::read_to_string(&local_log).expect("local fallback must invoke rustc");
+        let logged_lines: Vec<String> = logged.lines().map(ToOwned::to_owned).collect();
+        assert_eq!(logged_lines, args);
+        fs::remove_file(&local_log).unwrap();
+
+        // 3. Bare `-C incremental` (no `=`) is not stripped even with env unset, staying LocalOnly.
+        let bare_args = vec_args(&[
+            "--crate-name",
+            "inc_crate",
+            "--crate-type",
+            "rlib",
+            "--edition",
+            "2021",
+            "-C",
+            "incremental",
+            "--out-dir",
+            &out_dir.to_string_lossy(),
+            "src/lib.rs",
+        ]);
+        let out_bare = run_wrap_with_daemon(
+            &cfg,
+            Path::new("rustc"),
+            &bare_args,
+            &pkg_dir,
+            &env,
+            Some(&daemon_client),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_bare.exit_code, 0);
+        assert_eq!(
+            recorded_executes.lock().unwrap().len(),
+            1,
+            "bare -C incremental must stay LocalOnly"
+        );
+        let logged_bare =
+            fs::read_to_string(&local_log).expect("bare -C incremental fallback must invoke rustc");
+        let logged_bare_lines: Vec<String> = logged_bare.lines().map(ToOwned::to_owned).collect();
+        assert_eq!(logged_bare_lines, bare_args);
 
         let _ = shutdown_tx.send(());
         let _ = daemon_task.await;

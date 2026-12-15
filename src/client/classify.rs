@@ -989,6 +989,70 @@ pub fn rewrite_target_cpu_native_args(
     Some(out)
 }
 
+fn is_strippable_incremental_codegen_val(val: &str) -> bool {
+    val.strip_prefix("incremental=")
+        .is_some_and(|dir| !dir.is_empty())
+}
+
+/// Strips `-C incremental=<non-empty-dir>` / `--codegen incremental=<non-empty-dir>` flags
+/// (all 4 spellings) before `"--"`, skipping two-token option values via `is_two_arg_value_flag`.
+/// Bare `-C incremental` (no `=`) and empty `-C incremental=` are NOT stripped so local `rustc`
+/// still reports its CLI error.
+/// Returns `Some(stripped)` if at least one incremental flag was removed, or `None` if
+/// `args` contains no strippable incremental codegen flags (zero-allocation fast path).
+pub fn strip_incremental_codegen_args(args: &[String]) -> Option<Vec<String>> {
+    let mut out: Option<Vec<String>> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            if let Some(ref mut buf) = out {
+                buf.extend_from_slice(&args[i..]);
+            }
+            break;
+        }
+        if arg == "-C" || arg == "--codegen" {
+            if let Some(next) = args.get(i + 1)
+                && is_strippable_incremental_codegen_val(next)
+            {
+                out.get_or_insert_with(|| args[..i].to_vec());
+                i += 2;
+                continue;
+            }
+            let step = if i + 1 < args.len() { 2 } else { 1 };
+            if let Some(ref mut buf) = out {
+                buf.extend_from_slice(&args[i..i + step]);
+            }
+            i += step;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("-C").filter(|v| !v.is_empty())
+            && is_strippable_incremental_codegen_val(val)
+        {
+            out.get_or_insert_with(|| args[..i].to_vec());
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--codegen=")
+            && is_strippable_incremental_codegen_val(val)
+        {
+            out.get_or_insert_with(|| args[..i].to_vec());
+            i += 1;
+            continue;
+        }
+        let step = if is_two_arg_value_flag(arg) && i + 1 < args.len() {
+            2
+        } else {
+            1
+        };
+        if let Some(ref mut buf) = out {
+            buf.extend_from_slice(&args[i..i + step]);
+        }
+        i += step;
+    }
+    out
+}
+
 pub(crate) fn strip_indices_and_remap(
     args: &[String],
     strip: &[usize],
@@ -5552,5 +5616,158 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn strip_incremental_codegen_args_handles_all_spellings_two_arg_values_and_double_dash() {
+        use crate::coordinator::validate::validate_execute_request_args_and_env;
+        use crate::proto::{ExecuteRequest, LinkMode};
+
+        let dir = TempDir::new().unwrap();
+        let cwd = dir.path();
+        fs::create_dir_all(cwd.join("src")).unwrap();
+        fs::write(cwd.join("src/lib.rs"), "pub fn f() -> i32 { 1 }\n").unwrap();
+
+        // 1. Returns None when no strippable -C incremental=<dir> is present.
+        let plain = s(&["--crate-name", "foo", "--crate-type", "lib", "src/lib.rs"]);
+        assert_eq!(strip_incremental_codegen_args(&plain), None);
+
+        // 2. Strips all 4 spellings and passes classify_rustc_args + coordinator validator.
+        let spellings = [
+            vec!["-C", "incremental=/tmp/inc"],
+            vec!["-Cincremental=/tmp/inc"],
+            vec!["--codegen", "incremental=/tmp/inc"],
+            vec!["--codegen=incremental=/tmp/inc"],
+        ];
+        for flag_tokens in spellings {
+            let mut raw = vec!["--crate-name", "foo", "--crate-type", "lib"];
+            raw.extend(flag_tokens);
+            raw.push("src/lib.rs");
+            let args = s(&raw);
+
+            let stripped = strip_incremental_codegen_args(&args)
+                .expect("expected incremental flag to be stripped");
+            assert_eq!(stripped, plain);
+
+            match classify_rustc_args(&stripped, cwd, Some(cwd), None, None, &[]) {
+                Classification::RemoteEligible(remote) => {
+                    let req = ExecuteRequest {
+                        protocol_version: 1,
+                        rustc_release: "1.88.0".to_string(),
+                        rustc_commit_hash: "0123456789abcdef".to_string(),
+                        host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                        target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                        llvm_version: "20.1.0".to_string(),
+                        normalized_args: remote.normalized_args,
+                        link_mode: LinkMode::None as i32,
+                        ..Default::default()
+                    };
+                    assert_eq!(validate_execute_request_args_and_env(&req), Ok(()));
+                }
+                other => panic!("expected RemoteEligible after stripping, got {other:?}"),
+            }
+        }
+
+        // 3. Preserves bare `-C incremental` (no `=`) and empty `-C incremental=`,
+        //    so classify_rustc_args stays LocalOnly.
+        for unstripped_case in [
+            vec!["--crate-name", "foo", "--crate-type", "lib", "-C", "incremental", "src/lib.rs"],
+            vec!["--crate-name", "foo", "--crate-type", "lib", "--codegen", "incremental", "src/lib.rs"],
+            vec!["--crate-name", "foo", "--crate-type", "lib", "-C", "incremental=", "src/lib.rs"],
+            vec!["--crate-name", "foo", "--crate-type", "lib", "-Cincremental=", "src/lib.rs"],
+            vec!["--crate-name", "foo", "--crate-type", "lib", "--codegen=incremental=", "src/lib.rs"],
+        ] {
+            let args = s(&unstripped_case);
+            assert_eq!(
+                strip_incremental_codegen_args(&args),
+                None,
+                "must not strip bare/empty incremental flag: {args:?}"
+            );
+            assert!(
+                matches!(
+                    classify_rustc_args(&args, cwd, Some(cwd), None, None, &[]),
+                    Classification::LocalOnly {
+                        reason: "unsupported codegen flag",
+                        ..
+                    }
+                ),
+                "expected LocalOnly for {args:?}"
+            );
+        }
+
+        // 4. Preserves `-Cincremental=/tmp/inc` when it is the value of a two-arg flag or after `--`.
+        let spoofed_only = s(&[
+            "--crate-name",
+            "foo",
+            "--cfg",
+            "-Cincremental=/tmp/inc",
+            "--",
+            "-C",
+            "incremental=/tmp/inc",
+        ]);
+        assert_eq!(strip_incremental_codegen_args(&spoofed_only), None);
+
+        let mixed_with_spoof_and_double_dash = s(&[
+            "--crate-name",
+            "foo",
+            "--cfg",
+            "-Cincremental=/tmp/inc",
+            "-C",
+            "incremental=/tmp/real",
+            "src/lib.rs",
+            "--",
+            "-C",
+            "incremental=/tmp/post",
+        ]);
+        assert_eq!(
+            strip_incremental_codegen_args(&mixed_with_spoof_and_double_dash),
+            Some(s(&[
+                "--crate-name",
+                "foo",
+                "--cfg",
+                "-Cincremental=/tmp/inc",
+                "src/lib.rs",
+                "--",
+                "-C",
+                "incremental=/tmp/post",
+            ]))
+        );
+
+        // 5. Strips CLI `-C incremental=/tmp/inc` when `@args.rsp` is present and when clippy's
+        //    leading `"rustc"` arg is present.
+        let with_rsp = s(&[
+            "--crate-name",
+            "foo",
+            "@args.rsp",
+            "-C",
+            "incremental=/tmp/inc",
+            "src/lib.rs",
+        ]);
+        assert_eq!(
+            strip_incremental_codegen_args(&with_rsp),
+            Some(s(&["--crate-name", "foo", "@args.rsp", "src/lib.rs"]))
+        );
+
+        let clippy_args = s(&[
+            "rustc",
+            "--crate-name",
+            "foo",
+            "--crate-type",
+            "lib",
+            "-C",
+            "incremental=/tmp/inc",
+            "src/lib.rs",
+        ]);
+        assert_eq!(
+            strip_incremental_codegen_args(&clippy_args),
+            Some(s(&[
+                "rustc",
+                "--crate-name",
+                "foo",
+                "--crate-type",
+                "lib",
+                "src/lib.rs",
+            ]))
+        );
     }
 }
