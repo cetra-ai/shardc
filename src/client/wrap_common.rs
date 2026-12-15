@@ -10,6 +10,7 @@ use std::time::Duration;
 #[cfg(target_os = "macos")]
 use anyhow::Context;
 
+use crate::client::cache::NativeTargetCpuResolution;
 use crate::client::classify::lexical_normalize;
 use crate::client::daemon::{CrateSpanWire, DaemonClient};
 use crate::client::dag::DagStore;
@@ -166,38 +167,64 @@ pub(crate) fn resolve_local_program(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VerifiedDriverKind {
+    Rustc,
+    Clippy,
+    Rustdoc,
+}
+
+fn resolve_and_verify_driver_path(
+    rustc_path: &Path,
+    cwd: &Path,
+    client_env: &HashMap<String, String>,
+    inherit_os_env: bool,
+    allow_rustdoc: bool,
+) -> Option<(PathBuf, VerifiedDriverKind)> {
+    let driver_basename = rustc_path.file_name().and_then(|n| n.to_str())?;
+    let kind = match driver_basename {
+        "rustc" => VerifiedDriverKind::Rustc,
+        "clippy-driver" => VerifiedDriverKind::Clippy,
+        "rustdoc" if allow_rustdoc => VerifiedDriverKind::Rustdoc,
+        _ => return None,
+    };
+
+    let driver_path = resolve_driver_path(rustc_path, cwd, client_env, inherit_os_env)?;
+    let canonical_path = fs::canonicalize(&driver_path).ok()?;
+    let canonical_name = canonical_path.file_name().and_then(|n| n.to_str())?;
+    let canonical_ok = match kind {
+        VerifiedDriverKind::Clippy => {
+            canonical_name == "clippy-driver"
+                || canonical_name.starts_with("clippy-driver-")
+                || canonical_name.starts_with("rustup")
+        }
+        VerifiedDriverKind::Rustdoc => {
+            canonical_name == "rustdoc"
+                || canonical_name.starts_with("rustdoc-")
+                || canonical_name.starts_with("rustup")
+        }
+        VerifiedDriverKind::Rustc => {
+            canonical_name == "rustc"
+                || canonical_name.starts_with("rustc-")
+                || canonical_name.starts_with("rustup")
+        }
+    };
+    if !canonical_ok {
+        return None;
+    }
+    Some((driver_path, kind))
+}
+
 pub(crate) async fn verify_driver_and_probe(
     rustc_path: &Path,
     cwd: &Path,
     client_env: &HashMap<String, String>,
     inherit_os_env: bool,
 ) -> Option<ProbedToolchain> {
-    let driver_basename = rustc_path.file_name().and_then(|n| n.to_str())?;
-    let is_clippy = driver_basename == "clippy-driver";
-    let is_rustdoc = driver_basename == "rustdoc";
-    if driver_basename != "rustc" && !is_clippy && !is_rustdoc {
-        return None;
-    }
-
-    let driver_path = resolve_driver_path(rustc_path, cwd, client_env, inherit_os_env)?;
-    let canonical_path = fs::canonicalize(&driver_path).ok()?;
-    let canonical_name = canonical_path.file_name().and_then(|n| n.to_str())?;
-    let canonical_ok = if is_clippy {
-        canonical_name == "clippy-driver"
-            || canonical_name.starts_with("clippy-driver-")
-            || canonical_name.starts_with("rustup")
-    } else if is_rustdoc {
-        canonical_name == "rustdoc"
-            || canonical_name.starts_with("rustdoc-")
-            || canonical_name.starts_with("rustup")
-    } else {
-        canonical_name == "rustc"
-            || canonical_name.starts_with("rustc-")
-            || canonical_name.starts_with("rustup")
-    };
-    if !canonical_ok {
-        return None;
-    }
+    let (driver_path, kind) =
+        resolve_and_verify_driver_path(rustc_path, cwd, client_env, inherit_os_env, true)?;
+    let is_clippy = kind == VerifiedDriverKind::Clippy;
+    let is_rustdoc = kind == VerifiedDriverKind::Rustdoc;
 
     // Run `driver_path` (NOT `canonical_path`!) so rustup proxy resolution respects `cwd`.
     let mut v_cmd = tokio::process::Command::new(&driver_path);
@@ -301,6 +328,38 @@ pub(crate) async fn probe_driver_with_daemon_or_local(
         };
         Ok((tc, None))
     }
+}
+
+/// Resolves `-C target-cpu=native` via `daemon` when connected (falling back to local probing on
+/// daemon RPC error), or via local `probe_native_target_cpu_local` when `daemon` is `None`.
+/// Only `"rustc"` and `"clippy-driver"` are allowed (never `"rustdoc"` or arbitrary symlinks).
+pub(crate) async fn probe_native_target_cpu_with_daemon_or_local(
+    daemon: Option<&DaemonClient>,
+    rustc_path: &Path,
+    cwd: &Path,
+    client_env: &HashMap<String, String>,
+    inherit_os_env: bool,
+) -> Option<NativeTargetCpuResolution> {
+    if let Some(dc) = daemon {
+        match dc.probe_native_target_cpu(rustc_path, cwd, client_env).await {
+            Ok(res) => return res,
+            Err(err) => {
+                tracing::debug!(
+                    error = %err,
+                    "daemon ProbeNativeTargetCpu failed; falling back to local probe"
+                );
+            }
+        }
+    }
+    let (driver_path, _) =
+        resolve_and_verify_driver_path(rustc_path, cwd, client_env, inherit_os_env, false)?;
+    crate::client::cache::probe_native_target_cpu_local(
+        &driver_path,
+        cwd,
+        client_env,
+        inherit_os_env,
+    )
+    .await
 }
 
 pub(crate) fn validate_output_rel_path(rel_path: &str) -> anyhow::Result<PathBuf> {

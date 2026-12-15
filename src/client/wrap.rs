@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{IsTerminal, Write};
@@ -15,8 +16,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use crate::action_key::{validate_clippy_args, validate_clippy_disable_docs_links};
 use crate::client::classify::{
     Classification, ClassifiedLocalLink, ClassifiedRemote, CrateTimeKind, DagLocalContext,
-    RemoteLinkKind, classify_driver_args_for_host, crate_time_key, expand_response_files,
-    lexical_normalize,
+    RemoteLinkKind, args_contain_target_cpu_native, classify_driver_args_for_host,
+    crate_time_key, expand_response_files, lexical_normalize, rewrite_target_cpu_native_args,
 };
 use crate::client::collect::{
     ClippyConfigSource, CollectOptions, append_in_target_native_so_stubs_daemon,
@@ -93,7 +94,7 @@ use crate::client::remote_link::{
 use crate::client::wrap_common::{
     ProbedToolchain, error_wrap_output, exit_code_from_status, finish_trace_and_upload_span,
     missing_stub_wrap_output, probe_driver_with_daemon_or_local,
-    start_trace_session_for_invocation,
+    probe_native_target_cpu_with_daemon_or_local, start_trace_session_for_invocation,
 };
 
 fn is_known_two_arg_flag(arg: &str) -> bool {
@@ -1118,9 +1119,45 @@ async fn run_wrap_traced(
 
     let bwob_enabled = config.resolved_bwob(false);
 
+    let mut pre_probed_driver: Option<(ProbedToolchain, Option<Option<GlibcVersion>>)> = None;
+    let classify_args: Cow<'_, [String]> = if args_contain_target_cpu_native(args) {
+        match probe_driver_with_daemon_or_local(
+            daemon,
+            rustc_path,
+            cwd,
+            client_env,
+            inherit_os_env,
+        )
+        .await
+        {
+            Ok(pair) => {
+                let host_triple = pair.0.host_triple.clone();
+                pre_probed_driver = Some(pair);
+                if let Some(resolution) = probe_native_target_cpu_with_daemon_or_local(
+                    daemon,
+                    rustc_path,
+                    cwd,
+                    client_env,
+                    inherit_os_env,
+                )
+                .await
+                    && let Some(rewritten) =
+                        rewrite_target_cpu_native_args(args, &host_triple, &resolution)
+                {
+                    Cow::Owned(rewritten)
+                } else {
+                    Cow::Borrowed(args)
+                }
+            }
+            Err(_) => Cow::Borrowed(args),
+        }
+    } else {
+        Cow::Borrowed(args)
+    };
+
     let classify_started = trace.is_some().then(Instant::now);
     let classification = classify_driver_args_for_host(
-        args,
+        &classify_args,
         cwd,
         manifest_dir,
         out_dir_env,
@@ -1260,7 +1297,7 @@ async fn run_wrap_traced(
             let clippy_host_recipe: Option<BuildRecipe> = if is_clippy
                 && reason == "clippy linking invocation"
                 && !config.client.disable
-                && let Ok(mut expanded) = expand_response_files(args, cwd)
+                && let Ok(mut expanded) = expand_response_files(&classify_args, cwd)
             {
                 if expanded.first().is_some_and(|a| {
                     !a.is_empty()
@@ -1292,15 +1329,20 @@ async fn run_wrap_traced(
                     _ => None,
                 };
                 if let Some(c) = classified_candidate {
-                    match probe_driver_with_daemon_or_local(
-                        daemon,
-                        rustc_path,
-                        cwd,
-                        client_env,
-                        inherit_os_env,
-                    )
-                    .await
-                    {
+                    let probe_res = match pre_probed_driver.take() {
+                        Some(pair) => Ok(pair),
+                        None => {
+                            probe_driver_with_daemon_or_local(
+                                daemon,
+                                rustc_path,
+                                cwd,
+                                client_env,
+                                inherit_os_env,
+                            )
+                            .await
+                        }
+                    };
+                    match probe_res {
                         Ok((toolchain, _)) => {
                             let target_triple =
                                 c.target_triple.as_deref().unwrap_or(&toolchain.host_triple);
@@ -1497,15 +1539,19 @@ async fn run_wrap_traced(
         .await;
     }
 
-    let (toolchain, daemon_glibc) = match probe_driver_with_daemon_or_local(
-        daemon,
-        rustc_path,
-        cwd,
-        client_env,
-        inherit_os_env,
-    )
-    .await
-    {
+    let (toolchain, daemon_glibc) = match match pre_probed_driver.take() {
+        Some(pair) => Ok(pair),
+        None => {
+            probe_driver_with_daemon_or_local(
+                daemon,
+                rustc_path,
+                cwd,
+                client_env,
+                inherit_os_env,
+            )
+            .await
+        }
+    } {
         Ok(pair) => pair,
         Err(reason) => {
             if let Some(t) = trace.as_mut() {
@@ -15815,5 +15861,490 @@ mod tests {
         assert_eq!(stub.size_bytes, rcgu_bytes.len() as u64);
         assert_eq!(stub.artifact_kind, StubArtifactKind::Other);
         assert!(!stub.is_executable);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wrap_rewrites_target_cpu_native_and_preserves_raw_args_on_cross_target_fallback() {
+        use crate::client::daemon::run_daemon_with_shutdown;
+        use crate::coordinator::validate::validate_execute_request_args_and_env;
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
+        use crate::proto::{
+            BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
+            BlobChunk, FindMissingBlobsResponse, GetActionResultResponse, UploadBlobResponse,
+            WorkerSummary,
+        };
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        #[derive(Clone)]
+        struct NativeCpuMockExec {
+            recorded_executes: Arc<std::sync::Mutex<Vec<ExecuteRequest>>>,
+        }
+
+        #[tonic::async_trait]
+        impl ExecutionService for NativeCpuMockExec {
+            async fn get_cluster_status(
+                &self,
+                _request: tonic::Request<GetClusterStatusRequest>,
+            ) -> Result<tonic::Response<ClusterStatus>, tonic::Status> {
+                Ok(tonic::Response::new(ClusterStatus {
+                    workers: vec![WorkerSummary {
+                        worker_id: "w-native".to_string(),
+                        cpu_cores: 4,
+                        max_concurrent_jobs: 4,
+                        active_jobs: 0,
+                        toolchains: Vec::new(),
+                        glibc_version: None,
+                        speed_score: 1.0,
+                        auto_install_toolchains: false,
+                        last_heartbeat_ms_ago: 0,
+                        rtt_ms: 0.0,
+                        supports_tree_bundles: false,
+                        supports_native_linking: false,
+                        supports_manifest_dir_mount: false,
+                        supports_out_dir_mount: false,
+                        supports_workspace_layout: false,
+                        clang: None,
+                        supports_darwin_dsymutil: false,
+                        supports_darwin_llvm_ar: false,
+                        sandbox_mode: String::new(),
+                    }],
+                    cluster_cores: 4,
+                    total_active_jobs: 0,
+                    cas_blob_count: 0,
+                    cas_total_bytes: 0,
+                    action_cache_entries: 0,
+                    action_cache_hits: 0,
+                    action_cache_misses: 0,
+                    supports_crates_io_fetch: false,
+                    advertised_burst_cores: 0,
+                    supports_auto_install: false,
+                    isolation_mode: String::new(),
+                    cas_max_bytes: None,
+                    latest_client_version: None,
+                }))
+            }
+
+            async fn get_action_result(
+                &self,
+                _request: tonic::Request<GetActionResultRequest>,
+            ) -> Result<tonic::Response<GetActionResultResponse>, tonic::Status> {
+                Ok(tonic::Response::new(GetActionResultResponse {
+                    hit: false,
+                    result: None,
+                    inline_blobs: Vec::new(),
+                }))
+            }
+
+            async fn prepare_action(
+                &self,
+                _request: tonic::Request<crate::proto::PrepareActionRequest>,
+            ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn get_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::GetCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::GetCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn put_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::PutCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::PutCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn execute_c(
+                &self,
+                _request: tonic::Request<crate::proto::ExecuteCRequest>,
+            ) -> Result<tonic::Response<crate::proto::ExecuteCResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            type ExecuteStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::ExecuteEvent, tonic::Status>,
+            >;
+
+            async fn execute(
+                &self,
+                request: tonic::Request<ExecuteRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteStream>, tonic::Status> {
+                self.recorded_executes
+                    .lock()
+                    .unwrap()
+                    .push(request.into_inner());
+                let (tx, rx) = tokio::sync::mpsc::channel(4);
+                tokio::spawn(async move {
+                    let _ = tx
+                        .send(Ok(crate::proto::ExecuteEvent {
+                            event: Some(execute_event::Event::Completed(ActionResult {
+                                exit_code: 0,
+                                stdout: b"ok-native-remote\n".to_vec(),
+                                stderr: Vec::new(),
+                                outputs: Vec::new(),
+                                linked_glibc: None,
+                                orig_compile_ms: 0,
+                                orig_worker_speed_score: 0.0,
+                                embeds_canonical_src_path: false,
+                                embeds_canonical_out_path: false,
+                            })),
+                            inline_blobs: Vec::new(),
+                            slow_spillover: false,
+                            remote_duration_ms: 5,
+                            is_sharded: false,
+                            was_sharded: false,
+                            executed_speed_score: 0.0,
+                            direct_blob_hints: Vec::new(),
+                        }))
+                        .await;
+                });
+                Ok(tonic::Response::new(
+                    tokio_stream::wrappers::ReceiverStream::new(rx),
+                ))
+            }
+
+            type ExecuteShardsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::ExecuteShardsEvent, tonic::Status>,
+            >;
+
+            async fn execute_shards(
+                &self,
+                _request: tonic::Request<crate::proto::ExecuteShardsRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteShardsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+        }
+
+        #[derive(Clone)]
+        struct NativeCpuMockCas;
+
+        #[tonic::async_trait]
+        impl CasService for NativeCpuMockCas {
+            async fn find_missing_blobs(
+                &self,
+                _request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                Ok(tonic::Response::new(FindMissingBlobsResponse {
+                    missing_digests: Vec::new(),
+                }))
+            }
+
+            async fn upload_blob(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::UploadBlobLiveAck, tonic::Status>,
+            >;
+
+            async fn upload_blob_live(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            type DownloadBlobStream =
+                tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+            async fn download_blob(
+                &self,
+                _request: tonic::Request<crate::proto::DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                Err(tonic::Status::not_found("not used"))
+            }
+
+            async fn batch_upload_blobs(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<BatchUploadBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            type BatchDownloadBlobsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<BatchDownloadBlobEvent, tonic::Status>,
+            >;
+
+            async fn batch_download_blobs(
+                &self,
+                _request: tonic::Request<BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn renew_session_lease(
+                &self,
+                _request: tonic::Request<crate::proto::RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::RenewSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn release_session_lease(
+                &self,
+                _request: tonic::Request<crate::proto::ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let sysroot_dir = tmp.path().join("sysroot");
+        let bin_dir = sysroot_dir.join("bin");
+        let pkg_dir = tmp.path().join("pkg");
+        let out_dir = tmp.path().join("target/debug/deps");
+        let local_log = tmp.path().join("local_rustc_args.log");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(pkg_dir.join("src")).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::write(
+            pkg_dir.join("Cargo.toml"),
+            "[package]\nname = \"native_cpu_crate\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(pkg_dir.join("src/lib.rs"), "pub fn v() -> i32 { 42 }\n").unwrap();
+
+        let fake_rustc = bin_dir.join("rustc");
+        let fake_script = format!(
+            r#"#!/bin/sh
+case "$*" in
+  "-V")
+    echo "rustc 1.88.0 (0123456789abcdef 2025-05-01)"
+    exit 0
+    ;;
+  "-vV")
+    echo "rustc 1.88.0 (0123456789abcdef 2025-05-01)"
+    echo "binary: rustc"
+    echo "commit-hash: 0123456789abcdef0123456789abcdef01234567"
+    echo "commit-date: 2025-05-01"
+    echo "host: x86_64-unknown-linux-gnu"
+    echo "release: 1.88.0"
+    echo "LLVM version: 20.1.0"
+    exit 0
+    ;;
+  "--print sysroot")
+    echo "{}"
+    exit 0
+    ;;
+  "--print=target-cpus")
+    if [ "${{FAKE_RUSTC_FAIL_NATIVE_PROBE:-0}}" = "1" ]; then
+      exit 1
+    fi
+    echo "Available CPUs for this target:"
+    echo "    native - Select the CPU of the current host (currently znver2)."
+    exit 0
+    ;;
+  "-C target-cpu=native --print=cfg")
+    echo 'target_feature="sha"'
+    exit 0
+    ;;
+  "-C target-cpu=znver2 --print=cfg")
+    echo 'target_feature="avx512f"'
+    exit 0
+    ;;
+esac
+if [ -n "${{FAKE_RUSTC_LOG:-}}" ]; then
+  printf '%s\n' "$@" > "$FAKE_RUSTC_LOG"
+fi
+exit 0
+"#,
+            sysroot_dir.display()
+        );
+        fs::write(&fake_rustc, fake_script).unwrap();
+        fs::set_permissions(&fake_rustc, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let recorded_executes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mock_exec = NativeCpuMockExec {
+            recorded_executes: Arc::clone(&recorded_executes),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let server_task = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(ExecutionServiceServer::new(mock_exec))
+                .add_service(CasServiceServer::new(NativeCpuMockCas))
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        });
+
+        let sock_path = tmp.path().join("daemon.sock");
+        let mut cfg = Config {
+            data_dir: Some(tmp.path().join("data")),
+            ..Config::default()
+        };
+        cfg.client.coordinator_url = coord_url;
+        cfg.client.speculative_hedge_delay_ms = 0;
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let daemon_cfg = cfg.clone();
+        let daemon_sock = sock_path.clone();
+        let daemon_task = tokio::spawn(async move {
+            run_daemon_with_shutdown(&daemon_cfg, daemon_sock, Duration::from_secs(30), shutdown_rx)
+                .await
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while tokio::net::UnixStream::connect(&sock_path).await.is_err() {
+            assert!(Instant::now() < deadline, "daemon socket never became ready");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let daemon_client = DaemonClient::for_socket(&sock_path);
+
+        let mut env = base_test_env();
+        env.insert("PATH".to_string(), bin_dir.to_string_lossy().into_owned());
+        env.insert(
+            "CARGO_MANIFEST_DIR".to_string(),
+            pkg_dir.to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "FAKE_RUSTC_LOG".to_string(),
+            local_log.to_string_lossy().into_owned(),
+        );
+
+        // 1. Host target with -C target-cpu=native and user -C target-feature=-avx2 rewrites and
+        //    executes remotely without invoking local rustc for compilation.
+        let host_args = vec_args(&[
+            "--crate-name",
+            "native_cpu_crate",
+            "--crate-type",
+            "rlib",
+            "--edition",
+            "2021",
+            "-C",
+            "target-cpu=native",
+            "-C",
+            "target-feature=-avx2",
+            "--out-dir",
+            &out_dir.to_string_lossy(),
+            "src/lib.rs",
+        ]);
+        let host_out = run_wrap_with_daemon(
+            &cfg,
+            Path::new("rustc"),
+            &host_args,
+            &pkg_dir,
+            &env,
+            Some(&daemon_client),
+        )
+        .await
+        .unwrap();
+        assert_eq!(host_out.exit_code, 0);
+        assert_eq!(host_out.stdout, b"ok-native-remote\n");
+        assert!(!local_log.exists(), "host target should have run remotely");
+        {
+            let reqs = recorded_executes.lock().unwrap();
+            assert_eq!(reqs.len(), 1);
+            assert_eq!(validate_execute_request_args_and_env(&reqs[0]), Ok(()));
+            let norm = &reqs[0].normalized_args;
+            assert!(
+                !norm.iter().any(|a| a.contains("target-cpu=native")),
+                "native should be rewritten before remote execution: {norm:?}"
+            );
+            let cpu_pos = norm
+                .windows(2)
+                .position(|w| w == ["-C", "target-cpu=znver2"])
+                .expect("rewritten target-cpu=znver2 missing");
+            let delta_pos = norm
+                .windows(2)
+                .position(|w| w == ["-C", "target-feature=-avx512f,+sha"])
+                .expect("injected target-feature delta missing");
+            let user_feat_pos = norm
+                .windows(2)
+                .position(|w| w == ["-C", "target-feature=-avx2"])
+                .expect("user target-feature=-avx2 missing");
+            assert!(cpu_pos < delta_pos && delta_pos < user_feat_pos);
+        }
+
+        // 2. Cross-target with -C target-cpu=native falls back locally with raw args untouched.
+        let cross_args = vec_args(&[
+            "--crate-name",
+            "native_cpu_crate",
+            "--crate-type",
+            "rlib",
+            "--edition",
+            "2021",
+            "--target",
+            "aarch64-apple-darwin",
+            "-C",
+            "target-cpu=native",
+            "-C",
+            "target-feature=-avx2",
+            "--out-dir",
+            &out_dir.to_string_lossy(),
+            "src/lib.rs",
+        ]);
+        let cross_out = run_wrap_with_daemon(
+            &cfg,
+            Path::new("rustc"),
+            &cross_args,
+            &pkg_dir,
+            &env,
+            Some(&daemon_client),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cross_out.exit_code, 0);
+        assert_eq!(
+            recorded_executes.lock().unwrap().len(),
+            1,
+            "cross-target must not execute remotely"
+        );
+        let logged = fs::read_to_string(&local_log).expect("local fallback must invoke rustc");
+        let logged_lines: Vec<String> = logged.lines().map(ToOwned::to_owned).collect();
+        assert_eq!(logged_lines, cross_args);
+        fs::remove_file(&local_log).unwrap();
+
+        // 3. Probe failure (without daemon cache) falls back locally with raw args untouched.
+        let mut fail_env = env.clone();
+        fail_env.insert("FAKE_RUSTC_FAIL_NATIVE_PROBE".to_string(), "1".to_string());
+        let fail_out = run_wrap_with_env(&cfg, Path::new("rustc"), &host_args, &pkg_dir, &fail_env)
+            .await
+            .unwrap();
+        assert_eq!(fail_out.exit_code, 0);
+        let logged_fail =
+            fs::read_to_string(&local_log).expect("probe-failure fallback must invoke rustc");
+        let logged_fail_lines: Vec<String> = logged_fail.lines().map(ToOwned::to_owned).collect();
+        assert_eq!(logged_fail_lines, host_args);
+
+        let _ = shutdown_tx.send(());
+        let _ = daemon_task.await;
+        server_task.abort();
     }
 }

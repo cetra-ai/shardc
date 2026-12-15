@@ -812,10 +812,181 @@ pub(crate) fn check_codegen_value(val: &str) -> bool {
                 "yes" | "no" | "true" | "false" | "y" | "n" | "on" | "off"
             )
         }),
-        "target-cpu" if opt_rhs == Some("native") => false,
+        "target-cpu" if opt_rhs.is_some_and(|v| v.eq_ignore_ascii_case("native")) => false,
         "split-debuginfo" => matches!(opt_rhs, Some("off" | "packed" | "unpacked")),
         _ => true,
     }
+}
+
+struct NativeCpuArgScan<'a> {
+    has_rsp: bool,
+    missing_target: bool,
+    last_target: Option<&'a str>,
+    target_cpu_occurrences: Vec<(std::ops::Range<usize>, Option<&'a str>)>,
+    first_user_target_feature_idx: Option<usize>,
+}
+
+fn scan_target_cpu_native_args(args: &[String]) -> NativeCpuArgScan<'_> {
+    let mut scan = NativeCpuArgScan {
+        has_rsp: false,
+        missing_target: false,
+        last_target: None,
+        target_cpu_occurrences: Vec::new(),
+        first_user_target_feature_idx: None,
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg.starts_with('@') {
+            scan.has_rsp = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--target" {
+            if let Some(val) = args.get(i + 1) {
+                scan.last_target = Some(val.as_str());
+                i += 2;
+            } else {
+                scan.missing_target = true;
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--target=") {
+            scan.last_target = Some(val);
+            i += 1;
+            continue;
+        }
+
+        let codegen_match: Option<(std::ops::Range<usize>, &str)> =
+            if arg == "-C" || arg == "--codegen" {
+                args.get(i + 1).map(|val| (i..i + 2, val.as_str()))
+            } else if let Some(val) = arg.strip_prefix("--codegen=") {
+                Some((i..i + 1, val))
+            } else {
+                arg.strip_prefix("-C").map(|val| (i..i + 1, val))
+            };
+
+        if let Some((span, kv)) = codegen_match {
+            let next_i = span.end;
+            let (raw_opt, opt_val) = kv
+                .split_once('=')
+                .map(|(k, v)| (k, Some(v)))
+                .unwrap_or((kv, None));
+            match raw_opt.replace('_', "-").as_str() {
+                "target-cpu" => {
+                    scan.target_cpu_occurrences.push((span, opt_val));
+                }
+                "target-feature" => {
+                    scan.first_user_target_feature_idx.get_or_insert(span.start);
+                }
+                _ => {}
+            }
+            i = next_i;
+            continue;
+        }
+
+        if is_two_arg_value_flag(arg) {
+            i += if i + 1 < args.len() { 2 } else { 1 };
+        } else {
+            i += 1;
+        }
+    }
+    scan
+}
+
+/// Returns `true` if `args` contains any `-C target-cpu=native` (or `target_cpu=native`,
+/// `-C` / `--codegen` attached or separate forms, exact lowercase `"native"` only).
+pub fn args_contain_target_cpu_native(args: &[String]) -> bool {
+    scan_target_cpu_native_args(args)
+        .target_cpu_occurrences
+        .iter()
+        .any(|(_, v)| *v == Some("native"))
+}
+
+/// Rewrites `-C target-cpu=native` occurrences in `args` using `resolution`:
+/// - If no `target-cpu=native` / `target_cpu=native` is present, returns `Some(args.to_vec())`.
+/// - If any token before `"--"` starts with `'@'` (response file), returns `None` (caller stays LocalOnly so hidden `--target` or `-C target-feature` flags inside `@file` cannot bypass guards or precedence).
+/// - If `args` specifies an explicit `--target` whose last value is missing or `!= host_triple`,
+///   returns `None` (caller stays LocalOnly).
+/// - If a later explicit `-C target-cpu=<non-native>` overrides an earlier `native`, strips all
+///   earlier `native` occurrences and injects NO feature delta.
+/// - If the last `-C target-cpu=...` is `"native"`, strips any earlier `native` occurrences,
+///   replaces the last one with `-C`, `target-cpu=<resolution.cpu>`, and if `resolution.feature_delta`
+///   is `Some(delta)`, inserts `"-C", format!("target-feature={delta}")` immediately before the
+///   first user `-C target-feature` / `target_feature` flag (across all 4 spellings), or immediately
+///   after the replaced `-C target-cpu=<cpu>` if no user `target-feature` flag exists.
+pub fn rewrite_target_cpu_native_args(
+    args: &[String],
+    host_triple: &str,
+    resolution: &crate::client::cache::NativeTargetCpuResolution,
+) -> Option<Vec<String>> {
+    let scan = scan_target_cpu_native_args(args);
+    let has_native = scan
+        .target_cpu_occurrences
+        .iter()
+        .any(|(_, v)| *v == Some("native"));
+    if !has_native {
+        return Some(args.to_vec());
+    }
+    if scan.has_rsp || scan.missing_target {
+        return None;
+    }
+    if scan.last_target.is_some_and(|t| t != host_triple) {
+        return None;
+    }
+
+    let (last_span, last_val) = scan
+        .target_cpu_occurrences
+        .last()
+        .expect("has_native implies at least one target-cpu occurrence");
+    let replace_last = *last_val == Some("native");
+    let delta = resolution.feature_delta.as_deref().filter(|d| !d.is_empty());
+
+    let mut skip = vec![false; args.len()];
+    let last_idx = scan.target_cpu_occurrences.len() - 1;
+    for (occ_idx, (span, val)) in scan.target_cpu_occurrences.iter().enumerate() {
+        let should_strip = if occ_idx == last_idx {
+            replace_last
+        } else {
+            *val == Some("native")
+        };
+        if should_strip {
+            for flag in &mut skip[span.start..span.end] {
+                *flag = true;
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(args.len() + 4);
+    for (idx, arg) in args.iter().enumerate() {
+        if replace_last
+            && let Some(delta_str) = delta
+            && scan.first_user_target_feature_idx == Some(idx)
+        {
+            out.push("-C".to_string());
+            out.push(format!("target-feature={delta_str}"));
+        }
+        if replace_last && idx == last_span.start {
+            out.push("-C".to_string());
+            out.push(format!("target-cpu={}", resolution.cpu));
+            if scan.first_user_target_feature_idx.is_none()
+                && let Some(delta_str) = delta
+            {
+                out.push("-C".to_string());
+                out.push(format!("target-feature={delta_str}"));
+            }
+            continue;
+        }
+        if skip[idx] {
+            continue;
+        }
+        out.push(arg.clone());
+    }
+    Some(out)
 }
 
 pub(crate) fn strip_indices_and_remap(
@@ -5077,5 +5248,309 @@ mod tests {
             }
             other => panic!("expected RemoteLinkable for bin, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn rewrite_target_cpu_native_handles_all_spellings_override_feature_precedence_and_cross_target()
+    {
+        use crate::client::cache::NativeTargetCpuResolution;
+        use crate::coordinator::validate::validate_execute_request_args_and_env;
+        use crate::proto::{ExecuteRequest, LinkMode};
+
+        let dir = TempDir::new().unwrap();
+        let cwd = dir.path();
+        fs::create_dir_all(cwd.join("src")).unwrap();
+        fs::write(cwd.join("src/lib.rs"), "pub fn f() -> i32 { 1 }\n").unwrap();
+
+        let host = "x86_64-unknown-linux-gnu";
+        let res_with_delta = NativeTargetCpuResolution {
+            cpu: "znver4".to_string(),
+            feature_delta: Some("-avx512f,+sha".to_string()),
+        };
+        let res_no_delta = NativeTargetCpuResolution {
+            cpu: "znver4".to_string(),
+            feature_delta: None,
+        };
+
+        // 1. All 4 flag spellings (and target_cpu=native) rewrite and pass classify + coordinator validator.
+        let spellings = [
+            vec!["-C", "target-cpu=native"],
+            vec!["-Ctarget-cpu=native"],
+            vec!["--codegen", "target_cpu=native"],
+            vec!["--codegen=target-cpu=native"],
+        ];
+        for flag_tokens in spellings {
+            let mut raw = vec!["--crate-name", "foo", "--crate-type", "lib"];
+            raw.extend(flag_tokens);
+            raw.push("src/lib.rs");
+            let args = s(&raw);
+            assert!(args_contain_target_cpu_native(&args));
+
+            let rewritten = rewrite_target_cpu_native_args(&args, host, &res_with_delta)
+                .expect("expected rewrite for host target");
+            assert_eq!(
+                rewritten,
+                s(&[
+                    "--crate-name",
+                    "foo",
+                    "--crate-type",
+                    "lib",
+                    "-C",
+                    "target-cpu=znver4",
+                    "-C",
+                    "target-feature=-avx512f,+sha",
+                    "src/lib.rs",
+                ])
+            );
+
+            match classify_rustc_args(&rewritten, cwd, Some(cwd), None, None, &[]) {
+                Classification::RemoteEligible(remote) => {
+                    let req = ExecuteRequest {
+                        protocol_version: 1,
+                        rustc_release: "1.88.0".to_string(),
+                        rustc_commit_hash: "0123456789abcdef".to_string(),
+                        host_triple: host.to_string(),
+                        target_triple: host.to_string(),
+                        llvm_version: "20.1.0".to_string(),
+                        normalized_args: remote.normalized_args,
+                        link_mode: LinkMode::None as i32,
+                        ..Default::default()
+                    };
+                    assert_eq!(validate_execute_request_args_and_env(&req), Ok(()));
+                }
+                other => panic!("expected RemoteEligible, got {other:?}"),
+            }
+        }
+
+        // 2. Non-empty feature_delta is inserted immediately before the first user target-feature
+        //    flag (hyphen and underscore spellings), preserving user override precedence.
+        let user_feat_after = s(&[
+            "--crate-name",
+            "foo",
+            "--crate-type",
+            "lib",
+            "-C",
+            "target-cpu=native",
+            "-C",
+            "target-feature=-avx2",
+            "-Ctarget_feature=+fma",
+            "src/lib.rs",
+        ]);
+        assert_eq!(
+            rewrite_target_cpu_native_args(&user_feat_after, host, &res_with_delta),
+            Some(s(&[
+                "--crate-name",
+                "foo",
+                "--crate-type",
+                "lib",
+                "-C",
+                "target-cpu=znver4",
+                "-C",
+                "target-feature=-avx512f,+sha",
+                "-C",
+                "target-feature=-avx2",
+                "-Ctarget_feature=+fma",
+                "src/lib.rs",
+            ]))
+        );
+
+        let user_feat_before = s(&[
+            "--crate-name",
+            "foo",
+            "--crate-type",
+            "lib",
+            "-Ctarget_feature=-avx2",
+            "--codegen=target-cpu=native",
+            "src/lib.rs",
+        ]);
+        assert_eq!(
+            rewrite_target_cpu_native_args(&user_feat_before, host, &res_with_delta),
+            Some(s(&[
+                "--crate-name",
+                "foo",
+                "--crate-type",
+                "lib",
+                "-C",
+                "target-feature=-avx512f,+sha",
+                "-Ctarget_feature=-avx2",
+                "-C",
+                "target-cpu=znver4",
+                "src/lib.rs",
+            ]))
+        );
+
+        // 3. Empty feature_delta inserts no -C target-feature.
+        let no_delta_args = s(&[
+            "--crate-name",
+            "foo",
+            "--crate-type",
+            "lib",
+            "-Ctarget-cpu=native",
+            "src/lib.rs",
+        ]);
+        assert_eq!(
+            rewrite_target_cpu_native_args(&no_delta_args, host, &res_no_delta),
+            Some(s(&[
+                "--crate-name",
+                "foo",
+                "--crate-type",
+                "lib",
+                "-C",
+                "target-cpu=znver4",
+                "src/lib.rs",
+            ]))
+        );
+
+        // 4. Later explicit target-cpu overrides earlier native, stripping earlier native with no delta.
+        let overridden_args = s(&[
+            "--crate-name",
+            "foo",
+            "--crate-type",
+            "lib",
+            "-C",
+            "target-cpu=native",
+            "--codegen=target_cpu=native",
+            "-C",
+            "target-cpu=x86-64-v3",
+            "src/lib.rs",
+        ]);
+        assert_eq!(
+            rewrite_target_cpu_native_args(&overridden_args, host, &res_with_delta),
+            Some(s(&[
+                "--crate-name",
+                "foo",
+                "--crate-type",
+                "lib",
+                "-C",
+                "target-cpu=x86-64-v3",
+                "src/lib.rs",
+            ]))
+        );
+
+        // 5. Cross-target returns None (including last-wins --target).
+        let cross_args = s(&[
+            "--crate-name",
+            "foo",
+            "--target",
+            "aarch64-apple-darwin",
+            "-C",
+            "target-cpu=native",
+            "src/lib.rs",
+        ]);
+        assert_eq!(
+            rewrite_target_cpu_native_args(&cross_args, host, &res_with_delta),
+            None
+        );
+        let last_wins_cross = s(&[
+            "--crate-name",
+            "foo",
+            "--target",
+            host,
+            "--target=aarch64-apple-darwin",
+            "-C",
+            "target-cpu=native",
+            "src/lib.rs",
+        ]);
+        assert_eq!(
+            rewrite_target_cpu_native_args(&last_wins_cross, host, &res_with_delta),
+            None
+        );
+        let last_wins_host = s(&[
+            "--crate-name",
+            "foo",
+            "--target=aarch64-apple-darwin",
+            "--target",
+            host,
+            "-C",
+            "target-cpu=native",
+            "src/lib.rs",
+        ]);
+        assert_eq!(
+            rewrite_target_cpu_native_args(&last_wins_host, host, &res_with_delta),
+            Some(s(&[
+                "--crate-name",
+                "foo",
+                "--target=aarch64-apple-darwin",
+                "--target",
+                host,
+                "-C",
+                "target-cpu=znver4",
+                "-C",
+                "target-feature=-avx512f,+sha",
+                "src/lib.rs",
+            ]))
+        );
+        let missing_target_val = s(&["-C", "target-cpu=native", "--target"]);
+        assert_eq!(
+            rewrite_target_cpu_native_args(&missing_target_val, host, &res_with_delta),
+            None
+        );
+
+        // 6. Two-token option values are skipped and not misparsed as target-cpu=native.
+        let spoofed_cfg = s(&[
+            "--crate-name",
+            "foo",
+            "--cfg",
+            "-Ctarget-cpu=native",
+            "--extern",
+            "foo=libfoo.rlib",
+            "src/lib.rs",
+        ]);
+        assert!(!args_contain_target_cpu_native(&spoofed_cfg));
+        assert_eq!(
+            rewrite_target_cpu_native_args(&spoofed_cfg, host, &res_with_delta),
+            Some(spoofed_cfg)
+        );
+
+        // 7. Response file (@args.rsp) combined with -C target-cpu=native returns None.
+        let rsp_args = s(&[
+            "--crate-name",
+            "foo",
+            "@args.rsp",
+            "-C",
+            "target-cpu=native",
+            "src/lib.rs",
+        ]);
+        assert!(args_contain_target_cpu_native(&rsp_args));
+        assert_eq!(
+            rewrite_target_cpu_native_args(&rsp_args, host, &res_with_delta),
+            None
+        );
+
+        // 8. No target-cpu=native returns Some(args.to_vec()) unchanged (also ignores post-"--" and NATIVE).
+        let plain_args = s(&[
+            "--crate-name",
+            "foo",
+            "--",
+            "-C",
+            "target-cpu=native",
+        ]);
+        assert!(!args_contain_target_cpu_native(&plain_args));
+        assert_eq!(
+            rewrite_target_cpu_native_args(&plain_args, host, &res_with_delta),
+            Some(plain_args)
+        );
+
+        let uppercase_native = s(&[
+            "--crate-name",
+            "foo",
+            "--crate-type",
+            "lib",
+            "-C",
+            "target-cpu=NATIVE",
+            "src/lib.rs",
+        ]);
+        assert!(!args_contain_target_cpu_native(&uppercase_native));
+        assert_eq!(
+            rewrite_target_cpu_native_args(&uppercase_native, host, &res_with_delta),
+            Some(uppercase_native.clone())
+        );
+        assert!(matches!(
+            classify_rustc_args(&uppercase_native, cwd, Some(cwd), None, None, &[]),
+            Classification::LocalOnly {
+                reason: "unsupported codegen flag",
+                ..
+            }
+        ));
     }
 }
