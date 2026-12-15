@@ -18,7 +18,7 @@
 
 ---
 
-## Why Rust engineers switch to `shardc`
+## Why `shardc`
 
 - **Dramatically faster local & CI builds**<br />
   Burst up to **512 CPUs** from your laptop or 4-core CI runners on every `cargo` command.
