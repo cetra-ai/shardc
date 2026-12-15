@@ -102,6 +102,7 @@ fn run() -> anyhow::Result<i32> {
                     | Command::Enable { .. }
                     | Command::Disable { .. }
                     | Command::Update { .. }
+                    | Command::Uninstall { .. }
                     | Command::Mcp { .. }
                     | Command::Usage { .. }
                     | Command::Whoami { .. }
@@ -232,6 +233,7 @@ fn run() -> anyhow::Result<i32> {
                     | Command::Enable { .. }
                     | Command::Disable { .. }
                     | Command::Update { .. }
+                    | Command::Uninstall { .. }
                     | Command::Mcp { .. }
                     | Command::Daemon {
                         action: Some(_), ..
@@ -340,6 +342,23 @@ fn run() -> anyhow::Result<i32> {
                                 version,
                                 check,
                                 force,
+                                json,
+                            },
+                        ))?;
+                        Ok(0)
+                    }
+                    Command::Uninstall {
+                        purge,
+                        yes,
+                        dry_run,
+                        json,
+                    } => {
+                        rt.block_on(shardc::client::uninstall::run_uninstall(
+                            cli.config.as_deref(),
+                            shardc::client::uninstall::UninstallOptions {
+                                purge,
+                                yes,
+                                dry_run,
                                 json,
                             },
                         ))?;
@@ -1034,6 +1053,7 @@ fn run() -> anyhow::Result<i32> {
                 | Command::Enable { .. }
                 | Command::Disable { .. }
                 | Command::Update { .. }
+                | Command::Uninstall { .. }
                 | Command::Mcp { .. }
                 | Command::Daemon {
                     action: Some(_), ..

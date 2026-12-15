@@ -2,6 +2,36 @@
 set -eu
 
 # Installer for prebuilt shardc release binaries.
+#
+# What this installer does (exact files touched):
+#   - Downloads the prebuilt `shardc` binary from GitHub Releases, verifies its
+#     SHA-256 checksum against `SHA256SUMS`, and installs it to
+#     `~/.local/bin/shardc` (`$SHARDC_INSTALL_DIR`, or `$XDG_BIN_HOME`).
+#   - Unless `--no-shim` is passed, installs a passive `cargo` PATH shim at
+#     `~/.shardc/shims/cargo` (`$SHARDC_SHIM_DIR`) and prepends it to your shell
+#     PATH (`.zshrc`, `.bashrc`, `.profile`, or `fish/conf.d/zz-shardc.fish`)
+#     with a `# shardc` marker.
+#   - Detects competing wrappers (`kache`, `sccache`) and prompts before
+#     disabling them (saving `*.shardc.bak` backups; use `--keep-other-wrappers`
+#     to skip).
+#
+# Why a passive `cargo` shim instead of only `RUSTC_WRAPPER=shardc`:
+#   - Plain `RUSTC_WRAPPER` only intercepts individual `rustc` calls, leaving
+#     Cargo capped at your local CPU cores instead of bursting to 32-512 cloud
+#     CPUs, skipping daemon prewarm & BwoB hydration summaries, missing
+#     build-level waterfall telemetry & exact DAG critical paths, and risking
+#     conflicts with existing `sccache`/`kache` configs.
+#   - The shim forwards `cargo ...` to `shardc cargo ...` (and falls back
+#     cleanly to real `cargo` when disabled or unconfigured).
+#
+# How to toggle or uninstall anytime:
+#   - `shardc disable` / `shardc enable` toggles the passive shim (explicit
+#     `shardc cargo ...` always works).
+#   - `shardc uninstall` (or `shardc uninstall --purge` to also remove
+#     `~/.config/shardc`) cleanly stops the daemon, removes the shim, strips
+#     `# shardc` PATH lines from shell rc files, clears `~/.cache/shardc`, and
+#     removes the `shardc` binary.
+#
 # Options:
 #   --no-shim                Do not install the passive cargo PATH shim or edit shell rc files
 #   --disable-other-wrappers Disable detected competing wrappers (kache/sccache) with .shardc.bak backups

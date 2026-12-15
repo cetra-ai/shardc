@@ -379,6 +379,21 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Uninstall shardc, remove its passive cargo shim and shell PATH entries, and stop the local daemon.
+    Uninstall {
+        /// Also remove configuration and credentials (~/.config/shardc).
+        #[arg(long)]
+        purge: bool,
+        /// Skip interactive confirmation prompt.
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Print what would be removed without modifying any files.
+        #[arg(long)]
+        dry_run: bool,
+        /// Print machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
     /// Run a local stdio MCP (Model Context Protocol) server for AI coding agents
     Mcp {
         /// Optional default working directory for shardc_cargo tool invocations
@@ -661,6 +676,7 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "enable",
     "disable",
     "update",
+    "uninstall",
     "mcp",
     "help",
 ];
