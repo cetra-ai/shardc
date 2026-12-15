@@ -76,7 +76,7 @@ shardc worker \
 
 # 4. Verify your cluster and build any Cargo workspace
 export SHARDC_COORDINATOR=http://192.168.1.10:9876
-shardc status
+shardc doctor
 cargo build --release
 
 # 5. Wipe local ./target and watch the shared cache rebuild in seconds
@@ -93,8 +93,8 @@ Skip managing build servers, toolchains, and cache disks. **[shardc Cloud](https
 # 1. Install CLI + cargo shim (macOS Apple Silicon & Linux)
 curl -fsSL https://shardc.dev/install.sh | sh
 
-# 2. Sign in with GitHub (7-day free trial, no credit card required)
-shardc login
+# 2. Sign in and verify setup (7-day free trial, no credit card required)
+shardc login && shardc doctor
 
 # 3. Run normal cargo commands across your terminal, AI agents, and worktrees
 cargo build --release
