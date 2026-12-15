@@ -1956,6 +1956,23 @@ pub fn classify_driver_args_for_host(
             continue;
         }
 
+        // --diagnostic-width (validate and strip so terminal width never splits ActionKeys
+        // across resized terminals, CI, or non-TTY prewarm builds)
+        if let Some(res) = take_eq_or_next(&expanded, i, "--diagnostic-width") {
+            let (val, two) = match res {
+                Ok(v) => v,
+                Err(r) => local_only!(r),
+            };
+            if val.is_empty()
+                || !val.bytes().all(|b| b.is_ascii_digit())
+                || !val.parse::<u32>().is_ok_and(|n| n > 0)
+            {
+                local_only!("invalid --diagnostic-width");
+            }
+            i += if two { 2 } else { 1 };
+            continue;
+        }
+
         // Remaining 2-arg flags (space-separated and `=`-attached)
         if matches!(
             arg.as_str(),
@@ -1965,7 +1982,6 @@ pub fn classify_driver_args_for_host(
                 | "--error-format"
                 | "--json"
                 | "--color"
-                | "--diagnostic-width"
                 | "--cap-lints"
         ) {
             let Some(val) = expanded.get(i + 1) else {
@@ -1982,7 +1998,6 @@ pub fn classify_driver_args_for_host(
             || arg.starts_with("--error-format=")
             || arg.starts_with("--json=")
             || arg.starts_with("--color=")
-            || arg.starts_with("--diagnostic-width=")
             || arg.starts_with("--cap-lints=")
         {
             normalized_args.push(arg.clone());
@@ -5769,5 +5784,107 @@ mod tests {
                 "src/lib.rs",
             ]))
         );
+    }
+
+    #[test]
+    fn classify_strips_valid_diagnostic_width_and_rejects_invalid() {
+        let dir = TempDir::new().unwrap();
+        let cwd = dir.path();
+
+        let base = s(&[
+            "--crate-name",
+            "cfg_if",
+            "--crate-type",
+            "lib",
+            "--emit=dep-info,metadata,link",
+            "--out-dir",
+            "target/release/deps",
+            "src/lib.rs",
+        ]);
+        let eq_80 = s(&[
+            "--crate-name",
+            "cfg_if",
+            "--diagnostic-width=80",
+            "--crate-type",
+            "lib",
+            "--emit=dep-info,metadata,link",
+            "--out-dir",
+            "target/release/deps",
+            "src/lib.rs",
+        ]);
+        let sep_180 = s(&[
+            "--crate-name",
+            "cfg_if",
+            "--diagnostic-width",
+            "180",
+            "--crate-type",
+            "lib",
+            "--emit=dep-info,metadata,link",
+            "--out-dir",
+            "target/release/deps",
+            "src/lib.rs",
+        ]);
+
+        let c_base = match classify_rustc_args(&base, cwd, Some(cwd), None, None, &[]) {
+            Classification::RemoteEligible(c) => c,
+            other => panic!("expected RemoteEligible for base, got {other:?}"),
+        };
+        let c_eq = match classify_rustc_args(&eq_80, cwd, Some(cwd), None, None, &[]) {
+            Classification::RemoteEligible(c) => c,
+            other => panic!("expected RemoteEligible for --diagnostic-width=80, got {other:?}"),
+        };
+        let c_sep = match classify_rustc_args(&sep_180, cwd, Some(cwd), None, None, &[]) {
+            Classification::RemoteEligible(c) => c,
+            other => panic!("expected RemoteEligible for --diagnostic-width 180, got {other:?}"),
+        };
+
+        assert_eq!(c_eq.normalized_args, c_base.normalized_args);
+        assert_eq!(c_sep.normalized_args, c_base.normalized_args);
+        assert!(
+            !c_eq
+                .normalized_args
+                .iter()
+                .any(|a| a.starts_with("--diagnostic-width")),
+            "normalized_args must not contain --diagnostic-width: {:?}",
+            c_eq.normalized_args
+        );
+
+        for bad in [
+            s(&[
+                "--crate-name",
+                "cfg_if",
+                "--diagnostic-width=0",
+                "--crate-type",
+                "lib",
+                "--out-dir",
+                "target/release/deps",
+                "src/lib.rs",
+            ]),
+            s(&[
+                "--crate-name",
+                "cfg_if",
+                "--diagnostic-width=abc",
+                "--crate-type",
+                "lib",
+                "--out-dir",
+                "target/release/deps",
+                "src/lib.rs",
+            ]),
+            s(&[
+                "--crate-name",
+                "cfg_if",
+                "--crate-type",
+                "lib",
+                "--out-dir",
+                "target/release/deps",
+                "src/lib.rs",
+                "--diagnostic-width",
+            ]),
+        ] {
+            match classify_rustc_args(&bad, cwd, Some(cwd), None, None, &[]) {
+                Classification::LocalOnly { .. } => {}
+                other => panic!("expected LocalOnly for invalid {bad:?}, got {other:?}"),
+            }
+        }
     }
 }
