@@ -54,8 +54,8 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_WORK_DIR",
     "SHARDC_DATA_DIR",
     "SHARDC_DAEMON_SOCKET",
-    "SHARDC_BWOB",
-    "SHARDC_BWOB_LOCAL_OVERFLOW",
+    "SHARDC_THIN_TARGET",
+    "SHARDC_THIN_TARGET_LOCAL_OVERFLOW",
     "SHARDC_DIRECT_FETCH",
     "RUSTDOC",
     "SHARDC_REAL_RUSTDOC",
@@ -441,7 +441,7 @@ async fn test_crate_with_direct_manifest_dir_falls_back_locally_and_passes() {
     write_file(
         &cfg_path,
         &format!(
-            "[client]\ncoordinator_url = \"{}\"\ncolocated_worker = true\nbwob = true\nspeculative_hedge_delay_ms = 0\n",
+            "[client]\ncoordinator_url = \"{}\"\ncolocated_worker = true\nthin_target = true\nspeculative_hedge_delay_ms = 0\n",
             coord.coord_url
         ),
     );
@@ -501,7 +501,7 @@ async fn test_crate_with_macro_hidden_manifest_dir_falls_back_reactively_and_pas
     write_file(
         &cfg_path,
         &format!(
-            "[client]\ncoordinator_url = \"{}\"\ncolocated_worker = true\nbwob = true\nspeculative_hedge_delay_ms = 0\n",
+            "[client]\ncoordinator_url = \"{}\"\ncolocated_worker = true\nthin_target = true\nspeculative_hedge_delay_ms = 0\n",
             coord.coord_url
         ),
     );
@@ -570,7 +570,7 @@ async fn lib_crate_with_include_str_manifest_dir_still_compiles_remotely() {
     write_file(
         &cfg_path,
         &format!(
-            "[client]\ncoordinator_url = \"{}\"\ncolocated_worker = true\nbwob = true\nspeculative_hedge_delay_ms = 0\n",
+            "[client]\ncoordinator_url = \"{}\"\ncolocated_worker = true\nthin_target = true\nspeculative_hedge_delay_ms = 0\n",
             coord.coord_url
         ),
     );

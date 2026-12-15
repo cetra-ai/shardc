@@ -69,7 +69,7 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_WORKER_CGU_SHARDING",
     "SHARDC_COORDINATOR",
     "SHARDC_COORDINATOR_QUEUE_WAIT_MS",
-    "SHARDC_COORDINATOR_BWOB_QUEUE_WAIT_MS",
+    "SHARDC_COORDINATOR_THIN_TARGET_QUEUE_WAIT_MS",
     "SHARDC_COORDINATOR_CGU_SHARD_MIN_DURATION_MS",
     "SHARDC_COORDINATOR_CGU_MAX_SHARDS",
     "SHARDC_WORKER_MAX_JOBS",
@@ -78,9 +78,9 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_WORK_DIR",
     "SHARDC_DATA_DIR",
     "SHARDC_DAEMON_SOCKET",
-    "SHARDC_BWOB",
-    "SHARDC_BWOB_LOCAL_OVERFLOW",
-    "SHARDC_BWOB_MAX_LOCAL_HYDRATE_BYTES",
+    "SHARDC_THIN_TARGET",
+    "SHARDC_THIN_TARGET_LOCAL_OVERFLOW",
+    "SHARDC_THIN_TARGET_MAX_LOCAL_HYDRATE_BYTES",
     "RUSTDOC",
     "SHARDC_REAL_RUSTDOC",
     "RUSTC_WRAPPER",
@@ -1250,7 +1250,7 @@ async fn e2e_m6d1_newer_glibc_worker_links_runnable_bin_test_and_proc_macro_via_
         .output()
         .await
         .unwrap();
-    assert_output_ok(&out_build, "BwoB cargo build --release");
+    assert_output_ok(&out_build, "thin ./target cargo build --release");
 
     let out_test = env
         .shardc_command(
@@ -1269,7 +1269,7 @@ async fn e2e_m6d1_newer_glibc_worker_links_runnable_bin_test_and_proc_macro_via_
         .output()
         .await
         .unwrap();
-    assert_output_ok(&out_test, "BwoB cargo test --release -p app_bin --no-run");
+    assert_output_ok(&out_test, "thin ./target cargo test --release -p app_bin --no-run");
 
     let execs = client_proxy.recorded_executes().await;
     let my_macro_req = execs
@@ -1302,15 +1302,15 @@ async fn e2e_m6d1_newer_glibc_worker_links_runnable_bin_test_and_proc_macro_via_
         "app_bin --test must attach \"sysroot\" InputKind::TreeBundle"
     );
 
-    let bwob_profile = ws.path().join("target/bwob/release");
-    let core_rlibs = find_crate_artifacts(&bwob_profile, "core_lib", "rlib");
+    let thin_target_profile = ws.path().join("target/shardc/release");
+    let core_rlibs = find_crate_artifacts(&thin_target_profile, "core_lib", "rlib");
     assert!(!core_rlibs.is_empty(), "expected core_lib .rlib stub");
     let mut rlib_digests = Vec::new();
     for p in &core_rlibs {
         rlib_digests.push(assert_is_stub(p).digest);
     }
 
-    let macro_sos = find_crate_artifacts(&bwob_profile, "my_macro", "so");
+    let macro_sos = find_crate_artifacts(&thin_target_profile, "my_macro", "so");
     assert!(!macro_sos.is_empty(), "expected my_macro .so stub");
     for p in &macro_sos {
         let meta = assert_is_stub(p);
@@ -1334,11 +1334,11 @@ async fn e2e_m6d1_newer_glibc_worker_links_runnable_bin_test_and_proc_macro_via_
         );
     }
 
-    let app_bin = bwob_profile.join("app_bin");
+    let app_bin = thin_target_profile.join("app_bin");
     assert_is_elf64_executable_0755(&app_bin);
     assert_eq!(run_binary_stdout(&app_bin).await, "sysroot-lld-ok:42");
 
-    let test_bins = find_test_binaries(&bwob_profile, "app_bin");
+    let test_bins = find_test_binaries(&thin_target_profile, "app_bin");
     assert_eq!(
         test_bins.len(),
         1,
@@ -1448,15 +1448,15 @@ async fn e2e_m6d1_artifact_aware_precedence_proc_macro_native_bin_virtual_sysroo
         "expected exit_code==0 completion for app_bin in CLIENT_VIRTUAL_SYSROOT mode, got {completions:?}"
     );
 
-    let bwob_profile = ws.path().join("target/bwob/release");
-    let core_rlibs = find_crate_artifacts(&bwob_profile, "core_lib", "rlib");
+    let thin_target_profile = ws.path().join("target/shardc/release");
+    let core_rlibs = find_crate_artifacts(&thin_target_profile, "core_lib", "rlib");
     assert!(!core_rlibs.is_empty(), "expected core_lib .rlib stub");
     let mut rlib_digests = Vec::new();
     for p in &core_rlibs {
         rlib_digests.push(assert_is_stub(p).digest);
     }
 
-    let macro_sos = find_crate_artifacts(&bwob_profile, "my_macro", "so");
+    let macro_sos = find_crate_artifacts(&thin_target_profile, "my_macro", "so");
     assert!(!macro_sos.is_empty(), "expected my_macro .so stub");
     for p in &macro_sos {
         assert_is_stub(p);
@@ -1475,7 +1475,7 @@ async fn e2e_m6d1_artifact_aware_precedence_proc_macro_native_bin_virtual_sysroo
         );
     }
 
-    let app_bin = bwob_profile.join("app_bin");
+    let app_bin = thin_target_profile.join("app_bin");
     assert_is_elf64_executable_0755(&app_bin);
     assert_eq!(run_binary_stdout(&app_bin).await, "sysroot-lld-ok:42");
 
@@ -1549,12 +1549,12 @@ async fn e2e_m6d1_virtual_sysroot_proc_macro_action_cache_sharing_and_linked_gli
     worker_proxy.clear_assigned_jobs().await;
     client_proxy.clear_observations().await;
 
-    let target2_bwob = ws.path().join("target2/bwob");
+    let target2_thin_target = ws.path().join("target2/shardc");
     let mut cmd2 = env2.shardc_command(
         ws.path(),
         &["--config", cfg_arg, "cargo", "build", "--release"],
     );
-    cmd2.env("CARGO_TARGET_DIR", &target2_bwob);
+    cmd2.env("CARGO_TARGET_DIR", &target2_thin_target);
     let out2 = cmd2.output().await.unwrap();
     assert_output_ok(&out2, "warm build in fresh target dir");
 
@@ -1585,11 +1585,11 @@ async fn e2e_m6d1_virtual_sysroot_proc_macro_action_cache_sharing_and_linked_gli
         st_before_warm.action_cache_misses, st_after_warm.action_cache_misses
     );
 
-    let target2_release = target2_bwob.join("release");
+    let target2_release = target2_thin_target.join("release");
     let macro_sos2 = find_crate_artifacts(&target2_release, "my_macro", "so");
     assert!(
         !macro_sos2.is_empty(),
-        "expected my_macro .so stub in warm target2/bwob/release"
+        "expected my_macro .so stub in warm target2/shardc/release"
     );
     for p in &macro_sos2 {
         let meta = assert_is_stub(p);
@@ -1666,8 +1666,8 @@ async fn e2e_m6d1_disqualified_flags_and_pre_6d1_worker_fall_back_cleanly() {
             "expected core_lib to still execute remotely as rlib stub, got {execs:?}"
         );
 
-        let bwob_profile = ws.path().join("target/bwob/release");
-        let core_rlibs = find_crate_artifacts(&bwob_profile, "core_lib", "rlib");
+        let thin_target_profile = ws.path().join("target/shardc/release");
+        let core_rlibs = find_crate_artifacts(&thin_target_profile, "core_lib", "rlib");
         assert!(!core_rlibs.is_empty());
         for p in &core_rlibs {
             assert_is_real_artifact(p);
@@ -1677,7 +1677,7 @@ async fn e2e_m6d1_disqualified_flags_and_pre_6d1_worker_fall_back_cleanly() {
             "expected CAS hydration download for core_lib.rlib on local link fallback"
         );
 
-        let app_bin = bwob_profile.join("app_bin");
+        let app_bin = thin_target_profile.join("app_bin");
         assert_is_elf64_executable(&app_bin);
         assert_eq!(run_binary_stdout(&app_bin).await, "fallback-ok:42");
 
@@ -1731,8 +1731,8 @@ async fn e2e_m6d1_disqualified_flags_and_pre_6d1_worker_fall_back_cleanly() {
             "expected core_lib to compile remotely as rlib stub, got {execs:?}"
         );
 
-        let bwob_profile = ws.path().join("target/bwob/release");
-        let core_rlibs = find_crate_artifacts(&bwob_profile, "core_lib", "rlib");
+        let thin_target_profile = ws.path().join("target/shardc/release");
+        let core_rlibs = find_crate_artifacts(&thin_target_profile, "core_lib", "rlib");
         assert!(!core_rlibs.is_empty());
         for p in &core_rlibs {
             assert_is_real_artifact(p);
@@ -1742,7 +1742,7 @@ async fn e2e_m6d1_disqualified_flags_and_pre_6d1_worker_fall_back_cleanly() {
             "expected CAS hydration download for core_lib.rlib on disqualified local link fallback"
         );
 
-        let app_bin = bwob_profile.join("app_bin");
+        let app_bin = thin_target_profile.join("app_bin");
         assert_is_elf64_executable(&app_bin);
         assert_eq!(run_binary_stdout(&app_bin).await, "fallback-ok:42");
 

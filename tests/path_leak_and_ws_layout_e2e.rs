@@ -56,8 +56,8 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_WORK_DIR",
     "SHARDC_DATA_DIR",
     "SHARDC_DAEMON_SOCKET",
-    "SHARDC_BWOB",
-    "SHARDC_BWOB_LOCAL_OVERFLOW",
+    "SHARDC_THIN_TARGET",
+    "SHARDC_THIN_TARGET_LOCAL_OVERFLOW",
     "SHARDC_DIRECT_FETCH",
     "SHARDC_HYDRATION_RUN_ID",
     "SHARDC_SUMMARY",
@@ -355,12 +355,12 @@ fn write_file(path: &Path, contents: &str) {
     fs::write(path, contents).unwrap();
 }
 
-fn write_client_config(scratch: &Path, name: &str, coord_url: &str, bwob: bool) -> PathBuf {
+fn write_client_config(scratch: &Path, name: &str, coord_url: &str, thin_target: bool) -> PathBuf {
     let cfg_path = scratch.join(name);
     write_file(
         &cfg_path,
         &format!(
-            "[client]\ncoordinator_url = \"{coord_url}\"\ncolocated_worker = true\nbwob = {bwob}\nspeculative_hedge_delay_ms = 0\n"
+            "[client]\ncoordinator_url = \"{coord_url}\"\ncolocated_worker = true\nthin_target = {thin_target}\nspeculative_hedge_delay_ms = 0\n"
         ),
     );
     cfg_path
@@ -533,7 +533,7 @@ fn span_local_file_is_workspace_relative_and_template_loads() {
         &[
             "--config",
             cfg_arg,
-            "--bwob",
+            "--thin-target",
             "cargo",
             "test",
             "-p",
@@ -548,7 +548,7 @@ fn span_local_file_is_workspace_relative_and_template_loads() {
     let remote_out = remote_cmd.output().await.unwrap();
     assert_output_ok(
         &remote_out,
-        "remote shardc --bwob cargo test -p testing --test paths",
+        "remote shardc --thin-target cargo test -p testing --test paths",
     );
 
     let remote_stdout = String::from_utf8_lossy(&remote_out.stdout);
@@ -796,8 +796,8 @@ async fn e2e_rodata_src_path_leak_retries_remotely_and_learns_while_include_str_
     let env = ClientTestEnv::new();
     let scratch = TempDir::new().unwrap();
     let neutral_cwd = TempDir::new().unwrap();
-    let cfg_no_bwob = write_client_config(scratch.path(), "shardc_no_bwob.toml", &coord.coord_url, false);
-    let cfg_no_bwob_arg = cfg_no_bwob.to_str().unwrap();
+    let cfg_no_thin_target = write_client_config(scratch.path(), "shardc_no_thin_target.toml", &coord.coord_url, false);
+    let cfg_no_thin_target_arg = cfg_no_thin_target.to_str().unwrap();
 
     // Part 1: Crate A (`include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/msg.txt"))` + panic)
     // in two separate simulated registry checkouts with identical crate dir name `inc_crate-0.1.0`.
@@ -836,7 +836,7 @@ pub fn boom() -> ! {
         neutral_cwd.path(),
         &[
             "--config",
-            cfg_no_bwob_arg,
+            cfg_no_thin_target_arg,
             "wrap",
             "rustc",
             "--crate-name",
@@ -871,7 +871,7 @@ pub fn boom() -> ! {
         neutral_cwd.path(),
         &[
             "--config",
-            cfg_no_bwob_arg,
+            cfg_no_thin_target_arg,
             "wrap",
             "rustc",
             "--crate-name",
@@ -945,8 +945,8 @@ fn registry_crate_returns_real_manifest_dir_without_svh_race() {
 "#,
     );
 
-    let cfg_bwob = write_client_config(scratch.path(), "shardc_bwob.toml", &coord.coord_url, true);
-    let cfg_bwob_arg = cfg_bwob.to_str().unwrap();
+    let cfg_thin_target = write_client_config(scratch.path(), "shardc_thin_target.toml", &coord.coord_url, true);
+    let cfg_thin_target_arg = cfg_thin_target.to_str().unwrap();
     let target_dir = scratch.path().join("target_ws");
     let trace_b1 = scratch.path().join("traces/build1.jsonl");
 
@@ -954,8 +954,8 @@ fn registry_crate_returns_real_manifest_dir_without_svh_race() {
         ws.path(),
         &[
             "--config",
-            cfg_bwob_arg,
-            "--bwob",
+            cfg_thin_target_arg,
+            "--thin-target",
             "cargo",
             "test",
             "--lib",
@@ -1008,8 +1008,8 @@ fn registry_crate_returns_real_manifest_dir_without_svh_race() {
         ws.path(),
         &[
             "--config",
-            cfg_bwob_arg,
-            "--bwob",
+            cfg_thin_target_arg,
+            "--thin-target",
             "cargo",
             "build",
             "--lib",
@@ -1043,7 +1043,7 @@ fn registry_crate_returns_real_manifest_dir_without_svh_race() {
 
 // Bug #5 (`cxx` / `scratch`): `env!("OUT_DIR")` baked into `.rodata` sets
 // `embeds_canonical_out_path = true`, triggering local fallback (`out_dir_path_baked_in_output`),
-// hydrating BwoB dependency stubs, and surfacing `"compiled output embeds OUT_DIR path"` in `hydrate --why`.
+// hydrating thin ./target dependency stubs, and surfacing `"compiled output embeds OUT_DIR path"` in `hydrate --why`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_rodata_out_dir_path_leak_falls_back_locally_with_reason() {
     let mut coord = TestCoordinator::start().await;
@@ -1113,13 +1113,13 @@ fn out_dir_fallback_reads_marker_and_calls_helper_dep() {
     let cfg_arg = cfg_path.to_str().unwrap();
     let target_dir = scratch.path().join("target");
 
-    // 1. Build `helper_dep` remotely with BwoB so its `.rlib` is an MRSTUB01 stub on disk.
+    // 1. Build `helper_dep` remotely with thin ./target so its `.rlib` is an MRSTUB01 stub on disk.
     let mut build_dep = env.shardc_command(
         ws.path(),
         &[
             "--config",
             cfg_arg,
-            "--bwob",
+            "--thin-target",
             "cargo",
             "build",
             "--lib",
@@ -1135,14 +1135,14 @@ fn out_dir_fallback_reads_marker_and_calls_helper_dep() {
     find_rlib_stub_with_prefix(&deps_dir, "libhelper_dep")
         .unwrap_or_else(|| panic!("expected MRSTUB01 stub for helper_dep in {}", deps_dir.display()));
 
-    // 2. Run `cargo test -p out_leak_crate` with BwoB enabled and trace recording.
+    // 2. Run `cargo test -p out_leak_crate` with thin ./target enabled and trace recording.
     let trace_file = scratch.path().join("traces/out_leak.jsonl");
     let mut test_cmd = env.shardc_command(
         ws.path(),
         &[
             "--config",
             cfg_arg,
-            "--bwob",
+            "--thin-target",
             "cargo",
             "test",
             "-p",

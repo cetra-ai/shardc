@@ -66,7 +66,7 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_WORKER_CGU_SHARDING",
     "SHARDC_COORDINATOR",
     "SHARDC_COORDINATOR_QUEUE_WAIT_MS",
-    "SHARDC_COORDINATOR_BWOB_QUEUE_WAIT_MS",
+    "SHARDC_COORDINATOR_THIN_TARGET_QUEUE_WAIT_MS",
     "SHARDC_COORDINATOR_CGU_SHARD_MIN_DURATION_MS",
     "SHARDC_COORDINATOR_CGU_MAX_SHARDS",
     "SHARDC_COORDINATOR_MAX_CACHED_BINARY_BYTES",
@@ -92,10 +92,10 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_WORK_DIR",
     "SHARDC_DATA_DIR",
     "SHARDC_DAEMON_SOCKET",
-    "SHARDC_BWOB",
-    "SHARDC_BWOB_LOCAL_OVERFLOW",
-    "SHARDC_BWOB_MAX_LOCAL_HYDRATE_BYTES",
-    "SHARDC_BWOB_MAX_EXTERNAL_STATIC_BYTES",
+    "SHARDC_THIN_TARGET",
+    "SHARDC_THIN_TARGET_LOCAL_OVERFLOW",
+    "SHARDC_THIN_TARGET_MAX_LOCAL_HYDRATE_BYTES",
+    "SHARDC_THIN_TARGET_MAX_EXTERNAL_STATIC_BYTES",
     "SHARDC_DIRECT_FETCH",
     "SHARDC_COORDINATOR_TLS_CERT",
     "SHARDC_COORDINATOR_TLS_KEY",
@@ -567,7 +567,7 @@ impl ClientTestEnv {
         write_file(
             path,
             &format!(
-                "data_dir = \"{}\"\n\n[client]\ncoordinator_url = \"{}\"\ntls_ca_cert = \"{}\"\nauth_token_file = \"{}\"\ndaemon_socket = \"{}\"\ncolocated_worker = true\nbwob = true\nremote_clippy = true\nupload_build_telemetry = false\n",
+                "data_dir = \"{}\"\n\n[client]\ncoordinator_url = \"{}\"\ntls_ca_cert = \"{}\"\nauth_token_file = \"{}\"\ndaemon_socket = \"{}\"\ncolocated_worker = true\nthin_target = true\nremote_clippy = true\nupload_build_telemetry = false\n",
                 self.client_data_dir.display(),
                 coord_url,
                 ca_pem.display(),
@@ -582,14 +582,14 @@ impl ClientTestEnv {
         cmd.current_dir(cwd)
             .arg("--config")
             .arg(cfg_path)
-            .arg("--bwob")
+            .arg("--thin-target")
             .arg("wrap")
             .args(wrap_args);
         for key in SANITIZED_ENV_VARS {
             cmd.env_remove(key);
         }
         cmd.env("SHARDC_COLOCATED_WORKER", "1")
-            .env("SHARDC_BWOB", "1")
+            .env("SHARDC_THIN_TARGET", "1")
             .env("SHARDC_DATA_DIR", &self.client_data_dir)
             .env("SHARDC_DAEMON_SOCKET", &self.daemon_socket)
             .env("XDG_CONFIG_HOME", &self.xdg_config_home)
@@ -608,7 +608,7 @@ impl ClientTestEnv {
             cmd.env_remove(key);
         }
         cmd.env("SHARDC_COLOCATED_WORKER", "1")
-            .env("SHARDC_BWOB", "1")
+            .env("SHARDC_THIN_TARGET", "1")
             .env("SHARDC_DATA_DIR", &self.client_data_dir)
             .env("SHARDC_DAEMON_SOCKET", &self.daemon_socket)
             .env("XDG_CONFIG_HOME", &self.xdg_config_home)
@@ -868,7 +868,7 @@ async fn m14a_e2e_remote_clippy_lints_cache_hit_rustc_isolation_and_zero_rlib_hy
     let deps_dir_str = deps_dir.to_str().unwrap();
     let dep_search_arg = format!("dependency={deps_dir_str}");
 
-    // 1. Compile dep_lib remotely via rustc with BwoB so its .rlib is an MRSTUB01 stub on disk.
+    // 1. Compile dep_lib remotely via rustc with thin ./target so its .rlib is an MRSTUB01 stub on disk.
     let trace_dep = tmp.path().join("trace_dep.jsonl");
     let mut dep_cmd = env.shardc_wrap_command(
         ws.path(),
@@ -1713,7 +1713,7 @@ async fn m14a_e2e_clippy_workspace_proc_macro_records_shadow_recipe_and_offloads
     let out = cmd.output().await.unwrap();
     assert_output_ok(&out, "shardc cargo clippy --workspace --all-targets");
 
-    let deps_dir = ws.path().join("target/bwob/debug/deps");
+    let deps_dir = ws.path().join("target/shardc/debug/deps");
     let mut pm_helper_rlib: Option<PathBuf> = None;
     let mut my_macros_so: Option<PathBuf> = None;
     let pm_ext = if cfg!(target_os = "macos") {

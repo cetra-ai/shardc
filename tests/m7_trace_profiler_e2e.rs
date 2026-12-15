@@ -49,7 +49,7 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_WORKER_ID",
     "SHARDC_DATA_DIR",
     "SHARDC_DAEMON_SOCKET",
-    "SHARDC_BWOB",
+    "SHARDC_THIN_TARGET",
     "SHARDC_TRACE_FILE",
     "RUSTDOC",
     "SHARDC_REAL_RUSTDOC",
@@ -361,7 +361,7 @@ fn parse_trace_jsonl(path: &Path) -> Vec<TraceRecord> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn m7_trace_workspace_cold_bwob_and_warm_ac_emits_valid_jsonl() {
+async fn m7_trace_workspace_cold_thin_target_and_warm_ac_emits_valid_jsonl() {
     let mut coord = TestCoordinator::start().await;
     let worker = RealWorkerHandle::spawn(&coord.coord_url, Some("w-trace-1"), 2);
     coord.wait_for_worker_count(1).await;
@@ -404,11 +404,11 @@ async fn m7_trace_workspace_cold_bwob_and_warm_ac_emits_valid_jsonl() {
     );
     let cfg_arg = cfg_path.to_str().unwrap();
 
-    // 1. Cold build with relative SHARDC_TRACE_FILE=traces/build.jsonl and BwoB enabled.
+    // 1. Cold build with relative SHARDC_TRACE_FILE=traces/build.jsonl and thin ./target enabled.
     let cold_out = env
         .shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "build"])
         .env("SHARDC_TRACE_FILE", "traces/build.jsonl")
-        .env("SHARDC_BWOB", "1")
+        .env("SHARDC_THIN_TARGET", "1")
         .output()
         .await
         .unwrap();
@@ -446,12 +446,12 @@ async fn m7_trace_workspace_cold_bwob_and_warm_ac_emits_valid_jsonl() {
     assert!(!cold_lib.from_action_cache);
     assert!(cold_lib.input_files > 0);
     assert!(cold_lib.bytes_uploaded > 0);
-    assert!(cold_lib.bwob_bytes_avoided > 0);
+    assert!(cold_lib.thin_target_bytes_avoided > 0);
     assert_eq!(cold_lib.exit_code, 0);
 
     let cold_count = cold_records.len();
 
-    // 2. Plain cargo clean (without SHARDC_TRACE_FILE set), removing target/ including target/bwob.
+    // 2. Plain cargo clean (without SHARDC_TRACE_FILE set), removing target/ including target/shardc.
     let mut clean_cmd = Command::new("cargo");
     clean_cmd.current_dir(ws.path()).arg("clean");
     for key in SANITIZED_ENV_VARS {
@@ -469,7 +469,7 @@ async fn m7_trace_workspace_cold_bwob_and_warm_ac_emits_valid_jsonl() {
     let warm_out = env
         .shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "build"])
         .env("SHARDC_TRACE_FILE", "traces/build.jsonl")
-        .env("SHARDC_BWOB", "1")
+        .env("SHARDC_THIN_TARGET", "1")
         .output()
         .await
         .unwrap();
@@ -488,7 +488,7 @@ async fn m7_trace_workspace_cold_bwob_and_warm_ac_emits_valid_jsonl() {
         .expect("expected traced_lib trace record in warm rebuild");
     assert_eq!(warm_lib.outcome, "remote_hit");
     assert!(warm_lib.from_action_cache);
-    assert!(warm_lib.bwob_bytes_avoided > 0);
+    assert!(warm_lib.thin_target_bytes_avoided > 0);
     assert_eq!(warm_lib.exit_code, 0);
 
     env.shutdown_daemon().await;
@@ -528,7 +528,7 @@ async fn m7_trace_forced_fallback_and_unset_zero_file() {
         .shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "build"])
         .env("SHARDC_TRACE_FILE", "traces/fallback.jsonl")
         .env("SHARDC_MAX_SOURCE_BYTES", "1")
-        .env("SHARDC_BWOB", "0")
+        .env("SHARDC_THIN_TARGET", "0")
         .output()
         .await
         .unwrap();
@@ -558,7 +558,7 @@ async fn m7_trace_forced_fallback_and_unset_zero_file() {
 
     let unset_out = env
         .shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "build"])
-        .env("SHARDC_BWOB", "0")
+        .env("SHARDC_THIN_TARGET", "0")
         .output()
         .await
         .unwrap();

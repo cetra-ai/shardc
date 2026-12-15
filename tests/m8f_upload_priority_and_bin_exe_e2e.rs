@@ -583,7 +583,7 @@ mod bin_exe_e2e {
         "SHARDC_WORKER_CGU_SHARDING",
         "SHARDC_COORDINATOR",
         "SHARDC_COORDINATOR_QUEUE_WAIT_MS",
-        "SHARDC_COORDINATOR_BWOB_QUEUE_WAIT_MS",
+        "SHARDC_COORDINATOR_THIN_TARGET_QUEUE_WAIT_MS",
         "SHARDC_COORDINATOR_CGU_SHARD_MIN_DURATION_MS",
         "SHARDC_COORDINATOR_CGU_MAX_SHARDS",
         "SHARDC_COORDINATOR_MAX_CACHED_BINARY_BYTES",
@@ -597,10 +597,10 @@ mod bin_exe_e2e {
         "SHARDC_WORK_DIR",
         "SHARDC_DATA_DIR",
         "SHARDC_DAEMON_SOCKET",
-        "SHARDC_BWOB",
-        "SHARDC_BWOB_LOCAL_OVERFLOW",
-        "SHARDC_BWOB_MAX_LOCAL_HYDRATE_BYTES",
-        "SHARDC_BWOB_MAX_EXTERNAL_STATIC_BYTES",
+        "SHARDC_THIN_TARGET",
+        "SHARDC_THIN_TARGET_LOCAL_OVERFLOW",
+        "SHARDC_THIN_TARGET_MAX_LOCAL_HYDRATE_BYTES",
+        "SHARDC_THIN_TARGET_MAX_EXTERNAL_STATIC_BYTES",
         "SHARDC_DIRECT_FETCH",
         "LD_LIBRARY_PATH",
         "RUSTDOC",
@@ -823,7 +823,7 @@ mod bin_exe_e2e {
                 cmd.env_remove(key);
             }
             cmd.env("SHARDC_COLOCATED_WORKER", "1")
-                .env("SHARDC_BWOB", "1")
+                .env("SHARDC_THIN_TARGET", "1")
                 .env("SHARDC_DATA_DIR", &self.client_data_dir)
                 .env("SHARDC_DAEMON_SOCKET", &self.daemon_socket)
                 .env("XDG_CONFIG_HOME", &self.xdg_config_home)
@@ -939,7 +939,7 @@ fn invokes_bin_exe_and_checks_target_tmpdir() {
 
         let mut cmd_no_run = env.shardc_command(
             ws.path(),
-            &["--config", cfg_arg, "--bwob", "cargo", "test", "--no-run"],
+            &["--config", cfg_arg, "--thin-target", "cargo", "test", "--no-run"],
         );
         cmd_no_run
             .env("SHARDC_TRACE_FILE", &trace_path)
@@ -995,7 +995,7 @@ fn invokes_bin_exe_and_checks_target_tmpdir() {
                 &[
                     "--config",
                     cfg_arg,
-                    "--bwob",
+                    "--thin-target",
                     "cargo",
                     "test",
                     "--test",

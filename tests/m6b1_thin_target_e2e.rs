@@ -64,8 +64,8 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_WORKER_ID",
     "SHARDC_DATA_DIR",
     "SHARDC_DAEMON_SOCKET",
-    "SHARDC_BWOB",
-    "SHARDC_BWOB_LOCAL_OVERFLOW",
+    "SHARDC_THIN_TARGET",
+    "SHARDC_THIN_TARGET_LOCAL_OVERFLOW",
     "SHARDC_HYDRATE_CRATES",
     "SHARDC_REMOTE_RUSTDOC_TESTS",
     "SHARDC_REMOTE_RUSTDOC_MERGE_BOOTSTRAP",
@@ -146,8 +146,8 @@ impl ClientTestEnv {
         }
     }
 
-    /// Builds a `shardc` command with sanitized environment, default-on BwoB
-    /// (does NOT set `SHARDC_BWOB=0`), and `SHARDC_COLOCATED_WORKER=1`.
+    /// Builds a `shardc` command with sanitized environment, default-on thin ./target
+    /// (does NOT set `SHARDC_THIN_TARGET=0`), and `SHARDC_COLOCATED_WORKER=1`.
     fn shardc_command(&self, cwd: &Path, args: &[&str]) -> Command {
         let mut cmd = Command::new(SHARDC_BIN);
         cmd.current_dir(cwd).args(args);
@@ -832,7 +832,7 @@ fn assert_is_real_artifact(path: &Path) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn e2e_bwob_default_isolation_stubs_and_zero_intermediate_downloads() {
+async fn e2e_thin_target_default_isolation_stubs_and_zero_intermediate_downloads() {
     let mut coord = TestCoordinator::start().await;
     let worker = RealWorkerHandle::spawn(&coord.coord_url, Some("w-m6b1-t1"), 2);
     coord.wait_for_worker_count(1).await;
@@ -867,7 +867,7 @@ async fn e2e_bwob_default_isolation_stubs_and_zero_intermediate_downloads() {
     );
     write_file(
         &ws.path().join("app_bin/src/main.rs"),
-        "fn main() { println!(\"bwob-ok:{}\", crate_b::doubled()); }\n",
+        "fn main() { println!(\"thin-target-ok:{}\", crate_b::doubled()); }\n",
     );
     write_file(
         &ws.path().join("crate_unused_lib/Cargo.toml"),
@@ -897,15 +897,15 @@ async fn e2e_bwob_default_isolation_stubs_and_zero_intermediate_downloads() {
         .output()
         .await
         .unwrap();
-    assert_output_ok(&out_libs, "default-on BwoB cargo build --release --lib");
+    assert_output_ok(&out_libs, "default-on thin ./target cargo build --release --lib");
 
-    let bwob_profile = ws.path().join("target/bwob/release");
-    let crate_a_rlibs = find_crate_artifacts(&bwob_profile, "crate_a", "rlib");
-    let crate_a_rmetas = find_crate_artifacts(&bwob_profile, "crate_a", "rmeta");
-    let crate_b_rlibs = find_crate_artifacts(&bwob_profile, "crate_b", "rlib");
-    let crate_b_rmetas = find_crate_artifacts(&bwob_profile, "crate_b", "rmeta");
-    let unused_rlibs = find_crate_artifacts(&bwob_profile, "crate_unused_lib", "rlib");
-    let unused_rmetas = find_crate_artifacts(&bwob_profile, "crate_unused_lib", "rmeta");
+    let thin_target_profile = ws.path().join("target/shardc/release");
+    let crate_a_rlibs = find_crate_artifacts(&thin_target_profile, "crate_a", "rlib");
+    let crate_a_rmetas = find_crate_artifacts(&thin_target_profile, "crate_a", "rmeta");
+    let crate_b_rlibs = find_crate_artifacts(&thin_target_profile, "crate_b", "rlib");
+    let crate_b_rmetas = find_crate_artifacts(&thin_target_profile, "crate_b", "rmeta");
+    let unused_rlibs = find_crate_artifacts(&thin_target_profile, "crate_unused_lib", "rlib");
+    let unused_rmetas = find_crate_artifacts(&thin_target_profile, "crate_unused_lib", "rmeta");
     assert!(
         !crate_a_rlibs.is_empty()
             && !crate_a_rmetas.is_empty()
@@ -914,7 +914,7 @@ async fn e2e_bwob_default_isolation_stubs_and_zero_intermediate_downloads() {
             && !unused_rlibs.is_empty()
             && !unused_rmetas.is_empty(),
         "expected .rlib and .rmeta for all 3 libs under {}",
-        bwob_profile.display()
+        thin_target_profile.display()
     );
 
     let mut all_lib_stub_digests = Vec::new();
@@ -974,15 +974,15 @@ async fn e2e_bwob_default_isolation_stubs_and_zero_intermediate_downloads() {
         .output()
         .await
         .unwrap();
-    assert_output_ok(&out_bin, "default-on BwoB cargo build --release -p app_bin");
+    assert_output_ok(&out_bin, "default-on thin ./target cargo build --release -p app_bin");
 
-    let bwob_bin = ws.path().join("target/bwob/release/app_bin");
-    assert!(bwob_bin.is_file(), "expected binary at {}", bwob_bin.display());
+    let thin_target_bin = ws.path().join("target/shardc/release/app_bin");
+    assert!(thin_target_bin.is_file(), "expected binary at {}", thin_target_bin.display());
     assert!(
         !ws.path().join("target/release").exists(),
-        "target/release must NOT exist when default BwoB target isolation is active"
+        "target/release must NOT exist when default thin ./target target isolation is active"
     );
-    assert_eq!(run_binary_stdout(&bwob_bin).await, "bwob-ok:42");
+    assert_eq!(run_binary_stdout(&thin_target_bin).await, "thin-target-ok:42");
 
     for p in crate_a_rlibs.iter().chain(crate_b_rlibs.iter()) {
         assert_is_real_artifact(p);
@@ -1018,32 +1018,32 @@ async fn e2e_bwob_default_isolation_stubs_and_zero_intermediate_downloads() {
         .output()
         .await
         .unwrap();
-    assert_output_ok(&out2, "second BwoB cargo build --release");
+    assert_output_ok(&out2, "second thin ./target cargo build --release");
     let stderr2 = String::from_utf8_lossy(&out2.stderr);
     assert!(
         !stderr2.contains("Compiling "),
-        "expected zero recompilations on second BwoB build, got stderr:\n{stderr2}"
+        "expected zero recompilations on second thin ./target build, got stderr:\n{stderr2}"
     );
 
-    // 3. Explicit --no-bwob builds into target/release with real (non-stub) .rlib files.
+    // 3. Explicit --no-thin-target builds into target/release with real (non-stub) .rlib files.
     let out3 = env
         .shardc_command(
             ws.path(),
-            &["--config", cfg_arg, "--no-bwob", "cargo", "build", "--release"],
+            &["--config", cfg_arg, "--no-thin-target", "cargo", "build", "--release"],
         )
         .output()
         .await
         .unwrap();
-    assert_output_ok(&out3, "--no-bwob cargo build --release");
+    assert_output_ok(&out3, "--no-thin-target cargo build --release");
 
-    let non_bwob_bin = ws.path().join("target/release/app_bin");
-    assert!(non_bwob_bin.is_file());
-    assert_eq!(run_binary_stdout(&non_bwob_bin).await, "bwob-ok:42");
+    let non_thin_target_bin = ws.path().join("target/release/app_bin");
+    assert!(non_thin_target_bin.is_file());
+    assert_eq!(run_binary_stdout(&non_thin_target_bin).await, "thin-target-ok:42");
 
-    let non_bwob_profile = ws.path().join("target/release");
-    let non_bwob_unused_rlibs = find_crate_artifacts(&non_bwob_profile, "crate_unused_lib", "rlib");
-    assert!(!non_bwob_unused_rlibs.is_empty());
-    for p in &non_bwob_unused_rlibs {
+    let non_thin_target_profile = ws.path().join("target/release");
+    let non_thin_target_unused_rlibs = find_crate_artifacts(&non_thin_target_profile, "crate_unused_lib", "rlib");
+    assert!(!non_thin_target_unused_rlibs.is_empty());
+    for p in &non_thin_target_unused_rlibs {
         assert_is_real_artifact(p);
     }
 
@@ -1052,7 +1052,7 @@ async fn e2e_bwob_default_isolation_stubs_and_zero_intermediate_downloads() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn e2e_bwob_action_cache_sharing_with_non_bwob_client() {
+async fn e2e_thin_target_action_cache_sharing_with_non_thin_target_client() {
     let mut coord = TestCoordinator::start().await;
     let worker = RealWorkerHandle::spawn(&coord.coord_url, Some("w-m6b1-t2"), 2);
     coord.wait_for_worker_count(1).await;
@@ -1091,7 +1091,7 @@ async fn e2e_bwob_action_cache_sharing_with_non_bwob_client() {
     );
     let cfg_arg = cfg_path.to_str().unwrap();
 
-    // Client 1: cold default-on BwoB build into target/bwob.
+    // Client 1: cold default-on thin ./target build into target/shardc.
     let out1 = env1
         .shardc_command(
             ws.path(),
@@ -1100,11 +1100,11 @@ async fn e2e_bwob_action_cache_sharing_with_non_bwob_client() {
         .output()
         .await
         .unwrap();
-    assert_output_ok(&out1, "Client 1 BwoB cargo build --release --lib");
+    assert_output_ok(&out1, "Client 1 thin ./target cargo build --release --lib");
 
-    let bwob_profile = ws.path().join("target/bwob/release");
-    let lib_a_stubs = find_crate_artifacts(&bwob_profile, "lib_a", "rlib");
-    let lib_b_stubs = find_crate_artifacts(&bwob_profile, "lib_b", "rlib");
+    let thin_target_profile = ws.path().join("target/shardc/release");
+    let lib_a_stubs = find_crate_artifacts(&thin_target_profile, "lib_a", "rlib");
+    let lib_b_stubs = find_crate_artifacts(&thin_target_profile, "lib_b", "rlib");
     assert!(!lib_a_stubs.is_empty() && !lib_b_stubs.is_empty());
     let mut stub_digests = Vec::new();
     for p in lib_a_stubs.iter().chain(lib_b_stubs.iter()) {
@@ -1114,18 +1114,18 @@ async fn e2e_bwob_action_cache_sharing_with_non_bwob_client() {
     let st1 = coord.status().await;
     assert!(
         st1.action_cache_entries >= 2,
-        "expected >= 2 AC entries after Client 1 BwoB build, got {}",
+        "expected >= 2 AC entries after Client 1 thin ./target build, got {}",
         st1.action_cache_entries
     );
 
-    // Client 2: separate client data_dir/daemon_socket running --no-bwob into target/release.
+    // Client 2: separate client data_dir/daemon_socket running --no-thin-target into target/release.
     let out2 = env2
         .shardc_command(
             ws.path(),
             &[
                 "--config",
                 cfg_arg,
-                "--no-bwob",
+                "--no-thin-target",
                 "cargo",
                 "build",
                 "--release",
@@ -1135,7 +1135,7 @@ async fn e2e_bwob_action_cache_sharing_with_non_bwob_client() {
         .output()
         .await
         .unwrap();
-    assert_output_ok(&out2, "Client 2 --no-bwob cargo build --release --lib");
+    assert_output_ok(&out2, "Client 2 --no-thin-target cargo build --release --lib");
 
     let st2 = coord.status().await;
     assert!(
@@ -1150,17 +1150,17 @@ async fn e2e_bwob_action_cache_sharing_with_non_bwob_client() {
         st1.action_cache_misses, st2.action_cache_misses
     );
 
-    let non_bwob_profile = ws.path().join("target/release");
-    let lib_a_real = find_crate_artifacts(&non_bwob_profile, "lib_a", "rlib");
-    let lib_b_real = find_crate_artifacts(&non_bwob_profile, "lib_b", "rlib");
+    let non_thin_target_profile = ws.path().join("target/release");
+    let lib_a_real = find_crate_artifacts(&non_thin_target_profile, "lib_a", "rlib");
+    let lib_b_real = find_crate_artifacts(&non_thin_target_profile, "lib_b", "rlib");
     assert!(!lib_a_real.is_empty() && !lib_b_real.is_empty());
     for p in lib_a_real.iter().chain(lib_b_real.iter()) {
         assert_is_real_artifact(p);
     }
 
-    // Client 3: fresh BwoB client verifying GetActionResult hit with omit_output_blobs=true
+    // Client 3: fresh thin ./target client verifying GetActionResult hit with omit_output_blobs=true
     // (MRSTUB01 stubs emitted on disk, zero .rlib bytes downloaded or inlined).
-    fs::remove_dir_all(ws.path().join("target/bwob")).unwrap();
+    fs::remove_dir_all(ws.path().join("target/shardc")).unwrap();
     proxy.clear_observations().await;
 
     let out3 = env3
@@ -1171,23 +1171,23 @@ async fn e2e_bwob_action_cache_sharing_with_non_bwob_client() {
         .output()
         .await
         .unwrap();
-    assert_output_ok(&out3, "Client 3 BwoB AC-hit cargo build --release --lib");
+    assert_output_ok(&out3, "Client 3 thin ./target AC-hit cargo build --release --lib");
 
     let st3 = coord.status().await;
     assert!(
         st3.action_cache_hits >= st2.action_cache_hits + 2,
-        "expected >= 2 AC hits from Client 3 BwoB rebuild (before={}, after={})",
+        "expected >= 2 AC hits from Client 3 thin ./target rebuild (before={}, after={})",
         st2.action_cache_hits,
         st3.action_cache_hits
     );
     assert_eq!(
         st3.action_cache_misses, st2.action_cache_misses,
-        "expected 0 new AC misses on Client 3 BwoB rebuild (before={}, after={})",
+        "expected 0 new AC misses on Client 3 thin ./target rebuild (before={}, after={})",
         st2.action_cache_misses, st3.action_cache_misses
     );
 
-    let lib_a_stubs3 = find_crate_artifacts(&bwob_profile, "lib_a", "rlib");
-    let lib_b_stubs3 = find_crate_artifacts(&bwob_profile, "lib_b", "rlib");
+    let lib_a_stubs3 = find_crate_artifacts(&thin_target_profile, "lib_a", "rlib");
+    let lib_b_stubs3 = find_crate_artifacts(&thin_target_profile, "lib_b", "rlib");
     assert!(!lib_a_stubs3.is_empty() && !lib_b_stubs3.is_empty());
     for p in lib_a_stubs3.iter().chain(lib_b_stubs3.iter()) {
         assert_is_stub(p);
@@ -1197,11 +1197,11 @@ async fn e2e_bwob_action_cache_sharing_with_non_bwob_client() {
     for digest in &stub_digests {
         assert!(
             !downloaded3.contains(digest),
-            "Client 3 BwoB AC hit must not download .rlib digest {digest}"
+            "Client 3 thin ./target AC hit must not download .rlib digest {digest}"
         );
         assert!(
             !inlined3.contains(digest),
-            "Client 3 BwoB AC hit must not inline .rlib digest {digest}"
+            "Client 3 thin ./target AC hit must not inline .rlib digest {digest}"
         );
     }
 
@@ -1212,7 +1212,7 @@ async fn e2e_bwob_action_cache_sharing_with_non_bwob_client() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn e2e_bwob_cargo_check_clippy_doc_and_doctests() {
+async fn e2e_thin_target_cargo_check_clippy_doc_and_doctests() {
     let mut coord = TestCoordinator::start().await;
     let worker = RealWorkerHandle::spawn(&coord.coord_url, Some("w-m6b1-t3"), 2);
     coord.wait_for_worker_count(1).await;
@@ -1266,7 +1266,7 @@ pub fn compute() -> i32 {
     );
     let cfg_arg = cfg_path.to_str().unwrap();
 
-    let bwob_debug_profile = ws.path().join("target/bwob/debug");
+    let thin_target_debug_profile = ws.path().join("target/shardc/debug");
 
     // Step A: cargo check produces MRSTUB01 .rmeta stubs for ext_lib_a and ext_lib_b.
     let check_out = env
@@ -1276,8 +1276,8 @@ pub fn compute() -> i32 {
         .unwrap();
     assert_output_ok(&check_out, "shardc cargo check");
 
-    let ext_a_rmetas = find_crate_artifacts(&bwob_debug_profile, "ext_lib_a", "rmeta");
-    let ext_b_rmetas = find_crate_artifacts(&bwob_debug_profile, "ext_lib_b", "rmeta");
+    let ext_a_rmetas = find_crate_artifacts(&thin_target_debug_profile, "ext_lib_a", "rmeta");
+    let ext_b_rmetas = find_crate_artifacts(&thin_target_debug_profile, "ext_lib_b", "rmeta");
     assert!(!ext_a_rmetas.is_empty() && !ext_b_rmetas.is_empty());
     let mut ext_rmeta_digests = Vec::new();
     for p in ext_a_rmetas.iter().chain(ext_b_rmetas.iter()) {
@@ -1300,7 +1300,7 @@ pub fn compute() -> i32 {
     }
 
     // Step C: Build .rlibs as MRSTUB01 stubs first, then run cargo test --doc with
-    // SHARDC_REMOTE_RUSTDOC_TESTS=0 to exercise local-rustdoc BwoB .rlib hydration
+    // SHARDC_REMOTE_RUSTDOC_TESTS=0 to exercise local-rustdoc thin ./target .rlib hydration
     // fallback (including transitive ext_lib_a).
     let lib_build_out = env
         .shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--lib"])
@@ -1309,9 +1309,9 @@ pub fn compute() -> i32 {
         .unwrap();
     assert_output_ok(&lib_build_out, "shardc cargo build --lib before doctest");
 
-    let ext_a_rlibs = find_crate_artifacts(&bwob_debug_profile, "ext_lib_a", "rlib");
-    let ext_b_rlibs = find_crate_artifacts(&bwob_debug_profile, "ext_lib_b", "rlib");
-    let lib_c_rlibs = find_crate_artifacts(&bwob_debug_profile, "lib_c", "rlib");
+    let ext_a_rlibs = find_crate_artifacts(&thin_target_debug_profile, "ext_lib_a", "rlib");
+    let ext_b_rlibs = find_crate_artifacts(&thin_target_debug_profile, "ext_lib_b", "rlib");
+    let lib_c_rlibs = find_crate_artifacts(&thin_target_debug_profile, "lib_c", "rlib");
     assert!(
         !ext_a_rlibs.is_empty() && !ext_b_rlibs.is_empty() && !lib_c_rlibs.is_empty(),
         "expected .rlib stubs after cargo build --lib"
@@ -1384,8 +1384,8 @@ pub fn compute() -> i32 {
             "expected >= 2 Coordinator AC lookups for ext_lib_a/ext_lib_b during cargo clippy (before={lookups_before}, after={lookups_after})"
         );
 
-        let clippy_ext_a_rmetas = find_crate_artifacts(&bwob_debug_profile, "ext_lib_a", "rmeta");
-        let clippy_ext_b_rmetas = find_crate_artifacts(&bwob_debug_profile, "ext_lib_b", "rmeta");
+        let clippy_ext_a_rmetas = find_crate_artifacts(&thin_target_debug_profile, "ext_lib_a", "rmeta");
+        let clippy_ext_b_rmetas = find_crate_artifacts(&thin_target_debug_profile, "ext_lib_b", "rmeta");
         assert!(
             !clippy_ext_a_rmetas.is_empty() && !clippy_ext_b_rmetas.is_empty(),
             "expected ext_lib_a/ext_lib_b .rmeta files after cargo clippy"
@@ -1411,7 +1411,7 @@ pub fn compute() -> i32 {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn e2e_bwob_shardc_hydrate_materializes_all_stubs_preserving_mtime() {
+async fn e2e_thin_target_shardc_hydrate_materializes_all_stubs_preserving_mtime() {
     let mut coord = TestCoordinator::start().await;
     let worker = RealWorkerHandle::spawn(&coord.coord_url, Some("w-m6b1-t4"), 2);
     coord.wait_for_worker_count(1).await;
@@ -1454,9 +1454,9 @@ async fn e2e_bwob_shardc_hydrate_materializes_all_stubs_preserving_mtime() {
         .unwrap();
     assert_output_ok(&build_out, "cargo build --lib before hydrate");
 
-    let bwob_root = ws.path().join("target/bwob");
+    let thin_target_root = ws.path().join("target/shardc");
     let mut stub_paths = Vec::new();
-    for entry in WalkDir::new(&bwob_root)
+    for entry in WalkDir::new(&thin_target_root)
         .follow_links(false)
         .into_iter()
         .filter_map(Result::ok)
@@ -1495,7 +1495,7 @@ async fn e2e_bwob_shardc_hydrate_materializes_all_stubs_preserving_mtime() {
         .map(|p| (p.clone(), fs::metadata(p).unwrap().modified().unwrap()))
         .collect();
 
-    // Run `shardc hydrate` with NO [path] argument (auto-discovers target/bwob).
+    // Run `shardc hydrate` with NO [path] argument (auto-discovers target/shardc).
     let hydrate_out = env
         .shardc_command(ws.path(), &["--config", cfg_arg, "hydrate"])
         .output()
@@ -1503,8 +1503,8 @@ async fn e2e_bwob_shardc_hydrate_materializes_all_stubs_preserving_mtime() {
         .unwrap();
     assert_output_ok(&hydrate_out, "shardc hydrate");
 
-    // Zero MRSTUB01 stubs must remain anywhere under target/bwob/.
-    for entry in WalkDir::new(&bwob_root)
+    // Zero MRSTUB01 stubs must remain anywhere under target/shardc/.
+    for entry in WalkDir::new(&thin_target_root)
         .follow_links(false)
         .into_iter()
         .filter_map(Result::ok)
@@ -1556,9 +1556,9 @@ async fn e2e_bwob_shardc_hydrate_materializes_all_stubs_preserving_mtime() {
         "fn main() { println!(\"offline:{}\", lib_b::value()); }\n",
     );
 
-    let bwob_debug = ws.path().join("target/bwob/debug");
-    let lib_b_rlib = bwob_debug.join("liblib_b.rlib");
-    let lib_a_rlibs = find_crate_artifacts(&bwob_debug, "lib_a", "rlib");
+    let thin_target_debug = ws.path().join("target/shardc/debug");
+    let lib_b_rlib = thin_target_debug.join("liblib_b.rlib");
+    let lib_a_rlibs = find_crate_artifacts(&thin_target_debug, "lib_a", "rlib");
     assert!(!lib_a_rlibs.is_empty());
 
     let mut rustc_cmd = Command::new("rustc");
@@ -1567,7 +1567,7 @@ async fn e2e_bwob_shardc_hydrate_materializes_all_stubs_preserving_mtime() {
         .args(["--edition", "2021"])
         .arg("--extern")
         .arg(format!("lib_b={}", lib_b_rlib.display()));
-    let mut dep_dirs = vec![bwob_debug.join("deps")];
+    let mut dep_dirs = vec![thin_target_debug.join("deps")];
     for rlib in &lib_a_rlibs {
         if let Some(parent) = rlib.parent() {
             let p = parent.to_path_buf();
@@ -1598,7 +1598,7 @@ async fn e2e_bwob_shardc_hydrate_materializes_all_stubs_preserving_mtime() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn e2e_bwob_speculative_hedge_suppressed_on_stub_inputs() {
+async fn e2e_thin_target_speculative_hedge_suppressed_on_stub_inputs() {
     let mut coord = TestCoordinator::start().await;
     let worker = RealWorkerHandle::spawn(&coord.coord_url, Some("w-m6b1-t5"), 2);
     coord.wait_for_worker_count(1).await;
@@ -1655,9 +1655,9 @@ async fn e2e_bwob_speculative_hedge_suppressed_on_stub_inputs() {
         .unwrap();
     assert_output_ok(&out_a, "step 1 build lib_a as stubs");
 
-    let bwob_profile = ws.path().join("target/bwob/release");
-    let lib_a_rlibs = find_crate_artifacts(&bwob_profile, "lib_a", "rlib");
-    let lib_a_rmetas = find_crate_artifacts(&bwob_profile, "lib_a", "rmeta");
+    let thin_target_profile = ws.path().join("target/shardc/release");
+    let lib_a_rlibs = find_crate_artifacts(&thin_target_profile, "lib_a", "rlib");
+    let lib_a_rmetas = find_crate_artifacts(&thin_target_profile, "lib_a", "rmeta");
     assert!(!lib_a_rlibs.is_empty() && !lib_a_rmetas.is_empty());
     let mut lib_a_digests = Vec::new();
     for p in lib_a_rlibs.iter().chain(lib_a_rmetas.iter()) {
@@ -1673,7 +1673,7 @@ async fn e2e_bwob_speculative_hedge_suppressed_on_stub_inputs() {
     write_file(
         &cfg_step2,
         &format!(
-            "[client]\ncoordinator_url = \"{}\"\ncolocated_worker = false\nbwob_local_overflow = true\nspeculative_hedge_delay_ms = 20\n",
+            "[client]\ncoordinator_url = \"{}\"\ncolocated_worker = false\nthin_target_local_overflow = true\nspeculative_hedge_delay_ms = 20\n",
             proxy.proxy_url
         ),
     );
@@ -1704,8 +1704,8 @@ async fn e2e_bwob_speculative_hedge_suppressed_on_stub_inputs() {
 
     // lib_b was built remotely as a stub, and lib_a's .rlib/.rmeta remain unhydrated stubs
     // with zero CAS downloads (hedge never fired against stub inputs).
-    let lib_b_rlibs = find_crate_artifacts(&bwob_profile, "lib_b", "rlib");
-    let lib_b_rmetas = find_crate_artifacts(&bwob_profile, "lib_b", "rmeta");
+    let lib_b_rlibs = find_crate_artifacts(&thin_target_profile, "lib_b", "rlib");
+    let lib_b_rmetas = find_crate_artifacts(&thin_target_profile, "lib_b", "rmeta");
     assert!(!lib_b_rlibs.is_empty() && !lib_b_rmetas.is_empty());
     for p in lib_b_rlibs.iter().chain(lib_b_rmetas.iter()) {
         assert_is_stub(p);
@@ -1726,7 +1726,7 @@ async fn e2e_bwob_speculative_hedge_suppressed_on_stub_inputs() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn e2e_bwob_missing_cas_stub_exits_nonzero_with_diagnostic() {
+async fn e2e_thin_target_missing_cas_stub_exits_nonzero_with_diagnostic() {
     let mut coord1 = TestCoordinator::start().await;
     let worker1 = RealWorkerHandle::spawn(&coord1.coord_url, Some("w-m6b1-t6-1"), 2);
     coord1.wait_for_worker_count(1).await;
@@ -1780,9 +1780,9 @@ async fn e2e_bwob_missing_cas_stub_exits_nonzero_with_diagnostic() {
         .unwrap();
     assert_output_ok(&out_a, "build lib_a into stubs on coord1");
 
-    let bwob_profile = ws.path().join("target/bwob/release");
-    let lib_a_rlibs = find_crate_artifacts(&bwob_profile, "lib_a", "rlib");
-    let lib_a_rmetas = find_crate_artifacts(&bwob_profile, "lib_a", "rmeta");
+    let thin_target_profile = ws.path().join("target/shardc/release");
+    let lib_a_rlibs = find_crate_artifacts(&thin_target_profile, "lib_a", "rlib");
+    let lib_a_rmetas = find_crate_artifacts(&thin_target_profile, "lib_a", "rmeta");
     assert!(!lib_a_rlibs.is_empty() && !lib_a_rmetas.is_empty());
 
     let mut lib_a_digests = Vec::new();
@@ -1858,7 +1858,7 @@ async fn e2e_bwob_missing_cas_stub_exits_nonzero_with_diagnostic() {
         );
     }
 
-    // Case A cleaned up lib_a's stale stubs from target/bwob/; restore both contents AND
+    // Case A cleaned up lib_a's stale stubs from target/shardc/; restore both contents AND
     // original mtime so Cargo does not consider lib_a dirty and recompile it on coord2.
     for (p, bytes, mtime) in &lib_a_snapshots {
         if let Some(parent) = p.parent() {
@@ -1907,7 +1907,7 @@ async fn e2e_bwob_missing_cas_stub_exits_nonzero_with_diagnostic() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn e2e_bwob_hydrate_crates_materializes_rlib_for_matching_crate() {
+async fn e2e_thin_target_hydrate_crates_materializes_rlib_for_matching_crate() {
     let mut coord = TestCoordinator::start().await;
     let worker = RealWorkerHandle::spawn(&coord.coord_url, Some("w-m6b1-hydrate"), 2);
     coord.wait_for_worker_count(1).await;
@@ -1965,16 +1965,16 @@ async fn e2e_bwob_hydrate_crates_materializes_rlib_for_matching_crate() {
         st.action_cache_entries
     );
 
-    let bwob_profile = ws.path().join("target/bwob/release");
-    let lib_a_rlibs = find_crate_artifacts(&bwob_profile, "lib_a", "rlib");
-    let lib_a_rmetas = find_crate_artifacts(&bwob_profile, "lib_a", "rmeta");
+    let thin_target_profile = ws.path().join("target/shardc/release");
+    let lib_a_rlibs = find_crate_artifacts(&thin_target_profile, "lib_a", "rlib");
+    let lib_a_rmetas = find_crate_artifacts(&thin_target_profile, "lib_a", "rmeta");
     assert!(!lib_a_rlibs.is_empty() && !lib_a_rmetas.is_empty());
     for p in lib_a_rlibs.iter().chain(lib_a_rmetas.iter()) {
         assert_is_real_artifact(p);
     }
 
-    let lib_b_rlibs = find_crate_artifacts(&bwob_profile, "lib_b", "rlib");
-    let lib_b_rmetas = find_crate_artifacts(&bwob_profile, "lib_b", "rmeta");
+    let lib_b_rlibs = find_crate_artifacts(&thin_target_profile, "lib_b", "rlib");
+    let lib_b_rmetas = find_crate_artifacts(&thin_target_profile, "lib_b", "rmeta");
     assert!(!lib_b_rlibs.is_empty() && !lib_b_rmetas.is_empty());
     for p in lib_b_rlibs.iter().chain(lib_b_rmetas.iter()) {
         assert_is_stub(p);

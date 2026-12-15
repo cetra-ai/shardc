@@ -71,7 +71,7 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_WORKER_CGU_SHARDING",
     "SHARDC_COORDINATOR",
     "SHARDC_COORDINATOR_QUEUE_WAIT_MS",
-    "SHARDC_COORDINATOR_BWOB_QUEUE_WAIT_MS",
+    "SHARDC_COORDINATOR_THIN_TARGET_QUEUE_WAIT_MS",
     "SHARDC_COORDINATOR_CGU_SHARD_MIN_DURATION_MS",
     "SHARDC_COORDINATOR_CGU_MAX_SHARDS",
     "SHARDC_COORDINATOR_MAX_CACHED_BINARY_BYTES",
@@ -85,10 +85,10 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_WORK_DIR",
     "SHARDC_DATA_DIR",
     "SHARDC_DAEMON_SOCKET",
-    "SHARDC_BWOB",
-    "SHARDC_BWOB_LOCAL_OVERFLOW",
-    "SHARDC_BWOB_MAX_LOCAL_HYDRATE_BYTES",
-    "SHARDC_BWOB_MAX_EXTERNAL_STATIC_BYTES",
+    "SHARDC_THIN_TARGET",
+    "SHARDC_THIN_TARGET_LOCAL_OVERFLOW",
+    "SHARDC_THIN_TARGET_MAX_LOCAL_HYDRATE_BYTES",
+    "SHARDC_THIN_TARGET_MAX_EXTERNAL_STATIC_BYTES",
     "SHARDC_DIRECT_FETCH",
     "LD_LIBRARY_PATH",
     "RUSTDOC",
@@ -178,7 +178,7 @@ impl ClientTestEnv {
             cmd.env_remove(key);
         }
         cmd.env("SHARDC_COLOCATED_WORKER", "1")
-            .env("SHARDC_BWOB", "1")
+            .env("SHARDC_THIN_TARGET", "1")
             .env("SHARDC_DATA_DIR", &self.client_data_dir)
             .env("SHARDC_DAEMON_SOCKET", &self.daemon_socket)
             .env("XDG_CONFIG_HOME", &self.xdg_config_home)
@@ -1175,7 +1175,7 @@ async fn m8a_prepare_action_cold_and_warm_rpc_counts_and_trace() {
     let out1 = cmd1.output().await.unwrap();
     assert_output_ok(&out1, "m8a t1 cold cargo build --release");
 
-    let app_bin1 = ws.path().join("target/bwob/release/app_bin");
+    let app_bin1 = ws.path().join("target/shardc/release/app_bin");
     assert_is_elf64_executable_0755(&app_bin1);
     let expected_stdout = run_binary_stdout(&app_bin1).await;
     assert!(expected_stdout.starts_with("m8a-asset-ok:"), "got {expected_stdout}");
@@ -1220,10 +1220,10 @@ async fn m8a_prepare_action_cold_and_warm_rpc_counts_and_trace() {
     let st_before_warm = coord.status().await;
     client_proxy.clear_observations().await;
 
-    let target2_bwob = ws.path().join("target2/bwob");
+    let target2_thin_target = ws.path().join("target2/shardc");
     let mut cmd2 =
         env2.shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--release"]);
-    cmd2.env("CARGO_TARGET_DIR", &target2_bwob)
+    cmd2.env("CARGO_TARGET_DIR", &target2_thin_target)
         .env("SHARDC_TRACE_FILE", "traces/m8a.jsonl");
     let out2 = cmd2.output().await.unwrap();
     assert_output_ok(&out2, "m8a t1 warm cargo build --release");
@@ -1257,7 +1257,7 @@ async fn m8a_prepare_action_cold_and_warm_rpc_counts_and_trace() {
         st_before_warm.action_cache_misses, st_after_warm.action_cache_misses
     );
 
-    let app_bin2 = target2_bwob.join("release/app_bin");
+    let app_bin2 = target2_thin_target.join("release/app_bin");
     assert_is_elf64_executable_0755(&app_bin2);
     assert_eq!(run_binary_stdout(&app_bin2).await, expected_stdout);
 
@@ -1344,7 +1344,7 @@ async fn m8a_legacy_coordinator_unimplemented_prepare_action_fallback() {
         .unwrap();
     assert_output_ok(&out1, "m8a t2 cold build against legacy UNIMPLEMENTED coordinator");
 
-    let app_bin1 = ws.path().join("target/bwob/release/app_bin");
+    let app_bin1 = ws.path().join("target/shardc/release/app_bin");
     assert_is_elf64_executable_0755(&app_bin1);
     let expected_stdout = run_binary_stdout(&app_bin1).await;
 
@@ -1383,10 +1383,10 @@ async fn m8a_legacy_coordinator_unimplemented_prepare_action_fallback() {
     // 2. Warm AC build in target2/ reusing the SAME ClientTestEnv / daemon channel:
     //    PrepareAction call count remains strictly 1.
     let st_before_warm = coord.status().await;
-    let target2_bwob = ws.path().join("target2/bwob");
+    let target2_thin_target = ws.path().join("target2/shardc");
     let mut cmd2 =
         env.shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--release"]);
-    cmd2.env("CARGO_TARGET_DIR", &target2_bwob);
+    cmd2.env("CARGO_TARGET_DIR", &target2_thin_target);
     let out2 = cmd2.output().await.unwrap();
     assert_output_ok(&out2, "m8a t2 warm build reusing same daemon channel");
 
@@ -1408,7 +1408,7 @@ async fn m8a_legacy_coordinator_unimplemented_prepare_action_fallback() {
         "expected 0 new AC misses on warm fallback build"
     );
 
-    let app_bin2 = target2_bwob.join("release/app_bin");
+    let app_bin2 = target2_thin_target.join("release/app_bin");
     assert_is_elf64_executable_0755(&app_bin2);
     assert_eq!(run_binary_stdout(&app_bin2).await, expected_stdout);
 
@@ -1593,7 +1593,7 @@ async fn m8a_async_sysroot_prewarm_uploads_base_bundle_before_final_link() {
         "prewarmed base sysroot {base_digest} must already be in known_remote_digests"
     );
 
-    let app_bin = ws.path().join("target/bwob/release/app_bin");
+    let app_bin = ws.path().join("target/shardc/release/app_bin");
     assert_is_elf64_executable_0755(&app_bin);
     let stdout = run_binary_stdout(&app_bin).await;
     assert!(stdout.starts_with("m8a-asset-ok:"), "got {stdout}");
@@ -1651,7 +1651,7 @@ async fn m8a_wan_preferred_zstd_level_compresses_downloads_and_upgrades_hot_cach
         .unwrap();
     assert_output_ok(&out1, "m8a t4 cold cargo build --release");
 
-    let app_bin1 = ws.path().join("target/bwob/release/app_bin");
+    let app_bin1 = ws.path().join("target/shardc/release/app_bin");
     assert_is_elf64_executable_0755(&app_bin1);
     let bin_len = fs::metadata(&app_bin1).unwrap().len();
     assert!(
@@ -1712,10 +1712,10 @@ async fn m8a_wan_preferred_zstd_level_compresses_downloads_and_upgrades_hot_cach
     let hot_stats_before = coord.state.hot_cache.stats();
     client_proxy.clear_observations().await;
 
-    let target2_bwob = ws.path().join("target2/bwob");
+    let target2_thin_target = ws.path().join("target2/shardc");
     let mut cmd2 =
         env2.shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--release"]);
-    cmd2.env("CARGO_TARGET_DIR", &target2_bwob)
+    cmd2.env("CARGO_TARGET_DIR", &target2_thin_target)
         .env("SHARDC_CLIENT_WAN_RTT_THRESHOLD_MS", "0")
         .env("SHARDC_CLIENT_WAN_ZSTD_LEVEL", "6");
     let out2 = cmd2.output().await.unwrap();
@@ -1754,7 +1754,7 @@ async fn m8a_wan_preferred_zstd_level_compresses_downloads_and_upgrades_hot_cach
         "HotChunkCache must be upgraded to zstd_level >= 6 after level-6 download"
     );
 
-    let app_bin2 = target2_bwob.join("release/app_bin");
+    let app_bin2 = target2_thin_target.join("release/app_bin");
     assert_is_elf64_executable_0755(&app_bin2);
     assert_eq!(run_binary_stdout(&app_bin2).await, expected_stdout);
 
@@ -1789,10 +1789,10 @@ async fn m8a_wan_preferred_zstd_level_compresses_downloads_and_upgrades_hot_cach
     let hot_stats_before_3 = coord.state.hot_cache.stats();
     client_proxy.clear_observations().await;
 
-    let target3_bwob = ws.path().join("target3/bwob");
+    let target3_thin_target = ws.path().join("target3/shardc");
     let mut cmd3 =
         env3.shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--release"]);
-    cmd3.env("CARGO_TARGET_DIR", &target3_bwob)
+    cmd3.env("CARGO_TARGET_DIR", &target3_thin_target)
         .env("SHARDC_CLIENT_WAN_RTT_THRESHOLD_MS", "0")
         .env("SHARDC_CLIENT_WAN_ZSTD_LEVEL", "6");
     let out3 = cmd3.output().await.unwrap();
@@ -1811,7 +1811,7 @@ async fn m8a_wan_preferred_zstd_level_compresses_downloads_and_upgrades_hot_cach
     assert_eq!(bin_dl3.preferred_zstd_level, 6);
     assert_eq!(bin_dl3.compressed_wire_bytes, bin_dl.compressed_wire_bytes);
 
-    let app_bin3 = target3_bwob.join("release/app_bin");
+    let app_bin3 = target3_thin_target.join("release/app_bin");
     assert_is_elf64_executable_0755(&app_bin3);
     assert_eq!(run_binary_stdout(&app_bin3).await, expected_stdout);
 

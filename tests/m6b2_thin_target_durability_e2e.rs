@@ -68,9 +68,9 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_WORKER_ID",
     "SHARDC_DATA_DIR",
     "SHARDC_DAEMON_SOCKET",
-    "SHARDC_BWOB",
-    "SHARDC_BWOB_LOCAL_OVERFLOW",
-    "SHARDC_BWOB_MAX_LOCAL_HYDRATE_BYTES",
+    "SHARDC_THIN_TARGET",
+    "SHARDC_THIN_TARGET_LOCAL_OVERFLOW",
+    "SHARDC_THIN_TARGET_MAX_LOCAL_HYDRATE_BYTES",
     "RUSTDOC",
     "SHARDC_REAL_RUSTDOC",
     "RUSTC_WRAPPER",
@@ -1101,11 +1101,11 @@ async fn e2e_m6b2_session_lease_protects_stubs_under_cas_pressure_and_releases_o
         .output()
         .await
         .unwrap();
-    assert_output_ok(&out_a, "build lib_a in BwoB mode with session lease");
+    assert_output_ok(&out_a, "build lib_a in thin ./target mode with session lease");
 
-    let bwob_profile = ws.path().join("target/bwob/release");
-    let lib_a_rlibs = find_crate_artifacts(&bwob_profile, "lib_a", "rlib");
-    let lib_a_rmetas = find_crate_artifacts(&bwob_profile, "lib_a", "rmeta");
+    let thin_target_profile = ws.path().join("target/shardc/release");
+    let lib_a_rlibs = find_crate_artifacts(&thin_target_profile, "lib_a", "rlib");
+    let lib_a_rmetas = find_crate_artifacts(&thin_target_profile, "lib_a", "rmeta");
     assert!(!lib_a_rlibs.is_empty() && !lib_a_rmetas.is_empty());
     let mut lib_a_digests = Vec::new();
     for p in lib_a_rlibs.iter().chain(lib_a_rmetas.iter()) {
@@ -1161,8 +1161,8 @@ async fn e2e_m6b2_session_lease_protects_stubs_under_cas_pressure_and_releases_o
         .await
         .unwrap();
     assert_output_ok(&out_bin, "build app_bin after CAS eviction pressure");
-    let bwob_bin = bwob_profile.join("app_bin");
-    assert_eq!(run_binary_stdout(&bwob_bin).await, "session-ok:42");
+    let thin_target_bin = thin_target_profile.join("app_bin");
+    assert_eq!(run_binary_stdout(&thin_target_bin).await, "session-ok:42");
     for p in &lib_a_rlibs {
         assert_is_real_artifact(p);
     }
@@ -1247,11 +1247,11 @@ async fn e2e_m6b2_cleared_cas_batch_eviction_recovery_and_clean_rerun() {
         .unwrap();
     assert_output_ok(&out_b, "build lib_b into MRSTUB01 stubs on coord1");
 
-    let bwob_profile = ws.path().join("target/bwob/release");
-    let lib_a_rlibs = find_crate_artifacts(&bwob_profile, "lib_a", "rlib");
-    let lib_a_rmetas = find_crate_artifacts(&bwob_profile, "lib_a", "rmeta");
-    let lib_b_rlibs = find_crate_artifacts(&bwob_profile, "lib_b", "rlib");
-    let lib_b_rmetas = find_crate_artifacts(&bwob_profile, "lib_b", "rmeta");
+    let thin_target_profile = ws.path().join("target/shardc/release");
+    let lib_a_rlibs = find_crate_artifacts(&thin_target_profile, "lib_a", "rlib");
+    let lib_a_rmetas = find_crate_artifacts(&thin_target_profile, "lib_a", "rmeta");
+    let lib_b_rlibs = find_crate_artifacts(&thin_target_profile, "lib_b", "rlib");
+    let lib_b_rmetas = find_crate_artifacts(&thin_target_profile, "lib_b", "rmeta");
     assert!(
         !lib_a_rlibs.is_empty()
             && !lib_a_rmetas.is_empty()
@@ -1270,7 +1270,7 @@ async fn e2e_m6b2_cleared_cas_batch_eviction_recovery_and_clean_rerun() {
         all_stub_paths.push(p.clone());
     }
 
-    // Switch to a fresh empty Coordinator + Worker (cleared CAS) while keeping target/bwob/.
+    // Switch to a fresh empty Coordinator + Worker (cleared CAS) while keeping target/shardc/.
     env.shutdown_daemon().await;
     worker1.shutdown().await;
     drop(coord1);
@@ -1326,8 +1326,8 @@ async fn e2e_m6b2_cleared_cas_batch_eviction_recovery_and_clean_rerun() {
         .unwrap();
     assert_output_ok(&out_rerun, "re-run cargo build --release -p app_bin on coord2");
 
-    let bwob_bin = bwob_profile.join("app_bin");
-    assert_eq!(run_binary_stdout(&bwob_bin).await, "recovered:42");
+    let thin_target_bin = thin_target_profile.join("app_bin");
+    assert_eq!(run_binary_stdout(&thin_target_bin).await, "recovered:42");
 
     env.shutdown_daemon().await;
     worker2.shutdown().await;
@@ -1337,7 +1337,7 @@ async fn e2e_m6b2_cleared_cas_batch_eviction_recovery_and_clean_rerun() {
 async fn e2e_m6b2_stub_byte_overflow_gate_and_prefer_remote_queue_extended_wait() {
     let mut coord = TestCoordinator::start_with(|cfg| {
         cfg.coordinator.queue_wait_ms = 50;
-        cfg.coordinator.bwob_queue_wait_ms = 5_000;
+        cfg.coordinator.thin_target_queue_wait_ms = 5_000;
     })
     .await;
     let worker_proxy = WorkerHoldProxy::start(coord.channel.clone()).await;
@@ -1429,7 +1429,7 @@ async fn e2e_m6b2_stub_byte_overflow_gate_and_prefer_remote_queue_extended_wait(
         .await
         .unwrap();
     assert_output_ok(&out_a1, "Case A prebuild lib_a into stubs");
-    let ws_a_profile = ws_a.path().join("target/bwob/release");
+    let ws_a_profile = ws_a.path().join("target/shardc/release");
     let ws_a_lib_a_rlibs = find_crate_artifacts(&ws_a_profile, "lib_a", "rlib");
     let ws_a_lib_a_rmetas = find_crate_artifacts(&ws_a_profile, "lib_a", "rmeta");
     assert!(!ws_a_lib_a_rlibs.is_empty() && !ws_a_lib_a_rmetas.is_empty());
@@ -1460,12 +1460,12 @@ async fn e2e_m6b2_stub_byte_overflow_gate_and_prefer_remote_queue_extended_wait(
         .wait_for_assigned_at_least(assigned_before_a + 1)
         .await;
 
-    // Case A: bwob_local_overflow=true, bwob_max_local_hydrate_bytes=64 MiB -> TryLocal, hydrates lib_a, builds locally.
+    // Case A: thin_target_local_overflow=true, thin_target_max_local_hydrate_bytes=64 MiB -> TryLocal, hydrates lib_a, builds locally.
     let cfg_a_overflow = ws_a.path().join("cfg_overflow.toml");
     write_file(
         &cfg_a_overflow,
         &format!(
-            "[client]\ncoordinator_url = \"{}\"\nno_cache = true\ncolocated_worker = false\nmax_local_jobs = 2\nbwob_local_overflow = true\nbwob_max_local_hydrate_bytes = {}\n",
+            "[client]\ncoordinator_url = \"{}\"\nno_cache = true\ncolocated_worker = false\nmax_local_jobs = 2\nthin_target_local_overflow = true\nthin_target_max_local_hydrate_bytes = {}\n",
             client_proxy.proxy_url,
             64 * 1024 * 1024
         ),
@@ -1573,7 +1573,7 @@ async fn e2e_m6b2_stub_byte_overflow_gate_and_prefer_remote_queue_extended_wait(
         .await
         .unwrap();
     assert_output_ok(&out_b1, "Case B prebuild lib_a into stubs");
-    let ws_b_profile = ws_b.path().join("target/bwob/release");
+    let ws_b_profile = ws_b.path().join("target/shardc/release");
     let ws_b_lib_a_rlibs = find_crate_artifacts(&ws_b_profile, "lib_a", "rlib");
     let ws_b_lib_a_rmetas = find_crate_artifacts(&ws_b_profile, "lib_a", "rmeta");
     assert!(!ws_b_lib_a_rlibs.is_empty() && !ws_b_lib_a_rmetas.is_empty());
@@ -1630,7 +1630,7 @@ async fn e2e_m6b2_stub_byte_overflow_gate_and_prefer_remote_queue_extended_wait(
     write_file(
         &cfg_b_gate,
         &format!(
-            "[client]\ncoordinator_url = \"{}\"\nno_cache = true\ncolocated_worker = false\nmax_local_jobs = 2\nbwob_local_overflow = true\nbwob_max_local_hydrate_bytes = 128\n",
+            "[client]\ncoordinator_url = \"{}\"\nno_cache = true\ncolocated_worker = false\nmax_local_jobs = 2\nthin_target_local_overflow = true\nthin_target_max_local_hydrate_bytes = 128\n",
             client_proxy.proxy_url
         ),
     );
@@ -1739,7 +1739,7 @@ async fn e2e_m6b2_thin_client_suppresses_hedging_and_sizes_cargo_build_jobs() {
     write_file(
         &cfg_path,
         &format!(
-            "[client]\ncoordinator_url = \"{}\"\ncolocated_worker = false\nbwob_local_overflow = false\nspeculative_hedge_delay_ms = 20\n",
+            "[client]\ncoordinator_url = \"{}\"\ncolocated_worker = false\nthin_target_local_overflow = false\nspeculative_hedge_delay_ms = 20\n",
             proxy.proxy_url
         ),
     );
@@ -1764,9 +1764,9 @@ async fn e2e_m6b2_thin_client_suppresses_hedging_and_sizes_cargo_build_jobs() {
         "expected thin-client mode to suppress 20ms hedge and wait >= 400ms (took {elapsed:?})"
     );
 
-    let bwob_profile = ws.path().join("target/bwob/release");
-    let leaf_rlibs = find_crate_artifacts(&bwob_profile, "leaf_lib", "rlib");
-    let leaf_rmetas = find_crate_artifacts(&bwob_profile, "leaf_lib", "rmeta");
+    let thin_target_profile = ws.path().join("target/shardc/release");
+    let leaf_rlibs = find_crate_artifacts(&thin_target_profile, "leaf_lib", "rlib");
+    let leaf_rmetas = find_crate_artifacts(&thin_target_profile, "leaf_lib", "rmeta");
     assert!(!leaf_rlibs.is_empty() && !leaf_rmetas.is_empty());
     for p in leaf_rlibs.iter().chain(leaf_rmetas.iter()) {
         assert_is_stub(p);
@@ -1796,8 +1796,8 @@ async fn e2e_m6b2_thin_client_suppresses_hedging_and_sizes_cargo_build_jobs() {
         "expected Cargo NUM_JOBS=2 in thin-client mode (cluster_cores=2), got stderr:\n{stderr_probe}"
     );
 
-    let probe_rlibs = find_crate_artifacts(&bwob_profile, "probe_jobs", "rlib");
-    let probe_rmetas = find_crate_artifacts(&bwob_profile, "probe_jobs", "rmeta");
+    let probe_rlibs = find_crate_artifacts(&thin_target_profile, "probe_jobs", "rlib");
+    let probe_rmetas = find_crate_artifacts(&thin_target_profile, "probe_jobs", "rmeta");
     assert!(!probe_rlibs.is_empty() && !probe_rmetas.is_empty());
     for p in probe_rlibs.iter().chain(probe_rmetas.iter()) {
         assert_is_stub(p);
@@ -1854,13 +1854,13 @@ async fn e2e_m6b2_legacy_coordinator_unimplemented_session_lease_falls_back_clea
         .output()
         .await
         .unwrap();
-    assert_output_ok(&out, "multi-crate BwoB build against legacy UNIMPLEMENTED lease coordinator");
+    assert_output_ok(&out, "multi-crate thin ./target build against legacy UNIMPLEMENTED lease coordinator");
 
-    let bwob_profile = ws.path().join("target/bwob/release");
-    let lib_a_rlibs = find_crate_artifacts(&bwob_profile, "lib_a", "rlib");
-    let lib_a_rmetas = find_crate_artifacts(&bwob_profile, "lib_a", "rmeta");
-    let lib_b_rlibs = find_crate_artifacts(&bwob_profile, "lib_b", "rlib");
-    let lib_b_rmetas = find_crate_artifacts(&bwob_profile, "lib_b", "rmeta");
+    let thin_target_profile = ws.path().join("target/shardc/release");
+    let lib_a_rlibs = find_crate_artifacts(&thin_target_profile, "lib_a", "rlib");
+    let lib_a_rmetas = find_crate_artifacts(&thin_target_profile, "lib_a", "rmeta");
+    let lib_b_rlibs = find_crate_artifacts(&thin_target_profile, "lib_b", "rlib");
+    let lib_b_rmetas = find_crate_artifacts(&thin_target_profile, "lib_b", "rmeta");
     assert!(
         !lib_a_rlibs.is_empty()
             && !lib_a_rmetas.is_empty()

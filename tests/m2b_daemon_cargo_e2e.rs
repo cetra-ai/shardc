@@ -51,8 +51,8 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_COORDINATOR",
     "SHARDC_DATA_DIR",
     "SHARDC_DAEMON_SOCKET",
-    "SHARDC_BWOB",
-    "SHARDC_BWOB_LOCAL_OVERFLOW",
+    "SHARDC_THIN_TARGET",
+    "SHARDC_THIN_TARGET_LOCAL_OVERFLOW",
     "SHARDC_HYDRATE_CRATES",
     "RUSTDOC",
     "SHARDC_REAL_RUSTDOC",
@@ -137,7 +137,7 @@ impl ClientTestEnv {
         for key in SANITIZED_ENV_VARS {
             cmd.env_remove(key);
         }
-        cmd.env("SHARDC_BWOB", "0")
+        cmd.env("SHARDC_THIN_TARGET", "0")
             .env("SHARDC_DATA_DIR", &self.client_data_dir)
             .env("SHARDC_DAEMON_SOCKET", &self.daemon_socket)
             .env("XDG_CONFIG_HOME", &self.xdg_config_home)
@@ -632,7 +632,7 @@ async fn e2e_shardc_cargo_amplifies_build_jobs_from_cluster() {
     write_file(
         &cfg_path,
         &format!(
-            "[client]\ncoordinator_url = \"{}\"\nmax_cargo_jobs = {max_cargo_jobs}\ncolocated_worker = false\nbwob_local_overflow = true\n",
+            "[client]\ncoordinator_url = \"{}\"\nmax_cargo_jobs = {max_cargo_jobs}\ncolocated_worker = false\nthin_target_local_overflow = true\n",
             coord.coord_url
         ),
     );
@@ -761,7 +761,7 @@ async fn e2e_shardc_cargo_defaults_to_thin_client_jobs() {
     let cfg_arg = cfg_path.to_string_lossy().to_string();
     let out = env
         .shardc_command(ws.path(), &["--config", &cfg_arg, "cargo", "build", "--release"])
-        .env_remove("SHARDC_BWOB")
+        .env_remove("SHARDC_THIN_TARGET")
         .env_remove("CARGO_BUILD_JOBS")
         .env_remove("SHARDC_COLOCATED_WORKER")
         .env_remove("SHARDC_MAX_CARGO_JOBS")

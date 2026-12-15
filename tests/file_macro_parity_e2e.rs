@@ -56,8 +56,8 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_WORK_DIR",
     "SHARDC_DATA_DIR",
     "SHARDC_DAEMON_SOCKET",
-    "SHARDC_BWOB",
-    "SHARDC_BWOB_LOCAL_OVERFLOW",
+    "SHARDC_THIN_TARGET",
+    "SHARDC_THIN_TARGET_LOCAL_OVERFLOW",
     "SHARDC_DIRECT_FETCH",
     "RUSTDOC",
     "SHARDC_REAL_RUSTDOC",
@@ -398,7 +398,7 @@ async fn remote_workspace_file_macro_matches_local_for_member_and_root_and_user_
     write_file(
         &cfg_path,
         &format!(
-            "[client]\ncoordinator_url = \"{}\"\ncolocated_worker = true\nbwob = true\nspeculative_hedge_delay_ms = 0\n",
+            "[client]\ncoordinator_url = \"{}\"\ncolocated_worker = true\nthin_target = true\nspeculative_hedge_delay_ms = 0\n",
             coord.coord_url
         ),
     );
@@ -531,7 +531,7 @@ async fn remote_direct_no_daemon_path_also_remaps_workspace_and_not_external() {
     let client_data_dir = scratch.path().join("client_data");
     fs::create_dir_all(&client_data_dir).unwrap();
 
-    // 1. Workspace member relative .rs via direct non-daemon path with bwob = Some(true).
+    // 1. Workspace member relative .rs via direct non-daemon path with thin_target = Some(true).
     let bin_out_dir = scratch.path().join("bin_out");
     fs::create_dir_all(&bin_out_dir).unwrap();
     let trace_bin = scratch.path().join("traces/direct_bin.jsonl");
@@ -543,7 +543,7 @@ async fn remote_direct_no_daemon_path_also_remaps_workspace_and_not_external() {
     cfg_bin.client.coordinator_url = coord.coord_url.clone();
     cfg_bin.client.colocated_worker = true;
     cfg_bin.client.speculative_hedge_delay_ms = 0;
-    cfg_bin.client.bwob = Some(true);
+    cfg_bin.client.thin_target = Some(true);
     cfg_bin.client.trace_file = Some(trace_bin.clone());
 
     let args_bin = vec![
@@ -583,7 +583,7 @@ async fn remote_direct_no_daemon_path_also_remaps_workspace_and_not_external() {
     );
 
     // 2. External absolute-path crate (/tmp/.../ext/src/lib.rs) via direct non-daemon path
-    //    with bwob = Some(false) so the real .rlib is materialized on disk.
+    //    with thin_target = Some(false) so the real .rlib is materialized on disk.
     let ext_dir = TempDir::new().unwrap();
     write_file(
         &ext_dir.path().join("Cargo.toml"),
@@ -606,7 +606,7 @@ async fn remote_direct_no_daemon_path_also_remaps_workspace_and_not_external() {
     cfg_ext.client.coordinator_url = coord.coord_url.clone();
     cfg_ext.client.colocated_worker = true;
     cfg_ext.client.speculative_hedge_delay_ms = 0;
-    cfg_ext.client.bwob = Some(false);
+    cfg_ext.client.thin_target = Some(false);
     cfg_ext.client.trace_file = Some(trace_ext.clone());
 
     let args_ext = vec![
@@ -708,7 +708,7 @@ async fn remote_direct_no_daemon_path_also_remaps_workspace_and_not_external() {
     cfg_reg.client.coordinator_url = coord.coord_url.clone();
     cfg_reg.client.colocated_worker = true;
     cfg_reg.client.speculative_hedge_delay_ms = 0;
-    cfg_reg.client.bwob = Some(false);
+    cfg_reg.client.thin_target = Some(false);
     cfg_reg.client.trace_file = Some(trace_reg.clone());
 
     let args_reg = vec![

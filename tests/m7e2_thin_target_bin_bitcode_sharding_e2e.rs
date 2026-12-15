@@ -79,7 +79,7 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_WORKER_CGU_SHARDING",
     "SHARDC_COORDINATOR",
     "SHARDC_COORDINATOR_QUEUE_WAIT_MS",
-    "SHARDC_COORDINATOR_BWOB_QUEUE_WAIT_MS",
+    "SHARDC_COORDINATOR_THIN_TARGET_QUEUE_WAIT_MS",
     "SHARDC_COORDINATOR_CGU_SHARD_MIN_DURATION_MS",
     "SHARDC_COORDINATOR_CGU_MAX_SHARDS",
     "SHARDC_WORKER_MAX_JOBS",
@@ -88,10 +88,10 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_WORK_DIR",
     "SHARDC_DATA_DIR",
     "SHARDC_DAEMON_SOCKET",
-    "SHARDC_BWOB",
-    "SHARDC_BWOB_LOCAL_OVERFLOW",
-    "SHARDC_BWOB_MAX_LOCAL_HYDRATE_BYTES",
-    "SHARDC_BWOB_MAX_EXTERNAL_STATIC_BYTES",
+    "SHARDC_THIN_TARGET",
+    "SHARDC_THIN_TARGET_LOCAL_OVERFLOW",
+    "SHARDC_THIN_TARGET_MAX_LOCAL_HYDRATE_BYTES",
+    "SHARDC_THIN_TARGET_MAX_EXTERNAL_STATIC_BYTES",
     "LD_LIBRARY_PATH",
     "RUSTDOC",
     "SHARDC_REAL_RUSTDOC",
@@ -246,7 +246,7 @@ impl ClientTestEnv {
             cmd.env_remove(key);
         }
         cmd.env("SHARDC_COLOCATED_WORKER", "1")
-            .env("SHARDC_BWOB", "1")
+            .env("SHARDC_THIN_TARGET", "1")
             .env("SHARDC_CGU_SHARDING", "1")
             .env("SHARDC_HEDGE_DELAY_MS", "0")
             .env("SHARDC_DATA_DIR", &self.client_data_dir)
@@ -1723,11 +1723,11 @@ fn init_test_tracing() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn m7e2_e2e_bwob_cargo_release_bin_and_test_cross_arch_bitcode_sharded_zero_rlib_downloads() {
+async fn m7e2_e2e_thin_target_cargo_release_bin_and_test_cross_arch_bitcode_sharded_zero_rlib_downloads() {
     init_test_tracing();
     let Some(tc) = find_host_bitcode_and_lld_toolchain() else {
         eprintln!(
-            "skipping m7e2_e2e_bwob_cargo_release_bin_and_test_cross_arch_bitcode_sharded_zero_rlib_downloads: no bitcode+lld toolchain found"
+            "skipping m7e2_e2e_thin_target_cargo_release_bin_and_test_cross_arch_bitcode_sharded_zero_rlib_downloads: no bitcode+lld toolchain found"
         );
         return;
     };
@@ -1790,13 +1790,13 @@ async fn m7e2_e2e_bwob_cargo_release_bin_and_test_cross_arch_bitcode_sharded_zer
     write_file(
         &cfg_path,
         &format!(
-            "[client]\ncoordinator_url = \"{}\"\ncgu_sharding = true\nbwob = true\n",
+            "[client]\ncoordinator_url = \"{}\"\ncgu_sharding = true\nthin_target = true\n",
             client_proxy.proxy_url
         ),
     );
     let cfg_arg = cfg_path.to_str().unwrap();
 
-    // 1. Build release binary (`app_bin`) under BwoB + cross-arch bitcode sharding.
+    // 1. Build release binary (`app_bin`) under thin ./target + cross-arch bitcode sharding.
     let out_build = env
         .shardc_command(
             ws.path(),
@@ -1898,22 +1898,22 @@ async fn m7e2_e2e_bwob_cargo_release_bin_and_test_cross_arch_bitcode_sharded_zer
         "M7e-2 sharded ClientVirtualSysroot app_bin must populate Action Cache via bitcode_action_key"
     );
 
-    // Verify lib_dep.rlib remains a BwoB stub and was NEVER downloaded or inlined.
-    let bwob_profile = ws.path().join("target/bwob/release");
-    let lib_rlibs = find_crate_artifacts(&bwob_profile, "lib_dep", "rlib");
+    // Verify lib_dep.rlib remains a thin ./target stub and was NEVER downloaded or inlined.
+    let thin_target_profile = ws.path().join("target/shardc/release");
+    let lib_rlibs = find_crate_artifacts(&thin_target_profile, "lib_dep", "rlib");
     assert!(!lib_rlibs.is_empty(), "expected lib_dep .rlib stub");
     let rlib_digests: Vec<String> = lib_rlibs.iter().map(|p| assert_is_stub(p).digest).collect();
     assert_no_intermediate_rlib_downloads(&client_proxy, &rlib_digests).await;
 
     // Verify both linked binaries exist on disk, are ELF64 0o755, and run cleanly.
-    let app_bin = bwob_profile.join("app_bin");
+    let app_bin = thin_target_profile.join("app_bin");
     assert_is_elf64_executable_0755(&app_bin);
     assert_eq!(
         run_binary_stdout_with_ld_library_path(&app_bin, None).await,
         "m7e2-bin:427"
     );
 
-    let test_bins = find_test_binaries(&bwob_profile, "it_test");
+    let test_bins = find_test_binaries(&thin_target_profile, "it_test");
     assert_eq!(
         test_bins.len(),
         1,
@@ -2032,7 +2032,7 @@ pub fn get_react() -> i32 {
     write_file(
         &cfg_path,
         &format!(
-            "[client]\ncoordinator_url = \"{}\"\ncgu_sharding = true\nbwob = true\n",
+            "[client]\ncoordinator_url = \"{}\"\ncgu_sharding = true\nthin_target = true\n",
             client_proxy.proxy_url
         ),
     );
@@ -2106,13 +2106,13 @@ pub fn get_react() -> i32 {
         "expected simulated opposite-arch worker to compile >= 1 CGU for app_bin, saw {cgu_ids:?}"
     );
 
-    let bwob_profile = ws.path().join("target/bwob/release");
-    let attr_rlibs = find_crate_artifacts(&bwob_profile, "attr_lib", "rlib");
+    let thin_target_profile = ws.path().join("target/shardc/release");
+    let attr_rlibs = find_crate_artifacts(&thin_target_profile, "attr_lib", "rlib");
     assert!(!attr_rlibs.is_empty(), "expected attr_lib .rlib stub");
     let rlib_digests: Vec<String> = attr_rlibs.iter().map(|p| assert_is_stub(p).digest).collect();
     assert_no_intermediate_rlib_downloads(&client_proxy, &rlib_digests).await;
 
-    let app_bin = bwob_profile.join("app_bin");
+    let app_bin = thin_target_profile.join("app_bin");
     assert_is_elf64_executable_0755(&app_bin);
     assert_eq!(
         run_binary_stdout_with_ld_library_path(&app_bin, Some(ext_dir.as_os_str())).await,
@@ -2189,13 +2189,13 @@ async fn m7e2_e2e_client_virtual_sysroot_shard0_disconnect_falls_back_unsharded_
     write_file(
         &cfg_path,
         &format!(
-            "[client]\ncoordinator_url = \"{}\"\ncgu_sharding = true\nbwob = true\n",
+            "[client]\ncoordinator_url = \"{}\"\ncgu_sharding = true\nthin_target = true\n",
             client_proxy.proxy_url
         ),
     );
     let cfg_arg = cfg_path.to_str().unwrap();
 
-    // Build lib_dep first so it becomes a BwoB stub on disk before connecting the disconnecting mock Shard 0.
+    // Build lib_dep first so it becomes a thin ./target stub on disk before connecting the disconnecting mock Shard 0.
     let out_lib = env
         .shardc_command(
             ws.path(),
@@ -2206,8 +2206,8 @@ async fn m7e2_e2e_client_virtual_sysroot_shard0_disconnect_falls_back_unsharded_
         .unwrap();
     assert_output_ok(&out_lib, "m7e2 test 3 pre-build lib_dep");
 
-    let bwob_profile = ws.path().join("target/bwob/release");
-    let lib_rlibs = find_crate_artifacts(&bwob_profile, "lib_dep", "rlib");
+    let thin_target_profile = ws.path().join("target/shardc/release");
+    let lib_rlibs = find_crate_artifacts(&thin_target_profile, "lib_dep", "rlib");
     assert!(!lib_rlibs.is_empty(), "expected lib_dep .rlib stub");
     let rlib_digests: Vec<String> = lib_rlibs.iter().map(|p| assert_is_stub(p).digest).collect();
 
@@ -2303,13 +2303,13 @@ async fn m7e2_e2e_client_virtual_sysroot_shard0_disconnect_falls_back_unsharded_
         "expected healthy real worker to execute unsharded ClientVirtualSysroot fallback for app_bin, got {real_assigns:?}"
     );
 
-    // Verify 100% BwoB: lib_dep.rlib remained a stub and was never downloaded/inlined.
+    // Verify 100% thin ./target: lib_dep.rlib remained a stub and was never downloaded/inlined.
     for p in &lib_rlibs {
         assert_is_stub(p);
     }
     assert_no_intermediate_rlib_downloads(&client_proxy, &rlib_digests).await;
 
-    let app_bin = bwob_profile.join("app_bin");
+    let app_bin = thin_target_profile.join("app_bin");
     assert_is_elf64_executable_0755(&app_bin);
     assert_eq!(
         run_binary_stdout_with_ld_library_path(&app_bin, None).await,
@@ -2370,7 +2370,7 @@ async fn m7e2_e2e_thin_lto_bin_excluded_from_bitcode_sharding_links_unsharded() 
     write_file(
         &cfg_path,
         &format!(
-            "[client]\ncoordinator_url = \"{}\"\ncgu_sharding = true\nbwob = true\n",
+            "[client]\ncoordinator_url = \"{}\"\ncgu_sharding = true\nthin_target = true\n",
             client_proxy.proxy_url
         ),
     );
@@ -2422,7 +2422,7 @@ async fn m7e2_e2e_thin_lto_bin_excluded_from_bitcode_sharding_links_unsharded() 
     );
     assert!(compiled_cgu_ids.lock().await.is_empty());
 
-    let app_bin = ws.path().join("target/bwob/release/app_bin");
+    let app_bin = ws.path().join("target/shardc/release/app_bin");
     assert_is_elf64_executable_0755(&app_bin);
     assert_eq!(
         run_binary_stdout_with_ld_library_path(&app_bin, None).await,

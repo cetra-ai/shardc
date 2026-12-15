@@ -73,7 +73,7 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_WORKER_CGU_SHARDING",
     "SHARDC_COORDINATOR",
     "SHARDC_COORDINATOR_QUEUE_WAIT_MS",
-    "SHARDC_COORDINATOR_BWOB_QUEUE_WAIT_MS",
+    "SHARDC_COORDINATOR_THIN_TARGET_QUEUE_WAIT_MS",
     "SHARDC_COORDINATOR_CGU_SHARD_MIN_DURATION_MS",
     "SHARDC_COORDINATOR_CGU_MAX_SHARDS",
     "SHARDC_WORKER_MAX_JOBS",
@@ -82,9 +82,9 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_WORK_DIR",
     "SHARDC_DATA_DIR",
     "SHARDC_DAEMON_SOCKET",
-    "SHARDC_BWOB",
-    "SHARDC_BWOB_LOCAL_OVERFLOW",
-    "SHARDC_BWOB_MAX_LOCAL_HYDRATE_BYTES",
+    "SHARDC_THIN_TARGET",
+    "SHARDC_THIN_TARGET_LOCAL_OVERFLOW",
+    "SHARDC_THIN_TARGET_MAX_LOCAL_HYDRATE_BYTES",
     "RUSTDOC",
     "SHARDC_REAL_RUSTDOC",
     "RUSTC_WRAPPER",
@@ -1207,7 +1207,7 @@ fn find_nightly_with_rustc_dev_opt() -> Option<DiscoveredToolchain> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn e2e_m6c_remote_proc_macro_global_bwob_non_bwob_and_abi_safe_cache() {
+async fn e2e_m6c_remote_proc_macro_global_thin_target_non_thin_target_and_abi_safe_cache() {
     let host_glibc = detect_glibc_version().expect("Linux glibc host required");
 
     let mut coord = TestCoordinator::start().await;
@@ -1227,7 +1227,7 @@ async fn e2e_m6c_remote_proc_macro_global_bwob_non_bwob_and_abi_safe_cache() {
     );
     let cfg_arg = cfg_path.to_str().unwrap();
 
-    // 1. BwoB client (`env1`): builds `lib_user`, which compiles `my_macro` remotely into a stub
+    // 1. thin ./target client (`env1`): builds `lib_user`, which compiles `my_macro` remotely into a stub
     //    and then compiles `lib_user` remotely using `my_macro`'s stubbed `.so` with 0 `.so` downloads.
     let out1 = env1
         .shardc_command(
@@ -1237,11 +1237,11 @@ async fn e2e_m6c_remote_proc_macro_global_bwob_non_bwob_and_abi_safe_cache() {
         .output()
         .await
         .unwrap();
-    assert_output_ok(&out1, "BwoB cargo build --release -p lib_user");
+    assert_output_ok(&out1, "thin ./target cargo build --release -p lib_user");
 
-    let bwob_profile = ws.path().join("target/bwob/release");
-    let macro_sos = find_crate_artifacts(&bwob_profile, "my_macro", "so");
-    let lib_user_rlibs = find_crate_artifacts(&bwob_profile, "lib_user", "rlib");
+    let thin_target_profile = ws.path().join("target/shardc/release");
+    let macro_sos = find_crate_artifacts(&thin_target_profile, "my_macro", "so");
+    let lib_user_rlibs = find_crate_artifacts(&thin_target_profile, "lib_user", "rlib");
     assert!(!macro_sos.is_empty(), "expected my_macro .so stub");
     assert!(!lib_user_rlibs.is_empty(), "expected lib_user .rlib stub");
 
@@ -1264,11 +1264,11 @@ async fn e2e_m6c_remote_proc_macro_global_bwob_non_bwob_and_abi_safe_cache() {
     for digest in &stub_digests {
         assert!(
             !downloaded1.contains(digest),
-            "BwoB build of lib_user must not download stub digest {digest}"
+            "thin ./target build of lib_user must not download stub digest {digest}"
         );
         assert!(
             !inlined1.contains(digest),
-            "BwoB build of lib_user must not inline stub digest {digest}"
+            "thin ./target build of lib_user must not inline stub digest {digest}"
         );
     }
 
@@ -1296,7 +1296,7 @@ async fn e2e_m6c_remote_proc_macro_global_bwob_non_bwob_and_abi_safe_cache() {
         st1.action_cache_entries
     );
 
-    // 2. Non-BwoB client (`env2` with `--no-bwob`): builds `lib_user` against the same Coordinator
+    // 2. Non-thin-target client (`env2` with `--no-thin-target`): builds `lib_user` against the same Coordinator
     //    -> hits ABI-safe Action Cache for `my_macro` and `lib_user`, materializes real 0o755 `.so`,
     //    and records DagStore `.glibc.json`.
     let out2 = env2
@@ -1305,7 +1305,7 @@ async fn e2e_m6c_remote_proc_macro_global_bwob_non_bwob_and_abi_safe_cache() {
             &[
                 "--config",
                 cfg_arg,
-                "--no-bwob",
+                "--no-thin-target",
                 "cargo",
                 "build",
                 "--release",
@@ -1316,26 +1316,26 @@ async fn e2e_m6c_remote_proc_macro_global_bwob_non_bwob_and_abi_safe_cache() {
         .output()
         .await
         .unwrap();
-    assert_output_ok(&out2, "non-BwoB cargo build --release -p lib_user");
+    assert_output_ok(&out2, "non-thin-target cargo build --release -p lib_user");
 
     let st2 = coord.status().await;
     assert!(
         st2.action_cache_hits >= st1.action_cache_hits + 2,
-        "expected Action Cache hits on non-BwoB my_macro + lib_user (before={}, after={})",
+        "expected Action Cache hits on non-thin-target my_macro + lib_user (before={}, after={})",
         st1.action_cache_hits,
         st2.action_cache_hits
     );
     assert_eq!(
         st2.action_cache_misses, st1.action_cache_misses,
-        "expected 0 new AC misses on non-BwoB my_macro (before={}, after={})",
+        "expected 0 new AC misses on non-thin-target my_macro (before={}, after={})",
         st1.action_cache_misses, st2.action_cache_misses
     );
 
-    let non_bwob_profile = ws.path().join("target/release");
-    let non_bwob_sos = find_crate_artifacts(&non_bwob_profile, "my_macro", "so");
-    assert!(!non_bwob_sos.is_empty(), "expected materialized my_macro .so");
+    let non_thin_target_profile = ws.path().join("target/release");
+    let non_thin_target_sos = find_crate_artifacts(&non_thin_target_profile, "my_macro", "so");
+    assert!(!non_thin_target_sos.is_empty(), "expected materialized my_macro .so");
     let env2_dag = DagStore::new(env2.dag_dir());
-    for p in &non_bwob_sos {
+    for p in &non_thin_target_sos {
         assert_is_executable_0755(p);
         let bytes = fs::read(p).unwrap();
         let digest = blake3::hash(&bytes).to_hex().to_string();
@@ -1357,7 +1357,7 @@ async fn e2e_m6c_remote_proc_macro_global_bwob_non_bwob_and_abi_safe_cache() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn e2e_m6c_bwob_remote_bin_and_test_linking_zero_rlib_downloads_and_uncached() {
+async fn e2e_m6c_thin_target_remote_bin_and_test_linking_zero_rlib_downloads_and_uncached() {
     let mut coord = TestCoordinator::start().await;
     let worker = RealWorkerHandle::spawn(&coord.coord_url, Some("w-m6c-t2"), 2);
     coord.wait_for_worker_count(1).await;
@@ -1394,7 +1394,7 @@ async fn e2e_m6c_bwob_remote_bin_and_test_linking_zero_rlib_downloads_and_uncach
     write_file(
         &ws.path().join("app_bin/src/main.rs"),
         r#"fn main() {
-    println!("bwob-link:{}", lib_b::compute());
+    println!("thin-target-link:{}", lib_b::compute());
 }
 
 #[cfg(test)]
@@ -1414,13 +1414,13 @@ mod tests {
     );
     let cfg_arg = cfg_path.to_str().unwrap();
 
-    // 1. Build workspace (libs + bin) and test binary (--no-run) in BwoB mode.
+    // 1. Build workspace (libs + bin) and test binary (--no-run) in thin ./target mode.
     let out_build = env
         .shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--release"])
         .output()
         .await
         .unwrap();
-    assert_output_ok(&out_build, "BwoB cargo build --release");
+    assert_output_ok(&out_build, "thin ./target cargo build --release");
 
     let out_test = env
         .shardc_command(
@@ -1439,14 +1439,14 @@ mod tests {
         .output()
         .await
         .unwrap();
-    assert_output_ok(&out_test, "BwoB cargo test --release -p app_bin --no-run");
+    assert_output_ok(&out_test, "thin ./target cargo test --release -p app_bin --no-run");
 
-    let bwob_profile = ws.path().join("target/bwob/release");
-    let app_bin = bwob_profile.join("app_bin");
+    let thin_target_profile = ws.path().join("target/shardc/release");
+    let app_bin = thin_target_profile.join("app_bin");
     assert_is_executable_0755(&app_bin);
-    assert_eq!(run_binary_stdout(&app_bin).await, "bwob-link:42");
+    assert_eq!(run_binary_stdout(&app_bin).await, "thin-target-link:42");
 
-    let test_bins = find_test_binaries(&bwob_profile, "app_bin");
+    let test_bins = find_test_binaries(&thin_target_profile, "app_bin");
     assert_eq!(
         test_bins.len(),
         1,
@@ -1462,8 +1462,8 @@ mod tests {
     // lib_a and lib_b .rlib/.rmeta must STILL be 108-byte MRSTUB01 stubs with ZERO wire downloads!
     let mut intermediate_digests = Vec::new();
     for crate_name in ["lib_a", "lib_b"] {
-        let rlibs = find_crate_artifacts(&bwob_profile, crate_name, "rlib");
-        let rmetas = find_crate_artifacts(&bwob_profile, crate_name, "rmeta");
+        let rlibs = find_crate_artifacts(&thin_target_profile, crate_name, "rlib");
+        let rmetas = find_crate_artifacts(&thin_target_profile, crate_name, "rmeta");
         assert!(!rlibs.is_empty() && !rmetas.is_empty());
         for p in rlibs.iter().chain(rmetas.iter()) {
             intermediate_digests.push(assert_is_stub(p).digest);
@@ -1543,7 +1543,7 @@ mod tests {
         "rebuild app_bin must set no_cache=true"
     );
     for crate_name in ["lib_a", "lib_b"] {
-        let rlibs = find_crate_artifacts(&bwob_profile, crate_name, "rlib");
+        let rlibs = find_crate_artifacts(&thin_target_profile, crate_name, "rlib");
         assert!(!rlibs.is_empty());
         for p in &rlibs {
             assert_is_stub(p);
@@ -1676,12 +1676,12 @@ async fn e2e_m6c_heterogeneous_dual_glibc_newer_laptop_older_worker_and_reverse_
             .unwrap();
         assert_output_ok(&out, "Case A newer laptop + older worker build");
 
-        let bwob_profile = ws.path().join("target/bwob/release");
-        let app_bin = bwob_profile.join("app_bin");
+        let thin_target_profile = ws.path().join("target/shardc/release");
+        let app_bin = thin_target_profile.join("app_bin");
         assert_is_executable(&app_bin);
         assert_eq!(run_binary_stdout(&app_bin).await, "macro-ok:42");
 
-        let macro_sos = find_crate_artifacts(&bwob_profile, "my_macro", "so");
+        let macro_sos = find_crate_artifacts(&thin_target_profile, "my_macro", "so");
         assert!(!macro_sos.is_empty());
         for p in &macro_sos {
             let meta = assert_is_stub(p);
@@ -1759,13 +1759,13 @@ async fn e2e_m6c_heterogeneous_dual_glibc_newer_laptop_older_worker_and_reverse_
             .unwrap();
         assert_output_ok(&out, "Case B older laptop + newer worker fallback build");
 
-        let bwob_profile = ws.path().join("target/bwob/release");
-        let app_bin = bwob_profile.join("app_bin");
+        let thin_target_profile = ws.path().join("target/shardc/release");
+        let app_bin = thin_target_profile.join("app_bin");
         assert_is_executable(&app_bin);
         assert_eq!(run_binary_stdout(&app_bin).await, "macro-ok:42");
 
         // `lib_user` ran remotely as a stub and was transparently hydrated for local `app_bin` link.
-        let lib_user_rlibs = find_crate_artifacts(&bwob_profile, "lib_user", "rlib");
+        let lib_user_rlibs = find_crate_artifacts(&thin_target_profile, "lib_user", "rlib");
         assert!(!lib_user_rlibs.is_empty());
         for p in &lib_user_rlibs {
             assert_is_real_artifact(p);
@@ -1850,8 +1850,8 @@ async fn e2e_m6c_worker_dt_needed_link_fallback_non_retryable_and_hydrates_local
         .unwrap();
     assert_output_ok(&out_lib, "build lib_a into stub");
 
-    let bwob_profile = ws.path().join("target/bwob/release");
-    let lib_a_rlibs = find_crate_artifacts(&bwob_profile, "lib_a", "rlib");
+    let thin_target_profile = ws.path().join("target/shardc/release");
+    let lib_a_rlibs = find_crate_artifacts(&thin_target_profile, "lib_a", "rlib");
     assert!(!lib_a_rlibs.is_empty());
     let lib_a_digests: Vec<String> = lib_a_rlibs.iter().map(|p| assert_is_stub(p).digest).collect();
 
@@ -1897,7 +1897,7 @@ async fn e2e_m6c_worker_dt_needed_link_fallback_non_retryable_and_hydrates_local
         );
     }
 
-    let app_bin = bwob_profile.join("app_bin");
+    let app_bin = thin_target_profile.join("app_bin");
     assert_is_executable(&app_bin);
     assert_eq!(run_binary_stdout(&app_bin).await, "dt-needed-fallback-ok");
 
@@ -1938,14 +1938,14 @@ async fn e2e_m6c_legacy_pre_6c_cluster_capability_gate_falls_back_cleanly() {
         .unwrap();
     assert_output_ok(&out_lib, "legacy cluster cargo build --release -p lib_user");
 
-    let bwob_profile = ws.path().join("target/bwob/release");
-    let macro_sos = find_crate_artifacts(&bwob_profile, "my_macro", "so");
+    let thin_target_profile = ws.path().join("target/shardc/release");
+    let macro_sos = find_crate_artifacts(&thin_target_profile, "my_macro", "so");
     assert!(!macro_sos.is_empty());
     for p in &macro_sos {
         assert_is_real_artifact(p);
     }
 
-    let lib_user_rlibs = find_crate_artifacts(&bwob_profile, "lib_user", "rlib");
+    let lib_user_rlibs = find_crate_artifacts(&thin_target_profile, "lib_user", "rlib");
     assert!(!lib_user_rlibs.is_empty());
     let lib_user_digests: Vec<String> = lib_user_rlibs
         .iter()
@@ -1988,7 +1988,7 @@ async fn e2e_m6c_legacy_pre_6c_cluster_capability_gate_falls_back_cleanly() {
         "client must NEVER send link_mode=WORKER_NATIVE_LIBC against legacy cluster, got {execs:?}"
     );
 
-    let app_bin = bwob_profile.join("app_bin");
+    let app_bin = thin_target_profile.join("app_bin");
     assert_is_executable(&app_bin);
     assert_eq!(run_binary_stdout(&app_bin).await, "macro-ok:42");
 
@@ -1997,7 +1997,7 @@ async fn e2e_m6c_legacy_pre_6c_cluster_capability_gate_falls_back_cleanly() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn e2e_m6c_bwob_remote_bin_takes_precedence_over_m5b_and_falls_back_when_disqualified() {
+async fn e2e_m6c_thin_target_remote_bin_takes_precedence_over_m5b_and_falls_back_when_disqualified() {
     let nightly_opt = find_nightly_with_rustc_dev_opt();
 
     let mut coord = TestCoordinator::start_with(|cfg| {
@@ -2069,13 +2069,13 @@ async fn e2e_m6c_bwob_remote_bin_takes_precedence_over_m5b_and_falls_back_when_d
         cmd
     };
 
-    // 1. Build `app_clean`: BwoB remote binary linking takes precedence over M5b (`cgu_sharding=true`),
+    // 1. Build `app_clean`: thin ./target remote binary linking takes precedence over M5b (`cgu_sharding=true`),
     //    uses `WORKER_NATIVE_LIBC` with 0 `ExecuteShards`, and keeps `lib_a` as a MRSTUB01 stub!
     let out_clean = run_cargo("app_clean").output().await.unwrap();
-    assert_output_ok(&out_clean, "build app_clean with cgu_sharding=true in BwoB mode");
+    assert_output_ok(&out_clean, "build app_clean with cgu_sharding=true in thin ./target mode");
 
-    let bwob_profile = ws.path().join("target/bwob/release");
-    let lib_a_rlibs = find_crate_artifacts(&bwob_profile, "lib_a", "rlib");
+    let thin_target_profile = ws.path().join("target/shardc/release");
+    let lib_a_rlibs = find_crate_artifacts(&thin_target_profile, "lib_a", "rlib");
     assert!(!lib_a_rlibs.is_empty());
     let lib_a_digests: Vec<String> = lib_a_rlibs
         .iter()
@@ -2085,7 +2085,7 @@ async fn e2e_m6c_bwob_remote_bin_takes_precedence_over_m5b_and_falls_back_when_d
     assert_eq!(
         proxy.execute_shards_calls(),
         0,
-        "app_clean must take BwoB remote linking precedence over M5b ExecuteShards"
+        "app_clean must take thin ./target remote linking precedence over M5b ExecuteShards"
     );
     let execs_clean = proxy.recorded_executes().await;
     let clean_req = execs_clean
@@ -2103,7 +2103,7 @@ async fn e2e_m6c_bwob_remote_bin_takes_precedence_over_m5b_and_falls_back_when_d
         );
     }
 
-    let app_clean_bin = bwob_profile.join("app_clean");
+    let app_clean_bin = thin_target_profile.join("app_clean");
     assert_is_executable_0755(&app_clean_bin);
     assert_eq!(run_binary_stdout(&app_clean_bin).await, "clean:42:3");
 
@@ -2139,7 +2139,7 @@ async fn e2e_m6c_bwob_remote_bin_takes_precedence_over_m5b_and_falls_back_when_d
         );
     }
 
-    let app_ext_bin = bwob_profile.join("app_ext");
+    let app_ext_bin = thin_target_profile.join("app_ext");
     assert_is_executable(&app_ext_bin);
     assert_eq!(run_binary_stdout(&app_ext_bin).await, "ext:42");
 

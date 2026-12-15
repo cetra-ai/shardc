@@ -509,8 +509,8 @@ async fn m9e1_e2e_login_validates_writes_0600_token_patches_config_and_stops_sta
         "\
 # Global client comment
 [client]
-# Preserve bwob setting
-bwob = true
+# Preserve thin_target setting
+thin_target = true
 daemon_socket = \"{}\"
 ",
         daemon_sock.display()
@@ -608,10 +608,10 @@ daemon_socket = \"{}\"
 
     let updated_config = fs::read_to_string(&config_path).unwrap();
     assert!(updated_config.contains("# Global client comment"));
-    assert!(updated_config.contains("# Preserve bwob setting"));
-    assert!(updated_config.contains("bwob = true"));
+    assert!(updated_config.contains("# Preserve thin_target setting"));
+    assert!(updated_config.contains("thin_target = true"));
     let parsed_cfg: Config = toml::from_str(&updated_config).expect("parse updated config.toml");
-    assert_eq!(parsed_cfg.client.bwob, Some(true));
+    assert_eq!(parsed_cfg.client.thin_target, Some(true));
     assert_eq!(parsed_cfg.client.coordinator_url, coord.coord_url);
     assert_eq!(parsed_cfg.client.auth_token_file, Some(token_path));
     assert_eq!(parsed_cfg.client.tls_ca_cert, Some(ca_pem));

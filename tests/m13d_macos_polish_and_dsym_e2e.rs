@@ -1845,7 +1845,7 @@ async fn m13d_mac_offload_telemetry_report_and_get_build_e2e() {
             estimated_local_ms: 1_940,
             cache_hits: 2,
             total_crates: 5,
-            bwob_bytes_skipped: 8192,
+            thin_target_bytes_skipped: 8192,
             peak_cores: 8,
             spans: spans.clone(),
             offload_category_counts: expected_offload_counts.clone(),

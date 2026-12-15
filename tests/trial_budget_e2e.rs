@@ -1199,7 +1199,7 @@ async fn e2e_trial_compile_cap_gates_compile_cache_cas_and_allows_status_usage_t
             estimated_local_ms: 400,
             cache_hits: 0,
             total_crates: 1,
-            bwob_bytes_skipped: 0,
+            thin_target_bytes_skipped: 0,
             peak_cores: 1,
             spans: Vec::new(),
             offload_category_counts: Default::default(),

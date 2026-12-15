@@ -1045,7 +1045,7 @@ fn write_and_hash(path: &Path, bytes: &[u8]) -> String {
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-mod linux_bwob_regression {
+mod linux_thin_target_regression {
     use std::fs;
     use std::io::{Read, Write};
     use std::path::{Path, PathBuf};
@@ -1100,9 +1100,9 @@ mod linux_bwob_regression {
         "SHARDC_WORK_DIR",
         "SHARDC_DATA_DIR",
         "SHARDC_DAEMON_SOCKET",
-        "SHARDC_BWOB",
-        "SHARDC_BWOB_LOCAL_OVERFLOW",
-        "SHARDC_BWOB_MAX_LOCAL_HYDRATE_BYTES",
+        "SHARDC_THIN_TARGET",
+        "SHARDC_THIN_TARGET_LOCAL_OVERFLOW",
+        "SHARDC_THIN_TARGET_MAX_LOCAL_HYDRATE_BYTES",
         "RUSTDOC",
         "SHARDC_REAL_RUSTDOC",
         "RUSTC_WRAPPER",
@@ -1252,7 +1252,7 @@ mod linux_bwob_regression {
                 ..Config::default()
             };
             worker_cfg.worker.coordinator_url = coord_url.to_string();
-            worker_cfg.worker.worker_id = Some("w-m13b1-linux-bwob".to_string());
+            worker_cfg.worker.worker_id = Some("w-m13b1-linux-thin-target".to_string());
             worker_cfg.worker.max_concurrent_jobs = 2;
             worker_cfg.worker.allow_root = true;
             worker_cfg.worker.enable_cgu_sharding = false;
@@ -1283,7 +1283,7 @@ mod linux_bwob_regression {
         }
     }
 
-    pub async fn verify_linux_bwob_virtual_sysroot_build() {
+    pub async fn verify_linux_thin_target_virtual_sysroot_build() {
         let coord_dir = TempDir::new().unwrap();
         let coord_cfg = Config {
             data_dir: Some(coord_dir.path().to_path_buf()),
@@ -1353,7 +1353,7 @@ mod linux_bwob_regression {
         .unwrap();
         fs::write(
             ws.path().join("app_bin/src/main.rs"),
-            "fn main() { println!(\"m13b1-linux-bwob:{}\", core_lib::value()); }\n",
+            "fn main() { println!(\"m13b1-linux-thin-target:{}\", core_lib::value()); }\n",
         )
         .unwrap();
         let env = ClientTestEnv::new().await;
@@ -1384,13 +1384,13 @@ mod linux_bwob_regression {
             .unwrap();
         assert!(
             out.status.success(),
-            "Linux BwoB regression build failed:\nstdout:\n{}\nstderr:\n{}",
+            "Linux thin ./target regression build failed:\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
 
-        let bwob_release = ws.path().join("target/bwob/release");
-        let rlib_stubs: Vec<PathBuf> = WalkDir::new(&bwob_release)
+        let thin_target_release = ws.path().join("target/shardc/release");
+        let rlib_stubs: Vec<PathBuf> = WalkDir::new(&thin_target_release)
             .follow_links(false)
             .into_iter()
             .filter_map(Result::ok)
@@ -1402,18 +1402,18 @@ mod linux_bwob_regression {
             })
             .map(|e| e.into_path())
             .collect();
-        assert!(!rlib_stubs.is_empty(), "expected core_lib .rlib BwoB stub");
+        assert!(!rlib_stubs.is_empty(), "expected core_lib .rlib thin ./target stub");
         for stub in rlib_stubs {
             assert_eq!(fs::symlink_metadata(&stub).unwrap().len(), STUB_FILE_LEN as u64);
             assert!(read_stub_file(&stub).unwrap().is_some());
         }
 
-        let app_bin = bwob_release.join("app_bin");
+        let app_bin = thin_target_release.join("app_bin");
         let bin_out = Command::new(&app_bin).output().await.unwrap();
         assert!(bin_out.status.success());
         assert_eq!(
             String::from_utf8_lossy(&bin_out.stdout).trim(),
-            "m13b1-linux-bwob:42"
+            "m13b1-linux-thin-target:42"
         );
 
         let trace_contents =
@@ -1445,7 +1445,7 @@ mod linux_bwob_regression {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn m13b1_e2e_framework_dag_propagation_and_linux_bwob_regression_check() {
+async fn m13b1_e2e_framework_dag_propagation_and_linux_thin_target_regression_check() {
     // 1. Target-aware OS runtime library classification for Darwin vs Linux.
     assert!(is_standard_os_runtime_lib_for_target(
         "System",
@@ -1650,7 +1650,7 @@ async fn m13b1_e2e_framework_dag_propagation_and_linux_bwob_regression_check() {
         &res_with_glibc(None)
     ));
 
-    // 4. Genuine Linux ClientVirtualSysroot BwoB regression check.
+    // 4. Genuine Linux ClientVirtualSysroot thin ./target regression check.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    linux_bwob_regression::verify_linux_bwob_virtual_sysroot_build().await;
+    linux_thin_target_regression::verify_linux_thin_target_virtual_sysroot_build().await;
 }

@@ -66,7 +66,7 @@ impl ConfigEnvTestEnv {
         }
         fs::write(
             &cfg_path,
-            "[client]\ncoordinator_url = \"http://127.0.0.1:9\"\nbwob = true\ndaemon_idle_timeout_secs = 2\n",
+            "[client]\ncoordinator_url = \"http://127.0.0.1:9\"\nthin_target = true\ndaemon_idle_timeout_secs = 2\n",
         )
         .expect("write client config.toml");
 
@@ -230,7 +230,7 @@ fn path_with_prepended_dir(dir: &Path) -> std::ffi::OsString {
 }
 
 #[tokio::test]
-async fn cargo_test_does_not_leak_cargo_target_dir_or_rustdoc_env_and_uses_bwob_dir() {
+async fn cargo_test_does_not_leak_cargo_target_dir_or_rustdoc_env_and_uses_thin_target_dir() {
     let env = ConfigEnvTestEnv::new();
     fs::create_dir_all(env.ws_dir.join("src")).expect("create src dir");
     fs::write(
@@ -264,20 +264,20 @@ mod tests {
     let out = run_cmd(cmd).await;
     assert_exit_zero(&out, "shardc cargo test -- --nocapture");
 
-    let bwob_dir = env.ws_dir.join("target").join("bwob");
+    let thin_target_dir = env.ws_dir.join("target").join("shardc");
     assert!(
-        bwob_dir.is_dir(),
-        "expected BwoB target dir {} to exist",
-        bwob_dir.display()
+        thin_target_dir.is_dir(),
+        "expected thin ./target target dir {} to exist",
+        thin_target_dir.display()
     );
-    let has_artifact = WalkDir::new(&bwob_dir)
+    let has_artifact = WalkDir::new(&thin_target_dir)
         .into_iter()
         .filter_map(Result::ok)
         .any(|entry| entry.file_type().is_file());
     assert!(
         has_artifact,
         "expected build artifacts inside {}",
-        bwob_dir.display()
+        thin_target_dir.display()
     );
     assert!(
         !env.ws_dir.join("target").join("debug").exists(),
@@ -292,8 +292,8 @@ async fn cargo_external_subcommand_uses_env_fallback_and_legacy_rustdoc_env_is_p
     let env = ConfigEnvTestEnv::new();
     let fake_bin_dir = env.install_fake_cargo();
     let fake_path = path_with_prepended_dir(&fake_bin_dir);
-    let expected_bwob_dir = env.ws_dir.join("target").join("bwob");
-    let expected_bwob_str = expected_bwob_dir.to_string_lossy().into_owned();
+    let expected_thin_target_dir = env.ws_dir.join("target").join("shardc");
+    let expected_thin_target_str = expected_thin_target_dir.to_string_lossy().into_owned();
     let expected_wrapper = env.expected_rustdoc_wrapper();
     let expected_wrapper_str = expected_wrapper.to_string_lossy().into_owned();
 
@@ -309,7 +309,7 @@ async fn cargo_external_subcommand_uses_env_fallback_and_legacy_rustdoc_env_is_p
     );
     assert_eq!(
         kv1.get("CARGO_TARGET_DIR").map(String::as_str),
-        Some(expected_bwob_str.as_str())
+        Some(expected_thin_target_str.as_str())
     );
     assert!(
         kv1.get("RUSTDOC")

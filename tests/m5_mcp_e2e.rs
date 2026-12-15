@@ -454,7 +454,7 @@ async fn e2e_mcp_cargo_allowlist_fake_cargo_execution_truncation_and_timeout() {
     let env = McpTestEnv::new();
     env.install_fake_cargo();
     let cfg_path = env.write_config(
-        "[client]\ncoordinator_url = \"http://127.0.0.1:9\"\ndaemon_idle_timeout_secs = 2\nbwob = false\n",
+        "[client]\ncoordinator_url = \"http://127.0.0.1:9\"\ndaemon_idle_timeout_secs = 2\nthin_target = false\n",
     );
     let cfg_arg = cfg_path.to_string_lossy().into_owned();
 

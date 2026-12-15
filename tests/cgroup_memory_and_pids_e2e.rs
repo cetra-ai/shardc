@@ -62,7 +62,7 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_WORKER_CGU_SHARDING",
     "SHARDC_COORDINATOR",
     "SHARDC_COORDINATOR_QUEUE_WAIT_MS",
-    "SHARDC_COORDINATOR_BWOB_QUEUE_WAIT_MS",
+    "SHARDC_COORDINATOR_THIN_TARGET_QUEUE_WAIT_MS",
     "SHARDC_COORDINATOR_CGU_SHARD_MIN_DURATION_MS",
     "SHARDC_COORDINATOR_CGU_MAX_SHARDS",
     "SHARDC_COORDINATOR_ENABLE_BITCODE_SHARDING",
@@ -100,10 +100,10 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_WORK_DIR",
     "SHARDC_DATA_DIR",
     "SHARDC_DAEMON_SOCKET",
-    "SHARDC_BWOB",
-    "SHARDC_BWOB_LOCAL_OVERFLOW",
-    "SHARDC_BWOB_MAX_LOCAL_HYDRATE_BYTES",
-    "SHARDC_BWOB_MAX_EXTERNAL_STATIC_BYTES",
+    "SHARDC_THIN_TARGET",
+    "SHARDC_THIN_TARGET_LOCAL_OVERFLOW",
+    "SHARDC_THIN_TARGET_MAX_LOCAL_HYDRATE_BYTES",
+    "SHARDC_THIN_TARGET_MAX_EXTERNAL_STATIC_BYTES",
     "SHARDC_DIRECT_FETCH",
     "SHARDC_COORDINATOR_TLS_CERT",
     "SHARDC_COORDINATOR_TLS_KEY",
@@ -881,7 +881,7 @@ impl ClientTestEnv {
             cmd.env_remove(key);
         }
         cmd.env("SHARDC_COLOCATED_WORKER", "1")
-            .env("SHARDC_BWOB", "1")
+            .env("SHARDC_THIN_TARGET", "1")
             .env("SHARDC_HEDGE_DELAY_MS", "0")
             .env("SHARDC_DATA_DIR", &self.client_data_dir)
             .env("SHARDC_DAEMON_SOCKET", &self.daemon_socket)
@@ -1568,7 +1568,7 @@ async fn direct_parent_jobs_memory_shield_and_healthy_build_with_zero_leaks() {
     write_file(
         &cfg_path,
         &format!(
-            "[client]\ncoordinator_url = \"{}\"\ntls_ca_cert = \"{}\"\nauth_token_file = \"{}\"\nbwob = true\n",
+            "[client]\ncoordinator_url = \"{}\"\ntls_ca_cert = \"{}\"\nauth_token_file = \"{}\"\nthin_target = true\n",
             coord.coord_url,
             ca_pem.display(),
             tenant_token_file.display(),
@@ -1582,7 +1582,7 @@ async fn direct_parent_jobs_memory_shield_and_healthy_build_with_zero_leaks() {
         &[
             "--config",
             cfg_path.to_str().unwrap(),
-            "--bwob",
+            "--thin-target",
             "cargo",
             "build",
         ],

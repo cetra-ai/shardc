@@ -62,8 +62,8 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_WORKER_ID",
     "SHARDC_DATA_DIR",
     "SHARDC_DAEMON_SOCKET",
-    "SHARDC_BWOB",
-    "SHARDC_BWOB_LOCAL_OVERFLOW",
+    "SHARDC_THIN_TARGET",
+    "SHARDC_THIN_TARGET_LOCAL_OVERFLOW",
     "SHARDC_HYDRATE_CRATES",
     "SHARDC_REMOTE_CLIPPY",
     "SHARDC_TRACE_FILE",
@@ -469,7 +469,7 @@ fn write_stub_for_bytes(path: &Path, real_bytes: &[u8]) -> StubMetadata {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rcgu_o_bwob_stubbing_skip_fallback_eviction_and_hydrate_e2e() {
+async fn rcgu_o_thin_target_stubbing_skip_fallback_eviction_and_hydrate_e2e() {
     let coord = TestCoordinator::start().await;
     let tmp = TempDir::new().unwrap();
     let socket_path = tmp.path().join("daemon.sock");
@@ -608,14 +608,14 @@ async fn rcgu_o_bwob_stubbing_skip_fallback_eviction_and_hydrate_e2e() {
             );
             let expected_avoided =
                 rlib_bytes.len() as u64 + rmeta_bytes.len() as u64 + rcgu_bytes.len() as u64;
-            assert_eq!(stats.bwob_bytes_avoided, expected_avoided);
+            assert_eq!(stats.thin_target_bytes_avoided, expected_avoided);
         }
         other => panic!("expected RemoteDaemonOutcome::Completed, got {other:?}"),
     }
 
-    // 5. Write .rlib, .rmeta, and .rcgu.o stubs into target/bwob/debug/deps/.
-    let bwob_dir = tmp.path().join("target/bwob");
-    let deps_dir = bwob_dir.join("debug/deps");
+    // 5. Write .rlib, .rmeta, and .rcgu.o stubs into target/shardc/debug/deps/.
+    let thin_target_dir = tmp.path().join("target/shardc");
+    let deps_dir = thin_target_dir.join("debug/deps");
     fs::create_dir_all(&deps_dir).unwrap();
     let rlib_path = deps_dir.join("libfoo-abc.rlib");
     let rmeta_path = deps_dir.join("libfoo-abc.rmeta");
@@ -643,7 +643,7 @@ async fn rcgu_o_bwob_stubbing_skip_fallback_eviction_and_hydrate_e2e() {
     );
 
     // 7. Explicit run_hydrate materializes all 3 stubs including foo-abc.cgu0.rcgu.o.
-    let hydrate_code = run_hydrate(&daemon_cfg, Some(&bwob_dir), false, false, tmp.path())
+    let hydrate_code = run_hydrate(&daemon_cfg, Some(&thin_target_dir), false, false, tmp.path())
         .await
         .unwrap();
     assert_eq!(hydrate_code, 0);
@@ -689,7 +689,7 @@ async fn clippy_build_script_and_clippy_fix_and_build_probe_e2e() {
     let ws = TempDir::new().unwrap();
 
     // Two non-workspace path crates under external/ so Cargo compiles both via plain rustc
-    // into remote BwoB .rlib stubs even under `cargo clippy`.
+    // into remote thin ./target .rlib stubs even under `cargo clippy`.
     write_file(
         &ws.path().join("external/leaf_bdep/Cargo.toml"),
         "[package]\nname = \"leaf_bdep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
@@ -775,14 +775,14 @@ fn main() {
 
     let has_clippy = env.has_clippy_driver().await;
 
-    // 3. MAJOR-1: fresh target/bwob `shardc cargo clippy --bin app` BEFORE any `cargo build`.
+    // 3. MAJOR-1: fresh target/shardc `shardc cargo clippy --bin app` BEFORE any `cargo build`.
     if has_clippy {
         let clippy_out = env
             .shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "clippy", "--bin", "app"])
             .output()
             .await
             .unwrap();
-        assert_output_ok(&clippy_out, "fresh target/bwob shardc cargo clippy --bin app");
+        assert_output_ok(&clippy_out, "fresh target/shardc shardc cargo clippy --bin app");
     }
 
     // 4. M2-A: `shardc cargo build --workspace` with PROBE_TEST_NONCE=1 + SHARDC_TRACE_FILE.
@@ -799,14 +799,14 @@ fn main() {
         .unwrap();
     assert_output_ok(&build_out, "shardc cargo build --workspace");
 
-    let bwob_dir = ws.path().join("target/bwob");
-    let bwob_debug_dir = bwob_dir.join("debug");
-    let unused_rlibs = find_crate_artifacts(&bwob_debug_dir, "unused_lib", "rlib");
+    let thin_target_dir = ws.path().join("target/shardc");
+    let thin_target_debug_dir = thin_target_dir.join("debug");
+    let unused_rlibs = find_crate_artifacts(&thin_target_debug_dir, "unused_lib", "rlib");
     assert_eq!(
         unused_rlibs.len(),
         1,
         "expected exactly one unused_lib .rlib under {}, found {unused_rlibs:?}",
-        bwob_debug_dir.display()
+        thin_target_debug_dir.display()
     );
     let unused_rlib = &unused_rlibs[0];
     assert_is_stub(unused_rlib);
@@ -860,8 +860,8 @@ fn main() {
         "expected no non-probe failing trace records: {recs:?}"
     );
 
-    // 5. MAJOR-2A: `cargo clippy --fix` / `cargo fix` isolates from target/bwob, then
-    //    `--target-dir <bwob_dir> --workspace` silently pre-hydrates existing stubs.
+    // 5. MAJOR-2A: `cargo clippy --fix` / `cargo fix` isolates from target/shardc, then
+    //    `--target-dir <thin_target_dir> --workspace` silently pre-hydrates existing stubs.
     if has_clippy {
         let clippy_fix_out = env
             .shardc_command(
@@ -913,7 +913,7 @@ fn main() {
     );
     assert_is_stub(unused_rlib);
 
-    let bwob_arg = bwob_dir.to_str().unwrap();
+    let thin_target_arg = thin_target_dir.to_str().unwrap();
     let explicit_fix_args: Vec<&str> = if has_clippy {
         vec![
             "--config",
@@ -922,7 +922,7 @@ fn main() {
             "clippy",
             "--fix",
             "--target-dir",
-            bwob_arg,
+            thin_target_arg,
             "--allow-no-vcs",
             "--allow-dirty",
             "--allow-staged",
@@ -935,7 +935,7 @@ fn main() {
             "cargo",
             "fix",
             "--target-dir",
-            bwob_arg,
+            thin_target_arg,
             "--allow-no-vcs",
             "--allow-dirty",
             "--allow-staged",
@@ -949,7 +949,7 @@ fn main() {
         .unwrap();
     assert_output_ok(
         &explicit_fix_out,
-        "explicit --target-dir bwob fix --workspace",
+        "explicit --target-dir shardc fix --workspace",
     );
     assert_is_real_artifact(unused_rlib);
 

@@ -1294,7 +1294,7 @@ async fn b1_e2e_heartbeat_ack_other_tenants_queued_scoped_by_pool_and_warm_set()
             cfg.coordinator.enable_bitcode_sharding = false;
             cfg.coordinator.require_microvm_workers = true;
             cfg.coordinator.queue_wait_ms = 10_000;
-            cfg.coordinator.bwob_queue_wait_ms = 10_000;
+            cfg.coordinator.thin_target_queue_wait_ms = 10_000;
         },
     )
     .await;
@@ -1663,7 +1663,7 @@ async fn b1_e2e_live_worker_debounced_warm_tenants_heartbeat_and_pressure_ack() 
             cfg.coordinator.require_sandboxed_workers = Some(false);
             cfg.coordinator.enable_bitcode_sharding = false;
             cfg.coordinator.queue_wait_ms = 15_000;
-            cfg.coordinator.bwob_queue_wait_ms = 15_000;
+            cfg.coordinator.thin_target_queue_wait_ms = 15_000;
         },
     )
     .await;

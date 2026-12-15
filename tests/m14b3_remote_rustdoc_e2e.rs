@@ -62,7 +62,7 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_WORKER_CGU_SHARDING",
     "SHARDC_COORDINATOR",
     "SHARDC_COORDINATOR_QUEUE_WAIT_MS",
-    "SHARDC_COORDINATOR_BWOB_QUEUE_WAIT_MS",
+    "SHARDC_COORDINATOR_THIN_TARGET_QUEUE_WAIT_MS",
     "SHARDC_COORDINATOR_CGU_SHARD_MIN_DURATION_MS",
     "SHARDC_COORDINATOR_CGU_MAX_SHARDS",
     "SHARDC_COORDINATOR_MAX_CACHED_BINARY_BYTES",
@@ -90,10 +90,10 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_WORK_DIR",
     "SHARDC_DATA_DIR",
     "SHARDC_DAEMON_SOCKET",
-    "SHARDC_BWOB",
-    "SHARDC_BWOB_LOCAL_OVERFLOW",
-    "SHARDC_BWOB_MAX_LOCAL_HYDRATE_BYTES",
-    "SHARDC_BWOB_MAX_EXTERNAL_STATIC_BYTES",
+    "SHARDC_THIN_TARGET",
+    "SHARDC_THIN_TARGET_LOCAL_OVERFLOW",
+    "SHARDC_THIN_TARGET_MAX_LOCAL_HYDRATE_BYTES",
+    "SHARDC_THIN_TARGET_MAX_EXTERNAL_STATIC_BYTES",
     "SHARDC_DIRECT_FETCH",
     "SHARDC_COORDINATOR_TLS_CERT",
     "SHARDC_COORDINATOR_TLS_KEY",
@@ -566,18 +566,18 @@ impl ClientTestEnv {
         coord_url: &str,
         ca_pem: &Path,
         token_file: &Path,
-        bwob: bool,
+        thin_target: bool,
     ) {
         write_file(
             path,
             &format!(
-                "data_dir = \"{}\"\n\n[client]\ncoordinator_url = \"{}\"\ntls_ca_cert = \"{}\"\nauth_token_file = \"{}\"\ndaemon_socket = \"{}\"\ncolocated_worker = true\nbwob = {}\ncache_linked_binaries = true\nremote_rustdoc_tests = true\nremote_rustdoc_merge_bootstrap = false\nupload_build_telemetry = false\n",
+                "data_dir = \"{}\"\n\n[client]\ncoordinator_url = \"{}\"\ntls_ca_cert = \"{}\"\nauth_token_file = \"{}\"\ndaemon_socket = \"{}\"\ncolocated_worker = true\nthin_target = {}\ncache_linked_binaries = true\nremote_rustdoc_tests = true\nremote_rustdoc_merge_bootstrap = false\nupload_build_telemetry = false\n",
                 self.client_data_dir.display(),
                 coord_url,
                 ca_pem.display(),
                 token_file.display(),
                 self.daemon_socket.display(),
-                bwob,
+                thin_target,
             ),
         );
     }
@@ -723,7 +723,7 @@ fn assert_all_rlibs_are_stubs(profile_dir: &Path) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn m14b3_e2e_edition2024_bwob_zero_hydration_and_cache_reexec() {
+async fn m14b3_e2e_edition2024_thin_target_zero_hydration_and_cache_reexec() {
     let env = ClientTestEnv::new().await;
     let tc_commit = env.toolchain.info.commit_hash.clone();
 
@@ -867,7 +867,7 @@ pub fn exact_filter_target() {}
 "#,
     );
 
-    // 1. Build libraries first under BwoB and verify dep_math + app_lib .rlibs are MRSTUB01 stubs.
+    // 1. Build libraries first under thin ./target and verify dep_math + app_lib .rlibs are MRSTUB01 stubs.
     let lib_out = env
         .shardc_cargo_command(ws.path(), &cfg_path, &["build", "--lib"])
         .output()
@@ -875,13 +875,13 @@ pub fn exact_filter_target() {}
         .unwrap();
     assert_output_ok(&lib_out, "shardc cargo build --lib");
 
-    let bwob_debug_profile = ws.path().join("target/bwob/debug");
-    let dep_math_rlibs = find_crate_artifacts(&bwob_debug_profile, "dep_math", "rlib");
-    let app_lib_rlibs = find_crate_artifacts(&bwob_debug_profile, "app_lib", "rlib");
+    let thin_target_debug_profile = ws.path().join("target/shardc/debug");
+    let dep_math_rlibs = find_crate_artifacts(&thin_target_debug_profile, "dep_math", "rlib");
+    let app_lib_rlibs = find_crate_artifacts(&thin_target_debug_profile, "app_lib", "rlib");
     assert!(
         !dep_math_rlibs.is_empty() && !app_lib_rlibs.is_empty(),
         "expected MRSTUB01 .rlibs for dep_math and app_lib under {}",
-        bwob_debug_profile.display()
+        thin_target_debug_profile.display()
     );
     for p in dep_math_rlibs.iter().chain(app_lib_rlibs.iter()) {
         assert_is_stub(p);
@@ -892,7 +892,7 @@ pub fn exact_filter_target() {}
     let filtered_state_file = tmp.path().join("filtered_state.log");
 
     // 2. Cold remote `shardc cargo test --doc`: compiles & links remotely, executes locally,
-    //    and leaves every .rlib under target/bwob/debug unhydrated.
+    //    and leaves every .rlib under target/shardc/debug unhydrated.
     let jobs_before_cold = coord.total_jobs_executed();
     let cold_out = env
         .shardc_cargo_command(ws.path(), &cfg_path, &["test", "--doc"])
@@ -932,7 +932,7 @@ pub fn exact_filter_target() {}
         "expected Coordinator total_jobs_executed to increase on cold doctest run (before={jobs_before_cold}, after={})",
         coord.total_jobs_executed()
     );
-    assert_all_rlibs_are_stubs(&bwob_debug_profile);
+    assert_all_rlibs_are_stubs(&thin_target_debug_profile);
 
     // 3. Second identical `shardc cargo test --doc`: Action Cache hit + fresh local re-execution.
     let hits_before_warm = coord.state.cache_hits();
@@ -963,7 +963,7 @@ pub fn exact_filter_target() {}
         "expected 2 execution lines in DOCTEST_STATE_FILE after cached re-exec, got:\n{state_after_warm}"
     );
     assert!(!no_run_sentinel.exists());
-    assert_all_rlibs_are_stubs(&bwob_debug_profile);
+    assert_all_rlibs_are_stubs(&thin_target_debug_profile);
 
     // 4. Filtered `shardc cargo test --doc -- exact_filter_target`: runs only the matching doctest.
     let filtered_out = env
@@ -997,7 +997,7 @@ pub fn exact_filter_target() {}
         state_after_filtered.lines().count()
     );
     assert!(!no_run_sentinel.exists());
-    assert_all_rlibs_are_stubs(&bwob_debug_profile);
+    assert_all_rlibs_are_stubs(&thin_target_debug_profile);
 
     env.shutdown_daemon().await;
     worker.shutdown().await;
@@ -1059,7 +1059,7 @@ async fn m14b3_e2e_edition2021_standalone_merge_bootstrap_and_fallbacks() {
     )
     .await;
 
-    // BwoB disabled (`bwob = false`) to prove non-BwoB `shardc-rustdoc` wrapper activation.
+    // thin ./target disabled (`thin_target = false`) to prove non-thin-target `shardc-rustdoc` wrapper activation.
     let cfg_path = tmp.path().join("shardc-client.toml");
     env.write_client_config(
         &cfg_path,
@@ -1113,13 +1113,13 @@ pub fn no_run_doc() {}
 
     let no_run_sentinel = tmp.path().join("ed2021_no_run_sentinel");
 
-    // 1. Non-BwoB remote Edition 2021 doctests pass under default remote_rustdoc_merge_bootstrap=false.
+    // 1. Non-thin-target remote Edition 2021 doctests pass under default remote_rustdoc_merge_bootstrap=false.
     let build_1 = env
         .shardc_cargo_command(&crate_dir, &cfg_path, &["build", "--lib"])
         .output()
         .await
         .unwrap();
-    assert_output_ok(&build_1, "non-BwoB build --lib step 1");
+    assert_output_ok(&build_1, "non-thin-target build --lib step 1");
 
     let jobs_before_1 = coord.total_jobs_executed();
     let test_1 = env
@@ -1128,11 +1128,11 @@ pub fn no_run_doc() {}
         .output()
         .await
         .unwrap();
-    assert_output_ok(&test_1, "non-BwoB Edition 2021 shardc cargo test --doc");
+    assert_output_ok(&test_1, "non-thin-target Edition 2021 shardc cargo test --doc");
     assert_eq!(
         coord.total_jobs_executed(),
         jobs_before_1 + 1,
-        "expected remote rustdoc --test execution with bwob=false"
+        "expected remote rustdoc --test execution with thin_target=false"
     );
     assert!(
         !no_run_sentinel.exists(),

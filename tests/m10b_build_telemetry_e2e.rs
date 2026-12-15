@@ -77,7 +77,7 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_COLOCATED_WORKER",
     "SHARDC_DATA_DIR",
     "SHARDC_DAEMON_SOCKET",
-    "SHARDC_BWOB",
+    "SHARDC_THIN_TARGET",
     "SHARDC_COORDINATOR",
     "SHARDC_TLS_CA_CERT",
     "SHARDC_CLIENT_TLS_CA_CERT",
@@ -719,7 +719,7 @@ fn write_client_config(
     allow_insecure_http_token: bool,
 ) {
     let mut contents = format!(
-        "[client]\ncoordinator_url = \"{coord_url}\"\ntls_ca_cert = \"{}\"\nauth_token_file = \"{}\"\nbwob = true\n",
+        "[client]\ncoordinator_url = \"{coord_url}\"\ntls_ca_cert = \"{}\"\nauth_token_file = \"{}\"\nthin_target = true\n",
         ca_pem.display(),
         token_file.display(),
     );
@@ -742,7 +742,7 @@ fn sample_report(repo: &str, status: BuildStatusProto) -> ReportBuildRequest {
         estimated_local_ms: 1_250,
         cache_hits: 1,
         total_crates: 2,
-        bwob_bytes_skipped: 4096,
+        thin_target_bytes_skipped: 4096,
         peak_cores: 4,
         spans: vec![
             CrateSpanProto {

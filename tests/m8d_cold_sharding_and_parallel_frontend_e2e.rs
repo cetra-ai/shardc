@@ -69,7 +69,7 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_WORK_DIR",
     "SHARDC_DATA_DIR",
     "SHARDC_DAEMON_SOCKET",
-    "SHARDC_BWOB",
+    "SHARDC_THIN_TARGET",
     "SHARDC_TRACE_FILE",
     "RUSTDOC",
     "SHARDC_REAL_RUSTDOC",
@@ -218,7 +218,7 @@ impl ClientTestEnv {
         for key in SANITIZED_ENV_VARS {
             cmd.env_remove(key);
         }
-        cmd.env("SHARDC_BWOB", "0")
+        cmd.env("SHARDC_THIN_TARGET", "0")
             .env("SHARDC_DATA_DIR", &self.client_data_dir)
             .env("SHARDC_DAEMON_SOCKET", &self.daemon_socket)
             .env("XDG_CONFIG_HOME", &self.xdg_config_home)
@@ -874,7 +874,7 @@ async fn m8d_cold_start_workspace_crate_triggers_bitcode_sharding_on_run1_and_sm
 
     let mut daemon_env = vec![
         ("SHARDC_COORDINATOR", coord.coord_url.as_str()),
-        ("SHARDC_BWOB", "0"),
+        ("SHARDC_THIN_TARGET", "0"),
         ("SHARDC_COLOCATED_WORKER", "0"),
         ("SHARDC_HEDGE_DELAY_MS", "0"),
         ("SHARDC_CGU_SHARDING", "1"),
@@ -887,7 +887,7 @@ async fn m8d_cold_start_workspace_crate_triggers_bitcode_sharding_on_run1_and_sm
     let mut build_cmd = env.shardc_command(ws.path(), &["cargo", "build", "--release"]);
     build_cmd
         .env("SHARDC_COORDINATOR", &coord.coord_url)
-        .env("SHARDC_BWOB", "0")
+        .env("SHARDC_THIN_TARGET", "0")
         .env("SHARDC_COLOCATED_WORKER", "0")
         .env("SHARDC_HEDGE_DELAY_MS", "0")
         .env("SHARDC_CGU_SHARDING", "1")

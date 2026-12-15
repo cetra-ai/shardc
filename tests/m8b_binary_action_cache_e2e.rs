@@ -82,7 +82,7 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_WORKER_CGU_SHARDING",
     "SHARDC_COORDINATOR",
     "SHARDC_COORDINATOR_QUEUE_WAIT_MS",
-    "SHARDC_COORDINATOR_BWOB_QUEUE_WAIT_MS",
+    "SHARDC_COORDINATOR_THIN_TARGET_QUEUE_WAIT_MS",
     "SHARDC_COORDINATOR_CGU_SHARD_MIN_DURATION_MS",
     "SHARDC_COORDINATOR_CGU_MAX_SHARDS",
     "SHARDC_COORDINATOR_MAX_CACHED_BINARY_BYTES",
@@ -93,10 +93,10 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_WORK_DIR",
     "SHARDC_DATA_DIR",
     "SHARDC_DAEMON_SOCKET",
-    "SHARDC_BWOB",
-    "SHARDC_BWOB_LOCAL_OVERFLOW",
-    "SHARDC_BWOB_MAX_LOCAL_HYDRATE_BYTES",
-    "SHARDC_BWOB_MAX_EXTERNAL_STATIC_BYTES",
+    "SHARDC_THIN_TARGET",
+    "SHARDC_THIN_TARGET_LOCAL_OVERFLOW",
+    "SHARDC_THIN_TARGET_MAX_LOCAL_HYDRATE_BYTES",
+    "SHARDC_THIN_TARGET_MAX_EXTERNAL_STATIC_BYTES",
     "SHARDC_DIRECT_FETCH",
     "LD_LIBRARY_PATH",
     "RUSTDOC",
@@ -261,7 +261,7 @@ impl ClientTestEnv {
             cmd.env_remove(key);
         }
         cmd.env("SHARDC_COLOCATED_WORKER", "1")
-            .env("SHARDC_BWOB", "1")
+            .env("SHARDC_THIN_TARGET", "1")
             .env("SHARDC_DATA_DIR", &self.client_data_dir)
             .env("SHARDC_DAEMON_SOCKET", &self.daemon_socket)
             .env("XDG_CONFIG_HOME", &self.xdg_config_home)
@@ -1906,7 +1906,7 @@ async fn m8b_e2e_client_virtual_sysroot_bin_and_test_warm_ac_hit_with_zero_worke
     );
     let cfg_arg = cfg_path.to_str().unwrap();
 
-    // 1. Cold BwoB `cargo build --release` + `cargo test --release --no-run` populates AC.
+    // 1. Cold thin ./target `cargo build --release` + `cargo test --release --no-run` populates AC.
     let out_build1 = env1
         .shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--release"])
         .output()
@@ -1939,7 +1939,7 @@ async fn m8b_e2e_client_virtual_sysroot_bin_and_test_warm_ac_hit_with_zero_worke
     assert_eq!(it_req.link_mode, LinkMode::ClientVirtualSysroot as i32);
     assert!(!it_req.no_cache);
 
-    let cold_profile = ws.path().join("target/bwob/release");
+    let cold_profile = ws.path().join("target/shardc/release");
     let app_bin1 = cold_profile.join("app_bin");
     assert_is_elf64_executable_0755(&app_bin1);
     assert_eq!(run_binary_stdout(&app_bin1).await, "m8b-bin-ok:42");
@@ -1950,18 +1950,18 @@ async fn m8b_e2e_client_virtual_sysroot_bin_and_test_warm_ac_hit_with_zero_worke
     let test_out1 = run_binary_stdout(&test_bins1[0]).await;
     assert!(test_out1.contains("1 passed"), "got:\n{test_out1}");
 
-    // 2. Warm build in fresh target2/bwob with fresh daemon env2:
+    // 2. Warm build in fresh target2/shardc with fresh daemon env2:
     //    0 new worker AssignJobs for lib_dep, app_bin, and it_test!
     let st_before_warm = coord.status().await;
     worker_proxy.clear_observations().await;
     client_proxy.clear_observations().await;
 
-    let target2_bwob = ws.path().join("target2/bwob");
+    let target2_thin_target = ws.path().join("target2/shardc");
     let mut cmd_build2 = env2.shardc_command(
         ws.path(),
         &["--config", cfg_arg, "cargo", "build", "--release"],
     );
-    cmd_build2.env("CARGO_TARGET_DIR", &target2_bwob);
+    cmd_build2.env("CARGO_TARGET_DIR", &target2_thin_target);
     let out_build2 = cmd_build2.output().await.unwrap();
     assert_output_ok(&out_build2, "m8b t1 warm cargo build --release");
 
@@ -1969,7 +1969,7 @@ async fn m8b_e2e_client_virtual_sysroot_bin_and_test_warm_ac_hit_with_zero_worke
         ws.path(),
         &["--config", cfg_arg, "cargo", "test", "--release", "--no-run"],
     );
-    cmd_test2.env("CARGO_TARGET_DIR", &target2_bwob);
+    cmd_test2.env("CARGO_TARGET_DIR", &target2_thin_target);
     let out_test2 = cmd_test2.output().await.unwrap();
     assert_output_ok(&out_test2, "m8b t1 warm cargo test --release --no-run");
 
@@ -2004,7 +2004,7 @@ async fn m8b_e2e_client_virtual_sysroot_bin_and_test_warm_ac_hit_with_zero_worke
         "expected lib_dep ExecuteRequest on warm build (satisfied via Coordinator AC), got {execs2:?}"
     );
 
-    let warm_profile = target2_bwob.join("release");
+    let warm_profile = target2_thin_target.join("release");
     let lib_rlibs2 = find_crate_artifacts(&warm_profile, "lib_dep", "rlib");
     assert!(!lib_rlibs2.is_empty(), "expected lib_dep .rlib stub in warm target");
     let rlib_digests2: Vec<String> = lib_rlibs2.iter().map(|p| assert_is_stub(p).digest).collect();
@@ -2086,7 +2086,7 @@ async fn m8b_e2e_bitcode_sharded_client_virtual_sysroot_bin_warm_ac_hit() {
     write_file(
         &cfg_path,
         &format!(
-            "[client]\ncoordinator_url = \"{}\"\ncgu_sharding = true\nbwob = true\n",
+            "[client]\ncoordinator_url = \"{}\"\ncgu_sharding = true\nthin_target = true\n",
             client_proxy.proxy_url
         ),
     );
@@ -2139,18 +2139,18 @@ async fn m8b_e2e_bitcode_sharded_client_virtual_sysroot_bin_warm_ac_hit() {
         "expected AC hit via bitcode_action_key for sharded app_bin"
     );
 
-    // 2. Fresh target2/bwob warm build hits AC via bitcode_action_key with 0 new worker execs.
+    // 2. Fresh target2/shardc warm build hits AC via bitcode_action_key with 0 new worker execs.
     let st_before_warm = coord.status().await;
     let opp_tasks_before = opp_tasks.load(Ordering::SeqCst);
     worker_proxy.clear_observations().await;
     client_proxy.clear_observations().await;
 
-    let target2_bwob = ws.path().join("target2/bwob");
+    let target2_thin_target = ws.path().join("target2/shardc");
     let mut cmd2 = env2.shardc_command(
         ws.path(),
         &["--config", cfg_arg, "cargo", "build", "--release"],
     );
-    cmd2.env("CARGO_TARGET_DIR", &target2_bwob)
+    cmd2.env("CARGO_TARGET_DIR", &target2_thin_target)
         .env("SHARDC_CGU_SHARDING", "1")
         .env("SHARDC_HEDGE_DELAY_MS", "0");
     let out2 = cmd2.output().await.unwrap();
@@ -2180,7 +2180,7 @@ async fn m8b_e2e_bitcode_sharded_client_virtual_sysroot_bin_warm_ac_hit() {
         st_before_warm.action_cache_misses, st_after_warm.action_cache_misses
     );
 
-    let warm_profile = target2_bwob.join("release");
+    let warm_profile = target2_thin_target.join("release");
     let lib_rlibs2 = find_crate_artifacts(&warm_profile, "lib_dep", "rlib");
     assert!(!lib_rlibs2.is_empty());
     let rlib_digests2: Vec<String> = lib_rlibs2.iter().map(|p| assert_is_stub(p).digest).collect();
@@ -2227,7 +2227,7 @@ async fn m8b_e2e_max_cached_binary_bytes_enforces_cap_and_retains_live_upload() 
             .unwrap();
         assert_output_ok(&out1, "m8b t3a cold build with tiny max_cached_binary_bytes=1024");
 
-        let app_bin1 = ws.path().join("target/bwob/release/app_bin");
+        let app_bin1 = ws.path().join("target/shardc/release/app_bin");
         assert_is_elf64_executable_0755(&app_bin1);
         let app_meta = fs::metadata(&app_bin1).unwrap();
         assert!(
@@ -2266,15 +2266,15 @@ async fn m8b_e2e_max_cached_binary_bytes_enforces_cap_and_retains_live_upload() 
             "oversized app_bin (> max_cached_binary_bytes=1024) must NOT populate AC"
         );
 
-        // Second build in fresh target2/bwob re-executes app_bin while hitting AC for lib_dep.
+        // Second build in fresh target2/shardc re-executes app_bin while hitting AC for lib_dep.
         worker_proxy.clear_observations().await;
         client_proxy.clear_observations().await;
-        let target2_bwob = ws.path().join("target2/bwob");
+        let target2_thin_target = ws.path().join("target2/shardc");
         let mut cmd2 = env2.shardc_command(
             ws.path(),
             &["--config", cfg_arg, "cargo", "build", "--release"],
         );
-        cmd2.env("CARGO_TARGET_DIR", &target2_bwob);
+        cmd2.env("CARGO_TARGET_DIR", &target2_thin_target);
         let out2 = cmd2.output().await.unwrap();
         assert_output_ok(&out2, "m8b t3a second build in fresh target2");
 
@@ -2319,7 +2319,7 @@ async fn m8b_e2e_max_cached_binary_bytes_enforces_cap_and_retains_live_upload() 
             &format!("[client]\ncoordinator_url = \"{}\"\n", client_proxy1.proxy_url),
         );
 
-        let target_pop = ws.path().join("target_lookup_pop/bwob");
+        let target_pop = ws.path().join("target_lookup_pop/shardc");
         let mut cmd = env3.shardc_command(
             ws.path(),
             &[
@@ -2366,7 +2366,7 @@ async fn m8b_e2e_max_cached_binary_bytes_enforces_cap_and_retains_live_upload() 
             &format!("[client]\ncoordinator_url = \"{}\"\n", client_proxy2.proxy_url),
         );
 
-        let target_warm = ws.path().join("target_lookup_warm/bwob");
+        let target_warm = ws.path().join("target_lookup_warm/shardc");
         let mut cmd = env4.shardc_command(
             ws.path(),
             &[
@@ -2474,7 +2474,7 @@ async fn m8b_e2e_cache_linked_binaries_false_opts_out_and_keeps_live_upload() {
         "SHARDC_CLIENT_CACHE_LINKED_BINARIES=0 must send no_cache = true for app_bin"
     );
 
-    let app_bin1 = ws.path().join("target/bwob/release/app_bin");
+    let app_bin1 = ws.path().join("target/shardc/release/app_bin");
     assert_is_elf64_executable_0755(&app_bin1);
     assert!(
         fs::metadata(&app_bin1).unwrap().len() > MAX_INLINE_OUTPUT_FILE_BYTES as u64,
@@ -2498,15 +2498,15 @@ async fn m8b_e2e_cache_linked_binaries_false_opts_out_and_keeps_live_upload() {
     let ac_app = query_ac(&mut coord.exec_client, app_req, true).await;
     assert!(!ac_app.hit, "app_bin must NOT populate AC when cache_linked_binaries=0");
 
-    // 2. Second build in fresh target2/bwob re-executes app_bin while hitting AC for lib_dep.
+    // 2. Second build in fresh target2/shardc re-executes app_bin while hitting AC for lib_dep.
     worker_proxy.clear_observations().await;
     client_proxy.clear_observations().await;
 
-    let target2_bwob = ws.path().join("target2/bwob");
+    let target2_thin_target = ws.path().join("target2/shardc");
     let mut cmd2 =
         env2.shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--release"]);
     cmd2.env("SHARDC_CLIENT_CACHE_LINKED_BINARIES", "0")
-        .env("CARGO_TARGET_DIR", &target2_bwob);
+        .env("CARGO_TARGET_DIR", &target2_thin_target);
     let out2 = cmd2.output().await.unwrap();
     assert_output_ok(&out2, "m8b t4 second build with cache_linked_binaries=0");
 
@@ -2571,7 +2571,7 @@ async fn m8b_e2e_pre_m8b_worker_mixed_version_compat() {
         .unwrap();
     assert_output_ok(&out, "m8b t5 cold build against pre-M8b worker");
 
-    let app_bin = ws.path().join("target/bwob/release/app_bin");
+    let app_bin = ws.path().join("target/shardc/release/app_bin");
     assert_is_elf64_executable_0755(&app_bin);
     assert!(
         fs::metadata(&app_bin).unwrap().len() > MAX_INLINE_OUTPUT_FILE_BYTES as u64,

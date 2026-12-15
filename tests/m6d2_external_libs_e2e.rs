@@ -71,7 +71,7 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_WORKER_CGU_SHARDING",
     "SHARDC_COORDINATOR",
     "SHARDC_COORDINATOR_QUEUE_WAIT_MS",
-    "SHARDC_COORDINATOR_BWOB_QUEUE_WAIT_MS",
+    "SHARDC_COORDINATOR_THIN_TARGET_QUEUE_WAIT_MS",
     "SHARDC_COORDINATOR_CGU_SHARD_MIN_DURATION_MS",
     "SHARDC_COORDINATOR_CGU_MAX_SHARDS",
     "SHARDC_WORKER_MAX_JOBS",
@@ -80,10 +80,10 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_WORK_DIR",
     "SHARDC_DATA_DIR",
     "SHARDC_DAEMON_SOCKET",
-    "SHARDC_BWOB",
-    "SHARDC_BWOB_LOCAL_OVERFLOW",
-    "SHARDC_BWOB_MAX_LOCAL_HYDRATE_BYTES",
-    "SHARDC_BWOB_MAX_EXTERNAL_STATIC_BYTES",
+    "SHARDC_THIN_TARGET",
+    "SHARDC_THIN_TARGET_LOCAL_OVERFLOW",
+    "SHARDC_THIN_TARGET_MAX_LOCAL_HYDRATE_BYTES",
+    "SHARDC_THIN_TARGET_MAX_EXTERNAL_STATIC_BYTES",
     "LD_LIBRARY_PATH",
     "RUSTDOC",
     "SHARDC_REAL_RUSTDOC",
@@ -1493,10 +1493,10 @@ mod tests {
         );
     }
 
-    let bwob_profile = ws.path().join("target/bwob/release");
+    let thin_target_profile = ws.path().join("target/shardc/release");
     let mut rlib_digests = Vec::new();
     for crate_name in ["sys_dep", "mid_lib"] {
-        let rlibs = find_crate_artifacts(&bwob_profile, crate_name, "rlib");
+        let rlibs = find_crate_artifacts(&thin_target_profile, crate_name, "rlib");
         assert!(!rlibs.is_empty(), "expected {crate_name} .rlib stub");
         for p in &rlibs {
             rlib_digests.push(assert_is_stub(p).digest);
@@ -1504,24 +1504,24 @@ mod tests {
     }
     assert_no_intermediate_rlib_downloads(&client_proxy, &rlib_digests).await;
 
-    let intarget_out_dirs = find_parent_dirs_containing(&bwob_profile.join("build"), "libintarget.so");
+    let intarget_out_dirs = find_parent_dirs_containing(&thin_target_profile.join("build"), "libintarget.so");
     assert!(
         !intarget_out_dirs.is_empty(),
         "expected sys_dep OUT_DIR containing libintarget.so under {}",
-        bwob_profile.display()
+        thin_target_profile.display()
     );
     let mut ld_paths = vec![ext_dir.clone()];
     ld_paths.extend(intarget_out_dirs);
     let ld_library_path = std::env::join_paths(&ld_paths).unwrap();
 
-    let app_bin = bwob_profile.join("app_bin");
+    let app_bin = thin_target_profile.join("app_bin");
     assert_is_elf64_executable_0755(&app_bin);
     assert_eq!(
         run_binary_stdout_with_ld_library_path(&app_bin, Some(&ld_library_path)).await,
         "m6d2-ext:17:47:23:100"
     );
 
-    let test_bins = find_test_binaries(&bwob_profile, "app_bin");
+    let test_bins = find_test_binaries(&thin_target_profile, "app_bin");
     assert_eq!(
         test_bins.len(),
         1,
@@ -1541,7 +1541,7 @@ mod tests {
     let base_bundle = build_client_base_sysroot(&host_triple).expect("build_client_base_sysroot");
     if base_bundle.metadata.has_non_pie_crt {
         client_proxy.clear_observations().await;
-        let nonpie_target = ws.path().join("target_nonpie/bwob");
+        let nonpie_target = ws.path().join("target_nonpie/shardc");
         let mut cmd_nonpie = env.shardc_command(
             ws.path(),
             &["--config", cfg_arg, "cargo", "build", "--release"],
@@ -1751,8 +1751,8 @@ pub fn get() -> i32 {
         "stat_macro completion linked_glibc must match real host glibc, not spoofed 2.99"
     );
 
-    let bwob_profile = ws.path().join("target/bwob/release");
-    let stat_dep_rlibs = find_crate_artifacts(&bwob_profile, "stat_dep", "rlib");
+    let thin_target_profile = ws.path().join("target/shardc/release");
+    let stat_dep_rlibs = find_crate_artifacts(&thin_target_profile, "stat_dep", "rlib");
     assert!(!stat_dep_rlibs.is_empty(), "expected stat_dep .rlib stub");
     let rlib_digests: Vec<String> = stat_dep_rlibs
         .iter()
@@ -1760,7 +1760,7 @@ pub fn get() -> i32 {
         .collect();
     assert_no_intermediate_rlib_downloads(&client_proxy, &rlib_digests).await;
 
-    let macro_sos = find_crate_artifacts(&bwob_profile, "stat_macro", "so");
+    let macro_sos = find_crate_artifacts(&thin_target_profile, "stat_macro", "so");
     assert!(!macro_sos.is_empty(), "expected stat_macro .so stub");
     for p in &macro_sos {
         let meta = assert_is_stub(p);
@@ -1771,7 +1771,7 @@ pub fn get() -> i32 {
         );
     }
 
-    let app_bin = bwob_profile.join("app_bin");
+    let app_bin = thin_target_profile.join("app_bin");
     assert_is_elf64_executable_0755(&app_bin);
     assert_eq!(
         run_binary_stdout_with_ld_library_path(&app_bin, None).await,
@@ -1913,8 +1913,8 @@ pub fn get_react() -> i32 {
         "expected remote ClientVirtualSysroot exit_code==0 completion for app_bin, got {completions:?}"
     );
 
-    let bwob_profile = ws.path().join("target/bwob/release");
-    let attr_rlibs = find_crate_artifacts(&bwob_profile, "attr_lib", "rlib");
+    let thin_target_profile = ws.path().join("target/shardc/release");
+    let attr_rlibs = find_crate_artifacts(&thin_target_profile, "attr_lib", "rlib");
     assert!(!attr_rlibs.is_empty(), "expected attr_lib .rlib stub");
     let rlib_digests: Vec<String> = attr_rlibs
         .iter()
@@ -1922,7 +1922,7 @@ pub fn get_react() -> i32 {
         .collect();
     assert_no_intermediate_rlib_downloads(&client_proxy, &rlib_digests).await;
 
-    let app_bin = bwob_profile.join("app_bin");
+    let app_bin = thin_target_profile.join("app_bin");
     assert_is_elf64_executable_0755(&app_bin);
     assert_eq!(
         run_binary_stdout_with_ld_library_path(&app_bin, Some(ext_dir.as_os_str())).await,
@@ -2015,7 +2015,7 @@ pub fn get() -> i32 {
             "--release",
         ],
     );
-    cmd.env("SHARDC_BWOB_MAX_EXTERNAL_STATIC_BYTES", "4096");
+    cmd.env("SHARDC_THIN_TARGET_MAX_EXTERNAL_STATIC_BYTES", "4096");
     let out = cmd.output().await.unwrap();
     assert_output_ok(&out, "m6d2 test 4 cargo build --release with 4096-byte cap");
 
@@ -2037,11 +2037,11 @@ pub fn get() -> i32 {
     );
     assert!(
         execs.iter().all(|r| r.crate_name.as_deref() != Some("app_bin")),
-        "app_bin exceeding bwob_max_external_static_bytes must fall back locally without sending ExecuteRequest, got {execs:?}"
+        "app_bin exceeding thin_target_max_external_static_bytes must fall back locally without sending ExecuteRequest, got {execs:?}"
     );
 
-    let bwob_profile = ws.path().join("target/bwob/release");
-    let dep_rlibs = find_crate_artifacts(&bwob_profile, "dep_lib", "rlib");
+    let thin_target_profile = ws.path().join("target/shardc/release");
+    let dep_rlibs = find_crate_artifacts(&thin_target_profile, "dep_lib", "rlib");
     assert!(!dep_rlibs.is_empty(), "expected dep_lib .rlib artifact");
     for p in &dep_rlibs {
         assert_is_real_artifact(p);
@@ -2051,7 +2051,7 @@ pub fn get() -> i32 {
         "expected CAS hydration download for dep_lib.rlib on local link fallback"
     );
 
-    let app_bin = bwob_profile.join("app_bin");
+    let app_bin = thin_target_profile.join("app_bin");
     assert_is_elf64_executable(&app_bin);
     assert_eq!(
         run_binary_stdout_with_ld_library_path(&app_bin, None).await,
@@ -2185,8 +2185,8 @@ pub fn computed_val(_: TokenStream) -> TokenStream {
         "app_bin depending on non-portable local libdyn_macro.so must fall back locally BEFORE any ExecuteRequest RPC, got {execs:?}"
     );
 
-    let bwob_profile = ws.path().join("target/bwob/release");
-    let macro_sos = find_crate_artifacts(&bwob_profile, "dyn_macro", "so");
+    let thin_target_profile = ws.path().join("target/shardc/release");
+    let macro_sos = find_crate_artifacts(&thin_target_profile, "dyn_macro", "so");
     assert!(!macro_sos.is_empty(), "expected local libdyn_macro.so");
     for p in &macro_sos {
         assert_is_real_artifact(p);
@@ -2199,7 +2199,7 @@ pub fn computed_val(_: TokenStream) -> TokenStream {
         );
     }
 
-    let app_bin = bwob_profile.join("app_bin");
+    let app_bin = thin_target_profile.join("app_bin");
     assert_is_elf64_executable(&app_bin);
     assert_eq!(
         run_binary_stdout_with_ld_library_path(&app_bin, None).await,

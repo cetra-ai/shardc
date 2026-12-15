@@ -395,7 +395,7 @@ fn sample_build_report(
         estimated_local_ms: 4800,
         cache_hits: 3,
         total_crates: 6,
-        bwob_bytes_skipped: 2048,
+        thin_target_bytes_skipped: 2048,
         peak_cores: 8,
         spans: vec![CrateSpanProto {
             crate_name: "demo".to_string(),

@@ -80,7 +80,7 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_WORK_DIR",
     "SHARDC_DATA_DIR",
     "SHARDC_DAEMON_SOCKET",
-    "SHARDC_BWOB",
+    "SHARDC_THIN_TARGET",
     "RUSTDOC",
     "SHARDC_REAL_RUSTDOC",
     "RUSTC_WRAPPER",
@@ -326,7 +326,7 @@ impl ClientTestEnv {
         for key in SANITIZED_ENV_VARS {
             cmd.env_remove(key);
         }
-        cmd.env("SHARDC_BWOB", "0")
+        cmd.env("SHARDC_THIN_TARGET", "0")
             .env("SHARDC_DATA_DIR", &self.client_data_dir)
             .env("SHARDC_DAEMON_SOCKET", &self.daemon_socket)
             .env("XDG_CONFIG_HOME", &self.xdg_config_home)
@@ -2262,16 +2262,16 @@ pub fn compute(x: u64) -> u64 {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn m7e1_e2e_cargo_workspace_proc_macro_rlib_cross_arch_sharding_with_bwob_disabled() {
+async fn m7e1_e2e_cargo_workspace_proc_macro_rlib_cross_arch_sharding_with_thin_target_disabled() {
     let Some(tc) = find_stable_bitcode_toolchain() else {
         eprintln!(
-            "skipping m7e1_e2e_cargo_workspace_proc_macro_rlib_cross_arch_sharding_with_bwob_disabled: no bitcode-capable toolchain found"
+            "skipping m7e1_e2e_cargo_workspace_proc_macro_rlib_cross_arch_sharding_with_thin_target_disabled: no bitcode-capable toolchain found"
         );
         return;
     };
     let toolchain_hint = tc.rustup_toolchain_name.as_deref();
     eprintln!(
-        "running m7e1_e2e_cargo_workspace_proc_macro_rlib_cross_arch_sharding_with_bwob_disabled on {} ({})",
+        "running m7e1_e2e_cargo_workspace_proc_macro_rlib_cross_arch_sharding_with_thin_target_disabled on {} ({})",
         tc.info.rustc_release, tc.info.host_triple
     );
 
@@ -2385,7 +2385,7 @@ pub fn compute(x: u64) -> u64 {
 
     let mut daemon_env = vec![
         ("SHARDC_COORDINATOR", coord.coord_url.as_str()),
-        ("SHARDC_BWOB", "0"),
+        ("SHARDC_THIN_TARGET", "0"),
         ("SHARDC_COLOCATED_WORKER", "0"),
         ("SHARDC_HEDGE_DELAY_MS", "0"),
         ("SHARDC_CGU_SHARDING", "1"),
@@ -2398,7 +2398,7 @@ pub fn compute(x: u64) -> u64 {
     let mut build_cmd = env.shardc_command(ws.path(), &["cargo", "build", "--release"]);
     build_cmd
         .env("SHARDC_COORDINATOR", &coord.coord_url)
-        .env("SHARDC_BWOB", "0")
+        .env("SHARDC_THIN_TARGET", "0")
         .env("SHARDC_COLOCATED_WORKER", "0")
         .env("SHARDC_HEDGE_DELAY_MS", "0")
         .env("SHARDC_CGU_SHARDING", "1");

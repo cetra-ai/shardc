@@ -247,13 +247,13 @@ fn m2b_e2e_doctor_outside_workspace_shows_muted_skip_and_explicit_dir_fails() {
 }
 
 #[test]
-fn m2b_e2e_doctor_inspects_workspace_bwob_stubs_and_cargo_config() {
+fn m2b_e2e_doctor_inspects_workspace_thin_target_stubs_and_cargo_config() {
     let env = DoctorTestEnv::new();
     let ws = env.path().join("ws");
     fs::create_dir_all(ws.join("src")).expect("create ws/src");
     fs::create_dir_all(ws.join(".cargo")).expect("create ws/.cargo");
-    let bwob_deps = ws.join("target").join("bwob").join("debug").join("deps");
-    fs::create_dir_all(&bwob_deps).expect("create ws/target/bwob/debug/deps");
+    let thin_target_deps = ws.join("target").join("shardc").join("debug").join("deps");
+    fs::create_dir_all(&thin_target_deps).expect("create ws/target/shardc/debug/deps");
 
     fs::write(
         ws.join("Cargo.toml"),
@@ -277,7 +277,7 @@ fn m2b_e2e_doctor_inspects_workspace_bwob_stubs_and_cargo_config() {
     })
     .expect("encode MRSTUB01 stub");
     assert_eq!(stub_bytes.len(), STUB_FILE_LEN);
-    fs::write(bwob_deps.join("libfoo.rlib"), stub_bytes).expect("write stub file");
+    fs::write(thin_target_deps.join("libfoo.rlib"), stub_bytes).expect("write stub file");
 
     let ws_str = ws.to_str().expect("UTF-8 ws path");
     let out = env.run_shardc(env.path(), &["doctor", "--json", "--dir", ws_str], &[]);

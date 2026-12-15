@@ -67,7 +67,7 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_WORKER_CGU_SHARDING",
     "SHARDC_COORDINATOR",
     "SHARDC_COORDINATOR_QUEUE_WAIT_MS",
-    "SHARDC_COORDINATOR_BWOB_QUEUE_WAIT_MS",
+    "SHARDC_COORDINATOR_THIN_TARGET_QUEUE_WAIT_MS",
     "SHARDC_COORDINATOR_CGU_SHARD_MIN_DURATION_MS",
     "SHARDC_COORDINATOR_CGU_MAX_SHARDS",
     "SHARDC_COORDINATOR_MAX_CACHED_BINARY_BYTES",
@@ -81,10 +81,10 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_WORK_DIR",
     "SHARDC_DATA_DIR",
     "SHARDC_DAEMON_SOCKET",
-    "SHARDC_BWOB",
-    "SHARDC_BWOB_LOCAL_OVERFLOW",
-    "SHARDC_BWOB_MAX_LOCAL_HYDRATE_BYTES",
-    "SHARDC_BWOB_MAX_EXTERNAL_STATIC_BYTES",
+    "SHARDC_THIN_TARGET",
+    "SHARDC_THIN_TARGET_LOCAL_OVERFLOW",
+    "SHARDC_THIN_TARGET_MAX_LOCAL_HYDRATE_BYTES",
+    "SHARDC_THIN_TARGET_MAX_EXTERNAL_STATIC_BYTES",
     "SHARDC_DIRECT_FETCH",
     "SHARDC_COORDINATOR_TLS_CERT",
     "SHARDC_COORDINATOR_TLS_KEY",
@@ -392,7 +392,7 @@ impl ClientTestEnv {
             cmd.env_remove(key);
         }
         cmd.env("SHARDC_COLOCATED_WORKER", "1")
-            .env("SHARDC_BWOB", "1")
+            .env("SHARDC_THIN_TARGET", "1")
             .env("SHARDC_DATA_DIR", &self.client_data_dir)
             .env("SHARDC_DAEMON_SOCKET", &self.daemon_socket)
             .env("XDG_CONFIG_HOME", &self.xdg_config_home)
@@ -1071,7 +1071,7 @@ async fn m8g_e2e_cargo_config_env_and_source_scan_first_try_remote() {
 
     let target1 = scratch.path().join("target1");
     let trace1 = scratch.path().join("traces/t1_run1.jsonl");
-    let mut cmd1 = env1.shardc_command(ws.path(), &["--config", cfg_arg, "--bwob", "cargo", "build"]);
+    let mut cmd1 = env1.shardc_command(ws.path(), &["--config", cfg_arg, "--thin-target", "cargo", "build"]);
     cmd1.env("CARGO_TARGET_DIR", &target1)
         .env("SHARDC_TRACE_FILE", &trace1)
         .env("M8G_SHELL_SHA", "abc1234")
@@ -1107,7 +1107,7 @@ async fn m8g_e2e_cargo_config_env_and_source_scan_first_try_remote() {
     let env2 = ClientTestEnv::new_with_stable_fallback().await;
     let target2 = scratch.path().join("target2");
     let trace2 = scratch.path().join("traces/t1_run2.jsonl");
-    let mut cmd2 = env2.shardc_command(ws.path(), &["--config", cfg_arg, "--bwob", "cargo", "build"]);
+    let mut cmd2 = env2.shardc_command(ws.path(), &["--config", cfg_arg, "--thin-target", "cargo", "build"]);
     cmd2.env("CARGO_TARGET_DIR", &target2)
         .env("SHARDC_TRACE_FILE", &trace2)
         .env("M8G_SHELL_SHA", "abc1234")
@@ -1179,7 +1179,7 @@ fn main() {
 
     let target1 = scratch.path().join("target1");
     let trace1 = scratch.path().join("traces/t2_run1.jsonl");
-    let mut cmd1 = env1.shardc_command(ws.path(), &["--config", cfg_arg, "--bwob", "cargo", "build"]);
+    let mut cmd1 = env1.shardc_command(ws.path(), &["--config", cfg_arg, "--thin-target", "cargo", "build"]);
     cmd1.env("CARGO_TARGET_DIR", &target1)
         .env("SHARDC_TRACE_FILE", &trace1)
         .env("M8G_DYN_FIRST", "dyn1")
@@ -1235,7 +1235,7 @@ fn main() {
     let env2 = ClientTestEnv::new_with_shared_data_dir(&env1, "daemon2.sock");
     let target2 = scratch.path().join("target2");
     let trace2 = scratch.path().join("traces/t2_run2.jsonl");
-    let mut cmd2 = env2.shardc_command(ws.path(), &["--config", cfg_arg, "--bwob", "cargo", "build"]);
+    let mut cmd2 = env2.shardc_command(ws.path(), &["--config", cfg_arg, "--thin-target", "cargo", "build"]);
     cmd2.env("CARGO_TARGET_DIR", &target2)
         .env("SHARDC_TRACE_FILE", &trace2)
         .env("M8G_DYN_FIRST", "dyn1")
@@ -1314,7 +1314,7 @@ async fn m8g_e2e_secret_env_never_auto_forwarded_without_opt_in() {
     let target1 = scratch.path().join("target1");
     let trace1 = scratch.path().join("traces/t3_run1.jsonl");
     let mut cmd1 =
-        env1.shardc_command(ws.path(), &["--config", cfg1_arg, "--bwob", "cargo", "build"]);
+        env1.shardc_command(ws.path(), &["--config", cfg1_arg, "--thin-target", "cargo", "build"]);
     cmd1.env("CARGO_TARGET_DIR", &target1)
         .env("SHARDC_TRACE_FILE", &trace1)
         .env("M8G_SUPER_API_KEY", "top-secret-xyz");
@@ -1366,7 +1366,7 @@ async fn m8g_e2e_secret_env_never_auto_forwarded_without_opt_in() {
     let target2 = scratch.path().join("target2");
     let trace2 = scratch.path().join("traces/t3_run2.jsonl");
     let mut cmd2 =
-        env1.shardc_command(ws.path(), &["--config", cfg2_arg, "--bwob", "cargo", "build"]);
+        env1.shardc_command(ws.path(), &["--config", cfg2_arg, "--thin-target", "cargo", "build"]);
     cmd2.env("CARGO_TARGET_DIR", &target2)
         .env("SHARDC_TRACE_FILE", &trace2)
         .env("M8G_SUPER_API_KEY", "top-secret-xyz");

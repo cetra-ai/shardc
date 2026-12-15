@@ -1463,7 +1463,7 @@ async fn m7c2_e2e_mid_stream_live_upload_abort_returns_data_loss_and_preserves_c
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn m7c2_e2e_cached_and_bwob_actions_do_not_overlap_before_commit() {
+async fn m7c2_e2e_cached_and_thin_target_actions_do_not_overlap_before_commit() {
     let mut coord = TestCoordinator::start().await;
     let tc = sample_toolchain();
     let (worker_tx, mut worker_rx) =
@@ -1643,7 +1643,7 @@ async fn m7c2_e2e_cached_and_bwob_actions_do_not_overlap_before_commit() {
     );
     assert_eq!(ev_a3.remote_duration_ms, 0);
 
-    // --- (b) BwoB (no_cache = true, omit_output_blobs = true) ---
+    // --- (b) thin ./target (no_cache = true, omit_output_blobs = true) ---
     let data_b = make_incompressible_non_zero_bytes(2 * CHUNK_SIZE_BYTES, 0xfedc_ba98_7654_3210);
     let digest_b = blake3::hash(&data_b).to_hex().to_string();
     let chunks_b = encode_blob_chunks(&digest_b, &data_b).unwrap();
@@ -1663,11 +1663,11 @@ async fn m7c2_e2e_cached_and_bwob_actions_do_not_overlap_before_commit() {
     let src_b = coord
         .state
         .cas
-        .put_bytes(None, false, b"pub fn bwob_stub() -> i32 { 2 }\n", Duration::from_secs(60))
+        .put_bytes(None, false, b"pub fn thin_target_stub() -> i32 { 2 }\n", Duration::from_secs(60))
         .unwrap();
     let req_b = make_execute_request_from_toolchain(
         &tc,
-        "bwob_overlap_guard",
+        "thin_target_overlap_guard",
         vec![InputFile {
             canonical_path: "src/lib.rs".to_string(),
             kind: InputKind::Regular as i32,
@@ -1696,7 +1696,7 @@ async fn m7c2_e2e_cached_and_bwob_actions_do_not_overlap_before_commit() {
                     stdout: Vec::new(),
                     stderr: Vec::new(),
                     outputs: vec![OutputFile {
-                        rel_path: "libbwob_overlap_guard.rlib".to_string(),
+                        rel_path: "libthin_target_overlap_guard.rlib".to_string(),
                         digest: digest_b.clone(),
                         size_bytes: data_b.len() as u64,
                         is_executable: false,
@@ -1717,7 +1717,7 @@ async fn m7c2_e2e_cached_and_bwob_actions_do_not_overlap_before_commit() {
     let (_, term_b1) = recv_terminal_execute_event(&mut exec_b1, Duration::from_secs(5)).await;
     assert!(
         matches!(term_b1, execute_event::Event::UnavailableReason(_)),
-        "BwoB action must NOT complete before commit; got {term_b1:?}"
+        "thin ./target action must NOT complete before commit; got {term_b1:?}"
     );
     let gar_b1 = exec
         .get_action_result(GetActionResultRequest {
@@ -1732,7 +1732,7 @@ async fn m7c2_e2e_cached_and_bwob_actions_do_not_overlap_before_commit() {
         .await
         .unwrap()
         .into_inner();
-    assert!(!gar_b1.hit, "BwoB Action Cache must miss before commit");
+    assert!(!gar_b1.hit, "thin ./target Action Cache must miss before commit");
 
     // Commit upload B, then run again and verify execution succeeds without AC hit.
     for chunk in chunks_b.into_iter().skip(1) {
@@ -1760,7 +1760,7 @@ async fn m7c2_e2e_cached_and_bwob_actions_do_not_overlap_before_commit() {
                     stdout: Vec::new(),
                     stderr: Vec::new(),
                     outputs: vec![OutputFile {
-                        rel_path: "libbwob_overlap_guard.rlib".to_string(),
+                        rel_path: "libthin_target_overlap_guard.rlib".to_string(),
                         digest: digest_b.clone(),
                         size_bytes: data_b.len() as u64,
                         is_executable: false,
@@ -1784,7 +1784,7 @@ async fn m7c2_e2e_cached_and_bwob_actions_do_not_overlap_before_commit() {
             assert_eq!(res.exit_code, 0);
             assert_eq!(res.outputs[0].digest, digest_b);
         }
-        other => panic!("expected Completed after commit for BwoB action, got {other:?}"),
+        other => panic!("expected Completed after commit for thin ./target action, got {other:?}"),
     }
 
     let gar_b2 = exec
@@ -1802,7 +1802,7 @@ async fn m7c2_e2e_cached_and_bwob_actions_do_not_overlap_before_commit() {
         .into_inner();
     assert!(
         !gar_b2.hit,
-        "uncached BwoB action (no_cache=true) must NOT populate Action Cache"
+        "uncached thin ./target action (no_cache=true) must NOT populate Action Cache"
     );
 }
 

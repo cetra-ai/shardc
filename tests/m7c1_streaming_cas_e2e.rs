@@ -72,7 +72,7 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_WORKER_ID",
     "SHARDC_DATA_DIR",
     "SHARDC_DAEMON_SOCKET",
-    "SHARDC_BWOB",
+    "SHARDC_THIN_TARGET",
     "SHARDC_TRACE_FILE",
     "SHARDC_CLIENT_CAS_POOL_SIZE",
     "RUSTDOC",
@@ -553,7 +553,7 @@ async fn m7c1_e2e_large_rlib_over_8mib_streams_end_to_end_with_hot_cache_disable
     write_file(
         &cfg_path,
         &format!(
-            "[client]\ncoordinator_url = \"{}\"\nbwob = false\ncgu_sharding = false\nspeculative_hedge_delay_ms = 0\n",
+            "[client]\ncoordinator_url = \"{}\"\nthin_target = false\ncgu_sharding = false\nspeculative_hedge_delay_ms = 0\n",
             coord.coord_url
         ),
     );
@@ -615,9 +615,9 @@ async fn m7c1_e2e_large_rlib_over_8mib_streams_end_to_end_with_hot_cache_disable
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn m7c1_e2e_bwob_large_stub_hydration_streams_and_preserves_mtime() {
+async fn m7c1_e2e_thin_target_large_stub_hydration_streams_and_preserves_mtime() {
     let mut coord = TestCoordinator::start().await;
-    let worker = RealWorkerHandle::spawn(&coord.coord_url, Some("w-stream-bwob"), 2);
+    let worker = RealWorkerHandle::spawn(&coord.coord_url, Some("w-stream-thin-target"), 2);
     coord.wait_for_worker_count(1).await;
 
     let env = ClientTestEnv::new().await;
@@ -629,7 +629,7 @@ async fn m7c1_e2e_bwob_large_stub_hydration_streams_and_preserves_mtime() {
     write_file(
         &cfg_path,
         &format!(
-            "[client]\ncoordinator_url = \"{}\"\nbwob = true\ncgu_sharding = false\nspeculative_hedge_delay_ms = 0\n",
+            "[client]\ncoordinator_url = \"{}\"\nthin_target = true\ncgu_sharding = false\nspeculative_hedge_delay_ms = 0\n",
             coord.coord_url
         ),
     );
@@ -640,30 +640,30 @@ async fn m7c1_e2e_bwob_large_stub_hydration_streams_and_preserves_mtime() {
             ws.path(),
             &["--config", cfg_arg, "cargo", "build", "-p", "large_lib"],
         )
-        .env("SHARDC_TRACE_FILE", "traces/bwob.jsonl")
+        .env("SHARDC_TRACE_FILE", "traces/thin_target.jsonl")
         .output()
         .await
         .unwrap();
-    assert_output_ok(&build_out, "bwob large_lib build");
+    assert_output_ok(&build_out, "thin_target large_lib build");
 
-    let trace_records = parse_trace_jsonl(&ws.path().join("traces/bwob.jsonl"));
+    let trace_records = parse_trace_jsonl(&ws.path().join("traces/thin_target.jsonl"));
     let lib_rec = trace_records
         .iter()
         .find(|r| r.crate_name.as_deref() == Some("large_lib"))
         .expect("expected large_lib trace record");
     assert_eq!(lib_rec.outcome, "remote_miss");
     assert!(
-        lib_rec.bwob_bytes_avoided > 9 * 1024 * 1024,
-        "expected bwob_bytes_avoided > 9 MiB, got {}",
-        lib_rec.bwob_bytes_avoided
+        lib_rec.thin_target_bytes_avoided > 9 * 1024 * 1024,
+        "expected thin_target_bytes_avoided > 9 MiB, got {}",
+        lib_rec.thin_target_bytes_avoided
     );
 
-    let bwob_debug = ws.path().join("target/bwob/debug");
-    let rlib_stubs = find_rlib_files(&bwob_debug, "liblarge_lib");
+    let thin_target_debug = ws.path().join("target/shardc/debug");
+    let rlib_stubs = find_rlib_files(&thin_target_debug, "liblarge_lib");
     assert!(
         !rlib_stubs.is_empty(),
         "expected at least one liblarge_lib*.rlib stub under {}",
-        bwob_debug.display()
+        thin_target_debug.display()
     );
     for rlib_stub in &rlib_stubs {
         let stub_bytes = fs::read(rlib_stub).unwrap();
@@ -717,7 +717,7 @@ async fn m7c1_e2e_bwob_large_stub_hydration_streams_and_preserves_mtime() {
         );
     }
 
-    assert_no_staging_files_in(&ws.path().join("target/bwob"));
+    assert_no_staging_files_in(&ws.path().join("target/shardc"));
     assert_no_staging_files_in(&env.client_data_dir.join("client/staging"));
 
     env.shutdown_daemon().await;
@@ -1453,7 +1453,7 @@ async fn m7c1_e2e_cas_pool_size_config_and_env_forwarded_on_daemon_spawn() {
         write_file(
             &cfg_path,
             &format!(
-                "[client]\ncoordinator_url = \"{}\"\nbwob = false\ncgu_sharding = false\nspeculative_hedge_delay_ms = 0\ncas_pool_size = 2\n",
+                "[client]\ncoordinator_url = \"{}\"\nthin_target = false\ncgu_sharding = false\nspeculative_hedge_delay_ms = 0\ncas_pool_size = 2\n",
                 proxy.proxy_url
             ),
         );
@@ -1501,7 +1501,7 @@ async fn m7c1_e2e_cas_pool_size_config_and_env_forwarded_on_daemon_spawn() {
         write_file(
             &cfg_path,
             &format!(
-                "[client]\ncoordinator_url = \"{}\"\nbwob = false\ncgu_sharding = false\nspeculative_hedge_delay_ms = 0\n",
+                "[client]\ncoordinator_url = \"{}\"\nthin_target = false\ncgu_sharding = false\nspeculative_hedge_delay_ms = 0\n",
                 proxy.proxy_url
             ),
         );

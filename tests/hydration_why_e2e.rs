@@ -55,8 +55,8 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_WORK_DIR",
     "SHARDC_DATA_DIR",
     "SHARDC_DAEMON_SOCKET",
-    "SHARDC_BWOB",
-    "SHARDC_BWOB_LOCAL_OVERFLOW",
+    "SHARDC_THIN_TARGET",
+    "SHARDC_THIN_TARGET_LOCAL_OVERFLOW",
     "SHARDC_DIRECT_FETCH",
     "SHARDC_HYDRATION_RUN_ID",
     "SHARDC_SUMMARY",
@@ -420,20 +420,20 @@ async fn hydration_why_records_reasons_prints_summary_and_is_read_only() {
     write_file(
         &cfg_path,
         &format!(
-            "[client]\ncoordinator_url = \"{}\"\ncolocated_worker = true\nbwob = true\nspeculative_hedge_delay_ms = 0\n",
+            "[client]\ncoordinator_url = \"{}\"\ncolocated_worker = true\nthin_target = true\nspeculative_hedge_delay_ms = 0\n",
             coord.coord_url
         ),
     );
     let cfg_arg = cfg_path.to_str().unwrap();
     let target_dir = scratch.path().join("target");
 
-    // 1. Build `lib-unused` remotely with BwoB so an MRSTUB01 stub exists in target/debug/deps.
+    // 1. Build `lib-unused` remotely with thin ./target so an MRSTUB01 stub exists in target/debug/deps.
     let mut build_unused = env.shardc_command(
         ws.path(),
         &[
             "--config",
             cfg_arg,
-            "--bwob",
+            "--thin-target",
             "cargo",
             "build",
             "--lib",
@@ -443,7 +443,7 @@ async fn hydration_why_records_reasons_prints_summary_and_is_read_only() {
     );
     build_unused.env("CARGO_TARGET_DIR", &target_dir);
     let unused_out = build_unused.output().await.unwrap();
-    assert_output_ok(&unused_out, "shardc --bwob cargo build --lib -p lib-unused");
+    assert_output_ok(&unused_out, "shardc --thin-target cargo build --lib -p lib-unused");
 
     let deps_dir = target_dir.join("debug/deps");
     let unused_stub_path = find_rlib_stub_with_prefix(&deps_dir, "liblib_unused")
@@ -460,7 +460,7 @@ async fn hydration_why_records_reasons_prints_summary_and_is_read_only() {
         &[
             "--config",
             cfg_arg,
-            "--bwob",
+            "--thin-target",
             "cargo",
             "test",
             "-p",
@@ -471,7 +471,7 @@ async fn hydration_why_records_reasons_prints_summary_and_is_read_only() {
         .env("CARGO_TARGET_DIR", &target_dir)
         .env("SHARDC_SUMMARY", "1");
     let test_out = test_cmd.output().await.unwrap();
-    assert_output_ok(&test_out, "shardc --bwob cargo test -p env-test");
+    assert_output_ok(&test_out, "shardc --thin-target cargo test -p env-test");
 
     let test_stdout = String::from_utf8_lossy(&test_out.stdout);
     assert!(

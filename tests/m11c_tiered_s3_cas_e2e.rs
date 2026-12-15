@@ -77,7 +77,7 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_WORKER_ID",
     "SHARDC_DATA_DIR",
     "SHARDC_DAEMON_SOCKET",
-    "SHARDC_BWOB",
+    "SHARDC_THIN_TARGET",
     "SHARDC_TRACE_FILE",
     "SHARDC_TLS_CA_CERT",
     "SHARDC_CLIENT_TLS_CA_CERT",
@@ -944,7 +944,7 @@ async fn e2e_s3_cas_worker_direct_put_and_get_bypassing_coordinator_grpc() {
     write_file(
         &cfg_path,
         &format!(
-            "[client]\ncoordinator_url = \"{}\"\nbwob = false\ncgu_sharding = false\nspeculative_hedge_delay_ms = 0\n",
+            "[client]\ncoordinator_url = \"{}\"\nthin_target = false\ncgu_sharding = false\nspeculative_hedge_delay_ms = 0\n",
             coord.coord_url
         ),
     );
@@ -1009,7 +1009,7 @@ async fn e2e_s3_cas_worker_direct_put_and_get_bypassing_coordinator_grpc() {
     );
 
     // 2. Shut down Worker 1 and bring up a fresh Worker 2 with an empty local CAS.
-    // Switch to bwob = true so s3_bin executes remotely on Worker 2 (which must fetch
+    // Switch to thin_target = true so s3_bin executes remotely on Worker 2 (which must fetch
     // libs3_lib*.rlib directly from S3 via GetPresignedDownloadUrls + GET), then hydrate s3_bin.
     worker1.shutdown().await;
     let worker2 = RealWorkerHandle::spawn(&coord.coord_url, "w-s3-get-2", 2);
@@ -1018,7 +1018,7 @@ async fn e2e_s3_cas_worker_direct_put_and_get_bypassing_coordinator_grpc() {
     write_file(
         &cfg_path,
         &format!(
-            "[client]\ncoordinator_url = \"{}\"\nbwob = true\ncgu_sharding = false\nspeculative_hedge_delay_ms = 0\n",
+            "[client]\ncoordinator_url = \"{}\"\nthin_target = true\ncgu_sharding = false\nspeculative_hedge_delay_ms = 0\n",
             coord.coord_url
         ),
     );
@@ -1052,7 +1052,7 @@ async fn e2e_s3_cas_worker_direct_put_and_get_bypassing_coordinator_grpc() {
         "all GETs must carry valid presigned SigV4 params"
     );
 
-    let bin_path_v2 = ws.path().join("target/bwob/debug/s3_bin");
+    let bin_path_v2 = ws.path().join("target/shardc/debug/s3_bin");
     let run2 = Command::new(&bin_path_v2).output().await.unwrap();
     assert_output_ok(&run2, "running s3_bin v2");
     assert_eq!(

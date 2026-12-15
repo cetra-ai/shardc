@@ -55,8 +55,8 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_WORK_DIR",
     "SHARDC_DATA_DIR",
     "SHARDC_DAEMON_SOCKET",
-    "SHARDC_BWOB",
-    "SHARDC_BWOB_LOCAL_OVERFLOW",
+    "SHARDC_THIN_TARGET",
+    "SHARDC_THIN_TARGET_LOCAL_OVERFLOW",
     "SHARDC_DIRECT_FETCH",
     "SHARDC_HYDRATION_RUN_ID",
     "SHARDC_SUMMARY",
@@ -319,7 +319,7 @@ fn write_client_config(scratch: &Path, coord_url: &str) -> PathBuf {
     write_file(
         &cfg_path,
         &format!(
-            "[client]\ncoordinator_url = \"{coord_url}\"\ncolocated_worker = true\nbwob = true\nspeculative_hedge_delay_ms = 0\n"
+            "[client]\ncoordinator_url = \"{coord_url}\"\ncolocated_worker = true\nthin_target = true\nspeculative_hedge_delay_ms = 0\n"
         ),
     );
     cfg_path
@@ -481,7 +481,7 @@ async fn linux_ns_workspace_rlib_and_test_manifest_dir_compile_remotely_with_zer
         &[
             "--config",
             cfg_arg,
-            "--bwob",
+            "--thin-target",
             "cargo",
             "test",
             "--lib",
@@ -496,7 +496,7 @@ async fn linux_ns_workspace_rlib_and_test_manifest_dir_compile_remotely_with_zer
         .env("EXPECTED_APP_MANIFEST_PATH", &expected_app_path)
         .env("EXPECTED_EXPECT_MANIFEST_DIR", &expected_expect_dir);
     let out_1 = cmd_1.output().await.unwrap();
-    assert_output_ok(&out_1, "run 1: shardc --bwob cargo test --lib --tests");
+    assert_output_ok(&out_1, "run 1: shardc --thin-target cargo test --lib --tests");
 
     let stdout_1 = String::from_utf8_lossy(&out_1.stdout);
     assert!(
@@ -538,7 +538,7 @@ async fn linux_ns_workspace_rlib_and_test_manifest_dir_compile_remotely_with_zer
         &[
             "--config",
             cfg_arg,
-            "--bwob",
+            "--thin-target",
             "cargo",
             "test",
             "--lib",
@@ -553,7 +553,7 @@ async fn linux_ns_workspace_rlib_and_test_manifest_dir_compile_remotely_with_zer
         .env("EXPECTED_APP_MANIFEST_PATH", &expected_app_path)
         .env("EXPECTED_EXPECT_MANIFEST_DIR", &expected_expect_dir);
     let out_2 = cmd_2.output().await.unwrap();
-    assert_output_ok(&out_2, "run 2: shardc --bwob cargo test --lib --tests");
+    assert_output_ok(&out_2, "run 2: shardc --thin-target cargo test --lib --tests");
 
     let stdout_2 = String::from_utf8_lossy(&out_2.stdout);
     assert!(
@@ -662,7 +662,7 @@ fn macro_hidden_manifest_dir_runs_remotely() {
         &[
             "--config",
             cfg_arg,
-            "--bwob",
+            "--thin-target",
             "cargo",
             "test",
             "--lib",
@@ -674,7 +674,7 @@ fn macro_hidden_manifest_dir_runs_remotely() {
         .env("SHARDC_TRACE_FILE", &trace_1)
         .env("EXPECTED_MACRO_CONSUMER_DIR", &expected_consumer_dir);
     let out_1 = cmd_1.output().await.unwrap();
-    assert_output_ok(&out_1, "build 1: shardc --bwob cargo test --lib --tests");
+    assert_output_ok(&out_1, "build 1: shardc --thin-target cargo test --lib --tests");
 
     let stdout_1 = String::from_utf8_lossy(&out_1.stdout);
     assert!(
@@ -709,7 +709,7 @@ fn macro_hidden_manifest_dir_runs_remotely() {
         &[
             "--config",
             cfg_arg,
-            "--bwob",
+            "--thin-target",
             "cargo",
             "test",
             "-p",
@@ -722,7 +722,7 @@ fn macro_hidden_manifest_dir_runs_remotely() {
         .env("SHARDC_TRACE_FILE", &trace_2)
         .env("EXPECTED_MACRO_CONSUMER_DIR", &expected_consumer_dir);
     let out_2 = cmd_2.output().await.unwrap();
-    assert_output_ok(&out_2, "build 2: shardc --bwob cargo test -p macro-consumer --lib");
+    assert_output_ok(&out_2, "build 2: shardc --thin-target cargo test -p macro-consumer --lib");
 
     let stdout_2 = String::from_utf8_lossy(&out_2.stdout);
     assert!(
@@ -799,7 +799,7 @@ fn parent_dir_escape_include_str_works() {
         &[
             "--config",
             cfg_arg,
-            "--bwob",
+            "--thin-target",
             "cargo",
             "test",
             "--lib",
@@ -809,7 +809,7 @@ fn parent_dir_escape_include_str_works() {
     cmd.env("CARGO_TARGET_DIR", &target_dir)
         .env("SHARDC_TRACE_FILE", &trace_file);
     let out = cmd.output().await.unwrap();
-    assert_output_ok(&out, "shardc --bwob cargo test --lib --tests (escape-crate)");
+    assert_output_ok(&out, "shardc --thin-target cargo test --lib --tests (escape-crate)");
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -897,7 +897,7 @@ fn out_dir_rodata_and_include_str_match_real_client_out_dir() {
         &[
             "--config",
             cfg_arg,
-            "--bwob",
+            "--thin-target",
             "cargo",
             "test",
             "-p",
@@ -941,7 +941,7 @@ fn out_dir_rodata_and_include_str_match_real_client_out_dir() {
         &[
             "--config",
             cfg_arg,
-            "--bwob",
+            "--thin-target",
             "cargo",
             "test",
             "-p",
@@ -1024,7 +1024,7 @@ fn overlapping_manifest_and_out_dir_fall_back_cleanly() {
     let trace_overlap = scratch.path().join("traces/overlap.jsonl");
     let mut cmd_overlap = env.shardc_command(
         ws_overlap.path(),
-        &["--config", cfg_arg, "--bwob", "cargo", "test", "--lib"],
+        &["--config", cfg_arg, "--thin-target", "cargo", "test", "--lib"],
     );
     cmd_overlap
         .env("CARGO_TARGET_DIR", &overlap_target)

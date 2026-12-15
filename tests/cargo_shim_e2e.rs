@@ -17,7 +17,7 @@ const FAKE_CARGO_SCRIPT: &str = "\
 printf 'REAL_CARGO_ARGS=%s\\n' \"$*\"
 printf 'SHIM_ACTIVE=%s\\n' \"${SHARDC_CARGO_SHIM_ACTIVE:-}\"
 printf 'RUSTC_WRAPPER=%s\\n' \"${RUSTC_WRAPPER:-}\"
-printf 'SHARDC_BWOB=%s\\n' \"${SHARDC_BWOB:-}\"
+printf 'SHARDC_THIN_TARGET=%s\\n' \"${SHARDC_THIN_TARGET:-}\"
 printf 'CARGO_INCREMENTAL=%s\\n' \"${CARGO_INCREMENTAL:-}\"
 printf 'SHARDC_AUTH_TOKEN=%s\\n' \"${SHARDC_AUTH_TOKEN:-}\"
 printf 'CARGO_TARGET_DIR=%s\\n' \"${CARGO_TARGET_DIR:-}\"
@@ -233,9 +233,9 @@ fn assert_intercepted(
         "{context}: expected canonical shardc RUSTC_WRAPPER, got {wrapper:?} in {kv:?}"
     );
     assert_eq!(
-        kv.get("SHARDC_BWOB").map(String::as_str),
+        kv.get("SHARDC_THIN_TARGET").map(String::as_str),
         Some("1"),
-        "{context}: expected SHARDC_BWOB=1 in {kv:?}"
+        "{context}: expected SHARDC_THIN_TARGET=1 in {kv:?}"
     );
     assert_eq!(
         kv.get("CARGO_INCREMENTAL").map(String::as_str),

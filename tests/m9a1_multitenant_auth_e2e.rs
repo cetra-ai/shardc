@@ -65,7 +65,7 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_WORKER_CGU_SHARDING",
     "SHARDC_COORDINATOR",
     "SHARDC_COORDINATOR_QUEUE_WAIT_MS",
-    "SHARDC_COORDINATOR_BWOB_QUEUE_WAIT_MS",
+    "SHARDC_COORDINATOR_THIN_TARGET_QUEUE_WAIT_MS",
     "SHARDC_COORDINATOR_CGU_SHARD_MIN_DURATION_MS",
     "SHARDC_COORDINATOR_CGU_MAX_SHARDS",
     "SHARDC_COORDINATOR_MAX_CACHED_BINARY_BYTES",
@@ -86,10 +86,10 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_WORK_DIR",
     "SHARDC_DATA_DIR",
     "SHARDC_DAEMON_SOCKET",
-    "SHARDC_BWOB",
-    "SHARDC_BWOB_LOCAL_OVERFLOW",
-    "SHARDC_BWOB_MAX_LOCAL_HYDRATE_BYTES",
-    "SHARDC_BWOB_MAX_EXTERNAL_STATIC_BYTES",
+    "SHARDC_THIN_TARGET",
+    "SHARDC_THIN_TARGET_LOCAL_OVERFLOW",
+    "SHARDC_THIN_TARGET_MAX_LOCAL_HYDRATE_BYTES",
+    "SHARDC_THIN_TARGET_MAX_EXTERNAL_STATIC_BYTES",
     "SHARDC_DIRECT_FETCH",
     "SHARDC_COORDINATOR_TLS_CERT",
     "SHARDC_COORDINATOR_TLS_KEY",
@@ -583,7 +583,7 @@ impl ClientTestEnv {
             cmd.env_remove(key);
         }
         cmd.env("SHARDC_COLOCATED_WORKER", "1")
-            .env("SHARDC_BWOB", "1")
+            .env("SHARDC_THIN_TARGET", "1")
             .env("SHARDC_DATA_DIR", &self.client_data_dir)
             .env("SHARDC_DAEMON_SOCKET", &self.daemon_socket)
             .env("XDG_CONFIG_HOME", &self.xdg_config_home)
@@ -859,7 +859,7 @@ async fn m9a1_e2e_multitenant_https_build_with_separate_worker_and_tenant_tokens
         .wait_for_worker_sysroot_lld_ready(&mut admin_exec, real_worker_id)
         .await;
 
-    // 6. Build a real workspace via `shardc --bwob cargo build` using ONLY the Tenant token.
+    // 6. Build a real workspace via `shardc --thin-target cargo build` using ONLY the Tenant token.
     write_file(
         &ws.path().join("Cargo.toml"),
         "[workspace]\nmembers = [\"greeter\", \"app\"]\nresolver = \"2\"\n",
@@ -896,7 +896,7 @@ async fn m9a1_e2e_multitenant_https_build_with_separate_worker_and_tenant_tokens
 
     let mut build_cmd = env.shardc_command(
         ws.path(),
-        &["--config", cfg_path.to_str().unwrap(), "--bwob", "cargo", "build"],
+        &["--config", cfg_path.to_str().unwrap(), "--thin-target", "cargo", "build"],
     );
     build_cmd
         .env("CARGO_TARGET_DIR", &target_dir)

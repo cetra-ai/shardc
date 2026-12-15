@@ -239,7 +239,7 @@ fn record_tainted_rlib_rmeta_pair(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn m13_shadow_taint_transitive_rebuild_heals_e0463_and_preserves_bwob_and_mtime() {
+async fn m13_shadow_taint_transitive_rebuild_heals_e0463_and_preserves_thin_target_and_mtime() {
     let coord = TestCoordinator::start_http().await;
     let tmp = TempDir::new().unwrap();
     let src_dir = tmp.path().join("src");
@@ -739,7 +739,7 @@ async fn m13_shadow_taint_run_hydrate_cli_heals_tainted_target_dir() {
     let pm_path = deps_dir.join(proc_macro_filename("pm"));
     compile_proc_macro(&src_dir.join("pm_v1.rs"), PM_V1_SRC, &pm_path, tmp.path());
 
-    // Non-tainted crate in `target/debug/deps` replaced with a live-CAS BwoB stub.
+    // Non-tainted crate in `target/debug/deps` replaced with a live-CAS thin ./target stub.
     let pure_src = src_dir.join("pure_dep.rs");
     fs::write(&pure_src, "pub fn bonus() -> u32 { 7 }\n").unwrap();
     let pure_out = run_rustc(
@@ -947,7 +947,7 @@ async fn m13_e2e_isolated_local_fallback_preserves_deps_stubs_alias_and_sibling_
     let coord = TestCoordinator::start_http().await;
     let tmp = TempDir::new().unwrap();
     let src_dir = tmp.path().join("src");
-    let debug_dir = tmp.path().join("target/bwob/debug");
+    let debug_dir = tmp.path().join("target/shardc/debug");
     let deps_dir = debug_dir.join("deps");
     fs::create_dir_all(&src_dir).unwrap();
     fs::create_dir_all(&deps_dir).unwrap();
@@ -1253,7 +1253,7 @@ pub fn val_b() -> u32 {
 async fn m13_e2e_isolated_local_rlib_producer_records_overlay_digest_and_no_host_recipe() {
     let tmp = TempDir::new().unwrap();
     let src_dir = tmp.path().join("src");
-    let deps_dir = tmp.path().join("target/bwob/debug/deps");
+    let deps_dir = tmp.path().join("target/shardc/debug/deps");
     fs::create_dir_all(&src_dir).unwrap();
     fs::create_dir_all(&deps_dir).unwrap();
 

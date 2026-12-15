@@ -47,7 +47,7 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "RUSTC_WRAPPER",
     "RUSTC_WORKSPACE_WRAPPER",
     "RUSTDOC",
-    "SHARDC_BWOB",
+    "SHARDC_THIN_TARGET",
     "SHARDC_REAL_RUSTDOC",
     "CARGO_MANIFEST_DIR",
     "OUT_DIR",
@@ -121,7 +121,7 @@ impl ClientTestEnv {
                 cmd.env_remove(key);
             }
         }
-        cmd.env("SHARDC_BWOB", "0")
+        cmd.env("SHARDC_THIN_TARGET", "0")
             .env("SHARDC_DATA_DIR", &self.client_data_dir)
             .env("SHARDC_DAEMON_SOCKET", &self.daemon_socket)
             .env("XDG_CONFIG_HOME", &self.xdg_config_home)
