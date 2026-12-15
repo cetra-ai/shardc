@@ -11,11 +11,12 @@ use rusqlite::{Connection, OptionalExtension, params};
 const PUBLIC_NAMESPACE: &str = "public";
 
 const UPSERT_VISIBILITY_SQL: &str = "INSERT INTO cas_visibility (
-        namespace, digest, size_bytes, last_accessed_ns
-    ) VALUES (?1, ?2, ?3, ?4)
+        namespace, digest, size_bytes, last_accessed_ns, is_linked_binary
+    ) VALUES (?1, ?2, ?3, ?4, ?5)
     ON CONFLICT(namespace, digest) DO UPDATE SET
         size_bytes = excluded.size_bytes,
-        last_accessed_ns = excluded.last_accessed_ns";
+        last_accessed_ns = excluded.last_accessed_ns,
+        is_linked_binary = MIN(cas_visibility.is_linked_binary, excluded.is_linked_binary)";
 
 #[derive(Default)]
 struct VisibilityCache {
@@ -196,6 +197,7 @@ impl CasVisibilityStore {
                  digest TEXT NOT NULL,
                  size_bytes INTEGER NOT NULL,
                  last_accessed_ns INTEGER NOT NULL,
+                 is_linked_binary INTEGER NOT NULL DEFAULT 0,
                  PRIMARY KEY (namespace, digest)
              );
              CREATE INDEX IF NOT EXISTS idx_cas_visibility_digest ON cas_visibility(digest);
@@ -204,6 +206,35 @@ impl CasVisibilityStore {
         .with_context(|| {
             format!(
                 "failed to initialize cas_visibility schema in {}",
+                path.display()
+            )
+        })?;
+
+        let has_is_linked_binary = {
+            let mut stmt = conn.prepare("PRAGMA table_info(cas_visibility)")?;
+            let cols: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<Result<Vec<_>, _>>()?;
+            cols.iter().any(|c| c == "is_linked_binary")
+        };
+        if !has_is_linked_binary {
+            conn.execute_batch(
+                "ALTER TABLE cas_visibility ADD COLUMN is_linked_binary INTEGER NOT NULL DEFAULT 0;",
+            )
+            .with_context(|| {
+                format!(
+                    "failed to migrate cas_visibility schema in {}",
+                    path.display()
+                )
+            })?;
+        }
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_cas_visibility_ns_evict
+                 ON cas_visibility(namespace, is_linked_binary DESC, last_accessed_ns ASC);",
+        )
+        .with_context(|| {
+            format!(
+                "failed to create cas_visibility eviction index in {}",
                 path.display()
             )
         })?;
@@ -327,12 +358,27 @@ impl CasVisibilityStore {
             .is_some_and(|namespaces| !namespaces.is_empty())
     }
 
-    /// Records `(namespace, digest, size_bytes)`. Duplicate `(namespace, digest)` updates
-    /// `last_accessed_ns` without double-counting `ns_stats` (if size differs, adjusts `ns_stats`
-    /// delta). Rejects empty `namespace` or `size_bytes > i64::MAX as u64`.
+    /// Records `(namespace, digest, size_bytes)` with `is_linked_binary = false`.
+    /// Duplicate `(namespace, digest)` updates `last_accessed_ns` without double-counting
+    /// `ns_stats` (if size differs, adjusts `ns_stats` delta). Rejects empty `namespace` or
+    /// `size_bytes > i64::MAX as u64`.
     pub fn record_blob(&self, namespace: &str, digest: &str, size_bytes: u64) -> anyhow::Result<()> {
+        self.record_blob_with_kind(namespace, digest, size_bytes, false)
+    }
+
+    /// Records `(namespace, digest, size_bytes)` tagging whether the blob came from a linked
+    /// binary output. On conflict, `is_linked_binary` preserves `0` via `MIN` so shared
+    /// non-binary dependency blobs are never reclassified as binary-only.
+    pub fn record_blob_with_kind(
+        &self,
+        namespace: &str,
+        digest: &str,
+        size_bytes: u64,
+        is_linked_binary: bool,
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(!namespace.is_empty(), "cas_visibility namespace must not be empty");
         let size_i64 = size_to_sql_i64(size_bytes)?;
+        let kind_i64 = i64::from(is_linked_binary);
 
         let mut db = self
             .db
@@ -341,7 +387,7 @@ impl CasVisibilityStore {
         let ts_ns = next_ts_ns(&mut db);
         db.conn.execute(
             UPSERT_VISIBILITY_SQL,
-            params![namespace, digest, size_i64, ts_ns],
+            params![namespace, digest, size_i64, ts_ns, kind_i64],
         )?;
 
         let mut cache = self
@@ -352,8 +398,20 @@ impl CasVisibilityStore {
         Ok(())
     }
 
-    /// Records a batch of `(digest, size_bytes)` in a single SQLite transaction.
+    /// Records a batch of `(digest, size_bytes)` with `is_linked_binary = false` in a single
+    /// SQLite transaction.
     pub fn record_blobs_batch(&self, namespace: &str, blobs: &[(String, u64)]) -> anyhow::Result<()> {
+        self.record_blobs_batch_with_kind(namespace, blobs, false)
+    }
+
+    /// Records a batch of `(digest, size_bytes)` in a single SQLite transaction, tagging each
+    /// row with `is_linked_binary` (preserving `0` on conflict via `MIN`).
+    pub fn record_blobs_batch_with_kind(
+        &self,
+        namespace: &str,
+        blobs: &[(String, u64)],
+        is_linked_binary: bool,
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(!namespace.is_empty(), "cas_visibility namespace must not be empty");
         let mut validated = Vec::with_capacity(blobs.len());
         for (digest, size_bytes) in blobs {
@@ -362,6 +420,7 @@ impl CasVisibilityStore {
         if validated.is_empty() {
             return Ok(());
         }
+        let kind_i64 = i64::from(is_linked_binary);
 
         let mut db = self
             .db
@@ -373,7 +432,7 @@ impl CasVisibilityStore {
             let mut stmt = tx.prepare(UPSERT_VISIBILITY_SQL)?;
             for (digest, _, size_i64) in &validated {
                 let ts_ns = next_ts_ns_val(last_ts_ns);
-                stmt.execute(params![namespace, digest, size_i64, ts_ns])?;
+                stmt.execute(params![namespace, digest, size_i64, ts_ns, kind_i64])?;
             }
         }
         tx.commit()?;
@@ -388,8 +447,9 @@ impl CasVisibilityStore {
         Ok(())
     }
 
-    /// Returns up to `limit` oldest `(digest, size_bytes)` entries for `namespace` starting at `offset`,
-    /// ordered by `last_accessed_ns ASC, rowid ASC` (uses `idx_cas_visibility_ns_lru`).
+    /// Returns up to `limit` `(digest, size_bytes)` eviction candidates for `namespace` starting
+    /// at `offset`, prioritizing linked-binary blobs (`is_linked_binary DESC`) oldest-first
+    /// (`last_accessed_ns ASC, rowid ASC`) via `idx_cas_visibility_ns_evict`.
     pub fn lru_digests_for_namespace(
         &self,
         namespace: &str,
@@ -410,7 +470,7 @@ impl CasVisibilityStore {
             "SELECT digest, size_bytes
              FROM cas_visibility
              WHERE namespace = ?1
-             ORDER BY last_accessed_ns ASC, rowid ASC
+             ORDER BY is_linked_binary DESC, last_accessed_ns ASC, rowid ASC
              LIMIT ?2 OFFSET ?3",
         )?;
         let rows = stmt.query_map(params![namespace, limit_i64, offset_i64], |row| {
@@ -426,6 +486,55 @@ impl CasVisibilityStore {
             out.push((digest, size_bytes));
         }
         Ok(out)
+    }
+
+    /// Atomically removes `(namespace, digest)` iff it exists and `is_linked_binary != 0`.
+    /// Returns `Ok(None)` without modifying DB or cache if missing or `is_linked_binary == 0`;
+    /// otherwise returns `Ok(Some((removed_size_bytes, is_now_unreferenced)))`.
+    pub fn remove_namespace_digest_if_linked_binary(
+        &self,
+        namespace: &str,
+        digest: &str,
+    ) -> anyhow::Result<Option<(u64, bool)>> {
+        if namespace.is_empty() {
+            return Ok(None);
+        }
+
+        let mut db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("cas_visibility db mutex poisoned"))?;
+        let tx = db.conn.transaction()?;
+        let row: Option<(i64, i64)> = tx
+            .query_row(
+                "SELECT size_bytes, is_linked_binary FROM cas_visibility WHERE namespace = ?1 AND digest = ?2",
+                params![namespace, digest],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((size_raw, is_linked_binary)) = row else {
+            return Ok(None);
+        };
+        if is_linked_binary == 0 {
+            return Ok(None);
+        }
+        let size_bytes = u64::try_from(size_raw)
+            .with_context(|| format!("negative size_bytes {size_raw} in cas_visibility"))?;
+        let deleted = tx.execute(
+            "DELETE FROM cas_visibility WHERE namespace = ?1 AND digest = ?2 AND is_linked_binary != 0",
+            params![namespace, digest],
+        )?;
+        if deleted == 0 {
+            return Ok(None);
+        }
+        tx.commit()?;
+
+        let mut cache = self
+            .cache
+            .write()
+            .map_err(|_| anyhow::anyhow!("cas_visibility cache lock poisoned"))?;
+        let (_, is_now_unreferenced) = cache.remove_namespace_digest(namespace, digest);
+        Ok(Some((size_bytes, is_now_unreferenced)))
     }
 
     /// Removes `(namespace, digest)` from SQLite and in-memory cache.
@@ -982,5 +1091,151 @@ mod tests {
         assert!(reloaded.is_visible("globex", "d_shared"));
         assert!(!reloaded.is_referenced("d_priv_1"));
         assert!(!reloaded.is_referenced("d_priv_2"));
+    }
+
+    #[test]
+    fn lru_evicts_linked_binaries_before_rlibs_and_preserves_shared_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("cas-vis-linked-bin.db");
+
+        // 1. Legacy schema migration: create DB without is_linked_binary column and populate rows.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE cas_visibility (
+                     namespace TEXT NOT NULL,
+                     digest TEXT NOT NULL,
+                     size_bytes INTEGER NOT NULL,
+                     last_accessed_ns INTEGER NOT NULL,
+                     PRIMARY KEY (namespace, digest)
+                 );
+                 CREATE INDEX idx_cas_visibility_digest ON cas_visibility(digest);
+                 CREATE INDEX idx_cas_visibility_ns_lru ON cas_visibility(namespace, last_accessed_ns);
+                 INSERT INTO cas_visibility (namespace, digest, size_bytes, last_accessed_ns)
+                 VALUES ('ten_1', 'rlib_legacy', 111, 10);",
+            )
+            .unwrap();
+        }
+
+        let store = CasVisibilityStore::open(&db_path).unwrap();
+        assert!(store.is_visible("ten_1", "rlib_legacy"));
+        assert_eq!(store.namespace_stats("ten_1"), (1, 111));
+        assert_eq!(
+            store
+                .remove_namespace_digest_if_linked_binary("ten_1", "rlib_legacy")
+                .unwrap(),
+            None,
+            "legacy rows must default to is_linked_binary = 0"
+        );
+        assert!(store.is_visible("ten_1", "rlib_legacy"));
+
+        // 2. Record older non-binary blobs, then newer linked-binary blobs.
+        store.record_blob("ten_1", "rlib_old", 200).unwrap();
+        store
+            .record_blobs_batch_with_kind(
+                "ten_1",
+                &[
+                    ("bin_1".to_string(), 1000),
+                    ("bin_2".to_string(), 2000),
+                ],
+                true,
+            )
+            .unwrap();
+        store
+            .record_blob_with_kind("ten_1", "bin_3", 3000, true)
+            .unwrap();
+
+        // LRU order must yield all linked binaries oldest-first BEFORE any rlib.
+        assert_eq!(
+            store.lru_digests_for_namespace("ten_1", 10, 0).unwrap(),
+            vec![
+                ("bin_1".to_string(), 1000),
+                ("bin_2".to_string(), 2000),
+                ("bin_3".to_string(), 3000),
+                ("rlib_legacy".to_string(), 111),
+                ("rlib_old".to_string(), 200),
+            ]
+        );
+
+        // 3. MIN semantics on conflict: true -> false becomes 0; false -> true stays 0.
+        store
+            .record_blob_with_kind("ten_1", "shared_bin_then_rlib", 400, true)
+            .unwrap();
+        store
+            .record_blob_with_kind("ten_1", "shared_bin_then_rlib", 400, false)
+            .unwrap();
+
+        store
+            .record_blob_with_kind("ten_1", "shared_rlib_then_bin", 500, false)
+            .unwrap();
+        store
+            .record_blob_with_kind("ten_1", "shared_rlib_then_bin", 500, true)
+            .unwrap();
+
+        assert_eq!(
+            store
+                .remove_namespace_digest_if_linked_binary("ten_1", "shared_bin_then_rlib")
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .remove_namespace_digest_if_linked_binary("ten_1", "shared_rlib_then_bin")
+                .unwrap(),
+            None
+        );
+        assert!(store.is_visible("ten_1", "shared_bin_then_rlib"));
+        assert!(store.is_visible("ten_1", "shared_rlib_then_bin"));
+
+        // 4. Conditional removal deletes binary-only rows and tracks unreferenced status.
+        assert_eq!(
+            store
+                .remove_namespace_digest_if_linked_binary("", "bin_1")
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .remove_namespace_digest_if_linked_binary("ten_1", "missing")
+                .unwrap(),
+            None
+        );
+        store
+            .record_blob_with_kind("ten_2", "bin_1", 1000, true)
+            .unwrap();
+        assert_eq!(
+            store
+                .remove_namespace_digest_if_linked_binary("ten_1", "bin_1")
+                .unwrap(),
+            Some((1000, false))
+        );
+        assert!(!store.is_visible("ten_1", "bin_1"));
+        assert!(store.is_referenced("bin_1"));
+        assert_eq!(
+            store
+                .remove_namespace_digest_if_linked_binary("ten_2", "bin_1")
+                .unwrap(),
+            Some((1000, true))
+        );
+        assert!(!store.is_referenced("bin_1"));
+
+        // 5. Reopen idempotently and confirm persisted ordering & stats.
+        drop(store);
+        let reopened = CasVisibilityStore::open(&db_path).unwrap();
+        assert_eq!(
+            reopened.lru_digests_for_namespace("ten_1", 10, 0).unwrap(),
+            vec![
+                ("bin_2".to_string(), 2000),
+                ("bin_3".to_string(), 3000),
+                ("rlib_legacy".to_string(), 111),
+                ("rlib_old".to_string(), 200),
+                ("shared_bin_then_rlib".to_string(), 400),
+                ("shared_rlib_then_bin".to_string(), 500),
+            ]
+        );
+        assert_eq!(
+            reopened.namespace_stats("ten_1"),
+            (6, 2000 + 3000 + 111 + 200 + 400 + 500)
+        );
     }
 }
