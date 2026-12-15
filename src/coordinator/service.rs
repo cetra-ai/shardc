@@ -9251,14 +9251,29 @@ impl BuildTelemetryService for BuildTelemetryServiceImpl {
                 Some(raw)
             }
         };
+        let cursor = req
+            .cursor
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(crate::coordinator::builds::decode_list_builds_cursor)
+            .transpose()
+            .map_err(|e| Status::invalid_argument(format!("invalid cursor: {e}")))?;
         let target_tenant =
             resolve_list_builds_target_tenant(&principal, req.tenant_id.as_deref())?;
+        if let (Some(tid), Some(c)) = (&target_tenant, &cursor)
+            && c.tenant_id != *tid
+        {
+            return Err(Status::invalid_argument(
+                "cursor does not match requested tenant",
+            ));
+        }
 
         let builds = Arc::clone(&self.state.builds);
         let limit = req.limit;
         let from_unix_ms = req.from_unix_ms;
         let query = req.query;
-        let (summaries, aggregates) = tokio::task::spawn_blocking(move || match target_tenant {
+        let page = tokio::task::spawn_blocking(move || match target_tenant {
             Some(tid) => builds.list_builds(
                 &tid,
                 limit,
@@ -9266,6 +9281,7 @@ impl BuildTelemetryService for BuildTelemetryServiceImpl {
                 status,
                 source,
                 query.as_deref(),
+                cursor.as_ref(),
             ),
             None => builds.list_builds_all_tenants(
                 limit,
@@ -9273,6 +9289,7 @@ impl BuildTelemetryService for BuildTelemetryServiceImpl {
                 status,
                 source,
                 query.as_deref(),
+                cursor.as_ref(),
             ),
         })
         .await
@@ -9280,8 +9297,10 @@ impl BuildTelemetryService for BuildTelemetryServiceImpl {
         .map_err(|e| Status::internal(format!("failed to list build telemetry: {e}")))?;
 
         Ok(Response::new(ListBuildsResponse {
-            builds: summaries,
-            aggregates: Some(aggregates),
+            builds: page.builds,
+            aggregates: Some(page.aggregates),
+            next_cursor: page.next_cursor,
+            has_more: page.has_more,
         }))
     }
 
@@ -21776,6 +21795,17 @@ mod tests {
         );
         assert_eq!(
             acme_bt
+                .list_builds(ListBuildsRequest {
+                    cursor: Some("not-a-valid-cursor".to_string()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            Code::InvalidArgument
+        );
+        assert_eq!(
+            acme_bt
                 .get_build(GetBuildRequest {
                     tenant_id: None,
                     build_id: "   ".to_string(),
@@ -21882,6 +21912,38 @@ mod tests {
             .unwrap()
             .into_inner();
         assert_eq!(admin_get_acme.summary.unwrap().build_id, acme_build_id);
+
+        // Mismatched-tenant cursor must be rejected with InvalidArgument (both for tenant and scoped admin).
+        let globex_cursor = crate::coordinator::builds::encode_list_builds_cursor(
+            &crate::coordinator::builds::ListBuildsCursor {
+                started_at_unix_ms: 1_700_000_000_000,
+                build_id: globex_build_id.clone(),
+                tenant_id: "globex".to_string(),
+            },
+        );
+        assert_eq!(
+            acme_bt
+                .list_builds(ListBuildsRequest {
+                    cursor: Some(globex_cursor.clone()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            Code::InvalidArgument
+        );
+        assert_eq!(
+            admin_bt
+                .list_builds(ListBuildsRequest {
+                    tenant_id: Some("acme".to_string()),
+                    cursor: Some(globex_cursor),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            Code::InvalidArgument
+        );
 
         // 6. Suspension: ReportBuild blocked with PermissionDenied, ListBuilds/GetBuild succeed!
         admin_cli

@@ -995,6 +995,56 @@ async fn m10b_e2e_shardc_cargo_reports_cold_warm_and_compile_error_with_secret_r
     assert_eq!(failed_list.builds.len(), 1);
     let failed_build_id = &failed_list.builds[0].build_id;
 
+    // Keyset cursor pagination across the 3 recorded acme builds (limit = 2 -> 2 + 1).
+    let all_three = acme_bt
+        .list_builds(ListBuildsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(all_three.builds.len(), 3);
+    assert!(!all_three.has_more);
+    assert!(all_three.next_cursor.is_none());
+
+    let page1 = acme_bt
+        .list_builds(ListBuildsRequest {
+            limit: 2,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(page1.builds.len(), 2);
+    assert!(page1.has_more);
+    assert!(page1.next_cursor.is_some());
+    assert_eq!(page1.aggregates.as_ref().unwrap().total_builds, 3);
+
+    let page2 = acme_bt
+        .list_builds(ListBuildsRequest {
+            limit: 2,
+            cursor: page1.next_cursor.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(page2.builds.len(), 1);
+    assert!(!page2.has_more);
+    assert!(page2.next_cursor.is_none());
+    assert_eq!(page2.aggregates.as_ref().unwrap().total_builds, 3);
+
+    let paged_ids: Vec<&str> = page1
+        .builds
+        .iter()
+        .chain(page2.builds.iter())
+        .map(|b| b.build_id.as_str())
+        .collect();
+    let expected_ids: Vec<&str> = all_three
+        .builds
+        .iter()
+        .map(|b| b.build_id.as_str())
+        .collect();
+    assert_eq!(paged_ids, expected_ids);
+
     let failed_detail = acme_bt
         .get_build(GetBuildRequest {
             tenant_id: None,

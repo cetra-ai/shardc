@@ -1084,7 +1084,55 @@ async fn m15a_admin_cross_tenant_list_builds_and_tenant_isolation() {
         assert_eq!(resp.builds[2].build_id, acme_pass_id);
         assert_eq!(resp.builds[2].tenant_id, "acme");
         assert_eq!(resp.aggregates.unwrap().total_builds, 3);
+        assert!(!resp.has_more);
+        assert!(resp.next_cursor.is_none());
     }
+
+    // Cross-tenant Admin keyset cursor pagination (limit = 2 -> [beta_fail, acme_fail], then [acme_pass]).
+    let page1 = admin_bt
+        .list_builds(ListBuildsRequest {
+            tenant_id: None,
+            limit: 2,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(page1.builds.len(), 2);
+    assert_eq!(page1.builds[0].build_id, beta_fail_id);
+    assert_eq!(page1.builds[1].build_id, acme_fail_id);
+    assert!(page1.has_more);
+    assert!(page1.next_cursor.is_some());
+    assert_eq!(page1.aggregates.unwrap().total_builds, 3);
+
+    let page2 = admin_bt
+        .list_builds(ListBuildsRequest {
+            tenant_id: None,
+            limit: 2,
+            cursor: page1.next_cursor.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(page2.builds.len(), 1);
+    assert_eq!(page2.builds[0].build_id, acme_pass_id);
+    assert!(!page2.has_more);
+    assert!(page2.next_cursor.is_none());
+    assert_eq!(page2.aggregates.unwrap().total_builds, 3);
+
+    // Malformed cursor returns InvalidArgument.
+    assert_eq!(
+        admin_bt
+            .list_builds(ListBuildsRequest {
+                cursor: Some("v1:bad:cursor".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
 
     // Cross-tenant status filter.
     let failed = admin_bt

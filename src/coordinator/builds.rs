@@ -27,6 +27,7 @@ const MAX_BUILD_ESTIMATED_LOCAL_MS: u64 = 86_400_000 * 1024;
 const MAX_BWOB_BYTES_SKIPPED: u64 = 100 * 1024 * 1024 * 1024;
 const MAX_COUNT_MAP_KEYS: usize = 32;
 const MAX_DEPS_PER_SPAN: usize = 256;
+pub const MAX_LIST_CURSOR_BYTES: usize = 512;
 
 const BUILDS_SCHEMA_SQL: &str = "
 PRAGMA journal_mode = WAL;
@@ -65,6 +66,12 @@ CREATE INDEX IF NOT EXISTS idx_builds_started
     ON builds(started_at_unix_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_builds_status_started
     ON builds(status, started_at_unix_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_builds_tenant_started_keyset
+    ON builds(tenant_id, started_at_unix_ms DESC, build_id DESC);
+CREATE INDEX IF NOT EXISTS idx_builds_started_keyset
+    ON builds(started_at_unix_ms DESC, build_id DESC, tenant_id DESC);
+CREATE INDEX IF NOT EXISTS idx_builds_status_started_keyset
+    ON builds(status, started_at_unix_ms DESC, build_id DESC, tenant_id DESC);
 ";
 
 const LIST_ALL_TENANTS_SQL: &str = "
@@ -98,8 +105,14 @@ SELECT
        OR command LIKE ?3 ESCAPE '\\'
        OR crate_names_index LIKE ?3 ESCAPE '\\'
    ))
- ORDER BY started_at_unix_ms DESC, rowid DESC
- LIMIT ?4";
+   AND (
+       ?4 IS NULL
+       OR started_at_unix_ms < ?4
+       OR (started_at_unix_ms = ?4 AND build_id < ?5)
+       OR (started_at_unix_ms = ?4 AND build_id = ?5 AND tenant_id < ?6)
+   )
+ ORDER BY started_at_unix_ms DESC, build_id DESC, tenant_id DESC
+ LIMIT ?7";
 
 const LIST_ALL_TENANTS_BY_STATUS_SQL: &str = "
 SELECT
@@ -133,8 +146,136 @@ SELECT
        OR command LIKE ?4 ESCAPE '\\'
        OR crate_names_index LIKE ?4 ESCAPE '\\'
    ))
- ORDER BY started_at_unix_ms DESC, rowid DESC
- LIMIT ?5";
+   AND (
+       ?5 IS NULL
+       OR started_at_unix_ms < ?5
+       OR (started_at_unix_ms = ?5 AND build_id < ?6)
+       OR (started_at_unix_ms = ?5 AND build_id = ?6 AND tenant_id < ?7)
+   )
+ ORDER BY started_at_unix_ms DESC, build_id DESC, tenant_id DESC
+ LIMIT ?8";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListBuildsCursor {
+    pub started_at_unix_ms: i64,
+    pub build_id: String,
+    pub tenant_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ListBuildsPage {
+    pub builds: Vec<BuildSummaryProto>,
+    pub aggregates: BuildAggregatesProto,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+}
+
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
+    let bytes = s.as_bytes();
+    if bytes.len() % 2 != 0 {
+        return Err("invalid hex length".to_string());
+    }
+    let nibble = |b: u8| -> Result<u8, String> {
+        match b {
+            b'0'..=b'9' => Ok(b - b'0'),
+            b'a'..=b'f' => Ok(b - b'a' + 10),
+            b'A'..=b'F' => Ok(b - b'A' + 10),
+            _ => Err("invalid hex character".to_string()),
+        }
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for chunk in bytes.chunks_exact(2) {
+        let hi = nibble(chunk[0])?;
+        let lo = nibble(chunk[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+pub fn encode_list_builds_cursor(cursor: &ListBuildsCursor) -> String {
+    format!(
+        "v1:{}:{}:{}",
+        cursor.started_at_unix_ms,
+        encode_hex_lower(cursor.build_id.as_bytes()),
+        encode_hex_lower(cursor.tenant_id.as_bytes()),
+    )
+}
+
+pub fn decode_list_builds_cursor(raw: &str) -> Result<ListBuildsCursor, String> {
+    if raw.is_empty() || raw.len() > MAX_LIST_CURSOR_BYTES {
+        return Err(format!("cursor must be 1..={MAX_LIST_CURSOR_BYTES} bytes"));
+    }
+    let mut parts = raw.split(':');
+    let version = parts.next().unwrap_or("");
+    let ts_str = parts.next().ok_or_else(|| "malformed cursor".to_string())?;
+    let build_hex = parts.next().ok_or_else(|| "malformed cursor".to_string())?;
+    let tenant_hex = parts.next().ok_or_else(|| "malformed cursor".to_string())?;
+    if parts.next().is_some() || version != "v1" {
+        return Err("unsupported or malformed cursor".to_string());
+    }
+    let started_at_unix_ms: i64 = ts_str
+        .parse()
+        .map_err(|_| "invalid cursor timestamp".to_string())?;
+    if started_at_unix_ms < 0 {
+        return Err("negative cursor timestamp".to_string());
+    }
+    let build_bytes = decode_hex(build_hex)?;
+    let build_id =
+        String::from_utf8(build_bytes).map_err(|_| "non-utf8 build_id in cursor".to_string())?;
+    if build_id.is_empty() {
+        return Err("empty build_id in cursor".to_string());
+    }
+    let tenant_bytes = decode_hex(tenant_hex)?;
+    let tenant_id = String::from_utf8(tenant_bytes)
+        .map_err(|_| "non-utf8 tenant_id in cursor".to_string())?;
+    if tenant_id.is_empty() {
+        return Err("empty tenant_id in cursor".to_string());
+    }
+    Ok(ListBuildsCursor {
+        started_at_unix_ms,
+        build_id,
+        tenant_id,
+    })
+}
+
+fn paginate_builds(
+    mut builds: Vec<BuildSummaryProto>,
+    effective_limit: u32,
+    aggregates: BuildAggregatesProto,
+) -> ListBuildsPage {
+    let limit_usize = effective_limit as usize;
+    let has_more = builds.len() > limit_usize;
+    if has_more {
+        builds.truncate(limit_usize);
+    }
+    let next_cursor = if has_more {
+        builds.last().map(|b| {
+            encode_list_builds_cursor(&ListBuildsCursor {
+                started_at_unix_ms: b.started_at_unix_ms as i64,
+                build_id: b.build_id.clone(),
+                tenant_id: b.tenant_id.clone(),
+            })
+        })
+    } else {
+        None
+    };
+    ListBuildsPage {
+        builds,
+        aggregates,
+        next_cursor,
+        has_more,
+    }
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct StoredCrateSpan {
@@ -686,7 +827,8 @@ impl BuildStore {
         status: Option<i32>,
         source: Option<i32>,
         query: Option<&str>,
-    ) -> anyhow::Result<(Vec<BuildSummaryProto>, BuildAggregatesProto)> {
+        cursor: Option<&ListBuildsCursor>,
+    ) -> anyhow::Result<ListBuildsPage> {
         let from_i64 = from_unix_ms
             .map(|v| {
                 i64::try_from(v)
@@ -701,11 +843,15 @@ impl BuildStore {
             .filter(|q| !q.is_empty())
             .map(escape_like_pattern);
 
-        let effective_limit = i64::from(if limit == 0 {
+        let effective_limit = if limit == 0 {
             DEFAULT_LIST_LIMIT
         } else {
             limit.min(MAX_LIST_LIMIT)
-        });
+        };
+        let fetch_limit = i64::from(effective_limit) + 1;
+
+        let cursor_ts = cursor.map(|c| c.started_at_unix_ms);
+        let cursor_bid = cursor.map(|c| c.build_id.as_str());
 
         let conn = self
             .db
@@ -781,8 +927,13 @@ impl BuildStore {
                    OR command LIKE ?5 ESCAPE '\\'
                    OR crate_names_index LIKE ?5 ESCAPE '\\'
                ))
-             ORDER BY started_at_unix_ms DESC, rowid DESC
-             LIMIT ?6",
+               AND (
+                   ?6 IS NULL
+                   OR started_at_unix_ms < ?6
+                   OR (started_at_unix_ms = ?6 AND build_id < ?7)
+               )
+             ORDER BY started_at_unix_ms DESC, build_id DESC
+             LIMIT ?8",
         )?;
 
         let rows = stmt.query_map(
@@ -792,7 +943,9 @@ impl BuildStore {
                 status_filter,
                 source_filter,
                 query_pattern,
-                effective_limit
+                cursor_ts,
+                cursor_bid,
+                fetch_limit
             ],
             summary_from_row,
         )?;
@@ -802,7 +955,7 @@ impl BuildStore {
             builds.push(row?);
         }
 
-        Ok((builds, aggregates))
+        Ok(paginate_builds(builds, effective_limit, aggregates))
     }
 
     /// Queries paginated/filtered build summaries and rolling `from_unix_ms` aggregates
@@ -814,7 +967,8 @@ impl BuildStore {
         status: Option<i32>,
         source: Option<i32>,
         query: Option<&str>,
-    ) -> anyhow::Result<(Vec<BuildSummaryProto>, BuildAggregatesProto)> {
+        cursor: Option<&ListBuildsCursor>,
+    ) -> anyhow::Result<ListBuildsPage> {
         let from_i64 = from_unix_ms
             .map(|v| {
                 i64::try_from(v)
@@ -829,11 +983,16 @@ impl BuildStore {
             .filter(|q| !q.is_empty())
             .map(escape_like_pattern);
 
-        let effective_limit = i64::from(if limit == 0 {
+        let effective_limit = if limit == 0 {
             DEFAULT_LIST_LIMIT
         } else {
             limit.min(MAX_LIST_LIMIT)
-        });
+        };
+        let fetch_limit = i64::from(effective_limit) + 1;
+
+        let cursor_ts = cursor.map(|c| c.started_at_unix_ms);
+        let cursor_bid = cursor.map(|c| c.build_id.as_str());
+        let cursor_tid = cursor.map(|c| c.tenant_id.as_str());
 
         let conn = self
             .db
@@ -884,7 +1043,10 @@ impl BuildStore {
                     from_i64,
                     source_filter,
                     query_pattern,
-                    effective_limit
+                    cursor_ts,
+                    cursor_bid,
+                    cursor_tid,
+                    fetch_limit
                 ],
                 summary_from_row,
             )?;
@@ -892,13 +1054,21 @@ impl BuildStore {
         } else {
             let mut stmt = conn.prepare(LIST_ALL_TENANTS_SQL)?;
             let rows = stmt.query_map(
-                params![from_i64, source_filter, query_pattern, effective_limit],
+                params![
+                    from_i64,
+                    source_filter,
+                    query_pattern,
+                    cursor_ts,
+                    cursor_bid,
+                    cursor_tid,
+                    fetch_limit
+                ],
                 summary_from_row,
             )?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
 
-        Ok((builds, aggregates))
+        Ok(paginate_builds(builds, effective_limit, aggregates))
     }
 
     /// Returns the full build summary and waterfall spans strictly scoped to `(tenant_id, build_id)`.
@@ -1030,7 +1200,8 @@ mod tests {
     fn build_store_record_list_search_get_tenant_isolation_retention_and_rate_limit() {
         // Empty store returns zero aggregates safely.
         let mem = BuildStore::in_memory();
-        let (empty_list, empty_agg) = mem.list_builds("nobody", 0, None, None, None, None).unwrap();
+        let empty_page = mem.list_builds("nobody", 0, None, None, None, None, None).unwrap();
+        let (empty_list, empty_agg) = (empty_page.builds, empty_page.aggregates);
         assert!(empty_list.is_empty());
         assert_eq!(empty_agg.total_builds, 0);
         assert_eq!(empty_agg.total_wall_ms, 0);
@@ -1138,7 +1309,8 @@ mod tests {
         assert_eq!(spans2[0].stderr_snippet, "error: [REDACTED]");
 
         // ListBuilds ordering (newest first), aggregates, filters, and ESCAPE '\' LIKE search.
-        let (all_acme, agg_acme) = store.list_builds("acme", 0, None, None, None, None).unwrap();
+        let acme_page = store.list_builds("acme", 0, None, None, None, None, None).unwrap();
+        let (all_acme, agg_acme) = (acme_page.builds, acme_page.aggregates);
         assert_eq!(all_acme.len(), 2);
         assert_eq!(all_acme[0].build_id, id2);
         assert_eq!(all_acme[1].build_id, id1);
@@ -1148,18 +1320,19 @@ mod tests {
         // from_unix_ms filters both list and aggregates; > i64::MAX rejected.
         assert!(
             store
-                .list_builds("acme", 0, Some((i64::MAX as u64) + 1), None, None, None)
+                .list_builds("acme", 0, Some((i64::MAX as u64) + 1), None, None, None, None)
                 .is_err()
         );
-        let (recent_acme, recent_agg) = store
-            .list_builds("acme", 0, Some(1_700_000_002_000), None, None, None)
+        let recent_page = store
+            .list_builds("acme", 0, Some(1_700_000_002_000), None, None, None, None)
             .unwrap();
+        let (recent_acme, recent_agg) = (recent_page.builds, recent_page.aggregates);
         assert_eq!(recent_acme.len(), 1);
         assert_eq!(recent_acme[0].build_id, id2);
         assert_eq!(recent_agg.total_builds, 1);
 
         // Status & source filtering.
-        let (failed_gh, _) = store
+        let failed_gh = store
             .list_builds(
                 "acme",
                 0,
@@ -1167,29 +1340,34 @@ mod tests {
                 Some(BuildStatusProto::BuildStatusFailed as i32),
                 Some(BuildSourceProto::BuildSourceGithubActions as i32),
                 None,
+                None,
             )
-            .unwrap();
+            .unwrap()
+            .builds;
         assert_eq!(failed_gh.len(), 1);
         assert_eq!(failed_gh[0].build_id, id2);
 
         // Substring query with SQL LIKE wildcards (`%` and `_`) escaped properly.
-        let (wildcard_hits, _) = store
-            .list_builds("acme", 0, None, None, None, Some("crate%name"))
-            .unwrap();
+        let wildcard_hits = store
+            .list_builds("acme", 0, None, None, None, Some("crate%name"), None)
+            .unwrap()
+            .builds;
         assert_eq!(wildcard_hits.len(), 1);
         assert_eq!(wildcard_hits[0].build_id, id2);
         // Literal `%` must NOT match `alpha_crate`!
-        let (no_wildcard_leak, _) = store
-            .list_builds("acme", 0, None, None, None, Some("alpha%crate"))
-            .unwrap();
+        let no_wildcard_leak = store
+            .list_builds("acme", 0, None, None, None, Some("alpha%crate"), None)
+            .unwrap()
+            .builds;
         assert!(no_wildcard_leak.is_empty());
 
         // Reopen file-backed DB verifies persistence.
         drop(store);
         let reopened = BuildStore::open(&db_path).unwrap();
-        let (reloaded_acme, _) = reopened
-            .list_builds("acme", 0, None, None, None, None)
-            .unwrap();
+        let reloaded_acme = reopened
+            .list_builds("acme", 0, None, None, None, None, None)
+            .unwrap()
+            .builds;
         assert_eq!(reloaded_acme.len(), 2);
 
         // High-watermark pruning at MAX_BUILDS_PER_TENANT (500) keeps newest 500 only.
@@ -1198,9 +1376,10 @@ mod tests {
                 .record_build("cap_tenant", sample_req(&format!("r/{i}"), 1_000 + i))
                 .unwrap();
         }
-        let (cap_page, cap_agg) = reopened
-            .list_builds("cap_tenant", 200, None, None, None, None)
+        let cap_res = reopened
+            .list_builds("cap_tenant", 200, None, None, None, None, None)
             .unwrap();
+        let (cap_page, cap_agg) = (cap_res.builds, cap_res.aggregates);
         assert_eq!(cap_agg.total_builds, MAX_BUILDS_PER_TENANT as u64);
         assert_eq!(cap_page.len(), 200);
         assert_eq!(cap_page[0].started_at_unix_ms, 1_000 + 504);
@@ -1211,9 +1390,10 @@ mod tests {
             .prune_expired(now_unix_secs() + BUILD_RETENTION_SECS + 10)
             .unwrap();
         assert_eq!(expired_count, 503); // 2 acme + 1 globex + 500 cap_tenant
-        let (after_prune, after_agg) = reopened
-            .list_builds("acme", 0, None, None, None, None)
+        let after_res = reopened
+            .list_builds("acme", 0, None, None, None, None, None)
             .unwrap();
+        let (after_prune, after_agg) = (after_res.builds, after_res.aggregates);
         assert!(after_prune.is_empty());
         assert_eq!(after_agg.total_builds, 0);
 
@@ -1356,9 +1536,10 @@ mod tests {
         assert!(!names.contains(&"fast_lib_0"));
 
         // ...yet fast_lib_0 remains searchable via crate_names_index (up to 4,096 incoming spans).
-        let (found, _) = store
-            .list_builds("acme", 0, None, None, None, Some("fast_lib_0"))
-            .unwrap();
+        let found = store
+            .list_builds("acme", 0, None, None, None, Some("fast_lib_0"), None)
+            .unwrap()
+            .builds;
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].build_id, build_id);
     }
@@ -1508,7 +1689,10 @@ mod tests {
             Some(&3)
         );
 
-        let (listed, _) = store.list_builds("acme", 10, None, None, None, None).unwrap();
+        let listed = store
+            .list_builds("acme", 10, None, None, None, None, None)
+            .unwrap()
+            .builds;
         let listed_cap = listed.iter().find(|b| b.build_id == cap_id).unwrap();
         assert_eq!(
             listed_cap.offload_category_counts,
@@ -1597,9 +1781,10 @@ mod tests {
     fn list_builds_all_tenants_merges_and_orders_across_tenants() {
         let store = BuildStore::in_memory();
 
-        let (empty_list, empty_agg) = store
-            .list_builds_all_tenants(0, None, None, None, None)
+        let empty_page = store
+            .list_builds_all_tenants(0, None, None, None, None, None)
             .unwrap();
+        let (empty_list, empty_agg) = (empty_page.builds, empty_page.aggregates);
         assert!(empty_list.is_empty());
         assert_eq!(empty_agg.total_builds, 0);
         assert_eq!(empty_agg.total_wall_ms, 0);
@@ -1629,9 +1814,10 @@ mod tests {
         let id_beta_mid = store.record_build("beta", beta_mid).unwrap();
         let id_acme_late = store.record_build("acme", acme_late).unwrap();
 
-        let (builds, agg) = store
-            .list_builds_all_tenants(0, None, None, None, None)
+        let all_page = store
+            .list_builds_all_tenants(0, None, None, None, None, None)
             .unwrap();
+        let (builds, agg) = (all_page.builds, all_page.aggregates);
         assert_eq!(builds.len(), 3);
         assert_eq!(builds[0].build_id, id_acme_late);
         assert_eq!(builds[0].tenant_id, "acme");
@@ -1653,7 +1839,7 @@ mod tests {
 
         assert!(
             store
-                .list_builds_all_tenants(0, Some((i64::MAX as u64) + 1), None, None, None)
+                .list_builds_all_tenants(0, Some((i64::MAX as u64) + 1), None, None, None, None)
                 .is_err()
         );
 
@@ -1678,81 +1864,94 @@ mod tests {
         let id_beta = store.record_build("beta_org", req_beta).unwrap();
 
         // Status filtering (Passed vs Failed; 0 is treated as unfiltered).
-        let (passed, _) = store
+        let passed = store
             .list_builds_all_tenants(
                 0,
                 None,
                 Some(BuildStatusProto::BuildStatusPassed as i32),
                 None,
                 None,
+                None,
             )
-            .unwrap();
+            .unwrap()
+            .builds;
         assert_eq!(passed.len(), 1);
         assert_eq!(passed[0].build_id, id_acme);
 
-        let (failed, _) = store
+        let failed = store
             .list_builds_all_tenants(
                 0,
                 None,
                 Some(BuildStatusProto::BuildStatusFailed as i32),
                 None,
                 None,
+                None,
             )
-            .unwrap();
+            .unwrap()
+            .builds;
         assert_eq!(failed.len(), 1);
         assert_eq!(failed[0].build_id, id_beta);
 
-        let (unfiltered_zero, _) = store
-            .list_builds_all_tenants(0, None, Some(0), Some(0), Some("   "))
-            .unwrap();
+        let unfiltered_zero = store
+            .list_builds_all_tenants(0, None, Some(0), Some(0), Some("   "), None)
+            .unwrap()
+            .builds;
         assert_eq!(unfiltered_zero.len(), 2);
 
         // Source filtering.
-        let (gh_only, _) = store
+        let gh_only = store
             .list_builds_all_tenants(
                 0,
                 None,
                 None,
                 Some(BuildSourceProto::BuildSourceGithubActions as i32),
                 None,
+                None,
             )
-            .unwrap();
+            .unwrap()
+            .builds;
         assert_eq!(gh_only.len(), 1);
         assert_eq!(gh_only[0].build_id, id_beta);
 
         // Query matches tenant_id, repo, and crate_names_index with % / _ escaping.
-        let (by_tenant, _) = store
-            .list_builds_all_tenants(0, None, None, None, Some("beta_org"))
-            .unwrap();
+        let by_tenant = store
+            .list_builds_all_tenants(0, None, None, None, Some("beta_org"), None)
+            .unwrap()
+            .builds;
         assert_eq!(by_tenant.len(), 1);
         assert_eq!(by_tenant[0].build_id, id_beta);
 
-        let (no_underscore_wildcard, _) = store
-            .list_builds_all_tenants(0, None, None, None, Some("betaXorg"))
-            .unwrap();
+        let no_underscore_wildcard = store
+            .list_builds_all_tenants(0, None, None, None, Some("betaXorg"), None)
+            .unwrap()
+            .builds;
         assert!(no_underscore_wildcard.is_empty());
 
-        let (by_repo, _) = store
-            .list_builds_all_tenants(0, None, None, None, Some("core_lib"))
-            .unwrap();
+        let by_repo = store
+            .list_builds_all_tenants(0, None, None, None, Some("core_lib"), None)
+            .unwrap()
+            .builds;
         assert_eq!(by_repo.len(), 1);
         assert_eq!(by_repo[0].build_id, id_acme);
 
-        let (by_crate_escaped, _) = store
-            .list_builds_all_tenants(0, None, None, None, Some("crate%name"))
-            .unwrap();
+        let by_crate_escaped = store
+            .list_builds_all_tenants(0, None, None, None, Some("crate%name"), None)
+            .unwrap()
+            .builds;
         assert_eq!(by_crate_escaped.len(), 1);
         assert_eq!(by_crate_escaped[0].build_id, id_beta);
 
-        let (no_percent_leak, _) = store
-            .list_builds_all_tenants(0, None, None, None, Some("alpha%crate"))
-            .unwrap();
+        let no_percent_leak = store
+            .list_builds_all_tenants(0, None, None, None, Some("alpha%crate"), None)
+            .unwrap()
+            .builds;
         assert!(no_percent_leak.is_empty());
 
         // from_unix_ms filters both list and aggregates.
-        let (recent_list, recent_agg) = store
-            .list_builds_all_tenants(0, Some(1_700_000_020_000), None, None, None)
+        let recent_res = store
+            .list_builds_all_tenants(0, Some(1_700_000_020_000), None, None, None, None)
             .unwrap();
+        let (recent_list, recent_agg) = (recent_res.builds, recent_res.aggregates);
         assert_eq!(recent_list.len(), 1);
         assert_eq!(recent_list[0].build_id, id_beta);
         assert_eq!(recent_agg.total_builds, 1);
@@ -1768,15 +1967,17 @@ mod tests {
                 .record_build(tenant, sample_req(&format!("bulk/{idx}"), 1_800_000_000_000 + idx))
                 .unwrap();
         }
-        let (default_page, all_agg) = store
-            .list_builds_all_tenants(0, None, None, None, None)
+        let default_res = store
+            .list_builds_all_tenants(0, None, None, None, None, None)
             .unwrap();
+        let (default_page, all_agg) = (default_res.builds, default_res.aggregates);
         assert_eq!(default_page.len(), DEFAULT_LIST_LIMIT as usize);
         assert_eq!(all_agg.total_builds, 222);
 
-        let (max_page, _) = store
-            .list_builds_all_tenants(999, None, None, None, None)
-            .unwrap();
+        let max_page = store
+            .list_builds_all_tenants(999, None, None, None, None, None)
+            .unwrap()
+            .builds;
         assert_eq!(max_page.len(), MAX_LIST_LIMIT as usize);
         assert_eq!(max_page[0].started_at_unix_ms, 1_800_000_000_219);
     }
@@ -1805,14 +2006,23 @@ mod tests {
                 &Option::<i64>::None,
                 &Option::<i32>::None,
                 &Option::<String>::None,
-                &50i64,
+                &Option::<i64>::None,
+                &Option::<&str>::None,
+                &Option::<&str>::None,
+                &51i64,
             ],
         );
         assert!(
             status_plan
                 .iter()
-                .any(|detail| detail.contains("idx_builds_status_started")),
-            "expected idx_builds_status_started in query plan, got: {status_plan:?}"
+                .any(|detail| detail.contains("idx_builds_status_started_keyset")),
+            "expected idx_builds_status_started_keyset in query plan, got: {status_plan:?}"
+        );
+        assert!(
+            !status_plan
+                .iter()
+                .any(|detail| detail.contains("USE TEMP B-TREE")),
+            "unexpected TEMP B-TREE in status query plan: {status_plan:?}"
         );
 
         let unfiltered_plan = explain(
@@ -1821,14 +2031,23 @@ mod tests {
                 &Option::<i64>::None,
                 &Option::<i32>::None,
                 &Option::<String>::None,
-                &50i64,
+                &Option::<i64>::None,
+                &Option::<&str>::None,
+                &Option::<&str>::None,
+                &51i64,
             ],
         );
         assert!(
             unfiltered_plan
                 .iter()
-                .any(|detail| detail.contains("idx_builds_started")),
-            "expected idx_builds_started in query plan, got: {unfiltered_plan:?}"
+                .any(|detail| detail.contains("idx_builds_started_keyset")),
+            "expected idx_builds_started_keyset in query plan, got: {unfiltered_plan:?}"
+        );
+        assert!(
+            !unfiltered_plan
+                .iter()
+                .any(|detail| detail.contains("USE TEMP B-TREE")),
+            "unexpected TEMP B-TREE in unfiltered query plan: {unfiltered_plan:?}"
         );
     }
 
@@ -2100,7 +2319,10 @@ mod tests {
         assert_eq!(got_long.client_version.len(), 32);
         assert!(got_long.client_version.starts_with("0.3.6-"));
 
-        let (listed, _) = store.list_builds("acme", 10, None, None, None, None).unwrap();
+        let listed = store
+            .list_builds("acme", 10, None, None, None, None, None)
+            .unwrap()
+            .builds;
         assert_eq!(
             listed
                 .iter()
@@ -2109,9 +2331,10 @@ mod tests {
                 .client_version,
             "0.3.6-rc1"
         );
-        let (all_listed, _) = store
-            .list_builds_all_tenants(10, None, None, None, None)
-            .unwrap();
+        let all_listed = store
+            .list_builds_all_tenants(10, None, None, None, None, None)
+            .unwrap()
+            .builds;
         assert_eq!(
             all_listed
                 .iter()
@@ -2119,6 +2342,160 @@ mod tests {
                 .unwrap()
                 .client_version,
             "0.3.6-rc1"
+        );
+    }
+
+    #[test]
+    fn list_builds_cursor_encode_decode_rejects_malformed() {
+        let cursor = ListBuildsCursor {
+            started_at_unix_ms: 1_700_000_123_456,
+            build_id: "bld_abc:123".to_string(),
+            tenant_id: "tenant:one".to_string(),
+        };
+        let encoded = encode_list_builds_cursor(&cursor);
+        assert_eq!(decode_list_builds_cursor(&encoded).unwrap(), cursor);
+
+        // Empty and oversized
+        assert!(decode_list_builds_cursor("").is_err());
+        let oversized = format!("v1:1:{}:{}", "61".repeat(260), "62");
+        assert!(oversized.len() > MAX_LIST_CURSOR_BYTES);
+        assert!(decode_list_builds_cursor(&oversized).is_err());
+
+        // Wrong version or wrong part count
+        assert!(decode_list_builds_cursor("v2:100:61:62").is_err());
+        assert!(decode_list_builds_cursor("v1:100:61").is_err());
+        assert!(decode_list_builds_cursor("v1:100:61:62:63").is_err());
+
+        // Negative or non-numeric timestamp
+        assert!(decode_list_builds_cursor("v1:-1:61:62").is_err());
+        assert!(decode_list_builds_cursor("v1:abc:61:62").is_err());
+
+        // Odd-length or non-hex, non-utf8, or empty decoded IDs
+        assert!(decode_list_builds_cursor("v1:100:6:62").is_err());
+        assert!(decode_list_builds_cursor("v1:100:zz:62").is_err());
+        assert!(decode_list_builds_cursor("v1:100:ff:62").is_err());
+        assert!(decode_list_builds_cursor("v1:100::62").is_err());
+        assert!(decode_list_builds_cursor("v1:100:61:").is_err());
+    }
+
+    #[test]
+    fn list_builds_keyset_pagination_walks_all_pages_including_timestamp_ties() {
+        let store = BuildStore::in_memory();
+
+        // Insert 7 builds: 5 sharing identical timestamp (tie-break on build_id DESC), plus 2 distinct.
+        let mut expected_ids = Vec::new();
+        for i in 0..5u64 {
+            let id = store
+                .record_build("acme", sample_req(&format!("tie/{i}"), 1_700_000_050_000))
+                .unwrap();
+            expected_ids.push((1_700_000_050_000u64, id));
+        }
+        let id_new = store
+            .record_build("acme", sample_req("new/1", 1_700_000_060_000))
+            .unwrap();
+        expected_ids.push((1_700_000_060_000u64, id_new));
+        let id_old = store
+            .record_build("acme", sample_req("old/1", 1_700_000_040_000))
+            .unwrap();
+        expected_ids.push((1_700_000_040_000u64, id_old));
+
+        // Sort expected by (started_at_unix_ms DESC, build_id DESC).
+        expected_ids.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+        let mut collected_ids = Vec::new();
+        let mut cursor: Option<ListBuildsCursor> = None;
+        let mut page_count = 0usize;
+        loop {
+            let page = store
+                .list_builds("acme", 2, None, None, None, None, cursor.as_ref())
+                .unwrap();
+            assert_eq!(page.aggregates.total_builds, 7);
+            page_count += 1;
+            collected_ids.extend(
+                page.builds
+                    .iter()
+                    .map(|b| (b.started_at_unix_ms, b.build_id.clone())),
+            );
+            if page.has_more {
+                let raw = page.next_cursor.expect("next_cursor when has_more=true");
+                cursor = Some(decode_list_builds_cursor(&raw).unwrap());
+            } else {
+                assert!(page.next_cursor.is_none());
+                break;
+            }
+        }
+        assert_eq!(page_count, 4); // 2 + 2 + 2 + 1
+        assert_eq!(collected_ids, expected_ids);
+    }
+
+    #[test]
+    fn list_builds_all_tenants_keyset_pagination_with_ties_and_status_filter() {
+        let store = BuildStore::in_memory();
+
+        // Create builds across tenants with identical timestamps AND identical build_id across tenants
+        // (PRIMARY KEY is (tenant_id, build_id)) to exercise the 3-column keyset tie-breaker!
+        {
+            let conn = store.db.lock().unwrap();
+            for (tenant, build_id, status, ts) in [
+                ("alpha", "bld_same", BuildStatusProto::BuildStatusFailed as i32, 1_700_000_100_000i64),
+                ("zeta", "bld_same", BuildStatusProto::BuildStatusFailed as i32, 1_700_000_100_000i64),
+                ("beta", "bld_other", BuildStatusProto::BuildStatusFailed as i32, 1_700_000_100_000i64),
+                ("gamma", "bld_newer", BuildStatusProto::BuildStatusFailed as i32, 1_700_000_200_000i64),
+                ("delta", "bld_passed", BuildStatusProto::BuildStatusPassed as i32, 1_700_000_300_000i64),
+            ] {
+                conn.execute(
+                    "INSERT INTO builds (
+                        tenant_id, build_id, repo, branch, commit_sha, command,
+                        source, status, started_at_unix_ms, wall_ms, estimated_local_ms,
+                        cache_hits, total_crates, bwob_bytes_skipped, peak_cores,
+                        crate_names_index, spans_json, created_at_unix_secs
+                    ) VALUES (?1, ?2, 'org/r', 'main', 'abc', 'cargo build',
+                        1, ?3, ?4, 100, 200, 1, 1, 0, 4, '', '[]', 1700000000)",
+                    params![tenant, build_id, status, ts],
+                )
+                .unwrap();
+            }
+        }
+
+        // Expected Failed order:
+        // 1. (200_000, bld_newer, gamma)
+        // 2. (100_000, bld_same, zeta)
+        // 3. (100_000, bld_same, alpha)
+        // 4. (100_000, bld_other, beta)
+        let mut seen = Vec::new();
+        let mut cursor: Option<ListBuildsCursor> = None;
+        loop {
+            let page = store
+                .list_builds_all_tenants(
+                    2,
+                    None,
+                    Some(BuildStatusProto::BuildStatusFailed as i32),
+                    None,
+                    None,
+                    cursor.as_ref(),
+                )
+                .unwrap();
+            assert_eq!(page.aggregates.total_builds, 5);
+            seen.extend(
+                page.builds
+                    .iter()
+                    .map(|b| (b.tenant_id.clone(), b.build_id.clone())),
+            );
+            if page.has_more {
+                cursor = Some(decode_list_builds_cursor(&page.next_cursor.unwrap()).unwrap());
+            } else {
+                assert!(page.next_cursor.is_none());
+                break;
+            }
+        }
+        assert_eq!(
+            seen,
+            vec![
+                ("gamma".to_string(), "bld_newer".to_string()),
+                ("zeta".to_string(), "bld_same".to_string()),
+                ("alpha".to_string(), "bld_same".to_string()),
+                ("beta".to_string(), "bld_other".to_string()),
+            ]
         );
     }
 }

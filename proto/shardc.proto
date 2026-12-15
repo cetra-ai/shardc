@@ -1263,11 +1263,16 @@ message ListBuildsRequest {
   optional BuildStatusProto status = 4;
   optional BuildSourceProto source = 5;
   optional string query = 6;
+  // Opaque keyset pagination cursor returned by a previous ListBuildsResponse.next_cursor.
+  optional string cursor = 7;
 }
 
 message ListBuildsResponse {
   repeated BuildSummaryProto builds = 1;
   BuildAggregatesProto aggregates = 2;
+  // Opaque cursor to fetch the next page when has_more is true.
+  optional string next_cursor = 3;
+  bool has_more = 4;
 }
 
 message GetBuildRequest {
