@@ -78,6 +78,9 @@ shardc worker \
 export SHARDC_COORDINATOR=http://192.168.1.10:9876
 shardc status
 cargo build --release
+
+# 5. Wipe local ./target and watch the shared cache rebuild in seconds
+cargo clean && cargo build --release
 ```
 
 ---
@@ -95,6 +98,9 @@ shardc login
 
 # 3. Run normal cargo commands across your terminal, AI agents, and worktrees
 cargo build --release
+
+# 4. Wipe local ./target and watch the shared cloud cache rebuild in seconds
+cargo clean && cargo build --release
 ```
 
 Flat team pricing with **unlimited seats, agent worktrees, and CI runners**:
