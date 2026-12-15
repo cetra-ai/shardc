@@ -5,7 +5,6 @@
 </a>
 
 [![shardc Cloud](https://img.shields.io/badge/Cloud-shardc.dev-f97316?style=flat-square&labelColor=18181b)](https://shardc.dev)
-[![Isolation](https://img.shields.io/badge/Isolation-KVM_microVMs-5ef2c2?style=flat-square&labelColor=18181b)](https://shardc.dev/#how-it-works)
 [![Platforms](https://img.shields.io/badge/Platforms-Linux_%26_macOS_Silicon-27272a?style=flat-square&labelColor=18181b)](#quickstart)
 [![License](https://img.shields.io/badge/License-FSL--1.1--ALv2-27272a?style=flat-square&labelColor=18181b)](LICENSE.md)
 
@@ -30,8 +29,8 @@
 - **Parallelizes even a single giant crate (LLVM CGU sharding)**<br />
   `shardc` fans out independent crates across workers and splits your biggest crate's LLVM codegen units across multiple servers, then links remotely.
 
-- **100% identical to local builds**<br />
-  Workers run the exact official `rustc` + LLVM for Linux and macOS Silicon, producing the exact same binary as compiling locally with **zero `Cargo.toml` changes**.
+- **100% identical to local builds, isolated in KVM microVMs**<br />
+  Workers run the exact official `rustc` + LLVM inside hardware-isolated **KVM microVMs** for Linux and macOS Silicon, producing the exact same binary as compiling locally with **zero `Cargo.toml` changes**.
 
 - **Silent fans, idle CPU, all-day battery**<br />
   Remote servers take the heat so your laptop stays cool, quiet, and unplugged for hours, even with **5+ coding agents** running.
