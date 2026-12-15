@@ -14,7 +14,8 @@ pub struct Config {
 
 pub const DEFAULT_THIN_TARGET_MAX_EXTERNAL_STATIC_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_CLIENT_CAS_POOL_SIZE: usize = 4;
-pub const DEFAULT_MAX_CACHED_BINARY_BYTES: u64 = 128 * 1024 * 1024;
+pub const DEFAULT_MAX_CACHED_BINARY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub const DEFAULT_MAX_CACHED_BINARIES_PER_TARGET: u64 = 3;
 pub const DEFAULT_MAX_CACHED_C_OBJECT_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_C_OBJECT_STDIO_BYTES: usize = 64 * 1024;
 pub const DEFAULT_COLD_SHARD_MIN_WORKSPACE_SOURCE_BYTES: u64 = 64 * 1024;
@@ -229,6 +230,7 @@ pub struct CoordinatorConfig {
     pub session_lease_max_fraction: f64,
     pub enable_bitcode_sharding: bool,
     pub max_cached_binary_bytes: u64,
+    pub max_cached_binaries_per_target: u64,
     pub cold_shard_min_workspace_source_bytes: u64,
     pub cold_shard_min_registry_source_bytes: u64,
     pub parallel_frontend_threads: u32,
@@ -296,6 +298,7 @@ impl Default for CoordinatorConfig {
             session_lease_max_fraction: 0.50,
             enable_bitcode_sharding: true,
             max_cached_binary_bytes: DEFAULT_MAX_CACHED_BINARY_BYTES,
+            max_cached_binaries_per_target: DEFAULT_MAX_CACHED_BINARIES_PER_TARGET,
             cold_shard_min_workspace_source_bytes: DEFAULT_COLD_SHARD_MIN_WORKSPACE_SOURCE_BYTES,
             cold_shard_min_registry_source_bytes: DEFAULT_COLD_SHARD_MIN_REGISTRY_SOURCE_BYTES,
             parallel_frontend_threads: 0,
@@ -635,6 +638,12 @@ impl Config {
         if let Some(val) = env("SHARDC_COORDINATOR_MAX_CACHED_BINARY_BYTES") {
             config.coordinator.max_cached_binary_bytes =
                 parse_env_int("SHARDC_COORDINATOR_MAX_CACHED_BINARY_BYTES", &val)?;
+        }
+        if let Some(val) = env("SHARDC_COORDINATOR_MAX_CACHED_BINARIES_PER_TARGET") {
+            config.coordinator.max_cached_binaries_per_target = parse_env_int(
+                "SHARDC_COORDINATOR_MAX_CACHED_BINARIES_PER_TARGET",
+                &val,
+            )?;
         }
         if let Some(val) = env("SHARDC_COORDINATOR_COLD_SHARD_MIN_WORKSPACE_SOURCE_BYTES") {
             config.coordinator.cold_shard_min_workspace_source_bytes = parse_env_int(
@@ -3190,11 +3199,16 @@ cas_listen = "0.0.0.0:9900"
         assert!(default_cfg.client.cache_linked_binaries);
         assert_eq!(
             default_cfg.coordinator.max_cached_binary_bytes,
-            128 * 1024 * 1024
+            2 * 1024 * 1024 * 1024
         );
         assert_eq!(
             default_cfg.coordinator.max_cached_binary_bytes,
             DEFAULT_MAX_CACHED_BINARY_BYTES
+        );
+        assert_eq!(default_cfg.coordinator.max_cached_binaries_per_target, 3);
+        assert_eq!(
+            default_cfg.coordinator.max_cached_binaries_per_target,
+            DEFAULT_MAX_CACHED_BINARIES_PER_TARGET
         );
 
         // TOML overrides
@@ -3207,40 +3221,51 @@ cache_linked_binaries = false
 
 [coordinator]
 max_cached_binary_bytes = 67108864
+max_cached_binaries_per_target = 5
 "#
         )
         .unwrap();
         let toml_cfg = Config::load_with_env(Some(tmp.path()), &|_| None).unwrap();
         assert!(!toml_cfg.client.cache_linked_binaries);
         assert_eq!(toml_cfg.coordinator.max_cached_binary_bytes, 67_108_864);
+        assert_eq!(toml_cfg.coordinator.max_cached_binaries_per_target, 5);
 
         // Env overrides (0 and large u64 for max_cached_binary_bytes; 0/false/1/true for cache_linked_binaries)
         let env_zero = Config::load_with_env(None, &|k| match k {
             "SHARDC_CLIENT_CACHE_LINKED_BINARIES" => Some("0".to_string()),
             "SHARDC_COORDINATOR_MAX_CACHED_BINARY_BYTES" => Some("0".to_string()),
+            "SHARDC_COORDINATOR_MAX_CACHED_BINARIES_PER_TARGET" => Some("0".to_string()),
             _ => None,
         })
         .unwrap();
         assert!(!env_zero.client.cache_linked_binaries);
         assert_eq!(env_zero.coordinator.max_cached_binary_bytes, 0);
+        assert_eq!(env_zero.coordinator.max_cached_binaries_per_target, 0);
 
         let env_false = Config::load_with_env(None, &|k| match k {
             "SHARDC_CLIENT_CACHE_LINKED_BINARIES" => Some("false".to_string()),
             "SHARDC_COORDINATOR_MAX_CACHED_BINARY_BYTES" => Some("536870912".to_string()),
+            "SHARDC_COORDINATOR_MAX_CACHED_BINARIES_PER_TARGET" => Some("7".to_string()),
             _ => None,
         })
         .unwrap();
         assert!(!env_false.client.cache_linked_binaries);
         assert_eq!(env_false.coordinator.max_cached_binary_bytes, 536_870_912);
+        assert_eq!(env_false.coordinator.max_cached_binaries_per_target, 7);
 
         let env_override_toml = Config::load_with_env(Some(tmp.path()), &|k| match k {
             "SHARDC_CLIENT_CACHE_LINKED_BINARIES" => Some("true".to_string()),
             "SHARDC_COORDINATOR_MAX_CACHED_BINARY_BYTES" => Some("0".to_string()),
+            "SHARDC_COORDINATOR_MAX_CACHED_BINARIES_PER_TARGET" => Some("2".to_string()),
             _ => None,
         })
         .unwrap();
         assert!(env_override_toml.client.cache_linked_binaries);
         assert_eq!(env_override_toml.coordinator.max_cached_binary_bytes, 0);
+        assert_eq!(
+            env_override_toml.coordinator.max_cached_binaries_per_target,
+            2
+        );
 
         assert!(
             Config::load_with_env(None, &|k| match k {
@@ -3252,6 +3277,13 @@ max_cached_binary_bytes = 67108864
         assert!(
             Config::load_with_env(None, &|k| match k {
                 "SHARDC_COORDINATOR_MAX_CACHED_BINARY_BYTES" => Some("-1".to_string()),
+                _ => None,
+            })
+            .is_err()
+        );
+        assert!(
+            Config::load_with_env(None, &|k| match k {
+                "SHARDC_COORDINATOR_MAX_CACHED_BINARIES_PER_TARGET" => Some("-1".to_string()),
                 _ => None,
             })
             .is_err()

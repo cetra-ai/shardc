@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
@@ -99,6 +100,15 @@ fn migrate_table_v1_if_needed(conn: &mut Connection, spec: CacheTableSpec) -> an
     Ok(())
 }
 
+#[derive(Debug, Default)]
+pub struct LinkedBinaryPutOutcome {
+    /// ActionResult entries evicted because `(namespace, binary_group)` exceeded `max_per_group`.
+    pub evicted_results: Vec<ActionResult>,
+    /// Output digests still referenced by the remaining kept rows in `(namespace, binary_group)`
+    /// (including the newly inserted row), so callers never reclaim a blob still needed by a kept binary.
+    pub retained_group_digests: HashSet<String>,
+}
+
 #[derive(Debug)]
 pub struct ActionCache {
     inner: Mutex<ActionCacheInner>,
@@ -132,6 +142,7 @@ impl ActionCache {
                  result_proto BLOB NOT NULL,
                  metadata_bytes INTEGER NOT NULL,
                  last_accessed_ns INTEGER NOT NULL,
+                 binary_group TEXT NOT NULL DEFAULT '',
                  PRIMARY KEY (namespace, action_key)
              );
              CREATE INDEX IF NOT EXISTS idx_action_cache_lru
@@ -151,6 +162,25 @@ impl ActionCache {
                  ON c_action_cache(last_accessed_ns);
              CREATE INDEX IF NOT EXISTS idx_c_action_cache_ns_lru
                  ON c_action_cache(namespace, last_accessed_ns);",
+        )?;
+
+        let has_binary_group = {
+            let mut stmt = conn.prepare("PRAGMA table_info(action_cache)")?;
+            let cols: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<Result<Vec<_>, _>>()?;
+            cols.iter().any(|c| c == "binary_group")
+        };
+        if !has_binary_group {
+            conn.execute(
+                "ALTER TABLE action_cache ADD COLUMN binary_group TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_action_cache_ns_bin_lru
+                 ON action_cache(namespace, binary_group, last_accessed_ns)
+                 WHERE binary_group != '';",
         )?;
 
         let last_ts_ns: i64 = conn.query_row(
@@ -221,29 +251,12 @@ impl ActionCache {
         self.put_raw_locked(&mut inner, spec, namespace, key, result_proto)
     }
 
-    fn put_raw_locked(
+    fn evict_after_put_in_tx(
         &self,
-        inner: &mut ActionCacheInner,
-        spec: CacheTableSpec,
+        tx: &rusqlite::Transaction<'_>,
+        spec: &CacheTableSpec,
         namespace: &str,
-        key: &str,
-        result_proto: &[u8],
     ) -> anyhow::Result<()> {
-        let metadata_bytes = i64::try_from(result_proto.len()).unwrap_or(i64::MAX);
-
-        let ts = inner.next_ts_ns();
-        let tx = inner.conn.transaction()?;
-
-        let insert_sql = format!(
-            "INSERT OR REPLACE INTO {} (namespace, {}, result_proto, metadata_bytes, last_accessed_ns)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            spec.table, spec.key_col
-        );
-        tx.execute(
-            &insert_sql,
-            params![namespace, key, result_proto, metadata_bytes, ts],
-        )?;
-
         let per_ns_limit = self
             .max_private_entries_per_namespace
             .load(Ordering::Acquire);
@@ -358,6 +371,34 @@ impl ActionCache {
             bytes_u64 = bytes_u64.saturating_sub(victim_bytes_u64);
         }
 
+        Ok(())
+    }
+
+    fn put_raw_locked(
+        &self,
+        inner: &mut ActionCacheInner,
+        spec: CacheTableSpec,
+        namespace: &str,
+        key: &str,
+        result_proto: &[u8],
+    ) -> anyhow::Result<()> {
+        let metadata_bytes = i64::try_from(result_proto.len()).unwrap_or(i64::MAX);
+
+        let ts = inner.next_ts_ns();
+        let tx = inner.conn.transaction()?;
+
+        let insert_sql = format!(
+            "INSERT OR REPLACE INTO {} (namespace, {}, result_proto, metadata_bytes, last_accessed_ns)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            spec.table, spec.key_col
+        );
+        tx.execute(
+            &insert_sql,
+            params![namespace, key, result_proto, metadata_bytes, ts],
+        )?;
+
+        self.evict_after_put_in_tx(&tx, &spec, namespace)?;
+
         tx.commit()?;
         Ok(())
     }
@@ -413,6 +454,94 @@ impl ActionCache {
     ) -> anyhow::Result<()> {
         let result_proto = result.encode_to_vec();
         self.put_raw(ACTION_CACHE_TABLE, namespace, action_key, &result_proto)
+    }
+
+    pub fn put_in_linked_binary(
+        &self,
+        namespace: &str,
+        action_key: &str,
+        result: &ActionResult,
+        binary_group: &str,
+        max_per_group: u64,
+    ) -> anyhow::Result<LinkedBinaryPutOutcome> {
+        let result_proto = result.encode_to_vec();
+        let metadata_bytes = i64::try_from(result_proto.len()).unwrap_or(i64::MAX);
+
+        let mut inner = self.inner.lock().expect("action cache mutex poisoned");
+        let ts = inner.next_ts_ns();
+        let tx = inner.conn.transaction()?;
+
+        tx.execute(
+            "INSERT OR REPLACE INTO action_cache (namespace, action_key, result_proto, metadata_bytes, last_accessed_ns, binary_group)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                namespace,
+                action_key,
+                result_proto,
+                metadata_bytes,
+                ts,
+                binary_group
+            ],
+        )?;
+
+        let mut outcome = LinkedBinaryPutOutcome::default();
+        if max_per_group > 0 && !binary_group.is_empty() && namespace != PUBLIC_NAMESPACE {
+            let count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM action_cache WHERE namespace = ?1 AND binary_group = ?2",
+                params![namespace, binary_group],
+                |row| row.get(0),
+            )?;
+            let mut count_u64 = u64::try_from(count).unwrap_or(0);
+
+            while count_u64 > max_per_group {
+                let victim: Option<(i64, Vec<u8>)> = tx
+                    .query_row(
+                        "SELECT rowid, result_proto FROM action_cache
+                         WHERE namespace = ?1 AND binary_group = ?2
+                         ORDER BY last_accessed_ns ASC, rowid ASC
+                         LIMIT 1",
+                        params![namespace, binary_group],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((victim_rowid, victim_proto)) = victim else {
+                    break;
+                };
+                let deleted = tx.execute(
+                    "DELETE FROM action_cache WHERE rowid = ?1",
+                    params![victim_rowid],
+                )?;
+                if deleted == 0 {
+                    break;
+                }
+                count_u64 = count_u64.saturating_sub(1);
+                if let Ok(decoded) = ActionResult::decode(victim_proto.as_slice()) {
+                    outcome.evicted_results.push(decoded);
+                }
+            }
+
+            if !outcome.evicted_results.is_empty() {
+                for out in &result.outputs {
+                    outcome.retained_group_digests.insert(out.digest.clone());
+                }
+                let mut stmt = tx.prepare(
+                    "SELECT result_proto FROM action_cache WHERE namespace = ?1 AND binary_group = ?2",
+                )?;
+                let mut rows = stmt.query(params![namespace, binary_group])?;
+                while let Some(row) = rows.next()? {
+                    let bytes: Vec<u8> = row.get(0)?;
+                    if let Ok(decoded) = ActionResult::decode(bytes.as_slice()) {
+                        for out in decoded.outputs {
+                            outcome.retained_group_digests.insert(out.digest);
+                        }
+                    }
+                }
+            }
+        }
+
+        self.evict_after_put_in_tx(&tx, &ACTION_CACHE_TABLE, namespace)?;
+        tx.commit()?;
+        Ok(outcome)
     }
 
     /// Atomically writes `(namespace, action_key) -> result` unless an existing row in
@@ -1197,5 +1326,192 @@ mod tests {
 
         // Idempotent second purge returns (0, 0).
         assert_eq!(ac.purge_namespace("acme").unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn linked_binary_retention_evicts_oldest_beyond_limit_and_tracks_retained_digests() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("linked-binary-retention.db");
+        let ac = ActionCache::open(&db_path, 100, 1024 * 1024).unwrap();
+
+        let make_bin = |tag: &str, digests: &[&str]| ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: tag.as_bytes().to_vec(),
+            outputs: digests
+                .iter()
+                .enumerate()
+                .map(|(i, d)| OutputFile {
+                    rel_path: format!("bin-{tag}-{i}"),
+                    digest: (*d).to_string(),
+                    size_bytes: 1024,
+                    is_executable: i == 0,
+                })
+                .collect(),
+            linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
+        };
+
+        let ns = "ten_1";
+        let group = "app@x86_64-unknown-linux-gnu";
+        let other_group = "other@x86_64-unknown-linux-gnu";
+
+        let shared_digest = "s".repeat(64);
+        let d1_only = "1".repeat(64);
+        let d2 = "2".repeat(64);
+        let d3 = "3".repeat(64);
+        let d4_only = "4".repeat(64);
+
+        let b1 = make_bin("b1", &[&d1_only, &shared_digest]);
+        let b2 = make_bin("b2", &[&d2]);
+        let b3 = make_bin("b3", &[&d3]);
+        let b4 = make_bin("b4", &[&d4_only, &shared_digest]);
+
+        // Unrelated group and non-binary entries must remain untouched.
+        let other_bin = make_bin("other", &[&"o".repeat(64)]);
+        let non_bin = sample_result("rlib", 8);
+        ac.put_in(ns, "non-bin-key", &non_bin).unwrap();
+        let other_out = ac
+            .put_in_linked_binary(ns, "other-1", &other_bin, other_group, 3)
+            .unwrap();
+        assert!(other_out.evicted_results.is_empty());
+
+        assert!(
+            ac.put_in_linked_binary(ns, "k1", &b1, group, 3)
+                .unwrap()
+                .evicted_results
+                .is_empty()
+        );
+        assert!(
+            ac.put_in_linked_binary(ns, "k2", &b2, group, 3)
+                .unwrap()
+                .evicted_results
+                .is_empty()
+        );
+        assert!(
+            ac.put_in_linked_binary(ns, "k3", &b3, group, 3)
+                .unwrap()
+                .evicted_results
+                .is_empty()
+        );
+
+        // 4th insert evicts b1 (oldest) and reports shared_digest as retained by b4 (alongside b2/b3/b4 digests).
+        let outcome = ac.put_in_linked_binary(ns, "k4", &b4, group, 3).unwrap();
+        assert_eq!(outcome.evicted_results, vec![b1.clone()]);
+        assert!(outcome.retained_group_digests.contains(&shared_digest));
+        assert!(outcome.retained_group_digests.contains(&d2));
+        assert!(outcome.retained_group_digests.contains(&d3));
+        assert!(outcome.retained_group_digests.contains(&d4_only));
+        assert!(!outcome.retained_group_digests.contains(&d1_only));
+
+        assert!(ac.get_in(ns, "k1").unwrap().is_none());
+        assert_eq!(ac.get_in(ns, "k2").unwrap(), Some(b2.clone()));
+        assert_eq!(ac.get_in(ns, "k3").unwrap(), Some(b3.clone()));
+        assert_eq!(ac.get_in(ns, "k4").unwrap(), Some(b4.clone()));
+        assert_eq!(ac.get_in(ns, "other-1").unwrap(), Some(other_bin));
+        assert_eq!(ac.get_in(ns, "non-bin-key").unwrap(), Some(non_bin));
+
+        // max_per_group = 0 performs no per-group eviction.
+        let b5 = make_bin("b5", &[&"5".repeat(64)]);
+        let b6 = make_bin("b6", &[&"6".repeat(64)]);
+        let out5 = ac.put_in_linked_binary(ns, "k5", &b5, group, 0).unwrap();
+        let out6 = ac.put_in_linked_binary(ns, "k6", &b6, group, 0).unwrap();
+        assert!(out5.evicted_results.is_empty());
+        assert!(out6.evicted_results.is_empty());
+        assert_eq!(ac.get_in(ns, "k2").unwrap(), Some(b2));
+        assert_eq!(ac.get_in(ns, "k5").unwrap(), Some(b5));
+        assert_eq!(ac.get_in(ns, "k6").unwrap(), Some(b6));
+
+        // Corrupt row in the same group is still deleted by rowid without spinning.
+        {
+            let inner = ac.inner.lock().unwrap();
+            inner
+                .conn
+                .execute(
+                    "INSERT INTO action_cache (namespace, action_key, result_proto, metadata_bytes, last_accessed_ns, binary_group)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![ns, "corrupt-oldest", vec![0xffu8, 0x00, 0x80], 3i64, 1i64, group],
+                )
+                .unwrap();
+        }
+        let b7 = make_bin("b7", &[&"7".repeat(64)]);
+        let out7 = ac.put_in_linked_binary(ns, "k7", &b7, group, 5).unwrap();
+        // 6 rows before k7 -> k7 makes 7 -> evicts corrupt-oldest (un-decodable, skipped) + k3 (oldest valid)
+        assert!(ac.get_in(ns, "corrupt-oldest").unwrap().is_none());
+        assert!(ac.get_in(ns, "k3").unwrap().is_none());
+        assert_eq!(out7.evicted_results, vec![b3]);
+        drop(ac);
+
+        // Legacy action_cache table without `binary_group` migrates cleanly.
+        let legacy_path = dir.path().join("legacy-no-bin-group.db");
+        let legacy_entry = sample_result("pre-migration", 10);
+        {
+            let conn = Connection::open(&legacy_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE action_cache (
+                     namespace TEXT NOT NULL DEFAULT 'legacy',
+                     action_key TEXT NOT NULL,
+                     result_proto BLOB NOT NULL,
+                     metadata_bytes INTEGER NOT NULL,
+                     last_accessed_ns INTEGER NOT NULL,
+                     PRIMARY KEY (namespace, action_key)
+                 );
+                 CREATE TABLE c_action_cache (
+                     namespace TEXT NOT NULL DEFAULT 'legacy',
+                     cache_key TEXT NOT NULL,
+                     result_proto BLOB NOT NULL,
+                     metadata_bytes INTEGER NOT NULL,
+                     last_accessed_ns INTEGER NOT NULL,
+                     PRIMARY KEY (namespace, cache_key)
+                 );",
+            )
+            .unwrap();
+            let proto = legacy_entry.encode_to_vec();
+            conn.execute(
+                "INSERT INTO action_cache (namespace, action_key, result_proto, metadata_bytes, last_accessed_ns)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![ns, "pre-k", proto.as_slice(), proto.len() as i64, 10i64],
+            )
+            .unwrap();
+        }
+
+        let migrated = ActionCache::open(&legacy_path, 100, 1024 * 1024).unwrap();
+        assert_eq!(migrated.get_in(ns, "pre-k").unwrap(), Some(legacy_entry));
+        {
+            let inner = migrated.inner.lock().unwrap();
+            let bg: String = inner
+                .conn
+                .query_row(
+                    "SELECT binary_group FROM action_cache WHERE namespace = ?1 AND action_key = ?2",
+                    params![ns, "pre-k"],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(bg, "");
+
+            let idx_exists: i64 = inner
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_action_cache_ns_bin_lru'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(idx_exists, 1);
+        }
+        let m1 = make_bin("m1", &[&"m".repeat(64)]);
+        let m2 = make_bin("m2", &[&"n".repeat(64)]);
+        migrated
+            .put_in_linked_binary(ns, "m1", &m1, group, 1)
+            .unwrap();
+        let mout = migrated
+            .put_in_linked_binary(ns, "m2", &m2, group, 1)
+            .unwrap();
+        assert_eq!(mout.evicted_results, vec![m1]);
+        assert!(migrated.get_in(ns, "m1").unwrap().is_none());
+        assert_eq!(migrated.get_in(ns, "m2").unwrap(), Some(m2));
     }
 }
