@@ -1072,6 +1072,21 @@ message ListAdminEventsResponse {
   uint64 latest_event_id = 3;
 }
 
+message PurgeTenantCacheRequest {
+  string tenant_id = 1;
+}
+
+message PurgeTenantCacheResponse {
+  string tenant_id = 1;
+  uint64 rust_action_entries_deleted = 2;
+  uint64 c_action_entries_deleted = 3;
+  uint64 cas_visibility_entries_removed = 4;
+  uint64 cas_bytes_reclaimed = 5;
+  uint64 local_cas_blobs_deleted = 6;
+  uint64 s3_blobs_queued = 7;
+  uint64 skipped_pinned_blobs = 8;
+}
+
 service AdminService {
   rpc CreateToken(CreateTokenRequest) returns (CreateTokenResponse);
   rpc ListTokens(ListTokensRequest) returns (ListTokensResponse);
@@ -1083,6 +1098,7 @@ service AdminService {
   rpc DrainWorker(DrainWorkerRequest) returns (DrainWorkerResponse);
   rpc GetAdminOverview(GetAdminOverviewRequest) returns (GetAdminOverviewResponse);
   rpc ListAdminEvents(ListAdminEventsRequest) returns (ListAdminEventsResponse);
+  rpc PurgeTenantCache(PurgeTenantCacheRequest) returns (PurgeTenantCacheResponse);
 }
 
 // --- Usage Service (M9d) ---

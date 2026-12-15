@@ -573,6 +573,29 @@ impl ActionCache {
     pub fn c_entry_count(&self) -> anyhow::Result<u64> {
         self.entry_count_raw(C_ACTION_CACHE_TABLE, None)
     }
+
+    /// Deletes all Rust (`action_cache`) and C/C++ (`c_action_cache`) entries for a private
+    /// tenant namespace in a single SQLite transaction. Rejects empty, `"public"`, and `"legacy"`.
+    pub fn purge_namespace(&self, namespace: &str) -> anyhow::Result<(u64, u64)> {
+        anyhow::ensure!(
+            !namespace.is_empty()
+                && namespace != PUBLIC_NAMESPACE
+                && namespace != LEGACY_NAMESPACE,
+            "cannot purge protected action cache namespace {namespace:?}"
+        );
+        let mut inner = self.inner.lock().expect("action cache mutex poisoned");
+        let tx = inner.conn.transaction()?;
+        let rust_deleted = tx.execute(
+            "DELETE FROM action_cache WHERE namespace = ?1",
+            params![namespace],
+        )?;
+        let c_deleted = tx.execute(
+            "DELETE FROM c_action_cache WHERE namespace = ?1",
+            params![namespace],
+        )?;
+        tx.commit()?;
+        Ok((rust_deleted as u64, c_deleted as u64))
+    }
 }
 
 #[cfg(test)]
@@ -1124,5 +1147,55 @@ mod tests {
             Some(pub_c3)
         );
         assert_eq!(ac.c_entry_count().unwrap(), 2);
+    }
+
+    #[test]
+    fn purge_namespace_deletes_rust_and_c_entries_and_rejects_protected() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("purge-ns.db");
+        let ac = ActionCache::open(&db_path, 64, 1024 * 1024).unwrap();
+
+        for protected in ["", PUBLIC_NAMESPACE, LEGACY_NAMESPACE] {
+            assert!(
+                ac.purge_namespace(protected).is_err(),
+                "expected protected namespace {protected:?} to be rejected"
+            );
+        }
+
+        let r_acme_1 = sample_result("acme-1", 4);
+        let r_acme_2 = sample_result("acme-2", 4);
+        let r_other = sample_result("other", 4);
+        let r_pub = sample_result("pub", 4);
+        let r_leg = sample_result("leg", 4);
+
+        ac.put_in("acme", "k1", &r_acme_1).unwrap();
+        ac.put_in("acme", "k2", &r_acme_2).unwrap();
+        ac.put_in("globex", "k3", &r_other).unwrap();
+        ac.put_in(PUBLIC_NAMESPACE, "k_pub", &r_pub).unwrap();
+        ac.put_in(LEGACY_NAMESPACE, "k_leg", &r_leg).unwrap();
+
+        let c_acme = sample_c_object("c-acme", 4);
+        let c_other = sample_c_object("c-other", 4);
+        let c_pub = sample_c_object("c-pub", 4);
+        ac.put_c_object_in("acme", "ck1", &c_acme).unwrap();
+        ac.put_c_object_in("globex", "ck2", &c_other).unwrap();
+        ac.put_c_object_in(PUBLIC_NAMESPACE, "ck_pub", &c_pub).unwrap();
+
+        assert_eq!(ac.purge_namespace("acme").unwrap(), (2, 1));
+        assert!(ac.get_in("acme", "k1").unwrap().is_none());
+        assert!(ac.get_in("acme", "k2").unwrap().is_none());
+        assert!(ac.get_c_object_in("acme", "ck1").unwrap().is_none());
+
+        assert_eq!(ac.get_in("globex", "k3").unwrap(), Some(r_other));
+        assert_eq!(ac.get_in(PUBLIC_NAMESPACE, "k_pub").unwrap(), Some(r_pub));
+        assert_eq!(ac.get_in(LEGACY_NAMESPACE, "k_leg").unwrap(), Some(r_leg));
+        assert_eq!(ac.get_c_object_in("globex", "ck2").unwrap(), Some(c_other));
+        assert_eq!(
+            ac.get_c_object_in(PUBLIC_NAMESPACE, "ck_pub").unwrap(),
+            Some(c_pub)
+        );
+
+        // Idempotent second purge returns (0, 0).
+        assert_eq!(ac.purge_namespace("acme").unwrap(), (0, 0));
     }
 }

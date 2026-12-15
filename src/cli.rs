@@ -654,6 +654,18 @@ pub enum TenantCommand {
         #[arg(long)]
         json: bool,
     },
+    PurgeCache {
+        #[arg(long)]
+        tenant_id: String,
+        #[arg(long)]
+        coordinator: Option<String>,
+        #[arg(long)]
+        tls_ca_cert: Option<PathBuf>,
+        #[arg(long)]
+        auth_token_file: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 const KNOWN_SUBCOMMANDS: &[&str] = &[
@@ -2359,6 +2371,47 @@ mod tests {
                     assert!(json);
                 }
                 other => panic!("expected Tenant Resume, got {other:?}"),
+            },
+            other => panic!("expected Command, got {other:?}"),
+        }
+
+        let purge_inv = parse_invocation(
+            &args(&[
+                "shardc",
+                "tenant",
+                "purge-cache",
+                "--tenant-id",
+                "acme",
+                "--coordinator",
+                "https://coord.example:9443",
+                "--tls-ca-cert",
+                "/etc/mr/ca.pem",
+                "--auth-token-file",
+                "/etc/mr/admin.tok",
+                "--json",
+            ]),
+            false,
+        )
+        .unwrap();
+        match purge_inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Tenant {
+                    action:
+                        TenantCommand::PurgeCache {
+                            tenant_id,
+                            coordinator,
+                            tls_ca_cert,
+                            auth_token_file,
+                            json,
+                        },
+                } => {
+                    assert_eq!(tenant_id, "acme");
+                    assert_eq!(coordinator.as_deref(), Some("https://coord.example:9443"));
+                    assert_eq!(tls_ca_cert, Some(PathBuf::from("/etc/mr/ca.pem")));
+                    assert_eq!(auth_token_file, Some(PathBuf::from("/etc/mr/admin.tok")));
+                    assert!(json);
+                }
+                other => panic!("expected Tenant PurgeCache, got {other:?}"),
             },
             other => panic!("expected Command, got {other:?}"),
         }

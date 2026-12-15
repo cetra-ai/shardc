@@ -79,7 +79,8 @@ use crate::proto::{
     MAX_INLINE_OUTPUT_BLOBS, MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES,
     MissingBlobsEvent, OutputFile, PROTOCOL_VERSION, PipelinedMetadataEvent, PoolQueueDepth,
     PrepareActionRequest, PrepareActionResponse, PresignedBlobUrl, PrewarmReportOutcomeProto,
-    PutCObjectResultRequest, PutCObjectResultResponse, ReleaseSessionLeaseRequest,
+    PurgeTenantCacheRequest, PurgeTenantCacheResponse, PutCObjectResultRequest,
+    PutCObjectResultResponse, ReleaseSessionLeaseRequest,
     ReleaseSessionLeaseResponse, RenewSessionLeaseRequest, RenewSessionLeaseResponse,
     ReportBuildRequest, ReportBuildResponse, ReportPrewarmResultRequest,
     ReportPrewarmResultResponse, RequestPresignedUploadUrlsRequest,
@@ -1995,6 +1996,9 @@ impl CasService for CasServiceImpl {
             if item.raw_size_bytes < tier_threshold_bytes {
                 continue;
             }
+            if self.state.is_s3_spill_in_flight(&item.digest) {
+                continue;
+            }
             if let Some(meta) = s3.get_meta(&item.digest) {
                 let is_public = self
                     .state
@@ -2095,6 +2099,10 @@ impl CasService for CasServiceImpl {
                 missing_digests.push(item.digest);
                 continue;
             }
+            if self.state.is_s3_spill_in_flight(&item.digest) {
+                missing_digests.push(item.digest);
+                continue;
+            }
             if let Some(meta) = s3.get_meta(&item.digest) {
                 let is_public = self
                     .state
@@ -2112,6 +2120,10 @@ impl CasService for CasServiceImpl {
             }
             match s3.head_object(&item.digest).await {
                 Ok(Some(s3_size)) if s3_size > 0 => {
+                    if self.state.is_s3_spill_in_flight(&item.digest) {
+                        missing_digests.push(item.digest);
+                        continue;
+                    }
                     s3.record_uploaded(&item.digest, expected_raw_size, s3_size)
                         .map_err(|e| {
                             let msg = format!(
@@ -8827,6 +8839,126 @@ impl AdminService for AdminServiceImpl {
             coordinator_started_at_unix_secs: self.state.started_at_unix_secs(),
             latest_event_id,
         }))
+    }
+
+    async fn purge_tenant_cache(
+        &self,
+        request: Request<PurgeTenantCacheRequest>,
+    ) -> Result<Response<PurgeTenantCacheResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        let _store =
+            require_admin_store(&self.state, &principal, "AdminService/PurgeTenantCache")?;
+        let tenant_id = request.into_inner().tenant_id.trim().to_string();
+        if tenant_id.is_empty()
+            || tenant_id == PUBLIC_NAMESPACE
+            || tenant_id == LEGACY_NAMESPACE
+        {
+            return Err(Status::invalid_argument(format!(
+                "invalid or protected tenant_id {tenant_id:?}"
+            )));
+        }
+
+        // Run spawn_blocking + background S3 cleanup spawn inside a detached-safe tokio::spawn
+        // so caller disconnect/cancellation mid-RPC cannot leak S3InflightGuards or orphan S3 objects.
+        let state = Arc::clone(&self.state);
+        let resp = tokio::spawn(async move {
+            let state_for_blocking = Arc::clone(&state);
+            let tid = tenant_id.clone();
+            let outcome =
+                tokio::task::spawn_blocking(move || state_for_blocking.purge_tenant_cache(&tid))
+                    .await
+                    .map_err(|e| {
+                        Status::internal(format!("purge_tenant_cache task failed: {e}"))
+                    })??;
+
+            let s3_blobs_queued = outcome.s3_digests_to_delete.len() as u64;
+            if !outcome.s3_digests_to_delete.is_empty() {
+                let guards = outcome.s3_digests_to_delete;
+                if let Some(s3) = state.s3_cas.clone() {
+                    let state_bg = Arc::clone(&state);
+                    let bg_tenant = outcome.tenant_id.clone();
+                    tokio::spawn(async move {
+                        let sem = Arc::new(tokio::sync::Semaphore::new(8));
+                        let mut join_set = JoinSet::new();
+                        let mut deleted = 0u64;
+                        let mut skipped = 0u64;
+                        let mut failed = 0u64;
+                        for guard in guards {
+                            while let Some(res) = join_set.try_join_next() {
+                                match res {
+                                    Ok(Ok(true)) => deleted += 1,
+                                    Ok(Ok(false)) => skipped += 1,
+                                    Ok(Err(_)) | Err(_) => failed += 1,
+                                }
+                            }
+                            let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
+                                break;
+                            };
+                            let s3 = Arc::clone(&s3);
+                            let state_bg = Arc::clone(&state_bg);
+                            let tenant_for_log = bg_tenant.clone();
+                            join_set.spawn(async move {
+                                let _permit = permit;
+                                let _guard = guard;
+                                let digest = _guard.digest();
+                                let still_unreferenced = state_bg
+                                    .cas_visibility
+                                    .as_ref()
+                                    .is_some_and(|vis| !vis.is_referenced(digest));
+                                let still_safe = still_unreferenced
+                                    && !state_bg.is_session_s3_pinned(digest)
+                                    && !state_bg.cas.is_pinned(digest)
+                                    && !s3.contains(digest);
+                                if !still_safe {
+                                    return Ok::<bool, anyhow::Error>(false);
+                                }
+                                if let Err(err) = s3.delete_object(digest).await {
+                                    tracing::warn!(
+                                        tenant_id = %tenant_for_log,
+                                        %digest,
+                                        error = %err,
+                                        "failed to delete S3 CAS object during tenant cache purge"
+                                    );
+                                    return Err(err);
+                                }
+                                Ok(true)
+                            });
+                        }
+                        while let Some(res) = join_set.join_next().await {
+                            match res {
+                                Ok(Ok(true)) => deleted += 1,
+                                Ok(Ok(false)) => skipped += 1,
+                                Ok(Err(_)) | Err(_) => failed += 1,
+                            }
+                        }
+                        tracing::info!(
+                            tenant_id = %bg_tenant,
+                            deleted,
+                            skipped,
+                            failed,
+                            "completed background S3 CAS deletion for tenant cache purge"
+                        );
+                    });
+                } else {
+                    drop(guards);
+                }
+            }
+
+            Ok::<PurgeTenantCacheResponse, Status>(PurgeTenantCacheResponse {
+                tenant_id: outcome.tenant_id,
+                rust_action_entries_deleted: outcome.rust_action_entries_deleted,
+                c_action_entries_deleted: outcome.c_action_entries_deleted,
+                cas_visibility_entries_removed: outcome.cas_visibility_entries_removed,
+                cas_bytes_reclaimed: outcome.cas_bytes_reclaimed,
+                local_cas_blobs_deleted: outcome.local_cas_blobs_deleted,
+                s3_blobs_queued,
+                skipped_pinned_blobs: outcome.skipped_pinned_blobs,
+            })
+        })
+        .await
+        .map_err(|e| Status::internal(format!("purge_tenant_cache coordinator task failed: {e}")))??;
+
+        Ok(Response::new(resp))
     }
 }
 
@@ -24358,5 +24490,455 @@ mod tests {
             override_for_tenant.latest_client_version.as_deref(),
             Some("9.8.7")
         );
+    }
+
+    #[tokio::test]
+    async fn admin_purge_tenant_cache_enforces_admin_role_and_purges_tenant() {
+        use crate::proto::admin_service_client::AdminServiceClient;
+        use crate::transport::BearerAuthInterceptor;
+        use tonic::service::interceptor::InterceptedService;
+
+        // 1. Legacy coordinator rejects AdminService::PurgeTenantCache with FailedPrecondition.
+        let legacy_coord = spawn_test_coordinator().await;
+        let mut legacy_admin = AdminServiceClient::new(legacy_coord.channel.clone());
+        let legacy_err = legacy_admin
+            .purge_tenant_cache(PurgeTenantCacheRequest {
+                tenant_id: "acme".to_string(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(legacy_err.code(), Code::FailedPrecondition);
+
+        // 2. Multi-tenant coordinator: non-Admin roles get PermissionDenied; Admin succeeds.
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = true;
+            cfg.coordinator.require_sandboxed_workers = Some(false);
+        })
+        .await;
+        let store = coord.state.auth_store.as_ref().unwrap();
+        let admin_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Admin,
+                tenant_id: None,
+                allowed_pools: Vec::new(),
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "admin".to_string(),
+            })
+            .unwrap();
+        let tenant_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("acme".to_string()),
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "tenant".to_string(),
+            })
+            .unwrap();
+        let worker_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Worker,
+                tenant_id: None,
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "worker".to_string(),
+            })
+            .unwrap();
+
+        let client_for = |secret: &crate::transport::AuthTokenSecret| {
+            AdminServiceClient::new(InterceptedService::new(
+                coord.channel.clone(),
+                BearerAuthInterceptor::from_optional_token(Some(secret)).unwrap(),
+            ))
+        };
+
+        for non_admin in [&tenant_tok.plaintext_token, &worker_tok.plaintext_token] {
+            let mut cli = client_for(non_admin);
+            let err = cli
+                .purge_tenant_cache(PurgeTenantCacheRequest {
+                    tenant_id: "acme".to_string(),
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), Code::PermissionDenied);
+        }
+
+        let mut admin_cli = client_for(&admin_tok.plaintext_token);
+
+        // Protected & empty tenant_ids are rejected with InvalidArgument.
+        for bad in ["", "   ", PUBLIC_NAMESPACE, LEGACY_NAMESPACE] {
+            let err = admin_cli
+                .purge_tenant_cache(PurgeTenantCacheRequest {
+                    tenant_id: bad.to_string(),
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), Code::InvalidArgument);
+        }
+
+        // Seed acme + globex action cache & CAS visibility + local CAS.
+        let ac_res = ActionResult {
+            exit_code: 0,
+            stdout: b"ok".to_vec(),
+            ..Default::default()
+        };
+        coord
+            .state
+            .action_cache
+            .put_in("acme", "rk1", &ac_res)
+            .unwrap();
+        coord
+            .state
+            .action_cache
+            .put_in("globex", "rk2", &ac_res)
+            .unwrap();
+        let vis = coord.state.cas_visibility.as_ref().unwrap();
+        let acme_bytes = b"rpc-acme-private-cas".to_vec();
+        let acme_digest = coord
+            .state
+            .cas
+            .put_bytes(None, false, &acme_bytes, Duration::from_secs(60))
+            .unwrap();
+        vis.record_blob("acme", &acme_digest, acme_bytes.len() as u64)
+            .unwrap();
+
+        let resp = admin_cli
+            .purge_tenant_cache(PurgeTenantCacheRequest {
+                tenant_id: "acme".to_string(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.tenant_id, "acme");
+        assert_eq!(resp.rust_action_entries_deleted, 1);
+        assert_eq!(resp.c_action_entries_deleted, 0);
+        assert_eq!(resp.cas_visibility_entries_removed, 1);
+        assert_eq!(resp.cas_bytes_reclaimed, acme_bytes.len() as u64);
+        assert_eq!(resp.local_cas_blobs_deleted, 1);
+        assert_eq!(resp.s3_blobs_queued, 0);
+        assert_eq!(resp.skipped_pinned_blobs, 0);
+
+        assert!(
+            coord
+                .state
+                .action_cache
+                .get_in("acme", "rk1")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            coord
+                .state
+                .action_cache
+                .get_in("globex", "rk2")
+                .unwrap()
+                .is_some()
+        );
+        assert!(!vis.is_referenced(&acme_digest));
+        assert!(
+            !coord
+                .state
+                .cas
+                .touch_if_present(&CasBlobKey::new(&acme_digest, false))
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_purge_tenant_cache_s3_deletes_unpinned_and_skips_session_pinned_and_inflight() {
+        use crate::proto::admin_service_client::AdminServiceClient;
+        use crate::transport::BearerAuthInterceptor;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tonic::service::interceptor::InterceptedService;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let delete_paths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let delete_paths_srv = Arc::clone(&delete_paths);
+        let srv_handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let delete_paths = Arc::clone(&delete_paths_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let header_text = String::from_utf8_lossy(&buf[..header_end]);
+                    let req_line = header_text.split("\r\n").next().unwrap_or("");
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("").to_string();
+                    if method == "DELETE" {
+                        delete_paths.lock().unwrap().push(path);
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    } else {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = true;
+            cfg.coordinator.require_sandboxed_workers = Some(false);
+            cfg.coordinator.session_lease_ttl_secs = 60;
+            cfg.coordinator.s3_bucket = Some("test-bucket".to_string());
+            cfg.coordinator.s3_region = "us-east-1".to_string();
+            cfg.coordinator.s3_endpoint_url = Some(format!("http://{addr}"));
+            cfg.coordinator.s3_access_key_id = Some("AKIAIOSFODNN7EXAMPLE".to_string());
+            cfg.coordinator.s3_secret_access_key = Some(
+                crate::transport::AuthTokenSecret::new(
+                    "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+                )
+                .unwrap(),
+            );
+        })
+        .await;
+
+        let store = coord.state.auth_store.as_ref().unwrap();
+        let admin_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Admin,
+                tenant_id: None,
+                allowed_pools: Vec::new(),
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "admin".to_string(),
+            })
+            .unwrap();
+        let mut admin_cli = AdminServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            BearerAuthInterceptor::from_optional_token(Some(&admin_tok.plaintext_token)).unwrap(),
+        ));
+
+        let s3 = coord.state.s3_cas.as_ref().unwrap();
+        let vis = coord.state.cas_visibility.as_ref().unwrap();
+
+        let d_unpinned = blake3::hash(b"s3-unpinned-blob").to_hex().to_string();
+        let d_session_pinned = blake3::hash(b"s3-session-pinned-blob").to_hex().to_string();
+        let d_inflight = blake3::hash(b"s3-spill-inflight-blob").to_hex().to_string();
+
+        for d in [&d_unpinned, &d_session_pinned, &d_inflight] {
+            s3.record_uploaded(d, 1024, 512).unwrap();
+            vis.record_blob("acme", d, 1024).unwrap();
+        }
+
+        // Pin d_session_pinned via an active session lease (S3-only pin).
+        assert_eq!(
+            coord
+                .state
+                .renew_session_lease_in("acme", "sess-1", Instant::now()),
+            Ok(60)
+        );
+        coord.state.pin_digests_for_session_in(
+            "acme",
+            "sess-1",
+            None,
+            [d_session_pinned.as_str()],
+        );
+        assert!(coord.state.is_session_s3_pinned(&d_session_pinned));
+
+        // Mark d_inflight as actively spilling to S3.
+        coord.state.mark_s3_spill_inflight_for_test(&d_inflight);
+        assert!(coord.state.is_s3_spill_in_flight(&d_inflight));
+
+        let resp = admin_cli
+            .purge_tenant_cache(PurgeTenantCacheRequest {
+                tenant_id: "acme".to_string(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+
+        assert_eq!(resp.tenant_id, "acme");
+        assert_eq!(resp.skipped_pinned_blobs, 1);
+        assert_eq!(resp.cas_visibility_entries_removed, 2);
+        assert_eq!(resp.cas_bytes_reclaimed, 2048);
+        assert_eq!(resp.s3_blobs_queued, 1);
+
+        // Immediately on RPC return, d_unpinned must already be gone from S3 index.
+        assert!(!s3.contains(&d_unpinned));
+        assert!(!vis.is_visible("acme", &d_unpinned));
+
+        // Session-S3-pinned blob remains visible and present in S3 index.
+        assert!(vis.is_visible("acme", &d_session_pinned));
+        assert!(s3.contains(&d_session_pinned));
+
+        // In-flight spill blob was not queued for deletion and stays in S3 index & inflight set.
+        assert!(s3.contains(&d_inflight));
+        assert!(coord.state.is_s3_spill_in_flight(&d_inflight));
+
+        // Wait for background task to issue HTTP DELETE for d_unpinned and release inflight guard.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let deleted = delete_paths.lock().unwrap().clone();
+            if !deleted.is_empty() && !coord.state.is_s3_spill_in_flight(&d_unpinned) {
+                assert_eq!(deleted.len(), 1);
+                assert!(
+                    deleted[0].contains(&d_unpinned),
+                    "expected DELETE path to contain {d_unpinned}, got {:?}",
+                    deleted[0]
+                );
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for background S3 DELETE and inflight release (deleted={deleted:?}, still_inflight={})",
+                coord.state.is_s3_spill_in_flight(&d_unpinned)
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // Clean up test-injected inflight marker and mock HTTP server.
+        coord.state.release_s3_inflight(&d_inflight);
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn admin_purge_tenant_cache_presigned_upload_skips_in_flight_s3_digest() {
+        use crate::proto::PresignedUploadItem;
+        use crate::transport::BearerAuthInterceptor;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tonic::service::interceptor::InterceptedService;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    // Respond 200 OK to HEAD so ConfirmPresignedUploads would confirm if not guarded.
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 512\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = true;
+            cfg.coordinator.require_sandboxed_workers = Some(false);
+            cfg.coordinator.s3_bucket = Some("test-bucket".to_string());
+            cfg.coordinator.s3_region = "us-east-1".to_string();
+            cfg.coordinator.s3_endpoint_url = Some(format!("http://{addr}"));
+            cfg.coordinator.s3_tier_threshold_bytes = 1024;
+            cfg.coordinator.s3_access_key_id = Some("AKIAIOSFODNN7EXAMPLE".to_string());
+            cfg.coordinator.s3_secret_access_key = Some(
+                crate::transport::AuthTokenSecret::new(
+                    "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+                )
+                .unwrap(),
+            );
+        })
+        .await;
+
+        let store = coord.state.auth_store.as_ref().unwrap();
+        let worker_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Worker,
+                tenant_id: None,
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "worker".to_string(),
+            })
+            .unwrap();
+        let mut cas_cli = CasServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            BearerAuthInterceptor::from_optional_token(Some(&worker_tok.plaintext_token)).unwrap(),
+        ));
+
+        let d_busy = blake3::hash(b"busy-s3-delete-digest").to_hex().to_string();
+        let raw_size = 4096u64;
+
+        // 1. Pre-existing pending ticket issued BEFORE purge marks digest in-flight.
+        let req_resp = cas_cli
+            .request_presigned_upload_urls(RequestPresignedUploadUrlsRequest {
+                items: vec![PresignedUploadItem {
+                    digest: d_busy.clone(),
+                    raw_size_bytes: raw_size,
+                }],
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(req_resp.upload_urls.len(), 1);
+
+        // 2. While digest is in s3_spill_inflight:
+        //    - request_presigned_upload_urls must NOT issue a presigned URL
+        //    - confirm_presigned_uploads must reject the stale ticket into missing_digests
+        //      and NOT record the digest in s3_cas.
+        coord.state.mark_s3_spill_inflight_for_test(&d_busy);
+
+        let req_while_busy = cas_cli
+            .request_presigned_upload_urls(RequestPresignedUploadUrlsRequest {
+                items: vec![PresignedUploadItem {
+                    digest: d_busy.clone(),
+                    raw_size_bytes: raw_size,
+                }],
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(req_while_busy.upload_urls.is_empty());
+        assert!(req_while_busy.already_present_digests.is_empty());
+
+        let confirm_while_busy = cas_cli
+            .confirm_presigned_uploads(ConfirmPresignedUploadsRequest {
+                items: vec![PresignedUploadItem {
+                    digest: d_busy.clone(),
+                    raw_size_bytes: raw_size,
+                }],
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(confirm_while_busy.confirmed_digests.is_empty());
+        assert_eq!(confirm_while_busy.missing_digests, vec![d_busy.clone()]);
+        assert!(!coord.state.s3_cas.as_ref().unwrap().contains(&d_busy));
+
+        coord.state.release_s3_inflight(&d_busy);
+        srv_handle.abort();
     }
 }

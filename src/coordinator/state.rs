@@ -1109,6 +1109,39 @@ pub struct DrainWorkerOutcome {
     pub worker_tx: Option<mpsc::Sender<Result<CoordinatorToWorker, Status>>>,
 }
 
+#[derive(Debug)]
+pub struct S3InflightGuard {
+    digest: String,
+    inflight: Arc<Mutex<HashSet<String>>>,
+}
+
+impl S3InflightGuard {
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+}
+
+impl Drop for S3InflightGuard {
+    fn drop(&mut self) {
+        self.inflight
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.digest);
+    }
+}
+
+#[derive(Debug)]
+pub struct PurgeTenantCacheOutcome {
+    pub tenant_id: String,
+    pub rust_action_entries_deleted: u64,
+    pub c_action_entries_deleted: u64,
+    pub cas_visibility_entries_removed: u64,
+    pub cas_bytes_reclaimed: u64,
+    pub local_cas_blobs_deleted: u64,
+    pub skipped_pinned_blobs: u64,
+    pub s3_digests_to_delete: Vec<S3InflightGuard>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CoordinatorMetricsSnapshot {
     pub workers_connected: usize,
@@ -5946,6 +5979,142 @@ impl CoordinatorState {
             .expect("session leases mutex poisoned")
             .s3_pinned_digests
             .contains_key(digest)
+    }
+
+    pub fn is_s3_spill_in_flight(&self, digest: &str) -> bool {
+        self.s3_spill_inflight
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(digest)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn release_s3_inflight(&self, digest: &str) {
+        self.s3_spill_inflight
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(digest);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_s3_spill_inflight_for_test(&self, digest: &str) {
+        self.s3_spill_inflight
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(digest.to_string());
+    }
+
+    /// Purges all cached Rust + C/C++ Action Cache entries and unpinned CAS visibility rows
+    /// for `tenant_id`, physically deleting now-unreferenced unpinned local CAS blobs (and
+    /// evicting `hot_cache`) and collecting now-unreferenced unpinned S3 CAS digests for async deletion.
+    pub fn purge_tenant_cache(&self, tenant_id: &str) -> Result<PurgeTenantCacheOutcome, Status> {
+        let tenant_id = tenant_id.trim();
+        if tenant_id.is_empty()
+            || tenant_id == PUBLIC_NAMESPACE
+            || tenant_id == LEGACY_NAMESPACE
+        {
+            return Err(Status::invalid_argument(format!(
+                "invalid or protected tenant_id {tenant_id:?}"
+            )));
+        }
+
+        let (rust_action_entries_deleted, c_action_entries_deleted) = self
+            .action_cache
+            .purge_namespace(tenant_id)
+            .map_err(|err| {
+                Status::internal(format!(
+                    "failed to purge action cache for tenant {tenant_id}: {err}"
+                ))
+            })?;
+
+        let mut cas_visibility_entries_removed = 0u64;
+        let mut cas_bytes_reclaimed = 0u64;
+        let mut local_cas_blobs_deleted = 0u64;
+        let mut skipped_pinned_blobs = 0u64;
+        let mut s3_digests_to_delete = Vec::new();
+
+        if let Some(ref vis) = self.cas_visibility {
+            let vis_res = vis
+                .purge_namespace(tenant_id, |d| {
+                    self.cas.is_pinned(d) || self.is_session_s3_pinned(d)
+                })
+                .map_err(|err| {
+                    Status::internal(format!(
+                        "failed to purge cas_visibility for tenant {tenant_id}: {err}"
+                    ))
+                })?;
+
+            cas_visibility_entries_removed = vis_res.removed_blobs;
+            cas_bytes_reclaimed = vis_res.removed_bytes;
+            skipped_pinned_blobs = vis_res.skipped_pinned_blobs;
+
+            for digest in vis_res.unreferenced_digests {
+                if self
+                    .cas
+                    .delete_if_unpinned_if(&digest, || !vis.is_referenced(&digest))
+                {
+                    self.hot_cache.remove(&digest);
+                    local_cas_blobs_deleted += 1;
+                }
+                if let Some(ref s3) = self.s3_cas
+                    && s3.contains(&digest)
+                    && !self.is_session_s3_pinned(&digest)
+                    && !self.cas.is_pinned(&digest)
+                    && !vis.is_referenced(&digest)
+                {
+                    // Claim the in-flight S3 slot and eagerly remove from the local S3 index
+                    // before any HTTP DELETE so `pin_or_verify_blob_any_tier` cannot hand out
+                    // an S3 URL about to be deleted and `enqueue_s3_spill` cannot race a PUT
+                    // against the DELETE.
+                    let claimed = self
+                        .s3_spill_inflight
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(digest.clone());
+                    if claimed {
+                        let guard = S3InflightGuard {
+                            digest: digest.clone(),
+                            inflight: Arc::clone(&self.s3_spill_inflight),
+                        };
+                        match s3.remove_digest(&digest) {
+                            Ok(()) => s3_digests_to_delete.push(guard),
+                            Err(err) => {
+                                drop(guard);
+                                tracing::warn!(
+                                    tenant_id,
+                                    %digest,
+                                    error = %err,
+                                    "failed to remove S3 CAS index entry during tenant cache purge"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        self.admin_events.record(
+            AdminEventSeverity::Warn,
+            AdminEventCategory::System,
+            None,
+            Some(tenant_id.to_string()),
+            None,
+            format!(
+                "purged tenant cache: rust_ac={rust_action_entries_deleted}, c_ac={c_action_entries_deleted}, cas_vis={cas_visibility_entries_removed}, cas_bytes={cas_bytes_reclaimed}, local_cas_blobs={local_cas_blobs_deleted}, s3_queued={}, skipped_pinned={skipped_pinned_blobs}",
+                s3_digests_to_delete.len()
+            ),
+        );
+
+        Ok(PurgeTenantCacheOutcome {
+            tenant_id: tenant_id.to_string(),
+            rust_action_entries_deleted,
+            c_action_entries_deleted,
+            cas_visibility_entries_removed,
+            cas_bytes_reclaimed,
+            local_cas_blobs_deleted,
+            skipped_pinned_blobs,
+            s3_digests_to_delete,
+        })
     }
 
     pub fn pin_or_verify_blob_any_tier(
@@ -16255,5 +16424,186 @@ mod tests {
         assert!(tiny_st.workers.iter().all(|w| w.cpu_cores == 1));
         assert!(tiny_st.workers.iter().all(|w| w.max_concurrent_jobs == 1));
         assert_eq!(tiny_st.isolation_mode, "");
+    }
+
+    #[test]
+    fn purge_tenant_cache_clears_ac_and_unpinned_private_cas_while_preserving_shared_and_pinned() {
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                cas_max_bytes: 64 * 1024 * 1024,
+                session_lease_ttl_secs: 60,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+        let vis = state.cas_visibility.as_ref().unwrap();
+
+        // Protected namespaces must be rejected with InvalidArgument.
+        for bad in ["", "   ", PUBLIC_NAMESPACE, LEGACY_NAMESPACE] {
+            let err = state.purge_tenant_cache(bad).unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        }
+
+        // Seed Rust + C ActionCache entries for acme, globex, and public.
+        let ac_res = ActionResult {
+            exit_code: 0,
+            stdout: b"ok".to_vec(),
+            ..Default::default()
+        };
+        let c_res = crate::proto::CObjectResult {
+            exit_code: 0,
+            stdout: b"c-ok".to_vec(),
+            ..Default::default()
+        };
+        state.action_cache.put_in("acme", "rk1", &ac_res).unwrap();
+        state.action_cache.put_in("acme", "rk2", &ac_res).unwrap();
+        state
+            .action_cache
+            .put_in("globex", "rk_other", &ac_res)
+            .unwrap();
+        state
+            .action_cache
+            .put_in(PUBLIC_NAMESPACE, "rk_pub", &ac_res)
+            .unwrap();
+        state
+            .action_cache
+            .put_c_object_in("acme", "ck1", &c_res)
+            .unwrap();
+        state
+            .action_cache
+            .put_c_object_in("globex", "ck_other", &c_res)
+            .unwrap();
+
+        // Seed CAS blobs:
+        // 1. acme-private unpinned (plus hot_cache entry) -> deleted locally & hot_cache evicted
+        let priv_bytes = b"acme-private-blob-content".to_vec();
+        let priv_digest = state
+            .cas
+            .put_bytes(None, false, &priv_bytes, Duration::from_secs(60))
+            .unwrap();
+        vis.record_blob("acme", &priv_digest, priv_bytes.len() as u64)
+            .unwrap();
+        state.hot_cache.insert(
+            priv_digest.clone(),
+            Arc::new(vec![BlobChunk {
+                digest: priv_digest.clone(),
+                total_size: priv_bytes.len() as u64,
+                offset: 0,
+                zstd_data: vec![1, 2, 3],
+                raw_len: priv_bytes.len() as u32,
+                session_id: String::new(),
+            }]),
+        );
+
+        // 2. shared between acme and globex -> unlinked from acme, kept in globex & local CAS
+        let shared_bytes = b"shared-blob-content".to_vec();
+        let shared_digest = state
+            .cas
+            .put_bytes(None, false, &shared_bytes, Duration::from_secs(60))
+            .unwrap();
+        vis.record_blob("acme", &shared_digest, shared_bytes.len() as u64)
+            .unwrap();
+        vis.record_blob("globex", &shared_digest, shared_bytes.len() as u64)
+            .unwrap();
+
+        // 3. acme CAS-pinned blob -> skipped & preserved in visibility + CAS
+        let pinned_bytes = b"acme-pinned-blob-content".to_vec();
+        let (pinned_digest, _pin_guard) = state
+            .cas
+            .put_bytes_and_pin(None, false, &pinned_bytes, Duration::from_secs(60))
+            .unwrap();
+        vis.record_blob("acme", &pinned_digest, pinned_bytes.len() as u64)
+            .unwrap();
+
+        // 4. public blob -> untouched
+        let pub_bytes = b"public-blob-content".to_vec();
+        let pub_digest = state
+            .cas
+            .put_bytes(None, false, &pub_bytes, Duration::from_secs(60))
+            .unwrap();
+        vis.record_blob(PUBLIC_NAMESPACE, &pub_digest, pub_bytes.len() as u64)
+            .unwrap();
+
+        let outcome = state.purge_tenant_cache(" acme ").unwrap();
+        assert_eq!(outcome.tenant_id, "acme");
+        assert_eq!(outcome.rust_action_entries_deleted, 2);
+        assert_eq!(outcome.c_action_entries_deleted, 1);
+        assert_eq!(outcome.cas_visibility_entries_removed, 2);
+        assert_eq!(
+            outcome.cas_bytes_reclaimed,
+            (priv_bytes.len() + shared_bytes.len()) as u64
+        );
+        assert_eq!(outcome.local_cas_blobs_deleted, 1);
+        assert_eq!(outcome.skipped_pinned_blobs, 1);
+        assert!(outcome.s3_digests_to_delete.is_empty());
+
+        // Action cache assertions.
+        assert!(state.action_cache.get_in("acme", "rk1").unwrap().is_none());
+        assert!(state.action_cache.get_in("acme", "rk2").unwrap().is_none());
+        assert!(
+            state
+                .action_cache
+                .get_c_object_in("acme", "ck1")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            state
+                .action_cache
+                .get_in("globex", "rk_other")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            state
+                .action_cache
+                .get_in(PUBLIC_NAMESPACE, "rk_pub")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            state
+                .action_cache
+                .get_c_object_in("globex", "ck_other")
+                .unwrap()
+                .is_some()
+        );
+
+        // Private unpinned blob deleted from visibility, local CAS, and hot_cache.
+        assert!(!vis.is_visible("acme", &priv_digest));
+        assert!(!vis.is_referenced(&priv_digest));
+        assert!(!state.cas.touch_if_present(&CasBlobKey::new(&priv_digest, false)));
+        assert!(state.hot_cache.get(&priv_digest).is_none());
+
+        // Shared blob unlinked from acme but still visible & present for globex.
+        assert!(!vis.is_visible("acme", &shared_digest));
+        assert!(vis.is_visible("globex", &shared_digest));
+        assert!(vis.is_referenced(&shared_digest));
+        assert!(state.cas.touch_if_present(&CasBlobKey::new(&shared_digest, false)));
+
+        // Pinned blob preserved.
+        assert!(vis.is_visible("acme", &pinned_digest));
+        assert!(state.cas.is_pinned(&pinned_digest));
+        assert!(state.cas.touch_if_present(&CasBlobKey::new(&pinned_digest, false)));
+
+        // Public blob preserved.
+        assert!(vis.is_visible(PUBLIC_NAMESPACE, &pub_digest));
+        assert!(state.cas.touch_if_present(&CasBlobKey::new(&pub_digest, false)));
+
+        // AdminEvent recorded.
+        let (events, _) = state.admin_events.list(None, None, 10);
+        assert!(
+            events.iter().any(|e| {
+                e.tenant_id.as_deref() == Some("acme")
+                    && e.category == AdminEventCategory::System
+                    && e.severity == AdminEventSeverity::Warn
+                    && e.message.contains("purged tenant cache")
+            }),
+            "expected AdminEvent for purge_tenant_cache, got {events:?}"
+        );
     }
 }

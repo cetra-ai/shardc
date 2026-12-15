@@ -541,6 +541,105 @@ impl CasVisibilityStore {
         };
         cache.ns_stats.clone()
     }
+
+    /// Removes all unpinned visibility entries for a private tenant `namespace`, preserving
+    /// any digest for which `is_pinned(&digest)` returns `true`.
+    ///
+    /// Lock ordering invariant: never holds `cache` read lock across `is_pinned` or `db.lock()`;
+    /// always acquires `db` before `cache.write()`.
+    pub fn purge_namespace(
+        &self,
+        namespace: &str,
+        is_pinned: impl Fn(&str) -> bool,
+    ) -> anyhow::Result<CasVisibilityPurgeResult> {
+        anyhow::ensure!(
+            !namespace.is_empty()
+                && namespace != PUBLIC_NAMESPACE
+                && namespace != crate::action_cache::LEGACY_NAMESPACE,
+            "cannot purge protected cas_visibility namespace {namespace:?}"
+        );
+
+        let digests: Vec<String> = {
+            let cache = self
+                .cache
+                .read()
+                .map_err(|_| anyhow::anyhow!("cas_visibility cache lock poisoned"))?;
+            cache
+                .ns_blob_sizes
+                .keys()
+                .filter(|(ns, _)| ns == namespace)
+                .map(|(_, d)| d.clone())
+                .collect()
+        };
+
+        let mut to_delete = Vec::new();
+        let mut skipped_pinned_blobs = 0u64;
+        for digest in digests {
+            if is_pinned(&digest) {
+                skipped_pinned_blobs += 1;
+            } else {
+                to_delete.push(digest);
+            }
+        }
+
+        if to_delete.is_empty() {
+            return Ok(CasVisibilityPurgeResult {
+                skipped_pinned_blobs,
+                ..CasVisibilityPurgeResult::default()
+            });
+        }
+
+        let mut db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("cas_visibility db mutex poisoned"))?;
+        {
+            let tx = db.conn.transaction()?;
+            {
+                let mut stmt = tx.prepare(
+                    "DELETE FROM cas_visibility WHERE namespace = ?1 AND digest = ?2",
+                )?;
+                for digest in &to_delete {
+                    stmt.execute(params![namespace, digest])?;
+                }
+            }
+            tx.commit()?;
+        }
+
+        let mut cache = self
+            .cache
+            .write()
+            .map_err(|_| anyhow::anyhow!("cas_visibility cache lock poisoned"))?;
+        let mut removed_blobs = 0u64;
+        let mut removed_bytes = 0u64;
+        let mut unreferenced_digests = Vec::new();
+        for digest in to_delete {
+            let (removed_size, is_now_unreferenced) =
+                cache.remove_namespace_digest(namespace, &digest);
+            if let Some(size_bytes) = removed_size {
+                removed_blobs += 1;
+                removed_bytes = removed_bytes.saturating_add(size_bytes);
+                if is_now_unreferenced {
+                    unreferenced_digests.push(digest);
+                }
+            }
+        }
+
+        Ok(CasVisibilityPurgeResult {
+            removed_blobs,
+            removed_bytes,
+            skipped_pinned_blobs,
+            unreferenced_digests,
+        })
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CasVisibilityPurgeResult {
+    pub removed_blobs: u64,
+    pub removed_bytes: u64,
+    pub skipped_pinned_blobs: u64,
+    pub unreferenced_digests: Vec<String>,
 }
 
 #[cfg(test)]
@@ -813,5 +912,75 @@ mod tests {
         assert!(!reloaded.is_referenced("d3"));
         assert_eq!(reloaded.namespace_stats("tenant-a"), (4, 120));
         assert_eq!(reloaded.namespace_stats("tenant-b"), (0, 0));
+    }
+
+    #[test]
+    fn purge_namespace_removes_unpinned_preserves_pinned_and_shared_and_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("cas-vis-purge.db");
+        let store = CasVisibilityStore::open(&db_path).unwrap();
+
+        for protected in ["", PUBLIC_NAMESPACE, crate::action_cache::LEGACY_NAMESPACE] {
+            assert!(
+                store.purge_namespace(protected, |_| false).is_err(),
+                "expected protected namespace {protected:?} to be rejected"
+            );
+        }
+
+        store.record_blob("acme", "d_priv_1", 100).unwrap();
+        store.record_blob("acme", "d_priv_2", 200).unwrap();
+        store.record_blob("acme", "d_pinned", 300).unwrap();
+        store.record_blob("acme", "d_shared", 400).unwrap();
+        store.record_blob("globex", "d_shared", 400).unwrap();
+        store.record_blob(PUBLIC_NAMESPACE, "d_pub", 500).unwrap();
+
+        let res = store
+            .purge_namespace("acme", |d| d == "d_pinned")
+            .unwrap();
+        assert_eq!(res.removed_blobs, 3);
+        assert_eq!(res.removed_bytes, 700);
+        assert_eq!(res.skipped_pinned_blobs, 1);
+
+        let mut unref = res.unreferenced_digests.clone();
+        unref.sort();
+        assert_eq!(
+            unref,
+            vec!["d_priv_1".to_string(), "d_priv_2".to_string()]
+        );
+
+        assert!(!store.is_visible("acme", "d_priv_1"));
+        assert!(!store.is_visible("acme", "d_priv_2"));
+        assert!(!store.is_visible("acme", "d_shared"));
+        assert!(store.is_visible("acme", "d_pinned"));
+        assert!(store.is_visible("globex", "d_shared"));
+        assert!(store.is_referenced("d_shared"));
+        assert!(store.is_referenced("d_pinned"));
+        assert!(!store.is_referenced("d_priv_1"));
+        assert!(!store.is_referenced("d_priv_2"));
+        assert!(store.is_visible(PUBLIC_NAMESPACE, "d_pub"));
+        assert_eq!(store.namespace_stats("acme"), (1, 300));
+
+        // When only pinned blobs remain, early return preserves skipped_pinned_blobs.
+        let res_only_pinned = store
+            .purge_namespace("acme", |d| d == "d_pinned")
+            .unwrap();
+        assert_eq!(
+            res_only_pinned,
+            CasVisibilityPurgeResult {
+                removed_blobs: 0,
+                removed_bytes: 0,
+                skipped_pinned_blobs: 1,
+                unreferenced_digests: Vec::new(),
+            }
+        );
+
+        // Persistence across reopen.
+        drop(store);
+        let reloaded = CasVisibilityStore::open(&db_path).unwrap();
+        assert_eq!(reloaded.namespace_stats("acme"), (1, 300));
+        assert!(reloaded.is_visible("acme", "d_pinned"));
+        assert!(reloaded.is_visible("globex", "d_shared"));
+        assert!(!reloaded.is_referenced("d_priv_1"));
+        assert!(!reloaded.is_referenced("d_priv_2"));
     }
 }

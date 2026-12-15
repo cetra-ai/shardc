@@ -11,9 +11,10 @@ use crate::proto::identity_service_client::IdentityServiceClient;
 use crate::proto::usage_service_client::UsageServiceClient;
 use crate::proto::{
     CreateTokenRequest, GetUsageRequest, GetUsageResponse, HTTP2_CONN_WINDOW_BYTES,
-    HTTP2_STREAM_WINDOW_BYTES, ListTokensRequest, MAX_GRPC_MESSAGE_BYTES, RevokeTokenRequest,
-    RotateTokenRequest, SetTenantSuspendedRequest, TenantQuotasProto, TokenRole,
-    UpdateTenantQuotasRequest, UsageBucketProto, WhoAmIRequest, WhoAmIResponse,
+    HTTP2_STREAM_WINDOW_BYTES, ListTokensRequest, MAX_GRPC_MESSAGE_BYTES,
+    PurgeTenantCacheRequest, RevokeTokenRequest, RotateTokenRequest, SetTenantSuspendedRequest,
+    TenantQuotasProto, TokenRole, UpdateTenantQuotasRequest, UsageBucketProto, WhoAmIRequest,
+    WhoAmIResponse,
 };
 use crate::transport::{CoordinatorChannel, CoordinatorClientTransport, is_https_url};
 
@@ -154,6 +155,32 @@ async fn resolve_token_backend(
             auth_db_path: auth_db.unwrap_or_else(|| config.coordinator_auth_db_path()),
         }),
     }
+}
+
+async fn connect_remote_admin_client(
+    config: &Config,
+    coordinator: Option<String>,
+    tls_ca_cert: Option<PathBuf>,
+    auth_token_file: Option<PathBuf>,
+) -> anyhow::Result<AdminServiceClient<CoordinatorChannel>> {
+    let coord_url = coordinator.unwrap_or_else(|| config.client.coordinator_url.clone());
+    let client_cfg = build_remote_client_config(config, coord_url, tls_ca_cert, auth_token_file);
+    let channel = connect_coordinator_channel(&client_cfg).await?;
+    Ok(AdminServiceClient::new(channel)
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES))
+}
+
+#[derive(Debug, serde::Serialize)]
+struct PurgeTenantCacheJson {
+    tenant_id: String,
+    rust_action_entries_deleted: u64,
+    c_action_entries_deleted: u64,
+    cas_visibility_entries_removed: u64,
+    cas_bytes_reclaimed: u64,
+    local_cas_blobs_deleted: u64,
+    s3_blobs_queued: u64,
+    skipped_pinned_blobs: u64,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -850,6 +877,55 @@ pub async fn run_tenant_command(config: &Config, action: TenantCommand) -> anyho
                 json,
             )
             .await
+        }
+        TenantCommand::PurgeCache {
+            tenant_id,
+            coordinator,
+            tls_ca_cert,
+            auth_token_file,
+            json,
+        } => {
+            let tid = tenant_id.trim();
+            anyhow::ensure!(!tid.is_empty(), "--tenant-id must not be empty");
+            let mut client = connect_remote_admin_client(
+                config,
+                coordinator,
+                tls_ca_cert,
+                auth_token_file,
+            )
+            .await?;
+            let resp = client
+                .purge_tenant_cache(PurgeTenantCacheRequest {
+                    tenant_id: tid.to_string(),
+                })
+                .await?
+                .into_inner();
+            let payload = PurgeTenantCacheJson {
+                tenant_id: resp.tenant_id,
+                rust_action_entries_deleted: resp.rust_action_entries_deleted,
+                c_action_entries_deleted: resp.c_action_entries_deleted,
+                cas_visibility_entries_removed: resp.cas_visibility_entries_removed,
+                cas_bytes_reclaimed: resp.cas_bytes_reclaimed,
+                local_cas_blobs_deleted: resp.local_cas_blobs_deleted,
+                s3_blobs_queued: resp.s3_blobs_queued,
+                skipped_pinned_blobs: resp.skipped_pinned_blobs,
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                println!(
+                    "Purged cache for tenant {}: rust_ac={}, c_ac={}, cas_visibility={}, cas_bytes_reclaimed={}, local_cas_blobs={}, s3_blobs_queued={}, skipped_pinned={}",
+                    payload.tenant_id,
+                    payload.rust_action_entries_deleted,
+                    payload.c_action_entries_deleted,
+                    payload.cas_visibility_entries_removed,
+                    payload.cas_bytes_reclaimed,
+                    payload.local_cas_blobs_deleted,
+                    payload.s3_blobs_queued,
+                    payload.skipped_pinned_blobs
+                );
+            }
+            Ok(())
         }
     }
 }
