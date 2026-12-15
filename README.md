@@ -1,7 +1,7 @@
 <div align="center">
 
 <a href="https://shardc.dev">
-  <img src="docs/assets/banner.png" alt="shardc: Distributed Rust compilation · Official rustc + LLVM · ~90 MB ./target" width="100%" />
+  <img src="docs/assets/banner.png" alt="shardc: Distributed Rust compilation · Shared cloud cache · ~90 MB ./target" width="100%" />
 </a>
 
 [![shardc Cloud](https://img.shields.io/badge/Cloud-shardc.dev-f97316?style=flat-square&labelColor=18181b)](https://shardc.dev)
