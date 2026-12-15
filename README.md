@@ -161,22 +161,38 @@ See the **[interactive architecture diagram](https://shardc.dev/#how-it-works)**
 
 <br />
 
-Global flags (must appear before the subcommand):
-- `--config <PATH>`: override config file path
-- `--no-cache`: bypass Action Cache reads and writes
+```text
+# Global flags (must appear before the subcommand)
+--config <PATH>              Override config file path
+--no-cache                   Bypass Action Cache reads and writes
+--thin-target                Force thin local ./target stubs on
+--no-thin-target             Force full local ./target materialization
+--tls-ca-cert <PATH>         Custom TLS CA certificate for Coordinator
+--auth-token-file <PATH>     Override auth token file path
 
-Subcommands:
-- `shardc coordinator [--listen <ADDR>] [--data-dir <DIR>]` (default listen: `0.0.0.0:9876`)
-- `shardc worker [--coordinator <URL>] [--data-dir <DIR>] [--work-dir <DIR>] [--max-jobs <N>] [--worker-id <ID>] [--allow-root] [--auto-install-toolchains]`
-  - Note: `--work-dir` and `worker/cas/` must reside on the same executable filesystem (for hardlinks unless `--allow-root` is used).
-- `shardc cargo <CARGO_ARGS...>`: runs `cargo` with `RUSTC_WRAPPER`, cluster-scaled `CARGO_BUILD_JOBS`, C/C++ caching wrappers, `rustdoc` hydration, and build waterfalls.
-- `shardc wrap <RUSTC> <ARGS...>`: explicit wrapper mode (also auto-detected when invoked by Cargo as `RUSTC_WRAPPER`).
-- `shardc login`: authenticate with a Coordinator / `shardc Cloud` and write `0600` credentials.
-- `shardc status [--coordinator <URL>]`: prints online workers, speed scores, toolchains, CAS usage, and Action Cache hit rate.
-- `shardc doctor [--json]`: checks coordinator reachability, auth, toolchains, and local setup health.
-- `shardc hydrate [--why]`: hydrates local artifact stubs on demand or explains why a local tool triggered hydration.
-- `shardc daemon [--socket <PATH>] [--idle-timeout <SECS>]`: starts the local client daemon explicitly (normally auto-spawned on demand with a 600s idle timeout).
-- `shardc mcp [--default-cwd <DIR>] [--default-timeout-secs <SECS>]`: starts the local `stdio` JSON-RPC 2.0 MCP server (`2024-11-05`) for AI coding agents.
+# Developer & AI Agent
+shardc login                 Authenticate and store 0600 credentials (--token-stdin, --json)
+shardc doctor                Verify config, auth, toolchain, cluster, and cache (--fix, --json, -v)
+shardc status                Show cluster readiness, burst CPUs, and cache hit rate (-v, --json)
+shardc cargo <ARGS...>       Run cargo with remote compilation, C/C++ caching, and waterfalls
+shardc wrap <RUSTC> <ARGS>   Explicit RUSTC_WRAPPER mode (auto-detected when invoked by Cargo)
+shardc enable | disable      Toggle the passive cargo PATH shim (~/.shardc/shims/cargo)
+shardc hydrate [PATH]        Hydrate thin-target stubs on demand (--why, --json)
+shardc daemon [CMD]          Manage local daemon: status | stop | restart (--socket, --idle-timeout)
+shardc mcp                   Start local stdio JSON-RPC 2.0 MCP server for AI coding agents
+shardc init                  Inspect a Cargo workspace and optionally configure .cargo/config.toml
+shardc whoami | usage        Show active account/tenant or CPU and cache quota usage
+shardc update | uninstall    Self-update to latest GitHub release or cleanly remove binary & shim
+
+# Self-Host & Cluster Operations
+shardc coordinator           Run Coordinator (--listen, --data-dir, --tls-cert/key, --s3-bucket)
+shardc worker                Run Linux Worker (--coordinator, --max-jobs, --auto-install-toolchains, --sandbox-mode)
+shardc vmm-launcher          Privileged host daemon managing jailed Firecracker microVMs
+shardc tenant | token        Manage multi-tenant accounts and scoped API tokens
+shardc prewarm               Seed and manage the shared public crates.io cache
+```
+
+Run `shardc <command> --help` for the complete flag reference.
 
 </details>
 
@@ -198,9 +214,16 @@ disable = false
 # Set true if a Worker runs on the same machine as the Client using all local cores
 colocated_worker = false
 max_source_bytes = 67108864 # 64 MiB
-max_cargo_jobs = 64
+max_cargo_jobs = 512
 # max_local_jobs = 8
 daemon_idle_timeout_secs = 600
+cgu_sharding = true
+# thin_target = true # defaults to true for remote clusters
+remote_clippy = true
+remote_rustdoc_tests = true
+cache_c_compiles = true
+remote_c_compiles = true
+upload_build_telemetry = true
 # Crates whose build/macro behavior requires host filesystem access
 exclude_crates = ["sqlx-macros"]
 # Extra environment variables to forward into remote rustc invocations
@@ -222,29 +245,41 @@ coordinator_url = "http://192.168.1.10:9876"
 cas_max_bytes = 21474836480 # 20 GiB
 # max_concurrent_jobs defaults to worker CPU core count
 # max_concurrent_jobs = 16
-job_timeout_secs = 300
+job_timeout_secs = 600
 allow_root = false
 auto_install_toolchains = false
+# Isolation mode: "none", "linux-ns", or "kvm-microvm"
+sandbox_mode = "none"
 ```
 
 | Variable | Effect |
 |---|---|
 | `SHARDC_CONFIG` | Path to TOML config file |
 | `SHARDC_COORDINATOR` | Coordinator gRPC URL (client & worker) |
+| `SHARDC_AUTH_TOKEN` | Bearer token for CI / headless auth (alternative to `shardc login`) |
+| `SHARDC_AUTH_TOKEN_FILE` | Path to `0600` auth token file |
+| `SHARDC_TLS_CA_CERT` | Custom TLS CA certificate path |
+| `SHARDC_DISABLE` | `1`/`true` passes `cargo`/`rustc` straight through locally |
+| `SHARDC_CARGO_SHIM` | `0`/`false` disables the passive `cargo` PATH shim for one command |
+| `SHARDC_NO_CACHE` | `1`/`true` bypasses Action Cache reads and writes |
+| `SHARDC_THIN_TARGET` | `1`/`true` or `0`/`false` toggles thin local `./target` stubs |
+| `SHARDC_KEEP_INCREMENTAL` | `1`/`true` keeps Cargo's default `-C incremental` (forces local compile) |
+| `SHARDC_CGU_SHARDING` | `0`/`false` disables multi-server LLVM CGU sharding |
+| `SHARDC_COLOCATED_WORKER` | `1`/`true` avoids double-subscribing local CPUs when a worker runs locally |
 | `SHARDC_DATA_DIR` | Unified base data directory (`coordinator/`, `worker/`, `client/`) |
 | `SHARDC_WORK_DIR` | Override worker sandbox directory |
-| `SHARDC_DISABLE` | `1`/`true` passes `cargo`/`rustc` straight through locally |
-| `SHARDC_NO_CACHE` | `1`/`true` bypasses Action Cache reads and writes |
-| `SHARDC_COLOCATED_WORKER` | `1`/`true` avoids double-subscribing local CPUs when a worker runs locally |
 | `SHARDC_DAEMON_SOCKET` | Override local client daemon Unix socket path |
 | `SHARDC_MAX_LOCAL_JOBS` | Override local fallback CPU budget |
 | `SHARDC_MAX_CARGO_JOBS` | Cap auto-computed `CARGO_BUILD_JOBS` |
+| `SHARDC_TELEMETRY` | `0`/`false` disables build waterfall telemetry upload |
+| `SHARDC_NO_UPDATE_CHECK` | `1`/`true` suppresses CLI update check notices |
 | `SHARDC_COORDINATOR_CAS_MAX_BYTES` | Override Coordinator CAS byte limit |
 | `SHARDC_COORDINATOR_QUEUE_WAIT_MS` | Override scheduler queue wait timeout (ms) |
 | `SHARDC_WORKER_CAS_MAX_BYTES` | Override Worker CAS byte limit |
 | `SHARDC_WORKER_MAX_JOBS` | Override Worker `max_concurrent_jobs` |
 | `SHARDC_WORKER_ID` | Override Worker ID |
-| `SHARDC_WORKER_AUTO_INSTALL` | `1`/`true` enables background `rustup` auto-install |
+| `SHARDC_WORKER_AUTO_INSTALL` | `1`/`true` enables automatic `rustup` toolchain installation |
+| `SHARDC_WORKER_SANDBOX_MODE` | Override Worker isolation mode (`none`, `linux-ns`, `kvm-microvm`) |
 
 </details>
 
