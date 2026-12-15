@@ -16,7 +16,7 @@ use crate::client::dag::DagStore;
 use crate::client::rewrite::EnvDepMismatch;
 use crate::client::trace::TraceSession;
 use crate::config::Config;
-use crate::proto::{BuildSourceProto, CrateKindProto, CrateOutcomeProto, GlibcVersion};
+use crate::proto::{CrateKindProto, CrateOutcomeProto, GlibcVersion};
 use crate::worker::toolchain::parse_rustc_vv;
 
 #[derive(Debug)]
@@ -599,11 +599,9 @@ pub(crate) async fn finish_trace_and_upload_span(
                 .get("SHARDC_BUILD_ID")
                 .filter(|s| !s.is_empty())
                 .cloned();
-            let source = if client_env.get("GITHUB_ACTIONS").map(String::as_str) == Some("true") {
-                BuildSourceProto::BuildSourceGithubActions as i32
-            } else {
-                BuildSourceProto::BuildSourceLaptop as i32
-            };
+            let source = crate::telemetry::detect_build_source_from_env(|k| {
+                client_env.get(k).map(String::as_str)
+            });
             let _ = tokio::time::timeout(
                 Duration::from_millis(100),
                 dc.record_crate_span(

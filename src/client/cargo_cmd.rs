@@ -16,7 +16,7 @@ use crate::client::hydrate::{
     HYDRATION_RUN_ID_ENV, format_cargo_hydration_summary_line, load_hydration_why_report,
 };
 use crate::config::Config;
-use crate::proto::{BuildSourceProto, ClusterStatus};
+use crate::proto::ClusterStatus;
 
 const CLUSTER_STATUS_TIMEOUT: Duration = Duration::from_millis(1500);
 const CARGO_METADATA_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1617,11 +1617,7 @@ pub async fn run_cargo(
             .to_string();
         let (repo, branch, commit_sha) = collect_git_metadata(cwd, &fallback_repo).await;
         let command = crate::telemetry::sanitize_cargo_command(cargo_args);
-        let source = if std::env::var("GITHUB_ACTIONS").ok().as_deref() == Some("true") {
-            BuildSourceProto::BuildSourceGithubActions as i32
-        } else {
-            BuildSourceProto::BuildSourceLaptop as i32
-        };
+        let source = crate::telemetry::detect_build_source_from_env(|k| std::env::var(k).ok());
         let started_at_unix_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)

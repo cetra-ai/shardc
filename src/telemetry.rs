@@ -530,6 +530,43 @@ pub fn select_priority_span_indices<T>(
     selected.into_iter().map(|m| m.idx).collect()
 }
 
+/// Returns `true` when any standard CI environment variable is set to a truthy value
+/// (non-empty and not `"0"` / `"false"`).
+pub fn is_ci_env<F, S>(mut get: F) -> bool
+where
+    F: FnMut(&str) -> Option<S>,
+    S: AsRef<str>,
+{
+    const CI_VARS: &[&str] = &[
+        "GITHUB_ACTIONS",
+        "CI",
+        "GITLAB_CI",
+        "BUILDKITE",
+        "CIRCLECI",
+        "JENKINS_URL",
+    ];
+    CI_VARS.iter().any(|name| {
+        get(name).is_some_and(|val| {
+            let trimmed = val.as_ref().trim();
+            !trimmed.is_empty() && trimmed != "0" && !trimmed.eq_ignore_ascii_case("false")
+        })
+    })
+}
+
+/// Maps environment variables to the proto `BuildSourceProto` wire integer:
+/// `BuildSourceGithubActions` (shown as "CI") when running in CI, otherwise `BuildSourceLaptop` ("Local").
+pub fn detect_build_source_from_env<F, S>(get: F) -> i32
+where
+    F: FnMut(&str) -> Option<S>,
+    S: AsRef<str>,
+{
+    if is_ci_env(get) {
+        crate::proto::BuildSourceProto::BuildSourceGithubActions as i32
+    } else {
+        crate::proto::BuildSourceProto::BuildSourceLaptop as i32
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -803,5 +840,40 @@ mod tests {
             .map(String::from)
             .collect();
         assert_eq!(sanitize_cargo_command(&args), "cargo test --doc --release");
+    }
+
+    #[test]
+    fn detect_build_source_recognizes_standard_ci_envs() {
+        use crate::proto::BuildSourceProto;
+        use std::collections::HashMap;
+
+        let local = HashMap::<&str, &str>::new();
+        assert_eq!(
+            detect_build_source_from_env(|k| local.get(k).copied()),
+            BuildSourceProto::BuildSourceLaptop as i32
+        );
+
+        let falsy = HashMap::from([("CI", "false"), ("GITHUB_ACTIONS", "0"), ("GITLAB_CI", "")]);
+        assert_eq!(
+            detect_build_source_from_env(|k| falsy.get(k).copied()),
+            BuildSourceProto::BuildSourceLaptop as i32
+        );
+
+        for (k, v) in [
+            ("GITHUB_ACTIONS", "true"),
+            ("CI", "true"),
+            ("CI", "1"),
+            ("GITLAB_CI", "true"),
+            ("BUILDKITE", "true"),
+            ("CIRCLECI", "true"),
+            ("JENKINS_URL", "https://ci.example.com/"),
+        ] {
+            let env = HashMap::from([(k, v)]);
+            assert_eq!(
+                detect_build_source_from_env(|name| env.get(name).copied()),
+                BuildSourceProto::BuildSourceGithubActions as i32,
+                "expected CI for {k}={v}"
+            );
+        }
     }
 }

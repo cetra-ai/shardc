@@ -1434,11 +1434,7 @@ async fn maybe_record_c_telemetry_span(
         extern_artifact_keys: Vec::new(),
     };
 
-    let source = if env.get("GITHUB_ACTIONS").map(String::as_str) == Some("true") {
-        BuildSourceProto::BuildSourceGithubActions as i32
-    } else {
-        BuildSourceProto::BuildSourceLaptop as i32
-    };
+    let source = crate::telemetry::detect_build_source_from_env(|k| env.get(k).map(String::as_str));
 
     let _ = tokio::time::timeout(
         std::time::Duration::from_millis(100),
