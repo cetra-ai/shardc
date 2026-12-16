@@ -166,6 +166,7 @@ message RenewSessionLeaseRequest {
 
 message RenewSessionLeaseResponse {
   uint64 ttl_secs = 1;
+  bool lease_created = 2;
 }
 
 message ReleaseSessionLeaseRequest {
@@ -302,6 +303,7 @@ message GetActionResultResponse {
   bool hit = 1;
   optional ActionResult result = 2;
   repeated InlineBlob inline_blobs = 3;
+  optional string matched_action_key = 4;
 }
 
 message PrepareActionRequest {
@@ -326,6 +328,24 @@ message PrepareActionResponse {
   repeated string missing_digests = 4;
   uint64 ac_lookup_ms = 5;
   uint64 find_missing_ms = 6;
+  optional string matched_action_key = 7;
+}
+
+message VerifyAndPinOutputsRequest {
+  string session_id = 1;
+  string known_cache_epoch = 2;
+  repeated string digests = 3;
+}
+
+message VerifyAndPinOutputsResponse {
+  string cache_epoch = 1;
+  bool epoch_mismatch = 2;
+  uint64 ttl_secs = 3;
+  bool lease_created = 4;
+  uint64 max_cached_binary_bytes = 5;
+  repeated string missing_digests = 6;
+  repeated string unpinned_digests = 7;
+  uint32 pinned_count = 8;
 }
 
 message ExecuteRequest {
@@ -403,6 +423,7 @@ message ExecuteEvent {
   bool was_sharded = 11;
   double executed_speed_score = 13; // executing worker speed_score on non-cached Completed (0.0 if unknown/cache hit)
   repeated DirectBlobHint direct_blob_hints = 14;
+  optional string matched_action_key = 16;
 }
 
 message InstallingToolchainEvent {
@@ -504,6 +525,7 @@ service ExecutionService {
   rpc GetClusterStatus(GetClusterStatusRequest) returns (ClusterStatus);
   rpc GetActionResult(GetActionResultRequest) returns (GetActionResultResponse);
   rpc PrepareAction(PrepareActionRequest) returns (PrepareActionResponse);
+  rpc VerifyAndPinOutputs(VerifyAndPinOutputsRequest) returns (VerifyAndPinOutputsResponse);
   rpc Execute(ExecuteRequest) returns (stream ExecuteEvent);
   rpc ExecuteShards(ExecuteShardsRequest) returns (stream ExecuteShardsEvent);
   rpc GetCObjectResult(GetCObjectResultRequest) returns (GetCObjectResultResponse);

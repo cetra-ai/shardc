@@ -1127,6 +1127,7 @@ async fn m7c1_e2e_uds_disconnect_unlinks_unclaimed_staged_files_immediately() {
                 hit: false,
                 result: None,
                 inline_blobs: Vec::new(),
+                matched_action_key: None,
             }))
         }
 
@@ -1136,6 +1137,16 @@ async fn m7c1_e2e_uds_disconnect_unlinks_unclaimed_staged_files_immediately() {
         ) -> Result<tonic::Response<PrepareActionResponse>, tonic::Status> {
             Err(tonic::Status::unimplemented(
                 "PrepareAction not implemented",
+            ))
+        }
+
+        async fn verify_and_pin_outputs(
+            &self,
+            _request: tonic::Request<shardc::proto::VerifyAndPinOutputsRequest>,
+        ) -> Result<tonic::Response<shardc::proto::VerifyAndPinOutputsResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented(
+                "VerifyAndPinOutputs not implemented",
             ))
         }
 
@@ -1199,6 +1210,7 @@ async fn m7c1_e2e_uds_disconnect_unlinks_unclaimed_staged_files_immediately() {
                         was_sharded: false,
                         executed_speed_score: 1.0,
                         direct_blob_hints: Vec::new(),
+                        matched_action_key: None,
                     }))
                     .await;
             });

@@ -657,6 +657,15 @@ impl ExecutionService for ProxyExecutionService {
         self.client().prepare_action(request.into_inner()).await
     }
 
+    async fn verify_and_pin_outputs(
+        &self,
+        request: Request<shardc::proto::VerifyAndPinOutputsRequest>,
+    ) -> Result<Response<shardc::proto::VerifyAndPinOutputsResponse>, Status> {
+        self.client()
+            .verify_and_pin_outputs(request.into_inner())
+            .await
+    }
+
     async fn get_c_object_result(
         &self,
         request: Request<GetCObjectResultRequest>,

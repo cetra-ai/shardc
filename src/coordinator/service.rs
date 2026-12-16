@@ -90,7 +90,8 @@ use crate::proto::{
     RotateTokenRequest, RotateTokenResponse, SetTenantSuspendedRequest, SetTenantSuspendedResponse,
     ShardCguArtifact, ShardObjectsEvent, ShardRole, ShardSpec, ShardsAccepted,
     TenantAdminSummary, TokenRole, UpdateTenantQuotasRequest, UpdateTenantQuotasResponse,
-    UploadBlobLiveAck, UploadBlobLiveStage, UploadBlobResponse, UsageBucketProto, WhoAmIRequest,
+    UploadBlobLiveAck, UploadBlobLiveStage, UploadBlobResponse, UsageBucketProto,
+    VerifyAndPinOutputsRequest, VerifyAndPinOutputsResponse, WhoAmIRequest,
     WhoAmIResponse, WorkerAdminInfo, WorkerRegistered, WorkerToCoordinator,
     batch_download_blob_event, coordinator_to_worker, execute_event, execute_shards_event,
     worker_to_coordinator,
@@ -999,6 +1000,7 @@ async fn send_execute_event_with_blobs(
         was_sharded: false,
         executed_speed_score: 0.0,
         direct_blob_hints: Vec::new(),
+        matched_action_key: None,
     }))
     .await
     .is_ok()
@@ -1022,6 +1024,7 @@ async fn send_completed_event(
         was_sharded,
         executed_speed_score,
         direct_blob_hints,
+        matched_action_key: None,
     }))
     .await
     .is_ok()
@@ -1042,6 +1045,7 @@ async fn send_accepted_event(
         was_sharded: false,
         executed_speed_score: 0.0,
         direct_blob_hints: Vec::new(),
+        matched_action_key: None,
     }))
     .await
     .is_ok()
@@ -2039,7 +2043,10 @@ impl CasService for CasServiceImpl {
                     Status::invalid_argument("invalid session_id")
                 }
             })?;
-        Ok(Response::new(RenewSessionLeaseResponse { ttl_secs }))
+        Ok(Response::new(RenewSessionLeaseResponse {
+            ttl_secs,
+            lease_created: false,
+        }))
     }
 
     async fn release_session_lease(
@@ -3721,12 +3728,14 @@ impl ExecutionService for ExecutionServiceImpl {
                     hit: true,
                     result: Some(result),
                     inline_blobs,
+                    matched_action_key: None,
                 }))
             }
             None => Ok(Response::new(GetActionResultResponse {
                 hit: false,
                 result: None,
                 inline_blobs: Vec::new(),
+                matched_action_key: None,
             })),
         }
     }
@@ -3781,6 +3790,7 @@ impl ExecutionService for ExecutionServiceImpl {
                         missing_digests: Vec::new(),
                         ac_lookup_ms,
                         find_missing_ms: 0,
+                        matched_action_key: None,
                     }));
                 }
                 Ok(None) => {}
@@ -3816,7 +3826,17 @@ impl ExecutionService for ExecutionServiceImpl {
             missing_digests,
             ac_lookup_ms,
             find_missing_ms,
+            matched_action_key: None,
         }))
+    }
+
+    async fn verify_and_pin_outputs(
+        &self,
+        _request: Request<VerifyAndPinOutputsRequest>,
+    ) -> Result<Response<VerifyAndPinOutputsResponse>, Status> {
+        Err(Status::unimplemented(
+            "VerifyAndPinOutputs not implemented",
+        ))
     }
 
     async fn get_c_object_result(

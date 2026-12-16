@@ -10044,6 +10044,7 @@ mod tests {
                     hit: false,
                     result: None,
                     inline_blobs: Vec::new(),
+                    matched_action_key: None,
                 }))
             }
 
@@ -10053,6 +10054,16 @@ mod tests {
             ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status> {
                 Err(tonic::Status::unimplemented(
                     "PrepareAction not implemented",
+                ))
+            }
+
+            async fn verify_and_pin_outputs(
+                &self,
+                _request: tonic::Request<crate::proto::VerifyAndPinOutputsRequest>,
+            ) -> Result<tonic::Response<crate::proto::VerifyAndPinOutputsResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented(
+                    "VerifyAndPinOutputs not implemented",
                 ))
             }
 
@@ -10119,6 +10130,7 @@ mod tests {
                             was_sharded: false,
                             executed_speed_score: 0.0,
                             direct_blob_hints: Vec::new(),
+                            matched_action_key: None,
                         }))
                         .await;
                 });
@@ -15974,6 +15986,7 @@ mod tests {
                     hit: false,
                     result: None,
                     inline_blobs: Vec::new(),
+                    matched_action_key: None,
                 }))
             }
 
@@ -15982,6 +15995,16 @@ mod tests {
                 _request: tonic::Request<crate::proto::PrepareActionRequest>,
             ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status> {
                 Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn verify_and_pin_outputs(
+                &self,
+                _request: tonic::Request<crate::proto::VerifyAndPinOutputsRequest>,
+            ) -> Result<tonic::Response<crate::proto::VerifyAndPinOutputsResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented(
+                    "VerifyAndPinOutputs not implemented",
+                ))
             }
 
             async fn get_c_object_result(
@@ -16039,6 +16062,7 @@ mod tests {
                             was_sharded: false,
                             executed_speed_score: 0.0,
                             direct_blob_hints: Vec::new(),
+                            matched_action_key: None,
                         }))
                         .await;
                 });
@@ -16497,6 +16521,7 @@ exit 0
                     hit: false,
                     result: None,
                     inline_blobs: Vec::new(),
+                    matched_action_key: None,
                 }))
             }
 
@@ -16505,6 +16530,16 @@ exit 0
                 _request: tonic::Request<crate::proto::PrepareActionRequest>,
             ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status> {
                 Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn verify_and_pin_outputs(
+                &self,
+                _request: tonic::Request<crate::proto::VerifyAndPinOutputsRequest>,
+            ) -> Result<tonic::Response<crate::proto::VerifyAndPinOutputsResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented(
+                    "VerifyAndPinOutputs not implemented",
+                ))
             }
 
             async fn get_c_object_result(
@@ -16564,6 +16599,7 @@ exit 0
                             was_sharded: false,
                             executed_speed_score: 0.0,
                             direct_blob_hints: Vec::new(),
+                            matched_action_key: None,
                         }))
                         .await;
                 });
