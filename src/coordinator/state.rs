@@ -1144,6 +1144,15 @@ impl Drop for S3InflightGuard {
     }
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct VerifyAndPinOutcome {
+    pub pinned_count: u32,
+    pub missing_digests: Vec<String>,
+    pub unpinned_digests: Vec<String>,
+    pub newly_pinned_local: Vec<String>,
+    pub newly_pinned_s3: Vec<String>,
+}
+
 #[derive(Debug)]
 pub struct PurgeTenantCacheOutcome {
     pub tenant_id: String,
@@ -1200,6 +1209,12 @@ pub struct CoordinatorState {
     inner: Mutex<RegistryInner>,
     worker_cas_auth: Mutex<WorkerCasAuthInner>,
     session_leases: Mutex<SessionLeaseInner>,
+    /// Outermost synchronization gate between `verify_and_pin_outputs_in` (shared read guard)
+    /// and CAS/visibility/S3 evictors (`enforce_tenant_private_cas_quota`,
+    /// `reclaim_evicted_binary_blobs`, `purge_tenant_cache`, exclusive write guard).
+    /// Lock order: ALWAYS acquired BEFORE `cas.inner`, `session_leases`, `vis.db`/`vis.cache`,
+    /// `s3_cas.db`/`s3_cas.cache`, `s3_spill_inflight`, and `hot_cache`. Never acquired nested.
+    pin_evict_gate: std::sync::RwLock<()>,
     tenant_cas_quotas: Mutex<HashMap<String, u64>>,
     metrics_local_addr: OnceLock<std::net::SocketAddr>,
     action_cache_hits: AtomicU64,
@@ -1501,6 +1516,7 @@ impl CoordinatorState {
             inner: Mutex::new(RegistryInner::default()),
             worker_cas_auth: Mutex::new(WorkerCasAuthInner::default()),
             session_leases: Mutex::new(SessionLeaseInner::default()),
+            pin_evict_gate: std::sync::RwLock::new(()),
             tenant_cas_quotas: Mutex::new(initial_quotas),
             metrics_local_addr: OnceLock::new(),
             action_cache_hits: AtomicU64::new(0),
@@ -5060,12 +5076,15 @@ impl CoordinatorState {
             })
     }
 
-    pub fn renew_session_lease_in(
+    /// Extends an existing live session lease or creates a new one.
+    /// Returns `(ttl_secs, lease_created)` where `lease_created == true` iff a brand-new
+    /// empty server-side lease was inserted rather than extending a live existing lease.
+    pub fn renew_session_lease_in_with_status(
         &self,
         namespace: &str,
         session_id: &str,
         now: Instant,
-    ) -> Result<u64, SessionLeaseError> {
+    ) -> Result<(u64, bool), SessionLeaseError> {
         if session_id.is_empty() {
             return Err(SessionLeaseError::EmptySessionId);
         }
@@ -5103,7 +5122,7 @@ impl CoordinatorState {
             let key = (namespace.to_string(), session_id.to_string());
             if let Some(existing) = leases.sessions.get_mut(&key) {
                 existing.expires_at = expires_at;
-                Ok(ttl_secs)
+                Ok((ttl_secs, false))
             } else {
                 let limit_exceeded = if self.is_multi_tenant() {
                     let active_for_ns = leases
@@ -5126,7 +5145,7 @@ impl CoordinatorState {
                             s3_digests: HashSet::new(),
                         },
                     );
-                    Ok(ttl_secs)
+                    Ok((ttl_secs, true))
                 }
             }
         };
@@ -5137,6 +5156,17 @@ impl CoordinatorState {
             self.cas.evict_if_needed();
         }
         result
+    }
+
+    /// Backward-compatible wrapper (delegates to `renew_session_lease_in_with_status`).
+    pub fn renew_session_lease_in(
+        &self,
+        namespace: &str,
+        session_id: &str,
+        now: Instant,
+    ) -> Result<u64, SessionLeaseError> {
+        self.renew_session_lease_in_with_status(namespace, session_id, now)
+            .map(|(ttl, _)| ttl)
     }
 
     pub fn release_session_lease(&self, session_id: &str) -> bool {
@@ -5350,7 +5380,7 @@ impl CoordinatorState {
             let (guard, size_bytes) = match pin_attempt {
                 Ok(pair) => pair,
                 Err(CasError::NotFound(_)) => {
-                    if self.s3_cas.as_ref().is_some_and(|s3| s3.contains(&d)) {
+                    if let Some(meta) = self.s3_cas.as_ref().and_then(|s3| s3.get_meta(&d)) {
                         let check_now = Instant::now();
                         let should_break = {
                             let mut leases_guard = self
@@ -5358,11 +5388,39 @@ impl CoordinatorState {
                                 .lock()
                                 .expect("session leases mutex poisoned");
                             let leases = &mut *leases_guard;
-                            if let Some(lease) = leases.sessions.get_mut(&key)
-                                && lease.expires_at > check_now
+                            if leases
+                                .sessions
+                                .get(&key)
+                                .is_some_and(|lease| lease.expires_at > check_now)
                             {
-                                if lease.s3_digests.insert(d.clone()) {
-                                    *leases.s3_pinned_digests.entry(d).or_insert(0) += 1;
+                                if !leases.sessions.get(&key).is_some_and(|l| {
+                                    l.digests.contains(&d) || l.s3_digests.contains(&d)
+                                }) {
+                                    if ns_allows_pin_locked(
+                                        leases,
+                                        namespace,
+                                        &d,
+                                        meta.raw_size_bytes,
+                                        max_ns_pin_bytes,
+                                    ) {
+                                        record_s3_pin_locked(
+                                            leases,
+                                            &key,
+                                            namespace,
+                                            d,
+                                            meta.raw_size_bytes,
+                                        );
+                                    } else {
+                                        maybe_warn_session_pin_cap(
+                                            leases,
+                                            check_now,
+                                            session_id,
+                                            &d,
+                                            meta.raw_size_bytes,
+                                            max_ns_pin_bytes.unwrap_or(max_pin_bytes),
+                                            true,
+                                        );
+                                    }
                                 }
                                 false
                             } else {
@@ -5378,7 +5436,7 @@ impl CoordinatorState {
                 Err(_) => continue,
             };
             let check_now = Instant::now();
-            let should_break = {
+            let (mut should_break, should_s3_fallback) = {
                 let mut leases_guard = self
                     .session_leases
                     .lock()
@@ -5389,10 +5447,11 @@ impl CoordinatorState {
                     .get(&key)
                     .is_some_and(|lease| lease.expires_at > check_now)
                 {
+                    let mut fallback = false;
                     if leases
                         .sessions
                         .get(&key)
-                        .is_some_and(|l| l.digests.contains(&d))
+                        .is_some_and(|l| l.digests.contains(&d) || l.s3_digests.contains(&d))
                     {
                         unused_guards.push(guard);
                     } else if let Some(existing_size) =
@@ -5416,7 +5475,7 @@ impl CoordinatorState {
                                 .get_mut(&key)
                                 .expect("checked above")
                                 .digests
-                                .insert(d);
+                                .insert(d.clone());
                         } else {
                             maybe_warn_session_pin_cap(
                                 leases,
@@ -5456,7 +5515,7 @@ impl CoordinatorState {
                                 .get_mut(&key)
                                 .expect("checked above")
                                 .digests
-                                .insert(d);
+                                .insert(d.clone());
                         } else {
                             unused_guards.push(guard);
                             maybe_warn_session_pin_cap(
@@ -5472,29 +5531,500 @@ impl CoordinatorState {
                                 },
                                 !ns_ok,
                             );
-                            if self.s3_cas.as_ref().is_some_and(|s3| s3.contains(&d))
-                                && leases
-                                    .sessions
-                                    .get_mut(&key)
-                                    .expect("checked above")
-                                    .s3_digests
-                                    .insert(d.clone())
-                            {
-                                *leases.s3_pinned_digests.entry(d).or_insert(0) += 1;
-                            }
+                            fallback = !global_ok && ns_ok;
                         }
                     }
-                    false
+                    (false, fallback)
                 } else {
                     unused_guards.push(guard);
-                    true
+                    (true, false)
                 }
             };
+            if should_s3_fallback
+                && let Some(meta) = self.s3_cas.as_ref().and_then(|s3| s3.get_meta(&d))
+            {
+                let fallback_now = Instant::now();
+                let mut leases_guard = self
+                    .session_leases
+                    .lock()
+                    .expect("session leases mutex poisoned");
+                let leases = &mut *leases_guard;
+                if leases
+                    .sessions
+                    .get(&key)
+                    .is_some_and(|lease| lease.expires_at > fallback_now)
+                {
+                    if !leases
+                        .sessions
+                        .get(&key)
+                        .is_some_and(|l| l.digests.contains(&d) || l.s3_digests.contains(&d))
+                    {
+                        if ns_allows_pin_locked(
+                            leases,
+                            namespace,
+                            &d,
+                            meta.raw_size_bytes,
+                            max_ns_pin_bytes,
+                        ) {
+                            record_s3_pin_locked(
+                                leases,
+                                &key,
+                                namespace,
+                                d,
+                                meta.raw_size_bytes,
+                            );
+                        } else {
+                            maybe_warn_session_pin_cap(
+                                leases,
+                                fallback_now,
+                                session_id,
+                                &d,
+                                meta.raw_size_bytes,
+                                max_ns_pin_bytes.unwrap_or(max_pin_bytes),
+                                true,
+                            );
+                        }
+                    }
+                } else {
+                    should_break = true;
+                }
+            }
             if should_break {
                 break;
             }
         }
         drop(unused_guards);
+    }
+
+    fn is_digest_visible_local(&self, namespace: &str, digest: &str) -> bool {
+        match &self.cas_visibility {
+            Some(vis) => vis.is_visible(namespace, digest),
+            None => !self.is_multi_tenant(),
+        }
+    }
+
+    /// Verifies tenant CAS visibility and pins up to 50% of local SSD / per-tenant pin budgets
+    /// into an active `(namespace, session_id)` lease while holding `pin_evict_gate.read()`.
+    ///
+    /// Partition invariant (MUST ALWAYS hold across all deduplicated input digests):
+    /// `pinned_count as usize + missing_digests.len() + unpinned_digests.len() == unique_digests.len()`.
+    pub fn verify_and_pin_outputs_in(
+        &self,
+        namespace: &str,
+        session_id: &str,
+        max_ns_pin_bytes: Option<u64>,
+        digests: &[String],
+    ) -> VerifyAndPinOutcome {
+        let mut unique_digests: Vec<String> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        for d in digests {
+            if seen.insert(d.as_str()) {
+                unique_digests.push(d.clone());
+            }
+        }
+        if unique_digests.is_empty() {
+            return VerifyAndPinOutcome::default();
+        }
+
+        let _pin_guard = self
+            .pin_evict_gate
+            .read()
+            .expect("pin_evict_gate poisoned");
+        let cas_max_bytes = self.cas.max_bytes();
+        let max_pin_bytes = ((cas_max_bytes as f64) * self.config.session_lease_max_fraction)
+            .clamp(0.0, cas_max_bytes as f64) as u64;
+        let speculative_local_cap = max_pin_bytes / 2;
+        let speculative_ns_cap = max_ns_pin_bytes.map(|c| c / 2);
+        let key = (namespace.to_string(), session_id.to_string());
+        let mut outcome = VerifyAndPinOutcome::default();
+        let mut unused_guards: Vec<crate::cas::PinGuard> = Vec::new();
+
+        enum LeasePinState {
+            AlreadyLocal,
+            CheckS3,
+            NotInLease,
+        }
+
+        for d in unique_digests {
+            // 1. Pre-pin tenant visibility check before probing CAS/S3 or pin budgets.
+            if !self.is_digest_visible_local(namespace, &d) {
+                outcome.missing_digests.push(d);
+                continue;
+            }
+
+            // 2. Check if active lease already holds this digest (0 marginal cost).
+            let now = Instant::now();
+            let lease_state = {
+                let leases = self
+                    .session_leases
+                    .lock()
+                    .expect("session leases mutex poisoned");
+                if let Some(lease) = leases.sessions.get(&key)
+                    && lease.expires_at > now
+                {
+                    if lease.digests.contains(&d) {
+                        LeasePinState::AlreadyLocal
+                    } else if lease.s3_digests.contains(&d) {
+                        LeasePinState::CheckS3
+                    } else {
+                        LeasePinState::NotInLease
+                    }
+                } else {
+                    LeasePinState::NotInLease
+                }
+            };
+
+            match lease_state {
+                LeasePinState::AlreadyLocal => {
+                    outcome.pinned_count += 1;
+                    continue;
+                }
+                LeasePinState::CheckS3 => {
+                    if self.s3_cas.as_ref().is_some_and(|s3| s3.contains(&d)) {
+                        outcome.pinned_count += 1;
+                        continue;
+                    }
+                    let mut leases_guard = self
+                        .session_leases
+                        .lock()
+                        .expect("session leases mutex poisoned");
+                    let leases = &mut *leases_guard;
+                    let removed_s3 = leases
+                        .sessions
+                        .get_mut(&key)
+                        .is_some_and(|lease| lease.s3_digests.remove(&d));
+                    if removed_s3 {
+                        release_s3_pin_locked(leases, namespace, &d);
+                    }
+                }
+                LeasePinState::NotInLease => {}
+            }
+
+            // 3. Probe local CAS only when `cas_max_bytes > 0`; fall back to S3 on any Err(_).
+            let pin_attempt = if cas_max_bytes == 0 {
+                Err(CasError::NotFound(d.clone()))
+            } else {
+                self.cas
+                    .pin_with_size(&CasBlobKey::new(&d, false), CAS_PIN_GRACE)
+            };
+
+            let (guard, size_bytes) = match pin_attempt {
+                Ok(pair) => pair,
+                Err(_) => {
+                    let Some(meta) = self.s3_cas.as_ref().and_then(|s3| s3.get_meta(&d)) else {
+                        outcome.missing_digests.push(d);
+                        continue;
+                    };
+                    let check_now = Instant::now();
+                    let mut leases_guard = self
+                        .session_leases
+                        .lock()
+                        .expect("session leases mutex poisoned");
+                    let leases = &mut *leases_guard;
+                    let Some(lease) = leases.sessions.get(&key) else {
+                        outcome.unpinned_digests.push(d);
+                        continue;
+                    };
+                    if lease.expires_at <= check_now {
+                        outcome.unpinned_digests.push(d);
+                        continue;
+                    }
+                    if lease.digests.contains(&d) || lease.s3_digests.contains(&d) {
+                        outcome.pinned_count += 1;
+                        continue;
+                    }
+                    if ns_allows_pin_locked(
+                        leases,
+                        namespace,
+                        &d,
+                        meta.raw_size_bytes,
+                        speculative_ns_cap,
+                    ) {
+                        if record_s3_pin_locked(
+                            leases,
+                            &key,
+                            namespace,
+                            d.clone(),
+                            meta.raw_size_bytes,
+                        ) {
+                            outcome.newly_pinned_s3.push(d);
+                        }
+                        outcome.pinned_count += 1;
+                    } else {
+                        maybe_warn_session_pin_cap(
+                            leases,
+                            check_now,
+                            session_id,
+                            &d,
+                            meta.raw_size_bytes,
+                            speculative_ns_cap.unwrap_or(max_pin_bytes),
+                            true,
+                        );
+                        outcome.unpinned_digests.push(d);
+                    }
+                    continue;
+                }
+            };
+
+            let check_now = Instant::now();
+            enum LocalPinResult {
+                Committed,
+                AlreadyPinned,
+                ExpiredOrMissing,
+                BudgetRejected { try_s3_fallback: bool },
+            }
+
+            let local_result = {
+                let mut leases_guard = self
+                    .session_leases
+                    .lock()
+                    .expect("session leases mutex poisoned");
+                let leases = &mut *leases_guard;
+                if leases
+                    .sessions
+                    .get(&key)
+                    .is_some_and(|lease| lease.expires_at > check_now)
+                {
+                    if leases
+                        .sessions
+                        .get(&key)
+                        .is_some_and(|l| l.digests.contains(&d) || l.s3_digests.contains(&d))
+                    {
+                        unused_guards.push(guard);
+                        LocalPinResult::AlreadyPinned
+                    } else if let Some(existing_size) =
+                        leases.pinned_blobs.get(&d).map(|b| b.size_bytes)
+                    {
+                        let local_ok = max_pin_bytes > 0;
+                        let ns_ok = ns_allows_pin_locked(
+                            leases,
+                            namespace,
+                            &d,
+                            existing_size,
+                            speculative_ns_cap,
+                        );
+                        unused_guards.push(guard);
+                        if local_ok && ns_ok {
+                            leases
+                                .pinned_blobs
+                                .get_mut(&d)
+                                .expect("checked above")
+                                .ref_count += 1;
+                            record_ns_pin_locked(leases, namespace, &d, existing_size);
+                            leases
+                                .sessions
+                                .get_mut(&key)
+                                .expect("checked above")
+                                .digests
+                                .insert(d.clone());
+                            LocalPinResult::Committed
+                        } else {
+                            maybe_warn_session_pin_cap(
+                                leases,
+                                check_now,
+                                session_id,
+                                &d,
+                                existing_size,
+                                if !ns_ok {
+                                    speculative_ns_cap.unwrap_or(max_pin_bytes)
+                                } else {
+                                    speculative_local_cap
+                                },
+                                !ns_ok,
+                            );
+                            LocalPinResult::BudgetRejected {
+                                try_s3_fallback: !local_ok && ns_ok,
+                            }
+                        }
+                    } else {
+                        let local_ok = max_pin_bytes > 0
+                            && leases.total_pinned_bytes.saturating_add(size_bytes)
+                                <= speculative_local_cap;
+                        let ns_ok = ns_allows_pin_locked(
+                            leases,
+                            namespace,
+                            &d,
+                            size_bytes,
+                            speculative_ns_cap,
+                        );
+                        if local_ok && ns_ok {
+                            leases.pinned_blobs.insert(
+                                d.clone(),
+                                PinnedSessionBlob {
+                                    _guard: guard,
+                                    size_bytes,
+                                    ref_count: 1,
+                                },
+                            );
+                            leases.total_pinned_bytes =
+                                leases.total_pinned_bytes.saturating_add(size_bytes);
+                            record_ns_pin_locked(leases, namespace, &d, size_bytes);
+                            leases
+                                .sessions
+                                .get_mut(&key)
+                                .expect("checked above")
+                                .digests
+                                .insert(d.clone());
+                            LocalPinResult::Committed
+                        } else {
+                            unused_guards.push(guard);
+                            maybe_warn_session_pin_cap(
+                                leases,
+                                check_now,
+                                session_id,
+                                &d,
+                                size_bytes,
+                                if !ns_ok {
+                                    speculative_ns_cap.unwrap_or(max_pin_bytes)
+                                } else {
+                                    speculative_local_cap
+                                },
+                                !ns_ok,
+                            );
+                            LocalPinResult::BudgetRejected {
+                                try_s3_fallback: !local_ok && ns_ok,
+                            }
+                        }
+                    }
+                } else {
+                    unused_guards.push(guard);
+                    LocalPinResult::ExpiredOrMissing
+                }
+            };
+
+            match local_result {
+                LocalPinResult::Committed => {
+                    outcome.newly_pinned_local.push(d);
+                    outcome.pinned_count += 1;
+                }
+                LocalPinResult::AlreadyPinned => {
+                    outcome.pinned_count += 1;
+                }
+                LocalPinResult::ExpiredOrMissing => {
+                    outcome.unpinned_digests.push(d);
+                }
+                LocalPinResult::BudgetRejected {
+                    try_s3_fallback: false,
+                } => {
+                    outcome.unpinned_digests.push(d);
+                }
+                LocalPinResult::BudgetRejected {
+                    try_s3_fallback: true,
+                } => {
+                    let Some(meta) = self.s3_cas.as_ref().and_then(|s3| s3.get_meta(&d)) else {
+                        outcome.unpinned_digests.push(d);
+                        continue;
+                    };
+                    let fallback_now = Instant::now();
+                    let mut leases_guard = self
+                        .session_leases
+                        .lock()
+                        .expect("session leases mutex poisoned");
+                    let leases = &mut *leases_guard;
+                    let Some(lease) = leases.sessions.get(&key) else {
+                        outcome.unpinned_digests.push(d);
+                        continue;
+                    };
+                    if lease.expires_at <= fallback_now {
+                        outcome.unpinned_digests.push(d);
+                        continue;
+                    }
+                    if lease.digests.contains(&d) || lease.s3_digests.contains(&d) {
+                        outcome.pinned_count += 1;
+                        continue;
+                    }
+                    if ns_allows_pin_locked(
+                        leases,
+                        namespace,
+                        &d,
+                        meta.raw_size_bytes,
+                        speculative_ns_cap,
+                    ) {
+                        if record_s3_pin_locked(
+                            leases,
+                            &key,
+                            namespace,
+                            d.clone(),
+                            meta.raw_size_bytes,
+                        ) {
+                            outcome.newly_pinned_s3.push(d);
+                        }
+                        outcome.pinned_count += 1;
+                    } else {
+                        maybe_warn_session_pin_cap(
+                            leases,
+                            fallback_now,
+                            session_id,
+                            &d,
+                            meta.raw_size_bytes,
+                            speculative_ns_cap.unwrap_or(max_pin_bytes),
+                            true,
+                        );
+                        outcome.unpinned_digests.push(d);
+                    }
+                }
+            }
+        }
+        drop(unused_guards);
+        outcome
+    }
+
+    /// Rolls back ONLY the `newly_pinned_local` and `newly_pinned_s3` digests added by a
+    /// `verify_and_pin_outputs_in` call when a post-pin `cache_epoch` check detects a
+    /// concurrent `PurgeTenantCache` (leaving any pre-existing session pins untouched).
+    /// Idempotent: no-op if the lease no longer exists, and every refcount/byte decrement
+    /// is gated on `lease.digests.remove(d)` / `lease.s3_digests.remove(d)` returning `true`.
+    pub fn unpin_session_digests_in(
+        &self,
+        namespace: &str,
+        session_id: &str,
+        local_digests: &[String],
+        s3_digests: &[String],
+    ) {
+        if namespace.is_empty()
+            || session_id.is_empty()
+            || (local_digests.is_empty() && s3_digests.is_empty())
+        {
+            return;
+        }
+        let mut freed_guards: Vec<PinnedSessionBlob> = Vec::new();
+        {
+            let mut leases_guard = self
+                .session_leases
+                .lock()
+                .expect("session leases mutex poisoned");
+            let leases = &mut *leases_guard;
+            let key = (namespace.to_string(), session_id.to_string());
+            let (removed_local, removed_s3): (Vec<String>, Vec<String>) =
+                if let Some(lease) = leases.sessions.get_mut(&key) {
+                    let removed_local = local_digests
+                        .iter()
+                        .filter(|d| lease.digests.remove(d.as_str()))
+                        .cloned()
+                        .collect();
+                    let removed_s3 = s3_digests
+                        .iter()
+                        .filter(|d| lease.s3_digests.remove(d.as_str()))
+                        .cloned()
+                        .collect();
+                    (removed_local, removed_s3)
+                } else {
+                    return;
+                };
+
+            for digest in removed_s3 {
+                release_s3_pin_locked(leases, namespace, &digest);
+            }
+            for digest in removed_local {
+                release_local_pin_locked(leases, namespace, &digest, &mut freed_guards);
+            }
+        }
+        let had_freed = !freed_guards.is_empty();
+        // Drop PinGuards outside the session_leases mutex before triggering CAS eviction.
+        drop(freed_guards);
+        if had_freed {
+            self.cas.evict_if_needed();
+        }
     }
 
     pub fn worker_speed_score(&self, worker_id: &str) -> Option<f64> {
@@ -5618,6 +6148,10 @@ impl CoordinatorState {
                 if vis.namespace_stats(namespace).1 <= max_private_cas_bytes {
                     return evicted_count;
                 }
+                let _evict_guard = self
+                    .pin_evict_gate
+                    .write()
+                    .expect("pin_evict_gate poisoned");
                 if skip_digests.contains(&digest.as_str())
                     || self.cas.is_pinned(&digest)
                     || self.is_session_s3_pinned(&digest)
@@ -6040,6 +6574,11 @@ impl CoordinatorState {
             )));
         }
 
+        let _evict_guard = self
+            .pin_evict_gate
+            .write()
+            .expect("pin_evict_gate poisoned");
+
         let (rust_action_entries_deleted, c_action_entries_deleted) = self
             .action_cache
             .purge_namespace(tenant_id)
@@ -6114,6 +6653,7 @@ impl CoordinatorState {
                 }
             }
         }
+        drop(_evict_guard);
 
         self.admin_events.record(
             AdminEventSeverity::Warn,
@@ -6275,6 +6815,10 @@ impl CoordinatorState {
                 if retained_digests.contains(digest) {
                     continue;
                 }
+                let _evict_guard = self
+                    .pin_evict_gate
+                    .write()
+                    .expect("pin_evict_gate poisoned");
                 if self.cas.is_pinned(digest) || self.is_session_s3_pinned(digest) {
                     continue;
                 }
@@ -6519,28 +7063,33 @@ fn maybe_warn_session_pin_cap(
     }
 }
 
-fn release_session_digests_locked(
+fn record_s3_pin_locked(
     leases: &mut SessionLeaseInner,
+    key: &(String, String),
     namespace: &str,
-    removed: ActiveSessionLease,
-    freed_guards: &mut Vec<PinnedSessionBlob>,
-) {
-    for digest in removed.s3_digests {
-        if let Some(ref_count) = leases.s3_pinned_digests.get_mut(&digest) {
-            *ref_count = ref_count.saturating_sub(1);
-            if *ref_count == 0 {
-                leases.s3_pinned_digests.remove(&digest);
-            }
-        }
+    digest: String,
+    size_bytes: u64,
+) -> bool {
+    let inserted = leases
+        .sessions
+        .get_mut(key)
+        .expect("checked above")
+        .s3_digests
+        .insert(digest.clone());
+    if inserted {
+        record_ns_pin_locked(leases, namespace, &digest, size_bytes);
+        *leases.s3_pinned_digests.entry(digest).or_insert(0) += 1;
     }
-    for digest in removed.digests {
-        if let Some(ns_map) = leases.ns_pinned_blobs.get_mut(namespace)
-            && let Some((size_bytes, ns_ref)) = ns_map.get_mut(&digest)
-        {
+    inserted
+}
+
+fn release_ns_pin_locked(leases: &mut SessionLeaseInner, namespace: &str, digest: &str) {
+    if let Some(ns_map) = leases.ns_pinned_blobs.get_mut(namespace) {
+        if let Some((size_bytes, ns_ref)) = ns_map.get_mut(digest) {
             *ns_ref = ns_ref.saturating_sub(1);
             if *ns_ref == 0 {
                 let sz = *size_bytes;
-                ns_map.remove(&digest);
+                ns_map.remove(digest);
                 if let Some(total) = leases.ns_pinned_bytes.get_mut(namespace) {
                     *total = total.saturating_sub(sz);
                     if *total == 0 {
@@ -6548,20 +7097,53 @@ fn release_session_digests_locked(
                     }
                 }
             }
-            if ns_map.is_empty() {
-                leases.ns_pinned_blobs.remove(namespace);
-            }
         }
-        if let Some(blob) = leases.pinned_blobs.get_mut(&digest) {
-            blob.ref_count = blob.ref_count.saturating_sub(1);
-            if blob.ref_count == 0
-                && let Some(removed_blob) = leases.pinned_blobs.remove(&digest)
-            {
-                leases.total_pinned_bytes =
-                    leases.total_pinned_bytes.saturating_sub(removed_blob.size_bytes);
-                freed_guards.push(removed_blob);
-            }
+        if ns_map.is_empty() {
+            leases.ns_pinned_blobs.remove(namespace);
         }
+    }
+}
+
+fn release_s3_pin_locked(leases: &mut SessionLeaseInner, namespace: &str, digest: &str) {
+    release_ns_pin_locked(leases, namespace, digest);
+    if let Some(ref_count) = leases.s3_pinned_digests.get_mut(digest) {
+        *ref_count = ref_count.saturating_sub(1);
+        if *ref_count == 0 {
+            leases.s3_pinned_digests.remove(digest);
+        }
+    }
+}
+
+fn release_local_pin_locked(
+    leases: &mut SessionLeaseInner,
+    namespace: &str,
+    digest: &str,
+    freed_guards: &mut Vec<PinnedSessionBlob>,
+) {
+    release_ns_pin_locked(leases, namespace, digest);
+    if let Some(blob) = leases.pinned_blobs.get_mut(digest) {
+        blob.ref_count = blob.ref_count.saturating_sub(1);
+        if blob.ref_count == 0
+            && let Some(removed_blob) = leases.pinned_blobs.remove(digest)
+        {
+            leases.total_pinned_bytes =
+                leases.total_pinned_bytes.saturating_sub(removed_blob.size_bytes);
+            freed_guards.push(removed_blob);
+        }
+    }
+}
+
+fn release_session_digests_locked(
+    leases: &mut SessionLeaseInner,
+    namespace: &str,
+    removed: ActiveSessionLease,
+    freed_guards: &mut Vec<PinnedSessionBlob>,
+) {
+    for digest in removed.s3_digests {
+        release_s3_pin_locked(leases, namespace, &digest);
+    }
+    for digest in removed.digests {
+        release_local_pin_locked(leases, namespace, &digest, freed_guards);
     }
 }
 
@@ -16959,5 +17541,405 @@ mod tests {
             assert_eq!(status.max_inline_input_file_bytes, 512 * 1024);
             assert_eq!(status.max_inline_input_total_bytes, 2 * 1024 * 1024);
         }
+    }
+
+    #[test]
+    fn renew_session_lease_reports_lease_created_accurately() {
+        let (_dir, state) = test_state();
+        let ttl = state.config.session_lease_ttl_secs.max(1);
+        let t0 = Instant::now();
+
+        assert_eq!(
+            state.renew_session_lease_in_with_status("acme", "sess-1", t0),
+            Ok((ttl, true))
+        );
+        assert_eq!(
+            state.renew_session_lease_in_with_status(
+                "acme",
+                "sess-1",
+                t0 + Duration::from_secs(10),
+            ),
+            Ok((ttl, false))
+        );
+        assert_eq!(
+            state.renew_session_lease_in_with_status("acme", "sess-2", t0),
+            Ok((ttl, true))
+        );
+
+        // After TTL expires (sess-1 was renewed at t0 + 10s, so expires at t0 + 10s + ttl),
+        // renewing creates a fresh lease again (lease_created = true) and reaps sess-2.
+        let t_expired = t0 + Duration::from_secs(ttl + 11);
+        assert_eq!(
+            state.renew_session_lease_in_with_status("acme", "sess-1", t_expired),
+            Ok((ttl, true))
+        );
+
+        // After release_all_session_leases_in, renewing returns lease_created = true.
+        assert_eq!(state.release_all_session_leases_in("acme"), 1);
+        assert_eq!(
+            state.renew_session_lease_in_with_status(
+                "acme",
+                "sess-1",
+                t_expired + Duration::from_secs(1),
+            ),
+            Ok((ttl, true))
+        );
+    }
+
+    #[test]
+    fn unified_s3_session_pin_accounting_enforces_ns_cap_and_releases_cleanly() {
+        let dir = TempDir::new().unwrap();
+        let cas = CasStore::open(dir.path().join("cas"), CasKeyMode::DigestOnly, 200).unwrap();
+        let ac = Arc::new(ActionCache::open(&dir.path().join("ac.db"), 100, 1024 * 1024).unwrap());
+        let vis = CasVisibilityStore::open(&dir.path().join("vis.db")).unwrap();
+        let s3 = S3CasStore::open(
+            &dir.path().join("s3_cas_index.db"),
+            test_s3_config(Some("http://127.0.0.1:9".to_string()), 128 * 1024),
+        )
+        .unwrap();
+
+        let state = CoordinatorState::with_auth_visibility_usage_builds_prewarm_and_s3_cas(
+            Arc::clone(&cas),
+            Arc::clone(&ac),
+            CoordinatorConfig {
+                multi_tenant: true,
+                cas_max_bytes: 200,
+                session_lease_max_fraction: 0.5, // max_pin_bytes = 100
+                session_lease_ttl_secs: 60,
+                ..CoordinatorConfig::default()
+            },
+            None,
+            None,
+            Some(Arc::clone(&vis)),
+            UsageStore::in_memory(),
+            BuildStore::in_memory(),
+            PrewarmQueueStore::in_memory(16, 2),
+            Some(Arc::clone(&s3)),
+        );
+
+        let s3_a = blake3::hash(b"unified-s3-a").to_hex().to_string();
+        let s3_b = blake3::hash(b"unified-s3-b").to_hex().to_string();
+        s3.record_uploaded(&s3_a, 60, 40).unwrap();
+        s3.record_uploaded(&s3_b, 60, 40).unwrap();
+        vis.record_blob("acme", &s3_a, 60).unwrap();
+        vis.record_blob("acme", &s3_b, 60).unwrap();
+
+        // Local + S3 blob larger than global max_pin_bytes (100) to test tiered fallback.
+        let tiered_payload = vec![0xCDu8; 150];
+        let tiered_c = cas
+            .put_bytes(None, false, &tiered_payload, Duration::from_secs(60))
+            .unwrap();
+        s3.record_uploaded(&tiered_c, 150, 90).unwrap();
+        vis.record_blob("acme", &tiered_c, 150).unwrap();
+
+        let t0 = Instant::now();
+        assert_eq!(state.renew_session_lease_in("acme", "s1", t0), Ok(60));
+        assert_eq!(state.renew_session_lease_in("acme", "s2", t0), Ok(60));
+
+        // 1. S3-only pins increment ns_pinned_bytes, enforce max_ns_pin_bytes, and keep local pinned bytes 0.
+        state.pin_digests_for_session_in("acme", "s1", Some(100), [s3_a.as_str(), s3_b.as_str()]);
+        assert_eq!(state.session_lease_pinned_bytes(), 0);
+        assert_eq!(state.session_lease_pinned_bytes_in("acme"), 60);
+        assert!(state.is_session_s3_pinned(&s3_a));
+        assert!(!state.is_session_s3_pinned(&s3_b));
+
+        // 2. Second session in same namespace shares s3_a without double-counting ns_pinned_bytes.
+        state.pin_digests_for_session_in("acme", "s2", Some(100), [s3_a.as_str()]);
+        assert_eq!(state.session_lease_pinned_bytes_in("acme"), 60);
+        {
+            let leases = state.session_leases.lock().unwrap();
+            assert_eq!(leases.s3_pinned_digests.get(&s3_a).copied(), Some(2));
+        }
+
+        // 3. Tiered fallback must NOT fall back to S3 when !ns_ok (60 + 150 > 100).
+        state.pin_digests_for_session_in("acme", "s1", Some(100), [tiered_c.as_str()]);
+        assert!(!state.is_session_s3_pinned(&tiered_c));
+        assert_eq!(state.session_lease_pinned_bytes_in("acme"), 60);
+
+        // 4. Tiered fallback DOES fall back to S3 when !global_ok (150 > 100) && ns_ok (60 + 150 <= 250).
+        state.pin_digests_for_session_in("acme", "s1", Some(250), [tiered_c.as_str()]);
+        assert_eq!(state.session_lease_pinned_bytes(), 0);
+        assert_eq!(state.session_lease_pinned_bytes_in("acme"), 210);
+        assert!(state.is_session_s3_pinned(&tiered_c));
+
+        // 5. Releasing s1 drops tiered_c cleanly and leaves s3_a pinned for s2.
+        assert!(state.release_session_lease_in("acme", "s1"));
+        assert!(!state.is_session_s3_pinned(&tiered_c));
+        assert!(state.is_session_s3_pinned(&s3_a));
+        assert_eq!(state.session_lease_pinned_bytes_in("acme"), 60);
+
+        // 6. Expiring s2 drops remaining S3 pin accounting cleanly to 0 without underflow.
+        assert_eq!(
+            state.expire_stale_session_leases(t0 + Duration::from_secs(61)),
+            1
+        );
+        assert!(!state.is_session_s3_pinned(&s3_a));
+        assert_eq!(state.session_lease_pinned_bytes(), 0);
+        assert_eq!(state.session_lease_pinned_bytes_in("acme"), 0);
+        let leases = state.session_leases.lock().unwrap();
+        assert!(leases.ns_pinned_blobs.is_empty());
+        assert!(leases.ns_pinned_bytes.is_empty());
+        assert!(leases.s3_pinned_digests.is_empty());
+    }
+
+    #[test]
+    fn verify_and_pin_outputs_visibility_oracle_warm_zero_cost_speculative_caps_and_rollback() {
+        let dir = TempDir::new().unwrap();
+        let cas = CasStore::open(dir.path().join("cas"), CasKeyMode::DigestOnly, 1000).unwrap();
+        let ac = Arc::new(ActionCache::open(&dir.path().join("ac.db"), 100, 1024 * 1024).unwrap());
+        let vis = CasVisibilityStore::open(&dir.path().join("vis.db")).unwrap();
+        let s3 = S3CasStore::open(
+            &dir.path().join("s3_cas_index.db"),
+            test_s3_config(Some("http://127.0.0.1:9".to_string()), 128 * 1024),
+        )
+        .unwrap();
+
+        let state = CoordinatorState::with_auth_visibility_usage_builds_prewarm_and_s3_cas(
+            Arc::clone(&cas),
+            Arc::clone(&ac),
+            CoordinatorConfig {
+                multi_tenant: true,
+                cas_max_bytes: 1000,
+                session_lease_max_fraction: 0.2, // max_pin_bytes = 200 => speculative_local_cap = 100
+                session_lease_ttl_secs: 60,
+                ..CoordinatorConfig::default()
+            },
+            None,
+            None,
+            Some(Arc::clone(&vis)),
+            UsageStore::in_memory(),
+            BuildStore::in_memory(),
+            PrewarmQueueStore::in_memory(16, 2),
+            Some(Arc::clone(&s3)),
+        );
+
+        let d_warm = cas
+            .put_bytes(None, false, &vec![0x11u8; 40], Duration::from_secs(60))
+            .unwrap();
+        vis.record_blob("acme", &d_warm, 40).unwrap();
+
+        let d_warm_s3 = blake3::hash(b"warm-s3-blob").to_hex().to_string();
+        s3.record_uploaded(&d_warm_s3, 40, 20).unwrap();
+        vis.record_blob("acme", &d_warm_s3, 40).unwrap();
+
+        // Invisible to acme (belongs only to beta), larger than any budget.
+        let d_other_tenant = cas
+            .put_bytes(None, false, &vec![0x22u8; 500], Duration::from_secs(60))
+            .unwrap();
+        vis.record_blob("beta", &d_other_tenant, 500).unwrap();
+
+        let d_absent = blake3::hash(b"nonexistent-blob").to_hex().to_string();
+
+        let d_local_fits = cas
+            .put_bytes(None, false, &vec![0x33u8; 30], Duration::from_secs(60))
+            .unwrap();
+        vis.record_blob("acme", &d_local_fits, 30).unwrap();
+
+        let d_over_ns_cap = cas
+            .put_bytes(None, false, &vec![0x44u8; 30], Duration::from_secs(60))
+            .unwrap();
+        vis.record_blob("acme", &d_over_ns_cap, 30).unwrap();
+
+        let d_tiered_s3 = cas
+            .put_bytes(None, false, &vec![0x55u8; 60], Duration::from_secs(60))
+            .unwrap();
+        s3.record_uploaded(&d_tiered_s3, 60, 30).unwrap();
+        vis.record_blob("acme", &d_tiered_s3, 60).unwrap();
+
+        let t0 = Instant::now();
+        assert_eq!(
+            state.renew_session_lease_in_with_status("acme", "s1", t0),
+            Ok((60, true))
+        );
+        // Pre-pin d_warm (40B local) and d_warm_s3 (40B S3) -> ns_pinned_bytes = 80, total_pinned_bytes = 40.
+        state.pin_digests_for_session_in(
+            "acme",
+            "s1",
+            Some(400),
+            [d_warm.as_str(), d_warm_s3.as_str()],
+        );
+        assert_eq!(state.session_lease_pinned_bytes(), 40);
+        assert_eq!(state.session_lease_pinned_bytes_in("acme"), 80);
+
+        // 1. Visibility oracle + warm 0-cost + speculative ns cap + deduplication:
+        //    max_ns_pin_bytes = 240 => speculative_ns_cap = 120.
+        //    Already used = 80 (warm); d_local_fits (30) brings ns to 110 <= 120; d_over_ns_cap (30) -> 140 > 120 => unpinned.
+        //    d_other_tenant is invisible => missing_digests (NOT unpinned_digests).
+        let outcome = state.verify_and_pin_outputs_in(
+            "acme",
+            "s1",
+            Some(240),
+            &[
+                d_other_tenant.clone(),
+                d_warm.clone(),
+                d_warm.clone(), // duplicate should be deduplicated
+                d_warm_s3.clone(),
+                d_local_fits.clone(),
+                d_over_ns_cap.clone(),
+                d_absent.clone(),
+            ],
+        );
+        assert_eq!(outcome.pinned_count, 3);
+        assert_eq!(outcome.missing_digests, vec![d_other_tenant.clone(), d_absent.clone()]);
+        assert_eq!(outcome.unpinned_digests, vec![d_over_ns_cap.clone()]);
+        assert_eq!(outcome.newly_pinned_local, vec![d_local_fits.clone()]);
+        assert!(outcome.newly_pinned_s3.is_empty());
+        assert_eq!(state.session_lease_pinned_bytes(), 70);
+        assert_eq!(state.session_lease_pinned_bytes_in("acme"), 110);
+
+        // 2. Tiered fallback in verify_and_pin_outputs_in:
+        //    total_pinned_bytes = 70, speculative_local_cap = 100 => d_tiered_s3 (60B) fails local (70+60=130 > 100),
+        //    but max_ns_pin_bytes = 400 (speculative_ns_cap = 200) allows 110 + 60 = 170 <= 200 => falls back to S3!
+        let tiered_outcome = state.verify_and_pin_outputs_in(
+            "acme",
+            "s1",
+            Some(400),
+            std::slice::from_ref(&d_tiered_s3),
+        );
+        assert_eq!(tiered_outcome.pinned_count, 1);
+        assert!(tiered_outcome.missing_digests.is_empty());
+        assert!(tiered_outcome.unpinned_digests.is_empty());
+        assert!(tiered_outcome.newly_pinned_local.is_empty());
+        assert_eq!(tiered_outcome.newly_pinned_s3, vec![d_tiered_s3.clone()]);
+        assert_eq!(state.session_lease_pinned_bytes(), 70);
+        assert_eq!(state.session_lease_pinned_bytes_in("acme"), 170);
+
+        // 3. Rollback unpins ONLY newly_pinned_* while preserving pre-existing d_warm & d_warm_s3, and is idempotent.
+        state.unpin_session_digests_in(
+            "acme",
+            "s1",
+            &outcome.newly_pinned_local,
+            &tiered_outcome.newly_pinned_s3,
+        );
+        state.unpin_session_digests_in(
+            "acme",
+            "s1",
+            &outcome.newly_pinned_local,
+            &tiered_outcome.newly_pinned_s3,
+        );
+        assert_eq!(state.session_lease_pinned_bytes(), 40);
+        assert_eq!(state.session_lease_pinned_bytes_in("acme"), 80);
+        assert!(state.is_session_s3_pinned(&d_warm_s3));
+        assert!(!state.is_session_s3_pinned(&d_tiered_s3));
+
+        // 4. Warm digest already pinned stays counted even when speculative caps are 0.
+        let zero_cap_outcome = state.verify_and_pin_outputs_in(
+            "acme",
+            "s1",
+            Some(0),
+            &[d_warm.clone(), d_warm_s3.clone(), d_local_fits.clone()],
+        );
+        assert_eq!(zero_cap_outcome.pinned_count, 2);
+        assert_eq!(zero_cap_outcome.unpinned_digests, vec![d_local_fits.clone()]);
+        assert!(zero_cap_outcome.missing_digests.is_empty());
+
+        // 5. Stale S3 digest removed from S3 index cleans up lease.s3_digests and falls through to missing_digests.
+        s3.remove_digest(&d_warm_s3).unwrap();
+        let stale_s3_outcome = state.verify_and_pin_outputs_in(
+            "acme",
+            "s1",
+            Some(400),
+            std::slice::from_ref(&d_warm_s3),
+        );
+        assert_eq!(stale_s3_outcome.pinned_count, 0);
+        assert_eq!(stale_s3_outcome.missing_digests, vec![d_warm_s3.clone()]);
+        assert!(!state.is_session_s3_pinned(&d_warm_s3));
+        assert_eq!(state.session_lease_pinned_bytes_in("acme"), 40);
+
+        // 6. Missing session lease preserves partition invariant (present -> unpinned, absent -> missing).
+        let no_lease_outcome = state.verify_and_pin_outputs_in(
+            "acme",
+            "missing-session",
+            None,
+            &[d_local_fits.clone(), d_absent.clone()],
+        );
+        assert_eq!(no_lease_outcome.pinned_count, 0);
+        assert_eq!(no_lease_outcome.unpinned_digests, vec![d_local_fits]);
+        assert_eq!(no_lease_outcome.missing_digests, vec![d_absent]);
+    }
+
+    #[test]
+    fn pin_evict_gate_prevents_visibility_loss_under_concurrent_quota_eviction() {
+        let dir = TempDir::new().unwrap();
+        let cas = CasStore::open(dir.path().join("cas"), CasKeyMode::DigestOnly, 1024 * 1024)
+            .unwrap();
+        let ac = Arc::new(ActionCache::open(&dir.path().join("ac.db"), 100, 1024 * 1024).unwrap());
+        let vis = CasVisibilityStore::open(&dir.path().join("vis.db")).unwrap();
+        let state = CoordinatorState::with_auth_visibility_usage_builds_prewarm_and_s3_cas(
+            Arc::clone(&cas),
+            ac,
+            CoordinatorConfig {
+                multi_tenant: true,
+                cas_max_bytes: 1024 * 1024,
+                session_lease_max_fraction: 1.0,
+                session_lease_ttl_secs: 60,
+                ..CoordinatorConfig::default()
+            },
+            None,
+            None,
+            Some(Arc::clone(&vis)),
+            UsageStore::in_memory(),
+            BuildStore::in_memory(),
+            PrewarmQueueStore::in_memory(16, 2),
+            None,
+        );
+
+        let mut digests = Vec::new();
+        for i in 0..48u8 {
+            let payload = vec![i; 64];
+            let digest = cas
+                .put_bytes(None, false, &payload, Duration::from_secs(60))
+                .unwrap();
+            vis.record_blob("acme", &digest, payload.len() as u64).unwrap();
+            digests.push(digest);
+        }
+
+        assert_eq!(
+            state.renew_session_lease_in_with_status("acme", "s-race", Instant::now()),
+            Ok((60, true))
+        );
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_evict = Arc::clone(&stop);
+        let state_evict = Arc::clone(&state);
+        let evict_handle = std::thread::spawn(move || {
+            while !stop_evict.load(std::sync::atomic::Ordering::Relaxed) {
+                state_evict.enforce_tenant_private_cas_quota("acme", 1, &[]);
+            }
+        });
+
+        let mut total_pinned = 0usize;
+        let mut total_missing = 0usize;
+        for d in &digests {
+            let outcome = state.verify_and_pin_outputs_in(
+                "acme",
+                "s-race",
+                None,
+                std::slice::from_ref(d),
+            );
+            assert_eq!(
+                outcome.pinned_count as usize
+                    + outcome.missing_digests.len()
+                    + outcome.unpinned_digests.len(),
+                1
+            );
+            if outcome.pinned_count == 1 {
+                total_pinned += 1;
+                assert!(
+                    vis.is_visible("acme", d),
+                    "digest {d} reported pinned must remain visible"
+                );
+                assert!(
+                    cas.is_pinned(d) && cas.touch_if_present(&CasBlobKey::new(d, false)),
+                    "digest {d} reported pinned must remain pinned and present in CAS"
+                );
+            } else {
+                total_missing += outcome.missing_digests.len();
+            }
+        }
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        evict_handle.join().unwrap();
+        assert_eq!(total_pinned + total_missing, digests.len());
     }
 }
