@@ -1813,6 +1813,8 @@ mod tests {
             isolation_mode: String::new(),
             cas_max_bytes: None,
             latest_client_version: None,
+            max_inline_input_file_bytes: 0,
+            max_inline_input_total_bytes: 0,
         };
 
         assert_eq!(
@@ -2047,6 +2049,8 @@ mod tests {
             isolation_mode: String::new(),
             cas_max_bytes: None,
             latest_client_version: None,
+            max_inline_input_file_bytes: 0,
+            max_inline_input_total_bytes: 0,
         };
 
         assert_eq!(

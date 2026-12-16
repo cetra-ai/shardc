@@ -128,6 +128,7 @@ pub struct ClientConfig {
     pub remote_clippy: bool,
     pub remote_rustdoc_tests: bool,
     pub remote_rustdoc_merge_bootstrap: bool,
+    pub optimistic_execute: bool,
 }
 
 impl Default for ClientConfig {
@@ -175,6 +176,7 @@ impl Default for ClientConfig {
             remote_clippy: true,
             remote_rustdoc_tests: true,
             remote_rustdoc_merge_bootstrap: false,
+            optimistic_execute: true,
         }
     }
 }
@@ -813,6 +815,10 @@ impl Config {
         if let Some(val) = env("SHARDC_REMOTE_RUSTDOC_MERGE_BOOTSTRAP") {
             config.client.remote_rustdoc_merge_bootstrap =
                 parse_env_bool("SHARDC_REMOTE_RUSTDOC_MERGE_BOOTSTRAP", &val)?;
+        }
+        if let Some(val) = env("SHARDC_CLIENT_OPTIMISTIC_EXECUTE") {
+            config.client.optimistic_execute =
+                parse_env_bool("SHARDC_CLIENT_OPTIMISTIC_EXECUTE", &val)?;
         }
         if let Some(val) = env("SHARDC_WORKER_CAS_LISTEN") {
             config.worker.cas_listen = Some(val);
@@ -5573,6 +5579,45 @@ async_c_cache_puts = false
                 (k == "SHARDC_COORDINATOR_LATEST_CLIENT_VERSION").then(|| "not-semver".to_string())
             })
             .is_err()
+        );
+    }
+
+    #[test]
+    fn client_optimistic_execute_default_toml_and_env_override() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert!(default_cfg.client.optimistic_execute);
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("m18a_optimistic.toml");
+        std::fs::write(
+            &cfg_path,
+            "[client]\n\
+             optimistic_execute = false\n",
+        )
+        .unwrap();
+        let toml_cfg = Config::load_with_env(Some(&cfg_path), &|_| None).unwrap();
+        assert!(!toml_cfg.client.optimistic_execute);
+
+        let env_enable = Config::load_with_env(Some(&cfg_path), &|k| {
+            (k == "SHARDC_CLIENT_OPTIMISTIC_EXECUTE").then(|| "1".to_string())
+        })
+        .unwrap();
+        assert!(env_enable.client.optimistic_execute);
+
+        let env_disable = Config::load_with_env(None, &|k| {
+            (k == "SHARDC_CLIENT_OPTIMISTIC_EXECUTE").then(|| "0".to_string())
+        })
+        .unwrap();
+        assert!(!env_disable.client.optimistic_execute);
+
+        let err = Config::load_with_env(None, &|k| {
+            (k == "SHARDC_CLIENT_OPTIMISTIC_EXECUTE").then(|| "not-a-bool".to_string())
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("SHARDC_CLIENT_OPTIMISTIC_EXECUTE"),
+            "unexpected error: {err}"
         );
     }
 }

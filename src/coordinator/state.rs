@@ -4551,6 +4551,10 @@ impl CoordinatorState {
             isolation_mode,
             cas_max_bytes,
             latest_client_version: Some(self.config.effective_latest_client_version()),
+            max_inline_input_file_bytes: crate::proto::MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES
+                as u64,
+            max_inline_input_total_bytes: crate::proto::MAX_COORDINATOR_INLINE_INPUT_TOTAL_BYTES
+                as u64,
         })
     }
 
@@ -4980,6 +4984,10 @@ impl CoordinatorState {
                     isolation_mode,
                     cas_max_bytes: None,
                     latest_client_version: Some(self.config.effective_latest_client_version()),
+                    max_inline_input_file_bytes:
+                        crate::proto::MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES as u64,
+                    max_inline_input_total_bytes:
+                        crate::proto::MAX_COORDINATOR_INLINE_INPUT_TOTAL_BYTES as u64,
                 })
             }
         }
@@ -16907,5 +16915,49 @@ mod tests {
         assert!(!state.cas.touch_if_present(&CasBlobKey::new(&new_bin_digest, false)));
         assert!(vis.is_visible(q_ns, &old_rlib_digest));
         assert!(state.cas.touch_if_present(&CasBlobKey::new(&old_rlib_digest, false)));
+    }
+
+    #[test]
+    fn cluster_status_advertises_coordinator_inline_input_caps() {
+        use crate::coordinator::auth::TenantQuotas;
+
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+
+        let admin = AuthPrincipal::Admin {
+            token_id: "tok_admin".to_string(),
+        };
+        let tenant = AuthPrincipal::Tenant {
+            tenant_id: "acme".to_string(),
+            token_id: "tok_acme".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            quotas: TenantQuotas {
+                fair_share_weight: 1,
+                max_concurrent_jobs: 8,
+                max_private_cas_bytes: 1024,
+                max_session_pin_bytes: 512,
+                max_active_compile_ms: None,
+                trial_expires_at_unix_secs: None,
+            },
+            suspended: false,
+        };
+        let prewarmer = AuthPrincipal::Prewarmer {
+            token_id: "tok_prewarm".to_string(),
+            allowed_pools: vec!["default".to_string()],
+        };
+
+        for principal in [&AuthPrincipal::Legacy, &admin, &tenant, &prewarmer] {
+            let status = state.cluster_status_for_principal(principal, None).unwrap();
+            assert_eq!(status.max_inline_input_file_bytes, 512 * 1024);
+            assert_eq!(status.max_inline_input_total_bytes, 2 * 1024 * 1024);
+        }
     }
 }

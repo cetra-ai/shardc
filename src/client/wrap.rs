@@ -8879,6 +8879,8 @@ mod tests {
             isolation_mode: String::new(),
             cas_max_bytes: None,
             latest_client_version: None,
+            max_inline_input_file_bytes: 0,
+            max_inline_input_total_bytes: 0,
         };
         let empty_text = format_cluster_status("http://127.0.0.1:9876", &empty_status);
         assert!(empty_text.contains("Coordinator: http://127.0.0.1:9876\n"));
@@ -8966,6 +8968,8 @@ mod tests {
             isolation_mode: String::new(),
             cas_max_bytes: None,
             latest_client_version: None,
+            max_inline_input_file_bytes: 0,
+            max_inline_input_total_bytes: 0,
         };
         let text = format_cluster_status("http://10.0.0.1:9876", &populated_status);
         assert!(text.contains("Coordinator: http://10.0.0.1:9876\n"));
@@ -9014,6 +9018,8 @@ mod tests {
             isolation_mode: String::new(),
             cas_max_bytes: None,
             latest_client_version: None,
+            max_inline_input_file_bytes: 0,
+            max_inline_input_total_bytes: 0,
         };
         let rtt_text = format_cluster_status("http://10.0.0.1:9876", &rtt_status);
         assert!(rtt_text.contains("w-wan: 0/16 jobs, 16 cores, speed=3.62, rtt=191.0ms, glibc=n/a"));
@@ -9058,6 +9064,8 @@ mod tests {
             isolation_mode: "kvm-microvm".to_string(),
             cas_max_bytes: None,
             latest_client_version: None,
+            max_inline_input_file_bytes: 0,
+            max_inline_input_total_bytes: 0,
         };
         let whoami = WhoAmIResponse {
             role: crate::proto::TokenRole::Tenant as i32,
@@ -9158,6 +9166,8 @@ mod tests {
             isolation_mode: String::new(),
             cas_max_bytes: None,
             latest_client_version: None,
+            max_inline_input_file_bytes: 0,
+            max_inline_input_total_bytes: 0,
         };
         let rendered = format_cluster_status("http://127.0.0.1:9876", &status);
         let anon_line = rendered
@@ -9559,6 +9569,8 @@ mod tests {
             isolation_mode: String::new(),
             cas_max_bytes: None,
             latest_client_version: None,
+            max_inline_input_file_bytes: 0,
+            max_inline_input_total_bytes: 0,
         };
         let rendered = format_cluster_status("http://127.0.0.1:9876", &status);
         assert!(rendered.contains("1.90.0 (x86_64-unknown-linux-gnu [+aarch64-apple-darwin])"));
@@ -9737,6 +9749,8 @@ mod tests {
             isolation_mode: String::new(),
             cas_max_bytes: None,
             latest_client_version: None,
+            max_inline_input_file_bytes: 0,
+            max_inline_input_total_bytes: 0,
         };
 
         let rendered = format_cluster_status("http://127.0.0.1:9876", &status);
@@ -10017,6 +10031,8 @@ mod tests {
                     isolation_mode: String::new(),
                     cas_max_bytes: None,
                     latest_client_version: None,
+                    max_inline_input_file_bytes: 0,
+                    max_inline_input_total_bytes: 0,
                 }))
             }
 
@@ -15945,6 +15961,8 @@ mod tests {
                     isolation_mode: String::new(),
                     cas_max_bytes: None,
                     latest_client_version: None,
+                    max_inline_input_file_bytes: 0,
+                    max_inline_input_total_bytes: 0,
                 }))
             }
 
@@ -16466,6 +16484,8 @@ exit 0
                     isolation_mode: String::new(),
                     cas_max_bytes: None,
                     latest_client_version: None,
+                    max_inline_input_file_bytes: 0,
+                    max_inline_input_total_bytes: 0,
                 }))
             }
 

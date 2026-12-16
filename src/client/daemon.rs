@@ -14539,6 +14539,8 @@ esac
             isolation_mode: String::new(),
             cas_max_bytes: None,
             latest_client_version: None,
+            max_inline_input_file_bytes: 0,
+            max_inline_input_total_bytes: 0,
         };
 
         let snap = ClusterHostSnapshot::from_status(&linux_only);
@@ -14702,6 +14704,8 @@ esac
             isolation_mode: String::new(),
             cas_max_bytes: None,
             latest_client_version: None,
+            max_inline_input_file_bytes: 0,
+            max_inline_input_total_bytes: 0,
         };
         let snap = ClusterHostSnapshot::from_status(&status);
 
@@ -17196,6 +17200,8 @@ esac
                     isolation_mode: String::new(),
                     cas_max_bytes: None,
                     latest_client_version: None,
+                    max_inline_input_file_bytes: 0,
+                    max_inline_input_total_bytes: 0,
                 }))
             }
 
@@ -19801,6 +19807,8 @@ esac
                     isolation_mode: String::new(),
                     cas_max_bytes: None,
                     latest_client_version: None,
+                    max_inline_input_file_bytes: 0,
+                    max_inline_input_total_bytes: 0,
                 }))
             }
 
@@ -20243,6 +20251,8 @@ esac
             isolation_mode: String::new(),
             cas_max_bytes: None,
             latest_client_version: None,
+            max_inline_input_file_bytes: 0,
+            max_inline_input_total_bytes: 0,
         };
         assert_eq!(
             ClusterCapabilities::from_status(&empty),
@@ -20290,6 +20300,8 @@ esac
             isolation_mode: String::new(),
             cas_max_bytes: None,
             latest_client_version: None,
+            max_inline_input_file_bytes: 0,
+            max_inline_input_total_bytes: 0,
         };
         assert_eq!(
             ClusterCapabilities::from_status(&gated_status),
@@ -20398,6 +20410,8 @@ esac
             isolation_mode: String::new(),
             cas_max_bytes: None,
             latest_client_version: None,
+            max_inline_input_file_bytes: 0,
+            max_inline_input_total_bytes: 0,
         };
         assert_eq!(
             ClusterCapabilities::from_status(&mixed_status),
@@ -20639,6 +20653,8 @@ esac
             isolation_mode: String::new(),
             cas_max_bytes: None,
             latest_client_version: None,
+            max_inline_input_file_bytes: 0,
+            max_inline_input_total_bytes: 0,
         };
         let caps_none = ClusterCapabilities::from_status(&no_clippy_status);
         assert!(!caps_none.has_clippy_worker);
@@ -20768,6 +20784,8 @@ esac
             isolation_mode: String::new(),
             cas_max_bytes: None,
             latest_client_version: None,
+            max_inline_input_file_bytes: 0,
+            max_inline_input_total_bytes: 0,
         };
         let caps_none = ClusterCapabilities::from_status(&no_rustdoc_status);
         assert!(!caps_none.has_rustdoc_worker);
@@ -22451,6 +22469,8 @@ esac
                     isolation_mode: String::new(),
                     cas_max_bytes: None,
                     latest_client_version: None,
+                    max_inline_input_file_bytes: 0,
+                    max_inline_input_total_bytes: 0,
                 }))
             }
 
@@ -22727,6 +22747,8 @@ esac
                     isolation_mode: String::new(),
                     cas_max_bytes: None,
                     latest_client_version: None,
+                    max_inline_input_file_bytes: 0,
+                    max_inline_input_total_bytes: 0,
                 }))
             }
 
@@ -23026,6 +23048,8 @@ esac
                     isolation_mode: String::new(),
                     cas_max_bytes: None,
                     latest_client_version: None,
+                    max_inline_input_file_bytes: 0,
+                    max_inline_input_total_bytes: 0,
                 }))
             }
 
@@ -30075,6 +30099,8 @@ esac
                     isolation_mode: String::new(),
                     cas_max_bytes: None,
                     latest_client_version: None,
+                    max_inline_input_file_bytes: 0,
+                    max_inline_input_total_bytes: 0,
                 }))
             }
 

@@ -282,6 +282,9 @@ message ClusterStatus {
   optional uint64 cas_max_bytes = 13;
   // Latest recommended shardc CLI version advertised by coordinator.
   optional string latest_client_version = 14;
+  // Coordinator-accepted client inline input caps (0/omitted on legacy coordinators -> 64 KiB / 512 KiB).
+  uint64 max_inline_input_file_bytes = 15;
+  uint64 max_inline_input_total_bytes = 16;
 }
 
 message GetActionResultRequest {
