@@ -100,6 +100,30 @@ fn migrate_table_v1_if_needed(conn: &mut Connection, spec: CacheTableSpec) -> an
     Ok(())
 }
 
+fn get_or_create_epoch_locked(conn: &Connection, namespace: &str) -> anyhow::Result<String> {
+    if let Some(epoch) = conn
+        .query_row(
+            "SELECT cache_epoch FROM namespace_cache_epoch WHERE namespace = ?1",
+            params![namespace],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        return Ok(epoch);
+    }
+    let fresh = uuid::Uuid::new_v4().simple().to_string();
+    conn.execute(
+        "INSERT OR IGNORE INTO namespace_cache_epoch (namespace, cache_epoch) VALUES (?1, ?2)",
+        params![namespace, fresh],
+    )?;
+    let epoch = conn.query_row(
+        "SELECT cache_epoch FROM namespace_cache_epoch WHERE namespace = ?1",
+        params![namespace],
+        |row| row.get::<_, String>(0),
+    )?;
+    Ok(epoch)
+}
+
 #[derive(Debug, Default)]
 pub struct LinkedBinaryPutOutcome {
     /// ActionResult entries evicted because `(namespace, binary_group)` exceeded `max_per_group`.
@@ -161,8 +185,21 @@ impl ActionCache {
              CREATE INDEX IF NOT EXISTS idx_c_action_cache_lru
                  ON c_action_cache(last_accessed_ns);
              CREATE INDEX IF NOT EXISTS idx_c_action_cache_ns_lru
-                 ON c_action_cache(namespace, last_accessed_ns);",
+                 ON c_action_cache(namespace, last_accessed_ns);
+
+             CREATE TABLE IF NOT EXISTS namespace_cache_epoch (
+                 namespace TEXT PRIMARY KEY,
+                 cache_epoch TEXT NOT NULL
+             );",
         )?;
+
+        for ns in [LEGACY_NAMESPACE, PUBLIC_NAMESPACE] {
+            let epoch = uuid::Uuid::new_v4().simple().to_string();
+            conn.execute(
+                "INSERT OR IGNORE INTO namespace_cache_epoch (namespace, cache_epoch) VALUES (?1, ?2)",
+                params![ns, epoch],
+            )?;
+        }
 
         let has_binary_group = {
             let mut stmt = conn.prepare("PRAGMA table_info(action_cache)")?;
@@ -703,8 +740,38 @@ impl ActionCache {
         self.entry_count_raw(C_ACTION_CACHE_TABLE, None)
     }
 
+    /// Returns the persisted random cache epoch for `namespace`, lazily inserting a fresh
+    /// random UUID token if no row exists yet.
+    pub fn namespace_epoch(&self, namespace: &str) -> anyhow::Result<String> {
+        anyhow::ensure!(!namespace.is_empty(), "namespace must not be empty");
+        let inner = self.inner.lock().expect("action cache mutex poisoned");
+        get_or_create_epoch_locked(&inner.conn, namespace)
+    }
+
+    /// Returns the effective cache epoch for a caller in `namespace`:
+    /// - In single-tenant mode (`!multi_tenant`) or when `namespace == PUBLIC_NAMESPACE`
+    ///   or `namespace == LEGACY_NAMESPACE`: returns `namespace_epoch(namespace)`.
+    /// - In multi-tenant mode for a private tenant namespace: returns
+    ///   `format!("{tenant_epoch}:{public_epoch}")` computed under a single mutex lock
+    ///   so both private and `"public"` namespace invalidations are detected in O(1).
+    pub fn effective_epoch_for_namespace(
+        &self,
+        namespace: &str,
+        multi_tenant: bool,
+    ) -> anyhow::Result<String> {
+        anyhow::ensure!(!namespace.is_empty(), "namespace must not be empty");
+        let inner = self.inner.lock().expect("action cache mutex poisoned");
+        let ns_epoch = get_or_create_epoch_locked(&inner.conn, namespace)?;
+        if !multi_tenant || namespace == PUBLIC_NAMESPACE || namespace == LEGACY_NAMESPACE {
+            return Ok(ns_epoch);
+        }
+        let public_epoch = get_or_create_epoch_locked(&inner.conn, PUBLIC_NAMESPACE)?;
+        Ok(format!("{ns_epoch}:{public_epoch}"))
+    }
+
     /// Deletes all Rust (`action_cache`) and C/C++ (`c_action_cache`) entries for a private
-    /// tenant namespace in a single SQLite transaction. Rejects empty, `"public"`, and `"legacy"`.
+    /// tenant namespace in a single SQLite transaction, rotating its `cache_epoch` atomically.
+    /// Rejects empty, `"public"`, and `"legacy"`.
     pub fn purge_namespace(&self, namespace: &str) -> anyhow::Result<(u64, u64)> {
         anyhow::ensure!(
             !namespace.is_empty()
@@ -721,6 +788,22 @@ impl ActionCache {
         let c_deleted = tx.execute(
             "DELETE FROM c_action_cache WHERE namespace = ?1",
             params![namespace],
+        )?;
+        let prev_epoch: Option<String> = tx
+            .query_row(
+                "SELECT cache_epoch FROM namespace_cache_epoch WHERE namespace = ?1",
+                params![namespace],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let mut new_epoch = uuid::Uuid::new_v4().simple().to_string();
+        while prev_epoch.as_deref() == Some(new_epoch.as_str()) {
+            new_epoch = uuid::Uuid::new_v4().simple().to_string();
+        }
+        tx.execute(
+            "INSERT INTO namespace_cache_epoch (namespace, cache_epoch) VALUES (?1, ?2)
+             ON CONFLICT(namespace) DO UPDATE SET cache_epoch = excluded.cache_epoch",
+            params![namespace, new_epoch],
         )?;
         tx.commit()?;
         Ok((rust_deleted as u64, c_deleted as u64))
@@ -1513,5 +1596,129 @@ mod tests {
         assert_eq!(mout.evicted_results, vec![m1]);
         assert!(migrated.get_in(ns, "m1").unwrap().is_none());
         assert_eq!(migrated.get_in(ns, "m2").unwrap(), Some(m2));
+    }
+
+    #[test]
+    fn namespace_epoch_persists_across_reopen_and_rotates_on_db_recreate() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("action-cache.db");
+
+        let ac = ActionCache::open(&db_path, 100, 1024 * 1024).unwrap();
+        assert!(ac.namespace_epoch("").is_err());
+        assert!(ac.effective_epoch_for_namespace("", true).is_err());
+
+        let legacy_1 = ac.namespace_epoch(LEGACY_NAMESPACE).unwrap();
+        let public_1 = ac.namespace_epoch(PUBLIC_NAMESPACE).unwrap();
+        let tenant_a_1 = ac.namespace_epoch("tenant_a").unwrap();
+        assert!(!legacy_1.is_empty());
+        assert!(!public_1.is_empty());
+        assert!(!tenant_a_1.is_empty());
+        assert_ne!(legacy_1, public_1);
+        assert_ne!(legacy_1, tenant_a_1);
+        assert_ne!(public_1, tenant_a_1);
+
+        // Calling again returns the same persisted tokens.
+        assert_eq!(ac.namespace_epoch("tenant_a").unwrap(), tenant_a_1);
+        drop(ac);
+
+        // Reopen same DB -> epochs identical.
+        let reopened = ActionCache::open(&db_path, 100, 1024 * 1024).unwrap();
+        assert_eq!(
+            reopened.namespace_epoch(LEGACY_NAMESPACE).unwrap(),
+            legacy_1
+        );
+        assert_eq!(
+            reopened.namespace_epoch(PUBLIC_NAMESPACE).unwrap(),
+            public_1
+        );
+        assert_eq!(reopened.namespace_epoch("tenant_a").unwrap(), tenant_a_1);
+        drop(reopened);
+
+        // Delete DB files and recreate -> fresh distinct epochs.
+        for suffix in ["", "-wal", "-shm"] {
+            let p = dir.path().join(format!("action-cache.db{suffix}"));
+            if p.exists() {
+                fs::remove_file(p).unwrap();
+            }
+        }
+        let recreated = ActionCache::open(&db_path, 100, 1024 * 1024).unwrap();
+        let legacy_2 = recreated.namespace_epoch(LEGACY_NAMESPACE).unwrap();
+        let public_2 = recreated.namespace_epoch(PUBLIC_NAMESPACE).unwrap();
+        let tenant_a_2 = recreated.namespace_epoch("tenant_a").unwrap();
+        assert_ne!(legacy_2, legacy_1);
+        assert_ne!(public_2, public_1);
+        assert_ne!(tenant_a_2, tenant_a_1);
+    }
+
+    #[test]
+    fn purge_namespace_rotates_only_target_tenant_epoch() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("action-cache.db");
+        let ac = ActionCache::open(&db_path, 100, 1024 * 1024).unwrap();
+
+        let legacy_single = ac
+            .effective_epoch_for_namespace(LEGACY_NAMESPACE, false)
+            .unwrap();
+        let legacy_multi = ac
+            .effective_epoch_for_namespace(LEGACY_NAMESPACE, true)
+            .unwrap();
+        let public_multi = ac
+            .effective_epoch_for_namespace(PUBLIC_NAMESPACE, true)
+            .unwrap();
+        let tenant_a_raw_1 = ac.namespace_epoch("tenant_a").unwrap();
+        let tenant_a_eff_1 = ac.effective_epoch_for_namespace("tenant_a", true).unwrap();
+        let tenant_a_single_1 = ac.effective_epoch_for_namespace("tenant_a", false).unwrap();
+        let tenant_b_eff_1 = ac.effective_epoch_for_namespace("tenant_b", true).unwrap();
+
+        assert!(!legacy_single.contains(':'));
+        assert_eq!(legacy_single, legacy_multi);
+        assert!(!public_multi.contains(':'));
+        assert_eq!(tenant_a_single_1, tenant_a_raw_1);
+        assert_eq!(tenant_a_eff_1, format!("{tenant_a_raw_1}:{public_multi}"));
+
+        ac.put_in("tenant_a", "ka", &sample_result("a", 8)).unwrap();
+        ac.put_in("tenant_b", "kb", &sample_result("b", 8)).unwrap();
+
+        let (rust_del, _) = ac.purge_namespace("tenant_a").unwrap();
+        assert_eq!(rust_del, 1);
+        assert!(ac.get_in("tenant_a", "ka").unwrap().is_none());
+        assert!(ac.get_in("tenant_b", "kb").unwrap().is_some());
+
+        let tenant_a_raw_2 = ac.namespace_epoch("tenant_a").unwrap();
+        let tenant_a_eff_2 = ac.effective_epoch_for_namespace("tenant_a", true).unwrap();
+        assert_ne!(tenant_a_raw_2, tenant_a_raw_1);
+        assert_ne!(tenant_a_eff_2, tenant_a_eff_1);
+        assert_eq!(tenant_a_eff_2, format!("{tenant_a_raw_2}:{public_multi}"));
+
+        // tenant_b, public, and legacy epochs remain unchanged.
+        assert_eq!(
+            ac.effective_epoch_for_namespace("tenant_b", true).unwrap(),
+            tenant_b_eff_1
+        );
+        assert_eq!(
+            ac.effective_epoch_for_namespace(PUBLIC_NAMESPACE, true)
+                .unwrap(),
+            public_multi
+        );
+        assert_eq!(
+            ac.effective_epoch_for_namespace(LEGACY_NAMESPACE, false)
+                .unwrap(),
+            legacy_single
+        );
+
+        // Purging a tenant that has no epoch row yet creates a fresh epoch atomically.
+        ac.purge_namespace("tenant_c").unwrap();
+        let tenant_c_eff = ac.effective_epoch_for_namespace("tenant_c", true).unwrap();
+        assert!(tenant_c_eff.ends_with(&format!(":{public_multi}")));
+
+        // Reopen preserves the rotated epoch.
+        drop(ac);
+        let reopened = ActionCache::open(&db_path, 100, 1024 * 1024).unwrap();
+        assert_eq!(
+            reopened
+                .effective_epoch_for_namespace("tenant_a", true)
+                .unwrap(),
+            tenant_a_eff_2
+        );
     }
 }
