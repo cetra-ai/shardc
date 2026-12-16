@@ -45,10 +45,10 @@ use crate::proto::{
     CratesIoHint, DirectBlobHint, DownloadBlobRequest, ExecuteRequest, ExecuteShardsRequest,
     FindMissingBlobsRequest, GetActionResultRequest, GetCObjectResultRequest,
     GetClusterStatusRequest, GlibcVersion, HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES,
-    InlineBlob, InputKind, MAX_CONCURRENT_CAS_TRANSFERS, MAX_GRPC_MESSAGE_BYTES,
-    MAX_INLINE_INPUT_BLOBS, MAX_INLINE_INPUT_FILE_BYTES, MAX_INLINE_INPUT_TOTAL_BYTES,
-    MAX_INLINE_OUTPUT_BLOBS, MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES,
-    OutputFile, PrepareActionRequest, PutCObjectResultRequest,
+    InlineBlob, InputKind, MAX_CONCURRENT_CAS_TRANSFERS, MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES,
+    MAX_COORDINATOR_INLINE_INPUT_TOTAL_BYTES, MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_INPUT_BLOBS,
+    MAX_INLINE_INPUT_FILE_BYTES, MAX_INLINE_INPUT_TOTAL_BYTES, MAX_INLINE_OUTPUT_BLOBS,
+    MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile, PrepareActionRequest, PutCObjectResultRequest,
     ReleaseSessionLeaseRequest, RemapOverride, RenewSessionLeaseRequest, ReportBuildRequest,
     ShardObjectsEvent, batch_download_blob_event, execute_event, execute_shards_event,
     ExecuteCRequest,
@@ -418,6 +418,10 @@ pub enum HydrateOutcome {
     },
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum DaemonRequest {
     AcquireLocalPermit,
@@ -454,6 +458,8 @@ pub enum DaemonRequest {
         crate_time_key: Option<String>,
         #[serde(default)]
         output_staging_dir: Option<PathBuf>,
+        #[serde(default = "default_true")]
+        optimistic_execute: bool,
     },
     ExecuteShards {
         coordinator_url: String,
@@ -1402,6 +1408,38 @@ fn glibc_at_most(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InlineInputCaps {
+    max_file_bytes: usize,
+    max_total_bytes: usize,
+}
+
+impl Default for InlineInputCaps {
+    fn default() -> Self {
+        Self {
+            max_file_bytes: MAX_INLINE_INPUT_FILE_BYTES,
+            max_total_bytes: MAX_INLINE_INPUT_TOTAL_BYTES,
+        }
+    }
+}
+
+fn clamp_negotiated_inline_input_caps(file_bytes: u64, total_bytes: u64) -> InlineInputCaps {
+    if file_bytes == 0 || total_bytes == 0 {
+        return InlineInputCaps::default();
+    }
+    let clamped_total = usize::try_from(total_bytes)
+        .unwrap_or(MAX_COORDINATOR_INLINE_INPUT_TOTAL_BYTES)
+        .min(MAX_COORDINATOR_INLINE_INPUT_TOTAL_BYTES);
+    let clamped_file = usize::try_from(file_bytes)
+        .unwrap_or(MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES)
+        .min(MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES)
+        .min(clamped_total);
+    InlineInputCaps {
+        max_file_bytes: clamped_file,
+        max_total_bytes: clamped_total,
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ClusterHostSnapshot {
     fetched_at: Instant,
@@ -1410,6 +1448,7 @@ struct ClusterHostSnapshot {
     has_unprobed_auto_install: bool,
     min_worker_rtt_ms: u64,
     capabilities: ClusterCapabilities,
+    inline_input_caps: InlineInputCaps,
     workers: Vec<crate::proto::WorkerSummary>,
 }
 
@@ -1438,6 +1477,10 @@ impl ClusterHostSnapshot {
             has_unprobed_auto_install,
             min_worker_rtt_ms: min_rtt.map_or(0, |v| v.round() as u64),
             capabilities: ClusterCapabilities::from_status(status),
+            inline_input_caps: clamp_negotiated_inline_input_caps(
+                status.max_inline_input_file_bytes,
+                status.max_inline_input_total_bytes,
+            ),
             workers: status.workers.clone(),
         }
     }
@@ -3738,6 +3781,26 @@ impl DaemonState {
             .unwrap_or(0)
     }
 
+    fn cached_inline_input_caps(&self, coordinator_url: &str) -> InlineInputCaps {
+        self.cluster_host_snapshots
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(coordinator_url).map(|snap| snap.inline_input_caps))
+            .unwrap_or_default()
+    }
+
+    fn cached_supports_crates_io_fetch(&self, coordinator_url: &str) -> bool {
+        self.cluster_host_snapshots
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard
+                    .get(coordinator_url)
+                    .map(|snap| snap.capabilities.supports_crates_io_fetch)
+            })
+            .unwrap_or(false)
+    }
+
     fn cached_best_eligible_worker_speed(
         &self,
         coordinator_url: &str,
@@ -4745,6 +4808,7 @@ async fn handle_connection_with_guard(
             colocated_worker,
             crate_time_key,
             output_staging_dir,
+            optimistic_execute,
         } => {
             let mut exec_req = match ExecuteRequest::decode(request.prost_bytes.as_slice()) {
                 Ok(r) => r,
@@ -4823,7 +4887,7 @@ async fn handle_connection_with_guard(
             let staging_target = effective_staging_dir
                 .as_deref()
                 .map(|dir| (dir, &staged_tracker));
-            let pipeline_fut = execute_remote_pipeline(
+            let pipeline_fut = execute_remote_pipeline_with_options(
                 &state,
                 &coordinator_url,
                 exec_req,
@@ -4834,6 +4898,7 @@ async fn handle_connection_with_guard(
                 local_claim,
                 Some(event_tx),
                 staging_target,
+                optimistic_execute,
             );
             tokio::pin!(pipeline_fut);
 
@@ -6883,20 +6948,42 @@ enum InputSource {
 
 struct ClassifiedInlineInputs {
     small_sources: Vec<(String, InputSource)>,
-    non_inlined_digests: Vec<String>,
+    /// Digests expected to already be remote (Stub, or coordinator-fetchable crates.io hint)
+    /// when `optimistic_execute` is enabled — do NOT force `PrepareAction` on their own,
+    /// but ARE included in `PrepareAction` / `FindMissingBlobs` if `preflight_digests` is non-empty.
+    optimistic_remote_digests: Vec<String>,
+    /// Local non-stub, non-optimistically-hinted digests exceeding inline caps (or all non-inlined
+    /// digests when `optimistic_execute == false`). Non-empty forces Branch B (`PrepareAction`).
+    preflight_digests: Vec<String>,
 }
 
 fn classify_inline_inputs_blocking(
     entries: Vec<(String, InputSource)>,
     skip_inline_digests: &HashSet<String>,
+    caps: InlineInputCaps,
+    optimistic_execute: bool,
+    coordinator_supports_crates_io_fetch: bool,
 ) -> Result<ClassifiedInlineInputs, String> {
     let mut small_sources = Vec::new();
-    let mut non_inlined_digests = Vec::new();
+    let mut optimistic_remote_digests = Vec::new();
+    let mut preflight_digests = Vec::new();
     let mut inline_total = 0u64;
 
     for (digest, source) in entries {
-        if matches!(source, InputSource::Stub) || skip_inline_digests.contains(&digest) {
-            non_inlined_digests.push(digest);
+        if matches!(source, InputSource::Stub) {
+            if optimistic_execute {
+                optimistic_remote_digests.push(digest);
+            } else {
+                preflight_digests.push(digest);
+            }
+            continue;
+        }
+        if skip_inline_digests.contains(&digest) {
+            if optimistic_execute && coordinator_supports_crates_io_fetch {
+                optimistic_remote_digests.push(digest);
+            } else {
+                preflight_digests.push(digest);
+            }
             continue;
         }
         let size = match &source {
@@ -6914,19 +7001,20 @@ fn classify_inline_inputs_blocking(
             InputSource::Stub => unreachable!("handled above"),
         };
         if small_sources.len() < MAX_INLINE_INPUT_BLOBS
-            && size <= MAX_INLINE_INPUT_FILE_BYTES as u64
-            && inline_total.saturating_add(size) <= MAX_INLINE_INPUT_TOTAL_BYTES as u64
+            && size <= caps.max_file_bytes as u64
+            && inline_total.saturating_add(size) <= caps.max_total_bytes as u64
         {
             inline_total += size;
             small_sources.push((digest, source));
         } else {
-            non_inlined_digests.push(digest);
+            preflight_digests.push(digest);
         }
     }
 
     Ok(ClassifiedInlineInputs {
         small_sources,
-        non_inlined_digests,
+        optimistic_remote_digests,
+        preflight_digests,
     })
 }
 
@@ -6990,6 +7078,7 @@ fn resolve_input_bytes_blocking(
 fn read_inline_inputs_blocking(
     small_sources: Vec<(String, InputSource)>,
     tree_cache: Arc<TreeBundleCache>,
+    caps: InlineInputCaps,
 ) -> Result<Vec<InlineBlob>, String> {
     let mut out = Vec::with_capacity(small_sources.len().min(MAX_INLINE_INPUT_BLOBS));
     let mut total_raw = 0usize;
@@ -6998,8 +7087,8 @@ fn read_inline_inputs_blocking(
             break;
         }
         let data = resolve_input_bytes_blocking(&digest, &source, &tree_cache)?;
-        if data.len() > MAX_INLINE_INPUT_FILE_BYTES
-            || total_raw.saturating_add(data.len()) > MAX_INLINE_INPUT_TOTAL_BYTES
+        if data.len() > caps.max_file_bytes
+            || total_raw.saturating_add(data.len()) > caps.max_total_bytes
         {
             continue;
         }
@@ -7347,8 +7436,38 @@ async fn handle_pipeline_rpc_error(
     })
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn execute_remote_pipeline(
+    state: &DaemonState,
+    coordinator_url: &str,
+    req: ExecuteRequest,
+    action_key: &str,
+    input_blob_paths: &HashMap<String, PathBuf>,
+    tree_bundle_specs: &HashMap<String, TreeBundleSpec>,
+    stub_input_paths: &HashMap<String, PathBuf>,
+    local_claim: Option<LocalSlotClaim>,
+    event_tx: Option<mpsc::Sender<ExecuteRemoteStreamEvent>>,
+    staging_target: Option<(&Path, &SharedStagedTracker)>,
+) -> RemotePipelineOutcome {
+    execute_remote_pipeline_with_options(
+        state,
+        coordinator_url,
+        req,
+        action_key,
+        input_blob_paths,
+        tree_bundle_specs,
+        stub_input_paths,
+        local_claim,
+        event_tx,
+        staging_target,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_remote_pipeline_with_options(
     state: &DaemonState,
     coordinator_url: &str,
     mut req: ExecuteRequest,
@@ -7359,6 +7478,7 @@ async fn execute_remote_pipeline(
     mut local_claim: Option<LocalSlotClaim>,
     event_tx: Option<mpsc::Sender<ExecuteRemoteStreamEvent>>,
     staging_target: Option<(&Path, &SharedStagedTracker)>,
+    optimistic_execute: bool,
 ) -> RemotePipelineOutcome {
     let mut stats = RemoteTraceStats::default();
     let has_tree_bundles = request_has_tree_bundles(&req);
@@ -7428,18 +7548,28 @@ async fn execute_remote_pipeline(
         .iter()
         .map(|h| h.bundle_digest.clone())
         .collect();
+    let inline_caps = state.cached_inline_input_caps(coordinator_url);
+    let supports_crates_io = state.cached_supports_crates_io_fetch(coordinator_url);
 
     let ClassifiedInlineInputs {
         small_sources,
-        non_inlined_digests,
+        optimistic_remote_digests,
+        preflight_digests,
     } = if unique_entries.is_empty() {
         ClassifiedInlineInputs {
             small_sources: Vec::new(),
-            non_inlined_digests: Vec::new(),
+            optimistic_remote_digests: Vec::new(),
+            preflight_digests: Vec::new(),
         }
     } else {
         match tokio::task::spawn_blocking(move || {
-            classify_inline_inputs_blocking(unique_entries, &hinted_digests)
+            classify_inline_inputs_blocking(
+                unique_entries,
+                &hinted_digests,
+                inline_caps,
+                optimistic_execute,
+                supports_crates_io,
+            )
         })
         .await
         {
@@ -7467,12 +7597,14 @@ async fn execute_remote_pipeline(
         }
     };
 
-    if non_inlined_digests.is_empty() {
-        // 1-RTT fast path: all inputs fit inline, so skip GetActionResult, FindMissingBlobs, and UploadBlob.
+    let ran_preflight = !preflight_digests.is_empty();
+    if !ran_preflight {
+        // 1-RTT fast path: all local inputs fit inline and remaining digests are optimistically
+        // expected on the coordinator, so skip PrepareAction / GetActionResult / FindMissingBlobs / UploadBlob.
         if !small_sources.is_empty() {
             let tree_cache = Arc::clone(&state.tree_cache);
             match tokio::task::spawn_blocking(move || {
-                read_inline_inputs_blocking(small_sources, tree_cache)
+                read_inline_inputs_blocking(small_sources, tree_cache, inline_caps)
             })
             .await
             {
@@ -7502,6 +7634,8 @@ async fn execute_remote_pipeline(
     } else {
         // Step 2: 1-RTT PrepareAction (AC lookup + FindMissingBlobs + crates.io prefetch + pin)
         // with automatic UNIMPLEMENTED fallback to legacy GetActionResult + FindMissingBlobs.
+        let mut non_inlined_digests = preflight_digests;
+        non_inlined_digests.extend(optimistic_remote_digests.iter().cloned());
         let non_inlined_set: HashSet<&str> = non_inlined_digests.iter().map(String::as_str).collect();
         let find_hints: Vec<CratesIoHint> = req
             .crates_io_hints
@@ -7679,7 +7813,7 @@ async fn execute_remote_pipeline(
         if !small_sources.is_empty() {
             let tree_cache = Arc::clone(&state.tree_cache);
             match tokio::task::spawn_blocking(move || {
-                read_inline_inputs_blocking(small_sources, tree_cache)
+                read_inline_inputs_blocking(small_sources, tree_cache, inline_caps)
             })
             .await
             {
@@ -7841,21 +7975,60 @@ async fn execute_remote_pipeline(
         state.mark_remote_digests_known(coordinator_url, missing.iter().cloned());
     }
 
-    // Step 4: Up to 2 attempts of streaming Execute.
-    for attempt in 0..2 {
+    // Step 4: Streaming Execute with independent 1-shot pre-accept stale-channel reconnect
+    // (on direct 1-RTT path) and 1-shot MissingBlobsEvent upload-and-retry.
+    let mut transport_reconnects = 0usize;
+    let mut missing_blobs_retries = 0usize;
+    'exec_attempt: loop {
         let inline_bytes: u64 = req
             .inline_inputs
             .iter()
             .map(|b| b.data.len() as u64)
             .sum();
-        stats.bytes_uploaded = stats.bytes_uploaded.saturating_add(inline_bytes);
         let exec_submit_started = Instant::now();
         let mut saw_accepted = false;
+        let mut saw_any_event = false;
         let mut exec_accepted_at: Option<Instant> = None;
 
         let mut stream = match exec_client.execute(req.clone()).await {
             Ok(resp) => resp.into_inner(),
             Err(status) => {
+                if !ran_preflight
+                    && !saw_accepted
+                    && !saw_any_event
+                    && transport_reconnects == 0
+                    && is_transport_status(&status)
+                {
+                    if let Err(err) = reconnect_pipeline_channels(
+                        state,
+                        coordinator_url,
+                        &mut channel_gen,
+                        &mut lease_cas_client,
+                        &mut exec_client,
+                        &mut session_id,
+                        &mut cas_pool,
+                        &mut req,
+                    )
+                    .await
+                    {
+                        let (disable_shardable_fallback, user_notice) =
+                            state.maybe_emit_trial_notice(&status);
+                        stats.bytes_uploaded = stats.bytes_uploaded.saturating_add(inline_bytes);
+                        return RemotePipelineOutcome::Fallback {
+                            reason: format!(
+                                "Execute RPC failed: {status}; reconnect failed: {err:#}"
+                            ),
+                            retry_without_tree_bundles: false,
+                            missing_native_libs: Vec::new(),
+                            stats,
+                            user_notice,
+                            disable_shardable_fallback,
+                        };
+                    }
+                    transport_reconnects += 1;
+                    continue 'exec_attempt;
+                }
+                stats.bytes_uploaded = stats.bytes_uploaded.saturating_add(inline_bytes);
                 if is_transport_status(&status) {
                     state.evict_channel(coordinator_url, channel_gen).await;
                 }
@@ -7876,12 +8049,50 @@ async fn execute_remote_pipeline(
         };
 
         let mut retry_missing: Option<Vec<String>> = None;
-        let mut inline_inputs_marked = false;
+        let mut manifest_inputs_marked = false;
         let mut pipelined_blobs: HashMap<String, Vec<u8>> = HashMap::new();
         loop {
             let msg = match stream.message().await {
                 Ok(m) => m,
                 Err(status) => {
+                    if !ran_preflight
+                        && !saw_accepted
+                        && !saw_any_event
+                        && transport_reconnects == 0
+                        && is_transport_status(&status)
+                    {
+                        if let Err(err) = reconnect_pipeline_channels(
+                            state,
+                            coordinator_url,
+                            &mut channel_gen,
+                            &mut lease_cas_client,
+                            &mut exec_client,
+                            &mut session_id,
+                            &mut cas_pool,
+                            &mut req,
+                        )
+                        .await
+                        {
+                            let (disable_shardable_fallback, user_notice) =
+                                state.maybe_emit_trial_notice(&status);
+                            stats.bytes_uploaded = stats.bytes_uploaded.saturating_add(inline_bytes);
+                            return RemotePipelineOutcome::Fallback {
+                                reason: format!(
+                                    "Execute stream error: {status}; reconnect failed: {err:#}"
+                                ),
+                                retry_without_tree_bundles: false,
+                                missing_native_libs: Vec::new(),
+                                stats,
+                                user_notice,
+                                disable_shardable_fallback,
+                            };
+                        }
+                        transport_reconnects += 1;
+                        continue 'exec_attempt;
+                    }
+                    if !saw_any_event {
+                        stats.bytes_uploaded = stats.bytes_uploaded.saturating_add(inline_bytes);
+                    }
                     if is_transport_status(&status) {
                         state.evict_channel(coordinator_url, channel_gen).await;
                     }
@@ -7903,22 +8114,9 @@ async fn execute_remote_pipeline(
             let Some(ev) = msg else {
                 break;
             };
-
-            if matches!(
-                ev.event,
-                Some(
-                    execute_event::Event::AcceptedJobId(_)
-                        | execute_event::Event::PipelinedMetadata(_)
-                        | execute_event::Event::Completed(_)
-                )
-            ) && !inline_inputs_marked
-                && !req.inline_inputs.is_empty()
-            {
-                state.mark_remote_digests_known(
-                    coordinator_url,
-                    req.inline_inputs.iter().map(|b| b.digest.clone()),
-                );
-                inline_inputs_marked = true;
+            if !saw_any_event {
+                saw_any_event = true;
+                stats.bytes_uploaded = stats.bytes_uploaded.saturating_add(inline_bytes);
             }
 
             match ev.event {
@@ -7930,6 +8128,19 @@ async fn execute_remote_pipeline(
                     );
                 }
                 Some(execute_event::Event::AcceptedJobId(_)) => {
+                    if !manifest_inputs_marked {
+                        state.mark_remote_digests_known(
+                            coordinator_url,
+                            req.inline_inputs.iter().map(|b| b.digest.clone()),
+                        );
+                        if !ran_preflight {
+                            state.mark_remote_digests_known(
+                                coordinator_url,
+                                optimistic_remote_digests.iter().cloned(),
+                            );
+                        }
+                        manifest_inputs_marked = true;
+                    }
                     if !saw_accepted {
                         saw_accepted = true;
                         stats.queue_wait_ms = stats
@@ -7948,6 +8159,19 @@ async fn execute_remote_pipeline(
                     }
                 }
                 Some(execute_event::Event::PipelinedMetadata(pm)) => {
+                    if !manifest_inputs_marked {
+                        state.mark_remote_digests_known(
+                            coordinator_url,
+                            req.inline_inputs.iter().map(|b| b.digest.clone()),
+                        );
+                        if !ran_preflight {
+                            state.mark_remote_digests_known(
+                                coordinator_url,
+                                optimistic_remote_digests.iter().cloned(),
+                            );
+                        }
+                        manifest_inputs_marked = true;
+                    }
                     local_claim.take();
                     let Some(meta) = pm.metadata else {
                         continue;
@@ -8058,6 +8282,17 @@ async fn execute_remote_pipeline(
                             stats,
                         };
                     }
+                    if !ran_preflight {
+                        let missing_set: HashSet<&str> =
+                            missing.digests.iter().map(String::as_str).collect();
+                        state.mark_remote_digests_known(
+                            coordinator_url,
+                            optimistic_remote_digests
+                                .iter()
+                                .filter(|d| !missing_set.contains(d.as_str()))
+                                .cloned(),
+                        );
+                    }
                     retry_missing = Some(missing.digests);
                     break;
                 }
@@ -8068,6 +8303,18 @@ async fn execute_remote_pipeline(
                         && !ev.was_sharded
                         && ev.remote_duration_ms == 0
                         && result.exit_code == 0;
+                    if !is_ac_hit && !manifest_inputs_marked {
+                        state.mark_remote_digests_known(
+                            coordinator_url,
+                            req.inline_inputs.iter().map(|b| b.digest.clone()),
+                        );
+                        if !ran_preflight {
+                            state.mark_remote_digests_known(
+                                coordinator_url,
+                                optimistic_remote_digests.iter().cloned(),
+                            );
+                        }
+                    }
                     stats.was_sharded = ev.was_sharded;
                     stats.remote_exec_ms = if ev.remote_duration_ms > 0 {
                         ev.remote_duration_ms
@@ -8120,7 +8367,7 @@ async fn execute_remote_pipeline(
                             } else {
                                 None
                             };
-                        if non_inlined_digests.is_empty() && is_ac_hit {
+                        if !ran_preflight && is_ac_hit {
                             stats.ac_lookup_ms = stats
                                 .ac_lookup_ms
                                 .saturating_add(exec_submit_started.elapsed().as_millis() as u64);
@@ -8283,7 +8530,7 @@ async fn execute_remote_pipeline(
         }
 
         if let Some(ref missing_digests) = retry_missing
-            && attempt == 0
+            && missing_blobs_retries == 0
         {
             let upload_started = Instant::now();
             let upload_res = upload_missing_blobs_with_retry(
@@ -8348,7 +8595,8 @@ async fn execute_remote_pipeline(
                 req.inline_inputs.clear();
             }
             req.crates_io_hints.clear();
-            continue;
+            missing_blobs_retries += 1;
+            continue 'exec_attempt;
         }
 
         return RemotePipelineOutcome::Fallback {
@@ -8359,15 +8607,6 @@ async fn execute_remote_pipeline(
             user_notice: None,
             disable_shardable_fallback: false,
         };
-    }
-
-    RemotePipelineOutcome::Fallback {
-        reason: "Execute failed after retry".to_string(),
-        retry_without_tree_bundles: false,
-        missing_native_libs: Vec::new(),
-        stats,
-        user_notice: None,
-        disable_shardable_fallback: false,
     }
 }
 
@@ -8425,8 +8664,16 @@ async fn run_execute_shards_uds(
             .iter()
             .map(|h| h.bundle_digest.clone())
             .collect();
+        let inline_caps = state.cached_inline_input_caps(coordinator_url);
+        let supports_crates_io = state.cached_supports_crates_io_fetch(coordinator_url);
         let classified = match tokio::task::spawn_blocking(move || {
-            classify_inline_inputs_blocking(unique_entries, &hinted_digests)
+            classify_inline_inputs_blocking(
+                unique_entries,
+                &hinted_digests,
+                inline_caps,
+                true,
+                supports_crates_io,
+            )
         })
         .await
         {
@@ -8451,7 +8698,7 @@ async fn run_execute_shards_uds(
             let small_sources = classified.small_sources;
             let tree_cache = Arc::clone(&state.tree_cache);
             match tokio::task::spawn_blocking(move || {
-                read_inline_inputs_blocking(small_sources, tree_cache)
+                read_inline_inputs_blocking(small_sources, tree_cache, inline_caps)
             })
             .await
             {
@@ -11194,6 +11441,7 @@ impl ClientShardsStream {
 #[derive(Debug, Clone)]
 pub struct DaemonClient {
     socket_path: PathBuf,
+    optimistic_execute: bool,
 }
 
 #[derive(Debug)]
@@ -11236,6 +11484,7 @@ impl DaemonClient {
         let auth_token_file = config.client.auth_token_file.clone();
         let auth_token_env = config.client.auth_token_env.clone();
         let allow_insecure_http_token = config.client.allow_insecure_http_token;
+        let optimistic_execute = config.client.optimistic_execute;
 
         Self::connect_or_spawn_with(socket_path, move |sock| async move {
             let exe = std::env::current_exe().context("failed to locate current executable")?;
@@ -11312,6 +11561,7 @@ impl DaemonClient {
             Ok(())
         })
         .await
+        .map(|client| client.with_optimistic_execute(optimistic_execute))
     }
 
     pub async fn connect_or_spawn_with<F, Fut>(
@@ -11323,7 +11573,10 @@ impl DaemonClient {
         Fut: std::future::Future<Output = anyhow::Result<()>>,
     {
         if UnixStream::connect(&socket_path).await.is_ok() {
-            return Ok(Self { socket_path });
+            return Ok(Self {
+                socket_path,
+                optimistic_execute: true,
+            });
         }
 
         let socket_parent = normalize_socket_parent(&socket_path);
@@ -11373,7 +11626,10 @@ impl DaemonClient {
         .context("daemon lockfile task panicked")??;
 
         if UnixStream::connect(&socket_path).await.is_ok() {
-            return Ok(Self { socket_path });
+            return Ok(Self {
+                socket_path,
+                optimistic_execute: true,
+            });
         }
 
         match std::fs::remove_file(&socket_path) {
@@ -11394,7 +11650,10 @@ impl DaemonClient {
         let deadline = tokio::time::Instant::now() + SPAWN_POLL_TIMEOUT;
         loop {
             if UnixStream::connect(&socket_path).await.is_ok() {
-                return Ok(Self { socket_path });
+                return Ok(Self {
+                    socket_path,
+                    optimistic_execute: true,
+                });
             }
             if tokio::time::Instant::now() >= deadline {
                 anyhow::bail!(
@@ -11409,7 +11668,13 @@ impl DaemonClient {
     pub fn for_socket(socket_path: impl Into<PathBuf>) -> Self {
         Self {
             socket_path: socket_path.into(),
+            optimistic_execute: true,
         }
+    }
+
+    pub fn with_optimistic_execute(mut self, enabled: bool) -> Self {
+        self.optimistic_execute = enabled;
+        self
     }
 
     pub fn socket_path(&self) -> &Path {
@@ -11618,6 +11883,7 @@ impl DaemonClient {
                 colocated_worker,
                 crate_time_key: crate_time_key.map(ToOwned::to_owned),
                 output_staging_dir: output_staging_dir.map(Path::to_path_buf),
+                optimistic_execute: self.optimistic_execute,
             },
         )
         .await?;
@@ -15295,9 +15561,7 @@ esac
             }
         });
 
-        let client = DaemonClient {
-            socket_path: sock_path,
-        };
+        let client = DaemonClient::for_socket(sock_path);
         let req = make_client_test_request("1.101.0-nightly", true);
 
         // 1. Sharded run emits ShardedAccepted and completes with was_sharded = true:
@@ -15835,9 +16099,7 @@ esac
             }
         });
 
-        let client = DaemonClient {
-            socket_path: sock_path,
-        };
+        let client = DaemonClient::for_socket(sock_path);
         let req = make_client_test_request("1.101.0-nightly", true);
 
         // 1. Accepted -> ShardObjects (inline + non-inline CAS download) -> drop UDS cancels gRPC stream.
@@ -17298,9 +17560,7 @@ esac
             }
         });
 
-        let client = DaemonClient {
-            socket_path: sock_path,
-        };
+        let client = DaemonClient::for_socket(sock_path);
         let caps1 = client
             .cluster_capabilities(&coord_url)
             .await
@@ -17676,9 +17936,7 @@ esac
                 });
             }
         });
-        let client = DaemonClient {
-            socket_path: sock_path,
-        };
+        let client = DaemonClient::for_socket(sock_path).with_optimistic_execute(false);
 
         let mut req = make_client_test_request("1.88.0", false);
         req.input_manifest = vec![
@@ -18143,9 +18401,7 @@ esac
                 });
             }
         });
-        let client = DaemonClient {
-            socket_path: sock_path,
-        };
+        let client = DaemonClient::for_socket(sock_path);
 
         // Include a >MAX_INLINE_INPUT_FILE_BYTES input so GetActionResult runs too.
         let src_bytes = vec![b's'; MAX_INLINE_INPUT_FILE_BYTES + 64];
@@ -18465,9 +18721,7 @@ esac
                 });
             }
         });
-        let client = DaemonClient {
-            socket_path: sock_path,
-        };
+        let client = DaemonClient::for_socket(sock_path);
 
         let make_stub_on_disk = |path: &Path, meta: &StubMetadata, mtime: SystemTime| {
             write_stub_atomic(path, meta).unwrap();
@@ -19671,9 +19925,7 @@ esac
                 });
             }
         });
-        let client = DaemonClient {
-            socket_path: sock_path,
-        };
+        let client = DaemonClient::for_socket(sock_path);
 
         let empty_paths = HashMap::new();
         let empty_specs = HashMap::new();
@@ -19985,9 +20237,7 @@ esac
             }
         });
 
-        let client = DaemonClient {
-            socket_path: sock_path,
-        };
+        let client = DaemonClient::for_socket(sock_path);
 
         // 1. DaemonClient::cluster_capabilities reports has_native_linking_worker == true and false.
         let caps1 = client
@@ -20537,9 +20787,7 @@ esac
             }
         });
 
-        let client = DaemonClient {
-            socket_path: sock_path,
-        };
+        let client = DaemonClient::for_socket(sock_path);
         let caps1 = client
             .cluster_capabilities(&coord_url)
             .await
@@ -21323,10 +21571,17 @@ esac
             }
         }
 
-        let classified = classify_inline_inputs_blocking(resolved, &HashSet::new()).unwrap();
+        let classified = classify_inline_inputs_blocking(
+            resolved,
+            &HashSet::new(),
+            InlineInputCaps::default(),
+            true,
+            false,
+        )
+        .unwrap();
         assert_eq!(classified.small_sources.len(), 1);
         assert_eq!(classified.small_sources[0].0, small_digest);
-        assert_eq!(classified.non_inlined_digests, vec![large_digest.clone()]);
+        assert_eq!(classified.preflight_digests, vec![large_digest.clone()]);
 
         // Missing TreeBundle digest not in specs or base_sysroot_bytes still errors.
         let missing_manifest = vec![InputFile {
@@ -21418,9 +21673,7 @@ esac
                 });
             }
         });
-        let client = DaemonClient {
-            socket_path: sock_path,
-        };
+        let client = DaemonClient::for_socket(sock_path);
 
         assert_eq!(client.get_base_sysroot("../bad").await.unwrap(), None);
         assert!(state.base_sysroots.lock().await.contains_key("../bad"));
@@ -22120,9 +22373,7 @@ esac
                 });
             }
         });
-        let client = DaemonClient {
-            socket_path: sock_path,
-        };
+        let client = DaemonClient::for_socket(sock_path);
         let req = make_client_test_request("1.99.1", false);
         let empty_paths = HashMap::new();
         let out = client
@@ -22221,9 +22472,7 @@ esac
                 });
             }
         });
-        let client = DaemonClient {
-            socket_path: sock_path,
-        };
+        let client = DaemonClient::for_socket(sock_path);
 
         // 1. Invalid target returns Err("client base sysroot unavailable").
         let bad_res = client
@@ -22890,9 +23139,7 @@ esac
         drop(dead_listener);
         let dead_coord_url = format!("http://{dead_addr}");
 
-        let client = DaemonClient {
-            socket_path: sock_path,
-        };
+        let client = DaemonClient::for_socket(sock_path);
         assert_eq!(
             client
                 .has_matching_host_worker(&dead_coord_url, "x86_64-unknown-linux-gnu")
@@ -22928,9 +23175,7 @@ esac
             }
         });
 
-        let legacy_client = DaemonClient {
-            socket_path: legacy_sock_path,
-        };
+        let legacy_client = DaemonClient::for_socket(legacy_sock_path);
         assert_eq!(
             legacy_client
                 .has_matching_host_worker(&dead_coord_url, "x86_64-unknown-linux-gnu")
@@ -24859,9 +25104,7 @@ esac
             }
         });
 
-        let client = DaemonClient {
-            socket_path: sock_path,
-        };
+        let client = DaemonClient::for_socket(sock_path);
         let staging_dir = dir.path().join("target_staging");
         let mut req = make_client_test_request("1.88.0", false);
         req.omit_output_blobs = false;
@@ -29788,9 +30031,7 @@ esac
             }
         });
 
-        let client = DaemonClient {
-            socket_path: sock_path,
-        };
+        let client = DaemonClient::for_socket(sock_path);
         let roundtrip_caps = client
             .cluster_capabilities(&coord_url)
             .await
@@ -32503,9 +32744,16 @@ esac
             let digest = blake3::hash(&bytes).to_hex().to_string();
             entries.push((digest, InputSource::InMemory(Arc::new(bytes))));
         }
-        let classified = classify_inline_inputs_blocking(entries, &HashSet::new()).unwrap();
+        let classified = classify_inline_inputs_blocking(
+            entries,
+            &HashSet::new(),
+            InlineInputCaps::default(),
+            true,
+            false,
+        )
+        .unwrap();
         assert_eq!(classified.small_sources.len(), MAX_INLINE_INPUT_BLOBS);
-        assert_eq!(classified.non_inlined_digests.len(), 25);
+        assert_eq!(classified.preflight_digests.len(), 25);
     }
 
     #[test]
@@ -32537,5 +32785,872 @@ esac
         let dup_digest = blake3::hash(&dup_raw).to_hex().to_string();
         let dup_blob = encode_inline_blob(dup_digest, dup_raw);
         assert!(verify_inline_blobs(vec![dup_blob.clone(), dup_blob]).is_err());
+    }
+
+    #[test]
+    fn clamp_negotiated_inline_input_caps_handles_legacy_zero_valid_and_excessive_values() {
+        assert_eq!(
+            clamp_negotiated_inline_input_caps(0, 0),
+            InlineInputCaps {
+                max_file_bytes: MAX_INLINE_INPUT_FILE_BYTES,
+                max_total_bytes: MAX_INLINE_INPUT_TOTAL_BYTES,
+            }
+        );
+        assert_eq!(
+            clamp_negotiated_inline_input_caps(0, 2 * 1024 * 1024),
+            InlineInputCaps::default()
+        );
+        assert_eq!(
+            clamp_negotiated_inline_input_caps(512 * 1024, 0),
+            InlineInputCaps::default()
+        );
+        assert_eq!(
+            clamp_negotiated_inline_input_caps(
+                MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES as u64,
+                MAX_COORDINATOR_INLINE_INPUT_TOTAL_BYTES as u64,
+            ),
+            InlineInputCaps {
+                max_file_bytes: MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES,
+                max_total_bytes: MAX_COORDINATOR_INLINE_INPUT_TOTAL_BYTES,
+            }
+        );
+        assert_eq!(
+            clamp_negotiated_inline_input_caps(32 * 1024, 128 * 1024),
+            InlineInputCaps {
+                max_file_bytes: 32 * 1024,
+                max_total_bytes: 128 * 1024,
+            }
+        );
+        assert_eq!(
+            clamp_negotiated_inline_input_caps(10 * 1024 * 1024, 100 * 1024 * 1024),
+            InlineInputCaps {
+                max_file_bytes: MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES,
+                max_total_bytes: MAX_COORDINATOR_INLINE_INPUT_TOTAL_BYTES,
+            }
+        );
+        assert_eq!(
+            clamp_negotiated_inline_input_caps(512 * 1024, 256 * 1024),
+            InlineInputCaps {
+                max_file_bytes: 256 * 1024,
+                max_total_bytes: 256 * 1024,
+            }
+        );
+    }
+
+    #[test]
+    fn classify_inline_inputs_optimistic_routes_stubs_and_crates_io_hints_to_1rtt() {
+        let stub_digest = blake3::hash(b"stub-rlib").to_hex().to_string();
+        let hint_digest = blake3::hash(b"crates-io-src").to_hex().to_string();
+        let local_bytes = vec![b'a'; 200 * 1024];
+        let local_digest = blake3::hash(&local_bytes).to_hex().to_string();
+
+        let make_entries = || {
+            vec![
+                (stub_digest.clone(), InputSource::Stub),
+                (
+                    hint_digest.clone(),
+                    InputSource::InMemory(Arc::new(b"crates-io-src".to_vec())),
+                ),
+                (
+                    local_digest.clone(),
+                    InputSource::InMemory(Arc::new(local_bytes.clone())),
+                ),
+            ]
+        };
+        let mut hints = HashSet::new();
+        hints.insert(hint_digest.clone());
+        let caps = InlineInputCaps {
+            max_file_bytes: MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES,
+            max_total_bytes: MAX_COORDINATOR_INLINE_INPUT_TOTAL_BYTES,
+        };
+
+        // 1. optimistic_execute = true, supports_crates_io_fetch = true
+        let c1 =
+            classify_inline_inputs_blocking(make_entries(), &hints, caps, true, true).unwrap();
+        assert_eq!(c1.small_sources.len(), 1);
+        assert_eq!(c1.small_sources[0].0, local_digest);
+        assert_eq!(
+            c1.optimistic_remote_digests,
+            vec![stub_digest.clone(), hint_digest.clone()]
+        );
+        assert!(c1.preflight_digests.is_empty());
+
+        // 2. optimistic_execute = true, supports_crates_io_fetch = false
+        let c2 =
+            classify_inline_inputs_blocking(make_entries(), &hints, caps, true, false).unwrap();
+        assert_eq!(c2.small_sources.len(), 1);
+        assert_eq!(c2.small_sources[0].0, local_digest);
+        assert_eq!(c2.optimistic_remote_digests, vec![stub_digest.clone()]);
+        assert_eq!(c2.preflight_digests, vec![hint_digest.clone()]);
+
+        // 3. optimistic_execute = false
+        let c3 =
+            classify_inline_inputs_blocking(make_entries(), &hints, caps, false, true).unwrap();
+        assert_eq!(c3.small_sources.len(), 1);
+        assert_eq!(c3.small_sources[0].0, local_digest);
+        assert!(c3.optimistic_remote_digests.is_empty());
+        assert_eq!(c3.preflight_digests, vec![stub_digest, hint_digest]);
+    }
+
+    #[derive(Clone)]
+    enum OptimisticMockAction {
+        AcHit,
+        AcceptedThenCompleted { remote_duration_ms: u64 },
+        UnavailableError(&'static str),
+        MissingBlobs(Vec<String>),
+    }
+
+    struct OptimisticMockHarness {
+        coord_url: String,
+        server_task: tokio::task::JoinHandle<()>,
+        prepare_calls: Arc<AtomicUsize>,
+        get_action_result_calls: Arc<AtomicUsize>,
+        find_missing_calls: Arc<AtomicUsize>,
+        upload_calls: Arc<AtomicUsize>,
+        execute_calls: Arc<AtomicUsize>,
+        recorded_executes: Arc<std::sync::Mutex<Vec<ExecuteRequest>>>,
+    }
+
+    async fn spawn_optimistic_mock_harness(
+        actions: Vec<OptimisticMockAction>,
+        supports_crates_io_fetch: bool,
+    ) -> OptimisticMockHarness {
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
+        use crate::proto::{
+            BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
+            ExecuteEvent, ExecuteShardsEvent, ExecuteShardsRequest, FindMissingBlobsResponse,
+            GetActionResultResponse, GetCObjectResultResponse, MissingBlobsEvent,
+            PrepareActionResponse, PutCObjectResultResponse, UploadBlobResponse,
+        };
+        use tokio::net::TcpListener;
+        use tokio_stream::wrappers::ReceiverStream;
+        use tonic::transport::server::TcpIncoming;
+
+        struct MockCas {
+            blobs: Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>>,
+            find_missing_calls: Arc<AtomicUsize>,
+            upload_calls: Arc<AtomicUsize>,
+        }
+
+        #[tonic::async_trait]
+        impl CasService for MockCas {
+            async fn find_missing_blobs(
+                &self,
+                request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                self.find_missing_calls.fetch_add(1, Ordering::SeqCst);
+                let map = self.blobs.lock().unwrap();
+                let missing = request
+                    .into_inner()
+                    .digests
+                    .into_iter()
+                    .filter(|d| !map.contains_key(d))
+                    .collect();
+                Ok(tonic::Response::new(FindMissingBlobsResponse {
+                    missing_digests: missing,
+                }))
+            }
+
+            async fn upload_blob(
+                &self,
+                request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                self.upload_calls.fetch_add(1, Ordering::SeqCst);
+                let mut stream = request.into_inner();
+                let mut digest = String::new();
+                let mut bytes = Vec::new();
+                while let Some(chunk) = stream.message().await? {
+                    if digest.is_empty() {
+                        digest = chunk.digest;
+                    }
+                    let raw = decompress_chunk(&chunk.zstd_data, chunk.raw_len as usize)
+                        .map_err(|e| tonic::Status::invalid_argument(e.to_string()))?;
+                    bytes.extend_from_slice(&raw);
+                }
+                let committed = bytes.len() as u64;
+                self.blobs.lock().unwrap().insert(digest.clone(), bytes);
+                Ok(tonic::Response::new(UploadBlobResponse {
+                    digest,
+                    committed_bytes: committed,
+                }))
+            }
+
+            type UploadBlobLiveStream =
+                ReceiverStream<Result<crate::proto::UploadBlobLiveAck, tonic::Status>>;
+
+            async fn upload_blob_live(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn batch_upload_blobs(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<BatchUploadBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type DownloadBlobStream = ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+            async fn download_blob(
+                &self,
+                _request: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type BatchDownloadBlobsStream =
+                ReceiverStream<Result<BatchDownloadBlobEvent, tonic::Status>>;
+
+            async fn batch_download_blobs(
+                &self,
+                _request: tonic::Request<BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn renew_session_lease(
+                &self,
+                _request: tonic::Request<RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::RenewSessionLeaseResponse>, tonic::Status>
+            {
+                Ok(tonic::Response::new(
+                    crate::proto::RenewSessionLeaseResponse { ttl_secs: 60 },
+                ))
+            }
+
+            async fn release_session_lease(
+                &self,
+                _request: tonic::Request<ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status>
+            {
+                Ok(tonic::Response::new(
+                    crate::proto::ReleaseSessionLeaseResponse {},
+                ))
+            }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        struct MockExec {
+            actions: Arc<std::sync::Mutex<VecDeque<OptimisticMockAction>>>,
+            supports_crates_io_fetch: bool,
+            prepare_calls: Arc<AtomicUsize>,
+            get_action_result_calls: Arc<AtomicUsize>,
+            execute_calls: Arc<AtomicUsize>,
+            recorded_executes: Arc<std::sync::Mutex<Vec<ExecuteRequest>>>,
+        }
+
+        #[tonic::async_trait]
+        impl ExecutionService for MockExec {
+            async fn get_cluster_status(
+                &self,
+                _request: tonic::Request<GetClusterStatusRequest>,
+            ) -> Result<tonic::Response<ClusterStatus>, tonic::Status> {
+                Ok(tonic::Response::new(ClusterStatus {
+                    supports_crates_io_fetch: self.supports_crates_io_fetch,
+                    max_inline_input_file_bytes: MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES as u64,
+                    max_inline_input_total_bytes: MAX_COORDINATOR_INLINE_INPUT_TOTAL_BYTES as u64,
+                    ..Default::default()
+                }))
+            }
+
+            async fn get_action_result(
+                &self,
+                _request: tonic::Request<GetActionResultRequest>,
+            ) -> Result<tonic::Response<GetActionResultResponse>, tonic::Status> {
+                self.get_action_result_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(tonic::Response::new(GetActionResultResponse {
+                    hit: false,
+                    result: None,
+                    inline_blobs: Vec::new(),
+                }))
+            }
+
+            async fn prepare_action(
+                &self,
+                _request: tonic::Request<PrepareActionRequest>,
+            ) -> Result<tonic::Response<PrepareActionResponse>, tonic::Status> {
+                self.prepare_calls.fetch_add(1, Ordering::SeqCst);
+                Err(tonic::Status::internal("PrepareAction unexpected in optimistic test"))
+            }
+
+            async fn get_c_object_result(
+                &self,
+                _request: tonic::Request<GetCObjectResultRequest>,
+            ) -> Result<tonic::Response<GetCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn put_c_object_result(
+                &self,
+                _request: tonic::Request<PutCObjectResultRequest>,
+            ) -> Result<tonic::Response<PutCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn execute_c(
+                &self,
+                _request: tonic::Request<ExecuteCRequest>,
+            ) -> Result<tonic::Response<crate::proto::ExecuteCResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type ExecuteStream = ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
+
+            async fn execute(
+                &self,
+                request: tonic::Request<ExecuteRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteStream>, tonic::Status> {
+                self.execute_calls.fetch_add(1, Ordering::SeqCst);
+                self.recorded_executes
+                    .lock()
+                    .unwrap()
+                    .push(request.into_inner());
+                let action = self
+                    .actions
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("no more mock Execute actions");
+                let empty_ok = ActionResult {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    outputs: Vec::new(),
+                    linked_glibc: None,
+                    orig_compile_ms: 0,
+                    orig_worker_speed_score: 0.0,
+                    embeds_canonical_src_path: false,
+                    embeds_canonical_out_path: false,
+                };
+                if let OptimisticMockAction::UnavailableError(msg) = action {
+                    return Err(tonic::Status::unavailable(msg));
+                }
+                let (tx, rx) = mpsc::channel(4);
+                tokio::spawn(async move {
+                    match action {
+                        OptimisticMockAction::AcHit => {
+                            let _ = tx
+                                .send(Ok(ExecuteEvent {
+                                    event: Some(execute_event::Event::Completed(empty_ok)),
+                                    inline_blobs: Vec::new(),
+                                    slow_spillover: false,
+                                    remote_duration_ms: 0,
+                                    is_sharded: false,
+                                    was_sharded: false,
+                                    executed_speed_score: 0.0,
+                                    direct_blob_hints: Vec::new(),
+                                }))
+                                .await;
+                        }
+                        OptimisticMockAction::AcceptedThenCompleted { remote_duration_ms } => {
+                            let _ = tx
+                                .send(Ok(ExecuteEvent {
+                                    event: Some(execute_event::Event::AcceptedJobId(
+                                        "opt-job-1".to_string(),
+                                    )),
+                                    inline_blobs: Vec::new(),
+                                    slow_spillover: false,
+                                    remote_duration_ms: 0,
+                                    is_sharded: false,
+                                    was_sharded: false,
+                                    executed_speed_score: 0.0,
+                                    direct_blob_hints: Vec::new(),
+                                }))
+                                .await;
+                            let _ = tx
+                                .send(Ok(ExecuteEvent {
+                                    event: Some(execute_event::Event::Completed(empty_ok)),
+                                    inline_blobs: Vec::new(),
+                                    slow_spillover: false,
+                                    remote_duration_ms,
+                                    is_sharded: false,
+                                    was_sharded: false,
+                                    executed_speed_score: 1.0,
+                                    direct_blob_hints: Vec::new(),
+                                }))
+                                .await;
+                        }
+                        OptimisticMockAction::MissingBlobs(digests) => {
+                            let _ = tx
+                                .send(Ok(ExecuteEvent {
+                                    event: Some(execute_event::Event::MissingBlobs(
+                                        MissingBlobsEvent { digests },
+                                    )),
+                                    inline_blobs: Vec::new(),
+                                    slow_spillover: false,
+                                    remote_duration_ms: 0,
+                                    is_sharded: false,
+                                    was_sharded: false,
+                                    executed_speed_score: 0.0,
+                                    direct_blob_hints: Vec::new(),
+                                }))
+                                .await;
+                        }
+                        OptimisticMockAction::UnavailableError(_) => unreachable!(),
+                    }
+                });
+                Ok(tonic::Response::new(ReceiverStream::new(rx)))
+            }
+
+            type ExecuteShardsStream = ReceiverStream<Result<ExecuteShardsEvent, tonic::Status>>;
+
+            async fn execute_shards(
+                &self,
+                _request: tonic::Request<ExecuteShardsRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteShardsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        let prepare_calls = Arc::new(AtomicUsize::new(0));
+        let get_action_result_calls = Arc::new(AtomicUsize::new(0));
+        let find_missing_calls = Arc::new(AtomicUsize::new(0));
+        let upload_calls = Arc::new(AtomicUsize::new(0));
+        let execute_calls = Arc::new(AtomicUsize::new(0));
+        let recorded_executes = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let mock_cas = MockCas {
+            blobs: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            find_missing_calls: Arc::clone(&find_missing_calls),
+            upload_calls: Arc::clone(&upload_calls),
+        };
+        let mock_exec = MockExec {
+            actions: Arc::new(std::sync::Mutex::new(VecDeque::from(actions))),
+            supports_crates_io_fetch,
+            prepare_calls: Arc::clone(&prepare_calls),
+            get_action_result_calls: Arc::clone(&get_action_result_calls),
+            execute_calls: Arc::clone(&execute_calls),
+            recorded_executes: Arc::clone(&recorded_executes),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let server_task = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(mock_cas))
+                .add_service(ExecutionServiceServer::new(mock_exec))
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        });
+
+        OptimisticMockHarness {
+            coord_url,
+            server_task,
+            prepare_calls,
+            get_action_result_calls,
+            find_missing_calls,
+            upload_calls,
+            execute_calls,
+            recorded_executes,
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_ac_hit_does_not_poison_known_remote_digests() {
+        use crate::proto::InputFile;
+        use crate::stub::{StubArtifactKind, write_stub_atomic};
+
+        let dir = tempfile::tempdir().unwrap();
+        let src_path = dir.path().join("lib.rs");
+        let src_bytes = b"pub fn ac_hit() -> u32 { 7 }\n";
+        std::fs::write(&src_path, src_bytes).unwrap();
+        let src_digest = blake3::hash(src_bytes).to_hex().to_string();
+
+        let stub_path = dir.path().join("libdep.rlib");
+        let stub_digest = blake3::hash(b"stub-ac-hit-dep").to_hex().to_string();
+        write_stub_atomic(
+            &stub_path,
+            &StubMetadata {
+                digest: stub_digest.clone(),
+                size_bytes: 2048,
+                is_executable: false,
+                artifact_kind: StubArtifactKind::Rlib,
+                linked_glibc: None,
+            },
+        )
+        .unwrap();
+
+        let harness =
+            spawn_optimistic_mock_harness(vec![OptimisticMockAction::AcHit], true).await;
+        let state = make_daemon_state_for_test(dir.path());
+        state.record_cluster_status(
+            &harness.coord_url,
+            &ClusterStatus {
+                supports_crates_io_fetch: true,
+                max_inline_input_file_bytes: MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES as u64,
+                max_inline_input_total_bytes: MAX_COORDINATOR_INLINE_INPUT_TOTAL_BYTES as u64,
+                ..Default::default()
+            },
+        );
+
+        let mut req = make_client_test_request("1.88.0", false);
+        req.input_manifest = vec![
+            InputFile {
+                canonical_path: "src/lib.rs".to_string(),
+                kind: InputKind::Regular as i32,
+                is_executable: false,
+                digest: src_digest.clone(),
+                symlink_target: String::new(),
+            },
+            InputFile {
+                canonical_path: "deps/0/libdep.rlib".to_string(),
+                kind: InputKind::Regular as i32,
+                is_executable: false,
+                digest: stub_digest.clone(),
+                symlink_target: String::new(),
+            },
+        ];
+        let mut input_paths = HashMap::new();
+        input_paths.insert(src_digest.clone(), src_path);
+        let mut stub_paths = HashMap::new();
+        stub_paths.insert(stub_digest.clone(), stub_path);
+        let empty_specs = HashMap::new();
+        let action_key = compute_action_key(&req);
+
+        let out = execute_remote_pipeline(
+            &state,
+            &harness.coord_url,
+            req,
+            &action_key,
+            &input_paths,
+            &empty_specs,
+            &stub_paths,
+            None,
+            None,
+            None,
+        )
+        .await;
+        match out {
+            RemotePipelineOutcome::Completed {
+                from_action_cache, ..
+            } => assert!(from_action_cache),
+            other => panic!("expected Completed AC hit, got {other:?}"),
+        }
+        assert_eq!(harness.prepare_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(harness.get_action_result_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(harness.find_missing_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(harness.execute_calls.load(Ordering::SeqCst), 1);
+        assert!(!state.is_remote_digest_known(&harness.coord_url, &src_digest));
+        assert!(!state.is_remote_digest_known(&harness.coord_url, &stub_digest));
+
+        harness.server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn execute_accepted_marks_inline_and_optimistic_digests_known() {
+        use crate::proto::InputFile;
+        use crate::stub::{StubArtifactKind, write_stub_atomic};
+
+        let dir = tempfile::tempdir().unwrap();
+        let src_path = dir.path().join("lib.rs");
+        let src_bytes = b"pub fn accepted() -> u32 { 11 }\n";
+        std::fs::write(&src_path, src_bytes).unwrap();
+        let src_digest = blake3::hash(src_bytes).to_hex().to_string();
+
+        let stub_path = dir.path().join("libdep.rlib");
+        let stub_digest = blake3::hash(b"stub-accepted-dep").to_hex().to_string();
+        write_stub_atomic(
+            &stub_path,
+            &StubMetadata {
+                digest: stub_digest.clone(),
+                size_bytes: 2048,
+                is_executable: false,
+                artifact_kind: StubArtifactKind::Rlib,
+                linked_glibc: None,
+            },
+        )
+        .unwrap();
+
+        let harness = spawn_optimistic_mock_harness(
+            vec![OptimisticMockAction::AcceptedThenCompleted {
+                remote_duration_ms: 5,
+            }],
+            true,
+        )
+        .await;
+        let state = make_daemon_state_for_test(dir.path());
+        state.record_cluster_status(
+            &harness.coord_url,
+            &ClusterStatus {
+                supports_crates_io_fetch: true,
+                max_inline_input_file_bytes: MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES as u64,
+                max_inline_input_total_bytes: MAX_COORDINATOR_INLINE_INPUT_TOTAL_BYTES as u64,
+                ..Default::default()
+            },
+        );
+
+        let mut req = make_client_test_request("1.88.0", false);
+        req.input_manifest = vec![
+            InputFile {
+                canonical_path: "src/lib.rs".to_string(),
+                kind: InputKind::Regular as i32,
+                is_executable: false,
+                digest: src_digest.clone(),
+                symlink_target: String::new(),
+            },
+            InputFile {
+                canonical_path: "deps/0/libdep.rlib".to_string(),
+                kind: InputKind::Regular as i32,
+                is_executable: false,
+                digest: stub_digest.clone(),
+                symlink_target: String::new(),
+            },
+        ];
+        let mut input_paths = HashMap::new();
+        input_paths.insert(src_digest.clone(), src_path);
+        let mut stub_paths = HashMap::new();
+        stub_paths.insert(stub_digest.clone(), stub_path);
+        let empty_specs = HashMap::new();
+        let action_key = compute_action_key(&req);
+
+        let out = execute_remote_pipeline(
+            &state,
+            &harness.coord_url,
+            req,
+            &action_key,
+            &input_paths,
+            &empty_specs,
+            &stub_paths,
+            None,
+            None,
+            None,
+        )
+        .await;
+        match out {
+            RemotePipelineOutcome::Completed {
+                from_action_cache, ..
+            } => assert!(!from_action_cache),
+            other => panic!("expected Completed, got {other:?}"),
+        }
+        assert!(state.is_remote_digest_known(&harness.coord_url, &src_digest));
+        assert!(state.is_remote_digest_known(&harness.coord_url, &stub_digest));
+
+        harness.server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn optimistic_execute_direct_reconnects_once_and_still_has_missing_blobs_retry_budget() {
+        use crate::proto::InputFile;
+        let dir = tempfile::tempdir().unwrap();
+        let src_path = dir.path().join("lib.rs");
+        let src_bytes = b"pub fn reconnect_and_missing() -> u32 { 13 }\n";
+        std::fs::write(&src_path, src_bytes).unwrap();
+        let src_digest = blake3::hash(src_bytes).to_hex().to_string();
+        let expected_inline_wire_bytes =
+            encode_inline_blob(src_digest.clone(), src_bytes.to_vec())
+                .data
+                .len() as u64;
+
+        let hint_path = dir.path().join("crate_src.bundle");
+        let hint_bytes = vec![b'h'; 1024];
+        std::fs::write(&hint_path, &hint_bytes).unwrap();
+        let hint_digest = blake3::hash(&hint_bytes).to_hex().to_string();
+
+        let harness = spawn_optimistic_mock_harness(
+            vec![
+                OptimisticMockAction::UnavailableError("stale channel"),
+                OptimisticMockAction::MissingBlobs(vec![hint_digest.clone()]),
+                OptimisticMockAction::AcceptedThenCompleted {
+                    remote_duration_ms: 8,
+                },
+            ],
+            true,
+        )
+        .await;
+        let state = make_daemon_state_for_test(dir.path());
+        state.record_cluster_status(
+            &harness.coord_url,
+            &ClusterStatus {
+                supports_crates_io_fetch: true,
+                max_inline_input_file_bytes: MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES as u64,
+                max_inline_input_total_bytes: MAX_COORDINATOR_INLINE_INPUT_TOTAL_BYTES as u64,
+                ..Default::default()
+            },
+        );
+
+        let mut req = make_client_test_request("1.88.0", false);
+        req.input_manifest = vec![
+            InputFile {
+                canonical_path: "src/lib.rs".to_string(),
+                kind: InputKind::Regular as i32,
+                is_executable: false,
+                digest: src_digest.clone(),
+                symlink_target: String::new(),
+            },
+            InputFile {
+                canonical_path: "deps/crate_src.bundle".to_string(),
+                kind: InputKind::Regular as i32,
+                is_executable: false,
+                digest: hint_digest.clone(),
+                symlink_target: String::new(),
+            },
+        ];
+        req.crates_io_hints = vec![CratesIoHint {
+            bundle_digest: hint_digest.clone(),
+            crate_name: "demo".to_string(),
+            crate_version: "0.1.0".to_string(),
+            package_sha256: "b".repeat(64),
+        }];
+        let mut input_paths = HashMap::new();
+        input_paths.insert(src_digest.clone(), src_path);
+        input_paths.insert(hint_digest.clone(), hint_path);
+        let empty_specs = HashMap::new();
+        let empty_stubs = HashMap::new();
+        let action_key = compute_action_key(&req);
+
+        let out = execute_remote_pipeline(
+            &state,
+            &harness.coord_url,
+            req,
+            &action_key,
+            &input_paths,
+            &empty_specs,
+            &empty_stubs,
+            None,
+            None,
+            None,
+        )
+        .await;
+        match out {
+            RemotePipelineOutcome::Completed { stats, .. } => {
+                assert_eq!(
+                    stats.bytes_uploaded,
+                    expected_inline_wire_bytes + hint_bytes.len() as u64,
+                    "inline_bytes must not be double-counted across stale-channel reconnect"
+                );
+            }
+            other => panic!("expected Completed after reconnect + MissingBlobs retry, got {other:?}"),
+        }
+        assert_eq!(harness.prepare_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(harness.find_missing_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(harness.execute_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(harness.upload_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(harness.recorded_executes.lock().unwrap()[2].inline_inputs.len(), 0);
+        assert!(state.is_remote_digest_known(&harness.coord_url, &src_digest));
+        assert!(state.is_remote_digest_known(&harness.coord_url, &hint_digest));
+
+        harness.server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn optimistic_execute_missing_stub_returns_missing_stubs_without_upload() {
+        use crate::proto::InputFile;
+        use crate::stub::{StubArtifactKind, write_stub_atomic};
+
+        let dir = tempfile::tempdir().unwrap();
+        let src_path = dir.path().join("lib.rs");
+        let src_bytes = b"pub fn missing_stub() -> u32 { 19 }\n";
+        std::fs::write(&src_path, src_bytes).unwrap();
+        let src_digest = blake3::hash(src_bytes).to_hex().to_string();
+
+        let stub_path = dir.path().join("libdep.rlib");
+        let stub_digest = blake3::hash(b"missing-stub-bytes").to_hex().to_string();
+        write_stub_atomic(
+            &stub_path,
+            &StubMetadata {
+                digest: stub_digest.clone(),
+                size_bytes: 2048,
+                is_executable: false,
+                artifact_kind: StubArtifactKind::Rlib,
+                linked_glibc: None,
+            },
+        )
+        .unwrap();
+
+        let harness = spawn_optimistic_mock_harness(
+            vec![OptimisticMockAction::MissingBlobs(vec![stub_digest.clone()])],
+            true,
+        )
+        .await;
+        let state = make_daemon_state_for_test(dir.path());
+        state.record_cluster_status(
+            &harness.coord_url,
+            &ClusterStatus {
+                supports_crates_io_fetch: true,
+                max_inline_input_file_bytes: MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES as u64,
+                max_inline_input_total_bytes: MAX_COORDINATOR_INLINE_INPUT_TOTAL_BYTES as u64,
+                ..Default::default()
+            },
+        );
+
+        let mut req = make_client_test_request("1.88.0", false);
+        req.input_manifest = vec![
+            InputFile {
+                canonical_path: "src/lib.rs".to_string(),
+                kind: InputKind::Regular as i32,
+                is_executable: false,
+                digest: src_digest.clone(),
+                symlink_target: String::new(),
+            },
+            InputFile {
+                canonical_path: "deps/0/libdep.rlib".to_string(),
+                kind: InputKind::Regular as i32,
+                is_executable: false,
+                digest: stub_digest.clone(),
+                symlink_target: String::new(),
+            },
+        ];
+        let mut input_paths = HashMap::new();
+        input_paths.insert(src_digest, src_path);
+        let mut stub_paths = HashMap::new();
+        stub_paths.insert(stub_digest.clone(), stub_path.clone());
+        let empty_specs = HashMap::new();
+        let action_key = compute_action_key(&req);
+
+        let out = execute_remote_pipeline(
+            &state,
+            &harness.coord_url,
+            req,
+            &action_key,
+            &input_paths,
+            &empty_specs,
+            &stub_paths,
+            None,
+            None,
+            None,
+        )
+        .await;
+        match out {
+            RemotePipelineOutcome::MissingStubs { missing_stubs, .. } => {
+                assert_eq!(missing_stubs, vec![(stub_digest, stub_path)]);
+            }
+            other => panic!("expected MissingStubs, got {other:?}"),
+        }
+        assert_eq!(harness.upload_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(harness.prepare_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(harness.find_missing_calls.load(Ordering::SeqCst), 0);
+
+        harness.server_task.abort();
     }
 }

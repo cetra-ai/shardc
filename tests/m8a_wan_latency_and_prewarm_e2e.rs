@@ -26,7 +26,7 @@ use shardc::proto::{
     ExecuteShardsRequest, FindMissingBlobsRequest, FindMissingBlobsResponse,
     GetActionResultRequest, GetActionResultResponse, GetCObjectResultRequest,
     GetCObjectResultResponse, GetClusterStatusRequest, InputKind, LinkMode,
-    MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_INPUT_FILE_BYTES, MAX_INLINE_OUTPUT_FILE_BYTES,
+    MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES, MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_FILE_BYTES,
     PrepareActionRequest, PrepareActionResponse, PutCObjectResultRequest,
     PutCObjectResultResponse, ReleaseSessionLeaseRequest,
     ReleaseSessionLeaseResponse, RenewSessionLeaseRequest, RenewSessionLeaseResponse,
@@ -76,6 +76,7 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_COORDINATOR_CGU_MAX_SHARDS",
     "SHARDC_COORDINATOR_MAX_CACHED_BINARY_BYTES",
     "SHARDC_CLIENT_CACHE_LINKED_BINARIES",
+    "SHARDC_CLIENT_OPTIMISTIC_EXECUTE",
     "SHARDC_CLIENT_WAN_RTT_THRESHOLD_MS",
     "SHARDC_CLIENT_WAN_ZSTD_LEVEL",
     "SHARDC_TRACE_FILE",
@@ -1057,7 +1058,7 @@ fn write_large_asset_workspace(root: &Path) {
         "[package]\nname = \"lib_dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
     );
 
-    let asset_len = MAX_INLINE_INPUT_FILE_BYTES + 16 * 1024;
+    let asset_len = MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES + 16 * 1024;
     let mut asset = vec![0u8; asset_len];
     let mut x: u32 = 0xCAFE_BABE;
     for b in &mut asset {
