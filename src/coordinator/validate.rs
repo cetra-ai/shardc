@@ -189,8 +189,12 @@ const FORBIDDEN_CODEGEN_KEYS: &[&str] = &[
 
 /// Validates untrusted `ExecuteRequest` fields before Coordinator queuing/dispatch
 /// or Worker execution (`driver_kind`, `target_triple`, `link_mode`, `input_manifest`,
-/// `normalized_args`, `normalized_env`).
-pub fn validate_execute_request_args_and_env(req: &ExecuteRequest) -> Result<(), String> {
+/// `normalized_args`, `normalized_env`), enforcing explicit inline input limits.
+pub fn validate_execute_request_args_and_env_with_inline_limits(
+    req: &ExecuteRequest,
+    max_file_bytes: usize,
+    max_total_bytes: usize,
+) -> Result<(), String> {
     let driver_kind = DriverKind::try_from(req.driver_kind)
         .map_err(|_| format!("unsupported driver_kind: {}", req.driver_kind))?;
     let merge_mode = RustdocMergeMode::try_from(req.rustdoc_merge_mode)
@@ -217,7 +221,12 @@ pub fn validate_execute_request_args_and_env(req: &ExecuteRequest) -> Result<(),
     }
 
     validate_clippy_conf_manifest(&req.input_manifest, driver_kind)?;
-    validate_inline_inputs(&req.input_manifest, &req.inline_inputs)?;
+    validate_inline_inputs_with_limits(
+        &req.input_manifest,
+        &req.inline_inputs,
+        max_file_bytes,
+        max_total_bytes,
+    )?;
     if driver_kind == DriverKind::RustdocTest {
         validate_rustdoc_normalized_args(
             &req.normalized_args,
@@ -230,6 +239,15 @@ pub fn validate_execute_request_args_and_env(req: &ExecuteRequest) -> Result<(),
     }
     validate_normalized_env(&req.normalized_env, driver_kind)?;
     Ok(())
+}
+
+/// Legacy/worker wrapper (kept verbatim for `src/worker/runner.rs:6530` and tests).
+pub fn validate_execute_request_args_and_env(req: &ExecuteRequest) -> Result<(), String> {
+    validate_execute_request_args_and_env_with_inline_limits(
+        req,
+        MAX_INLINE_INPUT_FILE_BYTES,
+        MAX_INLINE_INPUT_TOTAL_BYTES,
+    )
 }
 
 /// Validates `clippy_conf/` entries in `manifest` for driver gating, regular file kind,
@@ -276,15 +294,18 @@ pub fn validate_clippy_conf_manifest(
 }
 
 /// Validates untrusted `inline_inputs` on `ExecuteRequest` / `ExecuteShardsRequest`
-/// before any decompression, worker dispatch, or CAS write:
+/// against explicit per-blob and cumulative wire/decoded caps before any decompression,
+/// worker dispatch, or CAS write:
 /// - cardinality `<= MAX_INLINE_INPUT_BLOBS`
 /// - valid 64-hex BLAKE3 digests, no duplicates
 /// - every digest referenced by a `Regular` or `TreeBundle` entry in `input_manifest`
-/// - wire payload per blob `<= MAX_INLINE_INPUT_FILE_BYTES` and cumulative wire bytes `<= MAX_INLINE_INPUT_TOTAL_BYTES`
-/// - declared raw size per blob `<= MAX_INLINE_INPUT_FILE_BYTES` and cumulative raw bytes `<= MAX_INLINE_INPUT_TOTAL_BYTES`
-pub fn validate_inline_inputs(
+/// - wire payload per blob `<= max_file_bytes` and cumulative wire bytes `<= max_total_bytes`
+/// - declared raw size per blob `<= max_file_bytes` and cumulative raw bytes `<= max_total_bytes`
+pub fn validate_inline_inputs_with_limits(
     manifest: &[InputFile],
     inline_inputs: &[InlineBlob],
+    max_file_bytes: usize,
+    max_total_bytes: usize,
 ) -> Result<(), String> {
     if inline_inputs.is_empty() {
         return Ok(());
@@ -323,24 +344,24 @@ pub fn validate_inline_inputs(
                 blob.digest
             ));
         }
-        if blob.data.len() > MAX_INLINE_INPUT_FILE_BYTES {
+        if blob.data.len() > max_file_bytes {
             return Err(format!(
-                "inline_inputs blob {:?} wire size {} exceeds MAX_INLINE_INPUT_FILE_BYTES ({MAX_INLINE_INPUT_FILE_BYTES})",
+                "inline_inputs blob {:?} wire size {} exceeds MAX_INLINE_INPUT_FILE_BYTES ({max_file_bytes})",
                 blob.digest,
                 blob.data.len()
             ));
         }
         total_wire_bytes = total_wire_bytes.saturating_add(blob.data.len());
-        if total_wire_bytes > MAX_INLINE_INPUT_TOTAL_BYTES {
+        if total_wire_bytes > max_total_bytes {
             return Err(format!(
-                "inline_inputs total wire bytes {total_wire_bytes} exceeds MAX_INLINE_INPUT_TOTAL_BYTES ({MAX_INLINE_INPUT_TOTAL_BYTES})"
+                "inline_inputs total wire bytes {total_wire_bytes} exceeds MAX_INLINE_INPUT_TOTAL_BYTES ({max_total_bytes})"
             ));
         }
 
         let declared_raw = if blob.is_zstd {
-            if blob.raw_len > MAX_INLINE_INPUT_FILE_BYTES as u64 {
+            if blob.raw_len > max_file_bytes as u64 {
                 return Err(format!(
-                    "inline_inputs blob {:?} raw_len {} exceeds MAX_INLINE_INPUT_FILE_BYTES ({MAX_INLINE_INPUT_FILE_BYTES})",
+                    "inline_inputs blob {:?} raw_len {} exceeds MAX_INLINE_INPUT_FILE_BYTES ({max_file_bytes})",
                     blob.digest, blob.raw_len
                 ));
             }
@@ -362,17 +383,36 @@ pub fn validate_inline_inputs(
         };
 
         total_declared_bytes = total_declared_bytes.saturating_add(declared_raw);
-        if total_declared_bytes > MAX_INLINE_INPUT_TOTAL_BYTES {
+        if total_declared_bytes > max_total_bytes {
             return Err(format!(
-                "inline_inputs total declared bytes {total_declared_bytes} exceeds MAX_INLINE_INPUT_TOTAL_BYTES ({MAX_INLINE_INPUT_TOTAL_BYTES})"
+                "inline_inputs total declared bytes {total_declared_bytes} exceeds MAX_INLINE_INPUT_TOTAL_BYTES ({max_total_bytes})"
             ));
         }
     }
     Ok(())
 }
 
-/// Validates untrusted `ExecuteShardsRequest` fields (`base_request` and `remap_overrides`).
-pub fn validate_execute_shards_request(req: &ExecuteShardsRequest) -> Result<(), String> {
+/// Legacy/worker default wrapper enforcing `MAX_INLINE_INPUT_FILE_BYTES` (64 KiB)
+/// and `MAX_INLINE_INPUT_TOTAL_BYTES` (512 KiB). Used by workers and existing callers.
+pub fn validate_inline_inputs(
+    manifest: &[InputFile],
+    inline_inputs: &[InlineBlob],
+) -> Result<(), String> {
+    validate_inline_inputs_with_limits(
+        manifest,
+        inline_inputs,
+        MAX_INLINE_INPUT_FILE_BYTES,
+        MAX_INLINE_INPUT_TOTAL_BYTES,
+    )
+}
+
+/// Validates untrusted `ExecuteShardsRequest` fields (`base_request` and `remap_overrides`)
+/// with explicit inline input limits.
+pub fn validate_execute_shards_request_with_inline_limits(
+    req: &ExecuteShardsRequest,
+    max_file_bytes: usize,
+    max_total_bytes: usize,
+) -> Result<(), String> {
     let base = req
         .base_request
         .as_ref()
@@ -380,9 +420,22 @@ pub fn validate_execute_shards_request(req: &ExecuteShardsRequest) -> Result<(),
     if base.driver_kind != DriverKind::Rustc as i32 {
         return Err("ExecuteShards only supports DRIVER_KIND_RUSTC".to_string());
     }
-    validate_execute_request_args_and_env(base)?;
+    validate_execute_request_args_and_env_with_inline_limits(
+        base,
+        max_file_bytes,
+        max_total_bytes,
+    )?;
     validate_remap_overrides(&req.remap_overrides)?;
     Ok(())
+}
+
+/// Legacy/worker wrapper enforcing `MAX_INLINE_INPUT_FILE_BYTES` and `MAX_INLINE_INPUT_TOTAL_BYTES`.
+pub fn validate_execute_shards_request(req: &ExecuteShardsRequest) -> Result<(), String> {
+    validate_execute_shards_request_with_inline_limits(
+        req,
+        MAX_INLINE_INPUT_FILE_BYTES,
+        MAX_INLINE_INPUT_TOTAL_BYTES,
+    )
 }
 
 /// Validates `RemapOverride` entries against control chars, `=` injection, and canonical root bounds.
@@ -3573,5 +3626,152 @@ mod tests {
         };
         let err_c = validate_execute_c_request(&c_req).unwrap_err();
         assert!(err_c.contains("wire size"), "{err_c}");
+    }
+
+    #[test]
+    fn validate_inline_inputs_with_coordinator_limits() {
+        use crate::cas::encode_inline_blob;
+        use crate::proto::{
+            MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES, MAX_COORDINATOR_INLINE_INPUT_TOTAL_BYTES,
+        };
+
+        let make_regular = |path: &str, digest: &str| InputFile {
+            canonical_path: path.to_string(),
+            kind: InputKind::Regular as i32,
+            is_executable: false,
+            digest: digest.to_string(),
+            symlink_target: String::new(),
+        };
+
+        // 1. Single 512 KiB blob and 4 * 512 KiB (2 MiB) total pass coordinator limits.
+        let single_payload = vec![0x11u8; MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES];
+        let single_digest = blake3::hash(&single_payload).to_hex().to_string();
+        let single_manifest = vec![make_regular("src/single.rs", &single_digest)];
+        let single_blobs = vec![encode_inline_blob(single_digest, single_payload)];
+        assert_eq!(
+            validate_inline_inputs_with_limits(
+                &single_manifest,
+                &single_blobs,
+                MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES,
+                MAX_COORDINATOR_INLINE_INPUT_TOTAL_BYTES,
+            ),
+            Ok(())
+        );
+
+        let mut req_ok = base_valid_request();
+        req_ok.input_manifest.clear();
+        for i in 0..4u8 {
+            let mut payload = vec![i; MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES];
+            payload[0] = i;
+            let digest = blake3::hash(&payload).to_hex().to_string();
+            req_ok
+                .input_manifest
+                .push(make_regular(&format!("deps/c{i}.rs"), &digest));
+            req_ok.inline_inputs.push(encode_inline_blob(digest, payload));
+        }
+        assert_eq!(
+            validate_execute_request_args_and_env_with_inline_limits(
+                &req_ok,
+                MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES,
+                MAX_COORDINATOR_INLINE_INPUT_TOTAL_BYTES,
+            ),
+            Ok(())
+        );
+        let shards_ok = ExecuteShardsRequest {
+            base_request: Some(req_ok.clone()),
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_execute_shards_request_with_inline_limits(
+                &shards_ok,
+                MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES,
+                MAX_COORDINATOR_INLINE_INPUT_TOTAL_BYTES,
+            ),
+            Ok(())
+        );
+
+        // 2. 5 * 512 KiB (2.5 MiB) exceeds coordinator total cap on Execute and ExecuteShards.
+        let mut req_too_big_total = req_ok;
+        let extra_payload = vec![0x22u8; MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES];
+        let extra_digest = blake3::hash(&extra_payload).to_hex().to_string();
+        req_too_big_total
+            .input_manifest
+            .push(make_regular("deps/c4.rs", &extra_digest));
+        req_too_big_total
+            .inline_inputs
+            .push(encode_inline_blob(extra_digest, extra_payload));
+        let err_total = validate_execute_request_args_and_env_with_inline_limits(
+            &req_too_big_total,
+            MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES,
+            MAX_COORDINATOR_INLINE_INPUT_TOTAL_BYTES,
+        )
+        .unwrap_err();
+        assert!(err_total.contains("MAX_INLINE_INPUT_TOTAL_BYTES"), "{err_total}");
+        let shards_too_big = ExecuteShardsRequest {
+            base_request: Some(req_too_big_total),
+            ..Default::default()
+        };
+        let err_shards_total = validate_execute_shards_request_with_inline_limits(
+            &shards_too_big,
+            MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES,
+            MAX_COORDINATOR_INLINE_INPUT_TOTAL_BYTES,
+        )
+        .unwrap_err();
+        assert!(
+            err_shards_total.contains("MAX_INLINE_INPUT_TOTAL_BYTES"),
+            "{err_shards_total}"
+        );
+
+        // 3. 512 KiB + 1 fails coordinator per-file cap (zstd and raw).
+        let over_512k = vec![0x33u8; MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES + 1];
+        let over_512k_digest = blake3::hash(&over_512k).to_hex().to_string();
+        let over_manifest = vec![make_regular("src/over512k.rs", &over_512k_digest)];
+        let err_over_zstd = validate_inline_inputs_with_limits(
+            &over_manifest,
+            &[encode_inline_blob(over_512k_digest.clone(), over_512k.clone())],
+            MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES,
+            MAX_COORDINATOR_INLINE_INPUT_TOTAL_BYTES,
+        )
+        .unwrap_err();
+        assert!(
+            err_over_zstd.contains("MAX_INLINE_INPUT_FILE_BYTES"),
+            "{err_over_zstd}"
+        );
+        let err_over_raw = validate_inline_inputs_with_limits(
+            &over_manifest,
+            &[InlineBlob {
+                digest: over_512k_digest,
+                data: over_512k,
+                is_zstd: false,
+                raw_len: 0,
+            }],
+            MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES,
+            MAX_COORDINATOR_INLINE_INPUT_TOTAL_BYTES,
+        )
+        .unwrap_err();
+        assert!(
+            err_over_raw.contains("MAX_INLINE_INPUT_FILE_BYTES"),
+            "{err_over_raw}"
+        );
+
+        // 4. Default validate_inline_inputs / validate_execute_request_args_and_env
+        //    still reject 64 KiB + 1 (protecting worker validation).
+        let over_64k = vec![0x44u8; MAX_INLINE_INPUT_FILE_BYTES + 1];
+        let over_64k_digest = blake3::hash(&over_64k).to_hex().to_string();
+        let over_64k_manifest = vec![make_regular("src/over64k.rs", &over_64k_digest)];
+        let over_64k_blobs = vec![encode_inline_blob(over_64k_digest, over_64k)];
+        let err_worker = validate_inline_inputs(&over_64k_manifest, &over_64k_blobs).unwrap_err();
+        assert!(
+            err_worker.contains("MAX_INLINE_INPUT_FILE_BYTES"),
+            "{err_worker}"
+        );
+        let mut req_over_64k = base_valid_request();
+        req_over_64k.input_manifest = over_64k_manifest;
+        req_over_64k.inline_inputs = over_64k_blobs;
+        assert!(
+            validate_execute_request_args_and_env(&req_over_64k)
+                .unwrap_err()
+                .contains("MAX_INLINE_INPUT_FILE_BYTES")
+        );
     }
 }

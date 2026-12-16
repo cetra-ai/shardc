@@ -75,10 +75,11 @@ use crate::proto::{
     InputKind, InstallToolchain, JobSlotsGrant, LeasePrewarmSpecsRequest,
     LeasePrewarmSpecsResponse, LinkFallbackEvent, LinkMode, ListAdminEventsRequest,
     ListAdminEventsResponse, ListBuildsRequest, ListBuildsResponse, ListTokensRequest,
-    ListTokensResponse, ListWorkersRequest, ListWorkersResponse, MAX_GRPC_MESSAGE_BYTES,
-    MAX_INLINE_INPUT_BLOBS, MAX_INLINE_INPUT_FILE_BYTES, MAX_INLINE_INPUT_TOTAL_BYTES,
-    MAX_INLINE_OUTPUT_BLOBS, MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES,
-    MissingBlobsEvent, OutputFile, PROTOCOL_VERSION, PipelinedMetadataEvent, PoolQueueDepth,
+    ListTokensResponse, ListWorkersRequest, ListWorkersResponse,
+    MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES, MAX_COORDINATOR_INLINE_INPUT_TOTAL_BYTES,
+    MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_INPUT_BLOBS, MAX_INLINE_INPUT_FILE_BYTES,
+    MAX_INLINE_INPUT_TOTAL_BYTES, MAX_INLINE_OUTPUT_BLOBS, MAX_INLINE_OUTPUT_FILE_BYTES,
+    MAX_INLINE_OUTPUT_TOTAL_BYTES, MissingBlobsEvent, OutputFile, PROTOCOL_VERSION, PipelinedMetadataEvent, PoolQueueDepth,
     PrepareActionRequest, PrepareActionResponse, PresignedBlobUrl, PrewarmReportOutcomeProto,
     PurgeTenantCacheRequest, PurgeTenantCacheResponse, PutCObjectResultRequest,
     PutCObjectResultResponse, ReleaseSessionLeaseRequest,
@@ -754,8 +755,8 @@ fn ingest_inline_inputs_blocking(
     let decoded = decode_inline_blobs_bounded(
         blobs,
         MAX_INLINE_INPUT_BLOBS,
-        MAX_INLINE_INPUT_FILE_BYTES,
-        MAX_INLINE_INPUT_TOTAL_BYTES,
+        MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES,
+        MAX_COORDINATOR_INLINE_INPUT_TOTAL_BYTES,
     )?;
     let mut pins = Vec::with_capacity(decoded.len());
     let mut ingested_meta = Vec::with_capacity(decoded.len());
@@ -776,6 +777,50 @@ fn ingest_inline_inputs_blocking(
         ingested_meta.push((digest, raw_len as u64));
     }
     Ok((pins, ingested_meta))
+}
+
+/// Drops inline input blobs that exceed legacy worker caps (`MAX_INLINE_INPUT_FILE_BYTES`
+/// / `MAX_INLINE_INPUT_TOTAL_BYTES` on wire OR declared decoded bytes, or `MAX_INLINE_INPUT_BLOBS`)
+/// after Coordinator CAS ingestion and manifest pinning have succeeded. Stripped blobs are
+/// already resident and pinned in Coordinator CAS so workers (legacy or current) fetch them
+/// over LAN CAS, while small `<= 64 KiB` blobs keep the 0-RTT worker fast path.
+fn strip_oversized_inline_inputs_for_worker(inline_inputs: &mut Vec<InlineBlob>) {
+    if inline_inputs.is_empty() {
+        return;
+    }
+    let mut kept_count = 0usize;
+    let mut kept_wire_bytes = 0usize;
+    let mut kept_raw_bytes = 0usize;
+    inline_inputs.retain(|blob| {
+        if kept_count >= MAX_INLINE_INPUT_BLOBS {
+            return false;
+        }
+        let wire_len = blob.data.len();
+        let raw_len = if blob.is_zstd {
+            match usize::try_from(blob.raw_len) {
+                Ok(n) => n,
+                Err(_) => return false,
+            }
+        } else {
+            wire_len
+        };
+        if wire_len > MAX_INLINE_INPUT_FILE_BYTES || raw_len > MAX_INLINE_INPUT_FILE_BYTES {
+            return false;
+        }
+        let Some(next_wire) = kept_wire_bytes.checked_add(wire_len) else {
+            return false;
+        };
+        let Some(next_raw) = kept_raw_bytes.checked_add(raw_len) else {
+            return false;
+        };
+        if next_wire > MAX_INLINE_INPUT_TOTAL_BYTES || next_raw > MAX_INLINE_INPUT_TOTAL_BYTES {
+            return false;
+        }
+        kept_count += 1;
+        kept_wire_bytes = next_wire;
+        kept_raw_bytes = next_raw;
+        true
+    });
 }
 
 /// Builds a digest -> `size_bytes` lookup map from declared worker outputs,
@@ -4630,8 +4675,12 @@ impl ExecutionService for ExecutionServiceImpl {
             )));
         }
         validate_input_manifest(&req.input_manifest, req.link_mode, &req.target_triple)?;
-        crate::coordinator::validate::validate_execute_request_args_and_env(&req)
-            .map_err(Status::invalid_argument)?;
+        crate::coordinator::validate::validate_execute_request_args_and_env_with_inline_limits(
+            &req,
+            MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES,
+            MAX_COORDINATOR_INLINE_INPUT_TOTAL_BYTES,
+        )
+        .map_err(Status::invalid_argument)?;
 
         let action_key = crate::action_key::compute_action_key(&req);
         let (tx, rx) = mpsc::channel(16);
@@ -4691,8 +4740,12 @@ impl ExecutionService for ExecutionServiceImpl {
                 &base_ref.target_triple,
             )?;
         }
-        crate::coordinator::validate::validate_execute_shards_request(&req)
-            .map_err(Status::invalid_argument)?;
+        crate::coordinator::validate::validate_execute_shards_request_with_inline_limits(
+            &req,
+            MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES,
+            MAX_COORDINATOR_INLINE_INPUT_TOTAL_BYTES,
+        )
+        .map_err(Status::invalid_argument)?;
         let base_req = req
             .base_request
             .clone()
@@ -4726,7 +4779,7 @@ async fn run_execute_shards_task(
     max_pin_bytes: Option<u64>,
     access: DispatchAccess,
     req: ExecuteShardsRequest,
-    base_req: ExecuteRequest,
+    mut base_req: ExecuteRequest,
     tx: mpsc::Sender<Result<ExecuteShardsEvent, Status>>,
 ) {
     // 1. Pre-upload eligibility guards (before MissingBlobs so cold targets never waste CAS uploads).
@@ -4852,6 +4905,7 @@ async fn run_execute_shards_task(
         }
     };
     drop(_inline_input_pins);
+    strip_oversized_inline_inputs_for_worker(&mut base_req.inline_inputs);
     state.pin_digests_for_session_in(
         &caller_namespace,
         &base_req.session_id,
@@ -6982,7 +7036,7 @@ async fn run_execute_task(
     max_pin_bytes: Option<u64>,
     access: DispatchAccess,
     is_tenant: bool,
-    req: ExecuteRequest,
+    mut req: ExecuteRequest,
     action_key: String,
     tx: mpsc::Sender<Result<ExecuteEvent, Status>>,
 ) {
@@ -7116,6 +7170,7 @@ async fn run_execute_task(
         max_pin_bytes,
         manifest_blob_digests(&req.input_manifest),
     );
+    strip_oversized_inline_inputs_for_worker(&mut req.inline_inputs);
 
     let mut exclude_worker_id: Option<String> = None;
     let mut last_failure_reason: Option<String> = None;
@@ -24131,26 +24186,26 @@ mod tests {
         )
         .unwrap();
 
-        // 1. Inputs: 8 * 64 KiB = 512 KiB exact boundary succeeds and writes to CAS.
+        // 1. Inputs: 4 * 512 KiB = 2 MiB exact boundary succeeds and writes to CAS.
         let mut ok_inputs = Vec::new();
-        for i in 0..8u8 {
-            let mut raw = vec![i; MAX_INLINE_INPUT_FILE_BYTES];
+        for i in 0..4u8 {
+            let mut raw = vec![i; MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES];
             raw[0] = i;
             let digest = blake3::hash(&raw).to_hex().to_string();
             ok_inputs.push(encode_inline_blob(digest, raw));
         }
         let (pins, meta) =
             ingest_inline_inputs_blocking(Arc::clone(&cas), ok_inputs.clone()).unwrap();
-        assert_eq!(pins.len(), 8);
-        assert_eq!(meta.len(), 8);
+        assert_eq!(pins.len(), 4);
+        assert_eq!(meta.len(), 4);
         for (digest, sz) in &meta {
-            assert_eq!(*sz, MAX_INLINE_INPUT_FILE_BYTES as u64);
+            assert_eq!(*sz, MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES as u64);
             assert!(cas.touch_if_present(&CasBlobKey::new(digest, false)));
         }
 
-        // 2. Inputs: 9 * 64 KiB = 576 KiB zip-bomb rejected on cumulative decoded cap.
+        // 2. Inputs: 5 * 512 KiB = 2.5 MiB zip-bomb rejected on cumulative decoded cap.
         let mut bomb_inputs = ok_inputs;
-        let extra_raw = vec![0x99u8; MAX_INLINE_INPUT_FILE_BYTES];
+        let extra_raw = vec![0x99u8; MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES];
         let extra_digest = blake3::hash(&extra_raw).to_hex().to_string();
         bomb_inputs.push(encode_inline_blob(extra_digest.clone(), extra_raw));
         let err = ingest_inline_inputs_blocking(Arc::clone(&cas), bomb_inputs).unwrap_err();
@@ -24160,8 +24215,8 @@ mod tests {
         );
         assert!(!cas.touch_if_present(&CasBlobKey::new(&extra_digest, false)));
 
-        // 3. Inputs: per-blob > 64 KiB rejected even if total <= 512 KiB.
-        let oversized_in = vec![0x55u8; MAX_INLINE_INPUT_FILE_BYTES + 1];
+        // 3. Inputs: per-blob > 512 KiB rejected even if total <= 2 MiB.
+        let oversized_in = vec![0x55u8; MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES + 1];
         let oversized_in_digest = blake3::hash(&oversized_in).to_hex().to_string();
         assert!(
             ingest_inline_inputs_blocking(
@@ -24347,11 +24402,11 @@ mod tests {
         let coord = spawn_test_coordinator().await;
         let mut exec = exec_client(coord.channel.clone());
 
-        // Build 9 zstd-compressed 64 KiB blobs (576 KiB decoded > 512 KiB cap, < 1 KiB on wire).
+        // Build 5 zstd-compressed 512 KiB blobs (2.5 MiB decoded > 2 MiB cap, < 1 KiB on wire).
         let mut manifest = Vec::new();
         let mut inline_inputs = Vec::new();
-        for i in 0..9u8 {
-            let mut raw = vec![i; MAX_INLINE_INPUT_FILE_BYTES];
+        for i in 0..5u8 {
+            let mut raw = vec![i; MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES];
             raw[0] = i;
             let digest = blake3::hash(&raw).to_hex().to_string();
             manifest.push(InputFile {
@@ -25180,5 +25235,240 @@ mod tests {
 
         coord.state.release_s3_inflight(&d_busy);
         srv_handle.abort();
+    }
+
+    #[test]
+    fn strip_oversized_inline_inputs_for_worker_enforces_legacy_wire_and_raw_caps() {
+        use crate::coordinator::validate::validate_inline_inputs;
+
+        let make_regular = |path: &str, digest: &str| InputFile {
+            canonical_path: path.to_string(),
+            kind: InputKind::Regular as i32,
+            is_executable: false,
+            digest: digest.to_string(),
+            symlink_target: String::new(),
+        };
+
+        // Empty vec is a clean no-op.
+        let mut empty = Vec::new();
+        strip_oversized_inline_inputs_for_worker(&mut empty);
+        assert!(empty.is_empty());
+
+        // (a) + (b): <= 64 KiB blobs are preserved while 128 KiB raw and zstd blobs are stripped.
+        let small_raw = b"fn small() -> i32 { 1 }\n".to_vec();
+        let small_digest = blake3::hash(&small_raw).to_hex().to_string();
+        let exact_64k_raw = vec![0x11u8; MAX_INLINE_INPUT_FILE_BYTES];
+        let exact_64k_digest = blake3::hash(&exact_64k_raw).to_hex().to_string();
+
+        let big_128k_raw = vec![0x22u8; 128 * 1024];
+        let big_128k_digest = blake3::hash(&big_128k_raw).to_hex().to_string();
+        let big_128k_zstd_raw = vec![0x33u8; 128 * 1024];
+        let big_128k_zstd_digest = blake3::hash(&big_128k_zstd_raw).to_hex().to_string();
+        let big_128k_zstd_blob =
+            encode_inline_blob(big_128k_zstd_digest.clone(), big_128k_zstd_raw);
+        assert!(big_128k_zstd_blob.is_zstd);
+        assert!(big_128k_zstd_blob.data.len() < MAX_INLINE_INPUT_FILE_BYTES);
+        assert_eq!(big_128k_zstd_blob.raw_len as usize, 128 * 1024);
+
+        let manifest_ab = vec![
+            make_regular("src/small.rs", &small_digest),
+            make_regular("src/big_raw.bin", &big_128k_digest),
+            make_regular("src/big_zstd.bin", &big_128k_zstd_digest),
+            make_regular("src/exact64.bin", &exact_64k_digest),
+        ];
+        let mut blobs_ab = vec![
+            encode_inline_blob(small_digest.clone(), small_raw),
+            InlineBlob {
+                digest: big_128k_digest,
+                data: big_128k_raw,
+                is_zstd: false,
+                raw_len: 0,
+            },
+            big_128k_zstd_blob,
+            encode_inline_blob(exact_64k_digest.clone(), exact_64k_raw),
+        ];
+        strip_oversized_inline_inputs_for_worker(&mut blobs_ab);
+        let kept_digests: Vec<&str> = blobs_ab.iter().map(|b| b.digest.as_str()).collect();
+        assert_eq!(
+            kept_digests,
+            vec![small_digest.as_str(), exact_64k_digest.as_str()]
+        );
+        assert_eq!(validate_inline_inputs(&manifest_ab, &blobs_ab), Ok(()));
+
+        // (c): 9 blobs of 64 KiB keep the first 8 (512 KiB) and strip the 9th.
+        let mut manifest_9 = Vec::new();
+        let mut blobs_9 = Vec::new();
+        let mut expected_8 = Vec::new();
+        for i in 0..9u8 {
+            let mut raw = vec![i; MAX_INLINE_INPUT_FILE_BYTES];
+            raw[0] = i;
+            let digest = blake3::hash(&raw).to_hex().to_string();
+            manifest_9.push(make_regular(&format!("src/f{i}.bin"), &digest));
+            if i < 8 {
+                expected_8.push(digest.clone());
+            }
+            blobs_9.push(encode_inline_blob(digest, raw));
+        }
+        strip_oversized_inline_inputs_for_worker(&mut blobs_9);
+        let kept_9: Vec<String> = blobs_9.iter().map(|b| b.digest.clone()).collect();
+        assert_eq!(kept_9, expected_8);
+        assert_eq!(validate_inline_inputs(&manifest_9, &blobs_9), Ok(()));
+
+        // (d): MAX_INLINE_INPUT_BLOBS + 1 tiny blobs keeps first MAX_INLINE_INPUT_BLOBS and passes worker validation.
+        let mut manifest_many = Vec::with_capacity(MAX_INLINE_INPUT_BLOBS + 1);
+        let mut blobs_many = Vec::with_capacity(MAX_INLINE_INPUT_BLOBS + 1);
+        for i in 0..=MAX_INLINE_INPUT_BLOBS {
+            let raw = format!("fn b{i}() {{}}").into_bytes();
+            let digest = blake3::hash(&raw).to_hex().to_string();
+            manifest_many.push(make_regular(&format!("src/b{i}.rs"), &digest));
+            blobs_many.push(encode_inline_blob(digest, raw));
+        }
+        strip_oversized_inline_inputs_for_worker(&mut blobs_many);
+        assert_eq!(blobs_many.len(), MAX_INLINE_INPUT_BLOBS);
+        assert_eq!(validate_inline_inputs(&manifest_many, &blobs_many), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn execute_and_execute_shards_accept_512k_inline_ingest_to_cas_and_strip_from_assign_job() {
+        use crate::coordinator::validate::validate_execute_request_args_and_env;
+
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.cgu_shard_min_duration_ms = 0;
+        })
+        .await;
+        let mut exec = exec_client(coord.channel.clone());
+
+        let mut tc = sample_toolchain();
+        tc.cgu_sharding_supported = true;
+        let (_w_tx, mut w_rx) = connect_mock_worker_opts(
+            coord.channel.clone(),
+            "w-strip",
+            4,
+            10.0,
+            false,
+            vec![tc],
+            None,
+        )
+        .await;
+
+        let small_bytes = vec![0x41u8; 32];
+        let small_digest = blake3::hash(&small_bytes).to_hex().to_string();
+        let large_bytes = vec![0x5Au8; 200 * 1024];
+        let large_digest = blake3::hash(&large_bytes).to_hex().to_string();
+
+        let make_req = |extra_tag: &str| {
+            let mut req = sample_execute_request(
+                vec![
+                    InputFile {
+                        canonical_path: "src/lib.rs".to_string(),
+                        kind: InputKind::Regular as i32,
+                        is_executable: false,
+                        digest: small_digest.clone(),
+                        symlink_target: String::new(),
+                    },
+                    InputFile {
+                        canonical_path: format!("src/asset_{extra_tag}.bin"),
+                        kind: InputKind::Regular as i32,
+                        is_executable: false,
+                        digest: large_digest.clone(),
+                        symlink_target: String::new(),
+                    },
+                ],
+                None,
+            );
+            req.no_cache = true;
+            req.estimated_duration_ms = 5000;
+            req.inline_inputs = vec![
+                encode_inline_blob(small_digest.clone(), small_bytes.clone()),
+                encode_inline_blob(large_digest.clone(), large_bytes.clone()),
+            ];
+            req
+        };
+
+        // 1. Execute path: 200 KiB + 32 B inline inputs ingested into CAS; AssignJob keeps only 32 B.
+        let _exec_stream = exec.execute(make_req("exec")).await.unwrap().into_inner();
+        let assign = match tokio::time::timeout(Duration::from_secs(3), w_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected AssignJob for Execute, got {other:?}"),
+        };
+        let worker_req = assign.request.expect("AssignJob missing request");
+        assert_eq!(
+            validate_execute_request_args_and_env(&worker_req),
+            Ok(()),
+            "AssignJob request must pass legacy worker validation"
+        );
+        assert_eq!(worker_req.inline_inputs.len(), 1);
+        assert_eq!(worker_req.inline_inputs[0].digest, small_digest);
+        assert!(
+            coord
+                .state
+                .cas
+                .touch_if_present(&CasBlobKey::new(&large_digest, false)),
+            "stripped 200 KiB inline input must be persisted in Coordinator CAS"
+        );
+
+        // 2. ExecuteShards path: fresh coordinator CAS verifies ExecuteShards also ingests 200 KiB
+        //    into CAS and strips it before sending AssignJob to the shard worker.
+        let coord_shards = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.cgu_shard_min_duration_ms = 0;
+        })
+        .await;
+        let mut exec_shards = exec_client(coord_shards.channel.clone());
+        let mut tc_shards = sample_toolchain();
+        tc_shards.cgu_sharding_supported = true;
+        let (_ws_tx, mut ws_rx) = connect_mock_worker_opts(
+            coord_shards.channel.clone(),
+            "w-strip-shard",
+            4,
+            10.0,
+            false,
+            vec![tc_shards],
+            None,
+        )
+        .await;
+
+        let _shards_stream = exec_shards
+            .execute_shards(ExecuteShardsRequest {
+                base_request: Some(make_req("shards")),
+                exclude_worker_id: None,
+                max_remote_shards: 1,
+                explicit_codegen_units: None,
+                inject_lto_off: false,
+                remap_overrides: Vec::new(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let shard_assign = match tokio::time::timeout(Duration::from_secs(3), ws_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected AssignJob for ExecuteShards, got {other:?}"),
+        };
+        let shard_worker_req = shard_assign.request.expect("shard AssignJob missing request");
+        assert_eq!(
+            validate_execute_request_args_and_env(&shard_worker_req),
+            Ok(()),
+            "shard AssignJob request must pass legacy worker validation"
+        );
+        assert_eq!(shard_worker_req.inline_inputs.len(), 1);
+        assert_eq!(shard_worker_req.inline_inputs[0].digest, small_digest);
+        assert!(
+            coord_shards
+                .state
+                .cas
+                .touch_if_present(&CasBlobKey::new(&large_digest, false)),
+            "stripped 200 KiB ExecuteShards inline input must be persisted in Coordinator CAS"
+        );
     }
 }
