@@ -79,7 +79,8 @@ use crate::proto::{
     MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES, MAX_COORDINATOR_INLINE_INPUT_TOTAL_BYTES,
     MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_INPUT_BLOBS, MAX_INLINE_INPUT_FILE_BYTES,
     MAX_INLINE_INPUT_TOTAL_BYTES, MAX_INLINE_OUTPUT_BLOBS, MAX_INLINE_OUTPUT_FILE_BYTES,
-    MAX_INLINE_OUTPUT_TOTAL_BYTES, MissingBlobsEvent, OutputFile, PROTOCOL_VERSION, PipelinedMetadataEvent, PoolQueueDepth,
+    MAX_INLINE_OUTPUT_TOTAL_BYTES, MAX_VERIFY_AND_PIN_DIGESTS, MissingBlobsEvent, OutputFile,
+    PROTOCOL_VERSION, PipelinedMetadataEvent, PoolQueueDepth,
     PrepareActionRequest, PrepareActionResponse, PresignedBlobUrl, PrewarmReportOutcomeProto,
     PurgeTenantCacheRequest, PurgeTenantCacheResponse, PutCObjectResultRequest,
     PutCObjectResultResponse, ReleaseSessionLeaseRequest,
@@ -653,7 +654,7 @@ fn store_linked_binary_action_cache_entry(
     action_key: &str,
     req: &ExecuteRequest,
     result: &ActionResult,
-) {
+) -> bool {
     let crate_name = extract_crate_name_from_execute_request(req);
     let binary_group = if !crate_name.is_empty() && !req.target_triple.is_empty() {
         format!("{crate_name}@{}", req.target_triple)
@@ -676,6 +677,7 @@ fn store_linked_binary_action_cache_entry(
                 );
                 spawn_s3_delete_guards(state, s3_guards);
             }
+            true
         }
         Err(e) => {
             tracing::warn!(
@@ -683,6 +685,7 @@ fn store_linked_binary_action_cache_entry(
                 error = %e,
                 "failed to store linked-binary action cache entry"
             );
+            false
         }
     }
 }
@@ -1006,6 +1009,7 @@ async fn send_execute_event_with_blobs(
     .is_ok()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_completed_event(
     tx: &mpsc::Sender<Result<ExecuteEvent, Status>>,
     result: ActionResult,
@@ -1014,6 +1018,7 @@ async fn send_completed_event(
     was_sharded: bool,
     executed_speed_score: f64,
     direct_blob_hints: Vec<DirectBlobHint>,
+    matched_action_key: Option<String>,
 ) -> bool {
     tx.send(Ok(ExecuteEvent {
         event: Some(execute_event::Event::Completed(result)),
@@ -1024,7 +1029,7 @@ async fn send_completed_event(
         was_sharded,
         executed_speed_score,
         direct_blob_hints,
-        matched_action_key: None,
+        matched_action_key,
     }))
     .await
     .is_ok()
@@ -1243,7 +1248,7 @@ async fn lookup_action_cache_entry(
     omit_output_blobs: bool,
     max_worker_glibc: Option<&GlibcVersion>,
     is_linked_binary: bool,
-) -> anyhow::Result<Option<(ActionResult, Vec<InlineBlob>)>> {
+) -> anyhow::Result<Option<(ActionResult, Vec<InlineBlob>, String)>> {
     if is_linked_binary && state.config.max_cached_binary_bytes == 0 {
         state.record_cache_miss();
         state.usage.record_ac_miss(caller_namespace);
@@ -1261,7 +1266,7 @@ async fn lookup_action_cache_entry(
     {
         state.record_cache_hit();
         state.usage.record_ac_hit(caller_namespace, is_public);
-        return Ok(Some((result, inline_blobs)));
+        return Ok(Some((result, inline_blobs, primary_key.to_string())));
     }
     if let Some(sec) = secondary_key
         && !sec.is_empty()
@@ -1278,7 +1283,7 @@ async fn lookup_action_cache_entry(
     {
         state.record_cache_hit();
         state.usage.record_ac_hit(caller_namespace, is_public);
-        return Ok(Some((result, inline_blobs)));
+        return Ok(Some((result, inline_blobs, sec.to_string())));
     }
     if let Some(bc) = bitcode_key
         && !bc.is_empty()
@@ -1296,7 +1301,7 @@ async fn lookup_action_cache_entry(
     {
         state.record_cache_hit();
         state.usage.record_ac_hit(caller_namespace, is_public);
-        return Ok(Some((result, inline_blobs)));
+        return Ok(Some((result, inline_blobs, bc.to_string())));
     }
     state.record_cache_miss();
     state.usage.record_ac_miss(caller_namespace);
@@ -2030,9 +2035,9 @@ impl CasService for CasServiceImpl {
         require_trial_within_limits(&self.state, &principal)?;
         let req = request.into_inner();
         let ns = principal_namespace(&principal);
-        let ttl_secs = self
+        let (ttl_secs, lease_created) = self
             .state
-            .renew_session_lease_in(ns, &req.session_id, Instant::now())
+            .renew_session_lease_in_with_status(ns, &req.session_id, Instant::now())
             .map_err(|err| match err {
                 SessionLeaseError::TenantSessionLimitExceeded => {
                     Status::resource_exhausted("tenant session lease limit exceeded")
@@ -2045,7 +2050,7 @@ impl CasService for CasServiceImpl {
             })?;
         Ok(Response::new(RenewSessionLeaseResponse {
             ttl_secs,
-            lease_created: false,
+            lease_created,
         }))
     }
 
@@ -3717,7 +3722,7 @@ impl ExecutionService for ExecutionServiceImpl {
         .map_err(|e| Status::internal(e.to_string()))?;
 
         match hit {
-            Some((result, inline_blobs)) => {
+            Some((result, inline_blobs, matched_key)) => {
                 self.state.pin_digests_for_session_in(
                     ns,
                     &req.session_id,
@@ -3728,7 +3733,7 @@ impl ExecutionService for ExecutionServiceImpl {
                     hit: true,
                     result: Some(result),
                     inline_blobs,
-                    matched_action_key: None,
+                    matched_action_key: Some(matched_key),
                 }))
             }
             None => Ok(Response::new(GetActionResultResponse {
@@ -3774,7 +3779,7 @@ impl ExecutionService for ExecutionServiceImpl {
             ac_lookup_ms = ac_started.elapsed().as_millis() as u64;
 
             match hit {
-                Ok(Some((result, inline_blobs))) => {
+                Ok(Some((result, inline_blobs, matched_key))) => {
                     if !req.session_id.is_empty() {
                         self.state.pin_digests_for_session_in(
                             ns,
@@ -3790,7 +3795,7 @@ impl ExecutionService for ExecutionServiceImpl {
                         missing_digests: Vec::new(),
                         ac_lookup_ms,
                         find_missing_ms: 0,
-                        matched_action_key: None,
+                        matched_action_key: Some(matched_key),
                     }));
                 }
                 Ok(None) => {}
@@ -3832,11 +3837,125 @@ impl ExecutionService for ExecutionServiceImpl {
 
     async fn verify_and_pin_outputs(
         &self,
-        _request: Request<VerifyAndPinOutputsRequest>,
+        request: Request<VerifyAndPinOutputsRequest>,
     ) -> Result<Response<VerifyAndPinOutputsResponse>, Status> {
-        Err(Status::unimplemented(
-            "VerifyAndPinOutputs not implemented",
-        ))
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[AuthRole::Legacy, AuthRole::Tenant, AuthRole::Prewarmer],
+            "ExecutionService/VerifyAndPinOutputs",
+        )?;
+        require_not_suspended(&principal)?;
+        require_min_client_version(&self.state, &principal, request.metadata())?;
+        require_trial_within_limits(&self.state, &principal)?;
+        let ns = principal_namespace(&principal).to_string();
+        let max_pin_bytes = principal_max_pin_bytes(&principal);
+        let req = request.into_inner();
+        if req.session_id.is_empty() {
+            return Err(Status::invalid_argument("session_id must not be empty"));
+        }
+        if req.digests.len() > MAX_VERIFY_AND_PIN_DIGESTS {
+            return Err(Status::invalid_argument(format!(
+                "digests count {} exceeds MAX_VERIFY_AND_PIN_DIGESTS ({MAX_VERIFY_AND_PIN_DIGESTS})",
+                req.digests.len()
+            )));
+        }
+        for d in &req.digests {
+            CasStore::validate_digest(d)
+                .map_err(|e| Status::invalid_argument(format!("invalid digest {d:?}: {e}")))?;
+        }
+
+        let state = Arc::clone(&self.state);
+        let resp = tokio::task::spawn_blocking(
+            move || -> Result<VerifyAndPinOutputsResponse, Status> {
+            let (ttl_secs, lease_created) = state
+                .renew_session_lease_in_with_status(&ns, &req.session_id, Instant::now())
+                .map_err(|err| match err {
+                    SessionLeaseError::TenantSessionLimitExceeded => {
+                        Status::resource_exhausted("tenant session lease limit exceeded")
+                    }
+                    SessionLeaseError::EmptySessionId
+                    | SessionLeaseError::TooLongSessionId
+                    | SessionLeaseError::InvalidControlChars => {
+                        Status::invalid_argument("invalid session_id")
+                    }
+                })?;
+            let max_cached_binary_bytes = state.config.max_cached_binary_bytes;
+            let epoch_before = state
+                .action_cache
+                .effective_epoch_for_namespace(&ns, state.is_multi_tenant())
+                .map_err(|e| Status::internal(e.to_string()))?;
+
+            if !req.known_cache_epoch.is_empty() && req.known_cache_epoch != epoch_before {
+                return Ok(VerifyAndPinOutputsResponse {
+                    cache_epoch: epoch_before,
+                    epoch_mismatch: true,
+                    ttl_secs,
+                    lease_created,
+                    max_cached_binary_bytes,
+                    missing_digests: Vec::new(),
+                    unpinned_digests: Vec::new(),
+                    pinned_count: 0,
+                });
+            }
+
+            if req.digests.is_empty() {
+                return Ok(VerifyAndPinOutputsResponse {
+                    cache_epoch: epoch_before,
+                    epoch_mismatch: false,
+                    ttl_secs,
+                    lease_created,
+                    max_cached_binary_bytes,
+                    missing_digests: Vec::new(),
+                    unpinned_digests: Vec::new(),
+                    pinned_count: 0,
+                });
+            }
+
+            let outcome = state.verify_and_pin_outputs_in(
+                &ns,
+                &req.session_id,
+                max_pin_bytes,
+                &req.digests,
+            );
+            let epoch_after = state
+                .action_cache
+                .effective_epoch_for_namespace(&ns, state.is_multi_tenant())
+                .map_err(|e| Status::internal(e.to_string()))?;
+            if epoch_after != epoch_before {
+                state.unpin_session_digests_in(
+                    &ns,
+                    &req.session_id,
+                    &outcome.newly_pinned_local,
+                    &outcome.newly_pinned_s3,
+                );
+                return Ok(VerifyAndPinOutputsResponse {
+                    cache_epoch: epoch_after,
+                    epoch_mismatch: true,
+                    ttl_secs,
+                    lease_created,
+                    max_cached_binary_bytes,
+                    missing_digests: Vec::new(),
+                    unpinned_digests: Vec::new(),
+                    pinned_count: 0,
+                });
+            }
+
+            Ok(VerifyAndPinOutputsResponse {
+                cache_epoch: epoch_after,
+                epoch_mismatch: false,
+                ttl_secs,
+                lease_created,
+                max_cached_binary_bytes,
+                missing_digests: outcome.missing_digests,
+                unpinned_digests: outcome.unpinned_digests,
+                pinned_count: outcome.pinned_count,
+            })
+        })
+        .await
+        .map_err(|e| Status::internal(format!("verify_and_pin_outputs task failed: {e}")))??;
+
+        Ok(Response::new(resp))
     }
 
     async fn get_c_object_result(
@@ -5535,6 +5654,7 @@ async fn handle_w0_terminal_event(
                     true,
                     0.0,
                     Vec::new(),
+                    None,
                 )
                 .await;
                 return ShardedAttemptOutcome::Done;
@@ -5641,19 +5761,25 @@ async fn handle_w0_terminal_event(
                 .worker_speed_score(w0_worker_id)
                 .unwrap_or(w0_speed_score);
 
-            if !no_cache {
+            let matched_action_key = if !no_cache {
                 let cache_write_key = if inject_lto_off {
                     secondary_key.unwrap_or(action_key)
                 } else {
                     action_key
                 };
-                if let Err(e) = state
+                match state
                     .action_cache
                     .put_in(caller_namespace, cache_write_key, &result)
                 {
-                    tracing::warn!(cache_key = %cache_write_key, error = %e, "failed to store sharded action cache entry");
+                    Ok(()) => Some(cache_write_key.to_string()),
+                    Err(e) => {
+                        tracing::warn!(cache_key = %cache_write_key, error = %e, "failed to store sharded action cache entry");
+                        None
+                    }
                 }
-            }
+            } else {
+                None
+            };
             maybe_record_prewarm_miss(state, is_tenant, req, total_cpu_ms);
 
             let cas = Arc::clone(&state.cas);
@@ -5692,6 +5818,7 @@ async fn handle_w0_terminal_event(
                 true,
                 0.0,
                 direct_blob_hints,
+                matched_action_key,
             )
             .await;
             ShardedAttemptOutcome::Done
@@ -6231,6 +6358,7 @@ async fn run_bitcode_sharded_attempt(
                                 true,
                                 0.0,
                                 Vec::new(),
+                                None,
                             )
                             .await;
                             return ShardedAttemptOutcome::Done;
@@ -6370,21 +6498,30 @@ async fn run_bitcode_sharded_attempt(
                         result.orig_compile_ms = total_cpu_ms;
                         result.orig_worker_speed_score = exec_speed;
 
-                        if should_write_ac && let Some(bk) = bitcode_key {
-                            if is_linked_bin {
+                        let matched_action_key = if should_write_ac
+                            && let Some(bk) = bitcode_key
+                        {
+                            let wrote = if is_linked_bin {
                                 store_linked_binary_action_cache_entry(
                                     state,
                                     caller_namespace,
                                     bk,
                                     req,
                                     &result,
-                                );
-                            } else if let Err(e) =
-                                state.action_cache.put_in(caller_namespace, bk, &result)
-                            {
-                                tracing::warn!(cache_key = %bk, error = %e, "failed to store bitcode sharded action cache entry");
-                            }
-                        }
+                                )
+                            } else {
+                                match state.action_cache.put_in(caller_namespace, bk, &result) {
+                                    Ok(()) => true,
+                                    Err(e) => {
+                                        tracing::warn!(cache_key = %bk, error = %e, "failed to store bitcode sharded action cache entry");
+                                        false
+                                    }
+                                }
+                            };
+                            wrote.then(|| bk.to_string())
+                        } else {
+                            None
+                        };
                         maybe_record_prewarm_miss(state, is_tenant, req, total_cpu_ms);
 
                         let committed_set: HashSet<&str> = committed_outputs
@@ -6451,6 +6588,7 @@ async fn run_bitcode_sharded_attempt(
                             true,
                             0.0,
                             direct_blob_hints,
+                            matched_action_key,
                         )
                         .await;
                         return ShardedAttemptOutcome::Done;
@@ -6951,6 +7089,7 @@ async fn run_sharded_attempt(
                                     true,
                                     0.0,
                                     Vec::new(),
+                                    None,
                                 )
                                 .await;
                                 return ShardedAttemptOutcome::Done;
@@ -7083,7 +7222,7 @@ async fn run_execute_task(
         )
         .await
         {
-            Ok(Some((cached, inline_blobs))) => {
+            Ok(Some((cached, inline_blobs, matched_key))) => {
                 state.pin_digests_for_session_in(
                     &caller_namespace,
                     &req.session_id,
@@ -7098,6 +7237,7 @@ async fn run_execute_task(
                     false,
                     0.0,
                     Vec::new(),
+                    Some(matched_key),
                 )
                 .await;
                 return;
@@ -8011,8 +8151,8 @@ async fn run_execute_task(
                                 ));
                                 result.orig_compile_ms = cpu_ms;
                                 result.orig_worker_speed_score = exec_speed;
-                                if should_write_ac {
-                                    if req.link_mode == LinkMode::WorkerNativeLibc as i32
+                                let matched_action_key = if should_write_ac {
+                                    let wrote = if req.link_mode == LinkMode::WorkerNativeLibc as i32
                                         && request_is_proc_macro(&req)
                                     {
                                         if result.linked_glibc.is_none() {
@@ -8020,8 +8160,9 @@ async fn run_execute_task(
                                                 %action_key,
                                                 "skipping action cache write for WorkerNativeLibc proc-macro without linked_glibc"
                                             );
-                                        } else if let Err(e) =
-                                            state.action_cache.put_in_preserving_lower_glibc(
+                                            false
+                                        } else {
+                                            match state.action_cache.put_in_preserving_lower_glibc(
                                                 &caller_namespace,
                                                 &action_key,
                                                 &result,
@@ -8032,9 +8173,13 @@ async fn run_execute_task(
                                                         existing,
                                                     )
                                                 },
-                                            )
-                                        {
-                                            tracing::warn!(%action_key, error = %e, "failed to store cross-glibc proc-macro action cache entry");
+                                            ) {
+                                                Ok(wrote) => wrote,
+                                                Err(e) => {
+                                                    tracing::warn!(%action_key, error = %e, "failed to store cross-glibc proc-macro action cache entry");
+                                                    false
+                                                }
+                                            }
                                         }
                                     } else if is_linked_bin {
                                         store_linked_binary_action_cache_entry(
@@ -8043,15 +8188,24 @@ async fn run_execute_task(
                                             &action_key,
                                             &req,
                                             &result,
-                                        );
-                                    } else if let Err(e) = state.action_cache.put_in(
-                                        &caller_namespace,
-                                        &action_key,
-                                        &result,
-                                    ) {
-                                        tracing::warn!(%action_key, error = %e, "failed to store action cache entry");
-                                    }
-                                }
+                                        )
+                                    } else {
+                                        match state.action_cache.put_in(
+                                            &caller_namespace,
+                                            &action_key,
+                                            &result,
+                                        ) {
+                                            Ok(()) => true,
+                                            Err(e) => {
+                                                tracing::warn!(%action_key, error = %e, "failed to store action cache entry");
+                                                false
+                                            }
+                                        }
+                                    };
+                                    wrote.then(|| action_key.clone())
+                                } else {
+                                    None
+                                };
                                 let committed_set: HashSet<&str> = committed_outputs
                                     .iter()
                                     .map(|(d, _)| d.as_str())
@@ -8118,6 +8272,7 @@ async fn run_execute_task(
                                     false,
                                     exec_speed,
                                     direct_blob_hints,
+                                    matched_action_key,
                                 )
                                 .await;
                                 return;
@@ -8181,6 +8336,7 @@ async fn run_execute_task(
                             false,
                             exec_speed,
                             Vec::new(),
+                            None,
                         )
                         .await;
                         return;
@@ -25490,5 +25646,802 @@ mod tests {
                 .touch_if_present(&CasBlobKey::new(&large_digest, false)),
             "stripped 200 KiB ExecuteShards inline input must be persisted in Coordinator CAS"
         );
+    }
+
+    #[tokio::test]
+    async fn renew_session_lease_rpc_returns_lease_created_on_new_and_dropped_leases() {
+        let coord = spawn_test_coordinator().await;
+        let mut cas = cas_client(coord.channel.clone());
+
+        // 1. Initial call creates a brand-new lease.
+        let r1 = cas
+            .renew_session_lease(RenewSessionLeaseRequest {
+                session_id: "sess-created-test".to_string(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(r1.ttl_secs, coord.state.config.session_lease_ttl_secs);
+        assert!(r1.lease_created);
+
+        // 2. Subsequent live renewal extends the existing lease -> lease_created = false.
+        let r2 = cas
+            .renew_session_lease(RenewSessionLeaseRequest {
+                session_id: "sess-created-test".to_string(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(r2.ttl_secs, coord.state.config.session_lease_ttl_secs);
+        assert!(!r2.lease_created);
+
+        // 3. Dropping leases via release_all_session_leases_in (e.g. suspend/unsuspend)
+        //    causes the next RenewSessionLease to create a fresh lease again.
+        assert_eq!(
+            coord.state.release_all_session_leases_in(LEGACY_NAMESPACE),
+            1
+        );
+        let r3 = cas
+            .renew_session_lease(RenewSessionLeaseRequest {
+                session_id: "sess-created-test".to_string(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(r3.ttl_secs, coord.state.config.session_lease_ttl_secs);
+        assert!(r3.lease_created);
+    }
+
+    #[tokio::test]
+    async fn matched_action_key_populated_on_hits_and_writes_and_omitted_when_skipped() {
+        use crate::action_key::{compute_bitcode_sharded_action_key, compute_sharded_action_key};
+
+        async fn recv_terminal_execute_event(
+            stream: &mut tonic::Streaming<ExecuteEvent>,
+        ) -> ExecuteEvent {
+            loop {
+                let ev = tokio::time::timeout(Duration::from_secs(5), stream.message())
+                    .await
+                    .expect("timed out waiting for ExecuteEvent")
+                    .expect("Execute stream gRPC error")
+                    .expect("Execute stream ended without terminal event");
+                match ev.event {
+                    Some(
+                        execute_event::Event::AcceptedJobId(_)
+                        | execute_event::Event::InstallingToolchain(_),
+                    ) => continue,
+                    Some(_) => return ev,
+                    None => panic!("ExecuteEvent with None"),
+                }
+            }
+        }
+
+        // --- Part 1: GetActionResult / PrepareAction / Execute AC hit keys & misses ---
+        let coord = spawn_test_coordinator().await;
+        let mut exec = exec_client(coord.channel.clone());
+
+        let rlib_bytes = b"matched-action-key-rlib".to_vec();
+        let rlib_digest = coord
+            .state
+            .cas
+            .put_bytes(None, false, &rlib_bytes, CAS_PIN_GRACE)
+            .unwrap();
+        let sample_res = ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: vec![OutputFile {
+                rel_path: "libfoo.rlib".to_string(),
+                digest: rlib_digest.clone(),
+                size_bytes: rlib_bytes.len() as u64,
+                is_executable: false,
+            }],
+            linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
+        };
+
+        let mut req = sample_execute_request(vec![], None);
+        req.rustc_release = "1.99.0-nightly".to_string();
+        req.llvm_version = "21.1".to_string();
+        req.allow_cgu_sharding = true;
+        req.normalized_args = vec![
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "-C".to_string(),
+            "opt-level=2".to_string(),
+            "/__shardc__/src/lib.rs".to_string(),
+        ];
+        let primary_key = compute_action_key(&req);
+        let secondary_key = compute_sharded_action_key(&req).expect("secondary_key");
+        let bitcode_key = compute_bitcode_sharded_action_key(&req).expect("bitcode_key");
+        assert_ne!(primary_key, secondary_key);
+        assert_ne!(primary_key, bitcode_key);
+        assert_ne!(secondary_key, bitcode_key);
+
+        // Miss -> matched_action_key = None.
+        let gar_miss = exec
+            .get_action_result(GetActionResultRequest {
+                action_key: primary_key.clone(),
+                secondary_action_key: Some(secondary_key.clone()),
+                bitcode_action_key: Some(bitcode_key.clone()),
+                omit_output_blobs: true,
+                session_id: String::new(),
+                max_worker_glibc: None,
+                is_linked_binary: false,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!gar_miss.hit);
+        assert_eq!(gar_miss.matched_action_key, None);
+
+        let prep_miss = exec
+            .prepare_action(PrepareActionRequest {
+                action_key: primary_key.clone(),
+                secondary_action_key: Some(secondary_key.clone()),
+                bitcode_action_key: Some(bitcode_key.clone()),
+                digests: Vec::new(),
+                crates_io_hints: Vec::new(),
+                omit_output_blobs: true,
+                skip_action_cache: false,
+                session_id: String::new(),
+                max_worker_glibc: None,
+                is_linked_binary: false,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!prep_miss.hit);
+        assert_eq!(prep_miss.matched_action_key, None);
+
+        // Bitcode key hit -> matched_action_key = Some(bitcode_key).
+        coord
+            .state
+            .action_cache
+            .put(&bitcode_key, &sample_res)
+            .unwrap();
+        let gar_bc = exec
+            .get_action_result(GetActionResultRequest {
+                action_key: primary_key.clone(),
+                secondary_action_key: Some(secondary_key.clone()),
+                bitcode_action_key: Some(bitcode_key.clone()),
+                omit_output_blobs: true,
+                session_id: String::new(),
+                max_worker_glibc: None,
+                is_linked_binary: false,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(gar_bc.hit);
+        assert_eq!(gar_bc.matched_action_key.as_deref(), Some(bitcode_key.as_str()));
+
+        let prep_bc = exec
+            .prepare_action(PrepareActionRequest {
+                action_key: primary_key.clone(),
+                secondary_action_key: Some(secondary_key.clone()),
+                bitcode_action_key: Some(bitcode_key.clone()),
+                digests: Vec::new(),
+                crates_io_hints: Vec::new(),
+                omit_output_blobs: true,
+                skip_action_cache: false,
+                session_id: String::new(),
+                max_worker_glibc: None,
+                is_linked_binary: false,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(prep_bc.hit);
+        assert_eq!(prep_bc.matched_action_key.as_deref(), Some(bitcode_key.as_str()));
+
+        let mut exec_bc_stream = exec.execute(req.clone()).await.unwrap().into_inner();
+        let exec_bc_ev = recv_terminal_execute_event(&mut exec_bc_stream).await;
+        assert_eq!(
+            exec_bc_ev.matched_action_key.as_deref(),
+            Some(bitcode_key.as_str())
+        );
+
+        // Secondary key hit beats tertiary bitcode key -> matched_action_key = Some(secondary_key).
+        coord
+            .state
+            .action_cache
+            .put(&secondary_key, &sample_res)
+            .unwrap();
+        let gar_sec = exec
+            .get_action_result(GetActionResultRequest {
+                action_key: primary_key.clone(),
+                secondary_action_key: Some(secondary_key.clone()),
+                bitcode_action_key: Some(bitcode_key.clone()),
+                omit_output_blobs: true,
+                session_id: String::new(),
+                max_worker_glibc: None,
+                is_linked_binary: false,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(gar_sec.hit);
+        assert_eq!(
+            gar_sec.matched_action_key.as_deref(),
+            Some(secondary_key.as_str())
+        );
+
+        let mut exec_sec_stream = exec.execute(req.clone()).await.unwrap().into_inner();
+        let exec_sec_ev = recv_terminal_execute_event(&mut exec_sec_stream).await;
+        assert_eq!(
+            exec_sec_ev.matched_action_key.as_deref(),
+            Some(secondary_key.as_str())
+        );
+
+        // Primary key hit beats secondary -> matched_action_key = Some(primary_key).
+        coord
+            .state
+            .action_cache
+            .put(&primary_key, &sample_res)
+            .unwrap();
+        let prep_pri = exec
+            .prepare_action(PrepareActionRequest {
+                action_key: primary_key.clone(),
+                secondary_action_key: Some(secondary_key.clone()),
+                bitcode_action_key: Some(bitcode_key.clone()),
+                digests: Vec::new(),
+                crates_io_hints: Vec::new(),
+                omit_output_blobs: true,
+                skip_action_cache: false,
+                session_id: String::new(),
+                max_worker_glibc: None,
+                is_linked_binary: false,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(prep_pri.hit);
+        assert_eq!(
+            prep_pri.matched_action_key.as_deref(),
+            Some(primary_key.as_str())
+        );
+
+        // --- Part 2: Execute completion writes and omissions ---
+        let mut tc_sysroot = sample_toolchain();
+        tc_sysroot.supports_sysroot_lld_linking = true;
+        let mut w_client = worker_client(coord.channel.clone());
+        let (w_tx, w_rx_stream_init) = mpsc::channel(32);
+        w_tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                worker_id: "w-mak-m8b".to_string(),
+                cpu_cores: 1,
+                max_concurrent_jobs: 1,
+                toolchains: vec![tc_sysroot.clone()],
+                glibc_version: Some(GlibcVersion {
+                    major: 2,
+                    minor: 35,
+                }),
+                auto_install_toolchains: false,
+                speed_score: 10.0,
+                rtt_ms: 0.0,
+                supports_tree_bundles: true,
+                supports_native_linking: true,
+                cas_advertise_url: String::new(),
+                supports_conditional_overlapped_upload: true,
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+        let mut w_rx = w_client
+            .worker_session(ReceiverStream::new(w_rx_stream_init))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(matches!(
+            w_rx.message().await.unwrap().unwrap().msg,
+            Some(coordinator_to_worker::Msg::Registered(_))
+        ));
+
+        // 2a. Normal Execute write -> matched_action_key = Some(write_key).
+        let mut write_req = sample_execute_request(vec![], None);
+        write_req.normalized_args = vec![
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "--crate-name".to_string(),
+            "mak_write".to_string(),
+            "/__shardc__/src/lib.rs".to_string(),
+        ];
+        let write_key = compute_action_key(&write_req);
+        let mut s_write = exec.execute(write_req).await.unwrap().into_inner();
+        let aj_write = match tokio::time::timeout(Duration::from_secs(3), w_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected AssignJob, got {other:?}"),
+        };
+        w_tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                job_id: aj_write.job_id,
+                result: Some(sample_res.clone()),
+                duration_ms: 5,
+                inline_outputs: Vec::new(),
+            })),
+        })
+        .await
+        .unwrap();
+        let ev_write = recv_terminal_execute_event(&mut s_write).await;
+        assert_eq!(ev_write.matched_action_key.as_deref(), Some(write_key.as_str()));
+
+        // 2b. no_cache = true -> matched_action_key = None.
+        let mut nc_req = sample_execute_request(vec![], None);
+        nc_req.no_cache = true;
+        nc_req.normalized_args = vec![
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "--crate-name".to_string(),
+            "mak_nocache".to_string(),
+            "/__shardc__/src/lib.rs".to_string(),
+        ];
+        let mut s_nc = exec.execute(nc_req).await.unwrap().into_inner();
+        let aj_nc = match tokio::time::timeout(Duration::from_secs(3), w_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected AssignJob, got {other:?}"),
+        };
+        w_tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                job_id: aj_nc.job_id,
+                result: Some(sample_res.clone()),
+                duration_ms: 5,
+                inline_outputs: Vec::new(),
+            })),
+        })
+        .await
+        .unwrap();
+        let ev_nc = recv_terminal_execute_event(&mut s_nc).await;
+        assert_eq!(ev_nc.matched_action_key, None);
+
+        // 2c. Non-zero exit_code -> matched_action_key = None.
+        let mut fail_req = sample_execute_request(vec![], None);
+        fail_req.normalized_args = vec![
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "--crate-name".to_string(),
+            "mak_fail".to_string(),
+            "/__shardc__/src/lib.rs".to_string(),
+        ];
+        let mut s_fail = exec.execute(fail_req).await.unwrap().into_inner();
+        let aj_fail = match tokio::time::timeout(Duration::from_secs(3), w_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected AssignJob, got {other:?}"),
+        };
+        w_tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                job_id: aj_fail.job_id,
+                result: Some(ActionResult {
+                    exit_code: 1,
+                    stderr: b"error".to_vec(),
+                    ..Default::default()
+                }),
+                duration_ms: 5,
+                inline_outputs: Vec::new(),
+            })),
+        })
+        .await
+        .unwrap();
+        let ev_fail = recv_terminal_execute_event(&mut s_fail).await;
+        assert_eq!(ev_fail.matched_action_key, None);
+
+        // 2d. put_in_preserving_lower_glibc returning Ok(false) -> matched_action_key = None.
+        let pm_out_bytes = b"proc-macro-so".to_vec();
+        let pm_out_digest = coord
+            .state
+            .cas
+            .put_bytes(None, false, &pm_out_bytes, CAS_PIN_GRACE)
+            .unwrap();
+        let pm_req = {
+            let mut r = sample_execute_request(
+                vec![],
+                Some(GlibcVersion {
+                    major: 2,
+                    minor: 35,
+                }),
+            );
+            r.link_mode = LinkMode::WorkerNativeLibc as i32;
+            r.max_worker_glibc = Some(GlibcVersion {
+                major: 2,
+                minor: 35,
+            });
+            r.normalized_args = vec![
+                "--crate-type".to_string(),
+                "proc-macro".to_string(),
+                "--crate-name".to_string(),
+                "mak_pm".to_string(),
+                "/__shardc__/src/lib.rs".to_string(),
+            ];
+            r
+        };
+        let pm_key = compute_action_key(&pm_req);
+        let mut s_pm = exec.execute(pm_req).await.unwrap().into_inner();
+        let aj_pm = match tokio::time::timeout(Duration::from_secs(3), w_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected AssignJob, got {other:?}"),
+        };
+        // Seed a lower-glibc entry (2.31) before worker (2.35) completes, so
+        // put_in_preserving_lower_glibc preserves 2.31 and returns Ok(false).
+        coord
+            .state
+            .action_cache
+            .put_in(
+                LEGACY_NAMESPACE,
+                &pm_key,
+                &ActionResult {
+                    exit_code: 0,
+                    outputs: vec![OutputFile {
+                        rel_path: "libmak_pm.so".to_string(),
+                        digest: pm_out_digest.clone(),
+                        size_bytes: pm_out_bytes.len() as u64,
+                        is_executable: true,
+                    }],
+                    linked_glibc: Some(GlibcVersion {
+                        major: 2,
+                        minor: 31,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        w_tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                job_id: aj_pm.job_id,
+                result: Some(ActionResult {
+                    exit_code: 0,
+                    outputs: vec![OutputFile {
+                        rel_path: "libmak_pm.so".to_string(),
+                        digest: pm_out_digest,
+                        size_bytes: pm_out_bytes.len() as u64,
+                        is_executable: true,
+                    }],
+                    linked_glibc: Some(GlibcVersion {
+                        major: 2,
+                        minor: 35,
+                    }),
+                    ..Default::default()
+                }),
+                duration_ms: 5,
+                inline_outputs: Vec::new(),
+            })),
+        })
+        .await
+        .unwrap();
+        let ev_pm = recv_terminal_execute_event(&mut s_pm).await;
+        assert_eq!(ev_pm.matched_action_key, None);
+
+        // 2e. Pre-M8b UploadBlobLive (supports_conditional_overlapped_upload = false)
+        //     on linked binary -> should_write_ac = false -> matched_action_key = None.
+        let coord_old = spawn_test_coordinator().await;
+        let mut exec_old = exec_client(coord_old.channel.clone());
+        let mut w_old_client = worker_client(coord_old.channel.clone());
+        let (w_old_tx, w_old_rx_init) = mpsc::channel(32);
+        w_old_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                    worker_id: "w-mak-prem8b".to_string(),
+                    cpu_cores: 1,
+                    max_concurrent_jobs: 1,
+                    toolchains: vec![tc_sysroot],
+                    glibc_version: Some(GlibcVersion {
+                        major: 2,
+                        minor: 35,
+                    }),
+                    auto_install_toolchains: false,
+                    speed_score: 10.0,
+                    rtt_ms: 0.0,
+                    supports_tree_bundles: true,
+                    supports_native_linking: false,
+                    cas_advertise_url: String::new(),
+                    supports_conditional_overlapped_upload: false,
+                    ..Default::default()
+                })),
+            })
+            .await
+            .unwrap();
+        let mut w_old_rx = w_old_client
+            .worker_session(ReceiverStream::new(w_old_rx_init))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(matches!(
+            w_old_rx.message().await.unwrap().unwrap().msg,
+            Some(coordinator_to_worker::Msg::Registered(_))
+        ));
+        let sysroot_old_digest = coord_old
+            .state
+            .cas
+            .put_bytes(None, false, b"MRTB0001-sysroot", CAS_PIN_GRACE)
+            .unwrap();
+        let bin_bytes = vec![0x77u8; 64];
+        let bin_digest = blake3::hash(&bin_bytes).to_hex().to_string();
+        let bin_chunk = encode_blob_chunks(&bin_digest, &bin_bytes)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let _live_guard = coord_old.state.live_uploads.register(
+            bin_digest.clone(),
+            64,
+            coord_old._dir.path().join("mak-live.tmp"),
+            bin_chunk,
+        );
+        let make_bin_req = |sysroot_digest: String| {
+            let mut r = sample_execute_request(
+                vec![InputFile {
+                    canonical_path: "sysroot".to_string(),
+                    kind: InputKind::TreeBundle as i32,
+                    is_executable: false,
+                    digest: sysroot_digest,
+                    symlink_target: String::new(),
+                }],
+                Some(GlibcVersion {
+                    major: 2,
+                    minor: 31,
+                }),
+            );
+            r.link_mode = LinkMode::ClientVirtualSysroot as i32;
+            r.normalized_args = vec![
+                "--crate-type".to_string(),
+                "bin".to_string(),
+                "--crate-name".to_string(),
+                "mak_bin".to_string(),
+                "/__shardc__/src/main.rs".to_string(),
+            ];
+            r
+        };
+        let mut s_old_bin = exec_old
+            .execute(make_bin_req(sysroot_old_digest))
+            .await
+            .unwrap()
+            .into_inner();
+        let aj_old_bin = match tokio::time::timeout(Duration::from_secs(3), w_old_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected AssignJob, got {other:?}"),
+        };
+        w_old_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: aj_old_bin.job_id,
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        outputs: vec![OutputFile {
+                            rel_path: "app".to_string(),
+                            digest: bin_digest.clone(),
+                            size_bytes: 64,
+                            is_executable: true,
+                        }],
+                        ..Default::default()
+                    }),
+                    duration_ms: 5,
+                    inline_outputs: Vec::new(),
+                })),
+            })
+            .await
+            .unwrap();
+        let ev_old_bin = recv_terminal_execute_event(&mut s_old_bin).await;
+        assert_eq!(ev_old_bin.matched_action_key, None);
+        drop(_live_guard);
+
+        // 2f. max_cached_binary_bytes = 0 with M8b worker -> should_write_ac = false -> matched_action_key = None.
+        let coord0 = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.max_cached_binary_bytes = 0;
+        })
+        .await;
+        let mut exec0 = exec_client(coord0.channel.clone());
+        let mut tc0 = sample_toolchain();
+        tc0.supports_sysroot_lld_linking = true;
+        let mut w0_client = worker_client(coord0.channel.clone());
+        let (w0_tx, w0_rx_init) = mpsc::channel(32);
+        w0_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                    worker_id: "w-mak-cap0".to_string(),
+                    cpu_cores: 1,
+                    max_concurrent_jobs: 1,
+                    toolchains: vec![tc0],
+                    glibc_version: Some(GlibcVersion {
+                        major: 2,
+                        minor: 35,
+                    }),
+                    auto_install_toolchains: false,
+                    speed_score: 10.0,
+                    rtt_ms: 0.0,
+                    supports_tree_bundles: true,
+                    supports_native_linking: false,
+                    cas_advertise_url: String::new(),
+                    supports_conditional_overlapped_upload: true,
+                    ..Default::default()
+                })),
+            })
+            .await
+            .unwrap();
+        let mut w0_rx = w0_client
+            .worker_session(ReceiverStream::new(w0_rx_init))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(matches!(
+            w0_rx.message().await.unwrap().unwrap().msg,
+            Some(coordinator_to_worker::Msg::Registered(_))
+        ));
+        let sysroot0_digest = coord0
+            .state
+            .cas
+            .put_bytes(None, false, b"MRTB0001-sysroot", CAS_PIN_GRACE)
+            .unwrap();
+        let bin0_bytes = vec![0x88u8; 48];
+        let bin0_digest = blake3::hash(&bin0_bytes).to_hex().to_string();
+        let bin0_chunk = encode_blob_chunks(&bin0_digest, &bin0_bytes)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let _live0_guard = coord0.state.live_uploads.register(
+            bin0_digest.clone(),
+            48,
+            coord0._dir.path().join("mak0-live.tmp"),
+            bin0_chunk,
+        );
+        let mut s_bin0 = exec0
+            .execute(make_bin_req(sysroot0_digest))
+            .await
+            .unwrap()
+            .into_inner();
+        let aj_bin0 = match tokio::time::timeout(Duration::from_secs(3), w0_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected AssignJob, got {other:?}"),
+        };
+        w0_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: aj_bin0.job_id,
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        outputs: vec![OutputFile {
+                            rel_path: "app".to_string(),
+                            digest: bin0_digest,
+                            size_bytes: 48,
+                            is_executable: true,
+                        }],
+                        ..Default::default()
+                    }),
+                    duration_ms: 5,
+                    inline_outputs: Vec::new(),
+                })),
+            })
+            .await
+            .unwrap();
+        let ev_bin0 = recv_terminal_execute_event(&mut s_bin0).await;
+        assert_eq!(ev_bin0.matched_action_key, None);
+        drop(_live0_guard);
+    }
+
+    #[tokio::test]
+    async fn verify_and_pin_outputs_validation_guards_and_empty_bootstrap() {
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.max_cached_binary_bytes = 123_456;
+        })
+        .await;
+        let mut exec = exec_client(coord.channel.clone());
+
+        // 1. Empty session_id -> InvalidArgument.
+        let empty_sess_err = exec
+            .verify_and_pin_outputs(VerifyAndPinOutputsRequest {
+                session_id: String::new(),
+                known_cache_epoch: String::new(),
+                digests: Vec::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(empty_sess_err.code(), Code::InvalidArgument);
+
+        // 2. Too-long session_id / control chars -> InvalidArgument.
+        for bad_sess in ["x".repeat(129), "bad\nsession".to_string()] {
+            let err = exec
+                .verify_and_pin_outputs(VerifyAndPinOutputsRequest {
+                    session_id: bad_sess,
+                    known_cache_epoch: String::new(),
+                    digests: Vec::new(),
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), Code::InvalidArgument);
+        }
+
+        // 3. > 4096 digests -> InvalidArgument.
+        let too_many_err = exec
+            .verify_and_pin_outputs(VerifyAndPinOutputsRequest {
+                session_id: "sess-1".to_string(),
+                known_cache_epoch: String::new(),
+                digests: vec![EMPTY_BLAKE3_HEX.to_string(); MAX_VERIFY_AND_PIN_DIGESTS + 1],
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(too_many_err.code(), Code::InvalidArgument);
+
+        // 4. Malformed hex digest -> InvalidArgument.
+        for bad_digest in ["not-hex", "00", &"Z".repeat(64)] {
+            let bad_hex_err = exec
+                .verify_and_pin_outputs(VerifyAndPinOutputsRequest {
+                    session_id: "sess-1".to_string(),
+                    known_cache_epoch: String::new(),
+                    digests: vec![bad_digest.to_string()],
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(bad_hex_err.code(), Code::InvalidArgument);
+        }
+
+        // 5. Empty digests bootstrap creates session lease and returns cache_epoch + config cap.
+        let boot = exec
+            .verify_and_pin_outputs(VerifyAndPinOutputsRequest {
+                session_id: "sess-boot".to_string(),
+                known_cache_epoch: String::new(),
+                digests: Vec::new(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!boot.cache_epoch.is_empty());
+        assert!(!boot.epoch_mismatch);
+        assert_eq!(boot.ttl_secs, coord.state.config.session_lease_ttl_secs);
+        assert!(boot.lease_created);
+        assert_eq!(boot.max_cached_binary_bytes, 123_456);
+        assert!(boot.missing_digests.is_empty());
+        assert!(boot.unpinned_digests.is_empty());
+        assert_eq!(boot.pinned_count, 0);
+
+        // 6. Second empty call on live lease reports lease_created = false and matching epoch.
+        let renew = exec
+            .verify_and_pin_outputs(VerifyAndPinOutputsRequest {
+                session_id: "sess-boot".to_string(),
+                known_cache_epoch: boot.cache_epoch.clone(),
+                digests: Vec::new(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(renew.cache_epoch, boot.cache_epoch);
+        assert!(!renew.epoch_mismatch);
+        assert!(!renew.lease_created);
     }
 }
