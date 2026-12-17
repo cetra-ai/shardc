@@ -16,7 +16,7 @@
 
 <br />
 
-**Cut Rust CI &amp; clean rebuilds by up to 46x — and shrink `./target` by up to 88%.**<br />
+**Cut local &amp; CI Rust builds by up to 46x and shrink `./target` by up to 88%.**<br />
 Burst up to **512 cloud CPUs** with intra-crate LLVM CGU sharding, remote linking, and one shared cache across GitHub Actions, dev laptops, and parallel AI worktrees. Stock `rustc` + LLVM. Zero `Cargo.toml` changes.
 
 </div>
@@ -32,7 +32,7 @@ Burst up to **512 cloud CPUs** with intra-crate LLVM CGU sharding, remote linkin
 </p>
 
 <details>
-<summary><strong>Full benchmark table (4c CI, 8t local &amp; 484c shardc — verified 0-hit cold)</strong></summary>
+<summary><strong>Full benchmark table (4c CI, 8t local &amp; 484c shardc, verified 0-hit cold)</strong></summary>
 
 <br />
 
@@ -84,7 +84,7 @@ Drop 3 lines into your workflow to end GitHub Actions' **10 GB `actions/cache` e
 
 ## Pricing
 
-Flat team pricing with **unlimited seats, AI agent worktrees, and CI runners** — stop paying **$1,500+/mo** in metered GitHub Actions minutes and idle engineer wait time.
+Flat team pricing with **unlimited seats, AI agent worktrees, and CI runners**. Stop paying **$1,500+/mo** in metered GitHub Actions minutes and idle engineer wait time.
 
 > [!IMPORTANT]
 > **Founding Teams Offer (First 10 Teams):** Lock in **50% off Pro or Scale for 6 months**, a free 2-week CI migration pilot on your real repo, and a direct Slack channel with the founder. [Claim a Founding Team spot →](https://shardc.dev/#pricing)
@@ -102,14 +102,14 @@ No vendor lock-in: `shardc` is source-available (`FSL-1.1-ALv2`) and [self-hosta
 
 ## Why Teams Switch to `shardc`
 
-- **Up to 3.9x faster true cold builds, 36x–46x faster clean rebuilds**<br />
+- **Up to 3.9x faster true cold builds, up to 46x faster clean rebuilds**<br />
   `shardc` fans out independent crates across workers, splits giant single crates (`typst_library`, `hir_ty`) across servers via **LLVM CGU sharding**, and links remotely.
 
 - **One shared cache across CI, laptops, and 5+ parallel AI worktrees**<br />
-  Intermediate `.rlib` and `.rmeta` artifacts stay in the remote CAS while the client writes **108-byte stubs** locally — cutting `./target` by up to **88%** so you can run 5+ Claude Code / Codex / Cursor worktrees without burning **200+ GB** of SSD or melting your laptop fans.
+  Intermediate `.rlib` and `.rmeta` artifacts stay in the remote CAS while the client writes **108-byte stubs** locally, cutting `./target` by up to **88%** so you can run 5+ Claude Code / Codex / Cursor worktrees without burning **200+ GB** of SSD or melting your laptop fans.
 
 - **Zero risk, zero `Cargo.toml` changes**<br />
-  Workers run the exact official `rustc` + LLVM inside hardware-isolated **KVM microVMs** for Linux and macOS Silicon. `build.rs` stays local, and offline or unsupported flags automatically fall back to local `rustc` — never breaking a build.
+  Workers run the exact official `rustc` + LLVM inside hardware-isolated **KVM microVMs** for Linux and macOS Silicon. `build.rs` stays local, and offline or unsupported flags automatically fall back to local `rustc`, so a build never breaks.
 
 - **No vendor lock-in**<br />
   Start on `shardc Cloud` in 60 seconds; move to BYOC or self-host on your own Linux servers for **$0** anytime.
