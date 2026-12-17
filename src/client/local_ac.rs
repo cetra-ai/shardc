@@ -510,6 +510,15 @@ impl LocalActionCache {
             .filter(|out| crate::stub::is_stub_eligible_output(&out.rel_path) || out.is_executable)
             .map(|out| out.digest.as_str())
             .collect();
+        let allowed_digests: HashSet<&str> = result
+            .outputs
+            .iter()
+            .filter(|out| {
+                !crate::stub::is_stub_eligible_output(&out.rel_path) && !out.is_executable
+            })
+            .map(|out| out.digest.as_str())
+            .filter(|digest| !excluded_digests.contains(digest))
+            .collect();
 
         // Sort deterministically so cumulative-size cutoff is reproducible.
         let mut sorted_candidates: Vec<(&str, &[u8])> = cached_blobs
@@ -521,7 +530,7 @@ impl LocalActionCache {
         let mut filtered_blobs: BTreeMap<&str, &[u8]> = BTreeMap::new();
         let mut total_inline_bytes: usize = 0;
         for (digest, data) in sorted_candidates {
-            if excluded_digests.contains(digest) {
+            if !allowed_digests.contains(digest) {
                 continue;
             }
             if data.len() > MAX_LOCAL_AC_INLINE_BLOB_BYTES {
@@ -776,13 +785,12 @@ pub fn required_remote_digests_for_entry(
     let mut seen = HashSet::new();
     let mut out_digests = Vec::new();
     for out in &result.outputs {
-        if crate::stub::is_stub_eligible_output(&out.rel_path)
+        if (crate::stub::is_stub_eligible_output(&out.rel_path)
             || out.is_executable
-            || !cached_blobs.contains_key(&out.digest)
+            || !cached_blobs.contains_key(&out.digest))
+            && seen.insert(out.digest.as_str())
         {
-            if seen.insert(out.digest.as_str()) {
-                out_digests.push(out.digest.clone());
-            }
+            out_digests.push(out.digest.clone());
         }
     }
     out_digests

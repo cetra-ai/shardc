@@ -1849,7 +1849,11 @@ async fn m18b2_purge_tenant_cache_eviction_unpinned_suspension_and_binary_cap() 
         Err(Code::PermissionDenied),
         "expected PermissionDenied when tenant_a is suspended"
     );
-    if out8.status.success() && trace8.exists() {
+    if out8.status.success() {
+        assert!(
+            trace8.exists(),
+            "expected trace8 file to exist when build succeeded"
+        );
         let recs8 = parse_trace_jsonl(&trace8);
         assert!(
             recs8.iter().all(|r| !r.local_ac_hit && r.outcome != "remote_hit"),

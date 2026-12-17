@@ -4482,6 +4482,7 @@ impl Drop for VerifyRunnerActiveGuard {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             if let Some(st) = guard.get_mut(&self.coordinator_url) {
+                st.verified = false;
                 st.runner_active = false;
                 st.pending_queue.clear();
                 st.completed_verify_generation =
@@ -4731,12 +4732,20 @@ async fn run_single_verify_pass(
         }
 
         if resp.epoch_mismatch {
-            let _ = local_ac.purge_scope_and_set_meta(
+            if let Err(err) = local_ac.purge_scope_and_set_meta(
                 coordinator_url,
                 &tenant_scope,
                 &resp.cache_epoch,
                 resp.max_cached_binary_bytes,
-            );
+            ) {
+                tracing::warn!(
+                    coordinator_url = %coordinator_url,
+                    tenant_scope = %tenant_scope,
+                    cache_epoch = %resp.cache_epoch,
+                    error = %err,
+                    "failed to purge local action cache after epoch mismatch"
+                );
+            }
             state.clear_remote_digests(coordinator_url);
             state.invalidate_local_ac_verify(coordinator_url);
             break;
@@ -8479,7 +8488,7 @@ async fn execute_remote_pipeline_with_options(
                     );
                     state.mark_remote_digests_known(
                         coordinator_url,
-                        required_remote.into_iter(),
+                        required_remote,
                     );
                     local_claim.take();
                     return RemotePipelineOutcome::Completed {
