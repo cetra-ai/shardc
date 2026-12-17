@@ -4,89 +4,58 @@
   <img src="docs/assets/banner.png" alt="shardc: Distributed Rust compilation · Shared cloud cache · Official rustc + LLVM" width="100%" />
 </a>
 
-[![shardc Cloud](https://img.shields.io/badge/Cloud-shardc.dev-f97316?style=flat-square&labelColor=18181b)](https://shardc.dev)
-[![Platforms](https://img.shields.io/badge/Platforms-Linux_%26_macOS_Silicon-27272a?style=flat-square&labelColor=18181b)](#quickstart)
+[![shardc Cloud](https://img.shields.io/badge/Cloud-Start_7--Day_Free_Trial-f97316?style=flat-square&labelColor=18181b)](https://shardc.dev/#pricing)
+[![Platforms](https://img.shields.io/badge/Platforms-Linux_%26_macOS_Silicon-27272a?style=flat-square&labelColor=18181b)](#start-in-60-seconds)
 [![License](https://img.shields.io/badge/License-FSL--1.1--ALv2-27272a?style=flat-square&labelColor=18181b)](LICENSE.md)
 
-[**Self-Host ($0)**](#self-host-on-your-own-servers-0-forever) &nbsp;·&nbsp;
-[**shardc Cloud (7-day free trial)**](https://shardc.dev/#pricing) &nbsp;·&nbsp;
-[**How It Works**](https://shardc.dev/#how-it-works) &nbsp;·&nbsp;
+[**Start 7-Day Free Cloud Trial**](https://shardc.dev/#pricing) &nbsp;·&nbsp;
+[**Benchmarks**](#real-world-benchmarks-484-cores-verified-0-hit-cold) &nbsp;·&nbsp;
+[**GitHub Actions (3 lines)**](#github-actions-ci-3-lines) &nbsp;·&nbsp;
+[**Pricing**](#pricing) &nbsp;·&nbsp;
 [**AI Agents (MCP)**](#ai-coding-agents-mcp-server--skill) &nbsp;·&nbsp;
-[**Enterprise / BYOC**](https://shardc.dev/enterprise)
+[**Self-Host ($0)**](#self-host-on-your-own-servers-0-forever)
+
+<br />
+
+**Cut Rust CI &amp; clean rebuilds by up to 46x — and shrink `./target` by up to 88%.**<br />
+Burst up to **512 cloud CPUs** with intra-crate LLVM CGU sharding, remote linking, and one shared cache across GitHub Actions, dev laptops, and parallel AI worktrees. Stock `rustc` + LLVM. Zero `Cargo.toml` changes.
 
 </div>
 
 ---
 
-## Why `shardc`
+## Real-World Benchmarks (484 Cores, Verified 0-Hit Cold)
 
-- **Dramatically faster local & CI builds**<br />
-  Burst up to **512 CPUs** from your laptop or 4-core CI runners on every `cargo` command.
+<p align="center">
+  <a href="https://shardc.dev/#pricing">
+    <img src="docs/assets/benchmarks.png" alt="shardc Rust compilation benchmarks: 4-core CI vs 484-core shardc Cloud on datafusion, typst, rust-analyzer, and oxc" width="100%" />
+  </a>
+</p>
 
-- **Shared cloud cache, ~90 MB local `./target`**<br />
-  Never compile the same crate twice across your laptop, worktrees, and CI. Intermediate artifacts stay in the cloud so only your final binary hits disk. Run **5+ parallel agent worktrees** without burning **200+ GB** of SSD.
+Measured from an `ovh-us` client (`4c / 8t` local) against `shardc` on 484 cores. Every cold run is verified via trace assertions to have **0 remote cache hits**:
 
-- **Parallelizes even a single giant crate (LLVM CGU sharding)**<br />
-  `shardc` fans out independent crates across workers and splits your biggest crate's LLVM codegen units across multiple servers, then links remotely.
+| Project & command | 4c CI (stock) | 8t Local (stock) | `shardc` Cold (0 hits, 484c) | `shardc` Warm (`rm -rf target`) | Local `./target` (Stock → `shardc`) |
+|---|---:|---:|---:|---:|---:|
+| `typst` (`--profile dev-fast --bin typst`) | `7m 10s` | `5m 41s` | **`1m 50s`** (**3.9x** vs 4c / **3.1x** vs 8t) | **`12.0s`** (**36x**) | `8.0 GB` → **`1.1 GB`** *(763 MB bin)* |
+| `datafusion` (`--profile release-nonlto --bin datafusion-cli`) | `9m 50s` | `7m 38s` | **`3m 16s`** (**3.0x** vs 4c / **2.3x** vs 8t) | **`15.6s*`** (**38x**) | `2.1 GB` → **`636 MB`** *(267 MB bin)* |
+| `rust-analyzer` (`--release --bin rust-analyzer`) | `3m 12s` | `2m 29s` | **`1m 37s`** (**2.0x** vs 4c / **1.5x** vs 8t) | **`4.2s`** (**46x**, beats local `kache` `6.5s`) | `734 MB` → **`102 MB`** *(74 MB bin)* |
+| `oxc` (`--bin oxlint`, dev + `cdylib` remote link) | `1m 25s` | `1m 21s` | **`50.6s`** (**1.7x** vs 4c / **1.6x** vs 8t) | **`4.9s`** (**17x**) | `2.4 GB` → **`277 MB`** (**-88%**) |
 
-- **100% identical to local builds, isolated in KVM microVMs**<br />
-  Workers run the exact official `rustc` + LLVM inside hardware-isolated **KVM microVMs** for Linux and macOS Silicon, producing the exact same binary as compiling locally with **zero `Cargo.toml` changes**.
+<sub>*`datafusion` warm: `15.6s` with `SOURCE_DATE_EPOCH=0` (deterministic `libmimalloc-sys`); `38.5s` without.</sub>
 
-- **Silent fans, idle CPU, all-day battery**<br />
-  Remote servers take the heat so your laptop stays cool, quiet, and unplugged for hours, even with **5+ coding agents** running.
-
-See the **[interactive architecture diagram](https://shardc.dev/#how-it-works)** for how crate fan-out, LLVM CGU sharding, KVM microVMs, and thin `./target` work end to end.
-
----
-
-## How `shardc` compares
-
-| Capability | `shardc` | `kache` | `sccache` | `actions/cache` |
-|---|---|---|---|---|
-| Compiles misses on remote CPUs | ✅ **Remote (512+ CPUs)** | ❌ Local CPU | ❌ Local CPU | ❌ 4-core runner |
-| Splits giant crates across servers | ✅ **Multi-server CGU** | ❌ Single machine | ❌ Single machine | ❌ Single runner |
-| Thin local `./target` (~90 MB) | ✅ **108-byte stubs** | ⚠️ Local reflinks | ❌ Full `./target` | ❌ Full tar download |
-| Shared cache: Laptop ↔ Worktrees ↔ CI | ✅ **Built-in** | ⚠️ DIY S3 / GCS | ⚠️ DIY S3 / Redis | ❌ CI only (10 GB) |
-| Caches proc-macros & C/C++ deps | ✅ **Automatic** | ✅ Supported | ⚠️ Misses macros | ⚠️ Manual & fragile |
-| Hardware KVM microVM isolation | ✅ **Built-in** | ❌ Local host | ⚠️ DIY namespaces | ⚠️ CI VM only |
-| Self-hostable for $0 | ✅ **FSL-1.1-ALv2** | ✅ Yes | ✅ Apache-2.0 | ❌ GitHub only |
-
-Detailed breakdowns: [shardc vs sccache](https://shardc.dev/vs/sccache) · [shardc vs kache](https://shardc.dev/vs/kache) · [shardc vs NativeLink](https://shardc.dev/vs/nativelink) · [shardc for GitHub Actions](https://shardc.dev/for/github-actions)
+**Highlights from the 484c 0-hit traces:**
+- **`typst` (`1m 50s`):** `129` CGU-sharded crates; `typst_library` compiled in **`33.0s`**; final `763 MB` binary linked remotely and downloaded in **`2.3s`**.
+- **`datafusion` (`3m 16s`):** `103` CGU-sharded crates; saves **`6m 34s`** vs 4c CI on a 100% cold build; `267 MB` binary downloaded in **`0.71s`**.
+- **`rust-analyzer` (`1m 37s`):** `44` CGU-sharded crates; `hir_ty` finished in **`18.0s`**, `rust_analyzer` in **`13.5s`**.
+- **`oxc` (`50.6s`):** Linux `cdylib` remote linking compiled and remotely linked `oxlint`'s `131 MB` `cdylib,lib` in **`4.7s`**.
 
 ---
 
-## Quickstart
+## Start in 60 Seconds
 
-### Self-Host on Your Own Servers ($0 forever)
+### `shardc Cloud` (7-day free trial, no card required)
 
-Run the entire distributed build cluster on your own Linux servers, homelab, or Tailscale network.
-
-```bash
-# 1. Install shardc on your Coordinator, Workers, and dev machine
-curl -fsSL https://shardc.dev/install.sh | sh
-
-# 2. Start the Coordinator on an always-on Linux machine on your LAN / Tailscale
-shardc coordinator --listen 0.0.0.0:9876
-
-# 3. Join any number of Linux Workers (auto-discovers rustup toolchains & CPU cores)
-shardc worker \
-  --coordinator http://192.168.1.10:9876 \
-  --worker-id "$(hostname)"
-
-# 4. Verify your cluster and build any Cargo workspace
-export SHARDC_COORDINATOR=http://192.168.1.10:9876
-shardc doctor
-cargo build --release
-
-# 5. Wipe local ./target and watch the shared cache rebuild in seconds
-cargo clean && cargo build --release
-```
-
----
-
-### `shardc Cloud` (60 seconds, zero ops)
-
-Skip managing build servers, toolchains, and cache disks. **[shardc Cloud](https://shardc.dev)** gives your whole team instant access to **hundreds of cloud CPUs**, a shared cloud cache (CAS), remote linking, and live crate-by-crate build waterfalls in 60 seconds (7-day free trial, no card required):
+Skip managing build servers, toolchains, and cache disks. **[shardc Cloud](https://shardc.dev)** gives your whole team instant access to **up to 512 cloud CPUs**, a shared cloud cache (CAS), remote linking, and live crate-by-crate build waterfalls in 60 seconds:
 
 ```bash
 # 1. Install CLI + cargo shim (macOS Apple Silicon & Linux)
@@ -102,11 +71,70 @@ cargo build --release
 cargo clean && cargo build --release
 ```
 
-Flat team pricing with **unlimited seats, agent worktrees, and CI runners**:
-- **Starter ($49/mo):** 32 cloud CPUs, 20 GiB shared CAS (7-day free trial)
-- **Pro / Team ($199/mo):** 128 cloud CPUs, 100 GiB shared CAS, 4x queue priority
-- **Scale ($699/mo):** 512 cloud CPUs, 500 GiB shared CAS, 16x top queue priority
-- **Enterprise / BYOC:** Single-tenant dedicated pools or BYOC inside your own VPC (AWS, GCP, Azure, Hetzner, bare-metal) with a [2-week free async pilot](https://shardc.dev/enterprise) (no sales calls required)
+### GitHub Actions CI (3 lines)
+
+Drop 3 lines into your workflow to end GitHub Actions' **10 GB `actions/cache` eviction cliff** and share the exact same remote cache and cloud CPUs between CI runners, developer laptops, and AI worktrees:
+
+```yaml
+- uses: actions/checkout@v4
+- uses: dtolnay/rust-toolchain@stable
+- uses: cetra-ai/shardc/.github/actions/setup-shardc@v1
+  with:
+    token: ${{ secrets.SHARDC_TOKEN }}
+- run: cargo test --release
+```
+
+---
+
+## Pricing
+
+Flat team pricing with **unlimited seats, AI agent worktrees, and CI runners** — stop paying **$1,500+/mo** in metered GitHub Actions minutes and idle engineer wait time.
+
+> [!IMPORTANT]
+> **Founding Teams Offer (First 10 Teams):** Lock in **50% off Pro or Scale for 6 months**, a free 2-week CI migration pilot on your real repo, and a direct Slack channel with the founder. [Claim a Founding Team spot →](https://shardc.dev/#pricing)
+
+| Plan | Price | Cloud CPUs | Shared CAS | Highlights |
+|---|---:|---:|---:|---|
+| **Starter** | **$49/mo** | 32 CPUs | 20 GiB | 7-day free trial, unlimited seats & worktrees |
+| **Pro / Team** | **$199/mo** | 128 CPUs | 100 GiB | 4x queue priority, unlimited CI runners & seats |
+| **Scale** | **$699/mo** | 512 CPUs | 500 GiB | 16x top queue priority, maximum cold-build burst |
+| **Enterprise / BYOC** | Custom | Dedicated | Dedicated | Single-tenant or BYOC in your VPC (AWS, GCP, Azure, Hetzner, bare-metal) · [2-week free async pilot](https://shardc.dev/enterprise) |
+
+No vendor lock-in: `shardc` is source-available (`FSL-1.1-ALv2`) and [self-hostable for $0 forever](#self-host-on-your-own-servers-0-forever).
+
+---
+
+## Why Teams Switch to `shardc`
+
+- **Up to 3.9x faster true cold builds, 36x–46x faster clean rebuilds**<br />
+  `shardc` fans out independent crates across workers, splits giant single crates (`typst_library`, `hir_ty`) across servers via **LLVM CGU sharding**, and links remotely.
+
+- **One shared cache across CI, laptops, and 5+ parallel AI worktrees**<br />
+  Intermediate `.rlib` and `.rmeta` artifacts stay in the remote CAS while the client writes **108-byte stubs** locally — cutting `./target` by up to **88%** so you can run 5+ Claude Code / Codex / Cursor worktrees without burning **200+ GB** of SSD or melting your laptop fans.
+
+- **Zero risk, zero `Cargo.toml` changes**<br />
+  Workers run the exact official `rustc` + LLVM inside hardware-isolated **KVM microVMs** for Linux and macOS Silicon. `build.rs` stays local, and offline or unsupported flags automatically fall back to local `rustc` — never breaking a build.
+
+- **No vendor lock-in**<br />
+  Start on `shardc Cloud` in 60 seconds; move to BYOC or self-host on your own Linux servers for **$0** anytime.
+
+See the **[interactive architecture diagram](https://shardc.dev/#how-it-works)** for how crate fan-out, LLVM CGU sharding, KVM microVMs, and thin `./target` work end to end.
+
+---
+
+## How `shardc` compares
+
+| Capability | `shardc` | `kache` | `sccache` | `actions/cache` |
+|---|---|---|---|---|
+| Compiles misses on remote CPUs | ✅ **Remote (512+ CPUs)** | ❌ Local CPU | ❌ Local CPU | ❌ 4-core runner |
+| Splits giant crates across servers | ✅ **Multi-server CGU** | ❌ Single machine | ❌ Single machine | ❌ Single runner |
+| Thin local `./target` (up to -88%) | ✅ **108-byte stubs** | ⚠️ Local reflinks | ❌ Full `./target` | ❌ Full tar download |
+| Shared cache: Laptop ↔ Worktrees ↔ CI | ✅ **Built-in** | ⚠️ DIY S3 / GCS | ⚠️ DIY S3 / Redis | ❌ CI only (10 GB) |
+| Caches proc-macros & C/C++ deps | ✅ **Automatic** | ✅ Supported | ⚠️ Misses macros | ⚠️ Manual & fragile |
+| Hardware KVM microVM isolation | ✅ **Built-in** | ❌ Local host | ⚠️ DIY namespaces | ⚠️ CI VM only |
+| Self-hostable for $0 | ✅ **FSL-1.1-ALv2** | ✅ Yes | ✅ Apache-2.0 | ❌ GitHub only |
+
+Detailed breakdowns: [shardc vs sccache](https://shardc.dev/vs/sccache) · [shardc vs kache](https://shardc.dev/vs/kache) · [shardc vs NativeLink](https://shardc.dev/vs/nativelink) · [shardc for GitHub Actions](https://shardc.dev/for/github-actions)
 
 ---
 
@@ -136,17 +164,29 @@ Exposed MCP tools:
 
 ---
 
-## GitHub Actions CI
+## Self-Host on Your Own Servers ($0 forever)
 
-Drop 3 lines into your workflow to share the exact same remote cache and cloud CPUs between developer laptops, AI worktrees, and CI runners (ending GitHub Actions' 10 GB cache eviction limit):
+Run the entire distributed build cluster on your own Linux servers, homelab, or Tailscale network.
 
-```yaml
-- uses: actions/checkout@v4
-- uses: dtolnay/rust-toolchain@stable
-- uses: cetra-ai/shardc/.github/actions/setup-shardc@v1
-  with:
-    token: ${{ secrets.SHARDC_TOKEN }}
-- run: cargo test --release
+```bash
+# 1. Install shardc on your Coordinator, Workers, and dev machine
+curl -fsSL https://shardc.dev/install.sh | sh
+
+# 2. Start the Coordinator on an always-on Linux machine on your LAN / Tailscale
+shardc coordinator --listen 0.0.0.0:9876
+
+# 3. Join any number of Linux Workers (auto-discovers rustup toolchains & CPU cores)
+shardc worker \
+  --coordinator http://192.168.1.10:9876 \
+  --worker-id "$(hostname)"
+
+# 4. Verify your cluster and build any Cargo workspace
+export SHARDC_COORDINATOR=http://192.168.1.10:9876
+shardc doctor
+cargo build --release
+
+# 5. Wipe local ./target and watch the shared cache rebuild in seconds
+cargo clean && cargo build --release
 ```
 
 ---
