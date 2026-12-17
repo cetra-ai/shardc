@@ -867,6 +867,9 @@ edition = "2021"
 fn main() {
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     std::fs::write(out_dir.join("msg.txt"), out_dir.to_string_lossy().as_bytes()).unwrap();
+    if let Ok(expected_file) = std::env::var("TEST_EXPECTED_OUT_DIR_FILE") {
+        std::fs::write(expected_file, out_dir.to_string_lossy().as_bytes()).unwrap();
+    }
 }
 "#,
     );
@@ -878,7 +881,10 @@ pub const MSG: &str = include_str!(concat!(env!("OUT_DIR"), "/msg.txt"));
 
 #[test]
 fn out_dir_rodata_and_include_str_match_real_client_out_dir() {
-    let expected = std::env::var("OUT_DIR").unwrap();
+    let expected = std::env::var("OUT_DIR").unwrap_or_else(|_| {
+        let p = std::env::var("TEST_EXPECTED_OUT_DIR_FILE").unwrap();
+        std::fs::read_to_string(p).unwrap()
+    });
     assert_eq!(GEN_DIR, expected);
     assert_eq!(MSG, expected);
 }
@@ -888,6 +894,7 @@ fn out_dir_rodata_and_include_str_match_real_client_out_dir() {
     let cfg_path = write_client_config(scratch.path(), &coord.coord_url);
     let cfg_arg = cfg_path.to_str().unwrap();
     let target_dir = scratch.path().join("target");
+    let expected_out_dir_file = scratch.path().join("expected_out_dir.txt");
 
     // Build 1: Attempt 1 detects embeds_canonical_out_path, records "OUT_DIR" in learned_env,
     // retries remotely with real OUT_DIR bind-mount, and succeeds remotely with 0 fallbacks.
@@ -907,7 +914,8 @@ fn out_dir_rodata_and_include_str_match_real_client_out_dir() {
     );
     cmd_1
         .env("CARGO_TARGET_DIR", &target_dir)
-        .env("SHARDC_TRACE_FILE", &trace_1);
+        .env("SHARDC_TRACE_FILE", &trace_1)
+        .env("TEST_EXPECTED_OUT_DIR_FILE", &expected_out_dir_file);
     let out_1 = cmd_1.output().await.unwrap();
     assert_output_ok(&out_1, "sub-test A build 1: cargo test -p out_leaker --lib");
 
@@ -951,7 +959,8 @@ fn out_dir_rodata_and_include_str_match_real_client_out_dir() {
     );
     cmd_2
         .env("CARGO_TARGET_DIR", &target_dir)
-        .env("SHARDC_TRACE_FILE", &trace_2);
+        .env("SHARDC_TRACE_FILE", &trace_2)
+        .env("TEST_EXPECTED_OUT_DIR_FILE", &expected_out_dir_file);
     let out_2 = cmd_2.output().await.unwrap();
     assert_output_ok(&out_2, "sub-test A build 2: cargo test -p out_leaker --lib");
 
@@ -993,6 +1002,9 @@ edition = "2021"
 fn main() {
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     std::fs::write(out_dir.join("msg.txt"), "overlap-ok").unwrap();
+    if let Ok(expected_file) = std::env::var("TEST_EXPECTED_OVERLAP_OUT_DIR_FILE") {
+        std::fs::write(expected_file, out_dir.to_string_lossy().as_bytes()).unwrap();
+    }
 }
 "#,
     );
@@ -1011,7 +1023,11 @@ fn overlapping_manifest_and_out_dir_fall_back_cleanly() {
     let m = std::hint::black_box(baked_manifest());
     let o = std::hint::black_box(baked_out());
     assert_eq!(m, std::env::var("EXPECTED_OVERLAP_MANIFEST_DIR").unwrap());
-    assert_eq!(o, std::env::var("OUT_DIR").unwrap());
+    let expected_out = std::env::var("OUT_DIR").unwrap_or_else(|_| {
+        let p = std::env::var("TEST_EXPECTED_OVERLAP_OUT_DIR_FILE").unwrap();
+        std::fs::read_to_string(p).unwrap()
+    });
+    assert_eq!(o, expected_out);
     assert_eq!(
         include_str!(concat!(env!("OUT_DIR"), "/msg.txt")),
         "overlap-ok"
@@ -1021,6 +1037,7 @@ fn overlapping_manifest_and_out_dir_fall_back_cleanly() {
     );
 
     let overlap_target = ws_overlap.path().join("target");
+    let expected_overlap_out_file = scratch.path().join("expected_overlap_out_dir.txt");
     let trace_overlap = scratch.path().join("traces/overlap.jsonl");
     let mut cmd_overlap = env.shardc_command(
         ws_overlap.path(),
@@ -1029,7 +1046,8 @@ fn overlapping_manifest_and_out_dir_fall_back_cleanly() {
     cmd_overlap
         .env("CARGO_TARGET_DIR", &overlap_target)
         .env("SHARDC_TRACE_FILE", &trace_overlap)
-        .env("EXPECTED_OVERLAP_MANIFEST_DIR", ws_overlap.path());
+        .env("EXPECTED_OVERLAP_MANIFEST_DIR", ws_overlap.path())
+        .env("TEST_EXPECTED_OVERLAP_OUT_DIR_FILE", &expected_overlap_out_file);
     let out_overlap = cmd_overlap.output().await.unwrap();
     assert_output_ok(&out_overlap, "sub-test B: cargo test --lib (overlap)");
 

@@ -411,10 +411,15 @@ fn find_trace_record<'a>(
         })
 }
 
-fn find_rlib_stub_with_prefix(deps_dir: &Path, prefix: &str) -> Option<PathBuf> {
-    let entries = fs::read_dir(deps_dir).ok()?;
+fn find_rlib_stub_with_prefix(root_dir: &Path, prefix: &str) -> Option<PathBuf> {
+    let entries = fs::read_dir(root_dir).ok()?;
+    let mut subdirs = Vec::new();
     for entry in entries.filter_map(Result::ok) {
         let path = entry.path();
+        if path.is_dir() {
+            subdirs.push(path);
+            continue;
+        }
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
@@ -424,6 +429,11 @@ fn find_rlib_stub_with_prefix(deps_dir: &Path, prefix: &str) -> Option<PathBuf> 
             && read_stub_file(&path).ok().flatten().is_some()
         {
             return Some(path);
+        }
+    }
+    for sub in subdirs {
+        if let Some(found) = find_rlib_stub_with_prefix(&sub, prefix) {
+            return Some(found);
         }
     }
     None
@@ -1137,9 +1147,9 @@ fn out_dir_fallback_reads_marker_and_calls_helper_dep() {
     let dep_out = build_dep.output().await.unwrap();
     assert_output_ok(&dep_out, "cargo build --lib -p helper_dep");
 
-    let deps_dir = target_dir.join("debug/deps");
-    find_rlib_stub_with_prefix(&deps_dir, "libhelper_dep")
-        .unwrap_or_else(|| panic!("expected MRSTUB01 stub for helper_dep in {}", deps_dir.display()));
+    let profile_dir = target_dir.join("debug");
+    find_rlib_stub_with_prefix(&profile_dir, "libhelper_dep")
+        .unwrap_or_else(|| panic!("expected MRSTUB01 stub for helper_dep under {}", profile_dir.display()));
 
     // 2. Run `cargo test -p out_leak_crate` with thin ./target enabled and trace recording.
     let trace_file = scratch.path().join("traces/out_leak.jsonl");
