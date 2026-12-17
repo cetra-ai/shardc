@@ -727,13 +727,13 @@ pub fn parse_invocation(
             args: raw_args[1..].to_vec(),
         });
     }
-    if argv0_name == Some("shardc-cc") {
+    if matches!(argv0_name, Some("shardc-cc" | "cc")) {
         return Ok(Invocation::CcWrapper {
             is_cxx: false,
             args: raw_args[1..].to_vec(),
         });
     }
-    if argv0_name == Some("shardc-cxx") {
+    if matches!(argv0_name, Some("shardc-cxx" | "c++")) {
         return Ok(Invocation::CcWrapper {
             is_cxx: true,
             args: raw_args[1..].to_vec(),
@@ -1437,30 +1437,28 @@ mod tests {
 
     #[test]
     fn cli_dispatches_shardc_cc_and_cxx_before_wrapper_mode() {
-        let cc_inv = parse_invocation(
-            &args(&["/some/dir/shardc-cc", "-c", "foo.c", "-o", "foo.o"]),
-            true,
-        )
-        .unwrap();
-        match cc_inv {
-            Invocation::CcWrapper { is_cxx, args } => {
-                assert!(!is_cxx);
-                assert_eq!(args, vec!["-c", "foo.c", "-o", "foo.o"]);
+        for (argv0, expected_cxx) in [
+            ("/some/dir/shardc-cc", false),
+            ("shardc-cc", false),
+            ("/cache/cc-wrap/cc", false),
+            ("cc", false),
+            ("/some/dir/shardc-cxx", true),
+            ("shardc-cxx", true),
+            ("/cache/cc-wrap/c++", true),
+            ("c++", true),
+        ] {
+            let inv = parse_invocation(
+                &args(&[argv0, "-c", "foo.c", "-o", "foo.o"]),
+                true,
+            )
+            .unwrap();
+            match inv {
+                Invocation::CcWrapper { is_cxx, args } => {
+                    assert_eq!(is_cxx, expected_cxx, "argv0={argv0}");
+                    assert_eq!(args, vec!["-c", "foo.c", "-o", "foo.o"]);
+                }
+                other => panic!("expected Invocation::CcWrapper for {argv0}, got {other:?}"),
             }
-            other => panic!("expected Invocation::CcWrapper, got {other:?}"),
-        }
-
-        let cxx_inv = parse_invocation(
-            &args(&["shardc-cxx", "-std=c++17", "-c", "bar.cpp", "-o", "bar.o"]),
-            true,
-        )
-        .unwrap();
-        match cxx_inv {
-            Invocation::CcWrapper { is_cxx, args } => {
-                assert!(is_cxx);
-                assert_eq!(args, vec!["-std=c++17", "-c", "bar.cpp", "-o", "bar.o"]);
-            }
-            other => panic!("expected Invocation::CcWrapper, got {other:?}"),
         }
     }
 

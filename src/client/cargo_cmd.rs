@@ -1022,24 +1022,29 @@ pub fn ensure_rustdoc_wrapper_symlink(bin_dir: &Path, self_exe: &Path) -> anyhow
     install_wrapper_symlink(bin_dir, self_exe, "shardc-rustdoc")
 }
 
-/// Atomically creates or updates `<bin_dir>/shardc-cc` and `<bin_dir>/shardc-cxx`
-/// pointing to canonical `self_exe`.
+pub(crate) const CC_WRAP_SUBDIR: &str = "cc-wrap";
+
+/// Atomically creates or updates `<bin_dir>/cc-wrap/cc` and `<bin_dir>/cc-wrap/c++`
+/// pointing to canonical `self_exe`. Using standard `cc`/`c++` basenames inside a
+/// dedicated subdirectory prevents `autotools` from stripping a `-cc` suffix as a
+/// GNU cross-compiler `--host` triple prefix.
 pub fn ensure_cc_wrapper_symlinks(
     bin_dir: &Path,
     self_exe: &Path,
 ) -> anyhow::Result<(PathBuf, PathBuf)> {
-    std::fs::create_dir_all(bin_dir).with_context(|| {
+    let cc_wrap_dir = bin_dir.join(CC_WRAP_SUBDIR);
+    std::fs::create_dir_all(&cc_wrap_dir).with_context(|| {
         format!(
-            "failed to create client bin directory {}",
-            bin_dir.display()
+            "failed to create client cc-wrap directory {}",
+            cc_wrap_dir.display()
         )
     })?;
-    let canon_bin_dir =
-        std::fs::canonicalize(bin_dir).unwrap_or_else(|_| lexical_normalize(bin_dir));
+    let canon_cc_wrap_dir =
+        std::fs::canonicalize(&cc_wrap_dir).unwrap_or_else(|_| lexical_normalize(&cc_wrap_dir));
     let canon_self_exe =
         std::fs::canonicalize(self_exe).unwrap_or_else(|_| lexical_normalize(self_exe));
-    let cc_link = install_wrapper_symlink(&canon_bin_dir, &canon_self_exe, "shardc-cc")?;
-    let cxx_link = install_wrapper_symlink(&canon_bin_dir, &canon_self_exe, "shardc-cxx")?;
+    let cc_link = install_wrapper_symlink(&canon_cc_wrap_dir, &canon_self_exe, "cc")?;
+    let cxx_link = install_wrapper_symlink(&canon_cc_wrap_dir, &canon_self_exe, "c++")?;
     Ok((cc_link, cxx_link))
 }
 
@@ -1897,7 +1902,7 @@ pub async fn run_cargo(
             Err(err) => {
                 tracing::warn!(
                     error = %err,
-                    "failed to install shardc-cc/cxx wrapper symlinks; leaving CC/CXX unchanged"
+                    "failed to install cc-wrap/cc and c++ wrapper symlinks; leaving CC/CXX unchanged"
                 );
             }
         }
@@ -2665,9 +2670,18 @@ mod tests {
         let canon_v2 = std::fs::canonicalize(&exe_v2).unwrap();
 
         let (cc_link, cxx_link) = ensure_cc_wrapper_symlinks(&bin_dir, &exe_v1).unwrap();
-        let canon_bin = std::fs::canonicalize(&bin_dir).unwrap();
-        assert_eq!(cc_link, canon_bin.join("shardc-cc"));
-        assert_eq!(cxx_link, canon_bin.join("shardc-cxx"));
+        let cc_wrap_dir = bin_dir.join(CC_WRAP_SUBDIR);
+        let canon_cc_wrap = std::fs::canonicalize(&cc_wrap_dir).unwrap();
+        assert_eq!(cc_link, canon_cc_wrap.join("cc"));
+        assert_eq!(cxx_link, canon_cc_wrap.join("c++"));
+        assert_eq!(
+            cc_link.file_name().and_then(|n| n.to_str()),
+            Some("cc")
+        );
+        assert_eq!(
+            cxx_link.file_name().and_then(|n| n.to_str()),
+            Some("c++")
+        );
         assert_eq!(std::fs::read_link(&cc_link).unwrap(), canon_v1);
         assert_eq!(std::fs::read_link(&cxx_link).unwrap(), canon_v1);
 
@@ -2678,15 +2692,19 @@ mod tests {
         assert_eq!(std::fs::read_link(&cc_link).unwrap(), canon_v2);
         assert_eq!(std::fs::read_link(&cxx_link).unwrap(), canon_v2);
 
-        let mut entries: Vec<_> = std::fs::read_dir(&bin_dir)
+        let mut bin_entries: Vec<_> = std::fs::read_dir(&bin_dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        entries.sort();
-        assert_eq!(
-            entries,
-            vec!["shardc-cc".to_string(), "shardc-cxx".to_string()]
-        );
+        bin_entries.sort();
+        assert_eq!(bin_entries, vec![CC_WRAP_SUBDIR.to_string()]);
+
+        let mut wrap_entries: Vec<_> = std::fs::read_dir(&cc_wrap_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        wrap_entries.sort();
+        assert_eq!(wrap_entries, vec!["c++".to_string(), "cc".to_string()]);
 
         // Env gating checks all 5 spellings per family.
         let host = "x86_64-unknown-linux-gnu";

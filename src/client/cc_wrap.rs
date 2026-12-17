@@ -9,6 +9,7 @@ use std::process::Stdio;
 
 use anyhow::Context;
 
+use crate::client::cargo_cmd::CC_WRAP_SUBDIR;
 use crate::client::classify::lexical_normalize;
 use crate::client::daemon::{CObjectGetOutcome, CrateSpanWire, DaemonClient, ExecuteCRemoteOutcome};
 use crate::config::{Config, MAX_C_OBJECT_STDIO_BYTES};
@@ -146,9 +147,23 @@ fn is_wrapper_compiler_path(
     if crate::client::cargo_cmd::is_competing_wrapper_path(candidate) {
         return true;
     }
-    let cc_link = client_bin_dir.join("shardc-cc");
-    let cxx_link = client_bin_dir.join("shardc-cxx");
-    if candidate == self_exe || candidate == cc_link || candidate == cxx_link {
+    let legacy_cc_link = client_bin_dir.join("shardc-cc");
+    let legacy_cxx_link = client_bin_dir.join("shardc-cxx");
+    let cc_wrap_dir = client_bin_dir.join(CC_WRAP_SUBDIR);
+    let wrap_cc_link = cc_wrap_dir.join("cc");
+    let wrap_cxx_link = cc_wrap_dir.join("c++");
+    if candidate == self_exe
+        || candidate == legacy_cc_link
+        || candidate == legacy_cxx_link
+        || candidate == wrap_cc_link
+        || candidate == wrap_cxx_link
+    {
+        return true;
+    }
+    let norm_candidate = lexical_normalize(candidate);
+    if norm_candidate == lexical_normalize(&wrap_cc_link)
+        || norm_candidate == lexical_normalize(&wrap_cxx_link)
+    {
         return true;
     }
     if let Ok(canon_candidate) = std::fs::canonicalize(candidate) {
@@ -157,22 +172,43 @@ fn is_wrapper_compiler_path(
         {
             return true;
         }
-        if let Ok(canon_cc) = std::fs::canonicalize(&cc_link)
+        if let Ok(canon_cc) = std::fs::canonicalize(&legacy_cc_link)
             && canon_candidate == canon_cc
         {
             return true;
         }
-        if let Ok(canon_cxx) = std::fs::canonicalize(&cxx_link)
+        if let Ok(canon_cxx) = std::fs::canonicalize(&legacy_cxx_link)
             && canon_candidate == canon_cxx
         {
             return true;
         }
+        if let Ok(canon_wrap_cc) = std::fs::canonicalize(&wrap_cc_link)
+            && canon_candidate == canon_wrap_cc
+        {
+            return true;
+        }
+        if let Ok(canon_wrap_cxx) = std::fs::canonicalize(&wrap_cxx_link)
+            && canon_candidate == canon_wrap_cxx
+        {
+            return true;
+        }
+    }
+    if matches!(
+        candidate.file_name().and_then(|s| s.to_str()),
+        Some("cc" | "c++")
+    ) && let (Some(cand_parent), Ok(canon_wrap_dir)) = (
+        candidate.parent().and_then(|p| std::fs::canonicalize(p).ok()),
+        std::fs::canonicalize(&cc_wrap_dir),
+    ) && cand_parent == canon_wrap_dir
+    {
+        return true;
     }
     false
 }
 
 /// Resolves the real C or C++ compiler binary on `PATH`, skipping our own
-/// `shardc-cc`/`shardc-cxx` symlinks and `self_exe` to prevent recursion.
+/// `cc-wrap/cc`, `cc-wrap/c++`, `shardc-cc`/`shardc-cxx` symlinks and `self_exe`
+/// to prevent recursion.
 pub fn resolve_real_compiler(
     is_cxx: bool,
     cwd: &Path,
@@ -2192,31 +2228,51 @@ mod tests {
     async fn resolve_real_compiler_skips_wrapper_and_probe_cache_recovers_from_corrupt_json() {
         let tmp = tempfile::tempdir().unwrap();
         let cwd = tmp.path();
+        let real_data = cwd.join("real_data");
+        let real_bin_dir = real_data.join("client/bin");
+        let cc_wrap_dir = real_bin_dir.join("cc-wrap");
+        std::fs::create_dir_all(&cc_wrap_dir).unwrap();
+        // Symlinked parent mimics macOS `/var` -> `/private/var` for `client_bin_dir`.
+        std::os::unix::fs::symlink(&real_data, cwd.join("data")).unwrap();
         let bin_dir = cwd.join("data/client/bin");
-        let self_exe = cwd.join("shardc");
-        make_executable(&self_exe, "#!/bin/sh\nexit 0\n");
 
-        std::fs::create_dir_all(&bin_dir).unwrap();
-        let cc_shim = bin_dir.join("shardc-cc");
-        std::os::unix::fs::symlink(&self_exe, &cc_shim).unwrap();
+        let self_exe = cwd.join("shardc");
+        let distinct_exe = cwd.join("other-shardc");
+        make_executable(&self_exe, "#!/bin/sh\nexit 0\n");
+        make_executable(&distinct_exe, "#!/bin/sh\nexit 0\n");
+
+        std::os::unix::fs::symlink(&self_exe, cc_wrap_dir.join("cc")).unwrap();
+        // Distinct non-self_exe target via canonicalized parent dir must also be skipped.
+        std::os::unix::fs::symlink(&distinct_exe, cc_wrap_dir.join("c++")).unwrap();
 
         let hijack_dir = cwd.join("hijack");
         std::fs::create_dir_all(&hijack_dir).unwrap();
-        // A `cc` in PATH pointing to self_exe must be skipped.
+        // A `cc`/`c++` in PATH pointing to self_exe must be skipped.
         std::os::unix::fs::symlink(&self_exe, hijack_dir.join("cc")).unwrap();
-        // A real `cc` in the second PATH directory should be found.
-        let real_dir = cwd.join("real");
+        std::os::unix::fs::symlink(&self_exe, hijack_dir.join("c++")).unwrap();
+        // Real `cc` and `c++` in the last PATH directory should be found.
+        let real_dir = cwd.join("fake_usr_bin");
         let fake_cc = real_dir.join("cc");
-        make_executable(
-            &fake_cc,
-            "#!/bin/sh\ncase \"$1\" in\n--version) echo 'fakecc 1.0';;\n-dumpmachine) echo 'x86_64-linux-gnu';;\n-dM) echo '#define __FAKE__ 1';;\n-fdebug-prefix-map=*) exit 0;;\n*) exit 1;;\nesac\n",
-        );
+        let fake_cxx = real_dir.join("c++");
+        let fake_script = "#!/bin/sh\ncase \"$1\" in\n--version) echo 'fakecc 1.0';;\n-dumpmachine) echo 'x86_64-linux-gnu';;\n-dM) echo '#define __FAKE__ 1';;\n-fdebug-prefix-map=*) exit 0;;\n*) exit 1;;\nesac\n";
+        make_executable(&fake_cc, fake_script);
+        make_executable(&fake_cxx, fake_script);
 
-        let path_env = std::env::join_paths([&bin_dir, &hijack_dir, &real_dir]).unwrap();
-        let resolved =
+        let path_env = std::env::join_paths([
+            &cc_wrap_dir,
+            &bin_dir.join("cc-wrap"),
+            &hijack_dir,
+            &real_dir,
+        ])
+        .unwrap();
+        let resolved_cc =
             resolve_real_compiler(false, cwd, &bin_dir, &self_exe, Some(path_env.as_os_str()))
                 .unwrap();
-        assert_eq!(resolved, fake_cc);
+        assert_eq!(resolved_cc, fake_cc);
+        let resolved_cxx =
+            resolve_real_compiler(true, cwd, &bin_dir, &self_exe, Some(path_env.as_os_str()))
+                .unwrap();
+        assert_eq!(resolved_cxx, fake_cxx);
 
         // Corrupt cc_probe_cache.json should be tolerated and atomically rewritten.
         let cfg = Config {
