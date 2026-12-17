@@ -14,6 +14,7 @@ pub struct Config {
 
 pub const DEFAULT_THIN_TARGET_MAX_EXTERNAL_STATIC_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_CLIENT_CAS_POOL_SIZE: usize = 4;
+pub const DEFAULT_CLIENT_MAX_SOURCE_BYTES: u64 = 128 * 1024 * 1024;
 pub const DEFAULT_MAX_CACHED_BINARY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const DEFAULT_MAX_CACHED_BINARIES_PER_TARGET: u64 = 3;
 pub const DEFAULT_MAX_CACHED_C_OBJECT_BYTES: u64 = 64 * 1024 * 1024;
@@ -141,7 +142,7 @@ impl Default for ClientConfig {
             no_cache: false,
             disable: false,
             colocated_worker: false,
-            max_source_bytes: 64 * 1024 * 1024,
+            max_source_bytes: DEFAULT_CLIENT_MAX_SOURCE_BYTES,
             max_cargo_jobs: 512,
             max_local_jobs: None,
             speculative_hedge_delay_ms: 0,
@@ -202,7 +203,7 @@ where
 }
 
 pub const DEFAULT_CRATES_IO_BASE_URL: &str = "https://static.crates.io/crates";
-pub const DEFAULT_COORDINATOR_MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
+pub const DEFAULT_COORDINATOR_MAX_SOURCE_BYTES: u64 = 128 * 1024 * 1024;
 pub const DEFAULT_CAS_PUBLIC_RESERVED_BYTES: u64 = 10 * 1024 * 1024 * 1024; // 10 GiB
 pub const DEFAULT_MAX_SESSIONS_PER_TENANT: usize = 64;
 pub const DEFAULT_MAX_QUEUED_JOBS_PER_TENANT: usize = 512;
@@ -2572,7 +2573,7 @@ max_cargo_jobs = 24
             cfg.coordinator.crates_io_base_url,
             "https://static.crates.io/crates"
         );
-        assert_eq!(cfg.coordinator.max_source_bytes, 64 * 1024 * 1024);
+        assert_eq!(cfg.coordinator.max_source_bytes, 128 * 1024 * 1024);
 
         let mut tmp = tempfile::NamedTempFile::new().unwrap();
         writeln!(
@@ -2898,15 +2899,15 @@ deterministic_build_scripts = false
     #[test]
     fn config_max_source_bytes_env_override_and_extract_limit_validation() {
         let default_cfg = Config::default();
-        assert_eq!(default_cfg.client.max_source_bytes, 64 * 1024 * 1024);
+        assert_eq!(default_cfg.client.max_source_bytes, 128 * 1024 * 1024);
 
-        // Env overrides default (64 MiB).
+        // Env overrides default (128 MiB).
         let env_over_default = Config::load_with_env(None, &|k| match k {
-            "SHARDC_MAX_SOURCE_BYTES" => Some("134217728".to_string()),
+            "SHARDC_MAX_SOURCE_BYTES" => Some("201326592".to_string()),
             _ => None,
         })
         .unwrap();
-        assert_eq!(env_over_default.client.max_source_bytes, 134_217_728);
+        assert_eq!(env_over_default.client.max_source_bytes, 201_326_592);
 
         // Env overrides TOML value.
         let mut tmp = tempfile::NamedTempFile::new().unwrap();
