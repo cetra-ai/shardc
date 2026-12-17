@@ -14,14 +14,20 @@ use shardc::client::trace::TraceRecord;
 use shardc::config::{Config, SANDBOX_MODE_LINUX_NS, SANDBOX_MODE_NONE};
 use shardc::coordinator::{CoordinatorState, serve_coordinator_on_listener};
 use shardc::proto::execution_service_client::ExecutionServiceClient;
-use shardc::proto::{ClusterStatus, GetClusterStatusRequest, MAX_GRPC_MESSAGE_BYTES, WorkerSummary};
+use shardc::proto::worker_service_client::WorkerServiceClient;
+use shardc::proto::{
+    ClusterStatus, GetClusterStatusRequest, JobExecutionError, MAX_GRPC_MESSAGE_BYTES,
+    WorkerRegister, WorkerSummary, WorkerToCoordinator, coordinator_to_worker,
+    worker_to_coordinator,
+};
 use shardc::stub::{STUB_FILE_LEN, read_stub_file};
 use shardc::worker::run_worker_with_shutdown_with_driver_exe;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::process::Command;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Channel, Endpoint};
 
 const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
@@ -1212,4 +1218,375 @@ fn out_dir_fallback_reads_marker_and_calls_helper_dep() {
 
     env.shutdown_daemon().await;
     worker.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_ws_manifest_enables_proc_macro_workspace_dependency_lookup() {
+    let mut coord = TestCoordinator::start().await;
+    let worker = RealWorkerHandle::spawn_linux_ns(&coord.coord_url, "w-m5-ws");
+    let worker_summary = coord.wait_for_linux_ns_worker_ready("w-m5-ws").await;
+    assert!(
+        worker_summary.supports_ws_manifest,
+        "expected linux-ns worker to advertise supports_ws_manifest=true, got {worker_summary:?}"
+    );
+
+    let env = ClientTestEnv::new();
+    let ws = TempDir::new().unwrap();
+    let scratch = TempDir::new().unwrap();
+
+    write_file(
+        &ws.path().join("Cargo.toml"),
+        r#"[workspace]
+members = [
+    "crates/actual_dep",
+    "crates/pm_lookup",
+    "crates/nested/member",
+    "crates/nested/leaky_member",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+
+[workspace.dependencies]
+renamed_dep = { package = "actual_dep", path = "crates/actual_dep" }
+"#,
+    );
+
+    write_file(
+        &ws.path().join("crates/actual_dep/Cargo.toml"),
+        r#"[package]
+name = "actual_dep"
+version.workspace = true
+edition = "2021"
+"#,
+    );
+    write_file(
+        &ws.path().join("crates/actual_dep/src/lib.rs"),
+        "pub fn actual_value() -> &'static str {\n    \"actual-dep-ok\"\n}\n",
+    );
+
+    write_file(
+        &ws.path().join("crates/pm_lookup/Cargo.toml"),
+        r#"[package]
+name = "pm_lookup"
+version.workspace = true
+edition = "2021"
+
+[lib]
+proc-macro = true
+"#,
+    );
+    write_file(
+        &ws.path().join("crates/pm_lookup/src/lib.rs"),
+        r#"extern crate proc_macro;
+
+use proc_macro::TokenStream;
+use std::fs;
+use std::path::Path;
+
+#[proc_macro]
+pub fn verify_workspace_dep(_input: TokenStream) -> TokenStream {
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")
+        .expect("CARGO_MANIFEST_DIR must be set during proc-macro expansion");
+    let member_toml = fs::read_to_string(Path::new(&manifest_dir).join("Cargo.toml"))
+        .unwrap_or_else(|e| panic!("failed to read member Cargo.toml in {manifest_dir}: {e}"));
+    assert!(
+        member_toml.contains("renamed_dep = { workspace = true }"),
+        "expected workspace dependency declaration in {manifest_dir}/Cargo.toml, got:\n{member_toml}"
+    );
+
+    let mut found_ws_toml = None;
+    for anc in Path::new(&manifest_dir).ancestors().skip(1) {
+        let candidate = anc.join("Cargo.toml");
+        if let Ok(contents) = fs::read_to_string(&candidate) {
+            if contents.contains("[workspace.dependencies]") {
+                found_ws_toml = Some((candidate, contents));
+                break;
+            }
+        }
+    }
+    let (ws_path, ws_toml) = found_ws_toml.unwrap_or_else(|| {
+        panic!("failed to find ancestor workspace Cargo.toml from {manifest_dir}")
+    });
+    assert!(
+        ws_toml.contains("package = \"actual_dep\""),
+        "expected package = \"actual_dep\" in {}, got:\n{ws_toml}",
+        ws_path.display()
+    );
+
+    "pub fn resolved_pkg() -> &'static str { \"actual_dep\" }"
+        .parse()
+        .unwrap()
+}
+"#,
+    );
+
+    write_file(
+        &ws.path().join("crates/nested/member/Cargo.toml"),
+        r#"[package]
+name = "member"
+version.workspace = true
+edition = "2021"
+
+[dependencies]
+pm_lookup = { path = "../../pm_lookup" }
+renamed_dep = { workspace = true }
+"#,
+    );
+    write_file(
+        &ws.path().join("crates/nested/member/src/lib.rs"),
+        r#"pm_lookup::verify_workspace_dep!();
+
+pub fn verify() -> (&'static str, &'static str) {
+    (resolved_pkg(), renamed_dep::actual_value())
+}
+"#,
+    );
+
+    write_file(
+        &ws.path().join("crates/nested/leaky_member/Cargo.toml"),
+        r#"[package]
+name = "leaky_member"
+version.workspace = true
+edition = "2021"
+"#,
+    );
+    write_file(
+        &ws.path().join("crates/nested/leaky_member/src/lib.rs"),
+        r#"macro_rules! grab_env {
+    ($k:literal) => {
+        env!($k)
+    };
+}
+
+pub fn leaked_dir() -> &'static str {
+    grab_env!("CARGO_MANIFEST_DIR")
+}
+"#,
+    );
+
+    let cfg_path = write_client_config(scratch.path(), "shardc.toml", &coord.coord_url, true);
+    let cfg_arg = cfg_path.to_str().unwrap();
+
+    // 1. `crates/nested/member` compiles remotely with `ws_manifest/Cargo.toml` staged and hits AC
+    //    on a second clean build.
+    let target_dir_1 = scratch.path().join("target_1");
+    let trace_1 = scratch.path().join("traces/member_1.jsonl");
+    let mut build_1 = env.shardc_command(
+        ws.path(),
+        &[
+            "--config",
+            cfg_arg,
+            "cargo",
+            "build",
+            "--lib",
+            "-p",
+            "member",
+        ],
+    );
+    build_1
+        .env("CARGO_TARGET_DIR", &target_dir_1)
+        .env("SHARDC_TRACE_FILE", &trace_1);
+    let out_1 = build_1.output().await.unwrap();
+    assert_output_ok(&out_1, "cargo build --lib -p member (cold)");
+    let recs_1 = parse_trace_jsonl(&trace_1);
+    let member_rec_1 = find_trace_record(&recs_1, "member", &["lib", "rlib"]);
+    assert_eq!(member_rec_1.outcome, "remote_miss", "got {member_rec_1:?}");
+
+    let target_dir_2 = scratch.path().join("target_2");
+    let trace_2 = scratch.path().join("traces/member_2.jsonl");
+    let mut build_2 = env.shardc_command(
+        ws.path(),
+        &[
+            "--config",
+            cfg_arg,
+            "cargo",
+            "build",
+            "--lib",
+            "-p",
+            "member",
+        ],
+    );
+    build_2
+        .env("CARGO_TARGET_DIR", &target_dir_2)
+        .env("SHARDC_TRACE_FILE", &trace_2);
+    let out_2 = build_2.output().await.unwrap();
+    assert_output_ok(&out_2, "cargo build --lib -p member (clean AC hit)");
+    let recs_2 = parse_trace_jsonl(&trace_2);
+    let member_rec_2 = find_trace_record(&recs_2, "member", &["lib", "rlib"]);
+    assert_eq!(member_rec_2.outcome, "remote_hit", "got {member_rec_2:?}");
+
+    // 2. `cargo check --lib -p leaky_member` runs Attempt 1 with `ws_manifest/Cargo.toml`
+    //    attached, hits `ManifestEnvDep("CARGO_MANIFEST_DIR")`, triggers reactive
+    //    `real_manifest_dir_mount` Attempt 2 (stripping `ws_manifest/Cargo.toml`), completes
+    //    remotely, and increments `action_cache_entries` by 2.
+    let ac_before_leaky = coord.status().await.action_cache_entries;
+    let trace_leaky = scratch.path().join("traces/leaky_check.jsonl");
+    let mut check_leaky = env.shardc_command(
+        ws.path(),
+        &[
+            "--config",
+            cfg_arg,
+            "cargo",
+            "check",
+            "--lib",
+            "-p",
+            "leaky_member",
+        ],
+    );
+    check_leaky
+        .env("CARGO_TARGET_DIR", &target_dir_1)
+        .env("SHARDC_TRACE_FILE", &trace_leaky);
+    let leaky_out = check_leaky.output().await.unwrap();
+    assert_output_ok(&leaky_out, "cargo check --lib -p leaky_member");
+    let leaky_recs = parse_trace_jsonl(&trace_leaky);
+    let leaky_rec = find_trace_record(&leaky_recs, "leaky_member", &["lib", "rlib"]);
+    assert_eq!(leaky_rec.outcome, "remote_miss", "got {leaky_rec:?}");
+    let ac_after_leaky = coord.status().await.action_cache_entries;
+    assert_eq!(
+        ac_after_leaky,
+        ac_before_leaky + 2,
+        "expected Attempt 1 + reactive Attempt 2 to add 2 AC entries (before={ac_before_leaky}, after={ac_after_leaky})"
+    );
+
+    env.shutdown_daemon().await;
+    worker.shutdown().await;
+    drop(coord);
+
+    // 3. Simulated legacy worker (`supports_workspace_layout: true, supports_ws_manifest: false`):
+    //    client activates workspace layout (`CARGO_MANIFEST_DIR=/__shardc__/ws/crates/nested/leaky_member`)
+    //    but omits `ws_manifest/Cargo.toml` from `input_manifest`.
+    let mut legacy_coord = TestCoordinator::start().await;
+    let legacy_channel = Endpoint::from_shared(legacy_coord.coord_url.clone())
+        .unwrap()
+        .connect_timeout(Duration::from_secs(5))
+        .connect()
+        .await
+        .unwrap();
+    let mut wrk_client = WorkerServiceClient::new(legacy_channel)
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+    let (wrk_tx, wrk_rx) = mpsc::channel::<WorkerToCoordinator>(16);
+    wrk_tx
+        .send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                worker_id: "legacy-no-ws-manifest".to_string(),
+                cpu_cores: 4,
+                max_concurrent_jobs: 4,
+                toolchains: worker_summary.toolchains.clone(),
+                glibc_version: worker_summary.glibc_version,
+                auto_install_toolchains: false,
+                speed_score: 10.0,
+                rtt_ms: 1.0,
+                supports_tree_bundles: true,
+                supports_native_linking: true,
+                cas_advertise_url: String::new(),
+                supports_conditional_overlapped_upload: false,
+                tenant_pool: "default".to_string(),
+                sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
+                supports_manifest_dir_mount: true,
+                supports_workspace_layout: true,
+                supports_ws_manifest: false,
+                clang: None,
+                supports_darwin_dsymutil: false,
+                supports_darwin_llvm_ar: false,
+                supports_out_dir_mount: true,
+            })),
+        })
+        .await
+        .unwrap();
+    let mut wrk_stream = wrk_client
+        .worker_session(ReceiverStream::new(wrk_rx))
+        .await
+        .unwrap()
+        .into_inner();
+    let first = tokio::time::timeout(Duration::from_secs(5), wrk_stream.message())
+        .await
+        .expect("timed out waiting for WorkerRegistered")
+        .expect("worker_session gRPC error")
+        .expect("worker_session ended before WorkerRegistered");
+    assert!(
+        matches!(first.msg, Some(coordinator_to_worker::Msg::Registered(_))),
+        "expected WorkerRegistered, got {first:?}"
+    );
+    let legacy_status = legacy_coord.status().await;
+    assert!(
+        legacy_status
+            .workers
+            .iter()
+            .any(|w| w.worker_id == "legacy-no-ws-manifest" && !w.supports_ws_manifest),
+        "expected legacy worker in cluster status, got {legacy_status:?}"
+    );
+
+    let legacy_env = ClientTestEnv::new();
+    let legacy_cfg_path = write_client_config(
+        scratch.path(),
+        "shardc_legacy.toml",
+        &legacy_coord.coord_url,
+        true,
+    );
+    let legacy_target_dir = scratch.path().join("target_legacy");
+    let mut legacy_cmd = legacy_env.shardc_command(
+        ws.path(),
+        &[
+            "--config",
+            legacy_cfg_path.to_str().unwrap(),
+            "cargo",
+            "build",
+            "--lib",
+            "-p",
+            "leaky_member",
+        ],
+    );
+    legacy_cmd.env("CARGO_TARGET_DIR", &legacy_target_dir);
+    let cmd_task = tokio::spawn(async move { legacy_cmd.output().await.unwrap() });
+
+    let assign = loop {
+        let msg = tokio::time::timeout(Duration::from_secs(30), wrk_stream.message())
+            .await
+            .expect("timed out waiting for AssignJob on legacy worker")
+            .expect("worker stream gRPC error")
+            .expect("worker stream ended before AssignJob");
+        match msg.msg {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => break aj,
+            Some(coordinator_to_worker::Msg::HeartbeatAck(_)) => continue,
+            other => panic!("expected AssignJob on legacy worker, got {other:?}"),
+        }
+    };
+
+    let req = assign
+        .request
+        .as_ref()
+        .expect("AssignJob missing ExecuteRequest");
+    assert!(
+        req.normalized_env.iter().any(|ev| {
+            ev.key == "CARGO_MANIFEST_DIR" && ev.value == "/__shardc__/ws/crates/nested/leaky_member"
+        }),
+        "expected workspace layout CARGO_MANIFEST_DIR on legacy worker, got {:?}",
+        req.normalized_env
+    );
+    assert!(
+        !req.input_manifest.iter().any(|f| {
+            f.canonical_path == "ws_manifest" || f.canonical_path.starts_with("ws_manifest/")
+        }),
+        "expected legacy worker AssignJob to omit ws_manifest/Cargo.toml, got {:?}",
+        req.input_manifest
+    );
+
+    wrk_tx
+        .send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::JobError(JobExecutionError {
+                job_id: assign.job_id,
+                reason: "simulated".to_string(),
+            })),
+        })
+        .await
+        .unwrap();
+
+    let legacy_out = cmd_task.await.unwrap();
+    assert_output_ok(&legacy_out, "legacy worker fallback build");
+
+    legacy_env.shutdown_daemon().await;
+    drop(wrk_tx);
 }

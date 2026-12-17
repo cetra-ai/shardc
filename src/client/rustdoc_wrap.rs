@@ -17,8 +17,9 @@ use crate::client::classify::{
     maybe_update_split_debuginfo, push_remap_for_root, strip_indices_and_remap, take_eq_or_next,
 };
 use crate::client::collect::{
-    CollectOptions, append_in_target_native_so_stubs_daemon,
+    CollectOptions, append_in_target_native_so_stubs_daemon, attach_ws_manifest_entry,
     collect_cargo_inputs_with_daemon_options, detect_is_workspace_crate,
+    discover_workspace_root_manifest, remove_ws_manifest_entry,
 };
 use crate::client::daemon::{DaemonClient, RemoteDaemonOutcome};
 use crate::client::dag::DagStore;
@@ -1978,6 +1979,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
         && !(preserve_manifest_env_paths
             && real_manifest_and_out_dir_mounts_overlap(manifest_dir, out_dir_env));
     let daemon_has_ws_layout_worker = caps.is_some_and(|c| c.has_workspace_layout_worker);
+    let daemon_has_ws_manifest_worker = caps.is_some_and(|c| c.has_ws_manifest_worker);
 
     let temp_root = tempfile::Builder::new()
         .prefix("shardc-rustdoc-")
@@ -2076,6 +2078,37 @@ pub(crate) async fn run_rustdoc_test_wrapper(
         } else {
             None
         };
+        let ws_manifest = if daemon_has_ws_manifest_worker
+            && ws_rel
+                .as_deref()
+                .is_some_and(crate::action_key::can_stage_ws_manifest_for_rel)
+        {
+            manifest_dir
+                .and_then(|mdir| {
+                    discover_workspace_root_manifest(mdir, cwd, config.client.max_source_bytes)
+                })
+                .filter(|wm| {
+                    collected.source_bytes.saturating_add(wm.bytes.len() as u64)
+                        <= config.client.max_source_bytes
+                })
+        } else {
+            None
+        };
+        let ws_manifest_host_path = if let Some(wm) = ws_manifest.as_ref() {
+            collected
+                .blob_paths
+                .insert(wm.digest.clone(), wm.host_path.clone());
+            collected.source_bytes = collected
+                .source_bytes
+                .saturating_add(wm.bytes.len() as u64);
+            attach_ws_manifest_entry(&mut collected.input_manifest, wm);
+            if let Some(t) = trace.as_mut() {
+                t.set_input_files(collected.input_manifest.len() as u32);
+            }
+            Some(wm.host_path.clone())
+        } else {
+            None
+        };
 
         let canon_mdir = canonical_manifest_dir_for_ws_rel(ws_rel.as_deref());
         let env_result = collect_normalized_env_with_options(
@@ -2136,6 +2169,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
             native_dirs: native_dirs.clone(),
             canonical_manifest_dir: canon_mdir,
             canonical_ws_root: ws_rel.as_ref().map(|_| lexical_normalize(cwd)),
+            ws_manifest_host_path,
             clippy_conf_root: None,
             synthetic_clippy_conf_dir: None,
             emit_renames: Vec::new(),
@@ -2528,6 +2562,17 @@ pub(crate) async fn run_rustdoc_test_wrapper(
                             );
                             mapping.canonical_manifest_dir = None;
                             mapping.canonical_ws_root = None;
+                            if crate::action_key::request_has_ws_manifest(&req) {
+                                remove_ws_manifest_entry(&mut req.input_manifest);
+                                if let Some(wm) = ws_manifest.as_ref() {
+                                    req.source_bytes =
+                                        req.source_bytes.saturating_sub(wm.bytes.len() as u64);
+                                }
+                                if let Some(t) = trace.as_mut() {
+                                    t.set_input_files(req.input_manifest.len() as u32);
+                                }
+                            }
+                            mapping.ws_manifest_host_path = None;
                             req.normalized_env = updated.env_vars;
                             continue 'reactive;
                         }

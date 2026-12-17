@@ -17,6 +17,9 @@ pub struct PathMapping {
     /// Optional client workspace root (`cwd`) for `"/__shardc__/ws"` when
     /// `canonical_manifest_dir` is a member path `"/__shardc__/ws/<rel>"`.
     pub canonical_ws_root: Option<PathBuf>,
+    /// Optional client path to the staged ancestor workspace root `Cargo.toml`
+    /// when `ws_manifest/Cargo.toml` is mounted at `"/__shardc__/ws/Cargo.toml"`.
+    pub ws_manifest_host_path: Option<PathBuf>,
     /// Optional client directory backing `"/__shardc__/clippy_conf"` when a
     /// `clippy.toml`/`.clippy.toml` was staged outside `CARGO_MANIFEST_DIR`.
     pub clippy_conf_root: Option<PathBuf>,
@@ -70,6 +73,7 @@ impl PathMapping {
             2 + usize::from(self.out_dir_root.is_some())
                 + usize::from(self.canonical_manifest_dir.is_some())
                 + usize::from(self.canonical_ws_root.is_some())
+                + usize::from(self.ws_manifest_host_path.is_some())
                 + usize::from(self.clippy_conf_root.is_some())
                 + self.dep_dirs.len()
                 + self.native_dirs.len()
@@ -93,6 +97,12 @@ impl PathMapping {
             pairs.push((
                 crate::action_key::CANONICAL_WS_DIR.as_bytes().to_vec(),
                 ws_root.as_os_str().as_encoded_bytes().to_vec(),
+            ));
+        }
+        if let Some(ws_manifest_path) = &self.ws_manifest_host_path {
+            pairs.push((
+                format!("{}/Cargo.toml", crate::action_key::CANONICAL_WS_DIR).into_bytes(),
+                ws_manifest_path.as_os_str().as_encoded_bytes().to_vec(),
             ));
         }
         if let Some(conf_root) = &self.clippy_conf_root {
@@ -910,6 +920,7 @@ mod tests {
             native_dirs: vec![(0, PathBuf::from("/client/native/zero"))],
             canonical_manifest_dir: None,
             canonical_ws_root: None,
+            ws_manifest_host_path: None,
             clippy_conf_root: None,
             synthetic_clippy_conf_dir: None,
             emit_renames: Vec::new(),
@@ -1626,6 +1637,7 @@ mod tests {
             native_dirs: Vec::new(),
             canonical_manifest_dir: Some("/__shardc__/ws/testing".to_string()),
             canonical_ws_root: Some(PathBuf::from("/home/u/ws")),
+            ws_manifest_host_path: None,
             clippy_conf_root: None,
             synthetic_clippy_conf_dir: None,
             emit_renames: Vec::new(),
@@ -1647,6 +1659,37 @@ mod tests {
     }
 
     #[test]
+    fn path_mapping_rewrites_ws_manifest_host_path_even_when_cwd_differs_from_ws_root() {
+        let mapping = PathMapping {
+            src_root: PathBuf::from("/home/u/ws/crates/member"),
+            out_dir_root: None,
+            emit_root: PathBuf::from("/home/u/ws/target/debug/deps"),
+            dep_dirs: Vec::new(),
+            native_dirs: Vec::new(),
+            canonical_manifest_dir: Some("/__shardc__/ws/crates/member".to_string()),
+            canonical_ws_root: Some(PathBuf::from("/home/u/ws/crates")),
+            ws_manifest_host_path: Some(PathBuf::from("/home/u/ws/Cargo.toml")),
+            clippy_conf_root: None,
+            synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
+        };
+
+        let stderr_in = b"error: reading /__shardc__/ws/Cargo.toml from /__shardc__/ws/crates/member/src/lib.rs (cwd /__shardc__/ws/other)\n";
+        let stderr_out = rewrite_stderr(stderr_in, &mapping);
+        assert_eq!(
+            String::from_utf8(stderr_out).unwrap(),
+            "error: reading /home/u/ws/Cargo.toml from /home/u/ws/crates/member/src/lib.rs (cwd /home/u/ws/crates/other)\n"
+        );
+
+        let dep_in = b"/__shardc__/emit/libm.rlib: /__shardc__/ws/crates/member/src/lib.rs /__shardc__/ws/Cargo.toml\n";
+        let dep_out = rewrite_dep_info_and_verify_env(dep_in, &mapping, &HashMap::new()).unwrap();
+        assert_eq!(
+            String::from_utf8(dep_out).unwrap(),
+            "/home/u/ws/target/debug/deps/libm.rlib: /home/u/ws/crates/member/src/lib.rs /home/u/ws/Cargo.toml\n"
+        );
+    }
+
+    #[test]
     fn path_mapping_rewrites_clippy_conf_root_and_handles_synthetic_clippy_conf_dir() {
         let mapping = PathMapping {
             src_root: PathBuf::from("/home/u/ws/crate_a"),
@@ -1656,6 +1699,7 @@ mod tests {
             native_dirs: Vec::new(),
             canonical_manifest_dir: None,
             canonical_ws_root: None,
+            ws_manifest_host_path: None,
             clippy_conf_root: Some(PathBuf::from("/home/u/ws")),
             synthetic_clippy_conf_dir: Some("/__shardc__/clippy_conf".to_string()),
             emit_renames: Vec::new(),

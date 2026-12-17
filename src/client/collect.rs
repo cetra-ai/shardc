@@ -187,6 +187,123 @@ pub fn workspace_excluded_member_dirs(manifest_dir: &Path) -> Vec<PathBuf> {
     result
 }
 
+/// Discovered ancestor workspace root `Cargo.toml` ready to attach as `ws_manifest/Cargo.toml`.
+#[derive(Debug, Clone)]
+pub(crate) struct WorkspaceRootManifest {
+    pub(crate) host_path: PathBuf,
+    pub(crate) digest: String,
+    pub(crate) bytes: Vec<u8>,
+}
+
+/// Returns `true` when `member_cargo_toml` text appears to use Cargo workspace inheritance
+/// (e.g. `foo.workspace = true`, `foo = { workspace = true, ... }`, or `version.workspace = true`).
+pub(crate) fn cargo_toml_uses_workspace_inheritance(contents: &str) -> bool {
+    let Ok(table) = toml::from_str::<toml::Table>(contents) else {
+        // Conservative fallback on malformed/future TOML syntax: look for literal token.
+        return contents.contains("workspace");
+    };
+    fn value_has_workspace_true(val: &toml::Value) -> bool {
+        match val {
+            toml::Value::Table(t) => {
+                if t.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
+                    return true;
+                }
+                t.values().any(value_has_workspace_true)
+            }
+            toml::Value::Array(arr) => arr.iter().any(value_has_workspace_true),
+            _ => false,
+        }
+    }
+    value_has_workspace_true(&toml::Value::Table(table))
+}
+
+/// Discovers the ancestor workspace root `Cargo.toml` for a non-root workspace member crate.
+pub(crate) fn discover_workspace_root_manifest(
+    manifest_dir: &Path,
+    cwd: &Path,
+    max_bytes: u64,
+) -> Option<WorkspaceRootManifest> {
+    let cwd_norm = lexical_normalize(cwd);
+    let mdir_norm = lexical_normalize(&cwd_norm.join(manifest_dir));
+
+    let member_toml_path = mdir_norm.join("Cargo.toml");
+    let member_meta = fs::metadata(&member_toml_path).ok()?;
+    if !member_meta.is_file() || member_meta.len() > max_bytes {
+        return None;
+    }
+    let member_bytes = fs::read(&member_toml_path).ok()?;
+    if member_bytes.len() as u64 > max_bytes {
+        return None;
+    }
+    let member_toml = String::from_utf8(member_bytes).ok()?;
+    if let Ok(member_table) = toml::from_str::<toml::Table>(&member_toml)
+        && member_table
+            .get("workspace")
+            .and_then(toml::Value::as_table)
+            .is_some()
+    {
+        return None;
+    }
+    if !cargo_toml_uses_workspace_inheritance(&member_toml) {
+        return None;
+    }
+
+    for ancestor in mdir_norm.ancestors().skip(1) {
+        let candidate = ancestor.join("Cargo.toml");
+        let Ok(meta) = fs::metadata(&candidate) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > max_bytes {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&candidate) else {
+            continue;
+        };
+        if bytes.len() as u64 > max_bytes {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        let Ok(table) = toml::from_str::<toml::Table>(text) else {
+            continue;
+        };
+        if table
+            .get("workspace")
+            .and_then(toml::Value::as_table)
+            .is_some()
+        {
+            let digest = blake3::hash(&bytes).to_hex().to_string();
+            return Some(WorkspaceRootManifest {
+                host_path: candidate,
+                digest,
+                bytes,
+            });
+        }
+    }
+
+    None
+}
+
+pub(crate) fn attach_ws_manifest_entry(
+    input_manifest: &mut Vec<InputFile>,
+    ws_manifest: &WorkspaceRootManifest,
+) {
+    remove_ws_manifest_entry(input_manifest);
+    input_manifest.push(InputFile {
+        canonical_path: crate::action_key::WS_MANIFEST_CANONICAL_PATH.to_string(),
+        digest: ws_manifest.digest.clone(),
+        kind: InputKind::Regular as i32,
+        is_executable: false,
+        symlink_target: String::new(),
+    });
+    input_manifest.sort_by(|a, b| a.canonical_path.cmp(&b.canonical_path));
+}
+
+pub(crate) fn remove_ws_manifest_entry(input_manifest: &mut Vec<InputFile>) {
+    input_manifest.retain(|f| f.canonical_path != crate::action_key::WS_MANIFEST_CANONICAL_PATH);
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClippyConfigSource {
     /// No `clippy.toml` or `.clippy.toml` found anywhere in search order (and `CLIPPY_CONF_DIR` unset).
@@ -3591,5 +3708,85 @@ exclude = ["crates"]
             discover_clippy_config(Some(&sub), &ws, &empty_env, 1024 * 1024).unwrap(),
             ClippyConfigSource::InSrcDir
         );
+    }
+
+    #[test]
+    fn cargo_toml_uses_workspace_inheritance_detects_inheritance_forms() {
+        assert!(cargo_toml_uses_workspace_inheritance(
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\n[dependencies]\ndep.workspace = true\n"
+        ));
+        assert!(cargo_toml_uses_workspace_inheritance(
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\n[dependencies]\ndep = { workspace = true, features = [\"a\"] }\n"
+        ));
+        assert!(cargo_toml_uses_workspace_inheritance(
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\n[target.'cfg(unix)'.dependencies]\nx = { workspace = true }\n"
+        ));
+        assert!(cargo_toml_uses_workspace_inheritance(
+            "[package]\nname = \"a\"\nversion.workspace = true\n"
+        ));
+        assert!(!cargo_toml_uses_workspace_inheritance(
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nserde = \"1.0\"\n"
+        ));
+    }
+
+    #[test]
+    fn discover_workspace_root_manifest_resolves_ancestors_and_respects_guards() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let nested_cwd = ws.join("crates/nested");
+        let member = nested_cwd.join("member");
+        let plain_member = nested_cwd.join("plain");
+        fs::create_dir_all(&member).unwrap();
+        fs::create_dir_all(&plain_member).unwrap();
+
+        let ws_toml = "[workspace]\nmembers = [\"crates/nested/member\", \"crates/nested/plain\"]\n[workspace.package]\nversion = \"0.1.0\"\n";
+        let ws_toml_path = ws.join("Cargo.toml");
+        fs::write(&ws_toml_path, ws_toml).unwrap();
+        fs::write(
+            member.join("Cargo.toml"),
+            "[package]\nname = \"member\"\nversion.workspace = true\n",
+        )
+        .unwrap();
+        fs::write(
+            plain_member.join("Cargo.toml"),
+            "[package]\nname = \"plain\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        // 1. Discovers ancestor [workspace] when cwd == ws_root.
+        let found = discover_workspace_root_manifest(&member, &ws, 1024 * 1024)
+            .expect("expected workspace root Cargo.toml");
+        assert_eq!(found.host_path, ws_toml_path);
+        assert_eq!(found.bytes, ws_toml.as_bytes());
+        assert_eq!(
+            found.digest,
+            blake3::hash(ws_toml.as_bytes()).to_hex().to_string()
+        );
+
+        // 2. Discovers ancestor [workspace] when cwd is a nested subdir.
+        let found_nested = discover_workspace_root_manifest(&member, &nested_cwd, 1024 * 1024)
+            .expect("expected workspace root Cargo.toml from nested cwd");
+        assert_eq!(found_nested.host_path, ws_toml_path);
+
+        // 3. Relative manifest_dir resolves against cwd and returns an absolute host_path.
+        let found_rel = discover_workspace_root_manifest(
+            Path::new("crates/nested/member"),
+            &ws,
+            1024 * 1024,
+        )
+        .expect("expected workspace root Cargo.toml for relative manifest_dir");
+        assert!(found_rel.host_path.is_absolute());
+        assert_eq!(found_rel.host_path, ws_toml_path);
+
+        // 4. Returns None when manifest_dir itself is the workspace root.
+        assert!(discover_workspace_root_manifest(&ws, &ws, 1024 * 1024).is_none());
+
+        // 5. Returns None when member Cargo.toml has no workspace inheritance.
+        assert!(discover_workspace_root_manifest(&plain_member, &ws, 1024 * 1024).is_none());
+
+        // 6. Returns None when root Cargo.toml exceeds max_bytes.
+        let member_len = fs::metadata(member.join("Cargo.toml")).unwrap().len();
+        assert!(member_len < ws_toml.len() as u64);
+        assert!(discover_workspace_root_manifest(&member, &ws, member_len).is_none());
     }
 }

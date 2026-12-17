@@ -14,7 +14,10 @@ use crate::cas::{
     CasStore, decode_inline_blobs_bounded, decompress_chunk, encode_blob_chunks,
 };
 use crate::client::classify::{SearchDir, lexical_normalize};
-use crate::client::collect::append_in_target_native_so_stubs_sync;
+use crate::client::collect::{
+    WorkspaceRootManifest, append_in_target_native_so_stubs_sync, attach_ws_manifest_entry,
+    remove_ws_manifest_entry,
+};
 use crate::client::daemon::{
     ClusterCapabilities, PipelinedMetadataDelivery, RemoteDaemonOutcome,
 };
@@ -1507,6 +1510,7 @@ pub(crate) struct DirectManifestEnvCtx<'a> {
     pub(crate) has_user_src_remap: bool,
     pub(crate) forced_split_debuginfo: Option<&'static str>,
     pub(crate) clippy_env_options: Option<ClippyEnvOptions<'a>>,
+    pub(crate) ws_manifest: Option<&'a WorkspaceRootManifest>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1521,6 +1525,7 @@ fn apply_direct_layout_and_env(
     preserve_manifest_env_paths: bool,
     preserve_out_dir_env_path: bool,
     has_workspace_layout_worker: bool,
+    has_ws_manifest_worker: bool,
 ) {
     let ws_rel = if preserve_manifest_env_paths
         || !has_workspace_layout_worker
@@ -1573,6 +1578,28 @@ fn apply_direct_layout_and_env(
         manifest_env_ctx.extra_dep_args,
         manifest_env_ctx.forced_split_debuginfo,
     );
+    let want_ws_manifest = has_ws_manifest_worker
+        && ws_rel
+            .as_deref()
+            .is_some_and(crate::action_key::can_stage_ws_manifest_for_rel)
+        && manifest_env_ctx.ws_manifest.is_some();
+    let had_ws_manifest = crate::action_key::request_has_ws_manifest(req);
+    if want_ws_manifest {
+        let wm = manifest_env_ctx.ws_manifest.unwrap();
+        attach_ws_manifest_entry(&mut req.input_manifest, wm);
+        if !had_ws_manifest {
+            req.source_bytes = req.source_bytes.saturating_add(wm.bytes.len() as u64);
+        }
+        mapping.ws_manifest_host_path = Some(wm.host_path.clone());
+    } else {
+        if had_ws_manifest {
+            remove_ws_manifest_entry(&mut req.input_manifest);
+            if let Some(wm) = manifest_env_ctx.ws_manifest {
+                req.source_bytes = req.source_bytes.saturating_sub(wm.bytes.len() as u64);
+            }
+        }
+        mapping.ws_manifest_host_path = None;
+    }
     mapping.canonical_manifest_dir = canon_mdir;
     mapping.canonical_ws_root = ws_rel.map(|_| lexical_normalize(cwd));
 }
@@ -1721,7 +1748,13 @@ pub(crate) async fn try_remote_execute(
         preserve_manifest_env_paths,
         preserve_out_dir_env_path,
         caps.has_workspace_layout_worker,
+        caps.has_ws_manifest_worker,
     );
+    if crate::action_key::request_has_ws_manifest(&req)
+        && let Some(wm) = manifest_env_ctx.ws_manifest
+    {
+        blobs.insert(wm.digest.clone(), wm.bytes.clone());
+    }
 
     if is_remote_link {
         base_data = if should_prepare_base_sysroot(
@@ -1960,6 +1993,7 @@ pub(crate) async fn try_remote_execute(
                                 true,
                                 preserve_out_dir_env_path,
                                 caps.has_workspace_layout_worker,
+                                caps.has_ws_manifest_worker,
                             );
                             continue 'reactive;
                         }
@@ -2001,6 +2035,7 @@ pub(crate) async fn try_remote_execute(
                                 preserve_manifest_env_paths,
                                 true,
                                 caps.has_workspace_layout_worker,
+                                caps.has_ws_manifest_worker,
                             );
                             continue 'reactive;
                         }
@@ -2035,6 +2070,7 @@ pub(crate) async fn try_remote_execute(
                                 true,
                                 preserve_out_dir_env_path,
                                 caps.has_workspace_layout_worker,
+                                caps.has_ws_manifest_worker,
                             );
                             continue 'reactive;
                         }
@@ -2199,6 +2235,7 @@ pub(crate) async fn try_remote_execute(
                                             true,
                                             preserve_out_dir_env_path,
                                             caps.has_workspace_layout_worker,
+                                            caps.has_ws_manifest_worker,
                                         );
                                         continue 'reactive;
                                     }
@@ -2240,6 +2277,7 @@ pub(crate) async fn try_remote_execute(
                                             preserve_manifest_env_paths,
                                             true,
                                             caps.has_workspace_layout_worker,
+                                            caps.has_ws_manifest_worker,
                                         );
                                         continue 'reactive;
                                     }
@@ -2274,6 +2312,7 @@ pub(crate) async fn try_remote_execute(
                                             true,
                                             preserve_out_dir_env_path,
                                             caps.has_workspace_layout_worker,
+                                            caps.has_ws_manifest_worker,
                                         );
                                         continue 'reactive;
                                     }

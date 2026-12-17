@@ -21,9 +21,11 @@ use crate::client::classify::{
     strip_incremental_codegen_args,
 };
 use crate::client::collect::{
-    ClippyConfigSource, CollectOptions, append_in_target_native_so_stubs_daemon,
+    ClippyConfigSource, CollectOptions, WorkspaceRootManifest,
+    append_in_target_native_so_stubs_daemon, attach_ws_manifest_entry,
     collect_cargo_inputs_with_daemon_options, collect_cargo_inputs_with_options,
-    detect_is_workspace_crate, discover_clippy_config,
+    detect_is_workspace_crate, discover_clippy_config, discover_workspace_root_manifest,
+    remove_ws_manifest_entry,
 };
 use crate::client::daemon::{
     ClientShardsEvent, ClusterCapabilities, DaemonClient, ExecuteRemoteStreamEvent,
@@ -2458,6 +2460,7 @@ async fn run_wrap_traced(
         let mut disable_shardable_fallback = false;
         let mut fallback_reason: Option<String> = None;
         let mut current_env_ws_rel = initial_ws_rel;
+        let mut cached_ws_manifest: Option<Option<WorkspaceRootManifest>> = None;
 
         for bundle_attempt in 0..2 {
             let use_bundles_this_attempt =
@@ -2580,6 +2583,35 @@ async fn run_wrap_traced(
                 current_env_ws_rel = ws_rel.clone();
             }
 
+            let mut ws_manifest_bytes_len: Option<u64> = None;
+            let mut ws_manifest_host_path: Option<PathBuf> = None;
+            if daemon_caps.is_some_and(|c| c.has_ws_manifest_worker)
+                && ws_rel
+                    .as_deref()
+                    .is_some_and(crate::action_key::can_stage_ws_manifest_for_rel)
+                && let Some(mdir) = manifest_dir
+                && let Some(wm) = cached_ws_manifest
+                    .get_or_insert_with(|| {
+                        discover_workspace_root_manifest(mdir, cwd, config.client.max_source_bytes)
+                    })
+                    .as_ref()
+                && collected.source_bytes.saturating_add(wm.bytes.len() as u64)
+                    <= config.client.max_source_bytes
+            {
+                collected
+                    .blob_paths
+                    .insert(wm.digest.clone(), wm.host_path.clone());
+                collected.source_bytes = collected
+                    .source_bytes
+                    .saturating_add(wm.bytes.len() as u64);
+                attach_ws_manifest_entry(&mut collected.input_manifest, wm);
+                if let Some(t) = trace.as_mut() {
+                    t.set_input_files(collected.input_manifest.len() as u32);
+                }
+                ws_manifest_bytes_len = Some(wm.bytes.len() as u64);
+                ws_manifest_host_path = Some(wm.host_path.clone());
+            }
+
             let remap_args = portable_canonical_remap_args(
                 manifest_dir,
                 classified.input_rs_is_relative,
@@ -2648,6 +2680,7 @@ async fn run_wrap_traced(
                 native_dirs: native_dirs.clone(),
                 canonical_manifest_dir: canonical_manifest_dir_for_ws_rel(ws_rel.as_deref()),
                 canonical_ws_root: ws_rel.as_ref().map(|_| lexical_normalize(cwd)),
+                ws_manifest_host_path,
                 clippy_conf_root: clippy_conf_root.clone(),
                 synthetic_clippy_conf_dir: canonical_clippy_conf_dir.map(str::to_string),
                 emit_renames: build_extra_filename_emit_renames(
@@ -3295,6 +3328,16 @@ async fn run_wrap_traced(
                             );
                             mapping.canonical_manifest_dir = None;
                             mapping.canonical_ws_root = None;
+                            if crate::action_key::request_has_ws_manifest(&req) {
+                                remove_ws_manifest_entry(&mut req.input_manifest);
+                                if let Some(len) = ws_manifest_bytes_len {
+                                    req.source_bytes = req.source_bytes.saturating_sub(len);
+                                }
+                                if let Some(t) = trace.as_mut() {
+                                    t.set_input_files(req.input_manifest.len() as u32);
+                                }
+                            }
+                            mapping.ws_manifest_host_path = None;
                             continue 'reactive;
                         }
                         break 'reactive AttemptOutcome::Fallback {
@@ -3451,6 +3494,16 @@ async fn run_wrap_traced(
                             );
                             mapping.canonical_manifest_dir = None;
                             mapping.canonical_ws_root = None;
+                            if crate::action_key::request_has_ws_manifest(&req) {
+                                remove_ws_manifest_entry(&mut req.input_manifest);
+                                if let Some(len) = ws_manifest_bytes_len {
+                                    req.source_bytes = req.source_bytes.saturating_sub(len);
+                                }
+                                if let Some(t) = trace.as_mut() {
+                                    t.set_input_files(req.input_manifest.len() as u32);
+                                }
+                            }
+                            mapping.ws_manifest_host_path = None;
                             continue 'reactive;
                         }
                         break 'reactive AttemptOutcome::Fallback {
@@ -3782,6 +3835,18 @@ async fn run_wrap_traced(
         classified.crate_name.as_deref(),
         classified.extra_filename.as_deref(),
     );
+    let ws_manifest = if is_workspace_crate && !classified.has_user_src_remap {
+        manifest_dir
+            .and_then(|mdir| {
+                discover_workspace_root_manifest(mdir, cwd, config.client.max_source_bytes)
+            })
+            .filter(|wm| {
+                collected.source_bytes.saturating_add(wm.bytes.len() as u64)
+                    <= config.client.max_source_bytes
+            })
+    } else {
+        None
+    };
     let mut mapping = PathMapping {
         src_root: collected.client_src_root,
         out_dir_root: out_dir_env_norm.clone(),
@@ -3790,6 +3855,7 @@ async fn run_wrap_traced(
         native_dirs,
         canonical_manifest_dir: None,
         canonical_ws_root: None,
+        ws_manifest_host_path: None,
         clippy_conf_root,
         synthetic_clippy_conf_dir: canonical_clippy_conf_dir.map(str::to_string),
         emit_renames,
@@ -3812,6 +3878,7 @@ async fn run_wrap_traced(
         has_user_src_remap: classified.has_user_src_remap,
         forced_split_debuginfo,
         clippy_env_options,
+        ws_manifest: ws_manifest.as_ref(),
     };
 
     match try_remote_execute(
@@ -7160,6 +7227,7 @@ async fn try_client_assembler_sharding(
             native_dirs: Vec::new(),
             canonical_manifest_dir: None,
             canonical_ws_root: None,
+            ws_manifest_host_path: None,
             clippy_conf_root: None,
             synthetic_clippy_conf_dir: None,
             emit_renames: Vec::new(),
@@ -8149,6 +8217,7 @@ mod tests {
             native_dirs: Vec::new(),
             canonical_manifest_dir: None,
             canonical_ws_root: None,
+            ws_manifest_host_path: None,
             clippy_conf_root: None,
             synthetic_clippy_conf_dir: None,
             emit_renames: Vec::new(),
@@ -8623,6 +8692,7 @@ mod tests {
             native_dirs: Vec::new(),
             canonical_manifest_dir: None,
             canonical_ws_root: None,
+            ws_manifest_host_path: None,
             clippy_conf_root: None,
             synthetic_clippy_conf_dir: None,
             emit_renames: Vec::new(),
@@ -10615,6 +10685,7 @@ mod tests {
             native_dirs: Vec::new(),
             canonical_manifest_dir: None,
             canonical_ws_root: None,
+            ws_manifest_host_path: None,
             clippy_conf_root: None,
             synthetic_clippy_conf_dir: None,
             emit_renames: Vec::new(),
@@ -10947,6 +11018,7 @@ mod tests {
             native_dirs: Vec::new(),
             canonical_manifest_dir: None,
             canonical_ws_root: None,
+            ws_manifest_host_path: None,
             clippy_conf_root: None,
             synthetic_clippy_conf_dir: None,
             emit_renames: Vec::new(),
@@ -11085,6 +11157,7 @@ mod tests {
             native_dirs: Vec::new(),
             canonical_manifest_dir: None,
             canonical_ws_root: None,
+            ws_manifest_host_path: None,
             clippy_conf_root: None,
             synthetic_clippy_conf_dir: None,
             emit_renames: Vec::new(),
@@ -12051,6 +12124,7 @@ mod tests {
             native_dirs: Vec::new(),
             canonical_manifest_dir: None,
             canonical_ws_root: None,
+            ws_manifest_host_path: None,
             clippy_conf_root: None,
             synthetic_clippy_conf_dir: None,
             emit_renames: Vec::new(),
@@ -12244,6 +12318,7 @@ mod tests {
             native_dirs: Vec::new(),
             canonical_manifest_dir: None,
             canonical_ws_root: None,
+            ws_manifest_host_path: None,
             clippy_conf_root: None,
             synthetic_clippy_conf_dir: None,
             emit_renames: Vec::new(),
@@ -12590,6 +12665,7 @@ mod tests {
             native_dirs: Vec::new(),
             canonical_manifest_dir: None,
             canonical_ws_root: None,
+            ws_manifest_host_path: None,
             clippy_conf_root: None,
             synthetic_clippy_conf_dir: None,
             emit_renames: Vec::new(),
@@ -12734,6 +12810,7 @@ mod tests {
             native_dirs: Vec::new(),
             canonical_manifest_dir: None,
             canonical_ws_root: None,
+            ws_manifest_host_path: None,
             clippy_conf_root: None,
             synthetic_clippy_conf_dir: None,
             emit_renames: Vec::new(),
@@ -13800,6 +13877,7 @@ mod tests {
             native_dirs: Vec::new(),
             canonical_manifest_dir: None,
             canonical_ws_root: None,
+            ws_manifest_host_path: None,
             clippy_conf_root: None,
             synthetic_clippy_conf_dir: None,
             emit_renames: Vec::new(),
@@ -14968,6 +15046,7 @@ mod tests {
             native_dirs: Vec::new(),
             canonical_manifest_dir: None,
             canonical_ws_root: None,
+            ws_manifest_host_path: None,
             clippy_conf_root: None,
             synthetic_clippy_conf_dir: None,
             emit_renames: Vec::new(),
@@ -15209,6 +15288,7 @@ mod tests {
             native_dirs: Vec::new(),
             canonical_manifest_dir: None,
             canonical_ws_root: None,
+            ws_manifest_host_path: None,
             clippy_conf_root: None,
             synthetic_clippy_conf_dir: None,
             emit_renames: Vec::new(),
@@ -16159,6 +16239,7 @@ mod tests {
             native_dirs: Vec::new(),
             canonical_manifest_dir: None,
             canonical_ws_root: None,
+            ws_manifest_host_path: None,
             clippy_conf_root: None,
             synthetic_clippy_conf_dir: None,
             emit_renames: Vec::new(),
