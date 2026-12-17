@@ -2795,3 +2795,399 @@ async fn cpu_budget_linux_ns_bitcode_cgu_under_cgroup_required() {
     proxy.task.abort();
     coord.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn coordinator_oom_retries_on_higher_memory_worker_with_min_memory_bytes_and_preserves_pipelined_rmeta()
+{
+    use shardc::proto::{InlineBlob, JobPipelinedMetadata, OutputFile};
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let sec_dir = TempDir::new().unwrap();
+    let (ca_pem, server_pem, server_key) = generate_ephemeral_test_pki(sec_dir.path());
+    let coord = TestCoordinator::start_https_multitenant_with_config(
+        ca_pem,
+        server_pem,
+        server_key,
+        |cfg| {
+            cfg.coordinator.require_sandboxed_workers = Some(true);
+            cfg.coordinator.enable_bitcode_sharding = false;
+        },
+    )
+    .await;
+
+    let tenant_secret = create_token(
+        &coord,
+        AuthRole::Tenant,
+        Some("acme"),
+        &["default"],
+        None,
+        "oom-retry-tenant",
+    );
+    let worker_secret = create_token(
+        &coord,
+        AuthRole::Worker,
+        None,
+        &["default"],
+        None,
+        "oom-retry-worker",
+    );
+
+    let connect_mem_worker = |worker_id: &'static str,
+                              speed_score: f64,
+                              max_job_memory_bytes: u64| {
+        let coord = &coord;
+        let worker_secret = &worker_secret;
+        async move {
+            let ch = coord.connect_channel_with_secret(worker_secret).await;
+            let mut wrk = TestCoordinator::worker_client(ch);
+            let (tx, rx) = mpsc::channel::<WorkerToCoordinator>(64);
+            tx.send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                    worker_id: worker_id.to_string(),
+                    cpu_cores: 4,
+                    max_concurrent_jobs: 4,
+                    toolchains: vec![sample_toolchain("commit-oom-retry")],
+                    glibc_version: Some(GlibcVersion {
+                        major: 2,
+                        minor: 35,
+                    }),
+                    auto_install_toolchains: false,
+                    speed_score,
+                    rtt_ms: 1.0,
+                    supports_tree_bundles: false,
+                    supports_native_linking: false,
+                    cas_advertise_url: String::new(),
+                    supports_conditional_overlapped_upload: false,
+                    tenant_pool: "default".to_string(),
+                    sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
+                    supports_manifest_dir_mount: false,
+                    supports_out_dir_mount: false,
+                    supports_workspace_layout: false,
+                    supports_ws_manifest: false,
+                    clang: None,
+                    supports_darwin_dsymutil: false,
+                    supports_darwin_llvm_ar: false,
+                    max_job_memory_bytes,
+                })),
+            })
+            .await
+            .unwrap();
+            let mut inbound = wrk
+                .worker_session(ReceiverStream::new(rx))
+                .await
+                .unwrap()
+                .into_inner();
+            let reg = inbound.message().await.unwrap().unwrap();
+            assert!(matches!(
+                reg.msg,
+                Some(coordinator_to_worker::Msg::Registered(_))
+            ));
+            (tx, inbound)
+        }
+    };
+
+    let (small_tx, mut small_in) = connect_mem_worker("small-fast", 10.0, 4 * GIB).await;
+    let (big_tx, mut big_in) = connect_mem_worker("big-slower", 5.0, 16 * GIB).await;
+
+    let mut tenant_exec =
+        TestCoordinator::exec_client(coord.connect_channel_with_secret(&tenant_secret).await);
+    let mut req = make_mock_exec_request("commit-oom-retry", "oom_crate", 100, true, 1024);
+    req.omit_output_blobs = false;
+
+    let mut stream = tenant_exec.execute(req).await.unwrap().into_inner();
+
+    // Attempt 0 lands on faster small-fast.
+    let assign0 = recv_assign_job(&mut small_in, Duration::from_secs(5)).await;
+    assert!(!assign0.disable_pipelining);
+    assert_eq!(assign0.min_memory_bytes, 0);
+
+    // small-fast emits pipelined .rmeta with a real BLAKE3 inline_blob, then OOMs.
+    let rmeta_bytes = b"pipelined-rmeta-oom-test".to_vec();
+    let rmeta_digest = blake3::hash(&rmeta_bytes).to_hex().to_string();
+    small_tx
+        .send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::JobPipelinedMetadata(
+                JobPipelinedMetadata {
+                    job_id: assign0.job_id.clone(),
+                    metadata: Some(OutputFile {
+                        rel_path: "liboom_crate.rmeta".to_string(),
+                        digest: rmeta_digest.clone(),
+                        size_bytes: rmeta_bytes.len() as u64,
+                        is_executable: false,
+                    }),
+                    json_artifact_line: b"{\"$message_type\":\"artifact\",\"artifact\":\"/__shardc__/emit/liboom_crate.rmeta\",\"emit\":\"metadata\"}\n".to_vec(),
+                    inline_blob: Some(InlineBlob {
+                        digest: rmeta_digest.clone(),
+                        data: rmeta_bytes.clone(),
+                        is_zstd: false,
+                        raw_len: rmeta_bytes.len() as u64,
+                    }),
+                },
+            )),
+        })
+        .await
+        .unwrap();
+
+    small_tx
+        .send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                job_id: assign0.job_id,
+                result: Some(ActionResult {
+                    exit_code: 137,
+                    stdout: Vec::new(),
+                    stderr: b"shardc: compilation exceeded worker memory limit (3584 MiB)\n"
+                        .to_vec(),
+                    outputs: Vec::new(),
+                    linked_glibc: None,
+                    orig_compile_ms: 0,
+                    orig_worker_speed_score: 0.0,
+                    embeds_canonical_src_path: false,
+                    embeds_canonical_out_path: false,
+                }),
+                inline_outputs: Vec::new(),
+                duration_ms: 50,
+            })),
+        })
+        .await
+        .unwrap();
+
+    // Coordinator must retry on big-slower with min_memory_bytes == 16 GiB and disable_pipelining == true.
+    let assign1 = recv_assign_job(&mut big_in, Duration::from_secs(5)).await;
+    assert_eq!(assign1.min_memory_bytes, 16 * GIB);
+    assert!(assign1.disable_pipelining);
+
+    // Even if big-slower emits a duplicate JobPipelinedMetadata, the coordinator suppresses it.
+    big_tx
+        .send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::JobPipelinedMetadata(
+                JobPipelinedMetadata {
+                    job_id: assign1.job_id.clone(),
+                    metadata: Some(OutputFile {
+                        rel_path: "liboom_crate.rmeta".to_string(),
+                        digest: rmeta_digest.clone(),
+                        size_bytes: rmeta_bytes.len() as u64,
+                        is_executable: false,
+                    }),
+                    json_artifact_line: Vec::new(),
+                    inline_blob: Some(InlineBlob {
+                        digest: rmeta_digest,
+                        data: rmeta_bytes,
+                        is_zstd: false,
+                        raw_len: 24,
+                    }),
+                },
+            )),
+        })
+        .await
+        .unwrap();
+    big_tx
+        .send(completed_job_msg(assign1.job_id, 75))
+        .await
+        .unwrap();
+
+    let mut pipelined_count = 0usize;
+    let terminal = loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), stream.message())
+            .await
+            .expect("timed out waiting for ExecuteEvent")
+            .expect("Execute stream error")
+            .expect("Execute stream ended unexpectedly");
+        match ev.event {
+            Some(execute_event::Event::AcceptedJobId(_)) => continue,
+            Some(execute_event::Event::PipelinedMetadata(_)) => {
+                pipelined_count += 1;
+            }
+            Some(other) => break other,
+            None => panic!("empty ExecuteEvent"),
+        }
+    };
+    assert_eq!(
+        pipelined_count, 1,
+        "client must receive exactly one PipelinedMetadata across OOM retry"
+    );
+    match terminal {
+        execute_event::Event::Completed(res) => {
+            assert_eq!(res.exit_code, 0);
+        }
+        other => panic!("expected Completed(exit_code=0), got {other:?}"),
+    }
+
+    drop(small_tx);
+    drop(big_tx);
+    coord.shutdown().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn client_falls_back_locally_when_all_workers_oom() {
+    use shardc::coordinator::admin_events::RUST_OOM_STDERR_MARKER;
+    use shardc::worker::toolchain::discover_toolchains;
+
+    let sec_dir = TempDir::new().unwrap();
+    let (ca_pem, server_pem, server_key) = generate_ephemeral_test_pki(sec_dir.path());
+    let coord = TestCoordinator::start_https_multitenant_with_config(
+        ca_pem.clone(),
+        server_pem,
+        server_key,
+        |cfg| {
+            cfg.coordinator.require_sandboxed_workers = Some(true);
+            cfg.coordinator.enable_bitcode_sharding = false;
+        },
+    )
+    .await;
+
+    let worker_secret = create_token(
+        &coord,
+        AuthRole::Worker,
+        None,
+        &["default"],
+        None,
+        "oom-fallback-worker",
+    );
+    let tenant_secret = create_token(
+        &coord,
+        AuthRole::Tenant,
+        Some("acme"),
+        &["default"],
+        None,
+        "oom-fallback-acme",
+    );
+    let tenant_token_file = write_auth_token_file(
+        &sec_dir.path().join("tenant.token"),
+        tenant_secret.as_str(),
+    );
+
+    let env = ClientTestEnv::new_with_stable_fallback().await;
+    let active_commit = env.active_rustc_commit().await;
+    let toolchains: Vec<ToolchainInfo> = discover_toolchains()
+        .into_iter()
+        .map(|tc| tc.info)
+        .filter(|tc| tc.commit_hash == active_commit)
+        .collect();
+    assert!(
+        !toolchains.is_empty(),
+        "expected local discover_toolchains() to include active commit {active_commit}"
+    );
+
+    let ch = coord.connect_channel_with_secret(&worker_secret).await;
+    let mut wrk = TestCoordinator::worker_client(ch);
+    let (w_tx, w_rx) = mpsc::channel::<WorkerToCoordinator>(64);
+    w_tx.send(WorkerToCoordinator {
+        msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+            worker_id: "w-oom-only".to_string(),
+            cpu_cores: 4,
+            max_concurrent_jobs: 4,
+            toolchains,
+            glibc_version: detect_glibc_version(),
+            auto_install_toolchains: false,
+            speed_score: 5.0,
+            rtt_ms: 1.0,
+            supports_tree_bundles: true,
+            supports_native_linking: true,
+            cas_advertise_url: String::new(),
+            supports_conditional_overlapped_upload: false,
+            tenant_pool: "default".to_string(),
+            sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
+            supports_manifest_dir_mount: true,
+            supports_out_dir_mount: true,
+            supports_workspace_layout: true,
+            supports_ws_manifest: true,
+            clang: None,
+            supports_darwin_dsymutil: false,
+            supports_darwin_llvm_ar: false,
+            max_job_memory_bytes: 3584 * 1024 * 1024,
+        })),
+    })
+    .await
+    .unwrap();
+    let mut w_in = wrk
+        .worker_session(ReceiverStream::new(w_rx))
+        .await
+        .unwrap()
+        .into_inner();
+    let reg = w_in.message().await.unwrap().unwrap();
+    assert!(matches!(
+        reg.msg,
+        Some(coordinator_to_worker::Msg::Registered(_))
+    ));
+
+    let worker_task = tokio::spawn(async move {
+        while let Ok(Some(msg)) = w_in.message().await {
+            if let Some(coordinator_to_worker::Msg::AssignJob(aj)) = msg.msg {
+                let _ = w_tx
+                    .send(WorkerToCoordinator {
+                        msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                            job_id: aj.job_id,
+                            result: Some(ActionResult {
+                                exit_code: 137,
+                                stdout: Vec::new(),
+                                stderr: format!("{RUST_OOM_STDERR_MARKER} (3584 MiB)\n")
+                                    .into_bytes(),
+                                outputs: Vec::new(),
+                                linked_glibc: None,
+                                orig_compile_ms: 0,
+                                orig_worker_speed_score: 0.0,
+                                embeds_canonical_src_path: false,
+                                embeds_canonical_out_path: false,
+                            }),
+                            inline_outputs: Vec::new(),
+                            duration_ms: 25,
+                        })),
+                    })
+                    .await;
+            }
+        }
+    });
+
+    let ws = TempDir::new().unwrap();
+    write_file(
+        &ws.path().join("Cargo.toml"),
+        "[package]\nname = \"oom_fallback_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        &ws.path().join("src/lib.rs"),
+        "pub fn answer() -> u32 { 42 }\n",
+    );
+
+    let cfg_path = sec_dir.path().join("shardc-client.toml");
+    write_file(
+        &cfg_path,
+        &format!(
+            "[client]\ncoordinator_url = \"{}\"\ntls_ca_cert = \"{}\"\nauth_token_file = \"{}\"\n",
+            coord.coord_url,
+            ca_pem.display(),
+            tenant_token_file.display(),
+        ),
+    );
+
+    let target_dir = ws.path().join("target");
+    let trace_file = ws.path().join("trace.jsonl");
+    let mut cmd = env.shardc_command(
+        ws.path(),
+        &[
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "cargo",
+            "build",
+            "--lib",
+        ],
+    );
+    cmd.env("CARGO_TARGET_DIR", &target_dir)
+        .env("SHARDC_TRACE_FILE", &trace_file);
+
+    let out = cmd.output().await.unwrap();
+    assert_output_ok(&out, "client local fallback when all workers OOM");
+
+    let recs = parse_trace_jsonl(&trace_file);
+    let lib_rec = recs
+        .iter()
+        .find(|r| r.crate_name.as_deref() == Some("oom_fallback_lib") && !r.is_build_script)
+        .unwrap_or_else(|| panic!("missing TraceRecord for oom_fallback_lib in {recs:?}"));
+    assert_eq!(lib_rec.exit_code, 0);
+    assert_eq!(lib_rec.outcome, "local_fallback");
+    assert_eq!(lib_rec.fallback_reason.as_deref(), Some("worker_oom"));
+
+    env.shutdown_daemon().await;
+    worker_task.abort();
+    coord.shutdown().await;
+}

@@ -1189,6 +1189,31 @@ pub(crate) fn try_finalize_remote(
                 }
             } else {
                 drop(uds_claim_guard);
+                if crate::coordinator::admin_events::is_rust_oom_completion(
+                    result.exit_code,
+                    &result.stderr,
+                ) {
+                    tracing::warn!(
+                        exit_code = result.exit_code,
+                        "remote worker exceeded memory limit; falling back to local rustc"
+                    );
+                    if let Some(t) = trace {
+                        t.set_fallback("worker_oom".to_string());
+                    }
+                    return FinalizeRemoteOutcome::Fallback {
+                        missing_native_libs: Vec::new(),
+                        missing_env_keys: Vec::new(),
+                        manifest_env_key: None,
+                        disable_shardable_fallback: true,
+                        canonical_src_path_leak: false,
+                        canonical_out_path_leak: false,
+                        reason: Some("worker_oom".to_string()),
+                        user_notice: Some(
+                            "remote worker ran out of memory; falling back to local rustc"
+                                .to_string(),
+                        ),
+                    };
+                }
                 let mut stderr = rewrite_stderr(&result.stderr, mapping);
                 if should_fallback_on_compile_error(&stderr, manifest_dir, cwd, client_env) {
                     tracing::debug!(
@@ -2392,6 +2417,19 @@ pub(crate) async fn try_remote_execute(
                                 Err(MaterializeError::Other(err)) => return Err(err),
                             }
                         } else {
+                            if crate::coordinator::admin_events::is_rust_oom_completion(
+                                result.exit_code,
+                                &result.stderr,
+                            ) {
+                                tracing::warn!(
+                                    exit_code = result.exit_code,
+                                    "remote worker exceeded memory limit during direct execution; falling back locally"
+                                );
+                                return Ok(RemoteExecuteOutcome::Fallback {
+                                    disable_shardable_fallback: true,
+                                    reason: Some("worker_oom".to_string()),
+                                });
+                            }
                             let stderr = rewrite_stderr(&result.stderr, mapping);
                             if should_fallback_on_compile_error(
                                 &stderr,

@@ -198,6 +198,28 @@ pub fn extract_rust_oom_message(stderr: &[u8]) -> String {
         .unwrap_or_else(|| text.trim().to_string())
 }
 
+/// Extracts the MiB limit from a worker OOM diagnostic line such as
+/// `shardc: compilation exceeded worker memory limit (3584 MiB)` and returns
+/// it in bytes (`limit_mib * 1024 * 1024`). Scans lines in reverse (mirroring
+/// `extract_rust_oom_message`) so earlier compiler output cannot shadow the
+/// appended worker diagnostic. Returns `None` if no parenthesized MiB value is present.
+pub fn parse_rust_oom_limit_bytes(stderr: &[u8]) -> Option<u64> {
+    let text = String::from_utf8_lossy(stderr);
+    let line = text
+        .lines()
+        .rev()
+        .find(|line| line.contains(RUST_OOM_STDERR_MARKER))?;
+    let (_, after_marker) = line.split_once(RUST_OOM_STDERR_MARKER)?;
+    let open = after_marker.find('(')?;
+    let rest = &after_marker[open + 1..];
+    let close = rest.find(" MiB)")?;
+    let mib: u64 = rest[..close].trim().parse().ok()?;
+    if mib == 0 {
+        return None;
+    }
+    mib.checked_mul(1024 * 1024)
+}
+
 /// Returns `true` when a worker error string represents a normal client/coordinator
 /// cancellation rather than an infrastructure or execution failure.
 pub fn is_cancellation_reason(reason: &str) -> bool {
@@ -396,5 +418,42 @@ mod tests {
         assert!(is_cancellation_reason("client canceled request"));
         assert!(is_cancellation_reason("Job Cancelled by coordinator"));
         assert!(!is_cancellation_reason("worker disconnected"));
+    }
+
+    #[test]
+    fn parse_rust_oom_limit_bytes_extracts_mib_and_handles_missing_or_malformed() {
+        assert_eq!(
+            parse_rust_oom_limit_bytes(
+                b"shardc: compilation exceeded worker memory limit (3584 MiB)\n"
+            ),
+            Some(3584 * 1024 * 1024)
+        );
+        // Earlier compiler output mentioning the marker must not shadow the appended worker line.
+        assert_eq!(
+            parse_rust_oom_limit_bytes(
+                b"note: shardc: compilation exceeded worker memory limit (999 MiB)\n\
+                  shardc: compilation exceeded worker memory limit (4096 MiB)\n"
+            ),
+            Some(4096 * 1024 * 1024)
+        );
+        assert_eq!(
+            parse_rust_oom_limit_bytes(b"shardc: compilation exceeded worker memory limit\n"),
+            None
+        );
+        assert_eq!(
+            parse_rust_oom_limit_bytes(b"shardc: compilation exceeded worker memory limit (0 MiB)\n"),
+            None
+        );
+        assert_eq!(
+            parse_rust_oom_limit_bytes(
+                b"shardc: compilation exceeded worker memory limit (abc MiB)\n"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_rust_oom_limit_bytes(b"unrelated compiler error (3584 MiB)\n"),
+            None
+        );
+        assert_eq!(parse_rust_oom_limit_bytes(b""), None);
     }
 }

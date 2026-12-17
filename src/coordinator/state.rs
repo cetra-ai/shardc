@@ -546,6 +546,7 @@ pub struct AssignedJob {
     pub owner_token_id: Option<String>,
     pub speed_score: f64,
     pub supports_conditional_overlapped_upload: bool,
+    pub max_job_memory_bytes: u64,
     pub worker_tx: mpsc::Sender<Result<CoordinatorToWorker, Status>>,
     pub event_rx: mpsc::UnboundedReceiver<JobEvent>,
     pub parallel_frontend_threads: u32,
@@ -637,6 +638,7 @@ struct WorkerSessionEntry {
     sandbox_mode: String,
     cpu_cores: u32,
     max_concurrent_jobs: u32,
+    max_job_memory_bytes: u64,
     toolchains: Vec<ToolchainInfo>,
     clang: Option<ClangToolchainInfo>,
     glibc_version: Option<GlibcVersion>,
@@ -916,6 +918,7 @@ struct RustWaiterSpec {
     require_darwin_dsymutil: bool,
     require_clippy: bool,
     require_rustdoc: bool,
+    min_job_memory_bytes: u64,
 }
 
 #[derive(Debug)]
@@ -1888,6 +1891,7 @@ impl CoordinatorState {
         inner: &mut RegistryInner,
         req: &ExecuteRequest,
         exclude_worker_id: Option<&str>,
+        min_job_memory_bytes: u64,
         access: DispatchAccess,
     ) -> QueueWaiterGuard {
         let needs_glibc = request_needs_glibc(req);
@@ -1926,6 +1930,7 @@ impl CoordinatorState {
             require_darwin_dsymutil,
             require_clippy,
             require_rustdoc,
+            min_job_memory_bytes,
         }));
         self.insert_waiter_entry_locked(inner, kind, exclude_worker_id, clamped_est_ms, access)
     }
@@ -1975,13 +1980,23 @@ impl CoordinatorState {
         access: DispatchAccess,
     ) -> QueueWaiterGuard {
         let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
-        self.insert_queue_waiter_locked(&mut inner, req, exclude_worker_id, access)
+        self.insert_queue_waiter_locked(&mut inner, req, exclude_worker_id, 0, access)
     }
 
     pub fn try_register_queue_waiter_with_access(
         self: &Arc<Self>,
         req: &ExecuteRequest,
         exclude_worker_id: Option<&str>,
+        access: DispatchAccess,
+    ) -> Option<QueueWaiterGuard> {
+        self.try_register_queue_waiter_with_memory_floor(req, exclude_worker_id, 0, access)
+    }
+
+    pub fn try_register_queue_waiter_with_memory_floor(
+        self: &Arc<Self>,
+        req: &ExecuteRequest,
+        exclude_worker_id: Option<&str>,
+        min_job_memory_bytes: u64,
         access: DispatchAccess,
     ) -> Option<QueueWaiterGuard> {
         let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
@@ -1995,7 +2010,13 @@ impl CoordinatorState {
                 return None;
             }
         }
-        Some(self.insert_queue_waiter_locked(&mut inner, req, exclude_worker_id, access))
+        Some(self.insert_queue_waiter_locked(
+            &mut inner,
+            req,
+            exclude_worker_id,
+            min_job_memory_bytes,
+            access,
+        ))
     }
 
     pub fn register_worker(
@@ -2129,6 +2150,7 @@ impl CoordinatorState {
                 sandbox_mode,
                 cpu_cores: reg.cpu_cores,
                 max_concurrent_jobs: reg.max_concurrent_jobs.max(1),
+                max_job_memory_bytes: reg.max_job_memory_bytes,
                 toolchains: reg.toolchains,
                 clang: reg.clang,
                 glibc_version: reg.glibc_version,
@@ -3046,6 +3068,25 @@ impl CoordinatorState {
         allow_parallel_frontend: bool,
         access: &DispatchAccess,
     ) -> AssignDecision {
+        self.try_assign_job_for_waiter_with_memory_floor(
+            req,
+            exclude_worker_id,
+            0,
+            waiter_guard,
+            allow_parallel_frontend,
+            access,
+        )
+    }
+
+    pub fn try_assign_job_for_waiter_with_memory_floor(
+        &self,
+        req: &ExecuteRequest,
+        exclude_worker_id: Option<&str>,
+        min_job_memory_bytes: u64,
+        waiter_guard: Option<&QueueWaiterGuard>,
+        allow_parallel_frontend: bool,
+        access: &DispatchAccess,
+    ) -> AssignDecision {
         if req.rustc_commit_hash == "unknown" || req.rustc_commit_hash.is_empty() {
             return AssignDecision::NoEligibleWorker {
                 auto_install_targets: Vec::new(),
@@ -3068,6 +3109,8 @@ impl CoordinatorState {
             .filter(|w| {
                 worker_matches_access(w, access)
                     && exclude_worker_id.is_none_or(|ex| w.worker_id != ex)
+                    && (min_job_memory_bytes == 0
+                        || w.max_job_memory_bytes >= min_job_memory_bytes)
                     && matches_requirements(
                         w,
                         req,
@@ -3105,7 +3148,10 @@ impl CoordinatorState {
                     .retain(|_, ts| now.saturating_duration_since(*ts) < wait_ttl);
                 let mut candidate_workers = Vec::new();
                 for w in workers.values() {
-                    if !worker_eligible_for_auto_install(w, req, access) {
+                    if (min_job_memory_bytes > 0
+                        && w.max_job_memory_bytes < min_job_memory_bytes)
+                        || !worker_eligible_for_auto_install(w, req, access)
+                    {
                         continue;
                     }
                     let key = (
@@ -3234,14 +3280,21 @@ impl CoordinatorState {
                             (w.max_concurrent_jobs as usize).saturating_sub(worker_active_load(w))
                         })
                 };
-                cmp_single_job_worker(
-                    a,
-                    free_for(a),
-                    b,
-                    free_for(b),
-                    unit_work_ms,
-                    Some(access.namespace.as_str()),
-                )
+                let mem_ord = if min_job_memory_bytes > 0 {
+                    b.max_job_memory_bytes.cmp(&a.max_job_memory_bytes)
+                } else {
+                    std::cmp::Ordering::Equal
+                };
+                mem_ord.then_with(|| {
+                    cmp_single_job_worker(
+                        a,
+                        free_for(a),
+                        b,
+                        free_for(b),
+                        unit_work_ms,
+                        Some(access.namespace.as_str()),
+                    )
+                })
             })
             .map(|w| w.worker_id.clone())
             .expect("free_candidates non-empty");
@@ -3334,6 +3387,7 @@ impl CoordinatorState {
         let session_id = worker.session_id;
         let owner_token_id = worker.owner_token_id.clone();
         let supports_conditional_overlapped_upload = worker.supports_conditional_overlapped_upload;
+        let max_job_memory_bytes = worker.max_job_memory_bytes;
         let worker_tx = worker.tx.clone();
         inner.in_flight_jobs.insert(
             job_id.clone(),
@@ -3360,6 +3414,7 @@ impl CoordinatorState {
             owner_token_id,
             speed_score,
             supports_conditional_overlapped_upload,
+            max_job_memory_bytes,
             worker_tx,
             event_rx,
             parallel_frontend_threads,
@@ -4000,6 +4055,7 @@ impl CoordinatorState {
         let owner_token_id = worker.owner_token_id.clone();
         let supports_conditional_overlapped_upload =
             worker.supports_conditional_overlapped_upload;
+        let max_job_memory_bytes = worker.max_job_memory_bytes;
         let worker_tx = worker.tx.clone();
         inner.in_flight_jobs.insert(
             job_id.clone(),
@@ -4025,6 +4081,7 @@ impl CoordinatorState {
             owner_token_id,
             speed_score,
             supports_conditional_overlapped_upload,
+            max_job_memory_bytes,
             worker_tx,
             event_rx,
             parallel_frontend_threads,
@@ -7315,18 +7372,29 @@ fn reserve_waiter_slot(
         return None;
     }
     let unit_work_ms = request_unit_work_ms(est_ms, &matching);
+    let prefer_larger_memory = matches!(
+        &waiter.kind,
+        WaiterKind::Rust(spec) if spec.min_job_memory_bytes > 0
+    );
     let chosen_id = matching
         .iter()
         .copied()
         .min_by(|a, b| {
-            cmp_single_job_worker(
-                a,
-                free_counts[&a.worker_id],
-                b,
-                free_counts[&b.worker_id],
-                unit_work_ms,
-                Some(waiter.access.namespace.as_str()),
-            )
+            let mem_ord = if prefer_larger_memory {
+                b.max_job_memory_bytes.cmp(&a.max_job_memory_bytes)
+            } else {
+                std::cmp::Ordering::Equal
+            };
+            mem_ord.then_with(|| {
+                cmp_single_job_worker(
+                    a,
+                    free_counts[&a.worker_id],
+                    b,
+                    free_counts[&b.worker_id],
+                    unit_work_ms,
+                    Some(waiter.access.namespace.as_str()),
+                )
+            })
         })
         .map(|w| w.worker_id.clone())?;
     if let Some(free) = free_counts.get_mut(&chosen_id) {
@@ -7781,6 +7849,9 @@ fn worker_eligible_for_auto_install_spec(
     if w.draining || !w.auto_install_toolchains || !worker_matches_access(w, access) {
         return false;
     }
+    if spec.min_job_memory_bytes > 0 && w.max_job_memory_bytes < spec.min_job_memory_bytes {
+        return false;
+    }
     if spec.requires_tree_bundles && !w.supports_tree_bundles {
         return false;
     }
@@ -7870,31 +7941,35 @@ fn waiter_matches_worker(waiter: &QueuedWaiter, worker: &WorkerSessionEntry) -> 
         return false;
     }
     match &waiter.kind {
-        WaiterKind::Rust(spec) => worker_matches_spec(
-            worker,
-            &spec.rustc_release,
-            &spec.rustc_commit_hash,
-            &spec.host_triple,
-            &spec.llvm_version,
-            &spec.target_triple,
-            spec.min_worker_glibc.as_ref(),
-            spec.max_worker_glibc.as_ref(),
-            spec.link_mode,
-            spec.needs_glibc,
-            spec.requires_host_abi,
-            spec.requires_tree_bundles,
-            spec.requires_manifest_dir_mount,
-            spec.requires_out_dir_mount,
-            spec.requires_workspace_layout,
-            spec.requires_ws_manifest,
-            false,
-            spec.require_cranelift,
-            None,
-            spec.require_darwin_dsymutil,
-            false,
-            spec.require_clippy,
-            spec.require_rustdoc,
-        ),
+        WaiterKind::Rust(spec) => {
+            (spec.min_job_memory_bytes == 0
+                || worker.max_job_memory_bytes >= spec.min_job_memory_bytes)
+                && worker_matches_spec(
+                    worker,
+                    &spec.rustc_release,
+                    &spec.rustc_commit_hash,
+                    &spec.host_triple,
+                    &spec.llvm_version,
+                    &spec.target_triple,
+                    spec.min_worker_glibc.as_ref(),
+                    spec.max_worker_glibc.as_ref(),
+                    spec.link_mode,
+                    spec.needs_glibc,
+                    spec.requires_host_abi,
+                    spec.requires_tree_bundles,
+                    spec.requires_manifest_dir_mount,
+                    spec.requires_out_dir_mount,
+                    spec.requires_workspace_layout,
+                    spec.requires_ws_manifest,
+                    false,
+                    spec.require_cranelift,
+                    None,
+                    spec.require_darwin_dsymutil,
+                    false,
+                    spec.require_clippy,
+                    spec.require_rustdoc,
+                )
+        }
         WaiterKind::C {
             target_triple,
             language,
@@ -10074,6 +10149,7 @@ mod tests {
                 sandbox_mode: crate::config::SANDBOX_MODE_NONE.to_string(),
                 cpu_cores: 8,
                 max_concurrent_jobs: 8,
+                max_job_memory_bytes: 0,
                 active_jobs: HashSet::new(),
                 active_bitcode_tasks: HashSet::new(),
                 reserved_extra_slots: HashMap::new(),
@@ -18181,5 +18257,161 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn try_assign_job_with_memory_floor_filters_and_prefers_largest_memory_worker() {
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                require_sandboxed_workers: Some(false),
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+        let access = state.legacy_dispatch_access();
+
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        let reg_worker = |id: &str, max_job_memory_bytes: u64, speed_score: f64| {
+            let (tx, _rx) = mpsc::channel(8);
+            let (sd_tx, _sd_rx) = oneshot::channel();
+            let sid = state.alloc_session_id();
+            state.register_worker(
+                sid,
+                WorkerRegister {
+                    worker_id: id.to_string(),
+                    cpu_cores: 4,
+                    max_concurrent_jobs: 1,
+                    toolchains: vec![sharding_toolchain(false)],
+                    auto_install_toolchains: true,
+                    speed_score,
+                    tenant_pool: "default".to_string(),
+                    sandbox_mode: crate::config::SANDBOX_MODE_NONE.to_string(),
+                    max_job_memory_bytes,
+                    ..Default::default()
+                },
+                tx,
+                sd_tx,
+            );
+            sid
+        };
+
+        let _sid_legacy = reg_worker("w-legacy", 0, 100.0);
+        let sid_small = reg_worker("w-small", 3584 * MIB, 80.0);
+        let sid_med = reg_worker("w-med", 6963 * MIB, 50.0);
+        let sid_large = reg_worker("w-large", 16 * GIB, 10.0);
+
+        let req = sharding_request();
+
+        // 1. With floor=0, normal ranking picks the fastest worker (w-legacy).
+        let j0 = match state.try_assign_job_for_waiter_with_memory_floor(
+            &req, None, 0, None, false, &access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned on floor=0, got {other:?}"),
+        };
+        assert_eq!(j0.worker_id, "w-legacy");
+        assert_eq!(j0.max_job_memory_bytes, 0);
+        state.finish_job(1, &j0.job_id, JobEvent::Failed("done".to_string()));
+
+        // 2. With floor = 3584 MiB + 1, legacy(0) and small(3584 MiB) are excluded,
+        // and larger-memory w-large(16 GiB) wins over faster w-med(~6.8 GiB).
+        let floor_after_3584 = 3584 * MIB + 1;
+        let j_large = match state.try_assign_job_for_waiter_with_memory_floor(
+            &req,
+            None,
+            floor_after_3584,
+            None,
+            false,
+            &access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned on floor_after_3584, got {other:?}"),
+        };
+        assert_eq!(j_large.worker_id, "w-large");
+        assert_eq!(j_large.max_job_memory_bytes, 16 * GIB);
+
+        // 3. With w-large busy and floor = 8 GiB, w-med(~6.8 GiB) is too small, so decision is Busy.
+        // Also occupy w-med and w-small so we can prove freeing them does not wake the 8 GiB waiter.
+        let j_med = match state.try_assign_job_for_waiter_with_memory_floor(
+            &req,
+            Some("w-legacy"),
+            3584 * MIB + 1,
+            None,
+            false,
+            &access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected w-med assigned, got {other:?}"),
+        };
+        assert_eq!(j_med.worker_id, "w-med");
+
+        let j_small = match state.try_assign_job_for_waiter_with_memory_floor(
+            &req,
+            Some("w-legacy"),
+            3584 * MIB,
+            None,
+            false,
+            &access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected w-small assigned, got {other:?}"),
+        };
+        assert_eq!(j_small.worker_id, "w-small");
+
+        match state.try_assign_job_for_waiter_with_memory_floor(
+            &req,
+            None,
+            8 * GIB,
+            None,
+            false,
+            &access,
+        ) {
+            AssignDecision::Busy => {}
+            other => panic!("expected Busy when only w-large satisfies 8 GiB and is busy, got {other:?}"),
+        }
+
+        let waiter = state
+            .try_register_queue_waiter_with_memory_floor(&req, None, 8 * GIB, access.clone())
+            .expect("waiter registered");
+        let notified = waiter.notified_owned();
+        tokio::pin!(notified);
+
+        // Freeing small and medium workers must not wake the 8 GiB OOM retry waiter.
+        state.finish_job(sid_small, &j_small.job_id, JobEvent::Failed("done".to_string()));
+        state.finish_job(sid_med, &j_med.job_id, JobEvent::Failed("done".to_string()));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut notified)
+                .await
+                .is_err(),
+            "freeing small/medium workers must not wake 8 GiB OOM waiter"
+        );
+
+        // Freeing w-large must wake the 8 GiB OOM waiter.
+        state.finish_job(sid_large, &j_large.job_id, JobEvent::Failed("done".to_string()));
+        tokio::time::timeout(Duration::from_secs(1), &mut notified)
+            .await
+            .expect("freeing w-large must wake 8 GiB OOM waiter");
+        drop(waiter);
+
+        // 4. With floor = 32 GiB (above every worker), returns NoEligibleWorker with no auto-install targets.
+        match state.try_assign_job_for_waiter_with_memory_floor(
+            &req,
+            None,
+            32 * GIB,
+            None,
+            false,
+            &access,
+        ) {
+            AssignDecision::NoEligibleWorker {
+                auto_install_targets,
+            } => {
+                assert!(auto_install_targets.is_empty());
+            }
+            other => panic!("expected NoEligibleWorker for 32 GiB floor, got {other:?}"),
+        }
     }
 }

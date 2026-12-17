@@ -2376,6 +2376,17 @@ pub(crate) async fn run_rustdoc_test_wrapper(
                                 }
                             }
                         }
+                        if crate::coordinator::admin_events::is_rust_oom_completion(
+                            result.exit_code,
+                            &result.stderr,
+                        ) {
+                            tracing::warn!(
+                                exit_code = result.exit_code,
+                                "remote rustdoc worker exceeded memory limit; falling back locally"
+                            );
+                            fallback_reason = "worker_oom".to_string();
+                            break 'bundle;
+                        }
                         if should_fallback_on_compile_error_streams(
                             &rewritten_stdout,
                             &rewritten_stderr,

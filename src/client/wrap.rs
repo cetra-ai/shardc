@@ -7348,6 +7348,13 @@ async fn try_client_assembler_sharding(
                 stderr,
             }) => {
                 let stderr = rewrite_stderr(&stderr, &mapping);
+                if crate::coordinator::admin_events::is_rust_oom_completion(exit_code, &stderr) {
+                    tracing::warn!(
+                        exit_code,
+                        "remote sharded worker exceeded memory limit; falling back locally"
+                    );
+                    return Ok(None);
+                }
                 if should_fallback_on_compile_error(&stderr, manifest_dir, cwd, client_env) {
                     if config.client.auto_env_discovery {
                         let missing_env_keys =
@@ -7822,6 +7829,15 @@ async fn try_client_assembler_sharding(
                         )
                         .await;
                         let stderr = rewrite_stderr(&stderr, &mapping);
+                        if crate::coordinator::admin_events::is_rust_oom_completion(
+                            exit_code, &stderr,
+                        ) {
+                            tracing::warn!(
+                                exit_code,
+                                "remote sharded worker exceeded memory limit; falling back locally"
+                            );
+                            return Ok(None);
+                        }
                         if should_fallback_on_compile_error(&stderr, manifest_dir, cwd, client_env)
                         {
                             if config.client.auto_env_discovery {
@@ -15502,6 +15518,95 @@ mod tests {
             }
             _ => panic!("expected Completed for output_blobs .d when pipelined_emitted is Some"),
         }
+    }
+
+    #[test]
+    fn try_finalize_remote_falls_back_on_worker_oom_with_disable_shardable_fallback() {
+        let tmp = TempDir::new().unwrap();
+        let src_root = tmp.path().join("src");
+        let emit_root = tmp.path().join("emit");
+        fs::create_dir_all(&src_root).unwrap();
+        fs::create_dir_all(&emit_root).unwrap();
+
+        let dag_store = DagStore::new(tmp.path().join("dag"));
+        let mapping = PathMapping {
+            src_root: src_root.clone(),
+            out_dir_root: None,
+            emit_root: emit_root.clone(),
+            dep_dirs: Vec::new(),
+            native_dirs: Vec::new(),
+            canonical_manifest_dir: None,
+            canonical_ws_root: None,
+            ws_manifest_host_path: None,
+            clippy_conf_root: None,
+            synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
+        };
+        let client_env = HashMap::new();
+        let mut trace = crate::client::trace::TraceSession::start(None, &[]);
+
+        let outcome = try_finalize_remote(
+            Ok(RemoteDaemonOutcome::Completed {
+                result: ActionResult {
+                    exit_code: 137,
+                    stdout: Vec::new(),
+                    stderr: b"shardc: compilation exceeded worker memory limit (3584 MiB)\n"
+                        .to_vec(),
+                    outputs: Vec::new(),
+                    linked_glibc: None,
+                    orig_compile_ms: 0,
+                    orig_worker_speed_score: 0.0,
+                    embeds_canonical_src_path: false,
+                    embeds_canonical_out_path: false,
+                },
+                output_blobs: HashMap::new(),
+                staged_output_files: HashMap::new(),
+                uds_claim_guard: None,
+                from_action_cache: false,
+                was_sharded: false,
+                stats: Default::default(),
+            }),
+            &mapping,
+            Some(&src_root),
+            &src_root,
+            &client_env,
+            &dag_store,
+            &[],
+            &[],
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            None,
+            false,
+            &HashMap::new(),
+            None,
+            Some(&mut trace),
+        );
+        match outcome {
+            FinalizeRemoteOutcome::Fallback {
+                disable_shardable_fallback,
+                reason,
+                user_notice,
+                ..
+            } => {
+                assert!(disable_shardable_fallback);
+                assert_eq!(reason.as_deref(), Some("worker_oom"));
+                assert_eq!(
+                    user_notice.as_deref(),
+                    Some("remote worker ran out of memory; falling back to local rustc")
+                );
+            }
+            _ => panic!("expected Fallback on worker OOM"),
+        }
+        let rec = trace.into_record(0);
+        assert_eq!(rec.outcome, "local_fallback");
+        assert_eq!(rec.fallback_reason.as_deref(), Some("worker_oom"));
     }
 
     #[test]

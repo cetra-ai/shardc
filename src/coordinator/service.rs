@@ -5560,6 +5560,11 @@ enum ShardedAttemptOutcome {
         reason: String,
         failed_worker_id: Option<String>,
         disable_parallel_frontend: bool,
+        oom_min_memory_bytes: u64,
+        /// Saved `(result, duration_ms, cpu_ms)` when falling back from an OOM kill,
+        /// so `execute` can record usage and return the real OOM diagnostic if no
+        /// higher-memory worker is available.
+        saved_oom_result: Option<(ActionResult, u64, u64)>,
     },
     ClientDisconnected,
 }
@@ -5685,7 +5690,7 @@ async fn handle_w0_terminal_event(
                             return ShardedAttemptOutcome::FallbackUnsharded {
                                 reason,
                                 failed_worker_id: None,
-                                disable_parallel_frontend: false,
+                                disable_parallel_frontend: false, oom_min_memory_bytes: 0, saved_oom_result: None,
                             };
                         }
                         let skip_digests: Vec<String> = bytes.keys().cloned().collect();
@@ -5700,7 +5705,7 @@ async fn handle_w0_terminal_event(
                         return ShardedAttemptOutcome::FallbackUnsharded {
                             reason,
                             failed_worker_id: Some(w0_worker_id.to_string()),
-                            disable_parallel_frontend: false,
+                            disable_parallel_frontend: false, oom_min_memory_bytes: 0, saved_oom_result: None,
                         };
                     }
                     Err(err) => {
@@ -5710,7 +5715,7 @@ async fn handle_w0_terminal_event(
                         return ShardedAttemptOutcome::FallbackUnsharded {
                             reason,
                             failed_worker_id: Some(w0_worker_id.to_string()),
-                            disable_parallel_frontend: false,
+                            disable_parallel_frontend: false, oom_min_memory_bytes: 0, saved_oom_result: None,
                         };
                     }
                 }
@@ -5733,7 +5738,7 @@ async fn handle_w0_terminal_event(
                     return ShardedAttemptOutcome::FallbackUnsharded {
                         reason: "assembler job outputs missing from CAS".to_string(),
                         failed_worker_id: Some(w0_worker_id.to_string()),
-                        disable_parallel_frontend: false,
+                        disable_parallel_frontend: false, oom_min_memory_bytes: 0, saved_oom_result: None,
                     };
                 }
             };
@@ -5744,7 +5749,7 @@ async fn handle_w0_terminal_event(
                 return ShardedAttemptOutcome::FallbackUnsharded {
                     reason: format!("failed to persist assembler output CAS visibility: {err}"),
                     failed_worker_id: None,
-                    disable_parallel_frontend: false,
+                    disable_parallel_frontend: false, oom_min_memory_bytes: 0, saved_oom_result: None,
                 };
             }
             state.pin_digests_for_session_in(
@@ -5829,7 +5834,7 @@ async fn handle_w0_terminal_event(
             ShardedAttemptOutcome::FallbackUnsharded {
                 reason,
                 failed_worker_id: Some(w0_worker_id.to_string()),
-                disable_parallel_frontend: false,
+                disable_parallel_frontend: false, oom_min_memory_bytes: 0, saved_oom_result: None,
             }
         }
         None => {
@@ -5838,7 +5843,7 @@ async fn handle_w0_terminal_event(
             ShardedAttemptOutcome::FallbackUnsharded {
                 reason,
                 failed_worker_id: Some(w0_worker_id.to_string()),
-                disable_parallel_frontend: false,
+                disable_parallel_frontend: false, oom_min_memory_bytes: 0, saved_oom_result: None,
             }
         }
         Some(other) => {
@@ -5848,7 +5853,7 @@ async fn handle_w0_terminal_event(
             ShardedAttemptOutcome::FallbackUnsharded {
                 reason,
                 failed_worker_id: Some(w0_worker_id.to_string()),
-                disable_parallel_frontend: false,
+                disable_parallel_frontend: false, oom_min_memory_bytes: 0, saved_oom_result: None,
             }
         }
     }
@@ -5905,6 +5910,7 @@ async fn run_bitcode_sharded_attempt(
         owner_token_id: shard0_owner_token,
         speed_score: shard0_speed_score,
         supports_conditional_overlapped_upload: shard0_supports_conditional_overlapped_upload,
+        max_job_memory_bytes: shard0_max_job_memory_bytes,
         worker_tx: shard0_tx,
         event_rx: mut shard0_event_rx,
         parallel_frontend_threads: shard0_parallel_frontend_threads,
@@ -5974,7 +5980,7 @@ async fn run_bitcode_sharded_attempt(
             return ShardedAttemptOutcome::FallbackUnsharded {
                 reason,
                 failed_worker_id: Some(shard0_worker_id),
-                disable_parallel_frontend: false,
+                disable_parallel_frontend: false, oom_min_memory_bytes: 0, saved_oom_result: None,
             };
         }
         Err(_) => {
@@ -5987,7 +5993,7 @@ async fn run_bitcode_sharded_attempt(
             return ShardedAttemptOutcome::FallbackUnsharded {
                 reason,
                 failed_worker_id: Some(shard0_worker_id),
-                disable_parallel_frontend: false,
+                disable_parallel_frontend: false, oom_min_memory_bytes: 0, saved_oom_result: None,
             };
         }
     }
@@ -6338,6 +6344,41 @@ async fn run_bitcode_sharded_attempt(
                                 reason: "bitcode shard0 exited with code 101 under -Z threads; retrying unsharded without -Z threads".to_string(),
                                 failed_worker_id: None,
                                 disable_parallel_frontend: true,
+                                oom_min_memory_bytes: 0,
+                                saved_oom_result: None,
+                            };
+                        }
+
+                        if crate::coordinator::admin_events::is_rust_oom_completion(
+                            result.exit_code,
+                            &result.stderr,
+                        ) {
+                            let failed_limit =
+                                crate::coordinator::admin_events::parse_rust_oom_limit_bytes(
+                                    &result.stderr,
+                                )
+                                .unwrap_or(
+                                    crate::config::DEFAULT_JOB_MEMORY_BASE_BYTES
+                                        + crate::config::DEFAULT_JOB_MEMORY_PER_SLOT_BYTES,
+                                );
+                            let failed_worker_id = (shard0_max_job_memory_bytes <= failed_limit)
+                                .then_some(shard0_worker_id.clone());
+                            let total_cpu_ms = peer_cpu_ms
+                                .load(Ordering::Relaxed)
+                                .saturating_add(
+                                    duration_ms.saturating_mul(u64::from(shard0_cpu_slots.max(1))),
+                                );
+                            tracing::warn!(
+                                worker_id = %shard0_worker_id,
+                                failed_limit_mib = failed_limit / (1024 * 1024),
+                                "bitcode shard0 OOM-killed; retrying unsharded with higher memory limit"
+                            );
+                            return ShardedAttemptOutcome::FallbackUnsharded {
+                                reason: "bitcode shard0 OOM-killed; retrying unsharded with higher memory limit".to_string(),
+                                failed_worker_id,
+                                disable_parallel_frontend: false,
+                                oom_min_memory_bytes: failed_limit.saturating_add(1),
+                                saved_oom_result: Some((result, duration_ms, total_cpu_ms)),
                             };
                         }
 
@@ -6395,7 +6436,7 @@ async fn run_bitcode_sharded_attempt(
                                         return ShardedAttemptOutcome::FallbackUnsharded {
                                             reason,
                                             failed_worker_id: None,
-                                            disable_parallel_frontend: false,
+                                            disable_parallel_frontend: false, oom_min_memory_bytes: 0, saved_oom_result: None,
                                         };
                                     }
                                     let skip_digests: Vec<String> =
@@ -6416,7 +6457,7 @@ async fn run_bitcode_sharded_attempt(
                                     return ShardedAttemptOutcome::FallbackUnsharded {
                                         reason,
                                         failed_worker_id: Some(shard0_worker_id),
-                                        disable_parallel_frontend: false,
+                                        disable_parallel_frontend: false, oom_min_memory_bytes: 0, saved_oom_result: None,
                                     };
                                 }
                                 Err(err) => {
@@ -6427,7 +6468,7 @@ async fn run_bitcode_sharded_attempt(
                                     return ShardedAttemptOutcome::FallbackUnsharded {
                                         reason,
                                         failed_worker_id: Some(shard0_worker_id),
-                                        disable_parallel_frontend: false,
+                                        disable_parallel_frontend: false, oom_min_memory_bytes: 0, saved_oom_result: None,
                                     };
                                 }
                             }
@@ -6469,7 +6510,7 @@ async fn run_bitcode_sharded_attempt(
                                     reason: "bitcode shard0 job outputs missing from CAS"
                                         .to_string(),
                                     failed_worker_id: Some(shard0_worker_id),
-                                    disable_parallel_frontend: false,
+                                    disable_parallel_frontend: false, oom_min_memory_bytes: 0, saved_oom_result: None,
                                 };
                             }
                         };
@@ -6485,7 +6526,7 @@ async fn run_bitcode_sharded_attempt(
                                     "failed to persist bitcode shard0 CAS visibility: {err}"
                                 ),
                                 failed_worker_id: None,
-                                disable_parallel_frontend: false,
+                                disable_parallel_frontend: false, oom_min_memory_bytes: 0, saved_oom_result: None,
                             };
                         }
 
@@ -6630,7 +6671,7 @@ async fn run_bitcode_sharded_attempt(
                         return ShardedAttemptOutcome::FallbackUnsharded {
                             reason,
                             failed_worker_id: Some(shard0_worker_id),
-                            disable_parallel_frontend: false,
+                            disable_parallel_frontend: false, oom_min_memory_bytes: 0, saved_oom_result: None,
                         };
                     }
                 }
@@ -6731,7 +6772,7 @@ async fn run_sharded_attempt(
             return ShardedAttemptOutcome::FallbackUnsharded {
                 reason,
                 failed_worker_id: Some(failed_wid),
-                disable_parallel_frontend: false,
+                disable_parallel_frontend: false, oom_min_memory_bytes: 0, saved_oom_result: None,
             };
         }
     }
@@ -6762,7 +6803,7 @@ async fn run_sharded_attempt(
         return ShardedAttemptOutcome::FallbackUnsharded {
             reason,
             failed_worker_id: None,
-            disable_parallel_frontend: false,
+            disable_parallel_frontend: false, oom_min_memory_bytes: 0, saved_oom_result: None,
         };
     };
 
@@ -6795,7 +6836,7 @@ async fn run_sharded_attempt(
                         return ShardedAttemptOutcome::FallbackUnsharded {
                             reason,
                             failed_worker_id: None,
-                            disable_parallel_frontend: false,
+                            disable_parallel_frontend: false, oom_min_memory_bytes: 0, saved_oom_result: None,
                         };
                     }
                     Ok((shard_idx, remote_ev)) => {
@@ -6806,7 +6847,7 @@ async fn run_sharded_attempt(
                             return ShardedAttemptOutcome::FallbackUnsharded {
                                 reason,
                                 failed_worker_id: None,
-                                disable_parallel_frontend: false,
+                                disable_parallel_frontend: false, oom_min_memory_bytes: 0, saved_oom_result: None,
                             };
                         };
                         match remote_ev {
@@ -6823,7 +6864,7 @@ async fn run_sharded_attempt(
                                     return ShardedAttemptOutcome::FallbackUnsharded {
                                         reason,
                                         failed_worker_id: Some(remote_worker_id),
-                                        disable_parallel_frontend: false,
+                                        disable_parallel_frontend: false, oom_min_memory_bytes: 0, saved_oom_result: None,
                                     };
                                 }
 
@@ -6835,7 +6876,7 @@ async fn run_sharded_attempt(
                                         return ShardedAttemptOutcome::FallbackUnsharded {
                                             reason,
                                             failed_worker_id: Some(remote_worker_id),
-                                            disable_parallel_frontend: false,
+                                            disable_parallel_frontend: false, oom_min_memory_bytes: 0, saved_oom_result: None,
                                         };
                                     }
                                 };
@@ -6874,7 +6915,7 @@ async fn run_sharded_attempt(
                                                 return ShardedAttemptOutcome::FallbackUnsharded {
                                                     reason,
                                                     failed_worker_id: None,
-                                                    disable_parallel_frontend: false,
+                                                    disable_parallel_frontend: false, oom_min_memory_bytes: 0, saved_oom_result: None,
                                                 };
                                             }
                                             shard_blob_pins.extend(pins);
@@ -6897,7 +6938,7 @@ async fn run_sharded_attempt(
                                             return ShardedAttemptOutcome::FallbackUnsharded {
                                                 reason,
                                                 failed_worker_id: Some(remote_worker_id),
-                                                disable_parallel_frontend: false,
+                                                disable_parallel_frontend: false, oom_min_memory_bytes: 0, saved_oom_result: None,
                                             };
                                         }
                                         Err(err) => {
@@ -6909,7 +6950,7 @@ async fn run_sharded_attempt(
                                             return ShardedAttemptOutcome::FallbackUnsharded {
                                                 reason,
                                                 failed_worker_id: Some(remote_worker_id),
-                                                disable_parallel_frontend: false,
+                                                disable_parallel_frontend: false, oom_min_memory_bytes: 0, saved_oom_result: None,
                                             };
                                         }
                                     }
@@ -6939,7 +6980,7 @@ async fn run_sharded_attempt(
                                         return ShardedAttemptOutcome::FallbackUnsharded {
                                             reason,
                                             failed_worker_id: Some(remote_worker_id),
-                                            disable_parallel_frontend: false,
+                                            disable_parallel_frontend: false, oom_min_memory_bytes: 0, saved_oom_result: None,
                                         };
                                     }
                                 };
@@ -6956,7 +6997,7 @@ async fn run_sharded_attempt(
                                     return ShardedAttemptOutcome::FallbackUnsharded {
                                         reason,
                                         failed_worker_id: None,
-                                        disable_parallel_frontend: false,
+                                        disable_parallel_frontend: false, oom_min_memory_bytes: 0, saved_oom_result: None,
                                     };
                                 }
                                 let committed_skip: Vec<String> =
@@ -7048,7 +7089,7 @@ async fn run_sharded_attempt(
                                     return ShardedAttemptOutcome::FallbackUnsharded {
                                         reason,
                                         failed_worker_id: Some(w0_worker_id),
-                                        disable_parallel_frontend: false,
+                                        disable_parallel_frontend: false, oom_min_memory_bytes: 0, saved_oom_result: None,
                                     };
                                 }
                             }
@@ -7103,7 +7144,7 @@ async fn run_sharded_attempt(
                                 return ShardedAttemptOutcome::FallbackUnsharded {
                                     reason,
                                     failed_worker_id: Some(remote_worker_id),
-                                    disable_parallel_frontend: false,
+                                    disable_parallel_frontend: false, oom_min_memory_bytes: 0, saved_oom_result: None,
                                 };
                             }
                             None => {
@@ -7115,7 +7156,7 @@ async fn run_sharded_attempt(
                                 return ShardedAttemptOutcome::FallbackUnsharded {
                                     reason,
                                     failed_worker_id: Some(remote_worker_id),
-                                    disable_parallel_frontend: false,
+                                    disable_parallel_frontend: false, oom_min_memory_bytes: 0, saved_oom_result: None,
                                 };
                             }
                             Some(other) => {
@@ -7128,7 +7169,7 @@ async fn run_sharded_attempt(
                                 return ShardedAttemptOutcome::FallbackUnsharded {
                                     reason,
                                     failed_worker_id: Some(remote_worker_id),
-                                    disable_parallel_frontend: false,
+                                    disable_parallel_frontend: false, oom_min_memory_bytes: 0, saved_oom_result: None,
                                 };
                             }
                         }
@@ -7339,6 +7380,8 @@ async fn run_execute_task(
     let mut last_failure_reason: Option<String> = None;
     let mut attempted_sharded = false;
     let mut disable_parallel_frontend_from_sharded = false;
+    let mut oom_min_memory_bytes_from_sharded: u64 = 0;
+    let mut saved_oom_result_from_sharded: Option<(ActionResult, u64, u64)> = None;
 
     if state.config.enable_bitcode_sharding
         && bitcode_sharding.eligible
@@ -7364,11 +7407,15 @@ async fn run_execute_task(
                 reason,
                 failed_worker_id,
                 disable_parallel_frontend,
+                oom_min_memory_bytes,
+                saved_oom_result,
             } => {
                 tracing::warn!(%action_key, ?failed_worker_id, %reason, "bitcode sharded attempt failed; falling back to single unsharded attempt");
                 last_failure_reason = Some(reason);
                 exclude_worker_id = failed_worker_id;
                 disable_parallel_frontend_from_sharded |= disable_parallel_frontend;
+                oom_min_memory_bytes_from_sharded = oom_min_memory_bytes;
+                saved_oom_result_from_sharded = saved_oom_result;
                 attempted_sharded = true;
             }
         }
@@ -7400,6 +7447,8 @@ async fn run_execute_task(
                 reason,
                 failed_worker_id,
                 disable_parallel_frontend,
+                oom_min_memory_bytes,
+                saved_oom_result,
             } => {
                 tracing::warn!(
                     %action_key,
@@ -7410,6 +7459,8 @@ async fn run_execute_task(
                 last_failure_reason = Some(reason);
                 exclude_worker_id = failed_worker_id;
                 disable_parallel_frontend_from_sharded |= disable_parallel_frontend;
+                oom_min_memory_bytes_from_sharded = oom_min_memory_bytes;
+                saved_oom_result_from_sharded = saved_oom_result;
                 attempted_sharded = true;
             }
         }
@@ -7423,6 +7474,11 @@ async fn run_execute_task(
     let mut allow_parallel_frontend = !disable_parallel_frontend_from_sharded;
     let mut retried_parallel_frontend_ice = false;
     let mut attempt = start_attempt;
+    let mut pipelined_emitted = false;
+    let mut pipelined_inlined_digests: HashSet<String> = HashSet::new();
+    let mut oom_min_memory_bytes: u64 = oom_min_memory_bytes_from_sharded;
+    let mut retried_oom: bool = oom_min_memory_bytes > 0;
+    let mut saved_oom_result: Option<(ActionResult, u64, u64)> = saved_oom_result_from_sharded;
 
     'attempt: loop {
         let effective_queue_wait_ms = if req.prefer_remote_queue && req.local_idle_slots == 0 {
@@ -7466,9 +7522,10 @@ async fn run_execute_task(
                 Box::pin(state.auto_install_notify().notified_owned());
             auto_install_notified.as_mut().enable();
 
-            match state.try_assign_job_for_waiter_with_access(
+            match state.try_assign_job_for_waiter_with_memory_floor(
                 &req,
                 exclude_worker_id.as_deref(),
+                oom_min_memory_bytes,
                 waiter.as_ref(),
                 allow_parallel_frontend,
                 &access,
@@ -7523,7 +7580,7 @@ async fn run_execute_task(
                             }
                         }
                     }
-                    if req.local_idle_slots > 0 {
+                    if req.local_idle_slots > 0 && oom_min_memory_bytes == 0 {
                         drop(waiter);
                         let _ = send_execute_event(
                             &tx,
@@ -7536,6 +7593,21 @@ async fn run_execute_task(
                     }
                     if tokio::time::Instant::now() >= queue_deadline {
                         drop(waiter);
+                        if let Some((oom_res, oom_dur, oom_cpu_ms)) = saved_oom_result.take() {
+                            state.usage.record_job(&caller_namespace, true, oom_cpu_ms, oom_dur);
+                            let _ = send_completed_event(
+                                &tx,
+                                oom_res,
+                                Vec::new(),
+                                oom_dur,
+                                false,
+                                0.0,
+                                Vec::new(),
+                                None,
+                            )
+                            .await;
+                            return;
+                        }
                         let _ = send_execute_event(
                             &tx,
                             execute_event::Event::UnavailableReason(
@@ -7560,9 +7632,10 @@ async fn run_execute_task(
                             let _ = tx.send(Err(trial_violation_to_status(v))).await;
                             return;
                         }
-                        match state.try_register_queue_waiter_with_access(
+                        match state.try_register_queue_waiter_with_memory_floor(
                             &req,
                             exclude_worker_id.as_deref(),
+                            oom_min_memory_bytes,
                             access.clone(),
                         ) {
                             Some(guard) => {
@@ -7570,6 +7643,27 @@ async fn run_execute_task(
                                 continue;
                             }
                             None => {
+                                if let Some((oom_res, oom_dur, oom_cpu_ms)) = saved_oom_result.take()
+                                {
+                                    state.usage.record_job(
+                                        &caller_namespace,
+                                        true,
+                                        oom_cpu_ms,
+                                        oom_dur,
+                                    );
+                                    let _ = send_completed_event(
+                                        &tx,
+                                        oom_res,
+                                        Vec::new(),
+                                        oom_dur,
+                                        false,
+                                        0.0,
+                                        Vec::new(),
+                                        None,
+                                    )
+                                    .await;
+                                    return;
+                                }
                                 let _ = send_execute_event(
                                     &tx,
                                     execute_event::Event::UnavailableReason(
@@ -7589,6 +7683,26 @@ async fn run_execute_task(
                         }
                         _ = tokio::time::sleep_until(queue_deadline) => {
                             drop(waiter);
+                            if let Some((oom_res, oom_dur, oom_cpu_ms)) = saved_oom_result.take() {
+                                state.usage.record_job(
+                                    &caller_namespace,
+                                    true,
+                                    oom_cpu_ms,
+                                    oom_dur,
+                                );
+                                let _ = send_completed_event(
+                                    &tx,
+                                    oom_res,
+                                    Vec::new(),
+                                    oom_dur,
+                                    false,
+                                    0.0,
+                                    Vec::new(),
+                                    None,
+                                )
+                                .await;
+                                return;
+                            }
                             let _ = send_execute_event(
                                 &tx,
                                 execute_event::Event::UnavailableReason(
@@ -7628,9 +7742,27 @@ async fn run_execute_task(
                     auto_install_targets,
                 } => {
                     waiter = None;
-                    if attempted_sharded && exclude_worker_id.is_some() {
+                    if attempted_sharded
+                        && exclude_worker_id.is_some()
+                        && oom_min_memory_bytes == 0
+                    {
                         exclude_worker_id = None;
                         continue;
+                    }
+                    if let Some((oom_res, oom_dur, oom_cpu_ms)) = saved_oom_result.take() {
+                        state.usage.record_job(&caller_namespace, true, oom_cpu_ms, oom_dur);
+                        let _ = send_completed_event(
+                            &tx,
+                            oom_res,
+                            Vec::new(),
+                            oom_dur,
+                            false,
+                            0.0,
+                            Vec::new(),
+                            None,
+                        )
+                        .await;
+                        return;
                     }
                     let mut triggered_install = false;
                     if attempt == 0 && !auto_install_targets.is_empty() {
@@ -7751,6 +7883,7 @@ async fn run_execute_task(
             owner_token_id: worker_owner_token,
             speed_score: assigned_speed_score,
             supports_conditional_overlapped_upload,
+            max_job_memory_bytes: assigned_max_job_memory_bytes,
             worker_tx,
             mut event_rx,
             parallel_frontend_threads: assigned_parallel_frontend_threads,
@@ -7766,7 +7899,8 @@ async fn run_execute_task(
             msg: Some(coordinator_to_worker::Msg::AssignJob(AssignJob {
                 job_id: job_id.clone(),
                 request: Some(req.clone()),
-                disable_pipelining: req.driver_kind != DriverKind::Rustc as i32,
+                disable_pipelining: req.driver_kind != DriverKind::Rustc as i32
+                    || pipelined_emitted,
                 shard_spec: None,
                 bitcode_shard_spec: None,
                 max_cached_binary_bytes: assign_max_cached_binary_bytes(
@@ -7777,7 +7911,11 @@ async fn run_execute_task(
                 parallel_frontend_threads: assigned_parallel_frontend_threads,
                 cpu_slots: assigned_cpu_slots,
                 tenant_id: caller_namespace.clone(),
-                min_memory_bytes: 0,
+                min_memory_bytes: if oom_min_memory_bytes > 0 {
+                    assigned_max_job_memory_bytes
+                } else {
+                    0
+                },
             })),
         };
         let send_res = worker_tx.try_send(Ok(assign_msg));
@@ -7799,8 +7937,6 @@ async fn run_execute_task(
             return;
         }
 
-        let mut pipelined_emitted = false;
-        let mut pipelined_inlined_digests: HashSet<String> = HashSet::new();
         loop {
             let ev = tokio::select! {
                 ev = event_rx.recv() => ev,
@@ -7812,6 +7948,9 @@ async fn run_execute_task(
 
             match ev {
                 Some(JobEvent::PipelinedMetadata(pm)) => {
+                    if pipelined_emitted {
+                        continue;
+                    }
                     let Some(meta) = pm.metadata else {
                         continue;
                     };
@@ -8318,6 +8457,36 @@ async fn run_execute_task(
                             // Do NOT clear exclude_worker_id: if attempt 0 failed on another worker,
                             // keep that worker excluded; if attempt 0 itself ICE'd, exclude_worker_id is
                             // already None so 1-worker clusters still retry on the same worker.
+                            continue 'attempt;
+                        }
+                        if crate::coordinator::admin_events::is_rust_oom_completion(
+                            result.exit_code,
+                            &result.stderr,
+                        ) && !retried_oom
+                        {
+                            let failed_limit =
+                                crate::coordinator::admin_events::parse_rust_oom_limit_bytes(
+                                    &result.stderr,
+                                )
+                                .unwrap_or(
+                                    crate::config::DEFAULT_JOB_MEMORY_BASE_BYTES
+                                        + crate::config::DEFAULT_JOB_MEMORY_PER_SLOT_BYTES,
+                                );
+                            let oom_cpu_ms =
+                                duration_ms.saturating_mul(u64::from(assigned_cpu_slots.max(1)));
+                            tracing::warn!(
+                                %action_key,
+                                %worker_id,
+                                failed_limit_mib = failed_limit / (1024 * 1024),
+                                pipelined_emitted,
+                                "remote compilation exceeded worker memory limit; retrying with higher memory floor"
+                            );
+                            retried_oom = true;
+                            oom_min_memory_bytes = failed_limit.saturating_add(1);
+                            if assigned_max_job_memory_bytes <= failed_limit {
+                                exclude_worker_id = Some(worker_id);
+                            }
+                            saved_oom_result = Some((result, duration_ms, oom_cpu_ms));
                             continue 'attempt;
                         }
                         let cpu_ms = duration_ms.saturating_mul(u64::from(
