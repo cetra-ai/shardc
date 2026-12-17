@@ -103,7 +103,7 @@ No vendor lock-in: `shardc` is source-available (`FSL-1.1-ALv2`) and [self-hosta
 ## Why Teams Switch to `shardc`
 
 - **Up to 3.9x faster true cold builds, up to 46x faster clean rebuilds**<br />
-  `shardc` fans out independent crates across workers, splits giant single crates (`typst_library`, `hir_ty`) across servers via **LLVM CGU sharding**, and links remotely.
+  `shardc` fans out independent crates across workers, splits giant single crates across servers via **LLVM CGU sharding**, and links remotely.
 
 - **One shared cache across CI, laptops, and 5+ parallel AI worktrees**<br />
   Intermediate `.rlib` and `.rmeta` artifacts stay in the remote CAS while the client writes **108-byte stubs** locally, cutting `./target` by up to **88%** so you can run 5+ Claude Code / Codex / Cursor worktrees without burning **200+ GB** of SSD or melting your laptop fans.
