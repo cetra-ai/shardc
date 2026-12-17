@@ -18,8 +18,8 @@ use crate::client::classify::{
 };
 use crate::client::collect::{
     CollectOptions, append_in_target_native_so_stubs_daemon, attach_ws_manifest_entry,
-    collect_cargo_inputs_with_daemon_options, detect_is_workspace_crate,
-    discover_workspace_root_manifest, remove_ws_manifest_entry,
+    detect_is_workspace_crate, discover_workspace_root_manifest, remove_ws_manifest_entry,
+    try_collect_cargo_inputs_with_daemon_options,
 };
 use crate::client::daemon::{DaemonClient, RemoteDaemonOutcome};
 use crate::client::dag::DagStore;
@@ -2011,7 +2011,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
     'bundle: for bundle_attempt in 0..2 {
         let use_bundles_this_attempt =
             caps.is_none_or(|c| c.has_tree_bundle_worker) && bundle_attempt == 0;
-        let Some(mut collected) = collect_cargo_inputs_with_daemon_options(
+        let mut collected = match try_collect_cargo_inputs_with_daemon_options(
             remote,
             &resolved_deps,
             manifest_dir,
@@ -2024,9 +2024,12 @@ pub(crate) async fn run_rustdoc_test_wrapper(
             },
         )
         .await
-        else {
-            fallback_reason = "input_collection_failed".to_string();
-            break 'bundle;
+        {
+            Ok(c) => c,
+            Err(err) => {
+                fallback_reason = err.fallback_reason().to_string();
+                break 'bundle;
+            }
         };
 
         if link_mode == LinkMode::ClientVirtualSysroot {

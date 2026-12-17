@@ -23,9 +23,9 @@ use crate::client::classify::{
 use crate::client::collect::{
     ClippyConfigSource, CollectOptions, WorkspaceRootManifest,
     append_in_target_native_so_stubs_daemon, attach_ws_manifest_entry,
-    collect_cargo_inputs_with_daemon_options, collect_cargo_inputs_with_options,
     detect_is_workspace_crate, discover_clippy_config, discover_workspace_root_manifest,
-    remove_ws_manifest_entry,
+    remove_ws_manifest_entry, try_collect_cargo_inputs_with_daemon_options,
+    try_collect_cargo_inputs_with_options,
 };
 use crate::client::daemon::{
     ClientShardsEvent, ClusterCapabilities, DaemonClient, ExecuteRemoteStreamEvent,
@@ -2470,7 +2470,7 @@ async fn run_wrap_traced(
             let use_bundles_this_attempt =
                 daemon_caps.is_none_or(|c| c.has_tree_bundle_worker) && bundle_attempt == 0;
             let collect_started = trace.is_some().then(Instant::now);
-            let collected_opt = collect_cargo_inputs_with_daemon_options(
+            let collected_res = try_collect_cargo_inputs_with_daemon_options(
                 &classified,
                 &resolved_deps,
                 manifest_dir,
@@ -2486,14 +2486,20 @@ async fn run_wrap_traced(
             if let (Some(t), Some(started)) = (trace.as_mut(), collect_started) {
                 t.add_collect_ms(started.elapsed().as_millis() as u64);
             }
-            let Some(mut collected) = collected_opt else {
-                tracing::debug!("input collection failed or exceeded budget; falling back to local rustc");
-                let reason = "input_collection_failed".to_string();
-                if let Some(t) = trace.as_mut() {
-                    t.set_fallback(reason.clone());
+            let mut collected = match collected_res {
+                Ok(c) => c,
+                Err(err) => {
+                    let reason = err.fallback_reason().to_string();
+                    tracing::debug!(
+                        reason = %reason,
+                        "input collection failed or exceeded budget; falling back to local rustc"
+                    );
+                    if let Some(t) = trace.as_mut() {
+                        t.set_fallback(reason.clone());
+                    }
+                    fallback_reason = Some(reason);
+                    break;
                 }
-                fallback_reason = Some(reason);
-                break;
             };
             if let Some((canonical_path, digest, bytes, source_path)) =
                 clippy_conf_external.as_ref()
@@ -3771,7 +3777,7 @@ async fn run_wrap_traced(
     }
 
     let collect_started = trace.is_some().then(Instant::now);
-    let collected_opt = collect_cargo_inputs_with_options(
+    let collected_res = try_collect_cargo_inputs_with_options(
         &classified,
         &resolved_deps,
         manifest_dir,
@@ -3785,33 +3791,40 @@ async fn run_wrap_traced(
     if let (Some(t), Some(started)) = (trace.as_mut(), collect_started) {
         t.add_collect_ms(started.elapsed().as_millis() as u64);
     }
-    let Some(mut collected) = collected_opt else {
-        tracing::debug!("input collection failed or exceeded budget; falling back to local rustc");
-        if let Some(t) = trace.as_mut() {
-            t.set_fallback("input_collection_failed");
+    let mut collected = match collected_res {
+        Ok(c) => c,
+        Err(err) => {
+            let reason = err.fallback_reason();
+            tracing::debug!(
+                reason,
+                "input collection failed or exceeded budget; falling back to local rustc"
+            );
+            if let Some(t) = trace.as_mut() {
+                t.set_fallback(reason);
+            }
+            return run_shardable_or_local_fallback(
+                shardable_fallback,
+                fallback_dag_ctx,
+                daemon,
+                config,
+                rustc_path,
+                args,
+                cwd,
+                client_env,
+                inherit_os_env,
+                stream_stdio,
+                &dag_store,
+                manifest_dir,
+                out_dir_env,
+                None,
+                false,
+                None,
+                Some(reason),
+                host_build_recipe.as_ref(),
+                trace.as_mut(),
+            )
+            .await;
         }
-        return run_shardable_or_local_fallback(
-            shardable_fallback,
-            fallback_dag_ctx,
-            daemon,
-            config,
-            rustc_path,
-            args,
-            cwd,
-            client_env,
-            inherit_os_env,
-            stream_stdio,
-            &dag_store,
-            manifest_dir,
-            out_dir_env,
-            None,
-            false,
-            None,
-            Some("input_collection_failed"),
-            host_build_recipe.as_ref(),
-            trace.as_mut(),
-        )
-        .await;
     };
     if let Some((canonical_path, digest, bytes, _source_path)) = clippy_conf_external {
         collected.input_manifest.push(InputFile {
@@ -7115,7 +7128,7 @@ async fn try_client_assembler_sharding(
         let use_bundles_this_attempt =
             caps.is_none_or(|c| c.has_tree_bundle_worker) && bundle_attempt == 0;
         let collect_started = trace.is_some().then(Instant::now);
-        let collected_opt = collect_cargo_inputs_with_daemon_options(
+        let collected_res = try_collect_cargo_inputs_with_daemon_options(
             &local_link.remote_shard,
             &resolved_deps,
             manifest_dir,
@@ -7131,9 +7144,15 @@ async fn try_client_assembler_sharding(
         if let (Some(t), Some(started)) = (trace.as_deref_mut(), collect_started) {
             t.add_collect_ms(started.elapsed().as_millis() as u64);
         }
-        let Some(collected) = collected_opt else {
-            tracing::debug!("input collection failed or exceeded budget; falling back locally");
-            return Ok(None);
+        let collected = match collected_res {
+            Ok(c) => c,
+            Err(err) => {
+                tracing::debug!(
+                    reason = err.fallback_reason(),
+                    "input collection failed or exceeded budget; falling back locally"
+                );
+                return Ok(None);
+            }
         };
         if let Some(t) = trace.as_deref_mut() {
             t.set_input_files(collected.input_manifest.len() as u32);

@@ -523,7 +523,7 @@ async fn m7_trace_forced_fallback_and_unset_zero_file() {
     );
     let cfg_arg = cfg_path.to_str().unwrap();
 
-    // 1. Force input_collection_failed fallback with SHARDC_MAX_SOURCE_BYTES=1.
+    // 1. Force input_collection_src_budget_exceeded fallback with SHARDC_MAX_SOURCE_BYTES=1.
     let fb_out = env
         .shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "build"])
         .env("SHARDC_TRACE_FILE", "traces/fallback.jsonl")
@@ -548,7 +548,7 @@ async fn m7_trace_forced_fallback_and_unset_zero_file() {
     assert_eq!(lib_rec.outcome, "local_fallback");
     assert_eq!(
         lib_rec.fallback_reason.as_deref(),
-        Some("input_collection_failed")
+        Some("input_collection_src_budget_exceeded")
     );
     assert_eq!(lib_rec.exit_code, 0);
 

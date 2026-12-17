@@ -32,6 +32,44 @@ impl Default for CollectOptions {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputCollectionError {
+    SrcBudgetExceeded,
+    OutDirBudgetExceeded,
+    OutDirSymlink,
+    IoError,
+    Other,
+}
+
+impl InputCollectionError {
+    pub fn fallback_reason(self) -> &'static str {
+        match self {
+            Self::SrcBudgetExceeded => "input_collection_src_budget_exceeded",
+            Self::OutDirBudgetExceeded => "input_collection_out_dir_budget_exceeded",
+            Self::OutDirSymlink => "input_collection_out_dir_symlink",
+            Self::IoError => "input_collection_io_error",
+            Self::Other => "input_collection_failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TreeWalkError {
+    BudgetExceeded,
+    Io,
+    Other,
+}
+
+impl TreeWalkError {
+    fn into_input_error(self, budget_error: InputCollectionError) -> InputCollectionError {
+        match self {
+            Self::BudgetExceeded => budget_error,
+            Self::Io => InputCollectionError::IoError,
+            Self::Other => InputCollectionError::Other,
+        }
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TreeBundleSpec {
     pub root: PathBuf,
@@ -580,7 +618,7 @@ fn walk_source_tree<F>(
     input_manifest: &mut Vec<InputFile>,
     blob_bytes: &mut HashMap<String, Vec<u8>>,
     blob_paths: &mut HashMap<String, PathBuf>,
-) -> Option<bool>
+) -> Result<bool, TreeWalkError>
 where
     F: FnMut(&DirEntry) -> bool,
 {
@@ -595,7 +633,7 @@ where
             Ok(e) => e,
             Err(err) => {
                 tracing::warn!(error = %err, root = %root_norm.display(), "failed walking input root; falling back");
-                return None;
+                return Err(TreeWalkError::Io);
             }
         };
         let ft = entry.file_type();
@@ -603,7 +641,10 @@ where
             continue;
         }
 
-        let rel_path = entry.path().strip_prefix(root_norm).ok()?;
+        let rel_path = entry
+            .path()
+            .strip_prefix(root_norm)
+            .map_err(|_| TreeWalkError::Other)?;
         let Some(rel_str) = all_normal_components(rel_path) else {
             continue;
         };
@@ -621,14 +662,20 @@ where
         let canonical_path = format!("{canonical_prefix}/{rel_str}");
 
         if ft.is_file() {
-            let meta = entry.metadata().ok()?;
-            if source_bytes.checked_add(meta.len())? > max_source_bytes {
-                return None;
+            let meta = entry.metadata().map_err(|_| TreeWalkError::Io)?;
+            if source_bytes
+                .checked_add(meta.len())
+                .ok_or(TreeWalkError::BudgetExceeded)?
+                > max_source_bytes
+            {
+                return Err(TreeWalkError::BudgetExceeded);
             }
-            let data = fs::read(entry.path()).ok()?;
-            *source_bytes = source_bytes.checked_add(data.len() as u64)?;
+            let data = fs::read(entry.path()).map_err(|_| TreeWalkError::Io)?;
+            *source_bytes = source_bytes
+                .checked_add(data.len() as u64)
+                .ok_or(TreeWalkError::BudgetExceeded)?;
             if *source_bytes > max_source_bytes {
-                return None;
+                return Err(TreeWalkError::BudgetExceeded);
             }
             let digest = blake3::hash(&data).to_hex().to_string();
             let is_executable = (meta.permissions().mode() & 0o111) != 0;
@@ -660,7 +707,7 @@ where
         }
     }
 
-    Some(saw_target_rs)
+    Ok(saw_target_rs)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -674,7 +721,7 @@ fn walk_source_tree_pending<F>(
     max_source_bytes: u64,
     input_manifest: &mut Vec<InputFile>,
     pending_files: &mut Vec<PendingRegularFile>,
-) -> Option<bool>
+) -> Result<bool, TreeWalkError>
 where
     F: FnMut(&DirEntry) -> bool,
 {
@@ -689,7 +736,7 @@ where
             Ok(e) => e,
             Err(err) => {
                 tracing::warn!(error = %err, root = %root_norm.display(), "failed walking input root; falling back");
-                return None;
+                return Err(TreeWalkError::Io);
             }
         };
         let ft = entry.file_type();
@@ -697,7 +744,10 @@ where
             continue;
         }
 
-        let rel_path = entry.path().strip_prefix(root_norm).ok()?;
+        let rel_path = entry
+            .path()
+            .strip_prefix(root_norm)
+            .map_err(|_| TreeWalkError::Other)?;
         let Some(rel_str) = all_normal_components(rel_path) else {
             continue;
         };
@@ -715,10 +765,12 @@ where
         let canonical_path = format!("{canonical_prefix}/{rel_str}");
 
         if ft.is_file() {
-            let meta = entry.metadata().ok()?;
-            *source_bytes = source_bytes.checked_add(meta.len())?;
+            let meta = entry.metadata().map_err(|_| TreeWalkError::Io)?;
+            *source_bytes = source_bytes
+                .checked_add(meta.len())
+                .ok_or(TreeWalkError::BudgetExceeded)?;
             if *source_bytes > max_source_bytes {
-                return None;
+                return Err(TreeWalkError::BudgetExceeded);
             }
             let is_executable = (meta.permissions().mode() & 0o111) != 0;
             pending_files.push(PendingRegularFile {
@@ -743,7 +795,7 @@ where
         }
     }
 
-    Some(saw_target_rs)
+    Ok(saw_target_rs)
 }
 
 fn build_manifest_tree_exclusions(
@@ -1064,6 +1116,25 @@ pub fn collect_cargo_inputs_with_options(
     max_source_bytes: u64,
     options: CollectOptions,
 ) -> Option<CollectedCargoInputs> {
+    try_collect_cargo_inputs_with_options(
+        classified,
+        resolved_deps,
+        manifest_dir,
+        out_dir_env,
+        max_source_bytes,
+        options,
+    )
+    .ok()
+}
+
+pub fn try_collect_cargo_inputs_with_options(
+    classified: &ClassifiedRemote,
+    resolved_deps: &ResolvedDeps,
+    manifest_dir: Option<&Path>,
+    out_dir_env: Option<&Path>,
+    max_source_bytes: u64,
+    options: CollectOptions,
+) -> Result<CollectedCargoInputs, InputCollectionError> {
     let use_tree_bundles = options.use_tree_bundles;
     let out_dir_env_norm = out_dir_env.map(lexical_normalize);
     let mut input_manifest = Vec::new();
@@ -1076,8 +1147,12 @@ pub fn collect_cargo_inputs_with_options(
 
     let (client_src_root, rel_rs_canonical, src_file_bytes) = if let Some(mdir) = manifest_dir {
         let mdir_norm = lexical_normalize(mdir);
-        let rel_rs = classified.input_rs_abs.strip_prefix(&mdir_norm).ok()?;
-        let rel_rs_canonical = all_normal_components(rel_rs)?;
+        let rel_rs = classified
+            .input_rs_abs
+            .strip_prefix(&mdir_norm)
+            .map_err(|_| InputCollectionError::Other)?;
+        let rel_rs_canonical =
+            all_normal_components(rel_rs).ok_or(InputCollectionError::Other)?;
         let excluded_member_dirs = workspace_excluded_member_dirs(&mdir_norm);
 
         let src_bytes = if bundle_dirs {
@@ -1093,9 +1168,10 @@ pub fn collect_cargo_inputs_with_options(
                 Some(&rel_rs_canonical),
                 max_source_bytes,
             )
-            .ok()??;
+            .map_err(|_| InputCollectionError::IoError)?
+            .ok_or(InputCollectionError::SrcBudgetExceeded)?;
             if !packed.saw_tracked_path {
-                return None;
+                return Err(InputCollectionError::Other);
             }
             let total_src_bytes = packed.total_file_bytes;
             let byte_len = packed.bytes.len() as u64;
@@ -1137,30 +1213,42 @@ pub fn collect_cargo_inputs_with_options(
                 &mut input_manifest,
                 &mut blob_bytes,
                 &mut blob_paths,
-            )?;
+            )
+            .map_err(|e| e.into_input_error(InputCollectionError::SrcBudgetExceeded))?;
 
             if !saw_input_rs {
-                return None;
+                return Err(InputCollectionError::Other);
             }
             source_bytes
         };
         (mdir_norm, rel_rs_canonical, src_bytes)
     } else {
-        let meta = fs::metadata(&classified.input_rs_abs).ok()?;
+        let meta =
+            fs::metadata(&classified.input_rs_abs).map_err(|_| InputCollectionError::IoError)?;
         if !meta.is_file() {
-            return None;
+            return Err(InputCollectionError::Other);
         }
-        if source_bytes.checked_add(meta.len())? > max_source_bytes {
-            return None;
+        if source_bytes
+            .checked_add(meta.len())
+            .ok_or(InputCollectionError::SrcBudgetExceeded)?
+            > max_source_bytes
+        {
+            return Err(InputCollectionError::SrcBudgetExceeded);
         }
-        let data = fs::read(&classified.input_rs_abs).ok()?;
-        source_bytes = source_bytes.checked_add(data.len() as u64)?;
+        let data = fs::read(&classified.input_rs_abs).map_err(|_| InputCollectionError::IoError)?;
+        source_bytes = source_bytes
+            .checked_add(data.len() as u64)
+            .ok_or(InputCollectionError::SrcBudgetExceeded)?;
         if source_bytes > max_source_bytes {
-            return None;
+            return Err(InputCollectionError::SrcBudgetExceeded);
         }
-        let filename = classified.input_rs_abs.file_name()?.to_str()?;
+        let filename = classified
+            .input_rs_abs
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or(InputCollectionError::Other)?;
         if filename.contains('\0') {
-            return None;
+            return Err(InputCollectionError::Other);
         }
         let client_src_root = classified
             .input_rs_abs
@@ -1185,7 +1273,9 @@ pub fn collect_cargo_inputs_with_options(
 
     if let Some(odir) = out_dir_env_norm.as_deref() {
         match fs::symlink_metadata(odir) {
-            Ok(meta) if meta.file_type().is_symlink() => return None,
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(InputCollectionError::OutDirSymlink);
+            }
             Ok(meta) if meta.is_dir() => {
                 let out_exclusions = build_out_dir_tree_exclusions(
                     odir,
@@ -1200,7 +1290,8 @@ pub fn collect_cargo_inputs_with_options(
                         None,
                         out_max_bytes,
                     )
-                    .ok()??;
+                    .map_err(|_| InputCollectionError::IoError)?
+                    .ok_or(InputCollectionError::OutDirBudgetExceeded)?;
                     if packed.entry_count > 0 {
                         let byte_len = packed.bytes.len() as u64;
                         blob_bytes
@@ -1234,12 +1325,13 @@ pub fn collect_cargo_inputs_with_options(
                         &mut input_manifest,
                         &mut blob_bytes,
                         &mut blob_paths,
-                    )?;
+                    )
+                    .map_err(|e| e.into_input_error(InputCollectionError::OutDirBudgetExceeded))?;
                 }
             }
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return None,
+            Err(_) => return Err(InputCollectionError::IoError),
         }
     }
 
@@ -1250,9 +1342,9 @@ pub fn collect_cargo_inputs_with_options(
                 .or_insert_with(|| dep.local_path.clone());
         } else {
             if !blob_bytes.contains_key(&dep.digest) {
-                let bytes = fs::read(&dep.local_path).ok()?;
+                let bytes = fs::read(&dep.local_path).map_err(|_| InputCollectionError::IoError)?;
                 if blake3::hash(&bytes).to_hex().as_str() != dep.digest {
-                    return None;
+                    return Err(InputCollectionError::IoError);
                 }
                 blob_bytes.insert(dep.digest.clone(), bytes);
             }
@@ -1273,7 +1365,7 @@ pub fn collect_cargo_inputs_with_options(
         let entries = match fs::read_dir(&dir.path) {
             Ok(e) => e,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return None,
+            Err(_) => return Err(InputCollectionError::IoError),
         };
         let cli_ref_files = if options.out_dir_hygiene {
             extract_native_dir_cli_referenced_files(dir, classified)
@@ -1281,12 +1373,12 @@ pub fn collect_cargo_inputs_with_options(
             HashSet::new()
         };
         for entry_res in entries {
-            let entry = entry_res.ok()?;
+            let entry = entry_res.map_err(|_| InputCollectionError::IoError)?;
             let path = entry.path();
             let meta = match fs::metadata(&path) {
                 Ok(m) => m,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(_) => return None,
+                Err(_) => return Err(InputCollectionError::IoError),
             };
             if !meta.is_file() {
                 continue;
@@ -1307,7 +1399,7 @@ pub fn collect_cargo_inputs_with_options(
                 continue;
             }
 
-            let bytes = fs::read(&path).ok()?;
+            let bytes = fs::read(&path).map_err(|_| InputCollectionError::IoError)?;
             let digest = blake3::hash(&bytes).to_hex().to_string();
             let is_executable = (meta.permissions().mode() & 0o111) != 0;
             blob_bytes.entry(digest.clone()).or_insert(bytes);
@@ -1330,7 +1422,7 @@ pub fn collect_cargo_inputs_with_options(
 
     input_manifest.sort_by(|a, b| a.canonical_path.cmp(&b.canonical_path));
 
-    Some(CollectedCargoInputs {
+    Ok(CollectedCargoInputs {
         input_manifest,
         blob_bytes,
         blob_paths,
@@ -1398,6 +1490,28 @@ pub async fn collect_cargo_inputs_with_daemon_options(
     daemon: &DaemonClient,
     options: CollectOptions,
 ) -> Option<CollectedCargoInputs> {
+    try_collect_cargo_inputs_with_daemon_options(
+        classified,
+        resolved_deps,
+        manifest_dir,
+        out_dir_env,
+        max_source_bytes,
+        daemon,
+        options,
+    )
+    .await
+    .ok()
+}
+
+pub async fn try_collect_cargo_inputs_with_daemon_options(
+    classified: &ClassifiedRemote,
+    resolved_deps: &ResolvedDeps,
+    manifest_dir: Option<&Path>,
+    out_dir_env: Option<&Path>,
+    max_source_bytes: u64,
+    daemon: &DaemonClient,
+    options: CollectOptions,
+) -> Result<CollectedCargoInputs, InputCollectionError> {
     let use_tree_bundles = options.use_tree_bundles;
     let out_dir_env_norm = out_dir_env.map(lexical_normalize);
     let mut input_manifest = Vec::new();
@@ -1410,8 +1524,12 @@ pub async fn collect_cargo_inputs_with_daemon_options(
 
     let (client_src_root, rel_rs_canonical, src_file_bytes) = if let Some(mdir) = manifest_dir {
         let mdir_norm = lexical_normalize(mdir);
-        let rel_rs = classified.input_rs_abs.strip_prefix(&mdir_norm).ok()?;
-        let rel_rs_canonical = all_normal_components(rel_rs)?;
+        let rel_rs = classified
+            .input_rs_abs
+            .strip_prefix(&mdir_norm)
+            .map_err(|_| InputCollectionError::Other)?;
+        let rel_rs_canonical =
+            all_normal_components(rel_rs).ok_or(InputCollectionError::Other)?;
         let excluded_member_dirs = workspace_excluded_member_dirs(&mdir_norm);
 
         let src_bytes = if bundle_dirs {
@@ -1429,9 +1547,10 @@ pub async fn collect_cargo_inputs_with_daemon_options(
                     max_source_bytes,
                 )
                 .await
-                .ok()??;
+                .map_err(|_| InputCollectionError::IoError)?
+                .ok_or(InputCollectionError::SrcBudgetExceeded)?;
             if !packed.saw_tracked_path {
-                return None;
+                return Err(InputCollectionError::Other);
             }
             let total_src_bytes = packed.total_file_bytes;
             tree_bundle_specs
@@ -1468,26 +1587,34 @@ pub async fn collect_cargo_inputs_with_daemon_options(
                 max_source_bytes,
                 &mut input_manifest,
                 &mut pending_files,
-            )?;
+            )
+            .map_err(|e| e.into_input_error(InputCollectionError::SrcBudgetExceeded))?;
 
             if !saw_input_rs {
-                return None;
+                return Err(InputCollectionError::Other);
             }
             source_bytes
         };
         (mdir_norm, rel_rs_canonical, src_bytes)
     } else {
-        let meta = fs::metadata(&classified.input_rs_abs).ok()?;
+        let meta =
+            fs::metadata(&classified.input_rs_abs).map_err(|_| InputCollectionError::IoError)?;
         if !meta.is_file() {
-            return None;
+            return Err(InputCollectionError::Other);
         }
-        source_bytes = source_bytes.checked_add(meta.len())?;
+        source_bytes = source_bytes
+            .checked_add(meta.len())
+            .ok_or(InputCollectionError::SrcBudgetExceeded)?;
         if source_bytes > max_source_bytes {
-            return None;
+            return Err(InputCollectionError::SrcBudgetExceeded);
         }
-        let filename = classified.input_rs_abs.file_name()?.to_str()?;
+        let filename = classified
+            .input_rs_abs
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or(InputCollectionError::Other)?;
         if filename.contains('\0') {
-            return None;
+            return Err(InputCollectionError::Other);
         }
         let client_src_root = classified
             .input_rs_abs
@@ -1505,7 +1632,9 @@ pub async fn collect_cargo_inputs_with_daemon_options(
 
     if let Some(odir) = out_dir_env_norm.as_deref() {
         match fs::symlink_metadata(odir) {
-            Ok(meta) if meta.file_type().is_symlink() => return None,
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(InputCollectionError::OutDirSymlink);
+            }
             Ok(meta) if meta.is_dir() => {
                 let out_exclusions = build_out_dir_tree_exclusions(
                     odir,
@@ -1517,7 +1646,8 @@ pub async fn collect_cargo_inputs_with_daemon_options(
                     let packed = daemon
                         .pack_tree_bundle(odir, &out_exclusions, None, out_max_bytes)
                         .await
-                        .ok()??;
+                        .map_err(|_| InputCollectionError::IoError)?
+                        .ok_or(InputCollectionError::OutDirBudgetExceeded)?;
                     if packed.entry_count > 0 {
                         tree_bundle_specs
                             .entry(packed.digest.clone())
@@ -1546,12 +1676,13 @@ pub async fn collect_cargo_inputs_with_daemon_options(
                         max_source_bytes,
                         &mut input_manifest,
                         &mut pending_files,
-                    )?;
+                    )
+                    .map_err(|e| e.into_input_error(InputCollectionError::OutDirBudgetExceeded))?;
                 }
             }
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return None,
+            Err(_) => return Err(InputCollectionError::IoError),
         }
     }
 
@@ -1559,7 +1690,7 @@ pub async fn collect_cargo_inputs_with_daemon_options(
         let entries = match fs::read_dir(&dir.path) {
             Ok(e) => e,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return None,
+            Err(_) => return Err(InputCollectionError::IoError),
         };
         let cli_ref_files = if options.out_dir_hygiene {
             extract_native_dir_cli_referenced_files(dir, classified)
@@ -1567,12 +1698,12 @@ pub async fn collect_cargo_inputs_with_daemon_options(
             HashSet::new()
         };
         for entry_res in entries {
-            let entry = entry_res.ok()?;
+            let entry = entry_res.map_err(|_| InputCollectionError::IoError)?;
             let path = entry.path();
             let meta = match fs::metadata(&path) {
                 Ok(m) => m,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(_) => return None,
+                Err(_) => return Err(InputCollectionError::IoError),
             };
             if !meta.is_file() {
                 continue;
@@ -1613,11 +1744,11 @@ pub async fn collect_cargo_inputs_with_daemon_options(
                     .collect::<Vec<_>>()
             })
             .await
-            .ok()?,
+            .map_err(|_| InputCollectionError::IoError)?,
         };
 
         for (pending, maybe_digest) in pending_files.into_iter().zip(digests) {
-            let digest = maybe_digest?;
+            let digest = maybe_digest.ok_or(InputCollectionError::IoError)?;
             blob_paths.entry(digest.clone()).or_insert(pending.path);
             input_manifest.push(InputFile {
                 canonical_path: pending.canonical_path,
@@ -1654,7 +1785,7 @@ pub async fn collect_cargo_inputs_with_daemon_options(
 
     input_manifest.sort_by(|a, b| a.canonical_path.cmp(&b.canonical_path));
 
-    Some(CollectedCargoInputs {
+    Ok(CollectedCargoInputs {
         input_manifest,
         blob_bytes: HashMap::new(),
         blob_paths,
@@ -3804,5 +3935,150 @@ exclude = ["crates"]
         let member_len = fs::metadata(member.join("Cargo.toml")).unwrap().len();
         assert!(member_len < ws_toml.len() as u64);
         assert!(discover_workspace_root_manifest(&member, &ws, member_len).is_none());
+    }
+
+    #[test]
+    fn try_collect_cargo_inputs_distinguishes_src_budget_out_dir_budget_and_out_dir_symlink() {
+        let tmp = TempDir::new().unwrap();
+        let pkg = tmp.path().join("pkg");
+        let out_dir = tmp.path().join("out_gen");
+        let symlink_out = tmp.path().join("out_symlink");
+        let target_dir = tmp.path().join("target");
+        fs::create_dir_all(pkg.join("src")).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(target_dir.join("debug/deps")).unwrap();
+        std::os::unix::fs::symlink(&out_dir, &symlink_out).unwrap();
+
+        fs::write(
+            pkg.join("Cargo.toml"),
+            "[package]\nname = \"err_pkg\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(pkg.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+        let args = vec![
+            "--crate-name".to_string(),
+            "err_pkg".to_string(),
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "--out-dir".to_string(),
+            target_dir.join("debug/deps").to_string_lossy().into_owned(),
+            "src/lib.rs".to_string(),
+        ];
+        let Classification::RemoteEligible(classified) = classify_rustc_args(
+            &args,
+            &pkg,
+            Some(&pkg),
+            Some(&out_dir),
+            Some(&target_dir),
+            &[],
+        ) else {
+            panic!("expected RemoteEligible");
+        };
+
+        // 1. SrcBudgetExceeded in both legacy and bundled modes.
+        for use_tree_bundles in [false, true] {
+            let err = try_collect_cargo_inputs_with_options(
+                &classified,
+                &empty_resolved_deps(),
+                Some(&pkg),
+                Some(&out_dir),
+                10,
+                CollectOptions {
+                    use_tree_bundles,
+                    out_dir_hygiene: true,
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err, InputCollectionError::SrcBudgetExceeded);
+            assert_eq!(
+                err.fallback_reason(),
+                "input_collection_src_budget_exceeded"
+            );
+        }
+
+        // Standalone src exceeding budget also reports SrcBudgetExceeded.
+        let standalone_err = try_collect_cargo_inputs_with_options(
+            &classified,
+            &empty_resolved_deps(),
+            None,
+            None,
+            5,
+            CollectOptions {
+                use_tree_bundles: false,
+                out_dir_hygiene: true,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(standalone_err, InputCollectionError::SrcBudgetExceeded);
+
+        // 2. OutDirBudgetExceeded when src fits in budget (4096 bytes) but OUT_DIR does not.
+        fs::write(out_dir.join("big.dat"), vec![b'z'; 8192]).unwrap();
+        for use_tree_bundles in [false, true] {
+            let err = try_collect_cargo_inputs_with_options(
+                &classified,
+                &empty_resolved_deps(),
+                Some(&pkg),
+                Some(&out_dir),
+                4096,
+                CollectOptions {
+                    use_tree_bundles,
+                    out_dir_hygiene: true,
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err, InputCollectionError::OutDirBudgetExceeded);
+            assert_eq!(
+                err.fallback_reason(),
+                "input_collection_out_dir_budget_exceeded"
+            );
+        }
+
+        // 3. OutDirSymlink takes precedence when OUT_DIR is a symlink.
+        for use_tree_bundles in [false, true] {
+            let err = try_collect_cargo_inputs_with_options(
+                &classified,
+                &empty_resolved_deps(),
+                Some(&pkg),
+                Some(&symlink_out),
+                4096,
+                CollectOptions {
+                    use_tree_bundles,
+                    out_dir_hygiene: true,
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err, InputCollectionError::OutDirSymlink);
+            assert_eq!(err.fallback_reason(), "input_collection_out_dir_symlink");
+        }
+
+        // 4. IoError & Other fallback_reason spellings.
+        let missing_standalone = ClassifiedRemote {
+            input_rs_abs: tmp.path().join("does_not_exist.rs"),
+            ..classified.clone()
+        };
+        let io_err = try_collect_cargo_inputs_with_options(
+            &missing_standalone,
+            &empty_resolved_deps(),
+            None,
+            None,
+            4096,
+            CollectOptions::default(),
+        )
+        .unwrap_err();
+        assert_eq!(io_err, InputCollectionError::IoError);
+        assert_eq!(io_err.fallback_reason(), "input_collection_io_error");
+
+        let outside_manifest = try_collect_cargo_inputs_with_options(
+            &missing_standalone,
+            &empty_resolved_deps(),
+            Some(&pkg),
+            None,
+            4096,
+            CollectOptions::default(),
+        )
+        .unwrap_err();
+        assert_eq!(outside_manifest, InputCollectionError::Other);
+        assert_eq!(outside_manifest.fallback_reason(), "input_collection_failed");
     }
 }

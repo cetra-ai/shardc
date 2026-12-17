@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use shardc::client::daemon::{DaemonClient, DaemonRequest};
+use shardc::client::trace::TraceRecord;
 use shardc::config::Config;
 use shardc::coordinator::{CoordinatorState, serve_coordinator_on_listener};
 use shardc::proto::cas_service_client::CasServiceClient;
@@ -66,6 +67,7 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_DATA_DIR",
     "SHARDC_DAEMON_SOCKET",
     "SHARDC_THIN_TARGET",
+    "SHARDC_TRACE_FILE",
     "SHARDC_OUT_DIR_HYGIENE",
     "SHARDC_DETERMINISTIC_BUILD_SCRIPTS",
     "SHARDC_MAX_SOURCE_BYTES",
@@ -819,6 +821,23 @@ fn write_client_config(dir: &Path, coord_url: &str) -> PathBuf {
     cfg_path
 }
 
+fn parse_trace_jsonl(path: &Path) -> Vec<TraceRecord> {
+    let raw = fs::read_to_string(path)
+        .unwrap_or_else(|e| panic!("failed to read trace file {}: {e}", path.display()));
+    raw.lines()
+        .enumerate()
+        .map(|(idx, line)| {
+            serde_json::from_str::<TraceRecord>(line).unwrap_or_else(|e| {
+                panic!(
+                    "failed to parse TraceRecord on line {} of {}: {e}\nline={line}",
+                    idx + 1,
+                    path.display()
+                )
+            })
+        })
+        .collect()
+}
+
 fn create_c_sys_crate(root: &Path) {
     write_file(
         &root.join("Cargo.toml"),
@@ -1411,4 +1430,163 @@ fn main() {
     }
 
     env.shutdown_daemon().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn out_dir_hygiene_excludes_nested_archives_shared_libs_and_elf_binaries_and_reports_out_dir_budget() {
+    let mut coord = TestCoordinator::start().await;
+    let worker = RealWorkerHandle::spawn(&coord.coord_url, Some("w-m7a-p3"), 2);
+    coord.wait_for_worker_count(1).await;
+
+    let client_proxy = CountingGrpcProxy::start(coord.channel.clone()).await;
+    let env = ClientTestEnv::new().await;
+
+    // Part 1: Nested .a, versioned .so.1, and ELF binary in OUT_DIR are excluded under 512 KiB budget.
+    let ws1 = TempDir::new().unwrap();
+    write_file(
+        &ws1.path().join("Cargo.toml"),
+        "[package]\nname = \"m7a_hygiene_bins\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        &ws1.path().join("build.rs"),
+        r#"use std::env;
+use std::fs;
+use std::path::PathBuf;
+
+fn main() {
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    fs::write(out_dir.join("gen.rs"), "pub fn answer() -> u32 { 42 }\n").unwrap();
+
+    fs::create_dir_all(out_dir.join("build/nested")).unwrap();
+    fs::write(out_dir.join("build/nested/libbig.a"), vec![b'A'; 650 * 1024]).unwrap();
+
+    fs::create_dir_all(out_dir.join("lib")).unwrap();
+    fs::write(out_dir.join("lib/libfoo.so.1"), vec![b'B'; 650 * 1024]).unwrap();
+
+    fs::create_dir_all(out_dir.join("bin")).unwrap();
+    let mut elf = vec![0u8; 650 * 1024];
+    elf[..4].copy_from_slice(b"\x7fELF");
+    fs::write(out_dir.join("bin/protoc"), elf).unwrap();
+}
+"#,
+    );
+    write_file(
+        &ws1.path().join("src/lib.rs"),
+        "include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));\n",
+    );
+
+    let cfg1 = write_client_config(ws1.path(), &client_proxy.proxy_url);
+    let p1_out = env
+        .shardc_command(
+            ws1.path(),
+            &["--config", cfg1.to_str().unwrap(), "cargo", "build"],
+        )
+        .env("SHARDC_MAX_SOURCE_BYTES", "524288")
+        .env("SHARDC_TRACE_FILE", "traces/p1.jsonl")
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(&p1_out, "m7a_hygiene_bins cargo build under 512 KiB budget");
+
+    let executes1 = client_proxy.recorded_executes().await;
+    let lib_exec = executes1
+        .iter()
+        .find(|e| e.crate_name.as_deref() == Some("m7a_hygiene_bins") && !e.is_test)
+        .expect("expected m7a_hygiene_bins to execute remotely");
+    assert!(
+        lib_exec.input_paths.iter().any(|p| p == "out"),
+        "expected out TreeBundle in manifest, got {:?}",
+        lib_exec.input_paths
+    );
+
+    let completions1 = client_proxy.recorded_completions().await;
+    assert!(
+        completions1.iter().any(|c| {
+            c.crate_name.as_deref() == Some("m7a_hygiene_bins") && !c.is_test && c.exit_code == 0
+        }),
+        "expected successful remote completion for m7a_hygiene_bins, got {completions1:?}"
+    );
+
+    let p1_records = parse_trace_jsonl(&ws1.path().join("traces/p1.jsonl"));
+    let p1_lib = p1_records
+        .iter()
+        .find(|r| r.crate_name.as_deref() == Some("m7a_hygiene_bins"))
+        .expect("expected m7a_hygiene_bins trace record");
+    assert_eq!(p1_lib.outcome, "remote_miss");
+    assert_eq!(p1_lib.fallback_reason, None);
+    assert_eq!(p1_lib.exit_code, 0);
+
+    let extracted_trees = collect_extracted_tree_dirs(&worker.trees_dir());
+    let out_tree = extracted_trees
+        .iter()
+        .find(|dir| dir.join("gen.rs").is_file())
+        .expect("expected extracted OUT_DIR tree containing gen.rs in worker trees/");
+    assert!(
+        !out_tree.join("build/nested/libbig.a").exists(),
+        "nested .a must be excluded from OUT_DIR tree"
+    );
+    assert!(
+        !out_tree.join("lib/libfoo.so.1").exists(),
+        "versioned .so.1 must be excluded from OUT_DIR tree"
+    );
+    assert!(
+        !out_tree.join("bin/protoc").exists(),
+        "ELF binary must be excluded from OUT_DIR tree"
+    );
+
+    // Part 2: Oversized non-binary .dat file in OUT_DIR triggers input_collection_out_dir_budget_exceeded.
+    let ws2 = TempDir::new().unwrap();
+    write_file(
+        &ws2.path().join("Cargo.toml"),
+        "[package]\nname = \"m7a_out_budget\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        &ws2.path().join("build.rs"),
+        r#"use std::env;
+use std::fs;
+use std::path::PathBuf;
+
+fn main() {
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    fs::write(out_dir.join("oversized.dat"), vec![b'D'; 650 * 1024]).unwrap();
+}
+"#,
+    );
+    write_file(&ws2.path().join("src/lib.rs"), "pub fn ok() -> bool { true }\n");
+
+    let cfg2 = write_client_config(ws2.path(), &client_proxy.proxy_url);
+    let p2_out = env
+        .shardc_command(
+            ws2.path(),
+            &["--config", cfg2.to_str().unwrap(), "cargo", "build"],
+        )
+        .env("SHARDC_MAX_SOURCE_BYTES", "524288")
+        .env("SHARDC_TRACE_FILE", "traces/p2.jsonl")
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(&p2_out, "m7a_out_budget cargo build local fallback");
+
+    let executes2 = client_proxy.recorded_executes().await;
+    assert!(
+        !executes2
+            .iter()
+            .any(|e| e.crate_name.as_deref() == Some("m7a_out_budget")),
+        "expected 0 remote executions for m7a_out_budget when OUT_DIR .dat exceeds budget, got {executes2:?}"
+    );
+
+    let p2_records = parse_trace_jsonl(&ws2.path().join("traces/p2.jsonl"));
+    let p2_lib = p2_records
+        .iter()
+        .find(|r| r.crate_name.as_deref() == Some("m7a_out_budget"))
+        .expect("expected m7a_out_budget trace record");
+    assert_eq!(p2_lib.outcome, "local_fallback");
+    assert_eq!(
+        p2_lib.fallback_reason.as_deref(),
+        Some("input_collection_out_dir_budget_exceeded")
+    );
+    assert_eq!(p2_lib.exit_code, 0);
+
+    env.shutdown_daemon().await;
+    worker.shutdown().await;
 }
