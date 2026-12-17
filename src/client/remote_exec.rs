@@ -929,8 +929,18 @@ pub(crate) async fn finalize_remote_success(
     )
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct PipelinedLearnedHints {
+    pub manifest_env_key: Option<&'static str>,
+    pub canonical_src_path_leak: bool,
+    pub canonical_out_path_leak: bool,
+}
+
 pub(crate) enum FinalizeRemoteOutcome {
-    Completed(WrapOutput),
+    Completed {
+        output: WrapOutput,
+        pipelined_learned_hints: PipelinedLearnedHints,
+    },
     RetryWithoutTreeBundles,
     Fallback {
         missing_native_libs: Vec<String>,
@@ -988,6 +998,13 @@ pub(crate) fn try_finalize_remote(
                 t.set_from_action_cache(from_action_cache);
             }
             if result.exit_code == 0 {
+                let pipelined_already_emitted = pipelined_emitted.is_some();
+                let effective_reject_manifest =
+                    reject_manifest_path_env_dep && !pipelined_already_emitted;
+                let effective_reject_src_leak =
+                    reject_canonical_src_path_leak && !pipelined_already_emitted;
+                let effective_reject_out_leak =
+                    reject_canonical_out_path_leak && !pipelined_already_emitted;
                 let mat_res = materialize_remote_outputs(
                     &result,
                     &output_blobs,
@@ -1000,13 +1017,56 @@ pub(crate) fn try_finalize_remote(
                     stream_stdio,
                     emit_stubs,
                     is_proc_macro_crate,
-                    reject_manifest_path_env_dep,
-                    reject_canonical_src_path_leak,
-                    reject_canonical_out_path_leak,
+                    effective_reject_manifest,
+                    effective_reject_src_leak,
+                    effective_reject_out_leak,
                     dag_native_libs,
                     host_build_recipe,
                     shadow_taint_record,
                 );
+                let pipelined_learned_hints = if mat_res.is_ok() && pipelined_already_emitted {
+                    let manifest_env_key = if reject_manifest_path_env_dep {
+                        result.outputs.iter().find_map(|output| {
+                            if !output.rel_path.ends_with(".d") {
+                                return None;
+                            }
+                            if let Some(raw) = output_blobs.get(&output.digest) {
+                                find_manifest_path_env_dep(raw)
+                            } else if let Some(staged_path) =
+                                staged_output_files.get(&output.digest)
+                            {
+                                fs::read(staged_path)
+                                    .ok()
+                                    .and_then(|raw| find_manifest_path_env_dep(&raw))
+                            } else {
+                                None
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    let hints = PipelinedLearnedHints {
+                        manifest_env_key,
+                        canonical_src_path_leak: reject_canonical_src_path_leak
+                            && result.embeds_canonical_src_path,
+                        canonical_out_path_leak: reject_canonical_out_path_leak
+                            && result.embeds_canonical_out_path,
+                    };
+                    if hints.manifest_env_key.is_some()
+                        || hints.canonical_src_path_leak
+                        || hints.canonical_out_path_leak
+                    {
+                        tracing::warn!(
+                            manifest_env_key = ?hints.manifest_env_key,
+                            canonical_src_path_leak = hints.canonical_src_path_leak,
+                            canonical_out_path_leak = hints.canonical_out_path_leak,
+                            "pipelined .rmeta was already emitted; keeping SVH-consistent remote .rlib and recording learned env keys for subsequent builds"
+                        );
+                    }
+                    hints
+                } else {
+                    PipelinedLearnedHints::default()
+                };
                 drop(uds_claim_guard);
                 match mat_res {
                     Ok(out) => {
@@ -1020,7 +1080,10 @@ pub(crate) fn try_finalize_remote(
                             };
                             t.set_outcome(outcome, None);
                         }
-                        return FinalizeRemoteOutcome::Completed(out);
+                        return FinalizeRemoteOutcome::Completed {
+                            output: out,
+                            pipelined_learned_hints,
+                        };
                     }
                     Err(MaterializeError::EnvDepMismatch(mismatch)) => {
                         tracing::warn!(
@@ -1174,11 +1237,14 @@ pub(crate) fn try_finalize_remote(
                             t.set_telemetry_stderr(stderr.clone());
                         }
                     }
-                    return FinalizeRemoteOutcome::Completed(WrapOutput {
-                        exit_code: result.exit_code,
-                        stdout: result.stdout,
-                        stderr,
-                    });
+                    return FinalizeRemoteOutcome::Completed {
+                        output: WrapOutput {
+                            exit_code: result.exit_code,
+                            stdout: result.stdout,
+                            stderr,
+                        },
+                        pipelined_learned_hints: PipelinedLearnedHints::default(),
+                    };
                 }
             }
         }
@@ -1247,11 +1313,10 @@ pub(crate) fn try_finalize_remote(
                 t.merge_remote_stats(&stats);
                 t.set_outcome("error", Some("missing_stubs".to_string()));
             }
-            return FinalizeRemoteOutcome::Completed(missing_stub_wrap_output(
-                &missing_stubs,
-                dag_store,
-                stream_stdio,
-            ));
+            return FinalizeRemoteOutcome::Completed {
+                output: missing_stub_wrap_output(&missing_stubs, dag_store, stream_stdio),
+                pipelined_learned_hints: PipelinedLearnedHints::default(),
+            };
         }
         Err(err) => {
             tracing::warn!(

@@ -1073,3 +1073,125 @@ fn overlapping_manifest_and_out_dir_fall_back_cleanly() {
     env.shutdown_daemon().await;
     worker.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn linux_ns_large_crate_over_128_files_with_manifest_dir_include_bytes_builds_remotely_without_svh_collision()
+ {
+    let mut coord = TestCoordinator::start().await;
+    let worker = RealWorkerHandle::spawn_linux_ns(&coord.coord_url, "w-rmdm-big-1");
+    coord.wait_for_linux_ns_worker_ready("w-rmdm-big-1").await;
+
+    let env = ClientTestEnv::new();
+    let ws = TempDir::new().unwrap();
+    let scratch = TempDir::new().unwrap();
+
+    write_file(
+        &ws.path().join("Cargo.toml"),
+        r#"[workspace]
+members = ["crates/big_lib", "crates/app"]
+resolver = "2"
+"#,
+    );
+
+    write_file(
+        &ws.path().join("crates/big_lib/Cargo.toml"),
+        r#"[package]
+name = "big_lib"
+version = "0.1.0"
+edition = "2021"
+"#,
+    );
+    write_file(&ws.path().join("crates/big_lib/data.bin"), "ok");
+    write_file(
+        &ws.path().join("crates/big_lib/src/lib.rs"),
+        r#"pub mod mods;
+
+pub fn data() -> &'static [u8] {
+    mods::m139::data()
+}
+"#,
+    );
+
+    let mut mods_mod = String::new();
+    for i in 0..140 {
+        mods_mod.push_str(&format!("pub mod m{i:03};\n"));
+    }
+    write_file(&ws.path().join("crates/big_lib/src/mods/mod.rs"), &mods_mod);
+
+    for i in 0..139 {
+        write_file(
+            &ws.path().join(format!("crates/big_lib/src/mods/m{i:03}.rs")),
+            &format!("pub fn val() -> u32 {{ {i} }}\n"),
+        );
+    }
+    write_file(
+        &ws.path().join("crates/big_lib/src/mods/m139.rs"),
+        r#"pub fn data() -> &'static [u8] {
+    include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/data.bin"))
+}
+"#,
+    );
+
+    write_file(
+        &ws.path().join("crates/app/Cargo.toml"),
+        r#"[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+big_lib = { path = "../big_lib" }
+"#,
+    );
+    write_file(
+        &ws.path().join("crates/app/src/lib.rs"),
+        r#"#[test]
+fn checks_data() {
+    assert_eq!(big_lib::data(), b"ok");
+}
+"#,
+    );
+
+    let cfg_path = write_client_config(scratch.path(), &coord.coord_url);
+    let cfg_arg = cfg_path.to_str().unwrap();
+    let target_dir = scratch.path().join("target");
+    let trace_file = scratch.path().join("traces/big_lib.jsonl");
+
+    let mut cmd = env.shardc_command(
+        ws.path(),
+        &["--config", cfg_arg, "--thin-target", "cargo", "test"],
+    );
+    cmd.env("CARGO_TARGET_DIR", &target_dir)
+        .env("SHARDC_TRACE_FILE", &trace_file);
+    let out = cmd.output().await.unwrap();
+    assert_output_ok(&out, "shardc --thin-target cargo test (big_lib + app)");
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stdout.contains("checks_data ... ok"),
+        "expected checks_data test to pass, stdout:\n{stdout}"
+    );
+    assert!(
+        !stderr.contains("StableCrateId"),
+        "unexpected StableCrateId collision in stderr:\n{stderr}"
+    );
+
+    let recs = parse_trace_jsonl(&trace_file);
+    let big_lib_rec = find_trace_record(&recs, "big_lib", "lib");
+    assert_eq!(
+        big_lib_rec.outcome, "remote_miss",
+        "expected big_lib to compile remotely with 0 fallbacks, got {big_lib_rec:?}"
+    );
+    assert!(
+        recs.iter().all(|r| r.outcome != "local_fallback"),
+        "expected zero local fallbacks across build, got {recs:?}"
+    );
+    assert!(
+        !target_dir.join(HYDRATION_LOG_FILENAME).exists(),
+        "expected zero stub hydrations"
+    );
+
+    env.shutdown_daemon().await;
+    worker.shutdown().await;
+}

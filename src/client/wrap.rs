@@ -79,8 +79,8 @@ use crate::worker::toolchain::detect_glibc_version;
 pub use crate::client::wrap_common::WrapOutput;
 pub(crate) use crate::client::wrap_common::resolve_local_program;
 use crate::client::remote_exec::{
-    DirectManifestEnvCtx, EmittedPipelinedMetadata, FinalizeRemoteOutcome, RemoteExecuteOutcome,
-    canonical_manifest_dir_for_ws_rel, connect_coordinator_channel,
+    DirectManifestEnvCtx, EmittedPipelinedMetadata, FinalizeRemoteOutcome, PipelinedLearnedHints,
+    RemoteExecuteOutcome, canonical_manifest_dir_for_ws_rel, connect_coordinator_channel,
     finalize_remote_normalized_args, handle_pipelined_metadata, portable_canonical_remap_args,
     record_emitted_rmeta_pairs, try_finalize_remote, try_remote_execute,
     workspace_relative_subdir,
@@ -2359,6 +2359,7 @@ async fn run_wrap_traced(
     }
     let mut normalized_env = env_result.env_vars;
     let mut uses_canonical_path_env_macro = env_result.uses_canonical_path_env_macro;
+    let mut env_scan_truncated = env_result.env_scan_truncated;
 
     let crate_time_key: Option<String> = classified.crate_name.as_deref().map(|name| {
         crate_time_key(
@@ -2442,7 +2443,10 @@ async fn run_wrap_traced(
 
     if let Some(dc) = daemon {
         enum AttemptOutcome {
-            Completed(WrapOutput),
+            Completed {
+                output: WrapOutput,
+                pipelined_learned_hints: PipelinedLearnedHints,
+            },
             RetryWithoutTreeBundles,
             Fallback {
                 missing_native_libs: Vec<String>,
@@ -2580,6 +2584,7 @@ async fn run_wrap_traced(
                 );
                 normalized_env = updated.env_vars;
                 uses_canonical_path_env_macro = updated.uses_canonical_path_env_macro;
+                env_scan_truncated = updated.env_scan_truncated;
                 current_env_ws_rel = ws_rel.clone();
             }
 
@@ -2704,7 +2709,7 @@ async fn run_wrap_traced(
                     && (is_test_crate || daemon_can_mount_real_manifest);
                 let defer_pipelined_metadata = (!preserve_manifest_env_paths
                     || (out_dir_env.is_some() && !preserve_out_dir_env_path))
-                    && uses_canonical_path_env_macro;
+                    && (uses_canonical_path_env_macro || env_scan_truncated);
                 let (stream_tx, mut stream_rx) =
                     tokio::sync::mpsc::channel::<ExecuteRemoteStreamEvent>(8);
                 let mut stream_closed = false;
@@ -2845,14 +2850,20 @@ async fn run_wrap_traced(
                                     shadow_worker_host.as_deref(),
                                     trace.as_mut(),
                                 ) {
-                                    FinalizeRemoteOutcome::Completed(out) => {
+                                    FinalizeRemoteOutcome::Completed {
+                                        output,
+                                        pipelined_learned_hints,
+                                    } => {
                                         if let Some(tx) = hedge_cancel_tx.take() {
                                             let _ = tx.send(());
                                         }
                                         if !hedge_done {
                                             let _ = (&mut hedge_fut).await;
                                         }
-                                        break AttemptOutcome::Completed(out);
+                                        break AttemptOutcome::Completed {
+                                            output,
+                                            pipelined_learned_hints,
+                                        };
                                     }
                                     FinalizeRemoteOutcome::RetryWithoutTreeBundles
                                         if use_bundles_this_attempt
@@ -2921,7 +2932,9 @@ async fn run_wrap_traced(
                                                 reason,
                                                 user_notice,
                                             ),
-                                            FinalizeRemoteOutcome::Completed(_) => unreachable!(),
+                                            FinalizeRemoteOutcome::Completed { .. } => {
+                                                unreachable!()
+                                            }
                                         };
                                         if pipelined_emitted.is_none()
                                             && !hedge_done
@@ -3005,7 +3018,11 @@ async fn run_wrap_traced(
                                                             {
                                                                 eprintln!("shardc: {notice}");
                                                             }
-                                                            break AttemptOutcome::Completed(out);
+                                                            break AttemptOutcome::Completed {
+                                                                output: out,
+                                                                pipelined_learned_hints:
+                                                                    PipelinedLearnedHints::default(),
+                                                            };
                                                         }
                                                         Err(err) => {
                                                             tracing::warn!(
@@ -3096,7 +3113,11 @@ async fn run_wrap_traced(
                                                         .record_crate_time(key, spec_duration_ms)
                                                         .await;
                                                 }
-                                                break AttemptOutcome::Completed(out);
+                                                break AttemptOutcome::Completed {
+                                                    output: out,
+                                                    pipelined_learned_hints:
+                                                        PipelinedLearnedHints::default(),
+                                                };
                                             }
                                             Err(err) => {
                                                 tracing::warn!(
@@ -3198,8 +3219,14 @@ async fn run_wrap_traced(
                                     shadow_worker_host.as_deref(),
                                     trace.as_mut(),
                                 ) {
-                                    FinalizeRemoteOutcome::Completed(out) => {
-                                        break AttemptOutcome::Completed(out);
+                                    FinalizeRemoteOutcome::Completed {
+                                        output,
+                                        pipelined_learned_hints,
+                                    } => {
+                                        break AttemptOutcome::Completed {
+                                            output,
+                                            pipelined_learned_hints,
+                                        };
                                     }
                                     FinalizeRemoteOutcome::RetryWithoutTreeBundles
                                         if use_bundles_this_attempt
@@ -3255,8 +3282,35 @@ async fn run_wrap_traced(
                 };
 
                 match inner_outcome {
-                    AttemptOutcome::Completed(out) => {
-                        break 'reactive AttemptOutcome::Completed(out);
+                    AttemptOutcome::Completed {
+                        output,
+                        pipelined_learned_hints,
+                    } => {
+                        let mut keys = Vec::new();
+                        if let Some(key) = pipelined_learned_hints.manifest_env_key
+                            && daemon_can_mount_real_manifest
+                        {
+                            keys.push(key.to_string());
+                        }
+                        if pipelined_learned_hints.canonical_src_path_leak
+                            && daemon_can_mount_real_manifest_any_crate
+                        {
+                            keys.push("CARGO_MANIFEST_DIR".to_string());
+                        }
+                        if pipelined_learned_hints.canonical_out_path_leak
+                            && daemon_can_mount_real_out_dir
+                        {
+                            keys.push("OUT_DIR".to_string());
+                        }
+                        keys.sort();
+                        keys.dedup();
+                        if !keys.is_empty() {
+                            let _ = dc.record_learned_env(&learned_env_key, &keys).await;
+                        }
+                        break 'reactive AttemptOutcome::Completed {
+                            output,
+                            pipelined_learned_hints,
+                        };
                     }
                     AttemptOutcome::RetryWithoutTreeBundles => {
                         break 'reactive AttemptOutcome::RetryWithoutTreeBundles;
@@ -3307,6 +3361,7 @@ async fn run_wrap_traced(
                             );
                             normalized_env = updated.env_vars;
                             uses_canonical_path_env_macro = updated.uses_canonical_path_env_macro;
+                            env_scan_truncated = updated.env_scan_truncated;
                             req.normalized_env = normalized_env.clone();
                             let remap_args = portable_canonical_remap_args(
                                 manifest_dir,
@@ -3367,6 +3422,7 @@ async fn run_wrap_traced(
                         if daemon_can_mount_real_out_dir
                             && !preserve_out_dir_env_path
                             && !out_dir_retry_done
+                            && pipelined_emitted.is_none()
                             && !(preserve_manifest_env_paths
                                 && real_manifest_and_out_dir_mounts_overlap(
                                     manifest_dir,
@@ -3395,6 +3451,7 @@ async fn run_wrap_traced(
                             );
                             normalized_env = updated.env_vars;
                             uses_canonical_path_env_macro = updated.uses_canonical_path_env_macro;
+                            env_scan_truncated = updated.env_scan_truncated;
                             req.normalized_env = normalized_env.clone();
                             let remap_args = portable_canonical_remap_args(
                                 manifest_dir,
@@ -3444,6 +3501,7 @@ async fn run_wrap_traced(
                         if daemon_can_mount_real_manifest_any_crate
                             && !preserve_manifest_env_paths
                             && !manifest_retry_done
+                            && pipelined_emitted.is_none()
                             && !(preserve_out_dir_env_path
                                 && real_manifest_and_out_dir_mounts_overlap(
                                     manifest_dir,
@@ -3473,6 +3531,7 @@ async fn run_wrap_traced(
                             );
                             normalized_env = updated.env_vars;
                             uses_canonical_path_env_macro = updated.uses_canonical_path_env_macro;
+                            env_scan_truncated = updated.env_scan_truncated;
                             req.normalized_env = normalized_env.clone();
                             let remap_args = portable_canonical_remap_args(
                                 manifest_dir,
@@ -3585,6 +3644,7 @@ async fn run_wrap_traced(
                                     normalized_env = updated.env_vars;
                                     uses_canonical_path_env_macro =
                                         updated.uses_canonical_path_env_macro;
+                                    env_scan_truncated = updated.env_scan_truncated;
                                     req.normalized_env = normalized_env.clone();
                                     env_retry_count += 1;
                                     continue 'reactive;
@@ -3639,7 +3699,7 @@ async fn run_wrap_traced(
             };
 
             match attempt_outcome {
-                AttemptOutcome::Completed(out) => return Ok(out),
+                AttemptOutcome::Completed { output, .. } => return Ok(output),
                 AttemptOutcome::RetryWithoutTreeBundles => {
                     let _ = dc
                         .invalidate_cluster_status(&config.client.coordinator_url)
@@ -15207,11 +15267,240 @@ mod tests {
                 None,
             );
             match untainted_outcome {
-                FinalizeRemoteOutcome::Completed(out) => {
+                FinalizeRemoteOutcome::Completed { output: out, .. } => {
                     assert_eq!(out.exit_code, 1, "{code} untainted should return Completed");
                 }
                 _ => panic!("expected Completed for {code} when untainted"),
             }
+        }
+    }
+
+    #[test]
+    fn try_finalize_remote_keeps_consistent_rlib_and_records_hints_when_pipelined_emitted() {
+        let tmp = TempDir::new().unwrap();
+        let src_root = tmp.path().join("src");
+        let emit_root = tmp.path().join("emit");
+        let staged_dir = tmp.path().join("staged");
+        fs::create_dir_all(&src_root).unwrap();
+        fs::create_dir_all(&emit_root).unwrap();
+        fs::create_dir_all(&staged_dir).unwrap();
+
+        let dag_store = DagStore::new(tmp.path().join("dag"));
+        let rmeta_bytes = b"consistent-pipelined-rmeta";
+        let rlib_bytes = b"consistent-pipelined-rlib";
+        let dep_bytes =
+            b"/__shardc__/emit/libbig.rlib: /__shardc__/src/lib.rs\n# env-dep:CARGO_MANIFEST_DIR=/__shardc__/src\n";
+
+        let rmeta_digest = blake3::hash(rmeta_bytes).to_hex().to_string();
+        let rlib_digest = blake3::hash(rlib_bytes).to_hex().to_string();
+        let dep_digest = blake3::hash(dep_bytes).to_hex().to_string();
+
+        // Pretend pipelined .rmeta was already written to disk.
+        let rmeta_emit_path = emit_root.join("libbig.rmeta");
+        fs::write(&rmeta_emit_path, rmeta_bytes).unwrap();
+        let pipelined_emitted = EmittedPipelinedMetadata {
+            rel_path: PathBuf::from("libbig.rmeta"),
+            digest: rmeta_digest.clone(),
+            rewritten_artifact_path: rmeta_emit_path.display().to_string(),
+        };
+
+        // Put .rlib in output_blobs and .d in staged_output_files (and also verify output_blobs .d).
+        let mut output_blobs = HashMap::new();
+        output_blobs.insert(rmeta_digest.clone(), rmeta_bytes.to_vec());
+        output_blobs.insert(rlib_digest.clone(), rlib_bytes.to_vec());
+
+        let staged_dep_path = staged_dir.join("big.d");
+        fs::write(&staged_dep_path, dep_bytes).unwrap();
+        let mut staged_output_files = HashMap::new();
+        staged_output_files.insert(dep_digest.clone(), staged_dep_path);
+
+        let mapping = PathMapping {
+            src_root: src_root.clone(),
+            out_dir_root: None,
+            emit_root: emit_root.clone(),
+            dep_dirs: Vec::new(),
+            native_dirs: Vec::new(),
+            canonical_manifest_dir: None,
+            canonical_ws_root: None,
+            ws_manifest_host_path: None,
+            clippy_conf_root: None,
+            synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
+        };
+        let mut client_env = HashMap::new();
+        client_env.insert(
+            "CARGO_MANIFEST_DIR".to_string(),
+            src_root.display().to_string(),
+        );
+
+        let make_outcome = |embeds_out: bool| {
+            Ok(RemoteDaemonOutcome::Completed {
+                result: ActionResult {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    outputs: vec![
+                        OutputFile {
+                            rel_path: "libbig.rmeta".to_string(),
+                            digest: rmeta_digest.clone(),
+                            size_bytes: rmeta_bytes.len() as u64,
+                            is_executable: false,
+                        },
+                        OutputFile {
+                            rel_path: "libbig.rlib".to_string(),
+                            digest: rlib_digest.clone(),
+                            size_bytes: rlib_bytes.len() as u64,
+                            is_executable: false,
+                        },
+                        OutputFile {
+                            rel_path: "big.d".to_string(),
+                            digest: dep_digest.clone(),
+                            size_bytes: dep_bytes.len() as u64,
+                            is_executable: false,
+                        },
+                    ],
+                    linked_glibc: None,
+                    orig_compile_ms: 0,
+                    orig_worker_speed_score: 0.0,
+                    embeds_canonical_src_path: true,
+                    embeds_canonical_out_path: embeds_out,
+                },
+                output_blobs: output_blobs.clone(),
+                staged_output_files: staged_output_files.clone(),
+                uds_claim_guard: None,
+                from_action_cache: false,
+                was_sharded: false,
+                stats: Default::default(),
+            })
+        };
+
+        // 1. Staged .d + output_blobs .rlib with pipelined_emitted = Some(...) returns Completed with hints.
+        let outcome = try_finalize_remote(
+            make_outcome(true),
+            &mapping,
+            Some(&src_root),
+            &src_root,
+            &client_env,
+            &dag_store,
+            &[],
+            &[],
+            Some(&pipelined_emitted),
+            false,
+            false,
+            false,
+            false,
+            true,
+            true,
+            true,
+            None,
+            None,
+            false,
+            &HashMap::new(),
+            None,
+            None,
+        );
+        match outcome {
+            FinalizeRemoteOutcome::Completed {
+                output,
+                pipelined_learned_hints,
+            } => {
+                assert_eq!(output.exit_code, 0);
+                assert_eq!(
+                    pipelined_learned_hints,
+                    PipelinedLearnedHints {
+                        manifest_env_key: Some("CARGO_MANIFEST_DIR"),
+                        canonical_src_path_leak: true,
+                        canonical_out_path_leak: true,
+                    }
+                );
+                assert_eq!(
+                    fs::read(emit_root.join("libbig.rlib")).unwrap(),
+                    rlib_bytes
+                );
+            }
+            _ => panic!("expected Completed when pipelined_emitted is Some"),
+        }
+
+        // 2. Also verify .d in output_blobs produces identical hints when pipelined_emitted is Some.
+        let mut blob_only_blobs = output_blobs.clone();
+        blob_only_blobs.insert(dep_digest.clone(), dep_bytes.to_vec());
+        let blob_outcome = try_finalize_remote(
+            Ok(RemoteDaemonOutcome::Completed {
+                result: ActionResult {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    outputs: vec![
+                        OutputFile {
+                            rel_path: "libbig.rmeta".to_string(),
+                            digest: rmeta_digest.clone(),
+                            size_bytes: rmeta_bytes.len() as u64,
+                            is_executable: false,
+                        },
+                        OutputFile {
+                            rel_path: "libbig.rlib".to_string(),
+                            digest: rlib_digest.clone(),
+                            size_bytes: rlib_bytes.len() as u64,
+                            is_executable: false,
+                        },
+                        OutputFile {
+                            rel_path: "big.d".to_string(),
+                            digest: dep_digest.clone(),
+                            size_bytes: dep_bytes.len() as u64,
+                            is_executable: false,
+                        },
+                    ],
+                    linked_glibc: None,
+                    orig_compile_ms: 0,
+                    orig_worker_speed_score: 0.0,
+                    embeds_canonical_src_path: true,
+                    embeds_canonical_out_path: false,
+                },
+                output_blobs: blob_only_blobs,
+                staged_output_files: HashMap::new(),
+                uds_claim_guard: None,
+                from_action_cache: false,
+                was_sharded: false,
+                stats: Default::default(),
+            }),
+            &mapping,
+            Some(&src_root),
+            &src_root,
+            &client_env,
+            &dag_store,
+            &[],
+            &[],
+            Some(&pipelined_emitted),
+            false,
+            false,
+            false,
+            false,
+            true,
+            true,
+            true,
+            None,
+            None,
+            false,
+            &HashMap::new(),
+            None,
+            None,
+        );
+        match blob_outcome {
+            FinalizeRemoteOutcome::Completed {
+                output,
+                pipelined_learned_hints,
+            } => {
+                assert_eq!(output.exit_code, 0);
+                assert_eq!(
+                    pipelined_learned_hints,
+                    PipelinedLearnedHints {
+                        manifest_env_key: Some("CARGO_MANIFEST_DIR"),
+                        canonical_src_path_leak: true,
+                        canonical_out_path_leak: false,
+                    }
+                );
+            }
+            _ => panic!("expected Completed for output_blobs .d when pipelined_emitted is Some"),
         }
     }
 

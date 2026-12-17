@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use crate::client::classify::lexical_normalize;
 use crate::proto::{CANONICAL_PREFIX, EnvVar};
 
-const MAX_ENV_SCAN_FILES: usize = 128;
-const MAX_ENV_SCAN_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ENV_SCAN_FILES: usize = 4096;
+const MAX_ENV_SCAN_BYTES: usize = 32 * 1024 * 1024;
 const MAX_CARGO_CONFIG_BYTES: u64 = 256 * 1024;
 const MAX_ENV_KEY_LEN: usize = 128;
 const MAX_NON_LITERAL_MACRO_SPAN_BYTES: usize = 256;
@@ -688,41 +688,58 @@ struct RsEnvScanState {
     discovered_keys: HashSet<String>,
     files_scanned: usize,
     bytes_scanned: usize,
+    max_files: usize,
+    max_bytes: usize,
+    truncated: bool,
     seen: HashSet<PathBuf>,
 }
 
 impl RsEnvScanState {
-    fn done(&self) -> bool {
-        let on_demand_satisfied = !self.collect_general_keys
+    fn on_demand_satisfied(&self) -> bool {
+        !self.collect_general_keys
             && (!self.need_bin_exe || self.found_bin_exe)
-            && (!self.need_tmpdir || self.found_tmpdir);
-        on_demand_satisfied
-            || self.files_scanned >= MAX_ENV_SCAN_FILES
-            || self.bytes_scanned >= MAX_ENV_SCAN_BYTES
+            && (!self.need_tmpdir || self.found_tmpdir)
+    }
+
+    fn cap_reached(&self) -> bool {
+        self.files_scanned >= self.max_files || self.bytes_scanned >= self.max_bytes
+    }
+
+    fn should_stop_traversal(&self) -> bool {
+        self.on_demand_satisfied() || self.truncated
     }
 
     fn scan_file(&mut self, path: &Path) {
-        if self.done() {
+        if self.should_stop_traversal() {
             return;
         }
         let norm = lexical_normalize(path);
         if !self.seen.insert(norm) {
             return;
         }
+        if self.cap_reached() {
+            self.truncated = true;
+            return;
+        }
         let Ok(file) = fs::File::open(path) else {
             return;
         };
-        let remaining = MAX_ENV_SCAN_BYTES.saturating_sub(self.bytes_scanned);
+        let remaining = self.max_bytes.saturating_sub(self.bytes_scanned);
         if remaining == 0 {
+            self.truncated = true;
             return;
         }
         let mut buf = Vec::new();
         if file
-            .take(remaining as u64)
+            .take((remaining as u64).saturating_add(1))
             .read_to_end(&mut buf)
             .is_err()
         {
             return;
+        }
+        let partial = buf.len() > remaining;
+        if partial {
+            buf.truncate(remaining);
         }
         self.files_scanned += 1;
         self.bytes_scanned += buf.len();
@@ -733,10 +750,13 @@ impl RsEnvScanState {
             &mut self.found_bin_exe,
             &mut self.found_tmpdir,
         );
+        if partial && !self.on_demand_satisfied() {
+            self.truncated = true;
+        }
     }
 
     fn scan_rs_dir(&mut self, dir: &Path) {
-        if self.done() {
+        if self.should_stop_traversal() {
             return;
         }
         let Ok(read_dir) = fs::read_dir(dir) else {
@@ -745,7 +765,7 @@ impl RsEnvScanState {
         let mut entries: Vec<fs::DirEntry> = read_dir.flatten().collect();
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
-            if self.done() {
+            if self.should_stop_traversal() {
                 break;
             }
             let Ok(ft) = entry.file_type() else {
@@ -765,6 +785,7 @@ struct RsScanOutcome {
     include_bin_exe: bool,
     include_target_tmpdir: bool,
     discovered_keys: HashSet<String>,
+    truncated: bool,
 }
 
 fn scan_crate_rs_for_env(
@@ -775,11 +796,35 @@ fn scan_crate_rs_for_env(
     collect_general_keys: bool,
     scan_doc_comments: bool,
 ) -> RsScanOutcome {
+    scan_crate_rs_for_env_with_limits(
+        manifest_dir,
+        input_rs,
+        has_bin_exe_env,
+        has_tmpdir_env,
+        collect_general_keys,
+        scan_doc_comments,
+        MAX_ENV_SCAN_FILES,
+        MAX_ENV_SCAN_BYTES,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_crate_rs_for_env_with_limits(
+    manifest_dir: Option<&Path>,
+    input_rs: Option<&Path>,
+    has_bin_exe_env: bool,
+    has_tmpdir_env: bool,
+    collect_general_keys: bool,
+    scan_doc_comments: bool,
+    max_files: usize,
+    max_bytes: usize,
+) -> RsScanOutcome {
     let Some(rs_path) = input_rs else {
         return RsScanOutcome {
             include_bin_exe: has_bin_exe_env,
             include_target_tmpdir: has_tmpdir_env,
             discovered_keys: HashSet::new(),
+            truncated: false,
         };
     };
 
@@ -788,6 +833,7 @@ fn scan_crate_rs_for_env(
             include_bin_exe: false,
             include_target_tmpdir: false,
             discovered_keys: HashSet::new(),
+            truncated: false,
         };
     }
 
@@ -801,12 +847,15 @@ fn scan_crate_rs_for_env(
         discovered_keys: HashSet::new(),
         files_scanned: 0,
         bytes_scanned: 0,
+        max_files,
+        max_bytes,
+        truncated: false,
         seen: HashSet::new(),
     };
 
     state.scan_file(rs_path);
 
-    if !state.done()
+    if !state.should_stop_traversal()
         && let Some(parent) = rs_path.parent()
         && parent.file_name().and_then(|n| n.to_str()) == Some("tests")
         && let Ok(read_dir) = fs::read_dir(parent)
@@ -814,7 +863,7 @@ fn scan_crate_rs_for_env(
         let mut entries: Vec<fs::DirEntry> = read_dir.flatten().collect();
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
-            if state.done() {
+            if state.should_stop_traversal() {
                 break;
             }
             if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
@@ -823,7 +872,7 @@ fn scan_crate_rs_for_env(
         }
     }
 
-    if !state.done()
+    if !state.should_stop_traversal()
         && let Some(mdir) = manifest_dir
     {
         let src_dir = mdir.join("src");
@@ -832,6 +881,7 @@ fn scan_crate_rs_for_env(
         }
     }
 
+    let truncated = state.truncated && !state.on_demand_satisfied();
     RsScanOutcome {
         include_bin_exe: has_bin_exe_env && state.found_bin_exe,
         include_target_tmpdir: has_tmpdir_env && state.found_tmpdir,
@@ -840,6 +890,7 @@ fn scan_crate_rs_for_env(
         } else {
             HashSet::new()
         },
+        truncated,
     }
 }
 
@@ -1156,6 +1207,9 @@ pub struct CollectedEnvResult {
     /// `JobPipelinedMetadata` emission until `ActionResult` passes `.rodata` leak checks,
     /// preventing downstream `error[E0460]` SVH mismatch races on cold builds.
     pub uses_canonical_path_env_macro: bool,
+    /// True when the crate's `.rs` scan hit `MAX_ENV_SCAN_FILES` or `MAX_ENV_SCAN_BYTES`
+    /// before completing traversal (and on-demand scan needs were not already satisfied).
+    pub env_scan_truncated: bool,
 }
 
 pub fn collect_normalized_env(
@@ -1377,6 +1431,7 @@ pub fn collect_normalized_env_with_clippy_options(
             .collect(),
         blocked_secret_keys: blocked_secret_keys.into_iter().collect(),
         uses_canonical_path_env_macro,
+        env_scan_truncated: rs_scan.truncated,
     }
 }
 
@@ -3164,5 +3219,163 @@ pub fn dummy() {}
             None,
             Some(&sibling_out)
         ));
+    }
+
+    #[test]
+    fn scan_crate_rs_for_env_detects_key_beyond_old_128_file_limit() {
+        let tmp = TempDir::new().unwrap();
+        let mdir = tmp.path();
+        let src_dir = mdir.join("src");
+        let mods_dir = src_dir.join("mods");
+        fs::create_dir_all(&mods_dir).unwrap();
+
+        let lib_rs = src_dir.join("lib.rs");
+        fs::write(&lib_rs, "pub mod mods;\n").unwrap();
+
+        for i in 0..139 {
+            fs::write(
+                mods_dir.join(format!("m{i:03}.rs")),
+                format!("pub fn f_{i}() -> usize {{ {i} }}\n"),
+            )
+            .unwrap();
+        }
+        fs::write(
+            mods_dir.join("m139.rs"),
+            "pub const DIR: &str = env!(\"CARGO_MANIFEST_DIR\");\n",
+        )
+        .unwrap();
+
+        let outcome = scan_crate_rs_for_env(Some(mdir), Some(&lib_rs), false, false, true, false);
+        assert!(
+            outcome.discovered_keys.contains("CARGO_MANIFEST_DIR"),
+            "expected CARGO_MANIFEST_DIR to be discovered beyond 128 files"
+        );
+        assert!(!outcome.truncated);
+
+        let mut client_env = HashMap::new();
+        client_env.insert(
+            "CARGO_MANIFEST_DIR".to_string(),
+            mdir.to_string_lossy().into_owned(),
+        );
+        let collected = collect_normalized_env_with_options(
+            &client_env,
+            Some(mdir),
+            None,
+            &[],
+            &EnvDiscoveryOptions {
+                input_rs: Some(&lib_rs),
+                auto_discovery: true,
+                ..Default::default()
+            },
+        );
+        assert!(collected.uses_canonical_path_env_macro);
+        assert!(!collected.env_scan_truncated);
+    }
+
+    #[test]
+    fn scan_crate_rs_for_env_sets_truncated_on_file_and_byte_caps() {
+        // 1. Exact-fit file count (including revisiting src/lib.rs during src/ traversal) -> truncated == false.
+        let tmp_exact = TempDir::new().unwrap();
+        let mdir_exact = tmp_exact.path();
+        fs::create_dir_all(mdir_exact.join("src")).unwrap();
+        let exact_lib = mdir_exact.join("src/lib.rs");
+        fs::write(&exact_lib, "pub fn a() {}\n").unwrap();
+        fs::write(mdir_exact.join("src/b.rs"), "pub fn b() {}\n").unwrap();
+
+        let exact_res = scan_crate_rs_for_env_with_limits(
+            Some(mdir_exact),
+            Some(&exact_lib),
+            false,
+            false,
+            true,
+            false,
+            2,
+            1024,
+        );
+        assert!(
+            !exact_res.truncated,
+            "exact-fit crate revisiting src/lib.rs must not report truncated"
+        );
+
+        // 2. +1 unvisited file past max_files -> truncated == true.
+        fs::write(mdir_exact.join("src/c.rs"), "pub fn c() {}\n").unwrap();
+        let over_res = scan_crate_rs_for_env_with_limits(
+            Some(mdir_exact),
+            Some(&exact_lib),
+            false,
+            false,
+            true,
+            false,
+            2,
+            1024,
+        );
+        assert!(over_res.truncated);
+
+        // 3. Single src/lib.rs hitting max_files = 1 with a second file in src/ -> truncated == true.
+        let tmp_one = TempDir::new().unwrap();
+        let mdir_one = tmp_one.path();
+        fs::create_dir_all(mdir_one.join("src")).unwrap();
+        let one_lib = mdir_one.join("src/lib.rs");
+        fs::write(&one_lib, "pub fn a() {}\n").unwrap();
+        fs::write(mdir_one.join("src/extra.rs"), "pub fn extra() {}\n").unwrap();
+        let one_res = scan_crate_rs_for_env_with_limits(
+            Some(mdir_one),
+            Some(&one_lib),
+            false,
+            false,
+            true,
+            false,
+            1,
+            1024,
+        );
+        assert!(
+            one_res.truncated,
+            "max_files=1 with an unscanned second file in src/ must report truncated"
+        );
+
+        // 4. Partial file exceeding max_bytes -> truncated == true.
+        let tmp_bytes = TempDir::new().unwrap();
+        let mdir_bytes = tmp_bytes.path();
+        fs::create_dir_all(mdir_bytes.join("src")).unwrap();
+        let bytes_lib = mdir_bytes.join("src/lib.rs");
+        fs::write(&bytes_lib, "pub const S: &str = \"0123456789abcdef\";\n").unwrap();
+        let bytes_res = scan_crate_rs_for_env_with_limits(
+            Some(mdir_bytes),
+            Some(&bytes_lib),
+            false,
+            false,
+            true,
+            false,
+            10,
+            8,
+        );
+        assert!(bytes_res.truncated);
+
+        // 5. On-demand satisfied early exit keeps truncated == false even with partial/capped files.
+        let tmp_ondemand = TempDir::new().unwrap();
+        let mdir_od = tmp_ondemand.path();
+        fs::create_dir_all(mdir_od.join("src")).unwrap();
+        let od_lib = mdir_od.join("src/lib.rs");
+        fs::write(
+            &od_lib,
+            "pub const B: &str = env!(\"CARGO_BIN_EXE_mybin\"); // padding padding padding\n",
+        )
+        .unwrap();
+        fs::write(mdir_od.join("src/other.rs"), "pub fn other() {}\n").unwrap();
+        let od_res = scan_crate_rs_for_env_with_limits(
+            Some(mdir_od),
+            Some(&od_lib),
+            true,
+            false,
+            false,
+            false,
+            1,
+            128,
+        );
+        assert!(od_res.include_bin_exe);
+        assert!(
+            !od_res.truncated,
+            "on_demand_satisfied early exit must keep truncated == false"
+        );
     }
 }
