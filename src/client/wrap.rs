@@ -1205,7 +1205,9 @@ async fn run_wrap_traced(
         } => {
             let want_remote_link = match remote.remote_link_kind {
                 RemoteLinkKind::ProcMacro => true,
-                RemoteLinkKind::Bin | RemoteLinkKind::Test => thin_target_enabled,
+                RemoteLinkKind::Bin | RemoteLinkKind::Test | RemoteLinkKind::Cdylib => {
+                    thin_target_enabled
+                }
                 RemoteLinkKind::None => false,
             };
             if !want_remote_link {
@@ -1718,7 +1720,7 @@ async fn run_wrap_traced(
             &toolchain.host_triple,
             &target_triple,
             client_glibc,
-            classified.is_proc_macro_crate,
+            classified.remote_link_kind,
             classified.debuginfo_enabled,
             classified.split_debuginfo.as_deref(),
             has_darwin_dsymutil_worker,
@@ -1728,7 +1730,7 @@ async fn run_wrap_traced(
             host_triple = %toolchain.host_triple,
             %target_triple,
             ?client_glibc,
-            is_proc_macro = classified.is_proc_macro_crate,
+            remote_link_kind = ?classified.remote_link_kind,
             debuginfo_enabled = classified.debuginfo_enabled,
             reason,
             "target not eligible for remote linking; falling back"
@@ -14041,17 +14043,15 @@ mod tests {
 
         // Native Apple Silicon bin/--test with debuginfo=0 is eligible (no glibc needed).
         assert_eq!(
-            is_remote_link_target_eligible(darwin, darwin, None, false, false, None, false),
-            Ok(())
-        );
-        // Debuginfo enabled without dsymutil worker falls back locally with darwin_debuginfo_local_link.
-        assert_eq!(
-            is_remote_link_target_eligible(darwin, darwin, None, false, true, None, false),
-            Err("darwin_debuginfo_local_link")
-        );
-        // Debuginfo enabled WITH dsymutil worker is eligible unless split-debuginfo=off.
-        assert_eq!(
-            is_remote_link_target_eligible(darwin, darwin, None, false, true, None, true),
+            is_remote_link_target_eligible(
+                darwin,
+                darwin,
+                None,
+                RemoteLinkKind::Bin,
+                false,
+                None,
+                false
+            ),
             Ok(())
         );
         assert_eq!(
@@ -14059,7 +14059,45 @@ mod tests {
                 darwin,
                 darwin,
                 None,
+                RemoteLinkKind::Test,
                 false,
+                None,
+                false
+            ),
+            Ok(())
+        );
+        // Debuginfo enabled without dsymutil worker falls back locally with darwin_debuginfo_local_link.
+        assert_eq!(
+            is_remote_link_target_eligible(
+                darwin,
+                darwin,
+                None,
+                RemoteLinkKind::Bin,
+                true,
+                None,
+                false
+            ),
+            Err("darwin_debuginfo_local_link")
+        );
+        // Debuginfo enabled WITH dsymutil worker is eligible unless split-debuginfo=off.
+        assert_eq!(
+            is_remote_link_target_eligible(
+                darwin,
+                darwin,
+                None,
+                RemoteLinkKind::Bin,
+                true,
+                None,
+                true
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            is_remote_link_target_eligible(
+                darwin,
+                darwin,
+                None,
+                RemoteLinkKind::Bin,
                 true,
                 Some("unpacked"),
                 true
@@ -14071,16 +14109,48 @@ mod tests {
                 darwin,
                 darwin,
                 None,
-                false,
+                RemoteLinkKind::Bin,
                 true,
                 Some("off"),
                 true
             ),
             Err("darwin_debuginfo_local_link")
         );
-        // Proc-macros on Darwin remain ineligible for remote linking.
+        // Proc-macros and cdylib on Darwin remain ineligible for remote linking.
         assert_eq!(
-            is_remote_link_target_eligible(darwin, darwin, None, true, false, None, true),
+            is_remote_link_target_eligible(
+                darwin,
+                darwin,
+                None,
+                RemoteLinkKind::ProcMacro,
+                false,
+                None,
+                true
+            ),
+            Err("ineligible_remote_link_target")
+        );
+        assert_eq!(
+            is_remote_link_target_eligible(
+                darwin,
+                darwin,
+                None,
+                RemoteLinkKind::Cdylib,
+                false,
+                None,
+                true
+            ),
+            Err("ineligible_remote_link_target")
+        );
+        assert_eq!(
+            is_remote_link_target_eligible(
+                darwin,
+                darwin,
+                None,
+                RemoteLinkKind::None,
+                false,
+                None,
+                true
+            ),
             Err("ineligible_remote_link_target")
         );
         // Non-arm64 Darwin and cross-host Darwin targets are ineligible.
@@ -14089,7 +14159,7 @@ mod tests {
                 "x86_64-apple-darwin",
                 "x86_64-apple-darwin",
                 None,
-                false,
+                RemoteLinkKind::Bin,
                 false,
                 None,
                 true,
@@ -14097,25 +14167,101 @@ mod tests {
             Err("ineligible_remote_link_target")
         );
         assert_eq!(
-            is_remote_link_target_eligible(linux, darwin, glibc, false, false, None, true),
+            is_remote_link_target_eligible(
+                linux,
+                darwin,
+                glibc,
+                RemoteLinkKind::Bin,
+                false,
+                None,
+                true
+            ),
             Err("ineligible_remote_link_target")
         );
 
-        // Linux glibc behavior unchanged (both bin and proc-macro eligible, debuginfo allowed).
+        // Linux glibc: bin, test, proc-macro, and cdylib are eligible; None is ineligible.
         assert_eq!(
-            is_remote_link_target_eligible(linux, linux, glibc, false, true, None, false),
+            is_remote_link_target_eligible(
+                linux,
+                linux,
+                glibc,
+                RemoteLinkKind::Bin,
+                true,
+                None,
+                false
+            ),
             Ok(())
         );
         assert_eq!(
-            is_remote_link_target_eligible(linux, linux, glibc, true, true, None, false),
+            is_remote_link_target_eligible(
+                linux,
+                linux,
+                glibc,
+                RemoteLinkKind::Test,
+                true,
+                None,
+                false
+            ),
             Ok(())
         );
         assert_eq!(
-            is_remote_link_target_eligible(linux, linux, None, false, false, None, false),
+            is_remote_link_target_eligible(
+                linux,
+                linux,
+                glibc,
+                RemoteLinkKind::ProcMacro,
+                true,
+                None,
+                false
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            is_remote_link_target_eligible(
+                linux,
+                linux,
+                glibc,
+                RemoteLinkKind::Cdylib,
+                true,
+                None,
+                false
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            is_remote_link_target_eligible(
+                linux,
+                linux,
+                glibc,
+                RemoteLinkKind::None,
+                true,
+                None,
+                false
+            ),
             Err("ineligible_remote_link_target")
         );
         assert_eq!(
-            is_remote_link_target_eligible(musl, musl, glibc, false, false, None, false),
+            is_remote_link_target_eligible(
+                linux,
+                linux,
+                None,
+                RemoteLinkKind::Bin,
+                false,
+                None,
+                false
+            ),
+            Err("ineligible_remote_link_target")
+        );
+        assert_eq!(
+            is_remote_link_target_eligible(
+                musl,
+                musl,
+                glibc,
+                RemoteLinkKind::Bin,
+                false,
+                None,
+                false
+            ),
             Err("ineligible_remote_link_target")
         );
         assert_eq!(
@@ -14123,7 +14269,7 @@ mod tests {
                 linux,
                 "aarch64-unknown-linux-gnu",
                 glibc,
-                false,
+                RemoteLinkKind::Bin,
                 false,
                 None,
                 false,
@@ -14140,7 +14286,7 @@ mod tests {
                 darwin,
                 darwin,
                 None,
-                false,
+                RemoteLinkKind::Bin,
                 true,
                 Some("unpacked"),
                 true,
@@ -14152,7 +14298,7 @@ mod tests {
                 darwin,
                 darwin,
                 None,
-                false,
+                RemoteLinkKind::Bin,
                 true,
                 Some("packed"),
                 true,
@@ -14164,7 +14310,7 @@ mod tests {
                 darwin,
                 darwin,
                 None,
-                false,
+                RemoteLinkKind::Bin,
                 true,
                 Some("unpacked"),
                 false,
@@ -14176,7 +14322,7 @@ mod tests {
                 darwin,
                 darwin,
                 None,
-                false,
+                RemoteLinkKind::Bin,
                 true,
                 Some("off"),
                 true,

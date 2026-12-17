@@ -328,7 +328,7 @@ pub(crate) fn classify_rustdoc_test_args(
         host_triple,
         effective_target,
         client_glibc,
-        false,
+        RemoteLinkKind::Test,
         false,
         None,
         false,

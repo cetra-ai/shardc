@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::client::classify::{ClassifiedRemote, DirectExtern, SearchDir};
+use crate::client::classify::{ClassifiedRemote, DirectExtern, RemoteLinkKind, SearchDir};
 use crate::client::collect::detect_crates_io_hint;
 use crate::client::daemon::{CachedBaseSysrootMeta, ClusterCapabilities, DaemonClient};
 use crate::client::dag::{
@@ -119,24 +119,27 @@ impl SysrootManifestDigests {
     }
 }
 
-/// Checks whether a `bin`/`--test`/`proc-macro` linking invocation is eligible for remote linking.
+/// Checks whether a `bin`/`--test`/`proc-macro`/`cdylib` linking invocation is eligible for remote linking.
 /// - Linux glibc: native `target == host`, `client_glibc.is_some()`, non-musl Linux.
-/// - Apple Silicon macOS: native `aarch64-apple-darwin`, NOT `proc-macro`, and either
-///   `debuginfo_enabled == false` OR (`split_debuginfo != Some("off")` && `has_darwin_dsymutil_worker`).
+/// - Apple Silicon macOS: native `aarch64-apple-darwin`, only `bin`/`--test` (NOT `proc-macro` or `cdylib`),
+///   and either `debuginfo_enabled == false` OR (`split_debuginfo != Some("off")` && `has_darwin_dsymutil_worker`).
 pub(crate) fn is_remote_link_target_eligible(
     host_triple: &str,
     target_triple: &str,
     client_glibc: Option<GlibcVersion>,
-    is_proc_macro_crate: bool,
+    remote_link_kind: RemoteLinkKind,
     debuginfo_enabled: bool,
     split_debuginfo: Option<&str>,
     has_darwin_dsymutil_worker: bool,
 ) -> Result<(), &'static str> {
+    if remote_link_kind == RemoteLinkKind::None {
+        return Err("ineligible_remote_link_target");
+    }
     if crate::worker::toolchain::is_darwin_target(target_triple) {
         if target_triple != "aarch64-apple-darwin" || host_triple != "aarch64-apple-darwin" {
             return Err("ineligible_remote_link_target");
         }
-        if is_proc_macro_crate {
+        if !matches!(remote_link_kind, RemoteLinkKind::Bin | RemoteLinkKind::Test) {
             return Err("ineligible_remote_link_target");
         }
         if debuginfo_enabled && (split_debuginfo == Some("off") || !has_darwin_dsymutil_worker) {

@@ -39,6 +39,7 @@ pub enum RemoteLinkKind {
     ProcMacro,
     Bin,
     Test,
+    Cdylib,
 }
 
 #[derive(Debug, Clone)]
@@ -555,6 +556,20 @@ pub(crate) fn maybe_update_debuginfo(val: &str, debuginfo_enabled: &mut bool) {
 
 fn is_cgu_off_value(v: &str) -> bool {
     matches!(v.to_ascii_lowercase().as_str(), "off" | "false" | "no" | "n")
+}
+
+fn update_bool_codegen_flag(val: &str, target_key: &str, out: &mut bool) {
+    let (raw_key, opt_val) = match val.split_once('=') {
+        Some((k, v)) => (k, Some(v)),
+        None => (val, None),
+    };
+    if raw_key.replace('_', "-") != target_key {
+        return;
+    }
+    *out = match opt_val {
+        None => true,
+        Some(v) => !matches!(v.to_ascii_lowercase().as_str(), "no" | "false" | "n" | "off"),
+    };
 }
 
 fn update_cgu_codegen_flags(
@@ -1277,6 +1292,8 @@ pub fn classify_driver_args_for_host(
     let mut last_emit_val_idx: Option<usize> = None;
     let mut explicit_lto: Option<String> = None;
     let mut linker_plugin_lto = false;
+    let mut rpath_enabled = false;
+    let mut prefer_dynamic_enabled = false;
     let mut has_explicit_codegen_backend = false;
     let mut explicit_codegen_units: Option<u32> = None;
     let mut after_double_dash = false;
@@ -1503,6 +1520,8 @@ pub fn classify_driver_args_for_host(
                 &mut linker_plugin_lto,
                 &mut explicit_codegen_units,
             );
+            update_bool_codegen_flag(val, "rpath", &mut rpath_enabled);
+            update_bool_codegen_flag(val, "prefer-dynamic", &mut prefer_dynamic_enabled);
             apply_remote_link_codegen_action(
                 val,
                 normalized_args.len(),
@@ -1545,6 +1564,8 @@ pub fn classify_driver_args_for_host(
                 &mut linker_plugin_lto,
                 &mut explicit_codegen_units,
             );
+            update_bool_codegen_flag(val, "rpath", &mut rpath_enabled);
+            update_bool_codegen_flag(val, "prefer-dynamic", &mut prefer_dynamic_enabled);
             apply_remote_link_codegen_action(
                 val,
                 normalized_args.len(),
@@ -1583,6 +1604,8 @@ pub fn classify_driver_args_for_host(
                 &mut linker_plugin_lto,
                 &mut explicit_codegen_units,
             );
+            update_bool_codegen_flag(val, "rpath", &mut rpath_enabled);
+            update_bool_codegen_flag(val, "prefer-dynamic", &mut prefer_dynamic_enabled);
             apply_remote_link_codegen_action(
                 val,
                 normalized_args.len(),
@@ -2132,6 +2155,7 @@ pub fn classify_driver_args_for_host(
         && is_compiled_emit
         && !crate_types.is_empty()
         && crate_types.iter().all(|ct| ct == "lib" || ct == "rlib")
+        && !(prefer_dynamic_enabled && crate_types.iter().any(|ct| ct == "lib"))
     {
         let Some(verbatim_static_files) =
             resolve_static_libs_in_native_dirs(&pending_static_libs, &native_search_dirs)
@@ -2203,6 +2227,14 @@ pub fn classify_driver_args_for_host(
             && (crate_types.is_empty() || (crate_types.len() == 1 && crate_types[0] == "bin"))
         {
             (RemoteLinkKind::Bin, CrateTimeKind::Bin)
+        } else if is_compiled_emit
+            && !is_test_crate
+            && crate_types.iter().any(|ct| ct == "cdylib")
+            && crate_types
+                .iter()
+                .all(|ct| matches!(ct.as_str(), "cdylib" | "rlib" | "lib"))
+        {
+            (RemoteLinkKind::Cdylib, CrateTimeKind::Lib)
         } else {
             (RemoteLinkKind::None, CrateTimeKind::Lib)
         };
@@ -2212,7 +2244,9 @@ pub fn classify_driver_args_for_host(
     let remote_link_eligible = remote_link_kind != RemoteLinkKind::None
         && !remote_link_disqualified
         && !proc_macro_disqualified
-        && !linker_plugin_lto;
+        && !linker_plugin_lto
+        && !rpath_enabled
+        && !prefer_dynamic_enabled;
     let (in_target_verbatim_static_files, has_external_static_lib) = if remote_link_eligible {
         partition_static_libs_in_native_dirs(&remote_link_static_libs, &native_search_dirs)
     } else {
@@ -2563,7 +2597,7 @@ mod tests {
             Classification::LocalOnly { .. }
         ));
 
-        // --crate-type rlib,cdylib with link -> ShardableLocalLink
+        // --crate-type rlib,cdylib with link -> RemoteLinkable (Cdylib, CrateTimeKind::Lib)
         let cdylib_args = s(&[
             "--crate-name",
             "mixed",
@@ -2572,10 +2606,17 @@ mod tests {
             "--emit=dep-info,link",
             "src/lib.rs",
         ]);
-        assert!(matches!(
-            classify_rustc_args(&cdylib_args, cwd, Some(cwd), None, None, &[]),
-            Classification::ShardableLocalLink(_)
-        ));
+        match classify_rustc_args(&cdylib_args, cwd, Some(cwd), None, None, &[]) {
+            Classification::RemoteLinkable {
+                remote,
+                shardable_fallback: Some(_),
+                ..
+            } => {
+                assert_eq!(remote.remote_link_kind, RemoteLinkKind::Cdylib);
+                assert_eq!(remote.crate_time_kind, CrateTimeKind::Lib);
+            }
+            other => panic!("expected RemoteLinkable for rlib,cdylib, got {other:?}"),
+        }
 
         // --crate-type lib,rlib with link -> RemoteEligible { is_metadata_only: false }
         let lib_args = s(&[
@@ -3227,25 +3268,10 @@ mod tests {
         fs::write(cwd.join("main.rs"), "fn main() {}\n").unwrap();
         fs::write(cwd.join("lib.rs"), "pub fn f() {}\n").unwrap();
 
-        // 1. Remote-link-eligible --crate-type bin: Some(shardable_fallback) -> None.
-        match classify_rustc_args(
-            &s(&["--crate-type", "bin", "main.rs"]),
-            cwd,
-            Some(cwd),
-            None,
-            None,
-            &[],
-        ) {
-            Classification::RemoteLinkable {
-                shardable_fallback: Some(_),
-                ..
-            } => {}
-            other => panic!("expected RemoteLinkable with Some(shardable_fallback), got {other:?}"),
-        }
-        for backend in ["cranelift", "llvm"] {
-            let flag = format!("codegen-backend={backend}");
+        // 1. Remote-link-eligible --crate-type bin and cdylib: Some(shardable_fallback) -> None.
+        for (ct, src) in [("bin", "main.rs"), ("cdylib", "lib.rs")] {
             match classify_rustc_args(
-                &s(&["--crate-type", "bin", "-Z", &flag, "main.rs"]),
+                &s(&["--crate-type", ct, src]),
                 cwd,
                 Some(cwd),
                 None,
@@ -3253,18 +3279,37 @@ mod tests {
                 &[],
             ) {
                 Classification::RemoteLinkable {
-                    shardable_fallback: None,
+                    shardable_fallback: Some(_),
                     ..
                 } => {}
-                other => panic!(
-                    "expected RemoteLinkable with shardable_fallback: None for {backend}, got {other:?}"
-                ),
+                other => {
+                    panic!("expected RemoteLinkable with Some(shardable_fallback) for {ct}, got {other:?}")
+                }
+            }
+            for backend in ["cranelift", "llvm"] {
+                let flag = format!("codegen-backend={backend}");
+                match classify_rustc_args(
+                    &s(&["--crate-type", ct, "-Z", &flag, src]),
+                    cwd,
+                    Some(cwd),
+                    None,
+                    None,
+                    &[],
+                ) {
+                    Classification::RemoteLinkable {
+                        shardable_fallback: None,
+                        ..
+                    } => {}
+                    other => panic!(
+                        "expected RemoteLinkable with shardable_fallback: None for {ct}/{backend}, got {other:?}"
+                    ),
+                }
             }
         }
 
-        // 2. --crate-type cdylib: ShardableLocalLink -> LocalOnly with exact reason.
+        // 2. --crate-type dylib: ShardableLocalLink -> LocalOnly with exact reason.
         match classify_rustc_args(
-            &s(&["--crate-type", "cdylib", "lib.rs"]),
+            &s(&["--crate-type", "dylib", "lib.rs"]),
             cwd,
             Some(cwd),
             None,
@@ -3277,7 +3322,7 @@ mod tests {
         for backend in ["cranelift", "llvm"] {
             let flag = format!("codegen-backend={backend}");
             match classify_rustc_args(
-                &s(&["--crate-type", "cdylib", "-Z", &flag, "lib.rs"]),
+                &s(&["--crate-type", "dylib", "-Z", &flag, "lib.rs"]),
                 cwd,
                 Some(cwd),
                 None,
@@ -3290,7 +3335,7 @@ mod tests {
                         "cgu sharding unsupported with explicit -Z codegen-backend"
                     );
                 }
-                other => panic!("expected LocalOnly for cdylib with {backend}, got {other:?}"),
+                other => panic!("expected LocalOnly for dylib with {backend}, got {other:?}"),
             }
         }
     }
@@ -3308,11 +3353,12 @@ mod tests {
         let deps_str = deps_dir.to_string_lossy().into_owned();
         let native_str = format!("native={}", native_dir.display());
 
-        // 1. bin, omitted --crate-type, and --test classify as RemoteLinkable with Some(shardable_fallback),
-        //    while dylib and cdylib classify as ShardableLocalLink, with accurate CrateTimeKind and index remapping.
-        for (raw_args, expected_kind, expected_test, expected_remote_link) in [
+        // 1. bin, cdylib, omitted --crate-type, and --test classify as RemoteLinkable with Some(shardable_fallback),
+        //    while dylib classifies as ShardableLocalLink, with accurate CrateTimeKind and index remapping.
+        for (raw_args, expected_remote_kind, expected_ll_kind, expected_test, expected_remote_link) in [
             (
                 s(&["--crate-name", "app", "--crate-type", "bin", "src/main.rs"]),
+                CrateTimeKind::Bin,
                 CrateTimeKind::Bin,
                 false,
                 Some(RemoteLinkKind::Bin),
@@ -3320,23 +3366,27 @@ mod tests {
             (
                 s(&["--crate-name", "dynlib", "--crate-type", "dylib", "src/lib.rs"]),
                 CrateTimeKind::Bin,
-                false,
-                None,
-            ),
-            (
-                s(&["--crate-name", "clib", "--crate-type", "cdylib", "src/lib.rs"]),
                 CrateTimeKind::Bin,
                 false,
                 None,
             ),
             (
+                s(&["--crate-name", "clib", "--crate-type", "cdylib", "src/lib.rs"]),
+                CrateTimeKind::Lib,
+                CrateTimeKind::Bin,
+                false,
+                Some(RemoteLinkKind::Cdylib),
+            ),
+            (
                 s(&["--crate-name", "omitted", "src/main.rs"]),
+                CrateTimeKind::Bin,
                 CrateTimeKind::Bin,
                 false,
                 Some(RemoteLinkKind::Bin),
             ),
             (
                 s(&["--crate-name", "app_test", "--test", "tests/it.rs"]),
+                CrateTimeKind::Test,
                 CrateTimeKind::Test,
                 true,
                 Some(RemoteLinkKind::Test),
@@ -3355,11 +3405,11 @@ mod tests {
                     },
                 ) => {
                     assert_eq!(remote.remote_link_kind, expected_rlk);
-                    assert_eq!(remote.crate_time_kind, expected_kind);
+                    assert_eq!(remote.crate_time_kind, expected_remote_kind);
                     assert_eq!(remote.normalized_args[0], "--out-dir");
                     assert_eq!(remote.normalized_args[1], "/__shardc__/emit");
                     assert_eq!(remote.normalized_args[remote.input_rs_arg_idx], ll.input_rs_raw);
-                    assert_eq!(ll.crate_time_kind, expected_kind);
+                    assert_eq!(ll.crate_time_kind, expected_ll_kind);
                     assert_eq!(ll.is_test_crate, expected_test);
                     assert!(ll.remote_shard.input_rs_is_relative);
                     assert!(!ll.inject_lto_off);
@@ -3370,7 +3420,7 @@ mod tests {
                     );
                 }
                 (None, Classification::ShardableLocalLink(ll)) => {
-                    assert_eq!(ll.crate_time_kind, expected_kind);
+                    assert_eq!(ll.crate_time_kind, expected_ll_kind);
                     assert_eq!(ll.is_test_crate, expected_test);
                     assert!(ll.remote_shard.input_rs_is_relative);
                     assert!(!ll.inject_lto_off);
@@ -4446,7 +4496,28 @@ mod tests {
             other => panic!("expected metadata-only RemoteEligible, got {other:?}"),
         }
 
-        // ShardableLocalLink (--crate-type cdylib): relative -> true.
+        // ShardableLocalLink (--crate-type dylib): relative -> true.
+        match classify_rustc_args(
+            &s(&[
+                "--crate-name",
+                "dyn",
+                "--crate-type",
+                "dylib",
+                "src/lib.rs",
+            ]),
+            cwd,
+            Some(cwd),
+            None,
+            None,
+            &[],
+        ) {
+            Classification::ShardableLocalLink(ll) => {
+                assert!(ll.remote_shard.input_rs_is_relative);
+            }
+            other => panic!("expected ShardableLocalLink, got {other:?}"),
+        }
+
+        // RemoteLinkable (--crate-type cdylib): relative -> true.
         match classify_rustc_args(
             &s(&[
                 "--crate-name",
@@ -4461,10 +4532,10 @@ mod tests {
             None,
             &[],
         ) {
-            Classification::ShardableLocalLink(ll) => {
-                assert!(ll.remote_shard.input_rs_is_relative);
+            Classification::RemoteLinkable { remote, .. } => {
+                assert!(remote.input_rs_is_relative);
             }
-            other => panic!("expected ShardableLocalLink, got {other:?}"),
+            other => panic!("expected RemoteLinkable, got {other:?}"),
         }
 
         // .rs input passed after `--`: relative -> true.
@@ -4528,9 +4599,9 @@ mod tests {
         match classify_rustc_args(
             &s(&[
                 "--crate-name",
-                "cdy_abs",
+                "dyn_abs",
                 "--crate-type",
-                "cdylib",
+                "dylib",
                 &abs_lib_str,
             ]),
             cwd,
@@ -4543,6 +4614,26 @@ mod tests {
                 assert!(!ll.remote_shard.input_rs_is_relative);
             }
             other => panic!("expected ShardableLocalLink, got {other:?}"),
+        }
+
+        match classify_rustc_args(
+            &s(&[
+                "--crate-name",
+                "cdy_abs",
+                "--crate-type",
+                "cdylib",
+                &abs_lib_str,
+            ]),
+            cwd,
+            Some(&registry_dir),
+            None,
+            None,
+            &[],
+        ) {
+            Classification::RemoteLinkable { remote, .. } => {
+                assert!(!remote.input_rs_is_relative);
+            }
+            other => panic!("expected RemoteLinkable, got {other:?}"),
         }
 
         match classify_rustc_args(
@@ -5885,6 +5976,144 @@ mod tests {
                 Classification::LocalOnly { .. } => {}
                 other => panic!("expected LocalOnly for invalid {bad:?}, got {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn classify_cdylib_and_mixed_rlib_cdylib_remote_linkable_and_rpath_prefer_dynamic_guards() {
+        let dir = TempDir::new().unwrap();
+        let cwd = dir.path();
+
+        for ct in ["cdylib", "rlib,cdylib", "cdylib,rlib", "lib,cdylib"] {
+            let args = s(&["--crate-name", "cdy", "--crate-type", ct, "src/lib.rs"]);
+            match classify_rustc_args(&args, cwd, Some(cwd), None, None, &[]) {
+                Classification::RemoteLinkable {
+                    remote,
+                    shardable_fallback: Some(_),
+                    ..
+                } => {
+                    assert_eq!(remote.remote_link_kind, RemoteLinkKind::Cdylib, "crate-type={ct}");
+                    assert_eq!(remote.crate_time_kind, CrateTimeKind::Lib, "crate-type={ct}");
+                }
+                other => panic!("expected RemoteLinkable for crate-type={ct}, got {other:?}"),
+            }
+        }
+
+        for extra_args in [
+            s(&["--crate-name", "c1", "--crate-type", "cdylib,bin", "src/lib.rs"]),
+            s(&["--crate-name", "c2", "--crate-type", "cdylib,dylib", "src/lib.rs"]),
+            s(&["--crate-name", "c3", "--crate-type", "cdylib,staticlib", "src/lib.rs"]),
+            s(&["--crate-name", "c4", "--test", "--crate-type", "cdylib", "src/lib.rs"]),
+        ] {
+            let class = classify_rustc_args(&extra_args, cwd, Some(cwd), None, None, &[]);
+            assert!(
+                !matches!(class, Classification::RemoteLinkable { .. }),
+                "expected NOT RemoteLinkable for {extra_args:?}, got {class:?}"
+            );
+        }
+
+        for flag_args in [
+            vec!["--crate-name", "cdy", "--crate-type", "cdylib", "-C", "rpath", "src/lib.rs"],
+            vec!["--crate-name", "cdy", "--crate-type", "cdylib", "-Crpath=yes", "src/lib.rs"],
+            vec![
+                "--crate-name",
+                "cdy",
+                "--crate-type",
+                "cdylib",
+                "--codegen=rpath=on",
+                "src/lib.rs",
+            ],
+        ] {
+            let args = s(&flag_args);
+            match classify_rustc_args(&args, cwd, Some(cwd), None, None, &[]) {
+                Classification::ShardableLocalLink(_) => {}
+                other => panic!("expected ShardableLocalLink for {flag_args:?}, got {other:?}"),
+            }
+        }
+
+        // Last-wins `-C rpath=yes -C rpath=no` stays RemoteLinkable.
+        let rpath_off_args = s(&[
+            "--crate-name",
+            "cdy",
+            "--crate-type",
+            "cdylib",
+            "-C",
+            "rpath=yes",
+            "-Crpath=no",
+            "src/lib.rs",
+        ]);
+        match classify_rustc_args(&rpath_off_args, cwd, Some(cwd), None, None, &[]) {
+            Classification::RemoteLinkable {
+                remote,
+                shardable_fallback: Some(_),
+                ..
+            } => {
+                assert_eq!(remote.remote_link_kind, RemoteLinkKind::Cdylib);
+            }
+            other => panic!("expected RemoteLinkable for rpath last-wins no, got {other:?}"),
+        }
+
+        // `-C prefer-dynamic` disqualifies remote linking on cdylib...
+        let pd_cdylib = s(&[
+            "--crate-name",
+            "cdy",
+            "--crate-type",
+            "cdylib",
+            "-C",
+            "prefer-dynamic",
+            "src/lib.rs",
+        ]);
+        match classify_rustc_args(&pd_cdylib, cwd, Some(cwd), None, None, &[]) {
+            Classification::ShardableLocalLink(_) => {}
+            other => panic!("expected ShardableLocalLink for cdylib -C prefer-dynamic, got {other:?}"),
+        }
+
+        // ...and prevents `--crate-type lib` from classifying as RemoteEligible.
+        let pd_lib = s(&[
+            "--crate-name",
+            "mylib",
+            "--crate-type",
+            "lib",
+            "--codegen=prefer_dynamic=yes",
+            "src/lib.rs",
+        ]);
+        let pd_lib_class = classify_rustc_args(&pd_lib, cwd, Some(cwd), None, None, &[]);
+        assert!(
+            !matches!(pd_lib_class, Classification::RemoteEligible(_)),
+            "expected --crate-type lib -C prefer-dynamic not RemoteEligible, got {pd_lib_class:?}"
+        );
+
+        // Last-wins `-C prefer-dynamic=yes -C prefer-dynamic=no` restores eligibility.
+        let pd_cdylib_off = s(&[
+            "--crate-name",
+            "cdy",
+            "--crate-type",
+            "cdylib",
+            "-C",
+            "prefer-dynamic=yes",
+            "--codegen=prefer-dynamic=no",
+            "src/lib.rs",
+        ]);
+        match classify_rustc_args(&pd_cdylib_off, cwd, Some(cwd), None, None, &[]) {
+            Classification::RemoteLinkable { remote, .. } => {
+                assert_eq!(remote.remote_link_kind, RemoteLinkKind::Cdylib);
+            }
+            other => panic!("expected RemoteLinkable for prefer-dynamic last-wins no, got {other:?}"),
+        }
+
+        let pd_lib_off = s(&[
+            "--crate-name",
+            "mylib",
+            "--crate-type",
+            "lib",
+            "-Cprefer-dynamic=yes",
+            "-C",
+            "prefer-dynamic=no",
+            "src/lib.rs",
+        ]);
+        match classify_rustc_args(&pd_lib_off, cwd, Some(cwd), None, None, &[]) {
+            Classification::RemoteEligible(_) => {}
+            other => panic!("expected RemoteEligible for lib prefer-dynamic last-wins no, got {other:?}"),
         }
     }
 }
