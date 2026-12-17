@@ -31,26 +31,17 @@ Burst up to **512 cloud CPUs** with intra-crate LLVM CGU sharding, remote linkin
   </a>
 </p>
 
-`ovh-us` client (4c / 8t local) vs. `shardc` on 484 cores. Every cold run is verified via trace assertions to have **0 remote cache hits**:
+<details>
+<summary><strong>Full benchmark table (4c CI, 8t local &amp; 484c shardc — verified 0-hit cold)</strong></summary>
+
+<br />
 
 | Project | 4c CI | 8t Local | `shardc` Cold (0 hits) | `shardc` Warm (`rm -rf`) | Local `./target` |
 |---|---:|---:|---:|---:|---:|
 | **typst**<br><sub>`dev-fast`</sub> | 7m&nbsp;10s | 5m&nbsp;41s | **1m&nbsp;50s** *(3.9x)* | **12.0s** *(36x)* | 8.0&nbsp;GB → **1.1&nbsp;GB** |
-| **datafusion**<br><sub>`release-nonlto`</sub> | 9m&nbsp;50s | 7m&nbsp;38s | **3m&nbsp;16s** *(3.0x)* | **15.6s\*** *(38x)* | 2.1&nbsp;GB → **636&nbsp;MB** |
+| **datafusion**<br><sub>`release-nonlto`</sub> | 9m&nbsp;50s | 7m&nbsp;38s | **3m&nbsp;16s** *(3.0x)* | **15.6s** *(38x)* | 2.1&nbsp;GB → **636&nbsp;MB** |
 | **rust-analyzer**<br><sub>`--release`</sub> | 3m&nbsp;12s | 2m&nbsp;29s | **1m&nbsp;37s** *(2.0x)* | **4.2s** *(46x, beats `kache` 6.5s)* | 734&nbsp;MB → **102&nbsp;MB** |
 | **oxc (oxlint)**<br><sub>`dev + cdylib`</sub> | 1m&nbsp;25s | 1m&nbsp;21s | **50.6s** *(1.7x)* | **4.9s** *(17x)* | 2.4&nbsp;GB → **277&nbsp;MB** *(-88%)* |
-
-<sub>Speedups shown vs. 4c CI. *`datafusion` warm: 15.6s with `SOURCE_DATE_EPOCH=0` (deterministic `libmimalloc-sys`); 38.5s without.</sub>
-
-<details>
-<summary><strong>Trace highlights &amp; exact commands (484c, 0-hit verified)</strong></summary>
-
-<br />
-
-- **`typst`** (`--profile dev-fast --bin typst`): 129 CGU-sharded crates; `typst_library` compiled in **33.0s**; final 763 MB binary linked remotely and downloaded in **2.3s** (3.1x vs 8t local).
-- **`datafusion`** (`--profile release-nonlto --bin datafusion-cli`): 103 CGU-sharded crates; saves **6m 34s** vs 4c CI on a 100% cold build; 267 MB binary downloaded in **0.71s** (2.3x vs 8t local).
-- **`rust-analyzer`** (`--release --bin rust-analyzer`): 44 CGU-sharded crates; `hir_ty` finished in **18.0s**, `rust_analyzer` in **13.5s**; 74 MB final binary (1.5x vs 8t local).
-- **`oxc`** (`--bin oxlint`, dev): Linux `cdylib` remote linking compiled and remotely linked `oxlint`'s 131 MB `cdylib,lib` in **4.7s** (1.6x vs 8t local).
 
 </details>
 
