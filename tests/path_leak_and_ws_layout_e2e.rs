@@ -1600,3 +1600,204 @@ pub fn leaked_dir() -> &'static str {
     legacy_env.shutdown_daemon().await;
     drop(wrk_tx);
 }
+
+async fn run_cargo_locate_proc_macro_e2e(use_linux_ns: bool) {
+    let mut coord = TestCoordinator::start().await;
+    let worker_id = if use_linux_ns {
+        "w-oc2-locate-linux-ns"
+    } else {
+        "w-oc2-locate-non-ns"
+    };
+    let worker = if use_linux_ns {
+        let h = RealWorkerHandle::spawn_linux_ns(&coord.coord_url, worker_id);
+        let summary = coord.wait_for_linux_ns_worker_ready(worker_id).await;
+        assert!(
+            summary.supports_ws_manifest,
+            "expected linux-ns worker to advertise supports_ws_manifest=true, got {summary:?}"
+        );
+        h
+    } else {
+        let h = RealWorkerHandle::spawn_non_ns(&coord.coord_url, worker_id);
+        let summary = coord.wait_for_non_ns_worker_ready(worker_id).await;
+        assert!(
+            summary.supports_ws_manifest,
+            "expected non-ns worker to advertise supports_ws_manifest=true, got {summary:?}"
+        );
+        h
+    };
+
+    let env = ClientTestEnv::new();
+    let ws = TempDir::new().unwrap();
+    let scratch = TempDir::new().unwrap();
+
+    write_file(
+        &ws.path().join("Cargo.toml"),
+        r#"[workspace]
+members = [
+    "crates/actual_dep",
+    "crates/pm_locate",
+    "crates/consumer",
+]
+resolver = "2"
+
+[workspace.dependencies]
+renamed_dep = { package = "actual_dep", path = "crates/actual_dep" }
+"#,
+    );
+
+    write_file(
+        &ws.path().join("crates/actual_dep/Cargo.toml"),
+        r#"[package]
+name = "actual_dep"
+version = "0.1.0"
+edition = "2021"
+"#,
+    );
+    write_file(
+        &ws.path().join("crates/actual_dep/src/lib.rs"),
+        "pub fn answer() -> u32 {\n    42\n}\n",
+    );
+
+    write_file(
+        &ws.path().join("crates/pm_locate/Cargo.toml"),
+        r#"[package]
+name = "pm_locate"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+proc-macro = true
+"#,
+    );
+    write_file(
+        &ws.path().join("crates/pm_locate/src/lib.rs"),
+        r#"extern crate proc_macro;
+
+use proc_macro::TokenStream;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+#[proc_macro]
+pub fn resolve(_input: TokenStream) -> TokenStream {
+    let cargo = std::env::var("CARGO").expect("CARGO must be set inside worker sandbox");
+    let manifest_dir =
+        std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR must be set");
+    let out = Command::new(&cargo)
+        .args([
+            "locate-project",
+            "--workspace",
+            "--message-format=plain",
+            &format!("--manifest-path={manifest_dir}/Cargo.toml"),
+        ])
+        .output()
+        .unwrap_or_else(|e| panic!("failed spawning CARGO={cargo}: {e}"));
+    assert!(
+        out.status.success(),
+        "cargo locate-project failed (status={}): stdout={} stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let ws_manifest_path = String::from_utf8(out.stdout)
+        .expect("utf8 locate-project stdout")
+        .trim()
+        .to_string();
+    let ws_toml = fs::read_to_string(Path::new(&ws_manifest_path))
+        .unwrap_or_else(|e| panic!("failed reading {ws_manifest_path}: {e}"));
+    let alias = ws_toml
+        .lines()
+        .find_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.contains("package = \"actual_dep\"") {
+                trimmed.split('=').next().map(str::trim).map(str::to_string)
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| {
+            panic!("failed resolving actual_dep alias in {ws_manifest_path}:\n{ws_toml}")
+        });
+    assert_eq!(alias, "renamed_dep");
+    format!("pub fn resolved_via_cargo_locate() -> u32 {{ {alias}::answer() }}")
+        .parse()
+        .unwrap()
+}
+"#,
+    );
+
+    write_file(
+        &ws.path().join("crates/consumer/Cargo.toml"),
+        r#"[package]
+name = "consumer"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+pm_locate = { path = "../pm_locate" }
+renamed_dep = { workspace = true }
+"#,
+    );
+    write_file(
+        &ws.path().join("crates/consumer/src/lib.rs"),
+        r#"pm_locate::resolve!();
+
+#[test]
+fn checks_resolved_via_cargo_locate() {
+    assert_eq!(resolved_via_cargo_locate(), 42);
+}
+"#,
+    );
+
+    let cfg_path = write_client_config(scratch.path(), "shardc.toml", &coord.coord_url, true);
+    let cfg_arg = cfg_path.to_str().unwrap();
+    let target_dir = scratch.path().join("target");
+    let trace_file = scratch.path().join("traces/cargo_locate.jsonl");
+
+    let mut cmd = env.shardc_command(
+        ws.path(),
+        &[
+            "--config",
+            cfg_arg,
+            "cargo",
+            "test",
+            "--lib",
+            "-p",
+            "consumer",
+        ],
+    );
+    cmd.env("CARGO_TARGET_DIR", &target_dir)
+        .env("SHARDC_TRACE_FILE", &trace_file);
+    let out = cmd.output().await.unwrap();
+    assert_output_ok(&out, &format!("cargo test --lib -p consumer ({worker_id})"));
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("checks_resolved_via_cargo_locate ... ok"),
+        "expected test pass for {worker_id}, stdout:\n{stdout}"
+    );
+
+    let recs = parse_trace_jsonl(&trace_file);
+    let consumer_rec = find_trace_record(&recs, "consumer", &["test"]);
+    assert_eq!(
+        consumer_rec.outcome, "remote_miss",
+        "expected remote_miss for consumer test ({worker_id}), got {consumer_rec:?}"
+    );
+    assert!(
+        recs.iter().all(|r| r.outcome != "local_fallback"),
+        "expected 0 local fallbacks ({worker_id}), got {recs:?}"
+    );
+    assert!(
+        !target_dir.join(HYDRATION_LOG_FILENAME).exists(),
+        "expected zero hydrations ({worker_id})"
+    );
+
+    env.shutdown_daemon().await;
+    worker.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_ws_manifest_sets_cargo_locate_project_shim_for_proc_macro_crate() {
+    run_cargo_locate_proc_macro_e2e(true).await;
+    run_cargo_locate_proc_macro_e2e(false).await;
+}

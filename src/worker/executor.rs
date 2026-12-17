@@ -357,17 +357,27 @@ pub trait Executor: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct LocalProcessExecutor {
     sandbox_mode: WorkerSandboxMode,
+    helper_exe: Option<PathBuf>,
 }
 
 impl LocalProcessExecutor {
     pub fn new() -> Self {
         Self {
             sandbox_mode: WorkerSandboxMode::None,
+            helper_exe: None,
         }
     }
 
     pub fn with_sandbox_mode(sandbox_mode: WorkerSandboxMode) -> Self {
-        Self { sandbox_mode }
+        Self {
+            sandbox_mode,
+            helper_exe: None,
+        }
+    }
+
+    pub fn with_helper_exe(mut self, helper_exe: Option<PathBuf>) -> Self {
+        self.helper_exe = helper_exe;
+        self
     }
 }
 
@@ -2269,6 +2279,7 @@ impl Executor for LocalProcessExecutor {
                 Some((
                     bwrap_bin.as_path(),
                     *max_job_fsize_bytes,
+                    helper_exe.as_deref(),
                     cgroup_cpu,
                     *seccomp_mode,
                 )),
@@ -2511,6 +2522,7 @@ impl Executor for LocalProcessExecutor {
                     .to_string(),
             );
         }
+        let mut non_ns_ws_manifest_staged = false;
         let non_ns_child_cwd = if !is_linux_ns {
             if real_manifest_dir_mount.is_some() {
                 return ExecutionOutcome::ExecutionError(
@@ -2524,7 +2536,14 @@ impl Executor for LocalProcessExecutor {
             }
             if let Some(ws_rel) = canonical_ws_rel_dir {
                 match setup_non_ns_workspace_layout(&ctx.sandbox.job_dir, ws_rel) {
-                    Ok(ws_dir) => Some(ws_dir),
+                    Ok(ws_dir) => {
+                        if crate::action_key::can_stage_ws_manifest_for_rel(ws_rel)
+                            && ws_dir.join("Cargo.toml").is_file()
+                        {
+                            non_ns_ws_manifest_staged = true;
+                        }
+                        Some(ws_dir)
+                    }
                     Err(e) => {
                         return ExecutionOutcome::ExecutionError(format!(
                             "failed setting up non-ns workspace layout: {e:#}"
@@ -2694,6 +2713,7 @@ impl Executor for LocalProcessExecutor {
             let (mut cmd, private_fifo, cgroup_guard, seccomp_guard) = if let Some((
                 bwrap_bin,
                 max_job_fsize_bytes,
+                helper_exe,
                 cgroup_cpu,
                 seccomp_mode,
             )) = bwrap_cfg
@@ -2826,6 +2846,7 @@ impl Executor for LocalProcessExecutor {
                         .rustdoc_test
                         .as_ref()
                         .map(|_| capture_dir.as_path()),
+                    cargo_locate_host_exe: helper_exe.or(self.helper_exe.as_deref()),
                     env_vars: &env_vars,
                     jobserver_fifo_in_sandbox: Some(&in_sandbox_fifo),
                     in_sandbox_cwd: &in_sandbox_cwd,
@@ -2895,8 +2916,25 @@ impl Executor for LocalProcessExecutor {
                     .env_remove("MAKEFLAGS")
                     .env_remove("MFLAGS")
                     .env_remove("CARGO_MAKEFLAGS")
+                    .env_remove("CARGO")
                     .env_remove(crate::worker::lld_driver::ENV_LLD_THREADS)
                     .env_remove(crate::worker::lld_driver::ENV_LLD_BOOST_IPC_SOCKET);
+                if non_ns_ws_manifest_staged
+                    && let Some(exe) = self.helper_exe.as_deref()
+                {
+                    let shim_path = match crate::worker::cargo_locate::ensure_cargo_locate_symlink(
+                        &ctx.sandbox.job_dir.join("bin"),
+                        exe,
+                    ) {
+                        Ok(path) => path,
+                        Err(e) => {
+                            return ExecutionOutcome::ExecutionError(format!(
+                                "failed creating shardc-cargo-locate symlink: {e:#}"
+                            ));
+                        }
+                    };
+                    cmd.env("CARGO", &shim_path);
+                }
                 if let Some(ref rustdoc_cfg) = ctx.rustdoc_test {
                     cmd.env(crate::doctest::ENV_DOCTEST_CAPTURE_DIR, &capture_dir);
                     if inject_force_merged && !rustdoc_cfg.rustc_release.contains("-nightly") {

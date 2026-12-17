@@ -45,6 +45,12 @@ fn run() -> anyhow::Result<i32> {
         return Ok(shardc::worker::doctest_capture::run_doctest_capture_from_env(&args));
     }
 
+    if let Invocation::CargoLocate { args } = invocation {
+        return Ok(shardc::worker::cargo_locate::run_cargo_locate_from_args(
+            &args,
+        ));
+    }
+
     if let Invocation::InternalBitcodeCompile { args } = invocation {
         return match shardc::worker::bitcode::run_internal_bitcode_compile_cli(&args) {
             Ok(()) => Ok(0),
@@ -209,6 +215,9 @@ fn run() -> anyhow::Result<i32> {
         }
         Invocation::LldDriver { .. } => unreachable!("handled synchronously before Tokio runtime"),
         Invocation::DoctestCapture { .. } => {
+            unreachable!("handled synchronously before Tokio runtime")
+        }
+        Invocation::CargoLocate { .. } => {
             unreachable!("handled synchronously before Tokio runtime")
         }
         Invocation::InternalBitcodeCompile { .. } => {

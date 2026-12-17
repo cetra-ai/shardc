@@ -3455,9 +3455,10 @@ async fn run_worker_inner(
     let semaphore = Arc::new(Semaphore::new(max_concurrent_jobs as usize));
     let active_jobs = Arc::new(AtomicU32::new(0));
     let job_timeout = Duration::from_secs(config.worker.job_timeout_secs.max(1));
-    let executor: Arc<dyn Executor> = Arc::new(LocalProcessExecutor::with_sandbox_mode(
-        resolved_sandbox_mode.clone(),
-    ));
+    let executor: Arc<dyn Executor> = Arc::new(
+        LocalProcessExecutor::with_sandbox_mode(resolved_sandbox_mode.clone())
+            .with_helper_exe(helper_exe.clone()),
+    );
 
     let active_out_tx: Arc<Mutex<Option<mpsc::Sender<WorkerToCoordinator>>>> =
         Arc::new(Mutex::new(None));

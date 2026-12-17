@@ -31,6 +31,7 @@ pub struct BwrapMountSpec<'a> {
     pub mount_emit_dir: bool,
     pub doctest_capture_host_exe: Option<&'a Path>,
     pub doctest_capture_host_dir: Option<&'a Path>,
+    pub cargo_locate_host_exe: Option<&'a Path>,
     pub env_vars: &'a [(String, String)],
     pub jobserver_fifo_in_sandbox: Option<&'a str>,
     pub in_sandbox_cwd: &'a str,
@@ -1170,9 +1171,15 @@ mod imp {
                 maybe_mount_ro_dir(&mut args, &mut mounted_ro, canon_parent)?;
             }
         }
+        let ws_manifest_staged = spec.canonical_ws_rel_dir.is_some_and(|rel| {
+            crate::action_key::can_stage_ws_manifest_for_rel(rel)
+                && spec.job_dir.join("ws_manifest").join("Cargo.toml").is_file()
+        });
+        let mount_cargo_locate = ws_manifest_staged && spec.cargo_locate_host_exe.is_some();
         if spec.lld_driver_host_exe.is_some()
             || spec.dsymutil_bin_host.is_some()
             || spec.doctest_capture_host_exe.is_some()
+            || mount_cargo_locate
         {
             args.push(OsString::from("--dir"));
             args.push(OsString::from(format!("{CANONICAL_PREFIX}/bin")));
@@ -1202,6 +1209,22 @@ mod imp {
             args.push(OsString::from(format!(
                 "{CANONICAL_PREFIX}/bin/{}",
                 crate::doctest::DOCTEST_CAPTURE_BIN_NAME
+            )));
+        }
+        if mount_cargo_locate
+            && let Some(cargo_locate_exe) = spec.cargo_locate_host_exe
+        {
+            let canon_exe = std::fs::canonicalize(cargo_locate_exe).with_context(|| {
+                format!(
+                    "failed to canonicalize cargo-locate executable {}",
+                    cargo_locate_exe.display()
+                )
+            })?;
+            args.push(OsString::from("--ro-bind"));
+            args.push(canon_exe.into_os_string());
+            args.push(OsString::from(format!(
+                "{CANONICAL_PREFIX}/bin/{}",
+                crate::worker::cargo_locate::CARGO_LOCATE_BIN_NAME
             )));
         }
         if let Some(dsym_bin) = spec.dsymutil_bin_host {
@@ -1343,13 +1366,27 @@ mod imp {
         for (key, value) in spec.env_vars {
             if matches!(
                 key.as_str(),
-                "TMPDIR" | "PATH" | "LD_LIBRARY_PATH" | "MAKEFLAGS" | "MFLAGS" | "CARGO_MAKEFLAGS"
+                "TMPDIR"
+                    | "PATH"
+                    | "LD_LIBRARY_PATH"
+                    | "MAKEFLAGS"
+                    | "MFLAGS"
+                    | "CARGO_MAKEFLAGS"
+                    | "CARGO"
             ) {
                 continue;
             }
             args.push(OsString::from("--setenv"));
             args.push(OsString::from(key));
             args.push(OsString::from(value));
+        }
+        if mount_cargo_locate {
+            args.push(OsString::from("--setenv"));
+            args.push(OsString::from("CARGO"));
+            args.push(OsString::from(format!(
+                "{CANONICAL_PREFIX}/bin/{}",
+                crate::worker::cargo_locate::CARGO_LOCATE_BIN_NAME
+            )));
         }
         if let Some(fifo) = spec.jobserver_fifo_in_sandbox {
             args.push(OsString::from("--setenv"));
@@ -2398,6 +2435,7 @@ exit 0
                 mount_emit_dir: true,
                 doctest_capture_host_exe: None,
                 doctest_capture_host_dir: None,
+                cargo_locate_host_exe: None,
                 env_vars: &env,
                 jobserver_fifo_in_sandbox: None,
                 in_sandbox_cwd: "/__shardc__/src",
@@ -2679,6 +2717,7 @@ fn main() {
                 mount_emit_dir: true,
                 doctest_capture_host_exe: None,
                 doctest_capture_host_dir: None,
+                cargo_locate_host_exe: None,
                 env_vars: &env,
                 jobserver_fifo_in_sandbox: None,
                 in_sandbox_cwd: "/__shardc__/ws",
@@ -3003,6 +3042,7 @@ fn main() {{
                 mount_emit_dir: true,
                 doctest_capture_host_exe: None,
                 doctest_capture_host_dir: None,
+                cargo_locate_host_exe: None,
                 env_vars: &env,
                 jobserver_fifo_in_sandbox: None,
                 in_sandbox_cwd: "/__shardc__/src",
@@ -3060,6 +3100,7 @@ fn main() {{
             mount_emit_dir: true,
             doctest_capture_host_exe: None,
             doctest_capture_host_dir: None,
+            cargo_locate_host_exe: None,
             env_vars: &env,
             jobserver_fifo_in_sandbox: None,
             in_sandbox_cwd: "/__shardc__/src",
@@ -3150,6 +3191,7 @@ fn main() {{
             mount_emit_dir: true,
             doctest_capture_host_exe: None,
             doctest_capture_host_dir: None,
+            cargo_locate_host_exe: None,
             env_vars: &env,
             jobserver_fifo_in_sandbox: None,
             in_sandbox_cwd: "/__shardc__/src",
@@ -3239,6 +3281,7 @@ fn main() {{
             mount_emit_dir: true,
             doctest_capture_host_exe: None,
             doctest_capture_host_dir: None,
+            cargo_locate_host_exe: None,
             env_vars: &env,
             jobserver_fifo_in_sandbox: None,
             in_sandbox_cwd: "/__shardc__/src",
@@ -3307,6 +3350,7 @@ fn main() {{
             mount_emit_dir: false,
             doctest_capture_host_exe: Some(&cap_exe),
             doctest_capture_host_dir: Some(&cap_dir),
+            cargo_locate_host_exe: None,
             env_vars: &env,
             jobserver_fifo_in_sandbox: None,
             in_sandbox_cwd: "/__shardc__/src",
@@ -3524,6 +3568,7 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
                 mount_emit_dir: true,
                 doctest_capture_host_exe: None,
                 doctest_capture_host_dir: None,
+                cargo_locate_host_exe: None,
                 env_vars: &env,
                 jobserver_fifo_in_sandbox: None,
                 in_sandbox_cwd: "/__shardc__/src",
@@ -3575,10 +3620,19 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
         std::fs::write(&rustc_bin, b"#!/bin/sh\n").unwrap();
 
         let ctl_dir = dir.path().join("ctl");
+        let locate_exe = dir.path().join("shardc-cargo-locate");
+        std::fs::write(&locate_exe, b"#!/bin/sh\n").unwrap();
+        let canon_locate = std::fs::canonicalize(&locate_exe)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         let args: Vec<String> = Vec::new();
-        let env: Vec<(String, String)> = Vec::new();
+        let env: Vec<(String, String)> = vec![("CARGO".to_string(), "/bad/cargo".to_string())];
 
-        let run_bwrap = |job_dir: &Path, ws_rel: Option<&str>| -> Vec<String> {
+        let run_bwrap = |job_dir: &Path,
+                         ws_rel: Option<&str>,
+                         cargo_locate_host_exe: Option<&Path>|
+         -> Vec<String> {
             let spec = BwrapMountSpec {
                 bwrap_bin: Path::new("/usr/bin/bwrap"),
                 job_dir,
@@ -3594,6 +3648,7 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
                 mount_emit_dir: true,
                 doctest_capture_host_exe: None,
                 doctest_capture_host_dir: None,
+                cargo_locate_host_exe,
                 env_vars: &env,
                 jobserver_fifo_in_sandbox: None,
                 in_sandbox_cwd: "/__shardc__/ws",
@@ -3613,12 +3668,13 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
                 .collect()
         };
 
-        // 1. Member rel with ws_manifest/Cargo.toml present emits --ro-bind ... /__shardc__/ws/Cargo.toml.
+        // 1. Member rel with ws_manifest/Cargo.toml present emits --ro-bind ... /__shardc__/ws/Cargo.toml
+        //    and mounts + sets CARGO=/__shardc__/bin/shardc-cargo-locate iff cargo_locate_host_exe is Some.
         let job_with_manifest = dir.path().join("job_with");
         std::fs::create_dir_all(job_with_manifest.join("ws_manifest")).unwrap();
         let ws_manifest_host = job_with_manifest.join("ws_manifest").join("Cargo.toml");
         std::fs::write(&ws_manifest_host, b"[workspace]\n").unwrap();
-        let argv_with = run_bwrap(&job_with_manifest, Some("crates/foo"));
+        let argv_with = run_bwrap(&job_with_manifest, Some("crates/foo"), Some(&locate_exe));
         let expected_host_str = ws_manifest_host.to_string_lossy().into_owned();
         assert!(
             argv_with.windows(3).any(|w| {
@@ -3630,20 +3686,80 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
             }),
             "expected --ro-bind for ws_manifest/Cargo.toml in {argv_with:?}"
         );
+        assert!(
+            argv_with.windows(3).any(|w| {
+                w == [
+                    "--ro-bind",
+                    canon_locate.as_str(),
+                    "/__shardc__/bin/shardc-cargo-locate",
+                ]
+            }),
+            "expected --ro-bind for shardc-cargo-locate in {argv_with:?}"
+        );
+        assert!(
+            argv_with.windows(3).any(|w| {
+                w == [
+                    "--setenv",
+                    "CARGO",
+                    "/__shardc__/bin/shardc-cargo-locate",
+                ]
+            }),
+            "expected --setenv CARGO in {argv_with:?}"
+        );
+        assert!(
+            !argv_with
+                .windows(3)
+                .any(|w| w == ["--setenv", "CARGO", "/bad/cargo"]),
+            "spec.env_vars CARGO override must be skipped: {argv_with:?}"
+        );
 
-        // 2. Root ws_rel = "" does NOT emit /__shardc__/ws/Cargo.toml even if file exists.
-        let argv_root = run_bwrap(&job_with_manifest, Some(""));
+        let argv_with_no_exe = run_bwrap(&job_with_manifest, Some("crates/foo"), None);
+        assert!(
+            !argv_with_no_exe
+                .iter()
+                .any(|a| a == "/__shardc__/bin/shardc-cargo-locate"),
+            "missing cargo_locate_host_exe must not bind shardc-cargo-locate: {argv_with_no_exe:?}"
+        );
+        assert!(
+            !argv_with_no_exe
+                .windows(2)
+                .any(|w| w == ["--setenv", "CARGO"]),
+            "missing cargo_locate_host_exe must not set CARGO: {argv_with_no_exe:?}"
+        );
+
+        // 2. Root ws_rel = "" does NOT emit /__shardc__/ws/Cargo.toml or CARGO even if file & exe exist.
+        let argv_root = run_bwrap(&job_with_manifest, Some(""), Some(&locate_exe));
         assert!(
             !argv_root.iter().any(|a| a == "/__shardc__/ws/Cargo.toml"),
             "root ws_rel must not bind /__shardc__/ws/Cargo.toml: {argv_root:?}"
         );
+        assert!(
+            !argv_root
+                .iter()
+                .any(|a| a == "/__shardc__/bin/shardc-cargo-locate"),
+            "root ws_rel must not bind shardc-cargo-locate: {argv_root:?}"
+        );
+        assert!(
+            !argv_root.windows(2).any(|w| w == ["--setenv", "CARGO"]),
+            "root ws_rel must not set CARGO: {argv_root:?}"
+        );
 
-        // 3. Member rel without ws_manifest/Cargo.toml on disk does NOT emit /__shardc__/ws/Cargo.toml.
+        // 3. Member rel without ws_manifest/Cargo.toml on disk does NOT emit /__shardc__/ws/Cargo.toml or CARGO.
         let job_without_manifest = dir.path().join("job_without");
-        let argv_without = run_bwrap(&job_without_manifest, Some("crates/foo"));
+        let argv_without = run_bwrap(&job_without_manifest, Some("crates/foo"), Some(&locate_exe));
         assert!(
             !argv_without.iter().any(|a| a == "/__shardc__/ws/Cargo.toml"),
             "missing ws_manifest/Cargo.toml must not bind /__shardc__/ws/Cargo.toml: {argv_without:?}"
+        );
+        assert!(
+            !argv_without
+                .iter()
+                .any(|a| a == "/__shardc__/bin/shardc-cargo-locate"),
+            "missing ws_manifest/Cargo.toml must not bind shardc-cargo-locate: {argv_without:?}"
+        );
+        assert!(
+            !argv_without.windows(2).any(|w| w == ["--setenv", "CARGO"]),
+            "missing ws_manifest/Cargo.toml must not set CARGO: {argv_without:?}"
         );
     }
 }

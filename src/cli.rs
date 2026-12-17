@@ -20,6 +20,9 @@ pub enum Invocation {
     DoctestCapture {
         args: Vec<String>,
     },
+    CargoLocate {
+        args: Vec<String>,
+    },
     InternalBitcodeCompile {
         args: Vec<String>,
     },
@@ -722,6 +725,11 @@ pub fn parse_invocation(
             args: raw_args[1..].to_vec(),
         });
     }
+    if argv0_name == Some(crate::worker::cargo_locate::CARGO_LOCATE_BIN_NAME) {
+        return Ok(Invocation::CargoLocate {
+            args: raw_args[1..].to_vec(),
+        });
+    }
     if argv0_name == Some(crate::guest::GUEST_INIT_BIN_NAME) {
         return Ok(Invocation::GuestInit {
             args: raw_args[1..].to_vec(),
@@ -818,6 +826,7 @@ mod tests {
             | Invocation::Rustdoc { .. }
             | Invocation::LldDriver { .. }
             | Invocation::DoctestCapture { .. }
+            | Invocation::CargoLocate { .. }
             | Invocation::InternalBitcodeCompile { .. }
             | Invocation::GuestInit { .. }
             | Invocation::InternalGuestWorker { .. }
@@ -841,6 +850,7 @@ mod tests {
             | Invocation::Rustdoc { .. }
             | Invocation::LldDriver { .. }
             | Invocation::DoctestCapture { .. }
+            | Invocation::CargoLocate { .. }
             | Invocation::InternalBitcodeCompile { .. }
             | Invocation::GuestInit { .. }
             | Invocation::InternalGuestWorker { .. }
@@ -876,6 +886,7 @@ mod tests {
             | Invocation::Rustdoc { .. }
             | Invocation::LldDriver { .. }
             | Invocation::DoctestCapture { .. }
+            | Invocation::CargoLocate { .. }
             | Invocation::InternalBitcodeCompile { .. }
             | Invocation::GuestInit { .. }
             | Invocation::InternalGuestWorker { .. }
@@ -922,6 +933,7 @@ mod tests {
             | Invocation::Rustdoc { .. }
             | Invocation::LldDriver { .. }
             | Invocation::DoctestCapture { .. }
+            | Invocation::CargoLocate { .. }
             | Invocation::InternalBitcodeCompile { .. }
             | Invocation::GuestInit { .. }
             | Invocation::InternalGuestWorker { .. }
@@ -945,6 +957,7 @@ mod tests {
             | Invocation::Rustdoc { .. }
             | Invocation::LldDriver { .. }
             | Invocation::DoctestCapture { .. }
+            | Invocation::CargoLocate { .. }
             | Invocation::InternalBitcodeCompile { .. }
             | Invocation::GuestInit { .. }
             | Invocation::InternalGuestWorker { .. }
@@ -963,6 +976,7 @@ mod tests {
             | Invocation::Rustdoc { .. }
             | Invocation::LldDriver { .. }
             | Invocation::DoctestCapture { .. }
+            | Invocation::CargoLocate { .. }
             | Invocation::InternalBitcodeCompile { .. }
             | Invocation::GuestInit { .. }
             | Invocation::InternalGuestWorker { .. }
@@ -983,6 +997,7 @@ mod tests {
             | Invocation::Rustdoc { .. }
             | Invocation::LldDriver { .. }
             | Invocation::DoctestCapture { .. }
+            | Invocation::CargoLocate { .. }
             | Invocation::InternalBitcodeCompile { .. }
             | Invocation::GuestInit { .. }
             | Invocation::InternalGuestWorker { .. }
@@ -1024,6 +1039,7 @@ mod tests {
             | Invocation::Rustdoc { .. }
             | Invocation::LldDriver { .. }
             | Invocation::DoctestCapture { .. }
+            | Invocation::CargoLocate { .. }
             | Invocation::InternalBitcodeCompile { .. }
             | Invocation::GuestInit { .. }
             | Invocation::InternalGuestWorker { .. }
@@ -1263,6 +1279,7 @@ mod tests {
             | Invocation::Rustdoc { .. }
             | Invocation::LldDriver { .. }
             | Invocation::DoctestCapture { .. }
+            | Invocation::CargoLocate { .. }
             | Invocation::InternalBitcodeCompile { .. }
             | Invocation::GuestInit { .. }
             | Invocation::InternalGuestWorker { .. }
@@ -1292,6 +1309,7 @@ mod tests {
             | Invocation::Rustdoc { .. }
             | Invocation::LldDriver { .. }
             | Invocation::DoctestCapture { .. }
+            | Invocation::CargoLocate { .. }
             | Invocation::InternalBitcodeCompile { .. }
             | Invocation::GuestInit { .. }
             | Invocation::InternalGuestWorker { .. }
@@ -3385,6 +3403,29 @@ mod tests {
                 }
             }
             other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_invocation_dispatches_shardc_cargo_locate() {
+        let inv = parse_invocation(
+            &args(&[
+                "/__shardc__/bin/shardc-cargo-locate",
+                "locate-project",
+                "--workspace",
+                "--message-format=plain",
+            ]),
+            true,
+        )
+        .unwrap();
+        match inv {
+            Invocation::CargoLocate { args } => {
+                assert_eq!(
+                    args,
+                    vec!["locate-project", "--workspace", "--message-format=plain"]
+                );
+            }
+            other => panic!("expected Invocation::CargoLocate, got {other:?}"),
         }
     }
 }

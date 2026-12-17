@@ -1,5 +1,6 @@
 pub mod bitcode;
 pub mod bwrap;
+pub mod cargo_locate;
 pub mod cgroup;
 pub mod clang;
 pub mod codegen_plugin;
