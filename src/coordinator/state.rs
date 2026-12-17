@@ -921,6 +921,7 @@ struct RustWaiterSpec {
     require_clippy: bool,
     require_rustdoc: bool,
     min_job_memory_bytes: u64,
+    prefer_high_memory: bool,
 }
 
 #[derive(Debug)]
@@ -1888,12 +1889,14 @@ impl CoordinatorState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn insert_queue_waiter_locked(
         self: &Arc<Self>,
         inner: &mut RegistryInner,
         req: &ExecuteRequest,
         exclude_worker_id: Option<&str>,
         min_job_memory_bytes: u64,
+        prefer_high_memory: bool,
         access: DispatchAccess,
     ) -> QueueWaiterGuard {
         let needs_glibc = request_needs_glibc(req);
@@ -1935,6 +1938,7 @@ impl CoordinatorState {
             require_clippy,
             require_rustdoc,
             min_job_memory_bytes,
+            prefer_high_memory,
         }));
         self.insert_waiter_entry_locked(inner, kind, exclude_worker_id, clamped_est_ms, access)
     }
@@ -1984,7 +1988,7 @@ impl CoordinatorState {
         access: DispatchAccess,
     ) -> QueueWaiterGuard {
         let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
-        self.insert_queue_waiter_locked(&mut inner, req, exclude_worker_id, 0, access)
+        self.insert_queue_waiter_locked(&mut inner, req, exclude_worker_id, 0, false, access)
     }
 
     pub fn try_register_queue_waiter_with_access(
@@ -2003,6 +2007,23 @@ impl CoordinatorState {
         min_job_memory_bytes: u64,
         access: DispatchAccess,
     ) -> Option<QueueWaiterGuard> {
+        self.try_register_queue_waiter_with_memory_policy(
+            req,
+            exclude_worker_id,
+            min_job_memory_bytes,
+            false,
+            access,
+        )
+    }
+
+    pub fn try_register_queue_waiter_with_memory_policy(
+        self: &Arc<Self>,
+        req: &ExecuteRequest,
+        exclude_worker_id: Option<&str>,
+        min_job_memory_bytes: u64,
+        prefer_high_memory: bool,
+        access: DispatchAccess,
+    ) -> Option<QueueWaiterGuard> {
         let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
         if self.is_multi_tenant() && access.max_concurrent_jobs.is_some() {
             let queued = inner
@@ -2019,6 +2040,7 @@ impl CoordinatorState {
             req,
             exclude_worker_id,
             min_job_memory_bytes,
+            prefer_high_memory,
             access,
         ))
     }
@@ -3093,6 +3115,28 @@ impl CoordinatorState {
         allow_parallel_frontend: bool,
         access: &DispatchAccess,
     ) -> AssignDecision {
+        self.try_assign_job_for_waiter_with_memory_policy(
+            req,
+            exclude_worker_id,
+            min_job_memory_bytes,
+            false,
+            waiter_guard,
+            allow_parallel_frontend,
+            access,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_assign_job_for_waiter_with_memory_policy(
+        &self,
+        req: &ExecuteRequest,
+        exclude_worker_id: Option<&str>,
+        min_job_memory_bytes: u64,
+        prefer_high_memory: bool,
+        waiter_guard: Option<&QueueWaiterGuard>,
+        allow_parallel_frontend: bool,
+        access: &DispatchAccess,
+    ) -> AssignDecision {
         if req.rustc_commit_hash == "unknown" || req.rustc_commit_hash.is_empty() {
             return AssignDecision::NoEligibleWorker {
                 auto_install_targets: Vec::new(),
@@ -3289,7 +3333,7 @@ impl CoordinatorState {
                             (w.max_concurrent_jobs as usize).saturating_sub(worker_active_load(w))
                         })
                 };
-                let mem_ord = if min_job_memory_bytes > 0 {
+                let mem_ord = if min_job_memory_bytes > 0 || prefer_high_memory {
                     b.max_job_memory_bytes.cmp(&a.max_job_memory_bytes)
                 } else {
                     std::cmp::Ordering::Equal
@@ -7390,7 +7434,7 @@ fn reserve_waiter_slot(
     let unit_work_ms = request_unit_work_ms(est_ms, &matching);
     let prefer_larger_memory = matches!(
         &waiter.kind,
-        WaiterKind::Rust(spec) if spec.min_job_memory_bytes > 0
+        WaiterKind::Rust(spec) if spec.min_job_memory_bytes > 0 || spec.prefer_high_memory
     );
     let chosen_id = matching
         .iter()
@@ -18716,5 +18760,119 @@ mod tests {
             !state.has_matching_in_flight_auto_install(&missing_tc_req, &access),
             "OOM memory-floor retries must not insert into in_flight_auto_installs"
         );
+    }
+
+    #[tokio::test]
+    async fn try_assign_job_with_prefer_high_memory_soft_prefers_large_without_excluding_small() {
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                require_sandboxed_workers: Some(false),
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+        let access = state.legacy_dispatch_access();
+
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        let reg_worker = |id: &str, max_job_memory_bytes: u64, speed_score: f64| {
+            let (tx, _rx) = mpsc::channel(8);
+            let (sd_tx, _sd_rx) = oneshot::channel();
+            let sid = state.alloc_session_id();
+            state.register_worker(
+                sid,
+                WorkerRegister {
+                    worker_id: id.to_string(),
+                    cpu_cores: 4,
+                    max_concurrent_jobs: 1,
+                    toolchains: vec![sharding_toolchain(false)],
+                    auto_install_toolchains: true,
+                    speed_score,
+                    tenant_pool: "default".to_string(),
+                    sandbox_mode: crate::config::SANDBOX_MODE_NONE.to_string(),
+                    max_job_memory_bytes,
+                    ..Default::default()
+                },
+                tx,
+                sd_tx,
+            );
+            sid
+        };
+
+        let _sid_legacy = reg_worker("w-legacy", 0, 100.0);
+        let sid_small = reg_worker("w-small", 6 * GIB, 80.0);
+        let _sid_large = reg_worker("w-large", 16 * GIB, 10.0);
+        let req = sharding_request();
+
+        // 1. With prefer_high_memory = true and floor = 0, w-large wins despite lower speed_score.
+        let j_large = match state.try_assign_job_for_waiter_with_memory_policy(
+            &req, None, 0, true, None, false, &access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected w-large on prefer_high_memory=true, got {other:?}"),
+        };
+        assert_eq!(j_large.worker_id, "w-large");
+        assert_eq!(j_large.max_job_memory_bytes, 16 * GIB);
+
+        // 2. When w-large is busy, prefer_high_memory=true does NOT exclude smaller workers:
+        // faster w-small (6 GiB) is still assigned instead of Busy or NoEligibleWorker.
+        let j_small = match state.try_assign_job_for_waiter_with_memory_policy(
+            &req, None, 0, true, None, false, &access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected w-small fallback when w-large is busy, got {other:?}"),
+        };
+        assert_eq!(j_small.worker_id, "w-small");
+        assert_eq!(j_small.max_job_memory_bytes, 6 * GIB);
+
+        // 3. Occupy w-legacy too, register a queued waiter with prefer_high_memory=true, and
+        // verify freeing w-small wakes it (soft preference does not block small workers).
+        let j_legacy = match state.try_assign_job_for_waiter_with_memory_policy(
+            &req, None, 0, true, None, false, &access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected w-legacy when small and large are busy, got {other:?}"),
+        };
+        assert_eq!(j_legacy.worker_id, "w-legacy");
+
+        let waiter = state
+            .try_register_queue_waiter_with_memory_policy(&req, None, 0, true, access.clone())
+            .expect("waiter registered");
+        let notified = waiter.notified_owned();
+        tokio::pin!(notified);
+        state.finish_job(sid_small, &j_small.job_id, JobEvent::Failed("done".to_string()));
+        tokio::time::timeout(Duration::from_secs(1), &mut notified)
+            .await
+            .expect("freeing w-small must wake prefer_high_memory waiter");
+        drop(waiter);
+
+        // 4. Missing toolchain with prefer_high_memory=true and min_job_memory_bytes=0
+        // MUST still trigger auto_install_targets.
+        let mut missing_tc_req = req.clone();
+        missing_tc_req.rustc_commit_hash = "deadbeefcafebabe".to_string();
+        match state.try_assign_job_for_waiter_with_memory_policy(
+            &missing_tc_req,
+            None,
+            0,
+            true,
+            None,
+            false,
+            &access,
+        ) {
+            AssignDecision::NoEligibleWorker {
+                auto_install_targets,
+            } => {
+                assert_eq!(
+                    auto_install_targets.len(),
+                    3,
+                    "prefer_high_memory=true on Attempt 0 must not suppress auto_install_targets"
+                );
+            }
+            other => panic!("expected NoEligibleWorker with auto_install_targets, got {other:?}"),
+        }
+        assert!(state.has_matching_in_flight_auto_install(&missing_tc_req, &access));
     }
 }

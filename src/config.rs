@@ -43,6 +43,9 @@ pub const DEFAULT_MAX_JOB_FSIZE_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 pub const DEFAULT_JOB_MEMORY_BASE_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 pub const DEFAULT_JOB_MEMORY_PER_SLOT_BYTES: u64 = 1536 * 1024 * 1024; // 1.5 GiB
 pub const DEFAULT_MAX_JOB_MEMORY_BYTES: u64 = 16 * 1024 * 1024 * 1024; // 16 GiB
+/// Attempt-0 per-job memory floor (8 GiB) for LTO / linker-plugin-lto /
+/// optimizing single-CGU compilations (clamped by assigned worker's max_job_memory_bytes).
+pub const HIGH_MEMORY_JOB_FLOOR_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 pub const DEFAULT_BITCODE_JOB_MEMORY_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 pub const MIN_JOB_MEMORY_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB
 pub const DEFAULT_JOBS_MEMORY_MAX_FRACTION: f64 = 0.85;

@@ -7471,6 +7471,7 @@ async fn run_execute_task(
         .collect();
     let mut _pipelined_pins: Vec<PinGuard> = Vec::new();
     let start_attempt = if attempted_sharded { 1 } else { 0 };
+    let high_memory_compile = crate::action_key::request_indicates_high_memory_compile(&req);
     let mut allow_parallel_frontend = !disable_parallel_frontend_from_sharded;
     let mut retried_parallel_frontend_ice = false;
     let mut attempt = start_attempt;
@@ -7522,10 +7523,11 @@ async fn run_execute_task(
                 Box::pin(state.auto_install_notify().notified_owned());
             auto_install_notified.as_mut().enable();
 
-            match state.try_assign_job_for_waiter_with_memory_floor(
+            match state.try_assign_job_for_waiter_with_memory_policy(
                 &req,
                 exclude_worker_id.as_deref(),
                 oom_min_memory_bytes,
+                high_memory_compile,
                 waiter.as_ref(),
                 allow_parallel_frontend,
                 &access,
@@ -7632,10 +7634,11 @@ async fn run_execute_task(
                             let _ = tx.send(Err(trial_violation_to_status(v))).await;
                             return;
                         }
-                        match state.try_register_queue_waiter_with_memory_floor(
+                        match state.try_register_queue_waiter_with_memory_policy(
                             &req,
                             exclude_worker_id.as_deref(),
                             oom_min_memory_bytes,
+                            high_memory_compile,
                             access.clone(),
                         ) {
                             Some(guard) => {
@@ -7895,6 +7898,18 @@ async fn run_execute_task(
             &input_digests,
         );
 
+        let assigned_min_memory_bytes = if oom_min_memory_bytes > 0 {
+            assigned_max_job_memory_bytes
+        } else if high_memory_compile {
+            if assigned_max_job_memory_bytes > 0 {
+                crate::config::HIGH_MEMORY_JOB_FLOOR_BYTES.min(assigned_max_job_memory_bytes)
+            } else {
+                crate::config::HIGH_MEMORY_JOB_FLOOR_BYTES
+            }
+        } else {
+            0
+        };
+
         let assign_msg = CoordinatorToWorker {
             msg: Some(coordinator_to_worker::Msg::AssignJob(AssignJob {
                 job_id: job_id.clone(),
@@ -7911,11 +7926,7 @@ async fn run_execute_task(
                 parallel_frontend_threads: assigned_parallel_frontend_threads,
                 cpu_slots: assigned_cpu_slots,
                 tenant_id: caller_namespace.clone(),
-                min_memory_bytes: if oom_min_memory_bytes > 0 {
-                    assigned_max_job_memory_bytes
-                } else {
-                    0
-                },
+                min_memory_bytes: assigned_min_memory_bytes,
             })),
         };
         let send_res = worker_tx.try_send(Ok(assign_msg));
@@ -8471,7 +8482,8 @@ async fn run_execute_task(
                                 .unwrap_or(
                                     crate::config::DEFAULT_JOB_MEMORY_BASE_BYTES
                                         + crate::config::DEFAULT_JOB_MEMORY_PER_SLOT_BYTES,
-                                );
+                                )
+                                .max(assigned_min_memory_bytes);
                             let oom_cpu_ms =
                                 duration_ms.saturating_mul(u64::from(assigned_cpu_slots.max(1)));
                             tracing::warn!(

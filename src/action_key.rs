@@ -841,6 +841,39 @@ fn is_off_value(v: &str) -> bool {
     matches!(v.to_ascii_lowercase().as_str(), "off" | "false" | "no" | "n")
 }
 
+/// Returns `true` when normalized rustc args enable LTO, `linker-plugin-lto`, or
+/// an optimizing level (`-O` / `opt-level=2|3|s|z`) combined with `codegen-units=1`
+/// (using last-flag-wins semantics via `scan_codegen_flags_until_dashdash`).
+pub fn args_indicate_high_memory_compile(args: &[String]) -> bool {
+    let mut lto_enabled = false;
+    let mut linker_plugin_lto = false;
+    let mut codegen_units: Option<u32> = None;
+    let mut high_opt_level = false;
+    scan_codegen_flags_until_dashdash(args, |item| match item {
+        ScannedArg::Flag("-O") => {
+            high_opt_level = true;
+        }
+        ScannedArg::Codegen("opt-level", Some(v)) => {
+            high_opt_level = matches!(v, "2" | "3" | "s" | "z");
+        }
+        ScannedArg::Codegen("lto", v) => {
+            lto_enabled = v.is_none_or(|s| !is_off_value(s));
+        }
+        ScannedArg::Codegen("linker-plugin-lto", v) => {
+            linker_plugin_lto = v.is_none_or(|s| !is_off_value(s));
+        }
+        ScannedArg::Codegen("codegen-units", v) => {
+            codegen_units = v.and_then(|s| s.parse::<u32>().ok());
+        }
+        _ => {}
+    });
+    lto_enabled || linker_plugin_lto || (codegen_units == Some(1) && high_opt_level)
+}
+
+pub fn request_indicates_high_memory_compile(req: &ExecuteRequest) -> bool {
+    args_indicate_high_memory_compile(&req.normalized_args)
+}
+
 pub fn analyze_cgu_sharding(req: &ExecuteRequest) -> CguShardingAnalysis {
     let ineligible = || CguShardingAnalysis {
         eligible: false,
@@ -3397,5 +3430,66 @@ mod tests {
         assert_eq!(compute_action_key(&base2), k_empty);
         base2.real_ws_manifest_root = "/ws".to_string();
         assert_ne!(compute_action_key(&base2), k_empty);
+    }
+
+    #[test]
+    fn args_indicate_high_memory_compile_handles_lto_opt_cgu1_and_last_flag_wins() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        assert!(args_indicate_high_memory_compile(&s(&["-C", "lto"])));
+        assert!(args_indicate_high_memory_compile(&s(&["-Clto=thin"])));
+        assert!(!args_indicate_high_memory_compile(&s(&[
+            "-C", "lto", "-C", "lto=off"
+        ])));
+        assert!(args_indicate_high_memory_compile(&s(&[
+            "-C",
+            "linker-plugin-lto"
+        ])));
+        assert!(!args_indicate_high_memory_compile(&s(&[
+            "-C",
+            "linker-plugin-lto=no"
+        ])));
+        assert!(args_indicate_high_memory_compile(&s(&[
+            "-O",
+            "-C",
+            "codegen-units=1"
+        ])));
+        assert!(args_indicate_high_memory_compile(&s(&[
+            "-C",
+            "opt-level=3",
+            "-C",
+            "codegen-units=1"
+        ])));
+        assert!(!args_indicate_high_memory_compile(&s(&[
+            "-C",
+            "opt-level=0",
+            "-C",
+            "codegen-units=1"
+        ])));
+        assert!(!args_indicate_high_memory_compile(&s(&[
+            "-O",
+            "-C",
+            "opt-level=0",
+            "-C",
+            "codegen-units=1"
+        ])));
+        assert!(!args_indicate_high_memory_compile(&s(&[
+            "-C",
+            "opt-level=3",
+            "-C",
+            "codegen-units=16"
+        ])));
+        assert!(!args_indicate_high_memory_compile(&s(&[
+            "-O",
+            "--",
+            "-C",
+            "codegen-units=1"
+        ])));
+
+        let req = ExecuteRequest {
+            normalized_args: s(&["--codegen=opt_level=s", "--codegen=codegen_units=1"]),
+            ..Default::default()
+        };
+        assert!(request_indicates_high_memory_compile(&req));
     }
 }

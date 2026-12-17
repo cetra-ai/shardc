@@ -3211,3 +3211,199 @@ async fn client_falls_back_locally_when_all_workers_oom() {
     worker_task.abort();
     coord.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn high_memory_lto_compile_soft_prefers_large_worker_and_sets_8gib_attempt0_floor() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let lto_flags = [
+        "-C",
+        "opt-level=3",
+        "-C",
+        "linker-plugin-lto",
+        "-C",
+        "codegen-units=1",
+    ];
+
+    async fn connect_mem_worker(
+        coord: &TestCoordinator,
+        worker_secret: &AuthTokenSecret,
+        worker_id: &str,
+        speed_score: f64,
+        max_job_memory_bytes: u64,
+    ) -> (
+        mpsc::Sender<WorkerToCoordinator>,
+        tonic::Streaming<shardc::proto::CoordinatorToWorker>,
+    ) {
+        let ch = coord.connect_channel_with_secret(worker_secret).await;
+        let mut wrk = TestCoordinator::worker_client(ch);
+        let (tx, rx) = mpsc::channel::<WorkerToCoordinator>(64);
+        tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                worker_id: worker_id.to_string(),
+                cpu_cores: 4,
+                max_concurrent_jobs: 4,
+                toolchains: vec![sample_toolchain("commit-high-mem")],
+                glibc_version: Some(GlibcVersion {
+                    major: 2,
+                    minor: 35,
+                }),
+                auto_install_toolchains: false,
+                speed_score,
+                rtt_ms: 1.0,
+                supports_tree_bundles: false,
+                supports_native_linking: false,
+                cas_advertise_url: String::new(),
+                supports_conditional_overlapped_upload: false,
+                tenant_pool: "default".to_string(),
+                sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
+                supports_manifest_dir_mount: false,
+                supports_out_dir_mount: false,
+                supports_workspace_layout: false,
+                supports_ws_manifest: false,
+                supports_real_ws_manifest: false,
+                clang: None,
+                supports_darwin_dsymutil: false,
+                supports_darwin_llvm_ar: false,
+                max_job_memory_bytes,
+            })),
+        })
+        .await
+        .unwrap();
+        let mut inbound = wrk
+            .worker_session(ReceiverStream::new(rx))
+            .await
+            .unwrap()
+            .into_inner();
+        let reg = inbound.message().await.unwrap().unwrap();
+        assert!(matches!(
+            reg.msg,
+            Some(coordinator_to_worker::Msg::Registered(_))
+        ));
+        (tx, inbound)
+    }
+
+    // Part 1: small-fast (6 GiB, speed 10.0) + big-slower (16 GiB, speed 5.0).
+    // Attempt 0 softly prefers big-slower and sets min_memory_bytes = 8 GiB.
+    {
+        let sec_dir = TempDir::new().unwrap();
+        let (ca_pem, server_pem, server_key) = generate_ephemeral_test_pki(sec_dir.path());
+        let coord = TestCoordinator::start_https_multitenant_with_config(
+            ca_pem,
+            server_pem,
+            server_key,
+            |cfg| {
+                cfg.coordinator.require_sandboxed_workers = Some(true);
+                cfg.coordinator.enable_bitcode_sharding = false;
+            },
+        )
+        .await;
+        let tenant_secret = create_token(
+            &coord,
+            AuthRole::Tenant,
+            Some("acme"),
+            &["default"],
+            None,
+            "high-mem-tenant-1",
+        );
+        let worker_secret = create_token(
+            &coord,
+            AuthRole::Worker,
+            None,
+            &["default"],
+            None,
+            "high-mem-worker-1",
+        );
+
+        let (_small_tx, mut small_in) =
+            connect_mem_worker(&coord, &worker_secret, "small-fast", 10.0, 6 * GIB).await;
+        let (big_tx, mut big_in) =
+            connect_mem_worker(&coord, &worker_secret, "big-slower", 5.0, 16 * GIB).await;
+
+        let mut tenant_exec =
+            TestCoordinator::exec_client(coord.connect_channel_with_secret(&tenant_secret).await);
+        let mut req = make_mock_exec_request("commit-high-mem", "fuel_core", 100, true, 1024);
+        req.normalized_args
+            .extend(lto_flags.iter().map(|s| (*s).to_string()));
+
+        let mut stream = tenant_exec.execute(req).await.unwrap().into_inner();
+        let assign0 = recv_assign_job(&mut big_in, Duration::from_secs(5)).await;
+        assert_eq!(assign0.min_memory_bytes, 8 * GIB);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), small_in.message())
+                .await
+                .is_err(),
+            "small-fast should not receive Attempt 0 when big-slower is available"
+        );
+
+        big_tx
+            .send(completed_job_msg(assign0.job_id, 50))
+            .await
+            .unwrap();
+        match recv_execute_terminal_event(&mut stream, Duration::from_secs(5)).await {
+            execute_event::Event::Completed(res) => assert_eq!(res.exit_code, 0),
+            other => panic!("expected Completed(exit_code=0), got {other:?}"),
+        }
+
+        drop(_small_tx);
+        drop(big_tx);
+        coord.shutdown().await;
+    }
+
+    // Part 2: Only small-fast (6 GiB) online -> STILL accepts Attempt 0 (soft preference,
+    // never NoEligibleWorker), clamped to worker cap (6 GiB).
+    {
+        let sec_dir = TempDir::new().unwrap();
+        let (ca_pem, server_pem, server_key) = generate_ephemeral_test_pki(sec_dir.path());
+        let coord = TestCoordinator::start_https_multitenant_with_config(
+            ca_pem,
+            server_pem,
+            server_key,
+            |cfg| {
+                cfg.coordinator.require_sandboxed_workers = Some(true);
+                cfg.coordinator.enable_bitcode_sharding = false;
+            },
+        )
+        .await;
+        let tenant_secret = create_token(
+            &coord,
+            AuthRole::Tenant,
+            Some("acme"),
+            &["default"],
+            None,
+            "high-mem-tenant-2",
+        );
+        let worker_secret = create_token(
+            &coord,
+            AuthRole::Worker,
+            None,
+            &["default"],
+            None,
+            "high-mem-worker-2",
+        );
+
+        let (small_tx, mut small_in) =
+            connect_mem_worker(&coord, &worker_secret, "small-fast", 10.0, 6 * GIB).await;
+
+        let mut tenant_exec =
+            TestCoordinator::exec_client(coord.connect_channel_with_secret(&tenant_secret).await);
+        let mut req = make_mock_exec_request("commit-high-mem", "fuel_core", 100, true, 1024);
+        req.normalized_args
+            .extend(lto_flags.iter().map(|s| (*s).to_string()));
+
+        let mut stream = tenant_exec.execute(req).await.unwrap().into_inner();
+        let assign0 = recv_assign_job(&mut small_in, Duration::from_secs(5)).await;
+        assert_eq!(assign0.min_memory_bytes, 6 * GIB);
+
+        small_tx
+            .send(completed_job_msg(assign0.job_id, 50))
+            .await
+            .unwrap();
+        match recv_execute_terminal_event(&mut stream, Duration::from_secs(5)).await {
+            execute_event::Event::Completed(res) => assert_eq!(res.exit_code, 0),
+            other => panic!("expected Completed(exit_code=0), got {other:?}"),
+        }
+
+        drop(small_tx);
+        coord.shutdown().await;
+    }
+}
