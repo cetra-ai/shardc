@@ -239,8 +239,10 @@ XDG_CONFIG_HOME=/tmp/nonexistent-xdg-dir /home/sebastien/.cargo/bin/cargo test -
      - Assert **0 `PrepareAction`**, **0 `GetActionResult`**, **0 `Execute`** RPCs!
      - Assert `dep_lib` trace has `local_ac_hit == true`, `bytes_downloaded == 0`, and stays a 108-byte stub.
      - Assert `mixed_cdylib` trace has `local_ac_hit == true`, `ac_lookup_ms == 0`, `libmixed_cdylib.so` is real ELF64 `ET_DYN` (and `dlopen`/`dlsym` returns `42`), and `consumer_bin` prints `"42"`.
-   - **Build 3 (warm clean rebuild, `rm -rf target`, clear proxy counters, `SHARDC_CLIENT_LOCAL_AC_ENABLED=0` — Coordinator remote AC):**
-     - Assert `mixed_cdylib` trace has `outcome == "remote_hit"`, `local_ac_hit == false`, AND `proxy.prepare_action_calls() > 0 || proxy.get_action_result_calls() > 0` alongside `proxy.execute_calls() == 0` (proving a real Coordinator remote AC hit, not a Cargo no-op or local recompile).
+   - **Build 3 (warm clean rebuild, `rm -rf target`, clear proxy counters, `SHARDC_CLIENT_LOCAL_AC_ENABLED=0` — Coordinator remote AC under default M18a 1-RTT `Execute`):**
+     - Snapshot `coord.status().await` before and after Build 3.
+     - Assert `mixed_cdylib` trace has `outcome == "remote_hit"`, `from_action_cache == true`, `local_ac_hit == false`.
+     - Assert `proxy.prepare_action_calls() + proxy.get_action_result_calls() + proxy.execute_calls() > 0`, `st_after.action_cache_hits >= st_before.action_cache_hits + 3`, and `st_after.action_cache_misses == st_before.action_cache_misses` (proving real Coordinator remote AC hits with zero worker compilations).
 2. `e2e_pure_cdylib_and_rpath_fallback`:
    - Pure `crate-type = ["cdylib"]` crate (edition = `"2021"`, `#[no_mangle] pub extern "C" fn mul_from_cdylib(a: i32, b: i32) -> i32`):
      - Normal `shardc cargo build --release` (with `SHARDC_TRACE_FILE`) remotely links via `client_virtual_sysroot` (`outcome == "remote_miss"`, `link_mode == Some("client_virtual_sysroot")`) and produces a real ELF64 `ET_DYN` `.so` whose `mul_from_cdylib(6, 7) == 42` via `libc::dlopen` + `libc::dlsym` + `libc::dlclose`.
