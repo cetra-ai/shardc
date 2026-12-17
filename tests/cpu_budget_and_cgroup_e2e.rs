@@ -2971,9 +2971,9 @@ async fn coordinator_oom_retries_on_higher_memory_worker_with_min_memory_bytes_a
                     json_artifact_line: Vec::new(),
                     inline_blob: Some(InlineBlob {
                         digest: rmeta_digest,
+                        raw_len: rmeta_bytes.len() as u64,
                         data: rmeta_bytes,
                         is_zstd: false,
-                        raw_len: 24,
                     }),
                 },
             )),
@@ -3020,6 +3020,8 @@ async fn coordinator_oom_retries_on_higher_memory_worker_with_min_memory_bytes_a
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn client_falls_back_locally_when_all_workers_oom() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use shardc::coordinator::admin_events::RUST_OOM_STDERR_MARKER;
     use shardc::worker::toolchain::discover_toolchains;
 
@@ -3111,9 +3113,12 @@ async fn client_falls_back_locally_when_all_workers_oom() {
         Some(coordinator_to_worker::Msg::Registered(_))
     ));
 
+    let assign_count = Arc::new(AtomicUsize::new(0));
+    let assign_count_worker = Arc::clone(&assign_count);
     let worker_task = tokio::spawn(async move {
         while let Ok(Some(msg)) = w_in.message().await {
             if let Some(coordinator_to_worker::Msg::AssignJob(aj)) = msg.msg {
+                assign_count_worker.fetch_add(1, Ordering::SeqCst);
                 let _ = w_tx
                     .send(WorkerToCoordinator {
                         msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
@@ -3177,6 +3182,16 @@ async fn client_falls_back_locally_when_all_workers_oom() {
 
     let out = cmd.output().await.unwrap();
     assert_output_ok(&out, "client local fallback when all workers OOM");
+    assert_eq!(
+        assign_count.load(Ordering::SeqCst),
+        1,
+        "coordinator must exclude OOM worker after 1 attempt instead of looping"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("remote worker ran out of memory; falling back to local rustc"),
+        "expected OOM fallback stderr message, got:\n{stderr}"
+    );
 
     let recs = parse_trace_jsonl(&trace_file);
     let lib_rec = recs

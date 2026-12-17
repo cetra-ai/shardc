@@ -3132,7 +3132,10 @@ impl CoordinatorState {
             remove_waiter_and_maybe_wake(&mut inner, waiter_guard);
 
             let mut auto_install_targets = Vec::new();
-            if access.allow_auto_install && exclude_worker_id.is_none() {
+            if access.allow_auto_install
+                && exclude_worker_id.is_none()
+                && min_job_memory_bytes == 0
+            {
                 let now = Instant::now();
                 let wait_ttl = Duration::from_secs(self.config.auto_install_wait_secs.max(1));
                 let RegistryInner {
@@ -18413,5 +18416,32 @@ mod tests {
             }
             other => panic!("expected NoEligibleWorker for 32 GiB floor, got {other:?}"),
         }
+
+        // 5. With min_job_memory_bytes > 0 and a missing toolchain on a large auto-install worker,
+        // returns NoEligibleWorker without triggering or recording an auto-install reservation.
+        let mut missing_tc_req = req.clone();
+        missing_tc_req.rustc_commit_hash = "deadbeefcafebabe".to_string();
+        match state.try_assign_job_for_waiter_with_memory_floor(
+            &missing_tc_req,
+            None,
+            8 * GIB,
+            None,
+            false,
+            &access,
+        ) {
+            AssignDecision::NoEligibleWorker {
+                auto_install_targets,
+            } => {
+                assert!(
+                    auto_install_targets.is_empty(),
+                    "OOM memory-floor retries must not trigger auto-install"
+                );
+            }
+            other => panic!("expected NoEligibleWorker for missing toolchain on memory-floor retry, got {other:?}"),
+        }
+        assert!(
+            !state.has_matching_in_flight_auto_install(&missing_tc_req, &access),
+            "OOM memory-floor retries must not insert into in_flight_auto_installs"
+        );
     }
 }

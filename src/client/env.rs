@@ -3377,5 +3377,21 @@ pub fn dummy() {}
             !od_res.truncated,
             "on_demand_satisfied early exit must keep truncated == false"
         );
+
+        let od_bytes_res = scan_crate_rs_for_env_with_limits(
+            Some(mdir_od),
+            Some(&od_lib),
+            true,
+            false,
+            false,
+            false,
+            10,
+            60,
+        );
+        assert!(od_bytes_res.include_bin_exe);
+        assert!(
+            !od_bytes_res.truncated,
+            "byte-truncated on_demand_satisfied scan must keep truncated == false"
+        );
     }
 }
