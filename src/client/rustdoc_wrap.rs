@@ -30,12 +30,14 @@ use crate::client::env::{
 };
 use crate::client::hydrate::{resolve_real_rustdoc, run_local_rustdoc_with_hydration};
 use crate::client::remote_exec::{
-    canonical_manifest_dir_for_ws_rel, portable_canonical_remap_args, workspace_relative_subdir,
+    canonical_manifest_dir_for_ws_rel, ensure_split_debuginfo_mode, portable_canonical_remap_args,
+    workspace_relative_subdir,
 };
 use crate::client::remote_link::{
     DaemonSysrootRequest, SysrootManifestDigests, build_extra_dep_args,
     build_proactive_external_lib_requests, collect_crates_io_hints, collect_mapping_dep_dirs,
-    compute_needs_external_sysroot, has_non_portable_local_so_dep, is_remote_link_target_eligible,
+    compute_needs_external_sysroot, forced_remote_split_debuginfo_mode,
+    has_non_portable_local_so_dep, is_remote_link_target_eligible,
     is_split_debuginfo_remote_supported, prepare_daemon_remote_link_sysroot,
     resolve_transitive_deps, rewrite_direct_extern_args, should_prefer_remote_queue,
     should_set_no_cache_for_remote_link, try_reactive_daemon_sysroot_upgrade,
@@ -758,6 +760,7 @@ pub(crate) fn classify_rustdoc_test_args(
                     split_debuginfo.as_deref(),
                     effective_target,
                     false,
+                    true,
                 )
             {
                 local_only!("unsupported codegen flag");
@@ -1020,6 +1023,7 @@ fn build_rustdoc_normalized_args(
     ws_rel: Option<&str>,
     remap_args: &[String],
     extra_dep_args: &[String],
+    forced_split_debuginfo: Option<&str>,
 ) -> Vec<String> {
     let mut out = base_normalized_args.to_vec();
     out[input_rs_arg_idx] = match ws_rel {
@@ -1032,6 +1036,9 @@ fn build_rustdoc_normalized_args(
     if !extra_dep_args.is_empty() {
         let insert_at = out.iter().position(|a| a == "--").unwrap_or(0);
         out.splice(insert_at..insert_at, extra_dep_args.iter().cloned());
+    }
+    if let Some(mode) = forced_split_debuginfo {
+        ensure_split_debuginfo_mode(&mut out, mode);
     }
     out
 }
@@ -1989,6 +1996,13 @@ pub(crate) async fn run_rustdoc_test_wrapper(
         .filter(|s| !s.is_empty())
         .cloned();
     let run_cwd = classified.test_run_directory.as_deref().unwrap_or(cwd);
+    let forced_split_debuginfo = forced_remote_split_debuginfo_mode(
+        remote.split_debuginfo.as_deref(),
+        effective_target,
+        false,
+        false,
+        remote.debuginfo_enabled,
+    );
 
     let mut fallback_reason = String::from("daemon_execute_error");
 
@@ -2111,6 +2125,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
             ws_rel.as_deref(),
             &remap_args,
             &extra_dep_args,
+            forced_split_debuginfo,
         );
 
         let mut mapping = PathMapping {
@@ -2444,6 +2459,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
                                 ws_rel.as_deref(),
                                 &remap_args,
                                 &extra_dep_args,
+                                forced_split_debuginfo,
                             );
                             req.normalized_env = updated.env_vars;
                             continue 'reactive;
@@ -2508,6 +2524,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
                                 None,
                                 &remap_args,
                                 &extra_dep_args,
+                                forced_split_debuginfo,
                             );
                             mapping.canonical_manifest_dir = None;
                             mapping.canonical_ws_root = None;
@@ -3381,6 +3398,7 @@ mod tests {
             Some("crates/demo"),
             &remap_args,
             &extra_dep_args,
+            None,
         );
         assert_eq!(
             out,
@@ -3398,5 +3416,74 @@ mod tests {
                 "crates/demo/src/lib.rs",
             ]
         );
+    }
+
+    #[test]
+    fn classify_and_build_rustdoc_normalized_args_normalizes_linux_split_debuginfo_to_off() {
+        let dir = TempDir::new().unwrap();
+        let mdir = dir.path();
+
+        for mode in ["unpacked", "packed"] {
+            let args = vec![
+                s("--edition"),
+                s("2021"),
+                s("--test"),
+                s("--crate-name"),
+                s("demo"),
+                s("-C"),
+                s("debuginfo=2"),
+                s("-C"),
+                format!("split-debuginfo={mode}"),
+                s("--"),
+                s("src/lib.rs"),
+            ];
+            let c = match classify_rustdoc_test_args(
+                &args,
+                mdir,
+                Some(mdir),
+                None,
+                None,
+                &[],
+                "x86_64-unknown-linux-gnu",
+                "1.88.0",
+                Some(GlibcVersion {
+                    major: 2,
+                    minor: 35,
+                }),
+                false,
+            ) {
+                RustdocClassification::Remote(c) => c,
+                RustdocClassification::LocalOnly(r) => {
+                    panic!("expected Remote for Linux split-debuginfo={mode}, got {r}")
+                }
+            };
+            assert_eq!(c.remote.split_debuginfo.as_deref(), Some(mode));
+            let forced = forced_remote_split_debuginfo_mode(
+                c.remote.split_debuginfo.as_deref(),
+                "x86_64-unknown-linux-gnu",
+                false,
+                false,
+                c.remote.debuginfo_enabled,
+            );
+            assert_eq!(forced, Some("off"));
+            let normalized = build_rustdoc_normalized_args(
+                &c.remote.normalized_args,
+                c.remote.input_rs_arg_idx,
+                "src/lib.rs",
+                None,
+                &[],
+                &[],
+                forced,
+            );
+            assert!(
+                !normalized.iter().any(|a| a.contains(mode)),
+                "expected {mode} stripped from {normalized:?}"
+            );
+            let ddash = normalized.iter().position(|a| a == "--").unwrap();
+            assert_eq!(
+                &normalized[ddash - 2..ddash],
+                &[s("-C"), s("split-debuginfo=off")]
+            );
+        }
     }
 }

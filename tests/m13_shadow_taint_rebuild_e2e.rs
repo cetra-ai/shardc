@@ -1349,12 +1349,6 @@ async fn m13_e2e_isolated_local_rlib_producer_records_overlay_digest_and_no_host
         "--extern",
         &format!("dep_b={}", dep_b_rlib.display()),
     ]);
-    #[cfg(target_os = "linux")]
-    {
-        // Triggers local fallback right after `host_build_recipe` is computed on Linux.
-        local_lib_args.push("-C".to_string());
-        local_lib_args.push("split-debuginfo=unpacked".to_string());
-    }
     local_lib_args.push(local_lib_src.to_str().unwrap().to_string());
 
     let mut client_env: HashMap<String, String> = filtered_client_env().into_iter().collect();

@@ -53,16 +53,58 @@ pub(crate) fn should_prefer_remote_queue(
             || stub_bytes_to_hydrate > thin_target_max_local_hydrate_bytes)
 }
 
+/// Returns `true` if `split_debuginfo` is supported for remote execution on `target_triple`.
+///
+/// - `None | Some("off")`: supported everywhere.
+/// - `Some("packed" | "unpacked")`:
+///   - Always supported for metadata-only (`cargo check`) and Apple (`-apple-`) targets.
+///   - Supported on Linux targets when `allow_linux_normalize_to_off` is `true` (the remote
+///     client rewrites `-C split-debuginfo=unpacked|packed` to `-C split-debuginfo=off`).
+///   - Rejected for `ShardableLocalLink` (`allow_linux_normalize_to_off == false`), where
+///     local `rustc` links remote object shards directly.
 pub(crate) fn is_split_debuginfo_remote_supported(
     mode: Option<&str>,
     target_triple: &str,
     is_metadata_only: bool,
+    allow_linux_normalize_to_off: bool,
 ) -> bool {
     match mode {
         None | Some("off") => true,
-        Some("packed" | "unpacked") => is_metadata_only || target_triple.contains("-apple-"),
+        Some("packed" | "unpacked") => {
+            is_metadata_only
+                || target_triple.contains("-apple-")
+                || (allow_linux_normalize_to_off && target_triple.contains("linux"))
+        }
         Some(_) => false,
     }
+}
+
+/// Computes the `-C split-debuginfo=<mode>` override to force on remote normalized args, if any.
+///
+/// - Darwin remote-link builds with debuginfo enabled force `"packed"` (so `dsymutil` bundles).
+/// - Non-metadata Linux builds requesting `"unpacked"` or `"packed"` force `"off"` so remote
+///   compiles embed self-contained DWARF, keep bitcode CGU sharding eligible, and avoid broken
+///   worker-local `/__shardc__/emit/*.dwo` references.
+pub(crate) fn forced_remote_split_debuginfo_mode(
+    split_debuginfo: Option<&str>,
+    target_triple: &str,
+    is_metadata_only: bool,
+    is_remote_link: bool,
+    debuginfo_enabled: bool,
+) -> Option<&'static str> {
+    if is_remote_link
+        && crate::worker::toolchain::is_darwin_target(target_triple)
+        && debuginfo_enabled
+    {
+        return Some("packed");
+    }
+    if !is_metadata_only
+        && target_triple.contains("linux")
+        && matches!(split_debuginfo, Some("unpacked" | "packed"))
+    {
+        return Some("off");
+    }
+    None
 }
 
 pub(crate) fn collect_crates_io_hints(

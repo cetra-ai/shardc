@@ -1404,7 +1404,7 @@ fn is_split_debuginfo_codegen_kv(val: &str) -> bool {
     key.replace('_', "-") == "split-debuginfo"
 }
 
-fn ensure_darwin_packed_split_debuginfo(args: &mut Vec<String>) {
+pub(crate) fn ensure_split_debuginfo_mode(args: &mut Vec<String>, mode: &str) {
     let mut cleaned = Vec::with_capacity(args.len() + 2);
     let mut i = 0;
     let mut dashdash_pos: Option<usize> = None;
@@ -1437,7 +1437,7 @@ fn ensure_darwin_packed_split_debuginfo(args: &mut Vec<String>) {
     let insert_at = dashdash_pos.unwrap_or(cleaned.len());
     cleaned.splice(
         insert_at..insert_at,
-        ["-C".to_string(), "split-debuginfo=packed".to_string()],
+        ["-C".to_string(), format!("split-debuginfo={mode}")],
     );
     *args = cleaned;
 }
@@ -1449,8 +1449,8 @@ fn ensure_darwin_packed_split_debuginfo(args: &mut Vec<String>) {
 ///    - If `ws_layout_rel == None`: `format!("{CANONICAL_PREFIX}/src/{rel_rs_canonical}")`
 /// 2. Prepend `remap_args` at index `0` (before user `--remap-path-prefix` flags).
 /// 3. Splice `extra_dep_args` before `--` (or at `0`).
-/// 4. When `force_darwin_packed_split_debuginfo` is true, strip any `split-debuginfo` codegen
-///    flags before `--` and insert `-C split-debuginfo=packed` immediately before `--` (or at end).
+/// 4. When `forced_split_debuginfo` is `Some(mode)`, strip any `split-debuginfo` codegen
+///    flags before `--` and insert `-C split-debuginfo=<mode>` immediately before `--` (or at end).
 pub(crate) fn finalize_remote_normalized_args(
     mut normalized_args: Vec<String>,
     input_rs_arg_idx: usize,
@@ -1458,7 +1458,7 @@ pub(crate) fn finalize_remote_normalized_args(
     ws_layout_rel: Option<&str>,
     remap_args: &[String],
     extra_dep_args: &[String],
-    force_darwin_packed_split_debuginfo: bool,
+    forced_split_debuginfo: Option<&'static str>,
 ) -> Vec<String> {
     normalized_args[input_rs_arg_idx] = match ws_layout_rel {
         Some("") => rel_rs_canonical.to_string(),
@@ -1475,8 +1475,8 @@ pub(crate) fn finalize_remote_normalized_args(
             .unwrap_or(0);
         normalized_args.splice(insert_at..insert_at, extra_dep_args.iter().cloned());
     }
-    if force_darwin_packed_split_debuginfo {
-        ensure_darwin_packed_split_debuginfo(&mut normalized_args);
+    if let Some(mode) = forced_split_debuginfo {
+        ensure_split_debuginfo_mode(&mut normalized_args, mode);
     }
     normalized_args
 }
@@ -1505,7 +1505,7 @@ pub(crate) struct DirectManifestEnvCtx<'a> {
     pub(crate) input_rs_is_relative: bool,
     pub(crate) is_workspace_crate: bool,
     pub(crate) has_user_src_remap: bool,
-    pub(crate) force_darwin_packed_split_debuginfo: bool,
+    pub(crate) forced_split_debuginfo: Option<&'static str>,
     pub(crate) clippy_env_options: Option<ClippyEnvOptions<'a>>,
 }
 
@@ -1571,7 +1571,7 @@ fn apply_direct_layout_and_env(
         ws_rel.as_deref(),
         &remap_args,
         manifest_env_ctx.extra_dep_args,
-        manifest_env_ctx.force_darwin_packed_split_debuginfo,
+        manifest_env_ctx.forced_split_debuginfo,
     );
     mapping.canonical_manifest_dir = canon_mdir;
     mapping.canonical_ws_root = ws_rel.map(|_| lexical_normalize(cwd));

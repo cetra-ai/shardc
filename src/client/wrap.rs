@@ -86,7 +86,8 @@ use crate::client::remote_exec::{
 use crate::client::remote_link::{
     DaemonSysrootRequest, SysrootManifestDigests, build_extra_dep_args,
     build_proactive_external_lib_requests, collect_crates_io_hints, collect_mapping_dep_dirs,
-    compute_needs_external_sysroot, has_non_portable_local_so_dep, is_remote_link_target_eligible,
+    compute_needs_external_sysroot, forced_remote_split_debuginfo_mode,
+    has_non_portable_local_so_dep, is_remote_link_target_eligible,
     is_split_debuginfo_remote_supported, prepare_daemon_remote_link_sysroot,
     resolve_transitive_deps, rewrite_direct_extern_args, should_allow_cgu_sharding,
     should_prefer_remote_queue, should_set_no_cache_for_remote_link,
@@ -1635,6 +1636,7 @@ async fn run_wrap_traced(
         classified.split_debuginfo.as_deref(),
         &target_triple,
         classified.is_metadata_only,
+        true,
     ) {
         tracing::debug!(
             split_debuginfo = ?classified.split_debuginfo,
@@ -2372,9 +2374,13 @@ async fn run_wrap_traced(
             && (!crate::worker::toolchain::is_darwin_target(&target_triple)
                 || !classified.debuginfo_enabled)))
         && should_allow_cgu_sharding(config.client.cgu_sharding, classified.is_metadata_only);
-    let force_darwin_packed_split_debuginfo = is_remote_link
-        && crate::worker::toolchain::is_darwin_target(&target_triple)
-        && classified.debuginfo_enabled;
+    let forced_split_debuginfo = forced_remote_split_debuginfo_mode(
+        classified.split_debuginfo.as_deref(),
+        &target_triple,
+        classified.is_metadata_only,
+        is_remote_link,
+        classified.debuginfo_enabled,
+    );
 
     let rustup_toolchain_hint = client_env
         .get("RUSTUP_TOOLCHAIN")
@@ -2590,7 +2596,7 @@ async fn run_wrap_traced(
                 ws_rel.as_deref(),
                 &remap_args,
                 &extra_dep_args,
-                force_darwin_packed_split_debuginfo,
+                forced_split_debuginfo,
             );
 
             let mut req = ExecuteRequest {
@@ -3285,7 +3291,7 @@ async fn run_wrap_traced(
                                 None,
                                 &remap_args,
                                 &extra_dep_args,
-                                force_darwin_packed_split_debuginfo,
+                                forced_split_debuginfo,
                             );
                             mapping.canonical_manifest_dir = None;
                             mapping.canonical_ws_root = None;
@@ -3363,7 +3369,7 @@ async fn run_wrap_traced(
                                 ws_rel.as_deref(),
                                 &remap_args,
                                 &extra_dep_args,
-                                force_darwin_packed_split_debuginfo,
+                                forced_split_debuginfo,
                             );
                             continue 'reactive;
                         }
@@ -3441,7 +3447,7 @@ async fn run_wrap_traced(
                                 None,
                                 &remap_args,
                                 &extra_dep_args,
-                                force_darwin_packed_split_debuginfo,
+                                forced_split_debuginfo,
                             );
                             mapping.canonical_manifest_dir = None;
                             mapping.canonical_ws_root = None;
@@ -3728,7 +3734,7 @@ async fn run_wrap_traced(
         None,
         &initial_direct_remap_args,
         &extra_dep_args,
-        force_darwin_packed_split_debuginfo,
+        forced_split_debuginfo,
     );
 
     let req = ExecuteRequest {
@@ -3804,7 +3810,7 @@ async fn run_wrap_traced(
         input_rs_is_relative: classified.input_rs_is_relative,
         is_workspace_crate,
         has_user_src_remap: classified.has_user_src_remap,
-        force_darwin_packed_split_debuginfo,
+        forced_split_debuginfo,
         clippy_env_options,
     };
 
@@ -6773,6 +6779,7 @@ async fn try_client_assembler_sharding(
         local_link.remote_shard.split_debuginfo.as_deref(),
         &target_triple,
         false,
+        false,
     ) {
         tracing::debug!(
             split_debuginfo = ?local_link.remote_shard.split_debuginfo,
@@ -9394,45 +9401,123 @@ mod tests {
     fn wrap_split_debuginfo_policy_and_dylib_json_recording_and_status_cross_targets() {
         use crate::proto::{ToolchainInfo, WorkerSummary};
 
-        // 1. is_split_debuginfo_remote_supported policy
-        for target in ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"] {
-            assert!(is_split_debuginfo_remote_supported(None, target, false));
-            assert!(is_split_debuginfo_remote_supported(Some("off"), target, false));
-            assert!(is_split_debuginfo_remote_supported(None, target, true));
-            assert!(is_split_debuginfo_remote_supported(Some("off"), target, true));
-            assert!(!is_split_debuginfo_remote_supported(Some("bogus"), target, true));
-            assert!(!is_split_debuginfo_remote_supported(Some("bogus"), target, false));
-        }
-        assert!(is_split_debuginfo_remote_supported(
-            Some("unpacked"),
+        // 1. is_split_debuginfo_remote_supported policy matrix across
+        //    {None, "off", "unpacked", "packed", "bogus"} × {linux, darwin, windows} × {meta, compiled} × {allow_linux_normalize: true/false}.
+        for target in [
+            "x86_64-unknown-linux-gnu",
             "aarch64-apple-darwin",
-            false
-        ));
-        assert!(is_split_debuginfo_remote_supported(
-            Some("packed"),
-            "x86_64-apple-darwin",
-            false
-        ));
-        assert!(is_split_debuginfo_remote_supported(
-            Some("unpacked"),
-            "x86_64-unknown-linux-gnu",
-            true
-        ));
-        assert!(is_split_debuginfo_remote_supported(
-            Some("packed"),
-            "x86_64-unknown-linux-gnu",
-            true
-        ));
-        assert!(!is_split_debuginfo_remote_supported(
-            Some("unpacked"),
-            "x86_64-unknown-linux-gnu",
-            false
-        ));
-        assert!(!is_split_debuginfo_remote_supported(
-            Some("packed"),
-            "x86_64-unknown-linux-gnu",
-            false
-        ));
+            "x86_64-pc-windows-msvc",
+        ] {
+            for is_meta in [false, true] {
+                for allow_linux_norm in [false, true] {
+                    assert!(is_split_debuginfo_remote_supported(
+                        None,
+                        target,
+                        is_meta,
+                        allow_linux_norm
+                    ));
+                    assert!(is_split_debuginfo_remote_supported(
+                        Some("off"),
+                        target,
+                        is_meta,
+                        allow_linux_norm
+                    ));
+                    assert!(!is_split_debuginfo_remote_supported(
+                        Some("bogus"),
+                        target,
+                        is_meta,
+                        allow_linux_norm
+                    ));
+                    for mode in ["unpacked", "packed"] {
+                        let expected = is_meta
+                            || target.contains("-apple-")
+                            || (allow_linux_norm && target.contains("linux"));
+                        assert_eq!(
+                            is_split_debuginfo_remote_supported(
+                                Some(mode),
+                                target,
+                                is_meta,
+                                allow_linux_norm
+                            ),
+                            expected,
+                            "mode={mode} target={target} is_meta={is_meta} allow_linux_norm={allow_linux_norm}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 1b. forced_remote_split_debuginfo_mode policy
+        assert_eq!(
+            forced_remote_split_debuginfo_mode(
+                Some("unpacked"),
+                "x86_64-unknown-linux-gnu",
+                false,
+                false,
+                true,
+            ),
+            Some("off")
+        );
+        assert_eq!(
+            forced_remote_split_debuginfo_mode(
+                Some("packed"),
+                "x86_64-unknown-linux-gnu",
+                false,
+                true,
+                true,
+            ),
+            Some("off")
+        );
+        assert_eq!(
+            forced_remote_split_debuginfo_mode(
+                Some("off"),
+                "x86_64-unknown-linux-gnu",
+                false,
+                true,
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            forced_remote_split_debuginfo_mode(
+                None,
+                "x86_64-unknown-linux-gnu",
+                false,
+                true,
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            forced_remote_split_debuginfo_mode(
+                Some("unpacked"),
+                "x86_64-unknown-linux-gnu",
+                true,
+                false,
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            forced_remote_split_debuginfo_mode(
+                Some("unpacked"),
+                "aarch64-apple-darwin",
+                false,
+                true,
+                true,
+            ),
+            Some("packed")
+        );
+        assert_eq!(
+            forced_remote_split_debuginfo_mode(
+                Some("unpacked"),
+                "aarch64-apple-darwin",
+                false,
+                true,
+                false,
+            ),
+            None
+        );
 
         // 2. maybe_record_local_json_artifact records .dylib with empty edges [] for proc-macro crates
         let tmp = TempDir::new().unwrap();
@@ -13369,7 +13454,7 @@ mod tests {
             None,
             &legacy_remap,
             &extra,
-            false,
+            None,
         );
         assert_eq!(
             with_remap_and_dd,
@@ -13413,7 +13498,7 @@ mod tests {
             Some("testing"),
             &ws_remap,
             &extra,
-            false,
+            None,
         );
         assert_eq!(
             ws_member_args,
@@ -13451,7 +13536,7 @@ mod tests {
             Some(""),
             &ws_remap,
             &[],
-            false,
+            None,
         );
         assert_eq!(ws_root_args.last().unwrap(), "src/lib.rs");
 
@@ -13480,7 +13565,7 @@ mod tests {
             None,
             &reg_remap,
             &[],
-            false,
+            None,
         );
 
         for (final_args, mdir) in [
@@ -14359,7 +14444,7 @@ mod tests {
             None,
             &remap,
             &extra,
-            true,
+            Some("packed"),
         );
         assert_eq!(
             rewritten,
@@ -14392,7 +14477,7 @@ mod tests {
             Some(""),
             &[],
             &[],
-            true,
+            Some("packed"),
         );
         assert_eq!(
             no_dashdash,
@@ -14402,6 +14487,43 @@ mod tests {
                 "src/main.rs",
                 "-C",
                 "split-debuginfo=packed",
+            ]
+        );
+
+        // Linux forced split-debuginfo=off strips all variants before "--" and leaves anything after "--".
+        let linux_off = finalize_remote_normalized_args(
+            vec![
+                "--crate-name".to_string(),
+                "my_bin".to_string(),
+                "-C".to_string(),
+                "split-debuginfo=unpacked".to_string(),
+                "--codegen=split_debuginfo=packed".to_string(),
+                "-Csplit-debuginfo=unpacked".to_string(),
+                "--".to_string(),
+                "src/main.rs".to_string(),
+                "-Csplit-debuginfo=unpacked".to_string(),
+            ],
+            7,
+            "src/main.rs",
+            None,
+            &remap,
+            &extra,
+            Some("off"),
+        );
+        assert_eq!(
+            linux_off,
+            vec![
+                "--remap-path-prefix",
+                "/__shardc__/src=.",
+                "--crate-name",
+                "my_bin",
+                "-L",
+                "dependency=/__shardc__/deps/0",
+                "-C",
+                "split-debuginfo=off",
+                "--",
+                "/__shardc__/src/src/main.rs",
+                "-Csplit-debuginfo=unpacked",
             ]
         );
     }

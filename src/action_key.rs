@@ -1234,7 +1234,7 @@ pub fn analyze_bitcode_sharding(req: &ExecuteRequest) -> BitcodeShardingAnalysis
                 && args_enable_debuginfo(&req.normalized_args)
                 && split_debuginfo.as_deref() != Some("off"))
     } else {
-        split_debuginfo.as_deref() != Some("unpacked")
+        !matches!(split_debuginfo.as_deref(), Some("unpacked" | "packed"))
     };
 
     let (Ok(target_cpu), Ok(reloc_model), Ok(code_model)) = (target_cpu, reloc_model, code_model)
@@ -2981,6 +2981,39 @@ mod tests {
         let mut darwin_x86 = rlib_req.clone();
         darwin_x86.target_triple = "x86_64-apple-darwin".to_string();
         assert!(!analyze_bitcode_sharding(&darwin_x86).eligible);
+    }
+
+    #[test]
+    fn analyze_bitcode_sharding_linux_accepts_off_and_rejects_unpacked_or_packed() {
+        let mut base = sample_request();
+        base.allow_cgu_sharding = true;
+        base.target_triple = "x86_64-unknown-linux-gnu".to_string();
+        base.link_mode = crate::proto::LinkMode::ClientVirtualSysroot as i32;
+        base.normalized_args = vec![
+            "--crate-type".to_string(),
+            "bin".to_string(),
+            "-O".to_string(),
+            "-C".to_string(),
+            "debuginfo=2".to_string(),
+            "/__shardc__/src/main.rs".to_string(),
+        ];
+
+        let mut linux_off = base.clone();
+        linux_off
+            .normalized_args
+            .extend(["-C".to_string(), "split-debuginfo=off".to_string()]);
+        assert!(analyze_bitcode_sharding(&linux_off).eligible);
+
+        for mode in ["unpacked", "packed"] {
+            let mut rejected = base.clone();
+            rejected
+                .normalized_args
+                .extend(["-C".to_string(), format!("split-debuginfo={mode}")]);
+            assert!(
+                !analyze_bitcode_sharding(&rejected).eligible,
+                "expected Linux split-debuginfo={mode} to be rejected by analyze_bitcode_sharding"
+            );
+        }
     }
 
     #[test]
