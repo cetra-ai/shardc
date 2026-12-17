@@ -2246,7 +2246,7 @@ pub fn classify_driver_args_for_host(
         && !proc_macro_disqualified
         && !linker_plugin_lto
         && !rpath_enabled
-        && !prefer_dynamic_enabled;
+        && !(prefer_dynamic_enabled && remote_link_kind != RemoteLinkKind::ProcMacro);
     let (in_target_verbatim_static_files, has_external_static_lib) = if remote_link_eligible {
         partition_static_libs_in_native_dirs(&remote_link_static_libs, &native_search_dirs)
     } else {
@@ -6114,6 +6114,26 @@ mod tests {
         match classify_rustc_args(&pd_lib_off, cwd, Some(cwd), None, None, &[]) {
             Classification::RemoteEligible(_) => {}
             other => panic!("expected RemoteEligible for lib prefer-dynamic last-wins no, got {other:?}"),
+        }
+
+        // Cargo always passes `-C prefer-dynamic` on `--crate-type proc-macro`; keep ProcMacro RemoteLinkable.
+        let pd_proc_macro = s(&[
+            "--crate-name",
+            "my_macros",
+            "--crate-type",
+            "proc-macro",
+            "--emit=dep-info,link",
+            "-C",
+            "prefer-dynamic",
+            "--extern",
+            "proc_macro",
+            "src/lib.rs",
+        ]);
+        match classify_rustc_args(&pd_proc_macro, cwd, Some(cwd), None, None, &[]) {
+            Classification::RemoteLinkable { remote, .. } => {
+                assert_eq!(remote.remote_link_kind, RemoteLinkKind::ProcMacro);
+            }
+            other => panic!("expected RemoteLinkable for proc-macro with -C prefer-dynamic, got {other:?}"),
         }
     }
 }
