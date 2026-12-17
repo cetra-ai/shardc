@@ -8,11 +8,10 @@
 [![Platforms](https://img.shields.io/badge/Platforms-Linux_%26_macOS_Silicon-27272a?style=flat-square&labelColor=18181b)](#start-in-60-seconds)
 [![License](https://img.shields.io/badge/License-FSL--1.1--ALv2-27272a?style=flat-square&labelColor=18181b)](LICENSE.md)
 
-[**Start 7-Day Free Cloud Trial**](https://shardc.dev/#pricing) &nbsp;·&nbsp;
-[**Benchmarks**](#real-world-benchmarks-484-cores-verified-0-hit-cold) &nbsp;·&nbsp;
-[**GitHub Actions (3 lines)**](#github-actions-ci-3-lines) &nbsp;·&nbsp;
+[**7-Day Free Trial**](https://shardc.dev/#pricing) &nbsp;·&nbsp;
+[**Benchmarks**](#real-world-benchmarks) &nbsp;·&nbsp;
+[**GitHub Actions**](#github-actions-ci-3-lines) &nbsp;·&nbsp;
 [**Pricing**](#pricing) &nbsp;·&nbsp;
-[**AI Agents (MCP)**](#ai-coding-agents-mcp-server--skill) &nbsp;·&nbsp;
 [**Self-Host ($0)**](#self-host-on-your-own-servers-0-forever)
 
 <br />
@@ -24,7 +23,7 @@ Burst up to **512 cloud CPUs** with intra-crate LLVM CGU sharding, remote linkin
 
 ---
 
-## Real-World Benchmarks (484 Cores, Verified 0-Hit Cold)
+## Real-World Benchmarks
 
 <p align="center">
   <a href="https://shardc.dev/#pricing">
@@ -32,22 +31,28 @@ Burst up to **512 cloud CPUs** with intra-crate LLVM CGU sharding, remote linkin
   </a>
 </p>
 
-Measured from an `ovh-us` client (`4c / 8t` local) against `shardc` on 484 cores. Every cold run is verified via trace assertions to have **0 remote cache hits**:
+`ovh-us` client (4c / 8t local) vs. `shardc` on 484 cores. Every cold run is verified via trace assertions to have **0 remote cache hits**:
 
-| Project & command | 4c CI (stock) | 8t Local (stock) | `shardc` Cold (0 hits, 484c) | `shardc` Warm (`rm -rf target`) | Local `./target` (Stock → `shardc`) |
+| Project | 4c CI | 8t Local | `shardc` Cold (0 hits) | `shardc` Warm (`rm -rf`) | Local `./target` |
 |---|---:|---:|---:|---:|---:|
-| `typst` (`--profile dev-fast --bin typst`) | `7m 10s` | `5m 41s` | **`1m 50s`** (**3.9x** vs 4c / **3.1x** vs 8t) | **`12.0s`** (**36x**) | `8.0 GB` → **`1.1 GB`** *(763 MB bin)* |
-| `datafusion` (`--profile release-nonlto --bin datafusion-cli`) | `9m 50s` | `7m 38s` | **`3m 16s`** (**3.0x** vs 4c / **2.3x** vs 8t) | **`15.6s*`** (**38x**) | `2.1 GB` → **`636 MB`** *(267 MB bin)* |
-| `rust-analyzer` (`--release --bin rust-analyzer`) | `3m 12s` | `2m 29s` | **`1m 37s`** (**2.0x** vs 4c / **1.5x** vs 8t) | **`4.2s`** (**46x**, beats local `kache` `6.5s`) | `734 MB` → **`102 MB`** *(74 MB bin)* |
-| `oxc` (`--bin oxlint`, dev + `cdylib` remote link) | `1m 25s` | `1m 21s` | **`50.6s`** (**1.7x** vs 4c / **1.6x** vs 8t) | **`4.9s`** (**17x**) | `2.4 GB` → **`277 MB`** (**-88%**) |
+| **typst**<br><sub>`dev-fast`</sub> | 7m&nbsp;10s | 5m&nbsp;41s | **1m&nbsp;50s** *(3.9x)* | **12.0s** *(36x)* | 8.0&nbsp;GB → **1.1&nbsp;GB** |
+| **datafusion**<br><sub>`release-nonlto`</sub> | 9m&nbsp;50s | 7m&nbsp;38s | **3m&nbsp;16s** *(3.0x)* | **15.6s\*** *(38x)* | 2.1&nbsp;GB → **636&nbsp;MB** |
+| **rust-analyzer**<br><sub>`--release`</sub> | 3m&nbsp;12s | 2m&nbsp;29s | **1m&nbsp;37s** *(2.0x)* | **4.2s** *(46x, beats `kache` 6.5s)* | 734&nbsp;MB → **102&nbsp;MB** |
+| **oxc (oxlint)**<br><sub>`dev + cdylib`</sub> | 1m&nbsp;25s | 1m&nbsp;21s | **50.6s** *(1.7x)* | **4.9s** *(17x)* | 2.4&nbsp;GB → **277&nbsp;MB** *(-88%)* |
 
-<sub>*`datafusion` warm: `15.6s` with `SOURCE_DATE_EPOCH=0` (deterministic `libmimalloc-sys`); `38.5s` without.</sub>
+<sub>Speedups shown vs. 4c CI. *`datafusion` warm: 15.6s with `SOURCE_DATE_EPOCH=0` (deterministic `libmimalloc-sys`); 38.5s without.</sub>
 
-**Highlights from the 484c 0-hit traces:**
-- **`typst` (`1m 50s`):** `129` CGU-sharded crates; `typst_library` compiled in **`33.0s`**; final `763 MB` binary linked remotely and downloaded in **`2.3s`**.
-- **`datafusion` (`3m 16s`):** `103` CGU-sharded crates; saves **`6m 34s`** vs 4c CI on a 100% cold build; `267 MB` binary downloaded in **`0.71s`**.
-- **`rust-analyzer` (`1m 37s`):** `44` CGU-sharded crates; `hir_ty` finished in **`18.0s`**, `rust_analyzer` in **`13.5s`**.
-- **`oxc` (`50.6s`):** Linux `cdylib` remote linking compiled and remotely linked `oxlint`'s `131 MB` `cdylib,lib` in **`4.7s`**.
+<details>
+<summary><strong>Trace highlights &amp; exact commands (484c, 0-hit verified)</strong></summary>
+
+<br />
+
+- **`typst`** (`--profile dev-fast --bin typst`): 129 CGU-sharded crates; `typst_library` compiled in **33.0s**; final 763 MB binary linked remotely and downloaded in **2.3s** (3.1x vs 8t local).
+- **`datafusion`** (`--profile release-nonlto --bin datafusion-cli`): 103 CGU-sharded crates; saves **6m 34s** vs 4c CI on a 100% cold build; 267 MB binary downloaded in **0.71s** (2.3x vs 8t local).
+- **`rust-analyzer`** (`--release --bin rust-analyzer`): 44 CGU-sharded crates; `hir_ty` finished in **18.0s**, `rust_analyzer` in **13.5s**; 74 MB final binary (1.5x vs 8t local).
+- **`oxc`** (`--bin oxlint`, dev): Linux `cdylib` remote linking compiled and remotely linked `oxlint`'s 131 MB `cdylib,lib` in **4.7s** (1.6x vs 8t local).
+
+</details>
 
 ---
 
