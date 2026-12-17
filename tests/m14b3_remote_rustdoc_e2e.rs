@@ -942,6 +942,7 @@ pub fn exact_filter_target() {}
         .env("DOCTEST_STATE_FILE", &state_file)
         .env("NO_RUN_SENTINEL", &no_run_sentinel)
         .env("DOC_COMPILE_TAG", "v1")
+        .env("SHARDC_CLIENT_LOCAL_AC_ENABLED", "0")
         .output()
         .await
         .unwrap();

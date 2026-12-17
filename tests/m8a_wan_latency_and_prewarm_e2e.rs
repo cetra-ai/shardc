@@ -860,6 +860,9 @@ impl ExecutionService for ProxyExecutionService {
         &self,
         request: Request<shardc::proto::VerifyAndPinOutputsRequest>,
     ) -> Result<Response<shardc::proto::VerifyAndPinOutputsResponse>, Status> {
+        if self.reject_prepare_action_unimplemented {
+            return Err(Status::unimplemented("legacy coordinator"));
+        }
         self.client()
             .verify_and_pin_outputs(request.into_inner())
             .await

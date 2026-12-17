@@ -1378,6 +1378,7 @@ pub fn compute() -> i32 {
 
         let clippy_out = env
             .shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "clippy"])
+            .env("SHARDC_CLIENT_LOCAL_AC_ENABLED", "0")
             .output()
             .await
             .unwrap();

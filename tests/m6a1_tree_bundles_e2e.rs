@@ -929,6 +929,7 @@ pub fn summary() -> String {
 
     let out2 = env
         .shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--release"])
+        .env("SHARDC_CLIENT_LOCAL_AC_ENABLED", "0")
         .output()
         .await
         .unwrap();

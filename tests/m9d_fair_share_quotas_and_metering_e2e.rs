@@ -1862,7 +1862,8 @@ async fn m9d_e2e_usage_service_cli_persistence_and_admin_prometheus_metrics() {
     warm_cmd
         .env("CARGO_TARGET_DIR", &warm_target)
         .env("SHARDC_TRACE_FILE", &warm_trace)
-        .env("SHARDC_CLIENT_CACHE_C_COMPILES", "0");
+        .env("SHARDC_CLIENT_CACHE_C_COMPILES", "0")
+        .env("SHARDC_CLIENT_LOCAL_AC_ENABLED", "0");
     let warm_out = warm_cmd.output().await.unwrap();
     assert_output_ok(&warm_out, "m9d warm cargo build");
     let warm_recs = parse_trace_jsonl(&warm_trace);

@@ -1628,6 +1628,7 @@ async fn e2e_m5a2_cargo_nightly_release_workspace_sharded_build_and_crate_times(
         .env("SHARDC_COORDINATOR", &coord.coord_url)
         .env("SHARDC_HEDGE_DELAY_MS", "500")
         .env("SHARDC_COLOCATED_WORKER", "0")
+        .env("SHARDC_CLIENT_LOCAL_AC_ENABLED", "0")
         .output()
         .await
         .unwrap();

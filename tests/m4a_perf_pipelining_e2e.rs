@@ -1201,6 +1201,7 @@ async fn e2e_m4a_cargo_multi_layer_workspace_pipelined_build() {
         .shardc_command(ws.path(), &["cargo", "build", "--release"])
         .env("SHARDC_COORDINATOR", &coord.coord_url)
         .env("SHARDC_COLOCATED_WORKER", "1")
+        .env("SHARDC_CLIENT_LOCAL_AC_ENABLED", "0")
         .output()
         .await
         .unwrap();

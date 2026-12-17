@@ -406,6 +406,7 @@ impl CountingGrpcProxy {
         let exec_svc = ExecutionServiceServer::new(ProxyExecutionService {
             upstream: upstream_channel,
             execute_delay_ms: Arc::clone(&execute_delay_ms),
+            legacy_unimplemented_leases: Arc::clone(&legacy_unimplemented_leases),
             recorded_executes: Arc::clone(&recorded_executes),
             lib_above_arrived_tx,
         })
@@ -644,6 +645,7 @@ impl CasService for ProxyCasService {
 struct ProxyExecutionService {
     upstream: Channel,
     execute_delay_ms: Arc<AtomicU64>,
+    legacy_unimplemented_leases: Arc<AtomicBool>,
     recorded_executes: Arc<Mutex<Vec<RecordedExecuteRpc>>>,
     lib_above_arrived_tx: watch::Sender<usize>,
 }
@@ -683,6 +685,9 @@ impl ExecutionService for ProxyExecutionService {
         &self,
         request: Request<shardc::proto::VerifyAndPinOutputsRequest>,
     ) -> Result<Response<shardc::proto::VerifyAndPinOutputsResponse>, Status> {
+        if self.legacy_unimplemented_leases.load(Ordering::Relaxed) {
+            return Err(Status::unimplemented("legacy coordinator"));
+        }
         self.client()
             .verify_and_pin_outputs(request.into_inner())
             .await

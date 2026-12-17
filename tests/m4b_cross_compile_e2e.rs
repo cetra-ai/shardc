@@ -645,6 +645,7 @@ async fn e2e_cross_compile_cargo_darwin_dev_unpacked_and_release_with_cache() {
         .env("SHARDC_COORDINATOR", &coord.coord_url)
         .env("SHARDC_COLOCATED_WORKER", "1")
         .env("SHARDC_HEDGE_DELAY_MS", "0")
+        .env("SHARDC_CLIENT_LOCAL_AC_ENABLED", "0")
         .output()
         .await
         .unwrap();

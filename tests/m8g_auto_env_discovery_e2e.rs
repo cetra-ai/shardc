@@ -1247,6 +1247,7 @@ fn main() {
     let mut cmd2 = env2.shardc_command(ws.path(), &["--config", cfg_arg, "--thin-target", "cargo", "build"]);
     cmd2.env("CARGO_TARGET_DIR", &target2)
         .env("SHARDC_TRACE_FILE", &trace2)
+        .env("SHARDC_CLIENT_LOCAL_AC_ENABLED", "0")
         .env("M8G_DYN_FIRST", "dyn1")
         .env("M8G_DYN_SECOND", "dyn2");
     let out2 = cmd2.output().await.unwrap();

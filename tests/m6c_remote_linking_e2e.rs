@@ -1611,6 +1611,7 @@ mod tests {
             ws.path(),
             &["--config", cfg_arg, "cargo", "check", "--release", "-p", "app_bin"],
         )
+        .env("SHARDC_CLIENT_LOCAL_AC_ENABLED", "0")
         .output()
         .await
         .unwrap();
