@@ -46,6 +46,7 @@ pub struct BwrapMountSpec<'a> {
     /// for `--chdir`.
     pub canonical_ws_rel_dir: Option<&'a str>,
     pub cpu_slots: u32,
+    pub min_memory_bytes: u64,
     pub cgroup_cpu: &'a CgroupCpuController,
     pub seccomp_mode: crate::worker::seccomp::SeccompMode,
 }
@@ -1421,7 +1422,12 @@ mod imp {
 
         let (mut cmd, cg_guard) = spec
             .cgroup_cpu
-            .wrap_bwrap_command(spec.cpu_slots, spec.bwrap_bin, &args)?;
+            .wrap_bwrap_command_with_memory_floor(
+                spec.cpu_slots,
+                spec.min_memory_bytes,
+                spec.bwrap_bin,
+                &args,
+            )?;
         apply_rlimit_fsize(&mut cmd, spec.max_job_fsize_bytes);
         attach_seccomp_pre_exec(&mut cmd, seccomp_guard.as_ref());
 
@@ -1722,6 +1728,7 @@ mod tests {
                     cpu_slots: 1,
                     slot_control_tx: None,
                     rustdoc_test: None,
+                    min_memory_bytes: 0,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -1812,6 +1819,7 @@ mod tests {
                     cpu_slots: 1,
                     slot_control_tx: None,
                     rustdoc_test: None,
+                    min_memory_bytes: 0,
                 },
                 cancel_rx,
                 Arc::new(MockUploader::default()),
@@ -1924,6 +1932,7 @@ exit 0
                     cpu_slots: 1,
                     slot_control_tx: None,
                     rustdoc_test: None,
+                    min_memory_bytes: 0,
                 },
                 cancel_rx,
                 Arc::new(MockUploader::default()),
@@ -2273,6 +2282,7 @@ pub const DATA: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/data.t
                         cpu_slots: 1,
                         slot_control_tx: None,
                         rustdoc_test: None,
+                        min_memory_bytes: 0,
                     },
                     cancel_rx,
                     uploader.clone(),
@@ -2383,6 +2393,7 @@ exit 0
                         cpu_slots: 1,
                         slot_control_tx: None,
                         rustdoc_test: None,
+                        min_memory_bytes: 0,
                     },
                     cancel_ro_rx,
                     Arc::new(MockUploader::default()),
@@ -2445,6 +2456,7 @@ exit 0
                 real_out_dir_mount: None,
                 canonical_ws_rel_dir: None,
                 cpu_slots: 1,
+                min_memory_bytes: 0,
                 cgroup_cpu: &CgroupCpuController::Disabled,
                 seccomp_mode: crate::worker::seccomp::SeccompMode::Enforce,
             };
@@ -2609,6 +2621,7 @@ fn main() {
                     cpu_slots: 3,
                     slot_control_tx: None,
                     rustdoc_test: None,
+                    min_memory_bytes: 0,
                 },
                 cancel_rx,
                 Arc::new(MockUploader::default()),
@@ -2727,6 +2740,7 @@ fn main() {
                 real_out_dir_mount: None,
                 canonical_ws_rel_dir: ws_rel,
                 cpu_slots: 1,
+                min_memory_bytes: 0,
                 cgroup_cpu: &CgroupCpuController::Disabled,
                 seccomp_mode: crate::worker::seccomp::SeccompMode::Enforce,
             };
@@ -3052,6 +3066,7 @@ fn main() {{
                 real_out_dir_mount: None,
                 canonical_ws_rel_dir: None,
                 cpu_slots: 1,
+                min_memory_bytes: 0,
                 cgroup_cpu,
                 seccomp_mode: crate::worker::seccomp::SeccompMode::Enforce,
             };
@@ -3110,6 +3125,7 @@ fn main() {{
             real_out_dir_mount: None,
             canonical_ws_rel_dir: None,
             cpu_slots: 1,
+            min_memory_bytes: 0,
             cgroup_cpu: &CgroupCpuController::Disabled,
             seccomp_mode: crate::worker::seccomp::SeccompMode::Off,
         };
@@ -3201,6 +3217,7 @@ fn main() {{
             real_out_dir_mount: None,
             canonical_ws_rel_dir: None,
             cpu_slots: 1,
+            min_memory_bytes: 0,
             cgroup_cpu: &CgroupCpuController::Disabled,
             seccomp_mode: crate::worker::seccomp::SeccompMode::Enforce,
         };
@@ -3291,6 +3308,7 @@ fn main() {{
             real_out_dir_mount: None,
             canonical_ws_rel_dir: None,
             cpu_slots: 1,
+            min_memory_bytes: 0,
             cgroup_cpu: &CgroupCpuController::Disabled,
             seccomp_mode: crate::worker::seccomp::SeccompMode::Enforce,
         };
@@ -3360,6 +3378,7 @@ fn main() {{
             real_out_dir_mount: None,
             canonical_ws_rel_dir: None,
             cpu_slots: 1,
+            min_memory_bytes: 0,
             cgroup_cpu: &CgroupCpuController::Disabled,
             seccomp_mode: crate::worker::seccomp::SeccompMode::Enforce,
         };
@@ -3491,6 +3510,7 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
                     cpu_slots: 1,
                     slot_control_tx: None,
                     rustdoc_test: None,
+                    min_memory_bytes: 0,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -3578,6 +3598,7 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
                 real_out_dir_mount: out,
                 canonical_ws_rel_dir: None,
                 cpu_slots: 1,
+                min_memory_bytes: 0,
                 cgroup_cpu: &CgroupCpuController::Disabled,
                 seccomp_mode: crate::worker::seccomp::SeccompMode::Enforce,
             };
@@ -3658,6 +3679,7 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
                 real_out_dir_mount: None,
                 canonical_ws_rel_dir: ws_rel,
                 cpu_slots: 1,
+                min_memory_bytes: 0,
                 cgroup_cpu: &CgroupCpuController::Disabled,
                 seccomp_mode: crate::worker::seccomp::SeccompMode::Enforce,
             };

@@ -10394,6 +10394,7 @@ mod tests {
                 supports_darwin_llvm_ar: false,
                 supports_out_dir_mount: false,
                 supports_ws_manifest: false,
+                max_job_memory_bytes: 0,
             }
         };
 
@@ -12128,6 +12129,7 @@ mod tests {
                 supports_darwin_llvm_ar: false,
                 supports_out_dir_mount: false,
                 supports_ws_manifest: false,
+                max_job_memory_bytes: 0,
             }
         };
 
@@ -13439,6 +13441,7 @@ mod tests {
                         supports_darwin_llvm_ar: false,
                         supports_out_dir_mount: false,
                         supports_ws_manifest: false,
+                        max_job_memory_bytes: 0,
                     },
                     tx,
                     sd_tx,
@@ -13671,6 +13674,7 @@ mod tests {
                         supports_darwin_llvm_ar: llvm_ar,
                         supports_out_dir_mount: false,
                         supports_ws_manifest: false,
+                        max_job_memory_bytes: 0,
                     },
                     tx,
                     sd_tx,

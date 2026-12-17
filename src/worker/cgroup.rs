@@ -101,6 +101,15 @@ impl CgroupResourcePolicy {
         cpu_slots: u32,
         jobs_memory_max_bytes: Option<u64>,
     ) -> CgroupJobLimits {
+        self.compute_rustc_limits_with_floor(cpu_slots, jobs_memory_max_bytes, 0)
+    }
+
+    pub fn compute_rustc_limits_with_floor(
+        &self,
+        cpu_slots: u32,
+        jobs_memory_max_bytes: Option<u64>,
+        min_memory_bytes: u64,
+    ) -> CgroupJobLimits {
         let slots = cpu_slots.max(1);
         let memory_max_bytes = if self.max_job_memory_bytes == 0 {
             0
@@ -108,16 +117,16 @@ impl CgroupResourcePolicy {
             let raw = self
                 .job_memory_base_bytes
                 .saturating_add(u64::from(slots).saturating_mul(self.job_memory_per_slot_bytes));
-            let base_limit = if raw == 0 {
+            let requested = if raw == 0 {
                 self.max_job_memory_bytes
             } else {
-                raw.min(self.max_job_memory_bytes)
+                raw.max(min_memory_bytes).min(self.max_job_memory_bytes)
             };
             let ceiling = match jobs_memory_max_bytes {
                 Some(p) if p > 0 => p,
                 _ => u64::MAX,
             };
-            align_memory_limit_down(base_limit, ceiling)
+            align_memory_limit_down(requested, ceiling)
         };
         let pids_max = if self.max_job_pids == 0 {
             0
@@ -136,6 +145,20 @@ impl CgroupResourcePolicy {
             memory_max_bytes,
             pids_max,
         }
+    }
+
+    /// Effective upper bound on a single Rust job's memory.max on this worker
+    /// given an optional parent `jobs/memory.max` cap. Returns `0` if
+    /// per-job memory limits are disabled (`max_job_memory_bytes == 0`).
+    pub fn effective_max_job_memory_bytes(&self, jobs_memory_max_bytes: Option<u64>) -> u64 {
+        if self.max_job_memory_bytes == 0 {
+            return 0;
+        }
+        let ceiling = match jobs_memory_max_bytes {
+            Some(p) if p > 0 => p,
+            _ => u64::MAX,
+        };
+        align_memory_limit_down(self.max_job_memory_bytes, ceiling)
     }
 
     pub fn compute_bitcode_limits(&self, jobs_memory_max_bytes: Option<u64>) -> CgroupJobLimits {
@@ -1312,6 +1335,20 @@ impl CgroupCpuController {
         }
     }
 
+    pub fn effective_max_job_memory_bytes(&self) -> u64 {
+        match self {
+            Self::Disabled => 0,
+            #[cfg(target_os = "linux")]
+            Self::Direct {
+                policy,
+                jobs_memory_max_bytes,
+                ..
+            } => policy.effective_max_job_memory_bytes(*jobs_memory_max_bytes),
+            #[cfg(target_os = "linux")]
+            Self::SystemdUserScope { policy, .. } => policy.effective_max_job_memory_bytes(None),
+        }
+    }
+
     /// Formats `cpu.max` with trailing newline:
     /// `format!("{} {}\n", u64::from(cpu_slots.max(1)) * CGROUP_CPU_PERIOD_USEC, CGROUP_CPU_PERIOD_USEC)`
     pub fn format_cpu_max(cpu_slots: u32) -> String {
@@ -1345,10 +1382,23 @@ impl CgroupCpuController {
         bwrap_bin: &Path,
         bwrap_args: &[std::ffi::OsString],
     ) -> anyhow::Result<(tokio::process::Command, Option<JobCgroupGuard>)> {
+        self.wrap_bwrap_command_with_memory_floor(cpu_slots, 0, bwrap_bin, bwrap_args)
+    }
+
+    /// Wraps `bwrap_bin` + `bwrap_args` with `.env_clear()` and CPU/memory/PIDs enforcement for
+    /// `cpu_slots`, raising the memory limit to at least `min_memory_bytes` (clamped by policy
+    /// `max_job_memory_bytes` and parent `jobs/memory.max`).
+    pub fn wrap_bwrap_command_with_memory_floor(
+        &self,
+        cpu_slots: u32,
+        min_memory_bytes: u64,
+        bwrap_bin: &Path,
+        bwrap_args: &[std::ffi::OsString],
+    ) -> anyhow::Result<(tokio::process::Command, Option<JobCgroupGuard>)> {
         match self {
             Self::Disabled => {
                 #[cfg(not(target_os = "linux"))]
-                let _ = cpu_slots;
+                let _ = (cpu_slots, min_memory_bytes);
                 let mut cmd = tokio::process::Command::new(bwrap_bin);
                 cmd.args(bwrap_args).env_clear();
                 Ok((cmd, None))
@@ -1359,7 +1409,11 @@ impl CgroupCpuController {
                 policy,
                 jobs_memory_max_bytes,
             } => {
-                let limits = policy.compute_rustc_limits(cpu_slots, *jobs_memory_max_bytes);
+                let limits = policy.compute_rustc_limits_with_floor(
+                    cpu_slots,
+                    *jobs_memory_max_bytes,
+                    min_memory_bytes,
+                );
                 let cfg = linux_impl::DirectWrapConfig {
                     jobs_dir,
                     policy: *policy,
@@ -1375,7 +1429,8 @@ impl CgroupCpuController {
                 supports_memory_swap_max,
                 supports_oom_policy,
             } => {
-                let limits = policy.compute_rustc_limits(cpu_slots, None);
+                let limits =
+                    policy.compute_rustc_limits_with_floor(cpu_slots, None, min_memory_bytes);
                 let cfg = linux_impl::SystemdWrapConfig {
                     systemd_run_bin,
                     systemctl_bin: systemctl_bin.as_deref(),
@@ -1558,6 +1613,100 @@ mod tests {
             "oom 1\noom_kill 0\noom_group_kill 0\n"
         ));
         assert!(!parse_memory_events_oom_killed("low 0\nhigh 0\n"));
+    }
+
+    #[test]
+    fn compute_rustc_limits_with_floor_raises_single_slot_and_clamps_to_policy_and_parent() {
+        let policy = CgroupResourcePolicy::default();
+
+        // 1 slot with min_memory_bytes = 0 -> 3.5 GiB (3584 MiB).
+        assert_eq!(
+            policy
+                .compute_rustc_limits_with_floor(1, None, 0)
+                .memory_max_bytes,
+            3584 * MIB
+        );
+
+        // 1 slot with 8 GiB floor -> 8 GiB.
+        assert_eq!(
+            policy
+                .compute_rustc_limits_with_floor(1, None, 8 * GIB)
+                .memory_max_bytes,
+            8 * GIB
+        );
+
+        // 1 slot with 32 GiB floor -> clamped to 16 GiB policy max.
+        assert_eq!(
+            policy
+                .compute_rustc_limits_with_floor(1, None, 32 * GIB)
+                .memory_max_bytes,
+            16 * GIB
+        );
+
+        // Parent cap 6 GiB + 1234 -> clamped and page-aligned down to 6 GiB.
+        assert_eq!(
+            policy
+                .compute_rustc_limits_with_floor(1, Some(6 * GIB + 1234), 8 * GIB)
+                .memory_max_bytes,
+            6 * GIB
+        );
+
+        // Disabled policy (max_job_memory_bytes = 0) -> 0 regardless of floor.
+        let disabled = CgroupResourcePolicy {
+            max_job_memory_bytes: 0,
+            ..policy
+        };
+        assert_eq!(
+            disabled
+                .compute_rustc_limits_with_floor(1, None, 8 * GIB)
+                .memory_max_bytes,
+            0
+        );
+    }
+
+    #[test]
+    fn effective_max_job_memory_bytes_clamps_to_parent_and_handles_disabled() {
+        let policy = CgroupResourcePolicy::default();
+        assert_eq!(policy.effective_max_job_memory_bytes(None), 16 * GIB);
+        assert_eq!(policy.effective_max_job_memory_bytes(Some(0)), 16 * GIB);
+        assert_eq!(
+            policy.effective_max_job_memory_bytes(Some(24 * GIB)),
+            16 * GIB
+        );
+        assert_eq!(
+            policy.effective_max_job_memory_bytes(Some(6 * GIB + 1234)),
+            6 * GIB
+        );
+
+        let disabled_policy = CgroupResourcePolicy {
+            max_job_memory_bytes: 0,
+            ..policy
+        };
+        assert_eq!(
+            disabled_policy.effective_max_job_memory_bytes(Some(8 * GIB)),
+            0
+        );
+
+        assert_eq!(CgroupCpuController::Disabled.effective_max_job_memory_bytes(), 0);
+        #[cfg(target_os = "linux")]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let direct = CgroupCpuController::Direct {
+                jobs_dir: tmp.path().to_path_buf(),
+                policy,
+                jobs_memory_max_bytes: Some(12 * GIB + 1234),
+            };
+            assert_eq!(direct.effective_max_job_memory_bytes(), 12 * GIB);
+
+            let systemd = CgroupCpuController::SystemdUserScope {
+                systemd_run_bin: PathBuf::from("/usr/bin/systemd-run"),
+                systemctl_bin: None,
+                policy,
+                supports_memory_swap_max: true,
+                supports_oom_policy: true,
+            };
+            assert_eq!(systemd.effective_max_job_memory_bytes(), 16 * GIB);
+        }
     }
 
     #[test]

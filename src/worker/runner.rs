@@ -2840,6 +2840,7 @@ struct KvmRuntimeContext {
     pool: Arc<MicroVmPool>,
     erofs_store: Arc<ErofsToolchainStore>,
     guest_caps: GuestCapabilities,
+    vm_mem_size_mib: u64,
 }
 
 fn apply_guest_capabilities_to_toolchain(
@@ -3299,18 +3300,18 @@ async fn run_worker_inner(
         let store = erofs_store
             .clone()
             .expect("erofs_store must be initialized in kvm-microvm mode");
+        let host_total_bytes = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|s| crate::worker::cgroup::parse_meminfo_total_bytes(&s))
+            .unwrap_or(16 * 1024 * 1024 * 1024);
+        let mem_size_mib = crate::config::resolve_vm_mem_mib(
+            config.worker.vm_max_mem_mib,
+            host_total_bytes,
+        );
         let pool = match vm_pool {
             Some(p) => p,
             None => {
                 let vm_vcpus = cpu_cores.min(config.worker.vm_max_vcpus).clamp(1, 32);
-                let host_total_bytes = std::fs::read_to_string("/proc/meminfo")
-                    .ok()
-                    .and_then(|s| crate::worker::cgroup::parse_meminfo_total_bytes(&s))
-                    .unwrap_or(16 * 1024 * 1024 * 1024);
-                let mem_size_mib = crate::config::resolve_vm_mem_mib(
-                    config.worker.vm_max_mem_mib,
-                    host_total_bytes,
-                );
                 let vm_staging_dir = config.resolved_data_dir().join("worker").join("vm-staging");
                 match std::fs::remove_dir_all(&vm_staging_dir) {
                     Ok(()) => {}
@@ -3372,6 +3373,7 @@ async fn run_worker_inner(
                 pool,
                 erofs_store: store,
                 guest_caps: caps,
+                vm_mem_size_mib: u64::from(mem_size_mib),
             })),
             Some(bg_guard),
         )
@@ -3710,6 +3712,18 @@ async fn run_worker_inner(
         let advertised_darwin_llvm_ar = kvm_ctx
             .as_ref()
             .map_or(llvm_ar_bin.is_some(), |k| k.guest_caps.supports_darwin_llvm_ar);
+        let advertised_max_job_memory_bytes = if let Some(ref k) = kvm_ctx {
+            let policy = crate::worker::cgroup::CgroupResourcePolicy::default();
+            let guest_jobs_max = crate::worker::cgroup::compute_jobs_memory_max_bytes(
+                k.vm_mem_size_mib.saturating_mul(1024 * 1024),
+                policy.jobs_memory_max_bps,
+            );
+            policy.effective_max_job_memory_bytes(guest_jobs_max)
+        } else if let WorkerSandboxMode::LinuxNs { ref cgroup_cpu, .. } = resolved_sandbox_mode {
+            cgroup_cpu.effective_max_job_memory_bytes()
+        } else {
+            0
+        };
 
         let (out_tx, out_rx) = mpsc::channel::<WorkerToCoordinator>(256);
         let reg_msg = WorkerToCoordinator {
@@ -3735,6 +3749,7 @@ async fn run_worker_inner(
                 clang: advertised_clang,
                 supports_darwin_dsymutil: advertised_darwin_dsymutil,
                 supports_darwin_llvm_ar: advertised_darwin_llvm_ar,
+                max_job_memory_bytes: advertised_max_job_memory_bytes,
             })),
         };
         if out_tx.send(reg_msg).await.is_err() {
@@ -4107,6 +4122,7 @@ async fn run_worker_inner(
                                 let requested_parallel_frontend_threads =
                                     assign.parallel_frontend_threads;
                                 let requested_cpu_slots = assign.cpu_slots.max(1);
+                                let requested_min_memory_bytes = assign.min_memory_bytes;
                                 let Some(req) = assign.request else {
                                     let _ = out_tx.send(WorkerToCoordinator {
                                         msg: Some(worker_to_coordinator::Msg::JobError(
@@ -4219,6 +4235,7 @@ async fn run_worker_inner(
                                         is_sandboxed,
                                         enable_bitcode_sharding,
                                         requested_cpu_slots,
+                                        requested_min_memory_bytes,
                                         cpu_cores,
                                         max_concurrent_jobs,
                                         slot_grant_mailboxes_c,
@@ -6523,6 +6540,7 @@ async fn run_assigned_job(
     is_sandboxed: bool,
     enable_bitcode_sharding: bool,
     requested_cpu_slots: u32,
+    requested_min_memory_bytes: u64,
     cpu_cores: u32,
     max_concurrent_jobs: u32,
     slot_grant_mailboxes: SlotGrantMailboxMap,
@@ -7408,6 +7426,7 @@ async fn run_assigned_job(
             rustc_release: req.rustc_release,
             parallel_frontend_threads: effective_parallel_frontend_threads,
             effective_cpu_slots,
+            min_memory_bytes: requested_min_memory_bytes,
             can_pipeline_rmeta,
             bitcode_shard_spec: raw_bitcode_shard_spec,
             guest_glibc: glibc_version,
@@ -7456,6 +7475,7 @@ async fn run_assigned_job(
                     bitcode_shard,
                     parallel_frontend_threads: effective_parallel_frontend_threads,
                     cpu_slots: effective_cpu_slots,
+                    min_memory_bytes: requested_min_memory_bytes,
                     slot_control_tx,
                     rustdoc_test,
                 },
@@ -11889,6 +11909,7 @@ mod tests {
             false,
             false,
             1,
+            0,
             1,
             1,
             Arc::new(Mutex::new(HashMap::new())),
@@ -12081,6 +12102,7 @@ mod tests {
             false,
             false,
             1,
+            0,
             2,
             2,
             Arc::new(Mutex::new(HashMap::new())),
@@ -12162,6 +12184,7 @@ mod tests {
             false,
             false,
             1,
+            0,
             2,
             2,
             Arc::new(Mutex::new(HashMap::new())),

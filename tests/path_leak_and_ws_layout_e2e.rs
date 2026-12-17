@@ -1502,6 +1502,7 @@ pub fn leaked_dir() -> &'static str {
                 supports_darwin_dsymutil: false,
                 supports_darwin_llvm_ar: false,
                 supports_out_dir_mount: true,
+                max_job_memory_bytes: 0,
             })),
         })
         .await

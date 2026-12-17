@@ -505,6 +505,7 @@ async fn connect_mock_worker(
             clang: None,
             supports_darwin_dsymutil: false,
             supports_darwin_llvm_ar: false,
+            max_job_memory_bytes: 0,
         })),
     })
     .await

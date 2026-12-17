@@ -1344,6 +1344,7 @@ async fn execute_rustc_job(
         bitcode_shard,
         parallel_frontend_threads: req.parallel_frontend_threads,
         cpu_slots: req.cpu_slots.max(1),
+        min_memory_bytes: req.min_memory_bytes,
         slot_control_tx,
         rustdoc_test: None,
     };

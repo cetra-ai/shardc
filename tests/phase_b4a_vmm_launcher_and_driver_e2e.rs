@@ -993,6 +993,7 @@ fn main() {
         enable_pipelining: false,
         enable_slot_control: false,
         bitcode_shard_spec: None,
+        min_memory_bytes: 0,
     };
     let expected_glibc = GlibcVersion {
         major: base_info.capabilities.glibc_major,
@@ -1579,6 +1580,7 @@ fn main() {
         enable_pipelining: false,
         enable_slot_control: false,
         bitcode_shard_spec: None,
+        min_memory_bytes: 0,
     };
     let expected_glibc = GlibcVersion {
         major: base_info.capabilities.glibc_major,

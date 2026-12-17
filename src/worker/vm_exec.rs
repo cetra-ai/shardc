@@ -272,6 +272,7 @@ pub struct KvmRustcJobParams {
     pub rustc_release: String,
     pub parallel_frontend_threads: u32,
     pub effective_cpu_slots: u32,
+    pub min_memory_bytes: u64,
     pub can_pipeline_rmeta: bool,
     pub bitcode_shard_spec: Option<BitcodeShardSpec>,
     pub guest_glibc: Option<GlibcVersion>,
@@ -468,6 +469,7 @@ pub async fn execute_rustc_job_in_vm(
         enable_pipelining,
         enable_slot_control,
         bitcode_shard_spec: params.bitcode_shard_spec,
+        min_memory_bytes: params.min_memory_bytes,
     };
 
     let bridge = params
@@ -1259,6 +1261,7 @@ mod tests {
                 rustc_release: "1.99.0".to_string(),
                 parallel_frontend_threads: 1,
                 effective_cpu_slots: 1,
+                min_memory_bytes: 0,
                 can_pipeline_rmeta: false,
                 bitcode_shard_spec: None,
                 guest_glibc: None,
@@ -1296,6 +1299,7 @@ mod tests {
                 rustc_release: "1.99.0".to_string(),
                 parallel_frontend_threads: 1,
                 effective_cpu_slots: 1,
+                min_memory_bytes: 0,
                 can_pipeline_rmeta: false,
                 bitcode_shard_spec: None,
                 guest_glibc: None,

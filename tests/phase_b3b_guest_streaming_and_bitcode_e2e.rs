@@ -503,6 +503,7 @@ fn build_rustc_job_req(
         enable_pipelining: false,
         enable_slot_control: false,
         bitcode_shard_spec: None,
+        min_memory_bytes: 0,
     }
 }
 
@@ -584,6 +585,7 @@ fn dummy_rustc_job_req(job_id: &str) -> RunRustcJobRequest {
         enable_pipelining: false,
         enable_slot_control: false,
         bitcode_shard_spec: None,
+        min_memory_bytes: 0,
     }
 }
 

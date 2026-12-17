@@ -2044,6 +2044,7 @@ async fn m13d_prewarmer_darwin_target_demand_queue_e2e() {
                 clang: None,
                 supports_darwin_dsymutil: false,
                 supports_darwin_llvm_ar: false,
+                max_job_memory_bytes: 0,
             })),
         })
         .await

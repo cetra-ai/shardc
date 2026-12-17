@@ -5111,6 +5111,7 @@ async fn run_execute_shards_task(
                 parallel_frontend_threads: 0,
                 cpu_slots: 1,
                 tenant_id: caller_namespace.clone(),
+                min_memory_bytes: 0,
             })),
         };
         let send_res = tokio::select! {
@@ -5949,6 +5950,7 @@ async fn run_bitcode_sharded_attempt(
             parallel_frontend_threads: shard0_parallel_frontend_threads,
             cpu_slots: shard0_cpu_slots,
             tenant_id: caller_namespace.to_string(),
+            min_memory_bytes: 0,
         })),
     };
     let send_res = tokio::select! {
@@ -6705,6 +6707,7 @@ async fn run_sharded_attempt(
                 parallel_frontend_threads: 0,
                 cpu_slots: 1,
                 tenant_id: caller_namespace.to_string(),
+                min_memory_bytes: 0,
             })),
         };
         let send_res = tokio::select! {
@@ -7774,6 +7777,7 @@ async fn run_execute_task(
                 parallel_frontend_threads: assigned_parallel_frontend_threads,
                 cpu_slots: assigned_cpu_slots,
                 tenant_id: caller_namespace.clone(),
+                min_memory_bytes: 0,
             })),
         };
         let send_res = worker_tx.try_send(Ok(assign_msg));
@@ -19714,6 +19718,7 @@ mod tests {
                 clang: None,
                 supports_darwin_dsymutil: false,
                 supports_darwin_llvm_ar: false,
+                max_job_memory_bytes: 0,
             })),
         })
         .await
@@ -20454,6 +20459,7 @@ mod tests {
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
+                    max_job_memory_bytes: 0,
                 })),
             })
             .await
@@ -20736,6 +20742,7 @@ mod tests {
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
+                    max_job_memory_bytes: 0,
                 })),
             })
             .await
@@ -22650,6 +22657,7 @@ mod tests {
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
+                    max_job_memory_bytes: 0,
                 })),
             })
             .await
@@ -23519,6 +23527,7 @@ mod tests {
                     clang: Some(worker_clang.clone()),
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
+                    max_job_memory_bytes: 0,
                 },
             )),
         })
@@ -23798,6 +23807,7 @@ mod tests {
                     }),
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
+                    max_job_memory_bytes: 0,
                 },
             )),
         })
@@ -24219,6 +24229,7 @@ mod tests {
                     }),
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
+                    max_job_memory_bytes: 0,
                 },
             )),
         })

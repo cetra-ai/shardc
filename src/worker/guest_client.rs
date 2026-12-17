@@ -2465,6 +2465,7 @@ mod tests {
             enable_pipelining: false,
             enable_slot_control: false,
             bitcode_shard_spec: None,
+            min_memory_bytes: 0,
         };
         let verify_spec = HostRustcVerifySpec {
             link_mode: LinkMode::None,
@@ -2610,6 +2611,7 @@ mod tests {
             enable_pipelining: false,
             enable_slot_control: false,
             bitcode_shard_spec: None,
+            min_memory_bytes: 0,
         };
         let outcome = data_client
             .run_rustc_job(
@@ -2726,6 +2728,7 @@ mod tests {
             enable_pipelining: false,
             enable_slot_control,
             bitcode_shard_spec: None,
+            min_memory_bytes: 0,
         }
     }
 

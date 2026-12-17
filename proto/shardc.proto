@@ -560,6 +560,9 @@ message WorkerRegister {
   bool supports_darwin_llvm_ar = 19;
   bool supports_out_dir_mount = 20;
   bool supports_ws_manifest = 21;
+  // Effective maximum per-job memory limit (bytes) this worker can allocate
+  // to a single Rust compilation job. 0 means unknown/legacy or uncapped.
+  uint64 max_job_memory_bytes = 22;
 }
 
 message WorkerHeartbeat {
@@ -808,6 +811,10 @@ message AssignJob {
   uint32 cpu_slots = 8;
   // Authoritative principal namespace ("legacy", "public", or customer tenant_id).
   string tenant_id = 9;
+  // Optional per-job memory floor (bytes) requested by the coordinator (e.g.
+  // on OOM retry). Clamped by the worker's max_job_memory_bytes and parent
+  // jobs/memory.max ceiling. 0 uses the normal slot-based formula.
+  uint64 min_memory_bytes = 10;
 }
 
 message CancelJob {

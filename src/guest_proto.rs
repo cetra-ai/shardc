@@ -332,6 +332,8 @@ pub struct RunRustcJobRequest {
     pub enable_slot_control: bool,
     #[prost(message, optional, tag = "17")]
     pub bitcode_shard_spec: Option<crate::proto::BitcodeShardSpec>,
+    #[prost(uint64, tag = "18")]
+    pub min_memory_bytes: u64,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -1644,6 +1646,7 @@ mod tests {
                         codegen_spec: Some(cg_proto.clone()),
                         explicit_codegen_units: 16,
                     }),
+                    min_memory_bytes: 0,
                 })),
             },
             DataRequest {
