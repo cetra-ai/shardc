@@ -1773,7 +1773,11 @@ impl TreeBundleCache {
         h.update(&[
             u8::from(exclusions.skip_standard_dirs),
             u8::from(exclusions.skip_cargo_markers),
-            u8::from(exclusions.out_dir_hygiene),
+            if exclusions.out_dir_hygiene {
+                crate::tree_bundle::OUT_DIR_HYGIENE_RULES_VERSION
+            } else {
+                0
+            },
         ]);
         h.update(&(exclusions.excluded_abs_dirs.len() as u64).to_le_bytes());
         for dir in &exclusions.excluded_abs_dirs {
@@ -17822,7 +17826,7 @@ esac
             pack_tree_bundle_with_cache(&cache, &out_dir, &with_hygiene, None, 1024 * 1024)
                 .unwrap()
                 .unwrap();
-        assert_eq!(m_hygiene.entry_count, 2);
+        assert_eq!(m_hygiene.entry_count, 1);
         assert_ne!(m_hygiene.digest, m_base.digest);
         assert_eq!(cache.pack_calls.load(Ordering::Relaxed), 2);
         assert_eq!(cache.meta_hits.load(Ordering::Relaxed), 0);
@@ -17832,7 +17836,7 @@ esac
                 .unwrap()
                 .unwrap();
         assert_eq!(m_dedup.entry_count, 1);
-        assert_ne!(m_dedup.digest, m_hygiene.digest);
+        assert_eq!(m_dedup.digest, m_hygiene.digest);
         assert_eq!(cache.pack_calls.load(Ordering::Relaxed), 3);
 
         // Reordered equivalent exclusions hit meta_cache.
@@ -17856,6 +17860,20 @@ esac
         assert_eq!(m_keep.entry_count, 2);
         assert_ne!(m_keep.digest, m_dedup.digest);
         assert_eq!(cache.pack_calls.load(Ordering::Relaxed), 4);
+
+        let dedup_only = TreePackExclusions {
+            out_dir_hygiene: false,
+            dedup_archive_rel_dirs: vec!["build".to_string()],
+            ..Default::default()
+        };
+        let m_dedup_only =
+            pack_tree_bundle_with_cache(&cache, &out_dir, &dedup_only, None, 1024 * 1024)
+                .unwrap()
+                .unwrap();
+        assert_eq!(m_dedup_only.entry_count, 2);
+        assert_ne!(m_dedup_only.digest, m_base.digest);
+        assert_ne!(m_dedup_only.digest, m_hygiene.digest);
+        assert_eq!(cache.pack_calls.load(Ordering::Relaxed), 5);
     }
 
     #[tokio::test]

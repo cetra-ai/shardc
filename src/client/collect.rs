@@ -608,7 +608,13 @@ where
             continue;
         };
         if let Some(ex) = entry_exclusions
-            && !crate::tree_bundle::tree_entry_allowed(&rel_str, entry.depth(), ft.is_file(), ex)
+            && !crate::tree_bundle::tree_entry_allowed_with_path(
+                &rel_str,
+                entry.depth(),
+                ft.is_file(),
+                ft.is_file().then_some(entry.path()),
+                ex,
+            )
         {
             continue;
         }
@@ -696,7 +702,13 @@ where
             continue;
         };
         if let Some(ex) = entry_exclusions
-            && !crate::tree_bundle::tree_entry_allowed(&rel_str, entry.depth(), ft.is_file(), ex)
+            && !crate::tree_bundle::tree_entry_allowed_with_path(
+                &rel_str,
+                entry.depth(),
+                ft.is_file(),
+                ft.is_file().then_some(entry.path()),
+                ex,
+            )
         {
             continue;
         }
@@ -2949,6 +2961,7 @@ exclude = ["crates"]
         fs::create_dir_all(&deps_dir).unwrap();
         fs::create_dir_all(out_dir.join("CMakeFiles")).unwrap();
         fs::create_dir_all(out_dir.join("build/deep")).unwrap();
+        fs::create_dir_all(out_dir.join("bin")).unwrap();
 
         fs::write(
             pkg.join("Cargo.toml"),
@@ -2965,6 +2978,9 @@ exclude = ["crates"]
         fs::write(out_dir.join("libfoo.a"), vec![b'A'; 3072]).unwrap();
         fs::write(out_dir.join("build/libsub.a"), vec![b'B'; 3072]).unwrap();
         fs::write(out_dir.join("build/deep/libdeep.a"), b"deep-archive").unwrap();
+        let mut fake_elf = vec![0x7f, b'E', b'L', b'F'];
+        fake_elf.resize(8192, 0);
+        fs::write(out_dir.join("bin/protoc"), fake_elf).unwrap();
         fs::write(out_dir.join("extra.o"), b"extra-obj").unwrap();
         fs::write(out_dir.join("remapped.o"), b"remapped-obj").unwrap();
 
@@ -3035,7 +3051,7 @@ exclude = ["crates"]
             .collect();
         assert_eq!(
             legacy_out_paths,
-            vec!["out/build/deep/libdeep.a", "out/extra.o", "out/gen.rs"]
+            vec!["out/extra.o", "out/gen.rs"]
         );
         assert_native_entries(&direct_legacy);
 
@@ -3067,7 +3083,7 @@ exclude = ["crates"]
         let bundled_out_paths: Vec<&str> = out_decoded.iter().map(|e| e.rel_path.as_str()).collect();
         assert_eq!(
             bundled_out_paths,
-            vec!["build/deep/libdeep.a", "extra.o", "gen.rs"]
+            vec!["extra.o", "gen.rs"]
         );
         assert_native_entries(&direct_bundled);
 

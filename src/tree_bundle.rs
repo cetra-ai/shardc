@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -18,7 +19,11 @@ pub const MAX_TREE_BUNDLE_EXTRACT_BYTES: u64 = 256 * 1024 * 1024;
 const KIND_REGULAR_NON_EXEC: u8 = 0;
 const KIND_REGULAR_EXEC: u8 = 1;
 const KIND_SYMLINK: u8 = 2;
-const STAT_FINGERPRINT_DOMAIN: &str = "shardc-tree-stat-v1";
+const STAT_FINGERPRINT_DOMAIN: &str = "shardc-tree-stat-v2";
+
+/// Monotonic version of `out_dir_hygiene` filtering rules, mixed into
+/// `TreeBundleCache::exclusions_hash` so rule upgrades never hit stale cache entries.
+pub(crate) const OUT_DIR_HYGIENE_RULES_VERSION: u8 = 2;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -29,8 +34,10 @@ pub struct TreePackExclusions {
     pub skip_cargo_markers: bool,
     /// Sorted, deduplicated lexically normalized absolute directory paths to prune.
     pub excluded_abs_dirs: Vec<PathBuf>,
-    /// Skip C/C++ build intermediates (`CMakeFiles/` dirs, `*.o`, `*.obj`, `*.d`, `*.dep`, `*.pdb`)
-    /// unless explicitly listed in `keep_rel_paths`.
+    /// Skip C/C++ build intermediates (`CMakeFiles/` dirs, `*.o`, `*.obj`, `*.d`, `*.dep`, `*.pdb`),
+    /// native libraries (`*.a`, `*.lib`, `*.so`, `*.so.*`, `*.dylib`, `*.dll`), Rust intermediates
+    /// (`*.rlib`, `*.rmeta`), and compiled ELF/Mach-O/PE native binaries (detected by strict magic
+    /// bytes without following symlinks) unless explicitly listed in `keep_rel_paths`.
     pub out_dir_hygiene: bool,
     /// Sorted, deduplicated `/`-separated relative directory paths within the root (`""` for root)
     /// whose *direct-child* `*.a` and `*.lib` entries are skipped unless in `keep_rel_paths`.
@@ -567,10 +574,113 @@ pub(crate) fn tree_dir_allowed(
     true
 }
 
-pub(crate) fn tree_entry_allowed(
+fn is_versioned_shared_object_name(file_name: &str) -> bool {
+    let Some((prefix, suffix)) = file_name.split_once(".so.") else {
+        return false;
+    };
+    !prefix.is_empty()
+        && !suffix.is_empty()
+        && suffix
+            .split('.')
+            .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Returns `true` if `path` (opened with `O_NOFOLLOW` and verified `is_file()`,
+/// never following symlinks) begins with strict compiled native binary magic bytes:
+/// - ELF: `\x7fELF`
+/// - Mach-O 32/64-bit: `0xFEEDFACE`, `0xCEFAEDFE`, `0xFEEDFACF`, `0xCFFAEDFE`
+/// - Mach-O universal/fat: `0xCAFEBABE` (big-endian) or `0xBEBAFECA` (little-endian)
+///   with `n >= 12`, `nfat_arch` (`hdr[4..8]`) in `1..=16`, and `cputype` (`hdr[8..12]`)
+///   having `(cputype & !0x0300_0000)` in `{7 /* x86 */, 12 /* arm */, 18 /* ppc */}`
+///   (distinguishing fat Mach-O binaries from Java `.class` files)
+/// - PE/COFF: `b"MZ"` with valid `u32` LE `e_lfanew` at offset `0x3c` (`>= 0x40`, `<= 4096`)
+///   pointing to `b"PE\0\0"`
+/// Returns `false` on any I/O error, symlink (`ELOOP`), non-regular file, or short file.
+pub(crate) fn is_compiled_native_binary(path: &Path) -> bool {
+    let Ok(mut file) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return false;
+    };
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+
+    let mut hdr = [0u8; 64];
+    let mut n = 0;
+    while n < hdr.len() {
+        match file.read(&mut hdr[n..]) {
+            Ok(0) => break,
+            Ok(read) => n += read,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    if n < 4 {
+        return false;
+    }
+
+    if &hdr[0..4] == b"\x7fELF" {
+        return true;
+    }
+
+    if matches!(
+        &hdr[0..4],
+        [0xfe, 0xed, 0xfa, 0xce]
+            | [0xce, 0xfa, 0xed, 0xfe]
+            | [0xfe, 0xed, 0xfa, 0xcf]
+            | [0xcf, 0xfa, 0xed, 0xfe]
+    ) {
+        return true;
+    }
+
+    if hdr[0..4] == [0xca, 0xfe, 0xba, 0xbe] {
+        if n < 12 {
+            return false;
+        }
+        let nfat_arch = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        let cputype = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+        return (1..=16).contains(&nfat_arch) && matches!(cputype & !0x0300_0000, 7 | 12 | 18);
+    }
+
+    if hdr[0..4] == [0xbe, 0xba, 0xfe, 0xca] {
+        if n < 12 {
+            return false;
+        }
+        let nfat_arch = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        let cputype = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+        return (1..=16).contains(&nfat_arch) && matches!(cputype & !0x0300_0000, 7 | 12 | 18);
+    }
+
+    if &hdr[0..2] == b"MZ" && n >= 64 {
+        let e_lfanew = u32::from_le_bytes([hdr[0x3c], hdr[0x3d], hdr[0x3e], hdr[0x3f]]);
+        if !(0x40..=4096).contains(&e_lfanew) {
+            return false;
+        }
+        if file.seek(SeekFrom::Start(u64::from(e_lfanew))).is_err() {
+            return false;
+        }
+        let mut sig = [0u8; 4];
+        if file.read_exact(&mut sig).is_err() {
+            return false;
+        }
+        return sig == *b"PE\0\0";
+    }
+
+    false
+}
+
+/// Returns `true` if `rel_str` is kept by `out_dir_hygiene` / `dedup_archive_rel_dirs`
+/// and (when `exclusions.out_dir_hygiene` is `true` and `is_file` is `true`
+/// and `rel_str` is not in `exclusions.keep_rel_paths`) `entry_path` is not a compiled
+/// native binary.
+pub(crate) fn tree_entry_allowed_with_path(
     rel_str: &str,
     depth: usize,
     is_file: bool,
+    entry_path: Option<&Path>,
     exclusions: &TreePackExclusions,
 ) -> bool {
     if exclusions.skip_cargo_markers && depth == 1 && is_file {
@@ -586,8 +696,33 @@ pub(crate) fn tree_entry_allowed(
         return true;
     }
     let ext = Path::new(rel_str).extension().and_then(|e| e.to_str());
-    if exclusions.out_dir_hygiene && matches!(ext, Some("o" | "obj" | "d" | "dep" | "pdb")) {
-        return false;
+    if exclusions.out_dir_hygiene {
+        let file_name = Path::new(rel_str)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        if matches!(
+            ext,
+            Some(
+                "o" | "obj"
+                    | "d"
+                    | "dep"
+                    | "pdb"
+                    | "a"
+                    | "lib"
+                    | "so"
+                    | "dylib"
+                    | "dll"
+                    | "rlib"
+                    | "rmeta"
+            )
+        ) || is_versioned_shared_object_name(file_name)
+        {
+            return false;
+        }
+        if is_file && let Some(path) = entry_path && is_compiled_native_binary(path) {
+            return false;
+        }
     }
     if !exclusions.dedup_archive_rel_dirs.is_empty() && matches!(ext, Some("a" | "lib")) {
         let parent_dir = rel_str.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
@@ -600,6 +735,16 @@ pub(crate) fn tree_entry_allowed(
         }
     }
     true
+}
+
+#[allow(dead_code)]
+pub(crate) fn tree_entry_allowed(
+    rel_str: &str,
+    depth: usize,
+    is_file: bool,
+    exclusions: &TreePackExclusions,
+) -> bool {
+    tree_entry_allowed_with_path(rel_str, depth, is_file, None, exclusions)
 }
 
 enum WalkTreeItem<'a> {
@@ -646,7 +791,13 @@ where
         let Some(rel_str) = all_normal_components(rel_path) else {
             continue;
         };
-        if !tree_entry_allowed(&rel_str, entry.depth(), ft.is_file(), exclusions) {
+        if !tree_entry_allowed_with_path(
+            &rel_str,
+            entry.depth(),
+            ft.is_file(),
+            ft.is_file().then_some(entry.path()),
+            exclusions,
+        ) {
             continue;
         }
 
@@ -1685,6 +1836,145 @@ mod tests {
                 "gen.rs",
                 "keep.a",
                 "other/libother.a",
+            ]
+        );
+    }
+
+    #[test]
+    fn is_compiled_native_binary_distinguishes_elf_macho_pe_from_text_and_java_class() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+
+        // ELF
+        let elf = root.join("prog.elf");
+        fs::write(&elf, b"\x7fELF\x02\x01\x01\x00").unwrap();
+        assert!(is_compiled_native_binary(&elf));
+
+        // Symlink to ELF must return false (O_NOFOLLOW).
+        let elf_link = root.join("prog_link");
+        symlink(&elf, &elf_link).unwrap();
+        assert!(!is_compiled_native_binary(&elf_link));
+
+        // Mach-O 32/64-bit
+        for (i, magic) in [
+            [0xfe, 0xed, 0xfa, 0xce],
+            [0xce, 0xfa, 0xed, 0xfe],
+            [0xfe, 0xed, 0xfa, 0xcf],
+            [0xcf, 0xfa, 0xed, 0xfe],
+        ]
+        .iter()
+        .enumerate()
+        {
+            let p = root.join(format!("macho_{i}"));
+            fs::write(&p, magic).unwrap();
+            assert!(is_compiled_native_binary(&p), "macho_{i} should match");
+        }
+
+        // Mach-O fat BE (arm64 + x86_64: nfat_arch=2, cputype=0x0100000c)
+        let fat_be = root.join("fat_be");
+        let mut fat_be_bytes = vec![0xca, 0xfe, 0xba, 0xbe];
+        fat_be_bytes.extend_from_slice(&2u32.to_be_bytes());
+        fat_be_bytes.extend_from_slice(&0x0100_000cu32.to_be_bytes());
+        fs::write(&fat_be, fat_be_bytes).unwrap();
+        assert!(is_compiled_native_binary(&fat_be));
+
+        // Mach-O fat LE (x86_64: nfat_arch=1, cputype=0x01000007)
+        let fat_le = root.join("fat_le");
+        let mut fat_le_bytes = vec![0xbe, 0xba, 0xfe, 0xca];
+        fat_le_bytes.extend_from_slice(&1u32.to_le_bytes());
+        fat_le_bytes.extend_from_slice(&0x0100_0007u32.to_le_bytes());
+        fs::write(&fat_le, fat_le_bytes).unwrap();
+        assert!(is_compiled_native_binary(&fat_le));
+
+        // Java .class (version 52 and 65): 0xCAFEBABE, minor=0, major=52 / 65
+        for major in [52u16, 65u16] {
+            let class_file = root.join(format!("Test_{major}.class"));
+            let mut bytes = vec![0xca, 0xfe, 0xba, 0xbe];
+            bytes.extend_from_slice(&0u16.to_be_bytes());
+            bytes.extend_from_slice(&major.to_be_bytes());
+            bytes.extend_from_slice(&[0x00, 0x10, 0x0a, 0x00]);
+            fs::write(&class_file, bytes).unwrap();
+            assert!(
+                !is_compiled_native_binary(&class_file),
+                "Java .class major {major} must not match"
+            );
+        }
+
+        // Valid PE with e_lfanew = 0x80 -> "PE\0\0"
+        let pe = root.join("prog.exe");
+        let mut pe_bytes = vec![0u8; 0x84];
+        pe_bytes[0] = b'M';
+        pe_bytes[1] = b'Z';
+        pe_bytes[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe_bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
+        fs::write(&pe, pe_bytes).unwrap();
+        assert!(is_compiled_native_binary(&pe));
+
+        // Plain text starting with MZ
+        let mz_text = root.join("mz.txt");
+        fs::write(&mz_text, b"MZ hello world").unwrap();
+        assert!(!is_compiled_native_binary(&mz_text));
+
+        // Short / empty / nonexistent
+        let empty = root.join("empty");
+        fs::write(&empty, b"").unwrap();
+        assert!(!is_compiled_native_binary(&empty));
+
+        let short = root.join("short");
+        fs::write(&short, b"\x7fEL").unwrap();
+        assert!(!is_compiled_native_binary(&short));
+
+        assert!(!is_compiled_native_binary(&root.join("missing")));
+    }
+
+    #[test]
+    fn out_dir_hygiene_excludes_libs_versioned_so_rlib_and_native_binaries_while_honoring_keep_paths() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::create_dir_all(root.join("bin")).unwrap();
+
+        fs::write(root.join("libfoo.a"), b"archive").unwrap();
+        fs::write(root.join("sub/libbar.lib"), b"lib").unwrap();
+        fs::write(root.join("libx.so"), b"so").unwrap();
+        fs::write(root.join("libx.so.1.2"), b"versioned so").unwrap();
+        fs::write(root.join("libx.so.rs"), b"pub fn kept() {}\n").unwrap();
+        fs::write(root.join("foo.so.."), b"kept").unwrap();
+        fs::write(root.join("foo.so.1."), b"kept").unwrap();
+        fs::write(root.join(".so.1"), b"kept").unwrap();
+        fs::write(root.join("liby.dylib"), b"dylib").unwrap();
+        fs::write(root.join("z.dll"), b"dll").unwrap();
+        fs::write(root.join("a.rlib"), b"rlib").unwrap();
+        fs::write(root.join("a.rmeta"), b"rmeta").unwrap();
+        fs::write(root.join("bin/protoc"), b"\x7fELF\x02\x01\x01\x00").unwrap();
+        fs::write(root.join("bin/kept_tool"), b"\x7fELF\x02\x01\x01\x00").unwrap();
+
+        let script = root.join("gen.rs");
+        fs::write(&script, b"#!/usr/bin/env rust\npub const V: u32 = 7;\n").unwrap();
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+
+        let exclusions = TreePackExclusions {
+            out_dir_hygiene: true,
+            keep_rel_paths: vec!["bin/kept_tool".to_string()],
+            ..Default::default()
+        };
+
+        let packed = pack_directory(root, &exclusions, None, 1024 * 1024)
+            .unwrap()
+            .unwrap();
+        let decoded = decode_tree_bundle(&packed.bytes, MAX_TREE_BUNDLE_EXTRACT_BYTES).unwrap();
+        let rels: Vec<&str> = decoded.iter().map(|e| e.rel_path.as_str()).collect();
+        assert_eq!(
+            rels,
+            vec![
+                ".so.1",
+                "bin/kept_tool",
+                "foo.so..",
+                "foo.so.1.",
+                "gen.rs",
+                "libx.so.rs",
             ]
         );
     }
