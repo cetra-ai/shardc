@@ -10,6 +10,7 @@ pub mod doctor;
 pub mod env;
 pub mod hydrate;
 pub mod linker_script;
+pub mod local_ac;
 pub mod mcp;
 pub mod onboard;
 pub(crate) mod remote_exec;

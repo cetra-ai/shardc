@@ -1,0 +1,1559 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use prost::Message;
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+
+use crate::proto::ActionResult;
+
+pub const DEFAULT_LOCAL_AC_MAX_ENTRIES: u64 = 50_000;
+pub const DEFAULT_LOCAL_AC_MAX_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum raw byte size of a single small non-stub output blob (e.g. `.d`) stored locally.
+pub const MAX_LOCAL_AC_INLINE_BLOB_BYTES: usize = crate::proto::MAX_INLINE_OUTPUT_FILE_BYTES;
+/// Maximum cumulative raw bytes of small non-stub output blobs stored per entry.
+pub const MAX_LOCAL_AC_ENTRY_INLINE_TOTAL_BYTES: usize =
+    crate::proto::MAX_INLINE_OUTPUT_TOTAL_BYTES;
+
+const SCHEMA_SQL: &str = "
+CREATE TABLE IF NOT EXISTS local_ac_meta (
+    coordinator_url TEXT NOT NULL,
+    tenant_scope TEXT NOT NULL,
+    cache_epoch TEXT NOT NULL,
+    max_cached_binary_bytes INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (coordinator_url, tenant_scope)
+);
+
+CREATE TABLE IF NOT EXISTS local_ac_entries (
+    coordinator_url TEXT NOT NULL,
+    tenant_scope TEXT NOT NULL,
+    action_key TEXT NOT NULL,
+    result_proto BLOB NOT NULL,
+    inline_blobs_bin BLOB NOT NULL,
+    entry_bytes INTEGER NOT NULL,
+    last_accessed_ns INTEGER NOT NULL,
+    PRIMARY KEY (coordinator_url, tenant_scope, action_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_local_ac_entries_lru
+    ON local_ac_entries(last_accessed_ns);
+
+CREATE TABLE IF NOT EXISTS local_ac_workspace_keys (
+    coordinator_url TEXT NOT NULL,
+    tenant_scope TEXT NOT NULL,
+    workspace_key TEXT NOT NULL,
+    action_key TEXT NOT NULL,
+    last_accessed_ns INTEGER NOT NULL,
+    PRIMARY KEY (coordinator_url, tenant_scope, workspace_key, action_key),
+    FOREIGN KEY (coordinator_url, tenant_scope, action_key)
+        REFERENCES local_ac_entries(coordinator_url, tenant_scope, action_key)
+        ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_local_ac_ws_lru
+    ON local_ac_workspace_keys(coordinator_url, tenant_scope, workspace_key, last_accessed_ns DESC);
+
+CREATE TABLE IF NOT EXISTS local_ac_output_digests (
+    coordinator_url TEXT NOT NULL,
+    tenant_scope TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    action_key TEXT NOT NULL,
+    is_remote_referenced INTEGER NOT NULL,
+    PRIMARY KEY (coordinator_url, tenant_scope, digest, action_key),
+    FOREIGN KEY (coordinator_url, tenant_scope, action_key)
+        REFERENCES local_ac_entries(coordinator_url, tenant_scope, action_key)
+        ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_local_ac_digest_lookup
+    ON local_ac_output_digests(coordinator_url, tenant_scope, digest);
+";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeMeta {
+    pub cache_epoch: String,
+    pub max_cached_binary_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct LocalAcEntry {
+    pub matched_action_key: String,
+    pub result: ActionResult,
+    /// Raw bytes for small non-stub outputs (e.g. `.d`) stored locally.
+    pub cached_blobs: HashMap<String, Vec<u8>>,
+}
+
+#[derive(Debug)]
+struct LocalAcInner {
+    conn: Connection,
+    last_ts_ns: i64,
+}
+
+impl LocalAcInner {
+    fn next_ts_ns(&mut self) -> i64 {
+        let now = system_now_ns();
+        let ts = now.max(self.last_ts_ns.saturating_add(1));
+        self.last_ts_ns = ts;
+        ts
+    }
+}
+
+fn system_now_ns() -> i64 {
+    let ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    i64::try_from(ns).unwrap_or(i64::MAX)
+}
+
+fn encode_inline_blobs(blobs: &BTreeMap<&str, &[u8]>) -> anyhow::Result<Vec<u8>> {
+    let count = u32::try_from(blobs.len())
+        .map_err(|_| anyhow::anyhow!("inline blob count exceeds u32"))?;
+    let total_len = 4usize.saturating_add(
+        blobs
+            .iter()
+            .map(|(k, v)| 4usize.saturating_add(k.len()).saturating_add(4).saturating_add(v.len()))
+            .sum::<usize>(),
+    );
+    let mut buf = Vec::with_capacity(total_len);
+    buf.extend_from_slice(&count.to_le_bytes());
+    for (digest, data) in blobs {
+        let digest_len = u32::try_from(digest.len())
+            .map_err(|_| anyhow::anyhow!("inline digest length exceeds u32"))?;
+        let data_len = u32::try_from(data.len())
+            .map_err(|_| anyhow::anyhow!("inline data length exceeds u32"))?;
+        buf.extend_from_slice(&digest_len.to_le_bytes());
+        buf.extend_from_slice(digest.as_bytes());
+        buf.extend_from_slice(&data_len.to_le_bytes());
+        buf.extend_from_slice(data);
+    }
+    Ok(buf)
+}
+
+fn read_u32_le(bytes: &[u8], pos: &mut usize) -> anyhow::Result<u32> {
+    let end = pos
+        .checked_add(4)
+        .filter(|&e| e <= bytes.len())
+        .ok_or_else(|| anyhow::anyhow!("truncated u32 in inline_blobs_bin"))?;
+    let val = u32::from_le_bytes(
+        bytes[*pos..end]
+            .try_into()
+            .expect("4-byte slice for u32"),
+    );
+    *pos = end;
+    Ok(val)
+}
+
+fn read_slice<'a>(bytes: &'a [u8], pos: &mut usize, len: usize) -> anyhow::Result<&'a [u8]> {
+    let end = pos
+        .checked_add(len)
+        .filter(|&e| e <= bytes.len())
+        .ok_or_else(|| anyhow::anyhow!("truncated payload in inline_blobs_bin"))?;
+    let slice = &bytes[*pos..end];
+    *pos = end;
+    Ok(slice)
+}
+
+fn decode_inline_blobs(bytes: &[u8]) -> anyhow::Result<HashMap<String, Vec<u8>>> {
+    let mut pos = 0usize;
+    let count = read_u32_le(bytes, &mut pos)? as usize;
+    let remaining = bytes.len().saturating_sub(pos);
+    // Each entry occupies at least 8 bytes for digest_len + data_len.
+    if count > remaining / 8 {
+        anyhow::bail!("implausible entry count in inline_blobs_bin: {count}");
+    }
+
+    let mut out = HashMap::with_capacity(count);
+    for _ in 0..count {
+        let digest_len = read_u32_le(bytes, &mut pos)? as usize;
+        let digest_bytes = read_slice(bytes, &mut pos, digest_len)?;
+        let digest = std::str::from_utf8(digest_bytes)
+            .map_err(|_| anyhow::anyhow!("invalid UTF-8 digest in inline_blobs_bin"))?;
+        let data_len = read_u32_le(bytes, &mut pos)? as usize;
+        let data = read_slice(bytes, &mut pos, data_len)?;
+
+        let actual = blake3::hash(data).to_hex();
+        if actual.as_str() != digest {
+            anyhow::bail!(
+                "inline_blobs_bin BLAKE3 mismatch: expected {digest}, computed {actual}"
+            );
+        }
+
+        if out.insert(digest.to_string(), data.to_vec()).is_some() {
+            anyhow::bail!("duplicate digest in inline_blobs_bin: {digest}");
+        }
+    }
+
+    if pos != bytes.len() {
+        anyhow::bail!(
+            "trailing bytes in inline_blobs_bin: {} unconsumed",
+            bytes.len() - pos
+        );
+    }
+
+    Ok(out)
+}
+
+/// Persistent SQLite WAL store for client-side verified `ActionResult` metadata and
+/// small non-stub, non-executable output blobs (such as `.d` dep-info files).
+#[derive(Debug)]
+pub struct LocalActionCache {
+    inner: Mutex<LocalAcInner>,
+    max_entries: u64,
+    max_bytes: u64,
+}
+
+impl LocalActionCache {
+    /// Opens (creating parent directories synchronously if needed) the SQLite WAL database.
+    pub fn open(path: &Path, max_entries: u64, max_bytes: u64) -> anyhow::Result<Self> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+
+        let conn = Connection::open(path)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
+             PRAGMA busy_timeout=5000;
+             PRAGMA foreign_keys=ON;",
+        )?;
+        conn.execute_batch(SCHEMA_SQL)?;
+
+        let last_ts_ns: i64 = conn.query_row(
+            "SELECT MAX(ts) FROM (
+                 SELECT COALESCE(MAX(last_accessed_ns), 0) AS ts FROM local_ac_entries
+                 UNION ALL
+                 SELECT COALESCE(MAX(last_accessed_ns), 0) AS ts FROM local_ac_workspace_keys
+             )",
+            [],
+            |row| row.get(0),
+        )?;
+
+        Ok(Self {
+            inner: Mutex::new(LocalAcInner { conn, last_ts_ns }),
+            max_entries,
+            max_bytes,
+        })
+    }
+
+    /// Returns persisted `(cache_epoch, max_cached_binary_bytes)` for `(coordinator_url, tenant_scope)`.
+    pub fn get_scope_meta(
+        &self,
+        coordinator_url: &str,
+        tenant_scope: &str,
+    ) -> anyhow::Result<Option<ScopeMeta>> {
+        let inner = self
+            .inner
+            .lock()
+            .expect("local action cache mutex poisoned");
+        let row: Option<(String, i64)> = inner
+            .conn
+            .query_row(
+                "SELECT cache_epoch, max_cached_binary_bytes
+                 FROM local_ac_meta
+                 WHERE coordinator_url = ?1 AND tenant_scope = ?2",
+                params![coordinator_url, tenant_scope],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(cache_epoch, max_bin)| ScopeMeta {
+            cache_epoch,
+            max_cached_binary_bytes: u64::try_from(max_bin).unwrap_or(0),
+        }))
+    }
+
+    /// Persists `(cache_epoch, max_cached_binary_bytes)` for `(coordinator_url, tenant_scope)`.
+    /// Rejects empty `cache_epoch`.
+    pub fn set_scope_meta(
+        &self,
+        coordinator_url: &str,
+        tenant_scope: &str,
+        cache_epoch: &str,
+        max_cached_binary_bytes: u64,
+    ) -> anyhow::Result<()> {
+        if cache_epoch.is_empty() {
+            anyhow::bail!("cache_epoch must not be empty");
+        }
+        let inner = self
+            .inner
+            .lock()
+            .expect("local action cache mutex poisoned");
+        let max_bin_i64 = i64::try_from(max_cached_binary_bytes).unwrap_or(i64::MAX);
+        inner.conn.execute(
+            "INSERT INTO local_ac_meta (
+                 coordinator_url, tenant_scope, cache_epoch, max_cached_binary_bytes
+             ) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(coordinator_url, tenant_scope) DO UPDATE SET
+                 cache_epoch = excluded.cache_epoch,
+                 max_cached_binary_bytes = excluded.max_cached_binary_bytes",
+            params![coordinator_url, tenant_scope, cache_epoch, max_bin_i64],
+        )?;
+        Ok(())
+    }
+
+    /// Deletes all entries (and cascaded workspace/digest rows) for the given `(coordinator_url, tenant_scope)`
+    /// when `local_ac_meta` has no row or an empty `cache_epoch` for that scope.
+    pub fn purge_unepoched_entries(
+        &self,
+        coordinator_url: &str,
+        tenant_scope: &str,
+    ) -> anyhow::Result<u64> {
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("local action cache mutex poisoned");
+        let tx = inner.conn.transaction()?;
+        let epoch: Option<String> = tx
+            .query_row(
+                "SELECT cache_epoch FROM local_ac_meta
+                 WHERE coordinator_url = ?1 AND tenant_scope = ?2",
+                params![coordinator_url, tenant_scope],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if matches!(epoch.as_deref(), Some(e) if !e.is_empty()) {
+            return Ok(0);
+        }
+        let deleted = tx.execute(
+            "DELETE FROM local_ac_entries
+             WHERE coordinator_url = ?1 AND tenant_scope = ?2",
+            params![coordinator_url, tenant_scope],
+        )?;
+        tx.commit()?;
+        Ok(u64::try_from(deleted).unwrap_or(0))
+    }
+
+    /// Purges all entries for `(coordinator_url, tenant_scope)` and updates `local_ac_meta` to the
+    /// new `(cache_epoch, max_cached_binary_bytes)` in a single transaction (used on `epoch_mismatch`).
+    /// Rejects empty `new_cache_epoch`.
+    pub fn purge_scope_and_set_meta(
+        &self,
+        coordinator_url: &str,
+        tenant_scope: &str,
+        new_cache_epoch: &str,
+        max_cached_binary_bytes: u64,
+    ) -> anyhow::Result<u64> {
+        if new_cache_epoch.is_empty() {
+            anyhow::bail!("new_cache_epoch must not be empty");
+        }
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("local action cache mutex poisoned");
+        let tx = inner.conn.transaction()?;
+        let deleted = tx.execute(
+            "DELETE FROM local_ac_entries
+             WHERE coordinator_url = ?1 AND tenant_scope = ?2",
+            params![coordinator_url, tenant_scope],
+        )?;
+        let max_bin_i64 = i64::try_from(max_cached_binary_bytes).unwrap_or(i64::MAX);
+        tx.execute(
+            "INSERT INTO local_ac_meta (
+                 coordinator_url, tenant_scope, cache_epoch, max_cached_binary_bytes
+             ) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(coordinator_url, tenant_scope) DO UPDATE SET
+                 cache_epoch = excluded.cache_epoch,
+                 max_cached_binary_bytes = excluded.max_cached_binary_bytes",
+            params![coordinator_url, tenant_scope, new_cache_epoch, max_bin_i64],
+        )?;
+        tx.commit()?;
+        Ok(u64::try_from(deleted).unwrap_or(0))
+    }
+
+    /// Looks up the first matching entry in priority order `(primary_key, secondary_key, bitcode_key)`.
+    /// Does NOT mutate LRU on lookup (caller calls `touch_hit` after all 6 gates pass!).
+    pub fn get(
+        &self,
+        coordinator_url: &str,
+        tenant_scope: &str,
+        primary_key: &str,
+        secondary_key: Option<&str>,
+        bitcode_key: Option<&str>,
+    ) -> anyhow::Result<Option<LocalAcEntry>> {
+        let mut candidates = Vec::with_capacity(3);
+        candidates.push(primary_key);
+        if let Some(sec) = secondary_key
+            && !candidates.contains(&sec)
+        {
+            candidates.push(sec);
+        }
+        if let Some(bc) = bitcode_key
+            && !candidates.contains(&bc)
+        {
+            candidates.push(bc);
+        }
+
+        let inner = self
+            .inner
+            .lock()
+            .expect("local action cache mutex poisoned");
+
+        for key in candidates {
+            let row: Option<(Vec<u8>, Vec<u8>)> = inner
+                .conn
+                .query_row(
+                    "SELECT result_proto, inline_blobs_bin
+                     FROM local_ac_entries
+                     WHERE coordinator_url = ?1 AND tenant_scope = ?2 AND action_key = ?3",
+                    params![coordinator_url, tenant_scope, key],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((result_proto, inline_blobs_bin)) = row else {
+                continue;
+            };
+
+            let decoded = ActionResult::decode(result_proto.as_slice())
+                .ok()
+                .filter(|r| r.exit_code == 0)
+                .and_then(|r| {
+                    decode_inline_blobs(&inline_blobs_bin)
+                        .ok()
+                        .map(|blobs| (r, blobs))
+                });
+
+            match decoded {
+                Some((result, cached_blobs)) => {
+                    return Ok(Some(LocalAcEntry {
+                        matched_action_key: key.to_string(),
+                        result,
+                        cached_blobs,
+                    }));
+                }
+                None => {
+                    // Self-heal corrupt or non-zero-exit rows instead of poisoning builds.
+                    let _ = inner.conn.execute(
+                        "DELETE FROM local_ac_entries
+                         WHERE coordinator_url = ?1 AND tenant_scope = ?2 AND action_key = ?3",
+                        params![coordinator_url, tenant_scope, key],
+                    );
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
+    /// Refreshes `last_accessed_ns` on `local_ac_entries` and (ONLY if `updated_rows > 0`, so
+    /// concurrent LRU eviction never trips `FOREIGN KEY constraint failed`) upserts
+    /// `(workspace_key, action_key)` membership in `local_ac_workspace_keys` after a confirmed
+    /// 0-RTT/1-RTT local AC hit.
+    pub fn touch_hit(
+        &self,
+        coordinator_url: &str,
+        tenant_scope: &str,
+        workspace_key: &str,
+        action_key: &str,
+    ) -> anyhow::Result<()> {
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("local action cache mutex poisoned");
+        let ts = inner.next_ts_ns();
+        let tx = inner.conn.transaction()?;
+        let updated_rows = tx.execute(
+            "UPDATE local_ac_entries
+             SET last_accessed_ns = ?1
+             WHERE coordinator_url = ?2 AND tenant_scope = ?3 AND action_key = ?4",
+            params![ts, coordinator_url, tenant_scope, action_key],
+        )?;
+        if updated_rows > 0 {
+            tx.execute(
+                "INSERT INTO local_ac_workspace_keys (
+                     coordinator_url, tenant_scope, workspace_key, action_key, last_accessed_ns
+                 ) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(coordinator_url, tenant_scope, workspace_key, action_key) DO UPDATE SET
+                     last_accessed_ns = excluded.last_accessed_ns",
+                params![coordinator_url, tenant_scope, workspace_key, action_key, ts],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically inserts/updates an entry ONLY IF `local_ac_meta.cache_epoch` currently equals
+    /// `expected_epoch` AND `max_entries > 0 && max_bytes > 0` (returns `Ok(false)` without writing
+    /// if epoch is absent/empty/changed or caps are 0!).
+    /// Stores `result` proto, eligible small non-stub non-executable `cached_blobs` (strictly excluding
+    /// stub-eligible outputs AND `out.is_executable` outputs, and enforcing
+    /// `MAX_LOCAL_AC_INLINE_BLOB_BYTES` / `MAX_LOCAL_AC_ENTRY_INLINE_TOTAL_BYTES`),
+    /// upserts `local_ac_workspace_keys` membership (NEVER using `INSERT OR REPLACE` on
+    /// `local_ac_entries`, which would trigger `ON DELETE CASCADE` and wipe sibling workspaces!),
+    /// replaces `local_ac_output_digests` rows for `(coordinator_url, tenant_scope, action_key)`
+    /// (deduplicated by `digest` with `is_remote_referenced = MAX(...)`, where an output is remote-
+    /// referenced iff `is_stub_eligible_output(&out.rel_path) || out.is_executable || !cached_blobs.contains_key(&out.digest)`),
+    /// then enforces global `(max_entries, max_bytes)` LRU eviction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_if_epoch_matches(
+        &self,
+        coordinator_url: &str,
+        tenant_scope: &str,
+        workspace_key: &str,
+        expected_epoch: &str,
+        action_key: &str,
+        result: &ActionResult,
+        cached_blobs: &HashMap<String, Vec<u8>>,
+    ) -> anyhow::Result<bool> {
+        if self.max_entries == 0
+            || self.max_bytes == 0
+            || expected_epoch.is_empty()
+            || result.exit_code != 0
+        {
+            return Ok(false);
+        }
+
+        let excluded_digests: HashSet<&str> = result
+            .outputs
+            .iter()
+            .filter(|out| crate::stub::is_stub_eligible_output(&out.rel_path) || out.is_executable)
+            .map(|out| out.digest.as_str())
+            .collect();
+
+        // Sort deterministically so cumulative-size cutoff is reproducible.
+        let mut sorted_candidates: Vec<(&str, &[u8])> = cached_blobs
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_slice()))
+            .collect();
+        sorted_candidates.sort_unstable_by(|a, b| a.0.cmp(b.0));
+
+        let mut filtered_blobs: BTreeMap<&str, &[u8]> = BTreeMap::new();
+        let mut total_inline_bytes: usize = 0;
+        for (digest, data) in sorted_candidates {
+            if excluded_digests.contains(digest) {
+                continue;
+            }
+            if data.len() > MAX_LOCAL_AC_INLINE_BLOB_BYTES {
+                continue;
+            }
+            let Some(next_total) = total_inline_bytes.checked_add(data.len()) else {
+                continue;
+            };
+            if next_total > MAX_LOCAL_AC_ENTRY_INLINE_TOTAL_BYTES {
+                continue;
+            }
+            total_inline_bytes = next_total;
+            filtered_blobs.insert(digest, data);
+        }
+
+        let result_proto = result.encode_to_vec();
+        let inline_blobs_bin = encode_inline_blobs(&filtered_blobs)?;
+        let entry_bytes =
+            i64::try_from(result_proto.len().saturating_add(inline_blobs_bin.len()))
+                .unwrap_or(i64::MAX);
+
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("local action cache mutex poisoned");
+        let ts = inner.next_ts_ns();
+        let tx = inner.conn.transaction()?;
+
+        let current_epoch: Option<String> = tx
+            .query_row(
+                "SELECT cache_epoch FROM local_ac_meta
+                 WHERE coordinator_url = ?1 AND tenant_scope = ?2",
+                params![coordinator_url, tenant_scope],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if current_epoch.as_deref() != Some(expected_epoch) {
+            return Ok(false);
+        }
+
+        // Never use INSERT OR REPLACE on local_ac_entries: under FOREIGN KEY ... ON DELETE CASCADE,
+        // REPLACE executes DELETE+INSERT and silently wipes sibling workspace rows.
+        tx.execute(
+            "INSERT INTO local_ac_entries (
+                 coordinator_url, tenant_scope, action_key,
+                 result_proto, inline_blobs_bin, entry_bytes, last_accessed_ns
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(coordinator_url, tenant_scope, action_key) DO UPDATE SET
+                 result_proto = excluded.result_proto,
+                 inline_blobs_bin = excluded.inline_blobs_bin,
+                 entry_bytes = excluded.entry_bytes,
+                 last_accessed_ns = excluded.last_accessed_ns",
+            params![
+                coordinator_url,
+                tenant_scope,
+                action_key,
+                result_proto,
+                inline_blobs_bin,
+                entry_bytes,
+                ts,
+            ],
+        )?;
+
+        tx.execute(
+            "INSERT INTO local_ac_workspace_keys (
+                 coordinator_url, tenant_scope, workspace_key, action_key, last_accessed_ns
+             ) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(coordinator_url, tenant_scope, workspace_key, action_key) DO UPDATE SET
+                 last_accessed_ns = excluded.last_accessed_ns",
+            params![coordinator_url, tenant_scope, workspace_key, action_key, ts],
+        )?;
+
+        tx.execute(
+            "DELETE FROM local_ac_output_digests
+             WHERE coordinator_url = ?1 AND tenant_scope = ?2 AND action_key = ?3",
+            params![coordinator_url, tenant_scope, action_key],
+        )?;
+
+        if !result.outputs.is_empty() {
+            let mut stmt = tx.prepare(
+                "INSERT INTO local_ac_output_digests (
+                     coordinator_url, tenant_scope, digest, action_key, is_remote_referenced
+                 ) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(coordinator_url, tenant_scope, digest, action_key) DO UPDATE SET
+                     is_remote_referenced = MAX(
+                         local_ac_output_digests.is_remote_referenced,
+                         excluded.is_remote_referenced
+                     )",
+            )?;
+            for out in &result.outputs {
+                let is_remote_referenced = i64::from(
+                    crate::stub::is_stub_eligible_output(&out.rel_path)
+                        || out.is_executable
+                        || !filtered_blobs.contains_key(out.digest.as_str()),
+                );
+                stmt.execute(params![
+                    coordinator_url,
+                    tenant_scope,
+                    out.digest,
+                    action_key,
+                    is_remote_referenced,
+                ])?;
+            }
+        }
+
+        self.evict_lru_in_tx(&tx)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    fn evict_lru_in_tx(&self, tx: &Transaction<'_>) -> anyhow::Result<()> {
+        let (count, total_bytes): (i64, i64) = tx.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(entry_bytes), 0) FROM local_ac_entries",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let mut count_u64 = u64::try_from(count).unwrap_or(0);
+        let mut bytes_u64 = u64::try_from(total_bytes).unwrap_or(0);
+
+        loop {
+            if count_u64 <= 1 || (count_u64 <= self.max_entries && bytes_u64 <= self.max_bytes) {
+                break;
+            }
+
+            let victim: Option<(String, String, String, i64)> = tx
+                .query_row(
+                    "SELECT coordinator_url, tenant_scope, action_key, entry_bytes
+                     FROM local_ac_entries
+                     ORDER BY last_accessed_ns ASC
+                     LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            let Some((coord_url, scope, key, victim_bytes)) = victim else {
+                break;
+            };
+
+            let deleted = tx.execute(
+                "DELETE FROM local_ac_entries
+                 WHERE coordinator_url = ?1 AND tenant_scope = ?2 AND action_key = ?3",
+                params![coord_url, scope, key],
+            )?;
+            if deleted == 0 {
+                break;
+            }
+
+            count_u64 = count_u64.saturating_sub(1);
+            bytes_u64 = bytes_u64.saturating_sub(u64::try_from(victim_bytes).unwrap_or(0));
+        }
+
+        Ok(())
+    }
+
+    /// Returns up to `limit` unique `is_remote_referenced = 1` output digests belonging to
+    /// `(coordinator_url, tenant_scope, workspace_key)` ordered deterministically via
+    /// `GROUP BY d.digest ORDER BY MAX(w.last_accessed_ns) DESC LIMIT ?4`.
+    pub fn recent_remote_digests_for_workspace(
+        &self,
+        coordinator_url: &str,
+        tenant_scope: &str,
+        workspace_key: &str,
+        limit: usize,
+    ) -> anyhow::Result<Vec<String>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let inner = self
+            .inner
+            .lock()
+            .expect("local action cache mutex poisoned");
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut stmt = inner.conn.prepare(
+            "SELECT d.digest
+             FROM local_ac_output_digests d
+             JOIN local_ac_workspace_keys w
+               ON w.coordinator_url = d.coordinator_url
+              AND w.tenant_scope = d.tenant_scope
+              AND w.action_key = d.action_key
+             WHERE d.coordinator_url = ?1
+               AND d.tenant_scope = ?2
+               AND w.workspace_key = ?3
+               AND d.is_remote_referenced = 1
+             GROUP BY d.digest
+             ORDER BY MAX(w.last_accessed_ns) DESC
+             LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(
+            params![coordinator_url, tenant_scope, workspace_key, limit_i64],
+            |r| r.get::<_, String>(0),
+        )?;
+        let mut digests = Vec::new();
+        for row in rows {
+            digests.push(row?);
+        }
+        Ok(digests)
+    }
+
+    /// Deletes every entry in `(coordinator_url, tenant_scope)` referencing any digest in `digests`
+    /// (cascading to `local_ac_workspace_keys` and `local_ac_output_digests`).
+    pub fn delete_entries_referencing_digests(
+        &self,
+        coordinator_url: &str,
+        tenant_scope: &str,
+        digests: &[String],
+    ) -> anyhow::Result<u64> {
+        if digests.is_empty() {
+            return Ok(0);
+        }
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("local action cache mutex poisoned");
+        let tx = inner.conn.transaction()?;
+        let mut total_deleted = 0u64;
+        let mut seen = HashSet::with_capacity(digests.len());
+        {
+            let mut stmt = tx.prepare(
+                "DELETE FROM local_ac_entries
+                 WHERE coordinator_url = ?1
+                   AND tenant_scope = ?2
+                   AND action_key IN (
+                       SELECT action_key
+                       FROM local_ac_output_digests
+                       WHERE coordinator_url = ?1
+                         AND tenant_scope = ?2
+                         AND digest = ?3
+                   )",
+            )?;
+            for digest in digests {
+                if !seen.insert(digest.as_str()) {
+                    continue;
+                }
+                let deleted = stmt.execute(params![coordinator_url, tenant_scope, digest])?;
+                total_deleted = total_deleted.saturating_add(u64::try_from(deleted).unwrap_or(0));
+            }
+        }
+        tx.commit()?;
+        Ok(total_deleted)
+    }
+}
+
+/// Pure helper: returns the deduplicated list of output digests in `result` that MUST be present in
+/// `session_pinned_digests` for Gate 6:
+/// every output where `crate::stub::is_stub_eligible_output(&out.rel_path) || out.is_executable || !cached_blobs.contains_key(&out.digest)`.
+/// (Identical for both `thin_target = true` and `thin_target = false`, because `cached_blobs` NEVER
+/// contains stub-eligible or executable outputs.)
+pub fn required_remote_digests_for_entry(
+    result: &ActionResult,
+    cached_blobs: &HashMap<String, Vec<u8>>,
+) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out_digests = Vec::new();
+    for out in &result.outputs {
+        if crate::stub::is_stub_eligible_output(&out.rel_path)
+            || out.is_executable
+            || !cached_blobs.contains_key(&out.digest)
+        {
+            if seen.insert(out.digest.as_str()) {
+                out_digests.push(out.digest.clone());
+            }
+        }
+    }
+    out_digests
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::OutputFile;
+
+    fn hex_digest(data: &[u8]) -> String {
+        blake3::hash(data).to_hex().to_string()
+    }
+
+    fn make_output(rel_path: &str, data: &[u8], is_executable: bool) -> (OutputFile, String) {
+        let digest = hex_digest(data);
+        let out = OutputFile {
+            rel_path: rel_path.to_string(),
+            digest: digest.clone(),
+            size_bytes: data.len() as u64,
+            is_executable,
+        };
+        (out, digest)
+    }
+
+    fn make_action_result(exit_code: i32, outputs: Vec<OutputFile>) -> ActionResult {
+        ActionResult {
+            exit_code,
+            stdout: b"ok".to_vec(),
+            stderr: Vec::new(),
+            outputs,
+            linked_glibc: None,
+            orig_compile_ms: 42,
+            orig_worker_speed_score: 1.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
+        }
+    }
+
+    #[test]
+    fn open_creates_missing_parent_dirs_and_epoch_guard_blocks_mismatched_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("nested").join("dir").join("local_ac.db");
+        assert!(!db_path.parent().unwrap().exists());
+
+        let cache = LocalActionCache::open(&db_path, 100, 1024 * 1024).unwrap();
+        assert!(db_path.exists());
+
+        let coord = "http://coord.example:50051";
+        let scope = "legacy";
+        let ws = "git:/repo";
+
+        assert_eq!(cache.get_scope_meta(coord, scope).unwrap(), None);
+
+        let (dep_out, dep_digest) = make_output("libfoo.d", b"libfoo.rlib: src/lib.rs\n", false);
+        let mut blobs = HashMap::new();
+        blobs.insert(dep_digest, b"libfoo.rlib: src/lib.rs\n".to_vec());
+        let ok_res = make_action_result(0, vec![dep_out]);
+
+        // Meta missing -> put_if_epoch_matches returns Ok(false).
+        assert!(
+            !cache
+                .put_if_epoch_matches(coord, scope, ws, "epoch-1", "k1", &ok_res, &blobs)
+                .unwrap()
+        );
+        assert!(cache.get(coord, scope, "k1", None, None).unwrap().is_none());
+
+        // Empty epoch rejected by set_scope_meta & purge_scope_and_set_meta.
+        assert!(cache.set_scope_meta(coord, scope, "", 1024).is_err());
+        assert!(
+            cache
+                .purge_scope_and_set_meta(coord, scope, "", 1024)
+                .is_err()
+        );
+
+        // Set epoch-1.
+        cache.set_scope_meta(coord, scope, "epoch-1", 4096).unwrap();
+        assert_eq!(
+            cache.get_scope_meta(coord, scope).unwrap(),
+            Some(ScopeMeta {
+                cache_epoch: "epoch-1".to_string(),
+                max_cached_binary_bytes: 4096,
+            })
+        );
+
+        // Empty expected_epoch, mismatched epoch, and non-zero exit_code all return Ok(false).
+        assert!(
+            !cache
+                .put_if_epoch_matches(coord, scope, ws, "", "k1", &ok_res, &blobs)
+                .unwrap()
+        );
+        assert!(
+            !cache
+                .put_if_epoch_matches(coord, scope, ws, "epoch-wrong", "k1", &ok_res, &blobs)
+                .unwrap()
+        );
+        let fail_res = make_action_result(1, vec![]);
+        assert!(
+            !cache
+                .put_if_epoch_matches(coord, scope, ws, "epoch-1", "k1", &fail_res, &blobs)
+                .unwrap()
+        );
+
+        // Matching epoch succeeds.
+        assert!(
+            cache
+                .put_if_epoch_matches(coord, scope, ws, "epoch-1", "k1", &ok_res, &blobs)
+                .unwrap()
+        );
+        assert!(cache.get(coord, scope, "k1", None, None).unwrap().is_some());
+
+        // Zero max_entries or max_bytes refuses writes cleanly.
+        let zero_entries = LocalActionCache::open(&db_path, 0, 1024 * 1024).unwrap();
+        assert!(
+            !zero_entries
+                .put_if_epoch_matches(coord, scope, ws, "epoch-1", "k2", &ok_res, &blobs)
+                .unwrap()
+        );
+        let zero_bytes = LocalActionCache::open(&db_path, 100, 0).unwrap();
+        assert!(
+            !zero_bytes
+                .put_if_epoch_matches(coord, scope, ws, "epoch-1", "k2", &ok_res, &blobs)
+                .unwrap()
+        );
+        assert!(cache.get(coord, scope, "k2", None, None).unwrap().is_none());
+
+        // Other scope remains untouched across purge_unepoched_entries & purge_scope_and_set_meta.
+        let other_scope = "tenant-b";
+        cache
+            .set_scope_meta(coord, other_scope, "epoch-b", 8192)
+            .unwrap();
+        assert!(
+            cache
+                .put_if_epoch_matches(coord, other_scope, ws, "epoch-b", "kb", &ok_res, &blobs)
+                .unwrap()
+        );
+
+        // Valid epoch on `scope` -> purge_unepoched_entries removes 0 rows.
+        assert_eq!(cache.purge_unepoched_entries(coord, scope).unwrap(), 0);
+        assert!(cache.get(coord, scope, "k1", None, None).unwrap().is_some());
+
+        // Simulate empty epoch in local_ac_meta for `scope` -> purge_unepoched_entries removes only `scope`.
+        {
+            let inner = cache.inner.lock().unwrap();
+            inner
+                .conn
+                .execute(
+                    "UPDATE local_ac_meta SET cache_epoch = ''
+                     WHERE coordinator_url = ?1 AND tenant_scope = ?2",
+                    params![coord, scope],
+                )
+                .unwrap();
+        }
+        assert_eq!(cache.purge_unepoched_entries(coord, scope).unwrap(), 1);
+        assert!(cache.get(coord, scope, "k1", None, None).unwrap().is_none());
+        assert!(
+            cache
+                .get(coord, other_scope, "kb", None, None)
+                .unwrap()
+                .is_some()
+        );
+
+        // Also test missing meta row (no row at all in local_ac_meta).
+        cache.set_scope_meta(coord, scope, "epoch-1", 4096).unwrap();
+        assert!(
+            cache
+                .put_if_epoch_matches(coord, scope, ws, "epoch-1", "k1", &ok_res, &blobs)
+                .unwrap()
+        );
+        {
+            let inner = cache.inner.lock().unwrap();
+            inner
+                .conn
+                .execute(
+                    "DELETE FROM local_ac_meta
+                     WHERE coordinator_url = ?1 AND tenant_scope = ?2",
+                    params![coord, scope],
+                )
+                .unwrap();
+        }
+        assert_eq!(cache.purge_unepoched_entries(coord, scope).unwrap(), 1);
+        assert!(cache.get(coord, scope, "k1", None, None).unwrap().is_none());
+        assert!(
+            cache
+                .get(coord, other_scope, "kb", None, None)
+                .unwrap()
+                .is_some()
+        );
+
+        // Restore `scope` and verify purge_scope_and_set_meta atomically wipes only `scope`.
+        cache.set_scope_meta(coord, scope, "epoch-1", 4096).unwrap();
+        assert!(
+            cache
+                .put_if_epoch_matches(coord, scope, ws, "epoch-1", "k1", &ok_res, &blobs)
+                .unwrap()
+        );
+        let wiped = cache
+            .purge_scope_and_set_meta(coord, scope, "epoch-2", 16384)
+            .unwrap();
+        assert_eq!(wiped, 1);
+        assert_eq!(
+            cache.get_scope_meta(coord, scope).unwrap(),
+            Some(ScopeMeta {
+                cache_epoch: "epoch-2".to_string(),
+                max_cached_binary_bytes: 16384,
+            })
+        );
+        assert!(cache.get(coord, scope, "k1", None, None).unwrap().is_none());
+        assert!(
+            cache
+                .get(coord, other_scope, "kb", None, None)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn lookup_priority_tenant_isolation_and_blob_exclusions() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("local_ac.db");
+        let cache = LocalActionCache::open(&db_path, 100, 10 * 1024 * 1024).unwrap();
+
+        let coord_a = "http://coord-a:50051";
+        let coord_b = "http://coord-b:50051";
+        let tenant_1 = "aaaa";
+        let tenant_2 = "bbbb";
+        let ws = "git:/repo";
+
+        cache.set_scope_meta(coord_a, tenant_1, "e1", 0).unwrap();
+        cache.set_scope_meta(coord_a, tenant_2, "e2", 0).unwrap();
+        cache.set_scope_meta(coord_b, tenant_1, "e3", 0).unwrap();
+
+        let r_pri = make_action_result(0, vec![]);
+        let r_sec = make_action_result(0, vec![]);
+        let r_bc = make_action_result(0, vec![]);
+        let empty = HashMap::new();
+
+        // Priority order: primary > secondary > bitcode.
+        assert!(
+            cache
+                .put_if_epoch_matches(coord_a, tenant_1, ws, "e1", "k-bc", &r_bc, &empty)
+                .unwrap()
+        );
+        let hit = cache
+            .get(coord_a, tenant_1, "k-pri", Some("k-sec"), Some("k-bc"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit.matched_action_key, "k-bc");
+
+        assert!(
+            cache
+                .put_if_epoch_matches(coord_a, tenant_1, ws, "e1", "k-sec", &r_sec, &empty)
+                .unwrap()
+        );
+        let hit = cache
+            .get(coord_a, tenant_1, "k-pri", Some("k-sec"), Some("k-bc"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit.matched_action_key, "k-sec");
+
+        assert!(
+            cache
+                .put_if_epoch_matches(coord_a, tenant_1, ws, "e1", "k-pri", &r_pri, &empty)
+                .unwrap()
+        );
+        let hit = cache
+            .get(coord_a, tenant_1, "k-pri", Some("k-sec"), Some("k-bc"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit.matched_action_key, "k-pri");
+
+        // Tenant & coordinator isolation.
+        assert!(
+            cache
+                .get(coord_a, tenant_2, "k-pri", Some("k-sec"), Some("k-bc"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            cache
+                .get(coord_b, tenant_1, "k-pri", Some("k-sec"), Some("k-bc"))
+                .unwrap()
+                .is_none()
+        );
+
+        // Corrupt inline_blobs_bin auto-deletes corrupt row and falls through to secondary.
+        {
+            let inner = cache.inner.lock().unwrap();
+            inner
+                .conn
+                .execute(
+                    "UPDATE local_ac_entries SET inline_blobs_bin = X'01000000deadbeef'
+                     WHERE coordinator_url = ?1 AND tenant_scope = ?2 AND action_key = 'k-pri'",
+                    params![coord_a, tenant_1],
+                )
+                .unwrap();
+        }
+        let hit = cache
+            .get(coord_a, tenant_1, "k-pri", Some("k-sec"), Some("k-bc"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit.matched_action_key, "k-sec");
+        assert!(
+            cache
+                .get(coord_a, tenant_1, "k-pri", None, None)
+                .unwrap()
+                .is_none()
+        );
+
+        // Also verify BLAKE3 tampering inside inline_blobs_bin fails decode & auto-deletes row.
+        let dep_data = b"foo.rlib: src/lib.rs\n";
+        let (dep_out, dep_digest) = make_output("foo.d", dep_data, false);
+        let mut blobs = HashMap::new();
+        blobs.insert(dep_digest.clone(), dep_data.to_vec());
+        let res_dep = make_action_result(0, vec![dep_out]);
+        assert!(
+            cache
+                .put_if_epoch_matches(coord_a, tenant_1, ws, "e1", "k-tamper", &res_dep, &blobs)
+                .unwrap()
+        );
+        {
+            let inner = cache.inner.lock().unwrap();
+            let mut bin: Vec<u8> = inner
+                .conn
+                .query_row(
+                    "SELECT inline_blobs_bin FROM local_ac_entries
+                     WHERE coordinator_url = ?1 AND tenant_scope = ?2 AND action_key = 'k-tamper'",
+                    params![coord_a, tenant_1],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let last = bin.len() - 1;
+            bin[last] ^= 0xFF;
+            inner
+                .conn
+                .execute(
+                    "UPDATE local_ac_entries SET inline_blobs_bin = ?3
+                     WHERE coordinator_url = ?1 AND tenant_scope = ?2 AND action_key = 'k-tamper'",
+                    params![coord_a, tenant_1, bin],
+                )
+                .unwrap();
+        }
+        assert!(
+            cache
+                .get(coord_a, tenant_1, "k-tamper", None, None)
+                .unwrap()
+                .is_none()
+        );
+
+        // Blob exclusions: .rlib, .rmeta, .so, .dylib, *.rcgu.o, AND small is_executable == true
+        // must NEVER be persisted in cached_blobs, and MUST be marked is_remote_referenced = 1.
+        let rlib_bytes = b"small rlib";
+        let rmeta_bytes = b"small rmeta";
+        let so_bytes = b"small so";
+        let dylib_bytes = b"small dylib";
+        let rcgu_bytes = b"small rcgu";
+        let exec_bytes = b"\x7fELFsmall-bin";
+        let d_bytes = b"crate.rlib: src/lib.rs\n";
+
+        let (rlib_out, rlib_digest) = make_output("libcrate.rlib", rlib_bytes, false);
+        let (rmeta_out, rmeta_digest) = make_output("libcrate.rmeta", rmeta_bytes, false);
+        let (so_out, so_digest) = make_output("libcrate.so", so_bytes, false);
+        let (dylib_out, dylib_digest) = make_output("libcrate.dylib", dylib_bytes, false);
+        let (rcgu_out, rcgu_digest) = make_output("crate.1234.rcgu.o", rcgu_bytes, false);
+        let (exec_out, exec_digest) = make_output("my_bin", exec_bytes, true);
+        let (d_out, d_digest) = make_output("crate.d", d_bytes, false);
+
+        let mut mixed_blobs = HashMap::new();
+        mixed_blobs.insert(rlib_digest.clone(), rlib_bytes.to_vec());
+        mixed_blobs.insert(rmeta_digest.clone(), rmeta_bytes.to_vec());
+        mixed_blobs.insert(so_digest.clone(), so_bytes.to_vec());
+        mixed_blobs.insert(dylib_digest.clone(), dylib_bytes.to_vec());
+        mixed_blobs.insert(rcgu_digest.clone(), rcgu_bytes.to_vec());
+        mixed_blobs.insert(exec_digest.clone(), exec_bytes.to_vec());
+        mixed_blobs.insert(d_digest.clone(), d_bytes.to_vec());
+
+        let mixed_res = make_action_result(
+            0,
+            vec![
+                rlib_out,
+                rmeta_out,
+                so_out,
+                dylib_out,
+                rcgu_out,
+                exec_out,
+                d_out,
+            ],
+        );
+        assert!(
+            cache
+                .put_if_epoch_matches(
+                    coord_a,
+                    tenant_1,
+                    ws,
+                    "e1",
+                    "k-mixed",
+                    &mixed_res,
+                    &mixed_blobs
+                )
+                .unwrap()
+        );
+
+        let loaded = cache
+            .get(coord_a, tenant_1, "k-mixed", None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.cached_blobs.len(), 1);
+        assert_eq!(
+            loaded.cached_blobs.get(&d_digest).map(Vec::as_slice),
+            Some(d_bytes.as_slice())
+        );
+        assert!(!loaded.cached_blobs.contains_key(&rlib_digest));
+        assert!(!loaded.cached_blobs.contains_key(&rmeta_digest));
+        assert!(!loaded.cached_blobs.contains_key(&so_digest));
+        assert!(!loaded.cached_blobs.contains_key(&dylib_digest));
+        assert!(!loaded.cached_blobs.contains_key(&rcgu_digest));
+        assert!(!loaded.cached_blobs.contains_key(&exec_digest));
+
+        let req_remote = required_remote_digests_for_entry(&loaded.result, &loaded.cached_blobs);
+        assert_eq!(
+            req_remote,
+            vec![
+                rlib_digest,
+                rmeta_digest,
+                so_digest,
+                dylib_digest,
+                rcgu_digest,
+                exec_digest,
+            ]
+        );
+
+        // Cumulative MAX_LOCAL_AC_ENTRY_INLINE_TOTAL_BYTES cap (5 x 256 KiB -> 4 kept, 1 remote).
+        let mut cap_outputs = Vec::new();
+        let mut cap_blobs = HashMap::new();
+        for i in 0u8..5 {
+            let data = vec![i + 1; MAX_LOCAL_AC_INLINE_BLOB_BYTES];
+            let (out, dig) = make_output(&format!("part_{i}.d"), &data, false);
+            cap_outputs.push(out);
+            cap_blobs.insert(dig, data);
+        }
+        let cap_res = make_action_result(0, cap_outputs);
+        assert!(
+            cache
+                .put_if_epoch_matches(coord_a, tenant_1, ws, "e1", "k-cap", &cap_res, &cap_blobs)
+                .unwrap()
+        );
+        let cap_loaded = cache
+            .get(coord_a, tenant_1, "k-cap", None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cap_loaded.cached_blobs.len(), 4);
+        assert_eq!(
+            required_remote_digests_for_entry(&cap_loaded.result, &cap_loaded.cached_blobs).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn many_to_many_workspace_membership_and_recent_remote_digests_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("local_ac.db");
+        let cache = LocalActionCache::open(&db_path, 100, 10 * 1024 * 1024).unwrap();
+
+        let coord = "http://coord:50051";
+        let scope = "legacy";
+        let ws_a = "git:/worktrees/repo-a";
+        let ws_b = "git:/worktrees/repo-b";
+        cache.set_scope_meta(coord, scope, "ep1", 0).unwrap();
+
+        let rlib_a = b"shared rlib bytes";
+        let exec_a = b"shared tiny exec";
+        let d_a = b"shared.d";
+        let big_d = vec![b'x'; MAX_LOCAL_AC_INLINE_BLOB_BYTES + 1];
+
+        let (out_rlib, dig_rlib) = make_output("libshared.rlib", rlib_a, false);
+        let (out_exec, dig_exec) = make_output("shared_tool", exec_a, true);
+        let (out_d, dig_d) = make_output("shared.d", d_a, false);
+        let (out_big_d, dig_big_d) = make_output("big.d", &big_d, false);
+
+        // Two outputs sharing the same 0-byte digest (one .d, one executable) must not fail UNIQUE
+        // and must mark is_remote_referenced = 1 and exclude from cached_blobs.
+        let empty_bytes = b"";
+        let (out_zero_1, dig_zero) = make_output("zero1.d", empty_bytes, false);
+        let (out_zero_2, _) = make_output("zero2_exec", empty_bytes, true);
+
+        let mut blobs = HashMap::new();
+        blobs.insert(dig_rlib.clone(), rlib_a.to_vec());
+        blobs.insert(dig_exec.clone(), exec_a.to_vec());
+        blobs.insert(dig_d.clone(), d_a.to_vec());
+        blobs.insert(dig_big_d.clone(), big_d);
+        blobs.insert(dig_zero.clone(), empty_bytes.to_vec());
+
+        let shared_res = make_action_result(
+            0,
+            vec![
+                out_rlib, out_exec, out_d, out_big_d, out_zero_1, out_zero_2,
+            ],
+        );
+
+        // Repo A writes shared action key.
+        assert!(
+            cache
+                .put_if_epoch_matches(coord, scope, ws_a, "ep1", "k-shared", &shared_res, &blobs)
+                .unwrap()
+        );
+        // Repo B updates the same action key via put_if_epoch_matches -> must NOT wipe Repo A's row!
+        assert!(
+            cache
+                .put_if_epoch_matches(coord, scope, ws_b, "ep1", "k-shared", &shared_res, &blobs)
+                .unwrap()
+        );
+
+        let loaded = cache
+            .get(coord, scope, "k-shared", None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.cached_blobs.len(), 1);
+        assert!(loaded.cached_blobs.contains_key(&dig_d));
+        assert!(!loaded.cached_blobs.contains_key(&dig_zero));
+        assert!(!loaded.cached_blobs.contains_key(&dig_big_d));
+
+        // Both Repo A and Repo B see all 4 remote-referenced digests (and NOT dig_d).
+        let remote_a = cache
+            .recent_remote_digests_for_workspace(coord, scope, ws_a, 10)
+            .unwrap();
+        let remote_b = cache
+            .recent_remote_digests_for_workspace(coord, scope, ws_b, 10)
+            .unwrap();
+        let expected_set: HashSet<String> = [
+            dig_rlib.clone(),
+            dig_exec.clone(),
+            dig_big_d.clone(),
+            dig_zero.clone(),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            remote_a.iter().cloned().collect::<HashSet<_>>(),
+            expected_set
+        );
+        assert_eq!(
+            remote_b.iter().cloned().collect::<HashSet<_>>(),
+            expected_set
+        );
+        assert!(!remote_a.contains(&dig_d));
+
+        // Add a newer entry ONLY in Repo A, then touch_hit k-shared in Repo A to verify ordering + limit.
+        let (newer_out, dig_newer) = make_output("libnewer.rlib", b"newer-rlib", false);
+        let newer_res = make_action_result(0, vec![newer_out]);
+        assert!(
+            cache
+                .put_if_epoch_matches(
+                    coord,
+                    scope,
+                    ws_a,
+                    "ep1",
+                    "k-newer",
+                    &newer_res,
+                    &HashMap::new()
+                )
+                .unwrap()
+        );
+        let top1 = cache
+            .recent_remote_digests_for_workspace(coord, scope, ws_a, 1)
+            .unwrap();
+        assert_eq!(top1, vec![dig_newer.clone()]);
+
+        // Touch k-shared on Repo A -> k-shared digests move ahead of k-newer.
+        cache.touch_hit(coord, scope, ws_a, "k-shared").unwrap();
+        let ordered = cache
+            .recent_remote_digests_for_workspace(coord, scope, ws_a, 5)
+            .unwrap();
+        assert_eq!(ordered.len(), 5);
+        assert_eq!(ordered.last().unwrap(), &dig_newer);
+
+        // touch_hit on a missing/evicted action_key must succeed without FK failure.
+        cache.touch_hit(coord, scope, ws_a, "k-evicted").unwrap();
+    }
+
+    #[test]
+    fn lru_eviction_and_delete_entries_referencing_digests() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("local_ac.db");
+
+        // 1. max_entries = 2 eviction + cascade check.
+        let cache = LocalActionCache::open(&db_path, 2, 10 * 1024 * 1024).unwrap();
+        let coord = "http://coord:50051";
+        let scope = "legacy";
+        let ws = "git:/repo";
+        cache.set_scope_meta(coord, scope, "ep1", 0).unwrap();
+
+        let (o1, d1) = make_output("lib1.rlib", b"rlib1", false);
+        let (o2, d2) = make_output("lib2.rlib", b"rlib2", false);
+        let (o3, d3) = make_output("lib3.rlib", b"rlib3", false);
+        let empty = HashMap::new();
+
+        assert!(
+            cache
+                .put_if_epoch_matches(
+                    coord,
+                    scope,
+                    ws,
+                    "ep1",
+                    "k1",
+                    &make_action_result(0, vec![o1.clone()]),
+                    &empty
+                )
+                .unwrap()
+        );
+        assert!(
+            cache
+                .put_if_epoch_matches(
+                    coord,
+                    scope,
+                    ws,
+                    "ep1",
+                    "k2",
+                    &make_action_result(0, vec![o2.clone()]),
+                    &empty
+                )
+                .unwrap()
+        );
+        // Touch k1 so k2 becomes LRU.
+        cache.touch_hit(coord, scope, ws, "k1").unwrap();
+        // Insert k3 -> evicts k2.
+        assert!(
+            cache
+                .put_if_epoch_matches(
+                    coord,
+                    scope,
+                    ws,
+                    "ep1",
+                    "k3",
+                    &make_action_result(0, vec![o3.clone()]),
+                    &empty
+                )
+                .unwrap()
+        );
+
+        assert!(cache.get(coord, scope, "k1", None, None).unwrap().is_some());
+        assert!(cache.get(coord, scope, "k2", None, None).unwrap().is_none());
+        assert!(cache.get(coord, scope, "k3", None, None).unwrap().is_some());
+
+        let rem = cache
+            .recent_remote_digests_for_workspace(coord, scope, ws, 10)
+            .unwrap();
+        assert_eq!(
+            rem.iter().cloned().collect::<HashSet<_>>(),
+            [d1.clone(), d3.clone()].into_iter().collect()
+        );
+        assert!(!rem.contains(&d2));
+
+        // 2. max_bytes eviction.
+        let byte_db = dir.path().join("local_ac_bytes.db");
+        let small_blob_a = vec![b'a'; 128];
+        let small_blob_b = vec![b'b'; 128];
+        let (bd_a, dig_a) = make_output("a.d", &small_blob_a, false);
+        let (bd_b, dig_b) = make_output("b.d", &small_blob_b, false);
+        let mut blobs_a = HashMap::new();
+        blobs_a.insert(dig_a, small_blob_a);
+        let mut blobs_b = HashMap::new();
+        blobs_b.insert(dig_b, small_blob_b);
+        let res_a = make_action_result(0, vec![bd_a]);
+        let res_b = make_action_result(0, vec![bd_b]);
+        let single_entry_bytes =
+            (res_a.encode_to_vec().len() + 4 + 4 + 64 + 4 + 128) as u64;
+
+        let byte_cache =
+            LocalActionCache::open(&byte_db, 100, single_entry_bytes + 16).unwrap();
+        byte_cache.set_scope_meta(coord, scope, "ep1", 0).unwrap();
+        assert!(
+            byte_cache
+                .put_if_epoch_matches(coord, scope, ws, "ep1", "ka", &res_a, &blobs_a)
+                .unwrap()
+        );
+        assert!(
+            byte_cache
+                .put_if_epoch_matches(coord, scope, ws, "ep1", "kb", &res_b, &blobs_b)
+                .unwrap()
+        );
+        assert!(
+            byte_cache
+                .get(coord, scope, "ka", None, None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            byte_cache
+                .get(coord, scope, "kb", None, None)
+                .unwrap()
+                .is_some()
+        );
+
+        // 3. delete_entries_referencing_digests removes only entries referencing matching digests.
+        let del_db = dir.path().join("local_ac_del.db");
+        let del_cache = LocalActionCache::open(&del_db, 100, 10 * 1024 * 1024).unwrap();
+        del_cache.set_scope_meta(coord, scope, "ep1", 0).unwrap();
+
+        let (x1, dx1) = make_output("libx1.rlib", b"x1", false);
+        let (x2, dx2) = make_output("libx2.rlib", b"x2", false);
+        let (x3, dx3) = make_output("libx3.rlib", b"x3", false);
+        let (x4, dx4) = make_output("libx4.rlib", b"x4", false);
+
+        assert!(
+            del_cache
+                .put_if_epoch_matches(
+                    coord,
+                    scope,
+                    ws,
+                    "ep1",
+                    "e1",
+                    &make_action_result(0, vec![x1, x2.clone()]),
+                    &empty
+                )
+                .unwrap()
+        );
+        assert!(
+            del_cache
+                .put_if_epoch_matches(
+                    coord,
+                    scope,
+                    ws,
+                    "ep1",
+                    "e2",
+                    &make_action_result(0, vec![x2, x3]),
+                    &empty
+                )
+                .unwrap()
+        );
+        assert!(
+            del_cache
+                .put_if_epoch_matches(
+                    coord,
+                    scope,
+                    ws,
+                    "ep1",
+                    "e3",
+                    &make_action_result(0, vec![x4]),
+                    &empty
+                )
+                .unwrap()
+        );
+
+        let deleted = del_cache
+            .delete_entries_referencing_digests(coord, scope, &[dx2, "missing".to_string()])
+            .unwrap();
+        assert_eq!(deleted, 2);
+        assert!(
+            del_cache
+                .get(coord, scope, "e1", None, None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            del_cache
+                .get(coord, scope, "e2", None, None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            del_cache
+                .get(coord, scope, "e3", None, None)
+                .unwrap()
+                .is_some()
+        );
+
+        let remaining_digests = del_cache
+            .recent_remote_digests_for_workspace(coord, scope, ws, 10)
+            .unwrap();
+        assert_eq!(remaining_digests, vec![dx4]);
+        assert!(!remaining_digests.contains(&dx1));
+        assert!(!remaining_digests.contains(&dx3));
+    }
+}
