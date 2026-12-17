@@ -24,8 +24,7 @@ use crate::client::collect::{
     ClippyConfigSource, CollectOptions, WorkspaceRootManifest,
     append_in_target_native_so_stubs_daemon, attach_ws_manifest_entry,
     detect_is_workspace_crate, discover_clippy_config, discover_workspace_root_manifest,
-    remove_ws_manifest_entry, try_collect_cargo_inputs_with_daemon_options,
-    try_collect_cargo_inputs_with_options,
+    try_collect_cargo_inputs_with_daemon_options, try_collect_cargo_inputs_with_options,
 };
 use crate::client::daemon::{
     ClientShardsEvent, ClusterCapabilities, DaemonClient, ExecuteRemoteStreamEvent,
@@ -2596,7 +2595,27 @@ async fn run_wrap_traced(
 
             let mut ws_manifest_bytes_len: Option<u64> = None;
             let mut ws_manifest_host_path: Option<PathBuf> = None;
-            if daemon_caps.is_some_and(|c| c.has_ws_manifest_worker)
+            let mut real_ws_manifest_root = String::new();
+            if preserve_manifest_env_paths {
+                crate::client::remote_exec::sync_preserved_real_ws_manifest(
+                    &mut collected.input_manifest,
+                    &mut collected.source_bytes,
+                    &mut real_ws_manifest_root,
+                    &mut collected.blob_paths,
+                    &mut ws_manifest_host_path,
+                    &mut ws_manifest_bytes_len,
+                    &mut cached_ws_manifest,
+                    daemon_caps.is_some_and(|c| c.has_real_ws_manifest_worker),
+                    is_workspace_crate,
+                    classified.has_user_src_remap,
+                    manifest_dir,
+                    cwd,
+                    out_dir_env,
+                    preserve_out_dir_env_path,
+                    config.client.max_source_bytes,
+                    trace.as_mut(),
+                );
+            } else if daemon_caps.is_some_and(|c| c.has_ws_manifest_worker)
                 && ws_rel
                     .as_deref()
                     .is_some_and(crate::action_key::can_stage_ws_manifest_for_rel)
@@ -2681,7 +2700,7 @@ async fn run_wrap_traced(
                     DriverKind::Rustc as i32
                 },
                 rustdoc_merge_mode: crate::proto::RustdocMergeMode::RustdocMergeDefault as i32,
-        real_ws_manifest_root: String::new(),
+                real_ws_manifest_root,
             };
 
             let mut mapping = PathMapping {
@@ -3390,16 +3409,24 @@ async fn run_wrap_traced(
                             );
                             mapping.canonical_manifest_dir = None;
                             mapping.canonical_ws_root = None;
-                            if crate::action_key::request_has_ws_manifest(&req) {
-                                remove_ws_manifest_entry(&mut req.input_manifest);
-                                if let Some(len) = ws_manifest_bytes_len {
-                                    req.source_bytes = req.source_bytes.saturating_sub(len);
-                                }
-                                if let Some(t) = trace.as_mut() {
-                                    t.set_input_files(req.input_manifest.len() as u32);
-                                }
-                            }
-                            mapping.ws_manifest_host_path = None;
+                            crate::client::remote_exec::sync_preserved_real_ws_manifest(
+                                &mut req.input_manifest,
+                                &mut req.source_bytes,
+                                &mut req.real_ws_manifest_root,
+                                &mut collected.blob_paths,
+                                &mut mapping.ws_manifest_host_path,
+                                &mut ws_manifest_bytes_len,
+                                &mut cached_ws_manifest,
+                                daemon_caps.is_some_and(|c| c.has_real_ws_manifest_worker),
+                                is_workspace_crate,
+                                classified.has_user_src_remap,
+                                manifest_dir,
+                                cwd,
+                                out_dir_env,
+                                preserve_out_dir_env_path,
+                                config.client.max_source_bytes,
+                                trace.as_mut(),
+                            );
                             continue 'reactive;
                         }
                         break 'reactive AttemptOutcome::Fallback {
@@ -3478,6 +3505,27 @@ async fn run_wrap_traced(
                                 &extra_dep_args,
                                 forced_split_debuginfo,
                             );
+                            if preserve_manifest_env_paths && !req.real_ws_manifest_root.is_empty()
+                            {
+                                crate::client::remote_exec::sync_preserved_real_ws_manifest(
+                                    &mut req.input_manifest,
+                                    &mut req.source_bytes,
+                                    &mut req.real_ws_manifest_root,
+                                    &mut collected.blob_paths,
+                                    &mut mapping.ws_manifest_host_path,
+                                    &mut ws_manifest_bytes_len,
+                                    &mut cached_ws_manifest,
+                                    daemon_caps.is_some_and(|c| c.has_real_ws_manifest_worker),
+                                    is_workspace_crate,
+                                    classified.has_user_src_remap,
+                                    manifest_dir,
+                                    cwd,
+                                    out_dir_env,
+                                    preserve_out_dir_env_path,
+                                    config.client.max_source_bytes,
+                                    trace.as_mut(),
+                                );
+                            }
                             continue 'reactive;
                         }
                         break 'reactive AttemptOutcome::Fallback {
@@ -3560,16 +3608,24 @@ async fn run_wrap_traced(
                             );
                             mapping.canonical_manifest_dir = None;
                             mapping.canonical_ws_root = None;
-                            if crate::action_key::request_has_ws_manifest(&req) {
-                                remove_ws_manifest_entry(&mut req.input_manifest);
-                                if let Some(len) = ws_manifest_bytes_len {
-                                    req.source_bytes = req.source_bytes.saturating_sub(len);
-                                }
-                                if let Some(t) = trace.as_mut() {
-                                    t.set_input_files(req.input_manifest.len() as u32);
-                                }
-                            }
-                            mapping.ws_manifest_host_path = None;
+                            crate::client::remote_exec::sync_preserved_real_ws_manifest(
+                                &mut req.input_manifest,
+                                &mut req.source_bytes,
+                                &mut req.real_ws_manifest_root,
+                                &mut collected.blob_paths,
+                                &mut mapping.ws_manifest_host_path,
+                                &mut ws_manifest_bytes_len,
+                                &mut cached_ws_manifest,
+                                daemon_caps.is_some_and(|c| c.has_real_ws_manifest_worker),
+                                is_workspace_crate,
+                                classified.has_user_src_remap,
+                                manifest_dir,
+                                cwd,
+                                out_dir_env,
+                                preserve_out_dir_env_path,
+                                config.client.max_source_bytes,
+                                trace.as_mut(),
+                            );
                             continue 'reactive;
                         }
                         break 'reactive AttemptOutcome::Fallback {
@@ -11327,6 +11383,7 @@ mod tests {
             has_out_dir_mount_worker: false,
             has_workspace_layout_worker: false,
             has_ws_manifest_worker: false,
+            has_real_ws_manifest_worker: false,
             has_clippy_worker: false,
             has_rustdoc_worker: false,
             has_auto_install_worker: false,

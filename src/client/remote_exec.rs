@@ -16,7 +16,7 @@ use crate::cas::{
 use crate::client::classify::{SearchDir, lexical_normalize};
 use crate::client::collect::{
     WorkspaceRootManifest, append_in_target_native_so_stubs_sync, attach_ws_manifest_entry,
-    remove_ws_manifest_entry,
+    discover_workspace_root_manifest, remove_ws_manifest_entry,
 };
 use crate::client::daemon::{
     ClusterCapabilities, PipelinedMetadataDelivery, RemoteDaemonOutcome,
@@ -53,7 +53,7 @@ use crate::proto::execution_service_client::ExecutionServiceClient;
 use crate::proto::{
     ActionResult, BlobChunk, CANONICAL_PREFIX, DownloadBlobRequest, ExecuteRequest,
     FindMissingBlobsRequest, GetActionResultRequest, GetClusterStatusRequest,
-    HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, InlineBlob, LinkMode,
+    HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputFile, LinkMode,
     MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, execute_event,
 };
 use crate::stub::{StubArtifactKind, StubMetadata, is_stub_eligible_output, write_stub_atomic};
@@ -1603,6 +1603,102 @@ pub(crate) struct DirectManifestEnvCtx<'a> {
     pub(crate) ws_manifest: Option<&'a WorkspaceRootManifest>,
 }
 
+/// Returns `Some(real_ws_root_string)` iff `wm.host_path.parent()` is a valid strict
+/// ancestor of `real_manifest_dir` (passing `validate_real_ws_manifest_root` against
+/// optional `real_out_dir`). Returns `None` conservatively if `real_out_dir` is `Some(p)`
+/// whose normalized path is non-UTF-8.
+pub(crate) fn eligible_real_ws_manifest_root(
+    wm: &WorkspaceRootManifest,
+    manifest_dir: &Path,
+    cwd: &Path,
+    real_out_dir: Option<&Path>,
+) -> Option<String> {
+    let ws_root_dir = wm.host_path.parent()?;
+    let ws_root_norm = lexical_normalize(ws_root_dir);
+    let ws_root_str = ws_root_norm.to_str()?;
+
+    let cwd_norm = lexical_normalize(cwd);
+    let mdir_norm = lexical_normalize(&cwd_norm.join(manifest_dir));
+    let mdir_str = mdir_norm.to_str()?;
+
+    let out_dir_norm = real_out_dir.map(|p| lexical_normalize(&cwd_norm.join(p)));
+    let out_dir_str = match out_dir_norm.as_ref() {
+        Some(p) => Some(p.to_str()?),
+        None => None,
+    };
+
+    crate::coordinator::validate::validate_real_ws_manifest_root(
+        ws_root_str,
+        mdir_str,
+        out_dir_str,
+    )
+    .ok()?;
+    Some(ws_root_str.to_string())
+}
+
+/// Attaches or strips `ws_manifest/Cargo.toml` and `real_ws_manifest_root` when
+/// `preserve_manifest_env_paths` is active, keeping `blob_paths` and `source_bytes` in sync.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sync_preserved_real_ws_manifest(
+    input_manifest: &mut Vec<InputFile>,
+    source_bytes: &mut u64,
+    real_ws_manifest_root: &mut String,
+    blob_paths: &mut HashMap<String, PathBuf>,
+    ws_manifest_host_path: &mut Option<PathBuf>,
+    ws_manifest_bytes_len: &mut Option<u64>,
+    cached_ws_manifest: &mut Option<Option<WorkspaceRootManifest>>,
+    has_real_ws_manifest_worker: bool,
+    is_workspace_crate: bool,
+    has_user_src_remap: bool,
+    manifest_dir: Option<&Path>,
+    cwd: &Path,
+    out_dir_env: Option<&Path>,
+    preserve_out_dir_env_path: bool,
+    max_source_bytes: u64,
+    trace: Option<&mut TraceSession>,
+) {
+    let had_ws_manifest = input_manifest
+        .iter()
+        .any(|f| f.canonical_path == crate::action_key::WS_MANIFEST_CANONICAL_PATH);
+    if has_real_ws_manifest_worker
+        && is_workspace_crate
+        && !has_user_src_remap
+        && let Some(mdir) = manifest_dir
+        && let Some(wm) = cached_ws_manifest
+            .get_or_insert_with(|| discover_workspace_root_manifest(mdir, cwd, max_source_bytes))
+            .as_ref()
+        && let Some(real_ws_root) = eligible_real_ws_manifest_root(
+            wm,
+            mdir,
+            cwd,
+            preserve_out_dir_env_path.then_some(out_dir_env).flatten(),
+        )
+        && (had_ws_manifest || source_bytes.saturating_add(wm.bytes.len() as u64) <= max_source_bytes)
+    {
+        blob_paths.insert(wm.digest.clone(), wm.host_path.clone());
+        attach_ws_manifest_entry(input_manifest, wm);
+        if !had_ws_manifest {
+            *source_bytes = source_bytes.saturating_add(wm.bytes.len() as u64);
+        }
+        *ws_manifest_bytes_len = Some(wm.bytes.len() as u64);
+        if let Some(t) = trace {
+            t.set_input_files(input_manifest.len() as u32);
+        }
+        *real_ws_manifest_root = real_ws_root;
+        *ws_manifest_host_path = None;
+    } else {
+        if had_ws_manifest {
+            remove_ws_manifest_entry(input_manifest);
+            *source_bytes = source_bytes.saturating_sub(ws_manifest_bytes_len.take().unwrap_or(0));
+            if let Some(t) = trace {
+                t.set_input_files(input_manifest.len() as u32);
+            }
+        }
+        real_ws_manifest_root.clear();
+        *ws_manifest_host_path = None;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_direct_layout_and_env(
     req: &mut ExecuteRequest,
@@ -1616,6 +1712,7 @@ fn apply_direct_layout_and_env(
     preserve_out_dir_env_path: bool,
     has_workspace_layout_worker: bool,
     has_ws_manifest_worker: bool,
+    has_real_ws_manifest_worker: bool,
 ) {
     let ws_rel = if preserve_manifest_env_paths
         || !has_workspace_layout_worker
@@ -1668,19 +1765,48 @@ fn apply_direct_layout_and_env(
         manifest_env_ctx.extra_dep_args,
         manifest_env_ctx.forced_split_debuginfo,
     );
-    let want_ws_manifest = has_ws_manifest_worker
+    let want_canonical_ws = !preserve_manifest_env_paths
+        && has_ws_manifest_worker
         && ws_rel
             .as_deref()
-            .is_some_and(crate::action_key::can_stage_ws_manifest_for_rel)
-        && manifest_env_ctx.ws_manifest.is_some();
+            .is_some_and(crate::action_key::can_stage_ws_manifest_for_rel);
+    let real_ws_root = if preserve_manifest_env_paths
+        && has_real_ws_manifest_worker
+        && manifest_env_ctx.is_workspace_crate
+        && !manifest_env_ctx.has_user_src_remap
+    {
+        manifest_dir.and_then(|mdir| {
+            manifest_env_ctx.ws_manifest.and_then(|wm| {
+                eligible_real_ws_manifest_root(
+                    wm,
+                    mdir,
+                    cwd,
+                    preserve_out_dir_env_path
+                        .then_some(manifest_env_ctx.out_dir_env)
+                        .flatten(),
+                )
+            })
+        })
+    } else {
+        None
+    };
     let had_ws_manifest = crate::action_key::request_has_ws_manifest(req);
-    if want_ws_manifest {
-        let wm = manifest_env_ctx.ws_manifest.unwrap();
+    if let Some(wm) = manifest_env_ctx.ws_manifest
+        && (want_canonical_ws || real_ws_root.is_some())
+        && (had_ws_manifest
+            || req.source_bytes.saturating_add(wm.bytes.len() as u64)
+                <= config.client.max_source_bytes)
+    {
         attach_ws_manifest_entry(&mut req.input_manifest, wm);
         if !had_ws_manifest {
             req.source_bytes = req.source_bytes.saturating_add(wm.bytes.len() as u64);
         }
-        mapping.ws_manifest_host_path = Some(wm.host_path.clone());
+        req.real_ws_manifest_root = real_ws_root.unwrap_or_default();
+        mapping.ws_manifest_host_path = if want_canonical_ws {
+            Some(wm.host_path.clone())
+        } else {
+            None
+        };
     } else {
         if had_ws_manifest {
             remove_ws_manifest_entry(&mut req.input_manifest);
@@ -1688,6 +1814,7 @@ fn apply_direct_layout_and_env(
                 req.source_bytes = req.source_bytes.saturating_sub(wm.bytes.len() as u64);
             }
         }
+        req.real_ws_manifest_root.clear();
         mapping.ws_manifest_host_path = None;
     }
     mapping.canonical_manifest_dir = canon_mdir;
@@ -1839,12 +1966,8 @@ pub(crate) async fn try_remote_execute(
         preserve_out_dir_env_path,
         caps.has_workspace_layout_worker,
         caps.has_ws_manifest_worker,
+        caps.has_real_ws_manifest_worker,
     );
-    if crate::action_key::request_has_ws_manifest(&req)
-        && let Some(wm) = manifest_env_ctx.ws_manifest
-    {
-        blobs.insert(wm.digest.clone(), wm.bytes.clone());
-    }
 
     if is_remote_link {
         base_data = if should_prepare_base_sysroot(
@@ -2084,6 +2207,7 @@ pub(crate) async fn try_remote_execute(
                                 preserve_out_dir_env_path,
                                 caps.has_workspace_layout_worker,
                                 caps.has_ws_manifest_worker,
+                                caps.has_real_ws_manifest_worker,
                             );
                             continue 'reactive;
                         }
@@ -2126,6 +2250,7 @@ pub(crate) async fn try_remote_execute(
                                 true,
                                 caps.has_workspace_layout_worker,
                                 caps.has_ws_manifest_worker,
+                                caps.has_real_ws_manifest_worker,
                             );
                             continue 'reactive;
                         }
@@ -2161,6 +2286,7 @@ pub(crate) async fn try_remote_execute(
                                 preserve_out_dir_env_path,
                                 caps.has_workspace_layout_worker,
                                 caps.has_ws_manifest_worker,
+                                caps.has_real_ws_manifest_worker,
                             );
                             continue 'reactive;
                         }
@@ -2175,6 +2301,12 @@ pub(crate) async fn try_remote_execute(
                     Err(MaterializeError::Other(err)) => return Err(err),
                 }
             }
+        }
+
+        if crate::action_key::request_has_ws_manifest(&req)
+            && let Some(wm) = manifest_env_ctx.ws_manifest
+        {
+            blobs.insert(wm.digest.clone(), wm.bytes.clone());
         }
 
         let mut all_digests: Vec<String> = Vec::with_capacity(blobs.len() + stub_input_paths.len());
@@ -2326,6 +2458,7 @@ pub(crate) async fn try_remote_execute(
                                             preserve_out_dir_env_path,
                                             caps.has_workspace_layout_worker,
                                             caps.has_ws_manifest_worker,
+                                            caps.has_real_ws_manifest_worker,
                                         );
                                         continue 'reactive;
                                     }
@@ -2368,6 +2501,7 @@ pub(crate) async fn try_remote_execute(
                                             true,
                                             caps.has_workspace_layout_worker,
                                             caps.has_ws_manifest_worker,
+                                            caps.has_real_ws_manifest_worker,
                                         );
                                         continue 'reactive;
                                     }
@@ -2403,6 +2537,7 @@ pub(crate) async fn try_remote_execute(
                                             preserve_out_dir_env_path,
                                             caps.has_workspace_layout_worker,
                                             caps.has_ws_manifest_worker,
+                                            caps.has_real_ws_manifest_worker,
                                         );
                                         continue 'reactive;
                                     }

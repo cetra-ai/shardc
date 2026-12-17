@@ -17,8 +17,8 @@ use crate::client::classify::{
     maybe_update_split_debuginfo, push_remap_for_root, strip_indices_and_remap, take_eq_or_next,
 };
 use crate::client::collect::{
-    CollectOptions, append_in_target_native_so_stubs_daemon, attach_ws_manifest_entry,
-    detect_is_workspace_crate, discover_workspace_root_manifest, remove_ws_manifest_entry,
+    CollectOptions, WorkspaceRootManifest, append_in_target_native_so_stubs_daemon,
+    attach_ws_manifest_entry, detect_is_workspace_crate, discover_workspace_root_manifest,
     try_collect_cargo_inputs_with_daemon_options,
 };
 use crate::client::daemon::{DaemonClient, RemoteDaemonOutcome};
@@ -32,7 +32,7 @@ use crate::client::env::{
 use crate::client::hydrate::{resolve_real_rustdoc, run_local_rustdoc_with_hydration};
 use crate::client::remote_exec::{
     canonical_manifest_dir_for_ws_rel, ensure_split_debuginfo_mode, portable_canonical_remap_args,
-    workspace_relative_subdir,
+    sync_preserved_real_ws_manifest, workspace_relative_subdir,
 };
 use crate::client::remote_link::{
     DaemonSysrootRequest, SysrootManifestDigests, build_extra_dep_args,
@@ -1980,6 +1980,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
             && real_manifest_and_out_dir_mounts_overlap(manifest_dir, out_dir_env));
     let daemon_has_ws_layout_worker = caps.is_some_and(|c| c.has_workspace_layout_worker);
     let daemon_has_ws_manifest_worker = caps.is_some_and(|c| c.has_ws_manifest_worker);
+    let daemon_has_real_ws_manifest_worker = caps.is_some_and(|c| c.has_real_ws_manifest_worker);
 
     let temp_root = tempfile::Builder::new()
         .prefix("shardc-rustdoc-")
@@ -2007,6 +2008,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
     );
 
     let mut fallback_reason = String::from("daemon_execute_error");
+    let mut cached_ws_manifest: Option<Option<WorkspaceRootManifest>> = None;
 
     'bundle: for bundle_attempt in 0..2 {
         let use_bundles_this_attempt =
@@ -2081,23 +2083,41 @@ pub(crate) async fn run_rustdoc_test_wrapper(
         } else {
             None
         };
-        let ws_manifest = if daemon_has_ws_manifest_worker
+        let mut ws_manifest_bytes_len: Option<u64> = None;
+        let mut ws_manifest_host_path: Option<PathBuf> = None;
+        let mut real_ws_manifest_root = String::new();
+        if preserve_manifest_env_paths {
+            sync_preserved_real_ws_manifest(
+                &mut collected.input_manifest,
+                &mut collected.source_bytes,
+                &mut real_ws_manifest_root,
+                &mut collected.blob_paths,
+                &mut ws_manifest_host_path,
+                &mut ws_manifest_bytes_len,
+                &mut cached_ws_manifest,
+                daemon_has_real_ws_manifest_worker,
+                is_workspace_crate,
+                remote.has_user_src_remap,
+                manifest_dir,
+                cwd,
+                out_dir_env,
+                preserve_out_dir_env_path,
+                config.client.max_source_bytes,
+                trace.as_mut(),
+            );
+        } else if daemon_has_ws_manifest_worker
             && ws_rel
                 .as_deref()
                 .is_some_and(crate::action_key::can_stage_ws_manifest_for_rel)
-        {
-            manifest_dir
-                .and_then(|mdir| {
+            && let Some(mdir) = manifest_dir
+            && let Some(wm) = cached_ws_manifest
+                .get_or_insert_with(|| {
                     discover_workspace_root_manifest(mdir, cwd, config.client.max_source_bytes)
                 })
-                .filter(|wm| {
-                    collected.source_bytes.saturating_add(wm.bytes.len() as u64)
-                        <= config.client.max_source_bytes
-                })
-        } else {
-            None
-        };
-        let ws_manifest_host_path = if let Some(wm) = ws_manifest.as_ref() {
+                .as_ref()
+            && collected.source_bytes.saturating_add(wm.bytes.len() as u64)
+                <= config.client.max_source_bytes
+        {
             collected
                 .blob_paths
                 .insert(wm.digest.clone(), wm.host_path.clone());
@@ -2108,10 +2128,9 @@ pub(crate) async fn run_rustdoc_test_wrapper(
             if let Some(t) = trace.as_mut() {
                 t.set_input_files(collected.input_manifest.len() as u32);
             }
-            Some(wm.host_path.clone())
-        } else {
-            None
-        };
+            ws_manifest_bytes_len = Some(wm.bytes.len() as u64);
+            ws_manifest_host_path = Some(wm.host_path.clone());
+        }
 
         let canon_mdir = canonical_manifest_dir_for_ws_rel(ws_rel.as_deref());
         let env_result = collect_normalized_env_with_options(
@@ -2209,7 +2228,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
             parallel_frontend_threads: 0,
             driver_kind: DriverKind::RustdocTest as i32,
             rustdoc_merge_mode: classified.merge_mode as i32,
-            real_ws_manifest_root: String::new(),
+            real_ws_manifest_root,
         };
 
         let mut reactive_retry_count: u8 = 0;
@@ -2510,6 +2529,27 @@ pub(crate) async fn run_rustdoc_test_wrapper(
                                 &extra_dep_args,
                                 forced_split_debuginfo,
                             );
+                            if preserve_manifest_env_paths && !req.real_ws_manifest_root.is_empty()
+                            {
+                                sync_preserved_real_ws_manifest(
+                                    &mut req.input_manifest,
+                                    &mut req.source_bytes,
+                                    &mut req.real_ws_manifest_root,
+                                    &mut collected.blob_paths,
+                                    &mut mapping.ws_manifest_host_path,
+                                    &mut ws_manifest_bytes_len,
+                                    &mut cached_ws_manifest,
+                                    daemon_has_real_ws_manifest_worker,
+                                    is_workspace_crate,
+                                    remote.has_user_src_remap,
+                                    manifest_dir,
+                                    cwd,
+                                    out_dir_env,
+                                    preserve_out_dir_env_path,
+                                    config.client.max_source_bytes,
+                                    trace.as_mut(),
+                                );
+                            }
                             req.normalized_env = updated.env_vars;
                             continue 'reactive;
                         }
@@ -2577,17 +2617,24 @@ pub(crate) async fn run_rustdoc_test_wrapper(
                             );
                             mapping.canonical_manifest_dir = None;
                             mapping.canonical_ws_root = None;
-                            if crate::action_key::request_has_ws_manifest(&req) {
-                                remove_ws_manifest_entry(&mut req.input_manifest);
-                                if let Some(wm) = ws_manifest.as_ref() {
-                                    req.source_bytes =
-                                        req.source_bytes.saturating_sub(wm.bytes.len() as u64);
-                                }
-                                if let Some(t) = trace.as_mut() {
-                                    t.set_input_files(req.input_manifest.len() as u32);
-                                }
-                            }
-                            mapping.ws_manifest_host_path = None;
+                            sync_preserved_real_ws_manifest(
+                                &mut req.input_manifest,
+                                &mut req.source_bytes,
+                                &mut req.real_ws_manifest_root,
+                                &mut collected.blob_paths,
+                                &mut mapping.ws_manifest_host_path,
+                                &mut ws_manifest_bytes_len,
+                                &mut cached_ws_manifest,
+                                daemon_has_real_ws_manifest_worker,
+                                is_workspace_crate,
+                                remote.has_user_src_remap,
+                                manifest_dir,
+                                cwd,
+                                out_dir_env,
+                                preserve_out_dir_env_path,
+                                config.client.max_source_bytes,
+                                trace.as_mut(),
+                            );
                             req.normalized_env = updated.env_vars;
                             continue 'reactive;
                         }

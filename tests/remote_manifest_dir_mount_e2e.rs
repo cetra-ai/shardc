@@ -1195,3 +1195,202 @@ fn checks_data() {
     env.shutdown_daemon().await;
     worker.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn linux_ns_real_manifest_dir_mount_preserves_ws_manifest_and_cargo_locate_for_proc_macro() {
+    let mut coord = TestCoordinator::start().await;
+    let worker = RealWorkerHandle::spawn_linux_ns(&coord.coord_url, "w-rmdm-ws-1");
+    let worker_summary = coord.wait_for_linux_ns_worker_ready("w-rmdm-ws-1").await;
+    assert!(
+        worker_summary.supports_real_ws_manifest,
+        "expected linux-ns worker to advertise supports_real_ws_manifest=true, got {worker_summary:?}"
+    );
+
+    let env = ClientTestEnv::new();
+    let ws = TempDir::new().unwrap();
+    let scratch = TempDir::new().unwrap();
+
+    write_file(
+        &ws.path().join("Cargo.toml"),
+        r#"[workspace]
+members = [
+    "crates/actual_dep",
+    "crates/pm_locate",
+    "crates/core",
+]
+resolver = "2"
+
+[workspace.dependencies]
+renamed_dep = { package = "actual_dep", path = "crates/actual_dep" }
+"#,
+    );
+
+    write_file(
+        &ws.path().join("crates/actual_dep/Cargo.toml"),
+        r#"[package]
+name = "actual_dep"
+version = "0.1.0"
+edition = "2021"
+"#,
+    );
+    write_file(
+        &ws.path().join("crates/actual_dep/src/lib.rs"),
+        "pub fn answer() -> u32 {\n    42\n}\n",
+    );
+
+    write_file(
+        &ws.path().join("crates/pm_locate/Cargo.toml"),
+        r#"[package]
+name = "pm_locate"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+proc-macro = true
+"#,
+    );
+    write_file(
+        &ws.path().join("crates/pm_locate/src/lib.rs"),
+        r#"extern crate proc_macro;
+
+use proc_macro::TokenStream;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+fn run_locate(with_manifest_path: bool, fn_name: &str) -> TokenStream {
+    let cargo = std::env::var("CARGO").expect("CARGO must be set inside worker sandbox");
+    let manifest_dir =
+        std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR must be set");
+    let mut cmd = Command::new(&cargo);
+    cmd.args(["locate-project", "--workspace", "--message-format=plain"]);
+    if with_manifest_path {
+        cmd.arg(format!("--manifest-path={manifest_dir}/Cargo.toml"));
+    }
+    let out = cmd
+        .output()
+        .unwrap_or_else(|e| panic!("failed spawning CARGO={cargo}: {e}"));
+    assert!(
+        out.status.success(),
+        "cargo locate-project (with_manifest_path={with_manifest_path}) failed (status={}): stdout={} stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let ws_manifest_path = String::from_utf8(out.stdout)
+        .expect("utf8 locate-project stdout")
+        .trim()
+        .to_string();
+    let ws_toml = fs::read_to_string(Path::new(&ws_manifest_path))
+        .unwrap_or_else(|e| panic!("failed reading {ws_manifest_path}: {e}"));
+    let alias = ws_toml
+        .lines()
+        .find_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.contains("package = \"actual_dep\"") {
+                trimmed.split('=').next().map(str::trim).map(str::to_string)
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| {
+            panic!("failed resolving actual_dep alias in {ws_manifest_path}:\n{ws_toml}")
+        });
+    assert_eq!(alias, "renamed_dep");
+    format!("pub fn {fn_name}() -> u32 {{ {alias}::answer() }}")
+        .parse()
+        .unwrap()
+}
+
+#[proc_macro]
+pub fn resolve_with_manifest_path(_input: TokenStream) -> TokenStream {
+    run_locate(true, "resolved_with_manifest_path")
+}
+
+#[proc_macro]
+pub fn resolve_without_manifest_path(_input: TokenStream) -> TokenStream {
+    run_locate(false, "resolved_without_manifest_path")
+}
+"#,
+    );
+
+    write_file(
+        &ws.path().join("crates/core/Cargo.toml"),
+        r#"[package]
+name = "core"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+pm_locate = { path = "../pm_locate" }
+renamed_dep = { workspace = true }
+"#,
+    );
+    write_file(
+        &ws.path().join("crates/core/src/lib.rs"),
+        r#"pm_locate::resolve_with_manifest_path!();
+pm_locate::resolve_without_manifest_path!();
+
+pub fn manifest_dir() -> &'static str {
+    env!("CARGO_MANIFEST_DIR")
+}
+
+#[test]
+fn real_manifest_dir_and_cargo_locate_work_together() {
+    let expected = std::env::var("EXPECTED_CORE_MANIFEST_DIR").unwrap();
+    assert_eq!(manifest_dir(), expected);
+    assert_eq!(resolved_with_manifest_path(), 42);
+    assert_eq!(resolved_without_manifest_path(), 42);
+}
+"#,
+    );
+
+    let cfg_path = write_client_config(scratch.path(), &coord.coord_url);
+    let cfg_arg = cfg_path.to_str().unwrap();
+    let target_dir = scratch.path().join("target");
+    let trace_file = scratch.path().join("traces/surreal_compat.jsonl");
+    let expected_core_dir = ws.path().join("crates/core");
+
+    let mut cmd = env.shardc_command(
+        ws.path(),
+        &[
+            "--config",
+            cfg_arg,
+            "--thin-target",
+            "cargo",
+            "test",
+            "--lib",
+            "-p",
+            "core",
+        ],
+    );
+    cmd.env("CARGO_TARGET_DIR", &target_dir)
+        .env("SHARDC_TRACE_FILE", &trace_file)
+        .env("EXPECTED_CORE_MANIFEST_DIR", &expected_core_dir);
+    let out = cmd.output().await.unwrap();
+    assert_output_ok(&out, "shardc --thin-target cargo test --lib -p core");
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("real_manifest_dir_and_cargo_locate_work_together ... ok"),
+        "expected real_manifest_dir_and_cargo_locate_work_together to pass, stdout:\n{stdout}"
+    );
+
+    let recs = parse_trace_jsonl(&trace_file);
+    let core_rec = find_trace_record(&recs, "core", "test");
+    assert!(
+        matches!(core_rec.outcome.as_str(), "remote_miss" | "remote_hit"),
+        "expected core to compile remotely, got {core_rec:?}"
+    );
+    assert!(
+        recs.iter().all(|r| r.outcome != "local_fallback"),
+        "expected zero local fallbacks across build, got {recs:?}"
+    );
+    assert!(
+        !target_dir.join(HYDRATION_LOG_FILENAME).exists(),
+        "expected zero stub hydrations"
+    );
+
+    env.shutdown_daemon().await;
+    worker.shutdown().await;
+}
