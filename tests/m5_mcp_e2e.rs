@@ -179,6 +179,7 @@ impl McpTestEnv {
             "RUSTUP_TOOLCHAIN",
             "RUSTC",
             "ZERO_AR_DATE",
+            "SOURCE_DATE_EPOCH",
         ] {
             cmd.env_remove(key);
         }

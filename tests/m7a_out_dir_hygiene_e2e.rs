@@ -70,6 +70,7 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_DETERMINISTIC_BUILD_SCRIPTS",
     "SHARDC_MAX_SOURCE_BYTES",
     "ZERO_AR_DATE",
+    "SOURCE_DATE_EPOCH",
     "RUSTDOC",
     "SHARDC_REAL_RUSTDOC",
     "RUSTC_WRAPPER",
@@ -1317,6 +1318,94 @@ fn main() {
         assert_eq!(
             observed, case.expected,
             "unexpected ZERO_AR_DATE observed by build.rs for case {}",
+            case.label
+        );
+    }
+
+    env.shutdown_daemon().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m7a_cargo_source_date_epoch_injection_and_overrides() {
+    let coord = TestCoordinator::start().await;
+    let env = ClientTestEnv::new().await;
+    let ws = TempDir::new().unwrap();
+
+    write_file(
+        &ws.path().join("Cargo.toml"),
+        "[package]\nname = \"m7a_sde\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        &ws.path().join("build.rs"),
+        r#"use std::env;
+use std::fs;
+
+fn main() {
+    println!("cargo:rerun-if-env-changed=M7A_SDE_OUT");
+    println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
+    let out_path = env::var_os("M7A_SDE_OUT").expect("M7A_SDE_OUT must be set");
+    let val = env::var("SOURCE_DATE_EPOCH").unwrap_or_else(|_| "UNSET".to_string());
+    fs::write(out_path, val).unwrap();
+}
+"#,
+    );
+    write_file(&ws.path().join("src/lib.rs"), "pub fn ok() -> bool { true }\n");
+
+    struct SourceDateEpochCase<'a> {
+        label: &'a str,
+        extra_env: &'a [(&'a str, &'a str)],
+        expected: &'a str,
+    }
+
+    let cases = [
+        SourceDateEpochCase {
+            label: "default",
+            extra_env: &[],
+            expected: "0",
+        },
+        SourceDateEpochCase {
+            label: "caller_override",
+            extra_env: &[("SOURCE_DATE_EPOCH", "1700000000")],
+            expected: "1700000000",
+        },
+        SourceDateEpochCase {
+            label: "opt_out_deterministic",
+            extra_env: &[("SHARDC_DETERMINISTIC_BUILD_SCRIPTS", "0")],
+            expected: "UNSET",
+        },
+        SourceDateEpochCase {
+            label: "disabled",
+            extra_env: &[("SHARDC_DISABLE", "1")],
+            expected: "UNSET",
+        },
+    ];
+
+    for case in cases {
+        let target_dir = ws.path().join(format!("target_{}", case.label));
+        let out_file = ws.path().join(format!("source_date_epoch_{}.txt", case.label));
+
+        let mut cmd = env.shardc_command(ws.path(), &["cargo", "check"]);
+        cmd.env("SHARDC_COORDINATOR", &coord.coord_url)
+            .env("SHARDC_COLOCATED_WORKER", "0")
+            .env("CARGO_TARGET_DIR", &target_dir)
+            .env("M7A_SDE_OUT", &out_file);
+        for (k, v) in case.extra_env {
+            cmd.env(k, v);
+        }
+
+        let out = cmd.output().await.unwrap();
+        assert_output_ok(&out, &format!("cargo check case {}", case.label));
+
+        let observed = fs::read_to_string(&out_file).unwrap_or_else(|e| {
+            panic!(
+                "failed reading {} for case {}: {e}",
+                out_file.display(),
+                case.label
+            )
+        });
+        assert_eq!(
+            observed, case.expected,
+            "unexpected SOURCE_DATE_EPOCH observed by build.rs for case {}",
             case.label
         );
     }

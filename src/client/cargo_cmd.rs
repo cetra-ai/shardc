@@ -1036,6 +1036,13 @@ fn should_inject_zero_ar_date(
     deterministic_build_scripts && existing_zero_ar_date.is_none()
 }
 
+fn should_inject_source_date_epoch(
+    deterministic_build_scripts: bool,
+    existing_source_date_epoch: Option<&std::ffi::OsStr>,
+) -> bool {
+    deterministic_build_scripts && existing_source_date_epoch.is_none()
+}
+
 fn resolve_effective_target(
     cargo_args: &[String],
     client_env: &HashMap<String, String>,
@@ -1366,6 +1373,12 @@ pub async fn run_cargo(
         std::env::var_os("ZERO_AR_DATE").as_deref(),
     ) {
         cmd.env("ZERO_AR_DATE", "1");
+    }
+    if should_inject_source_date_epoch(
+        config.client.deterministic_build_scripts,
+        std::env::var_os("SOURCE_DATE_EPOCH").as_deref(),
+    ) {
+        cmd.env("SOURCE_DATE_EPOCH", "0");
     }
 
     let thin_target_configured = config.resolved_thin_target(true);
@@ -2304,6 +2317,17 @@ mod tests {
         assert!(!should_inject_zero_ar_date(true, Some(OsStr::new("0"))));
         assert!(!should_inject_zero_ar_date(true, Some(OsStr::new(""))));
         assert!(!should_inject_zero_ar_date(false, None));
+    }
+
+    #[test]
+    fn should_inject_source_date_epoch_respects_toggle_and_existing_env() {
+        assert!(should_inject_source_date_epoch(true, None));
+        assert!(!should_inject_source_date_epoch(
+            true,
+            Some(OsStr::new("1700000000"))
+        ));
+        assert!(!should_inject_source_date_epoch(true, Some(OsStr::new(""))));
+        assert!(!should_inject_source_date_epoch(false, None));
     }
 
     #[test]

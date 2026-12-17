@@ -126,6 +126,7 @@ printf 'SHARDC_REAL_RUSTDOC=%s\\n' \"${{SHARDC_REAL_RUSTDOC:-}}\"\n",
             "RUSTC",
             "RUSTUP_TOOLCHAIN",
             "ZERO_AR_DATE",
+            "SOURCE_DATE_EPOCH",
         ] {
             cmd.env_remove(key);
         }
