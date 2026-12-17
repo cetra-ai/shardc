@@ -1132,6 +1132,62 @@ async fn collect_git_metadata(cwd: &Path, fallback_repo: &str) -> (String, Strin
     (repo, branch, commit_sha)
 }
 
+async fn resolve_workspace_key(cwd: &Path, cargo_args: &[String]) -> String {
+    let anchor_dir = if let Some(mp) = extract_cargo_manifest_path(cargo_args) {
+        let resolved = if mp.is_relative() {
+            lexical_normalize(&cwd.join(&mp))
+        } else {
+            lexical_normalize(&mp)
+        };
+        if resolved
+            .file_name()
+            .is_some_and(|n| n == OsStr::new("Cargo.toml"))
+            || resolved.is_file()
+        {
+            resolved
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or(resolved)
+        } else {
+            resolved
+        }
+    } else {
+        lexical_normalize(cwd)
+    };
+
+    let git_common = tokio::time::timeout(
+        Duration::from_millis(500),
+        probe_git_rev_parse(&anchor_dir, &["rev-parse", "--git-common-dir"]),
+    )
+    .await
+    .unwrap_or_default();
+    if !git_common.is_empty() {
+        let raw = Path::new(git_common.trim());
+        let abs = if raw.is_relative() {
+            anchor_dir.join(raw)
+        } else {
+            raw.to_path_buf()
+        };
+        let canonical = std::fs::canonicalize(&abs).unwrap_or_else(|_| lexical_normalize(&abs));
+        return format!("git:{}", canonical.display());
+    }
+
+    let mut cur = Some(anchor_dir.as_path());
+    while let Some(dir) = cur {
+        let lock_path = dir.join("Cargo.lock");
+        if lock_path.is_file() {
+            let canonical =
+                std::fs::canonicalize(&lock_path).unwrap_or_else(|_| lexical_normalize(&lock_path));
+            return format!("lock:{}", canonical.display());
+        }
+        cur = dir.parent();
+    }
+
+    let canonical =
+        std::fs::canonicalize(&anchor_dir).unwrap_or_else(|_| lexical_normalize(&anchor_dir));
+    format!("dir:{}", canonical.display())
+}
+
 fn is_cargo_fix_or_clippy_fix_invocation(cargo_args: &[String]) -> bool {
     let parsed = parse_cargo_command(cargo_args);
     if parsed.subcommand == Some("fix") {
@@ -1494,6 +1550,64 @@ pub async fn run_cargo(
     } else {
         None
     };
+
+    let mut active_build_id: Option<String> = None;
+    let mut build_started: Option<Instant> = None;
+    if !is_non_project
+        && !config.client.disable
+        && let Some(ref dc) = daemon
+    {
+        let workspace_dir = lexical_normalize(cwd);
+        let workspace_key = resolve_workspace_key(cwd, cargo_args).await;
+        let local_ac_enabled = config.client.local_ac_enabled && !effective_no_cache;
+        let upload_telemetry = config.client.upload_build_telemetry;
+        let (repo, branch, commit_sha) = if upload_telemetry {
+            let fallback_repo = workspace_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
+            collect_git_metadata(cwd, &fallback_repo).await
+        } else {
+            (String::new(), String::new(), String::new())
+        };
+        let command = crate::telemetry::sanitize_cargo_command(cargo_args);
+        let source = crate::telemetry::detect_build_source_from_env(|k| std::env::var(k).ok());
+        let started_at_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let local_cores = u32::try_from(
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1),
+        )
+        .unwrap_or(u32::MAX);
+        let build_id = uuid::Uuid::new_v4().to_string();
+        let _ = tokio::time::timeout(
+            Duration::from_millis(200),
+            dc.start_build(
+                build_id.clone(),
+                config.client.coordinator_url.clone(),
+                workspace_dir,
+                repo,
+                branch,
+                commit_sha,
+                command,
+                source,
+                started_at_unix_ms,
+                local_cores,
+                workspace_key,
+                local_ac_enabled,
+                upload_telemetry,
+            ),
+        )
+        .await;
+        cmd.env("SHARDC_BUILD_ID", &build_id);
+        active_build_id = Some(build_id);
+        build_started = Some(Instant::now());
+    }
+
     let mut latest_client_version: Option<String> = None;
     let mut host_triple = if let Some(ref dc) = daemon {
         let mut probe_env = client_env.clone();
@@ -1601,53 +1715,6 @@ pub async fn run_cargo(
                 );
             }
         }
-    }
-
-    let mut active_build_id: Option<String> = None;
-    let mut build_started: Option<Instant> = None;
-    if config.client.upload_build_telemetry
-        && !is_non_project_cargo_invocation(cargo_args)
-        && let Some(ref dc) = daemon
-    {
-        let workspace_dir = lexical_normalize(cwd);
-        let fallback_repo = workspace_dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_string();
-        let (repo, branch, commit_sha) = collect_git_metadata(cwd, &fallback_repo).await;
-        let command = crate::telemetry::sanitize_cargo_command(cargo_args);
-        let source = crate::telemetry::detect_build_source_from_env(|k| std::env::var(k).ok());
-        let started_at_unix_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        let local_cores = u32::try_from(
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1),
-        )
-        .unwrap_or(u32::MAX);
-        let build_id = uuid::Uuid::new_v4().to_string();
-        let _ = tokio::time::timeout(
-            Duration::from_millis(200),
-            dc.start_build(
-                build_id.clone(),
-                config.client.coordinator_url.clone(),
-                workspace_dir,
-                repo,
-                branch,
-                commit_sha,
-                command,
-                source,
-                started_at_unix_ms,
-                local_cores,
-            ),
-        )
-        .await;
-        cmd.env("SHARDC_BUILD_ID", &build_id);
-        active_build_id = Some(build_id);
-        build_started = Some(Instant::now());
     }
 
     let status = cmd
@@ -3453,5 +3520,93 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn resolve_workspace_key_matches_across_git_worktrees_and_manifest_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let main_repo = dir.path().join("repo-main");
+        std::fs::create_dir_all(main_repo.join("crates/sub")).unwrap();
+        std::fs::write(main_repo.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/sub\"]\n")
+            .unwrap();
+        std::fs::write(main_repo.join("Cargo.lock"), "# lock\n").unwrap();
+        std::fs::write(
+            main_repo.join("crates/sub/Cargo.toml"),
+            "[package]\nname = \"sub\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run_git(&main_repo, &["init"]);
+        run_git(&main_repo, &["add", "."]);
+        run_git(&main_repo, &["commit", "-m", "init"]);
+
+        let wt2 = dir.path().join("repo-wt2");
+        run_git(
+            &main_repo,
+            &["worktree", "add", "-b", "wt2", wt2.to_str().unwrap()],
+        );
+
+        let external_cwd = dir.path().join("outside");
+        std::fs::create_dir_all(&external_cwd).unwrap();
+
+        let k_main = resolve_workspace_key(&main_repo, &["build".to_string()]).await;
+        let k_sub = resolve_workspace_key(&main_repo.join("crates/sub"), &["build".to_string()]).await;
+        let k_wt2 = resolve_workspace_key(&wt2, &["build".to_string()]).await;
+        let k_manifest = resolve_workspace_key(
+            &external_cwd,
+            &[
+                "build".to_string(),
+                "--manifest-path".to_string(),
+                wt2.join("Cargo.toml").to_string_lossy().to_string(),
+            ],
+        )
+        .await;
+        let k_manifest_eq = resolve_workspace_key(
+            &external_cwd,
+            &[
+                "build".to_string(),
+                format!("--manifest-path={}", main_repo.join("crates/sub/Cargo.toml").display()),
+            ],
+        )
+        .await;
+
+        assert!(k_main.starts_with("git:"), "unexpected key: {k_main}");
+        assert_eq!(k_main, k_sub);
+        assert_eq!(k_main, k_wt2);
+        assert_eq!(k_main, k_manifest);
+        assert_eq!(k_main, k_manifest_eq);
+
+        // Non-git workspace falls back to Cargo.lock, then dir:.
+        let non_git = dir.path().join("plain-ws");
+        let non_git_sub = non_git.join("member");
+        std::fs::create_dir_all(&non_git_sub).unwrap();
+        std::fs::write(non_git.join("Cargo.lock"), "# lock\n").unwrap();
+        let k_lock_root = resolve_workspace_key(&non_git, &["build".to_string()]).await;
+        let k_lock_sub = resolve_workspace_key(&non_git_sub, &["build".to_string()]).await;
+        assert!(k_lock_root.starts_with("lock:"), "unexpected key: {k_lock_root}");
+        assert_eq!(k_lock_root, k_lock_sub);
+
+        let bare_dir = dir.path().join("bare-dir");
+        std::fs::create_dir_all(&bare_dir).unwrap();
+        let k_dir = resolve_workspace_key(&bare_dir, &["build".to_string()]).await;
+        assert!(k_dir.starts_with("dir:"), "unexpected key: {k_dir}");
     }
 }
