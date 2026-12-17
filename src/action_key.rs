@@ -185,6 +185,26 @@ pub fn is_valid_clippy_conf_canonical_path(canonical_path: &str) -> bool {
     )
 }
 
+pub const WS_MANIFEST_CANONICAL_PATH: &str = "ws_manifest/Cargo.toml";
+
+/// Returns `true` iff `canonical_path` is the exact allowed workspace-root manifest staging path.
+pub fn is_valid_ws_manifest_canonical_path(canonical_path: &str) -> bool {
+    canonical_path == WS_MANIFEST_CANONICAL_PATH
+}
+
+/// Returns `true` iff `ws_rel` is a non-root workspace member relative path that cannot collide
+/// with staging the workspace root manifest at `/__shardc__/ws/Cargo.toml`.
+pub fn can_stage_ws_manifest_for_rel(rel: &str) -> bool {
+    !rel.is_empty() && rel != "Cargo.toml" && !rel.starts_with("Cargo.toml/")
+}
+
+/// Returns `true` if `req.input_manifest` contains a `ws_manifest/` entry.
+pub fn request_has_ws_manifest(req: &ExecuteRequest) -> bool {
+    req.input_manifest
+        .iter()
+        .any(|f| f.canonical_path == "ws_manifest" || f.canonical_path.starts_with("ws_manifest/"))
+}
+
 fn is_safe_rustdoc_filter_token(tok: &str) -> bool {
     !tok.is_empty()
         && !tok.starts_with('-')

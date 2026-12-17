@@ -221,6 +221,7 @@ pub fn validate_execute_request_args_and_env_with_inline_limits(
     }
 
     validate_clippy_conf_manifest(&req.input_manifest, driver_kind)?;
+    validate_ws_manifest_manifest(&req.input_manifest, &req.normalized_env)?;
     validate_inline_inputs_with_limits(
         &req.input_manifest,
         &req.inline_inputs,
@@ -288,6 +289,57 @@ pub fn validate_clippy_conf_manifest(
                 return Err("duplicate clippy_conf manifest entry".to_string());
             }
             seen_clippy_conf = true;
+        }
+    }
+    Ok(())
+}
+
+/// Validates `ws_manifest/` entries in `manifest` for regular file kind, exact canonical path,
+/// non-executable/non-symlink attributes, at-most-one cardinality, and non-colliding
+/// `CARGO_MANIFEST_DIR` workspace-relative layout.
+pub fn validate_ws_manifest_manifest(
+    manifest: &[InputFile],
+    normalized_env: &[EnvVar],
+) -> Result<(), String> {
+    let mut seen_ws_manifest = false;
+    for entry in manifest {
+        if entry.canonical_path == "ws_manifest"
+            || entry.canonical_path.starts_with("ws_manifest/")
+        {
+            if entry.kind != InputKind::Regular as i32 {
+                return Err(format!(
+                    "ws_manifest manifest entry {:?} must be INPUT_KIND_REGULAR",
+                    entry.canonical_path
+                ));
+            }
+            if !crate::action_key::is_valid_ws_manifest_canonical_path(&entry.canonical_path) {
+                return Err(format!(
+                    "invalid ws_manifest canonical_path: {:?}",
+                    entry.canonical_path
+                ));
+            }
+            if entry.is_executable || !entry.symlink_target.is_empty() {
+                return Err(format!(
+                    "ws_manifest manifest entry {:?} must not be executable or have symlink_target",
+                    entry.canonical_path
+                ));
+            }
+            if seen_ws_manifest {
+                return Err("duplicate ws_manifest manifest entry".to_string());
+            }
+            let Some(ws_rel) = crate::action_key::canonical_ws_rel_dir_from_env(normalized_env)
+            else {
+                return Err(
+                    "ws_manifest/Cargo.toml requires canonical workspace layout CARGO_MANIFEST_DIR"
+                        .to_string(),
+                );
+            };
+            if !crate::action_key::can_stage_ws_manifest_for_rel(ws_rel) {
+                return Err(format!(
+                    "ws_manifest/Cargo.toml cannot be staged for workspace rel path {ws_rel:?}"
+                ));
+            }
+            seen_ws_manifest = true;
         }
     }
     Ok(())
@@ -3773,5 +3825,95 @@ mod tests {
                 .unwrap_err()
                 .contains("MAX_INLINE_INPUT_FILE_BYTES")
         );
+    }
+
+    #[test]
+    fn validate_execute_request_ws_manifest_rules_and_security_guards() {
+        let valid_digest = "a".repeat(64);
+        let ws_manifest_entry = InputFile {
+            canonical_path: "ws_manifest/Cargo.toml".to_string(),
+            kind: InputKind::Regular as i32,
+            is_executable: false,
+            digest: valid_digest,
+            symlink_target: String::new(),
+        };
+
+        // 1. Valid request with ws_manifest/Cargo.toml and CARGO_MANIFEST_DIR=/__shardc__/ws/crates/foo.
+        let mut valid_req = base_valid_request();
+        valid_req.normalized_env = vec![EnvVar {
+            key: "CARGO_MANIFEST_DIR".to_string(),
+            value: "/__shardc__/ws/crates/foo".to_string(),
+        }];
+        valid_req.input_manifest = vec![ws_manifest_entry.clone()];
+        assert_eq!(validate_execute_request_args_and_env(&valid_req), Ok(()));
+
+        // 2. Reject CARGO_MANIFEST_DIR at workspace root, colliding Cargo.toml, or non-ws /__shardc__/src.
+        for bad_manifest_dir in [
+            "/__shardc__/ws",
+            "/__shardc__/ws/Cargo.toml",
+            "/__shardc__/ws/Cargo.toml/sub",
+            "/__shardc__/src",
+        ] {
+            let mut req = valid_req.clone();
+            req.normalized_env = vec![EnvVar {
+                key: "CARGO_MANIFEST_DIR".to_string(),
+                value: bad_manifest_dir.to_string(),
+            }];
+            assert!(
+                validate_execute_request_args_and_env(&req).is_err(),
+                "expected rejection for CARGO_MANIFEST_DIR={bad_manifest_dir:?}"
+            );
+        }
+
+        // 3. Reject missing CARGO_MANIFEST_DIR when ws_manifest/Cargo.toml is present.
+        let mut no_env_req = valid_req.clone();
+        no_env_req.normalized_env.clear();
+        assert!(validate_execute_request_args_and_env(&no_env_req).is_err());
+
+        // 4. Reject non-Regular kind, executable, symlink_target, duplicate, and invalid paths.
+        let mut symlink_req = valid_req.clone();
+        symlink_req.input_manifest = vec![InputFile {
+            canonical_path: "ws_manifest/Cargo.toml".to_string(),
+            kind: InputKind::Symlink as i32,
+            is_executable: false,
+            digest: String::new(),
+            symlink_target: "/etc/passwd".to_string(),
+        }];
+        assert!(validate_execute_request_args_and_env(&symlink_req).is_err());
+
+        let mut exec_req = valid_req.clone();
+        exec_req.input_manifest = vec![InputFile {
+            is_executable: true,
+            ..ws_manifest_entry.clone()
+        }];
+        assert!(validate_execute_request_args_and_env(&exec_req).is_err());
+
+        let mut non_empty_symlink_target = valid_req.clone();
+        non_empty_symlink_target.input_manifest = vec![InputFile {
+            symlink_target: "../src/Cargo.toml".to_string(),
+            ..ws_manifest_entry.clone()
+        }];
+        assert!(validate_execute_request_args_and_env(&non_empty_symlink_target).is_err());
+
+        let mut dup_req = valid_req.clone();
+        dup_req.input_manifest = vec![ws_manifest_entry.clone(), ws_manifest_entry.clone()];
+        assert!(validate_execute_request_args_and_env(&dup_req).is_err());
+
+        for bad_path in [
+            "ws_manifest",
+            "ws_manifest/other.toml",
+            "ws_manifest/../etc/passwd",
+            "ws_manifest/sub/Cargo.toml",
+        ] {
+            let mut req = valid_req.clone();
+            req.input_manifest = vec![InputFile {
+                canonical_path: bad_path.to_string(),
+                ..ws_manifest_entry.clone()
+            }];
+            assert!(
+                validate_execute_request_args_and_env(&req).is_err(),
+                "expected rejection for ws_manifest path {bad_path:?}"
+            );
+        }
     }
 }

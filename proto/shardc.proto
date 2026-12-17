@@ -261,6 +261,7 @@ message WorkerSummary {
   bool supports_darwin_llvm_ar = 17;
   string sandbox_mode = 18;
   bool supports_out_dir_mount = 19;
+  bool supports_ws_manifest = 20;
 }
 
 message ClusterStatus {
@@ -558,6 +559,7 @@ message WorkerRegister {
   bool supports_darwin_dsymutil = 18;
   bool supports_darwin_llvm_ar = 19;
   bool supports_out_dir_mount = 20;
+  bool supports_ws_manifest = 21;
 }
 
 message WorkerHeartbeat {

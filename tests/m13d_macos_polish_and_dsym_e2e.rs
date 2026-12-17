@@ -2040,6 +2040,7 @@ async fn m13d_prewarmer_darwin_target_demand_queue_e2e() {
                 supports_manifest_dir_mount: false,
                 supports_out_dir_mount: false,
                 supports_workspace_layout: false,
+                supports_ws_manifest: false,
                 clang: None,
                 supports_darwin_dsymutil: false,
                 supports_darwin_llvm_ar: false,

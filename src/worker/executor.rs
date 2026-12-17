@@ -2084,6 +2084,25 @@ fn setup_non_ns_workspace_layout(job_dir: &Path, rel: &str) -> anyhow::Result<Pa
         let target = format!("{}src", "../".repeat(k));
         std::os::unix::fs::symlink(&target, &link_path)
             .with_context(|| format!("failed symlinking {} -> {target}", link_path.display()))?;
+        if crate::action_key::can_stage_ws_manifest_for_rel(rel) {
+            let ws_manifest_src = job_dir.join("ws_manifest").join("Cargo.toml");
+            if ws_manifest_src.is_file() {
+                let ws_manifest_dst = ws_dir.join("Cargo.toml");
+                if let Err(link_err) = std::fs::hard_link(&ws_manifest_src, &ws_manifest_dst) {
+                    // Fall back to copy if hard links are unsupported across mounts,
+                    // keeping `canonicalize` at `<job_dir>/ws/Cargo.toml` (matching bwrap's `--ro-bind`).
+                    if let Err(copy_err) = std::fs::copy(&ws_manifest_src, &ws_manifest_dst) {
+                        return Err(copy_err).with_context(|| {
+                            format!(
+                                "failed staging {} into {} (hard_link failed with: {link_err})",
+                                ws_manifest_src.display(),
+                                ws_manifest_dst.display()
+                            )
+                        });
+                    }
+                }
+            }
+        }
     }
     Ok(ws_dir)
 }
@@ -9607,6 +9626,20 @@ print("FORK_CONTAINED")
 
         assert!(setup_non_ns_workspace_layout(&job_member, "../escape").is_err());
         assert!(setup_non_ns_workspace_layout(&job_member, "a/").is_err());
+
+        // Staging ws_manifest/Cargo.toml for nested member puts readable, canonical Cargo.toml at <job_dir>/ws/Cargo.toml.
+        let job_ws_manifest = dir.path().join("job_ws_manifest");
+        std::fs::create_dir_all(job_ws_manifest.join("src")).unwrap();
+        std::fs::create_dir_all(job_ws_manifest.join("ws_manifest")).unwrap();
+        let ws_bytes = b"[workspace]\nmembers = [\"a/b\"]\n";
+        std::fs::write(job_ws_manifest.join("ws_manifest/Cargo.toml"), ws_bytes).unwrap();
+        let ws_staged = setup_non_ns_workspace_layout(&job_ws_manifest, "a/b").unwrap();
+        let staged_cargo_toml = ws_staged.join("Cargo.toml");
+        assert_eq!(std::fs::read(&staged_cargo_toml).unwrap(), ws_bytes);
+        assert_eq!(
+            std::fs::canonicalize(&staged_cargo_toml).unwrap(),
+            std::fs::canonicalize(&ws_staged).unwrap().join("Cargo.toml")
+        );
     }
 
     #[tokio::test]

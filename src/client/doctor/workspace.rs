@@ -1260,6 +1260,7 @@ mod tests {
                 supports_manifest_dir_mount: true,
                 supports_out_dir_mount: true,
                 supports_workspace_layout: true,
+                supports_ws_manifest: false,
                 clang: None,
                 supports_darwin_dsymutil: true,
                 supports_darwin_llvm_ar: true,

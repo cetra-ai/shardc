@@ -184,6 +184,7 @@ impl SandboxManager {
         // Pre-scan manifest to validate TreeBundle prefixes and reject Regular/Symlink collisions.
         let mut tree_roots: HashSet<&str> = HashSet::new();
         let mut seen_clippy_conf = false;
+        let mut seen_ws_manifest = false;
         for entry in manifest {
             let kind = InputKind::try_from(entry.kind)
                 .map_err(|_| anyhow::anyhow!("unknown InputKind value: {}", entry.kind))?;
@@ -212,6 +213,32 @@ impl SandboxManager {
                     anyhow::bail!("duplicate clippy_conf entry in input manifest");
                 }
                 seen_clippy_conf = true;
+            }
+            if entry.canonical_path == "ws_manifest"
+                || entry.canonical_path.starts_with("ws_manifest/")
+            {
+                if kind != InputKind::Regular {
+                    anyhow::bail!(
+                        "ws_manifest entry {:?} must be InputKind::Regular",
+                        entry.canonical_path
+                    );
+                }
+                if !crate::action_key::is_valid_ws_manifest_canonical_path(&entry.canonical_path) {
+                    anyhow::bail!(
+                        "invalid ws_manifest canonical_path: {:?}",
+                        entry.canonical_path
+                    );
+                }
+                if entry.is_executable || !entry.symlink_target.is_empty() {
+                    anyhow::bail!(
+                        "ws_manifest entry {:?} must have is_executable=false and empty symlink_target",
+                        entry.canonical_path
+                    );
+                }
+                if seen_ws_manifest {
+                    anyhow::bail!("duplicate ws_manifest entry in input manifest");
+                }
+                seen_ws_manifest = true;
             }
             if kind == InputKind::Symlink && entry.canonical_path == "sysroot/metadata.json" {
                 anyhow::bail!("Symlink entry for \"sysroot/metadata.json\" is disallowed");
@@ -630,8 +657,16 @@ fn validate_canonical_rel_path(canonical_path: &str) -> anyhow::Result<&Path> {
         Some("clippy_conf") => anyhow::bail!(
             "clippy_conf canonical_path must be \"clippy_conf/clippy.toml\" or \"clippy_conf/.clippy.toml\", got {canonical_path:?}"
         ),
+        Some("ws_manifest")
+            if crate::action_key::is_valid_ws_manifest_canonical_path(canonical_path) =>
+        {
+            Ok(path)
+        }
+        Some("ws_manifest") => anyhow::bail!(
+            "ws_manifest canonical_path must be \"ws_manifest/Cargo.toml\", got {canonical_path:?}"
+        ),
         _ => anyhow::bail!(
-            "canonical_path must start with src/, out/, deps/, native/, sysroot/, or clippy_conf/: {canonical_path:?}"
+            "canonical_path must start with src/, out/, deps/, native/, sysroot/, clippy_conf/, or ws_manifest/: {canonical_path:?}"
         ),
     }
 }
@@ -1557,6 +1592,118 @@ mod tests {
                         kind: InputKind::Regular as i32,
                         is_executable: false,
                         digest: conf_digest,
+                        symlink_target: String::new(),
+                    },
+                ],
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn sandbox_materializes_ws_manifest_regular_file_and_rejects_invalid_paths() {
+        let dir = TempDir::new().unwrap();
+        let mgr = SandboxManager::new(
+            dir.path().join("cas"),
+            dir.path().join("work"),
+            1024 * 1024,
+            true,
+        )
+        .unwrap();
+
+        let ws_bytes = b"[workspace]\nmembers = [\"crates/foo\"]\n";
+        let ws_digest = mgr
+            .cas
+            .put_bytes(None, false, ws_bytes, Duration::from_secs(10))
+            .unwrap();
+        let exec_digest = mgr
+            .cas
+            .put_bytes(None, true, ws_bytes, Duration::from_secs(10))
+            .unwrap();
+
+        let sb = mgr
+            .materialize(
+                "job-ws-manifest-ok",
+                &[InputFile {
+                    canonical_path: "ws_manifest/Cargo.toml".to_string(),
+                    kind: InputKind::Regular as i32,
+                    is_executable: false,
+                    digest: ws_digest.clone(),
+                    symlink_target: String::new(),
+                }],
+            )
+            .unwrap();
+        let path = sb.job_dir.join("ws_manifest/Cargo.toml");
+        assert_eq!(fs::read(&path).unwrap(), ws_bytes);
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o444);
+
+        for (idx, bad_path) in [
+            "ws_manifest",
+            "ws_manifest/other.toml",
+            "ws_manifest/sub/Cargo.toml",
+            "ws_manifest/../src/Cargo.toml",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(
+                mgr.materialize(
+                    &format!("job-ws-manifest-bad-{idx}"),
+                    &[InputFile {
+                        canonical_path: bad_path.to_string(),
+                        kind: InputKind::Regular as i32,
+                        is_executable: false,
+                        digest: ws_digest.clone(),
+                        symlink_target: String::new(),
+                    }],
+                )
+                .is_err(),
+                "expected rejection for {bad_path:?}"
+            );
+        }
+
+        assert!(
+            mgr.materialize(
+                "job-ws-manifest-symlink",
+                &[InputFile {
+                    canonical_path: "ws_manifest/Cargo.toml".to_string(),
+                    kind: InputKind::Symlink as i32,
+                    is_executable: false,
+                    digest: String::new(),
+                    symlink_target: "../src/Cargo.toml".to_string(),
+                }],
+            )
+            .is_err()
+        );
+        assert!(
+            mgr.materialize(
+                "job-ws-manifest-exec",
+                &[InputFile {
+                    canonical_path: "ws_manifest/Cargo.toml".to_string(),
+                    kind: InputKind::Regular as i32,
+                    is_executable: true,
+                    digest: exec_digest,
+                    symlink_target: String::new(),
+                }],
+            )
+            .is_err()
+        );
+        assert!(
+            mgr.materialize(
+                "job-ws-manifest-dup",
+                &[
+                    InputFile {
+                        canonical_path: "ws_manifest/Cargo.toml".to_string(),
+                        kind: InputKind::Regular as i32,
+                        is_executable: false,
+                        digest: ws_digest.clone(),
+                        symlink_target: String::new(),
+                    },
+                    InputFile {
+                        canonical_path: "ws_manifest/Cargo.toml".to_string(),
+                        kind: InputKind::Regular as i32,
+                        is_executable: false,
+                        digest: ws_digest,
                         symlink_target: String::new(),
                     },
                 ],

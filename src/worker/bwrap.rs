@@ -1257,6 +1257,14 @@ mod imp {
             args.push(OsString::from("--ro-bind"));
             args.push(spec.job_dir.join("src").into_os_string());
             args.push(OsString::from(ws_dest));
+            if crate::action_key::can_stage_ws_manifest_for_rel(ws_rel) {
+                let ws_manifest_host = spec.job_dir.join("ws_manifest").join("Cargo.toml");
+                if ws_manifest_host.is_file() {
+                    args.push(OsString::from("--ro-bind"));
+                    args.push(ws_manifest_host.into_os_string());
+                    args.push(OsString::from(format!("{CANONICAL_PREFIX}/ws/Cargo.toml")));
+                }
+            }
         }
 
         // Read-write ephemeral job output, scratch, and control directories.
@@ -3553,5 +3561,89 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
             Some("/tmp/scratch-target/debug/build/foo/out"),
         )
         .is_ok());
+    }
+
+    #[test]
+    fn build_bwrap_command_mounts_ws_manifest_ro_iff_present_and_non_root_rel() {
+        let dir = TempDir::new().unwrap();
+        let fake_tc = dir.path().join("fake-tc");
+        let rustc_sysroot = fake_tc.join("sysroot");
+        let rustc_bin_dir = fake_tc.join("bin");
+        let rustc_bin = rustc_bin_dir.join("rustc");
+        std::fs::create_dir_all(&rustc_sysroot).unwrap();
+        std::fs::create_dir_all(&rustc_bin_dir).unwrap();
+        std::fs::write(&rustc_bin, b"#!/bin/sh\n").unwrap();
+
+        let ctl_dir = dir.path().join("ctl");
+        let args: Vec<String> = Vec::new();
+        let env: Vec<(String, String)> = Vec::new();
+
+        let run_bwrap = |job_dir: &Path, ws_rel: Option<&str>| -> Vec<String> {
+            let spec = BwrapMountSpec {
+                bwrap_bin: Path::new("/usr/bin/bwrap"),
+                job_dir,
+                ctl_dir: &ctl_dir,
+                rustc_bin: &rustc_bin,
+                rustc_sysroot: &rustc_sysroot,
+                lld_driver_host_exe: None,
+                lld_bin_host: None,
+                dsymutil_bin_host: None,
+                bc_objs_host_dir: None,
+                bc_lld_sock_host_path: None,
+                lld_boost_sock_host_path: None,
+                mount_emit_dir: true,
+                doctest_capture_host_exe: None,
+                doctest_capture_host_dir: None,
+                env_vars: &env,
+                jobserver_fifo_in_sandbox: None,
+                in_sandbox_cwd: "/__shardc__/ws",
+                in_sandbox_args: &args,
+                max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+                real_manifest_dir_mount: None,
+                real_out_dir_mount: None,
+                canonical_ws_rel_dir: ws_rel,
+                cpu_slots: 1,
+                cgroup_cpu: &CgroupCpuController::Disabled,
+                seccomp_mode: crate::worker::seccomp::SeccompMode::Enforce,
+            };
+            let (cmd, _, _seccomp_guard) = build_bwrap_rustc_command(&spec).unwrap();
+            cmd.as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+
+        // 1. Member rel with ws_manifest/Cargo.toml present emits --ro-bind ... /__shardc__/ws/Cargo.toml.
+        let job_with_manifest = dir.path().join("job_with");
+        std::fs::create_dir_all(job_with_manifest.join("ws_manifest")).unwrap();
+        let ws_manifest_host = job_with_manifest.join("ws_manifest").join("Cargo.toml");
+        std::fs::write(&ws_manifest_host, b"[workspace]\n").unwrap();
+        let argv_with = run_bwrap(&job_with_manifest, Some("crates/foo"));
+        let expected_host_str = ws_manifest_host.to_string_lossy().into_owned();
+        assert!(
+            argv_with.windows(3).any(|w| {
+                w == [
+                    "--ro-bind",
+                    expected_host_str.as_str(),
+                    "/__shardc__/ws/Cargo.toml",
+                ]
+            }),
+            "expected --ro-bind for ws_manifest/Cargo.toml in {argv_with:?}"
+        );
+
+        // 2. Root ws_rel = "" does NOT emit /__shardc__/ws/Cargo.toml even if file exists.
+        let argv_root = run_bwrap(&job_with_manifest, Some(""));
+        assert!(
+            !argv_root.iter().any(|a| a == "/__shardc__/ws/Cargo.toml"),
+            "root ws_rel must not bind /__shardc__/ws/Cargo.toml: {argv_root:?}"
+        );
+
+        // 3. Member rel without ws_manifest/Cargo.toml on disk does NOT emit /__shardc__/ws/Cargo.toml.
+        let job_without_manifest = dir.path().join("job_without");
+        let argv_without = run_bwrap(&job_without_manifest, Some("crates/foo"));
+        assert!(
+            !argv_without.iter().any(|a| a == "/__shardc__/ws/Cargo.toml"),
+            "missing ws_manifest/Cargo.toml must not bind /__shardc__/ws/Cargo.toml: {argv_without:?}"
+        );
     }
 }

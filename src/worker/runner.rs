@@ -3730,6 +3730,7 @@ async fn run_worker_inner(
                 supports_manifest_dir_mount: is_sandboxed,
                 supports_out_dir_mount: is_sandboxed,
                 supports_workspace_layout: true,
+                supports_ws_manifest: true,
                 clang: advertised_clang,
                 supports_darwin_dsymutil: advertised_darwin_dsymutil,
                 supports_darwin_llvm_ar: advertised_darwin_llvm_ar,
