@@ -419,3 +419,89 @@ async fn cargo_non_project_help_skips_rustdoc_config_and_env_injection() {
 
     env.shutdown_daemons().await;
 }
+
+#[tokio::test]
+async fn cargo_config_after_subcommand_preserves_thin_target_dir_and_rustdoc_override() {
+    // (a) Real cargo build with post-subcommand `--config profile.dev.opt-level=1` still
+    // writes artifacts into `target/shardc`, not `target/debug`.
+    let env = ConfigEnvTestEnv::new();
+    fs::create_dir_all(env.ws_dir.join("src")).expect("create src dir");
+    fs::write(
+        env.ws_dir.join("Cargo.toml"),
+        "[package]\nname = \"post_config_probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("write Cargo.toml");
+    fs::write(env.ws_dir.join("src/lib.rs"), "pub fn probe() -> u32 { 42 }\n")
+        .expect("write src/lib.rs");
+
+    let cmd_a = env.shardc_command(&["cargo", "build", "--config", "profile.dev.opt-level=1"]);
+    let out_a = run_cmd(cmd_a).await;
+    assert_exit_zero(&out_a, "shardc cargo build --config profile.dev.opt-level=1");
+
+    let thin_target_dir = env.ws_dir.join("target").join("shardc");
+    assert!(
+        thin_target_dir.is_dir(),
+        "expected thin ./target/shardc dir {} to exist",
+        thin_target_dir.display()
+    );
+    let has_artifact = WalkDir::new(&thin_target_dir)
+        .into_iter()
+        .filter_map(Result::ok)
+        .any(|entry| entry.file_type().is_file());
+    assert!(
+        has_artifact,
+        "expected build artifacts inside {}",
+        thin_target_dir.display()
+    );
+    assert!(
+        !env.ws_dir.join("target").join("debug").exists(),
+        "did not expect default target/debug to be populated"
+    );
+
+    // (b) Fake-cargo harness verifying post-subcommand `--config build.rustdoc="/usr/bin/env"`
+    // populates SHARDC_REAL_RUSTDOC and orders:
+    // build.target-dir < user build.rustdoc < injected build.rustdoc < build.
+    let fake_bin_dir = env.install_fake_cargo();
+    let fake_path = path_with_prepended_dir(&fake_bin_dir);
+    let expected_wrapper_str = env
+        .expected_rustdoc_wrapper()
+        .to_string_lossy()
+        .into_owned();
+
+    let mut cmd_b = env.shardc_command(&[
+        "cargo",
+        "build",
+        "--config",
+        "build.rustdoc=\"/usr/bin/env\"",
+    ]);
+    cmd_b.env("PATH", &fake_path);
+    let out_b = run_cmd(cmd_b).await;
+    assert_exit_zero(&out_b, "post-subcommand --config build.rustdoc");
+    let kv_b = parse_kv_stdout(&out_b, "post-subcommand --config build.rustdoc");
+    assert_eq!(kv_b.get("RUSTDOC").map(String::as_str), Some(""));
+    assert_eq!(
+        kv_b.get("SHARDC_REAL_RUSTDOC").map(String::as_str),
+        Some("/usr/bin/env")
+    );
+    let args_b = kv_b
+        .get("REAL_CARGO_ARGS")
+        .map(String::as_str)
+        .unwrap_or("");
+    let target_dir_pos = args_b
+        .find("--config build.target-dir=")
+        .expect("injected build.target-dir present");
+    let user_pos = args_b
+        .find("--config build.rustdoc=\"/usr/bin/env\"")
+        .expect("user --config build.rustdoc present");
+    let injected_rustdoc_flag = format!("--config build.rustdoc=\"{expected_wrapper_str}\"");
+    let injected_pos = args_b
+        .find(&injected_rustdoc_flag)
+        .expect("injected --config build.rustdoc present");
+    let build_pos = args_b.rfind(" build").expect("build subcommand present");
+    assert!(
+        target_dir_pos < user_pos && user_pos < injected_pos && injected_pos < build_pos,
+        "expected order build.target-dir < user build.rustdoc < injected build.rustdoc < build in {args_b:?}"
+    );
+
+    env.shutdown_daemons().await;
+}

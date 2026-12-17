@@ -4886,6 +4886,9 @@ pub async fn run_daemon_with_shutdown(
     idle_timeout: Duration,
     mut shutdown: oneshot::Receiver<()>,
 ) -> anyhow::Result<()> {
+    crate::client::cargo_cmd::raise_nofile_rlimit(
+        crate::client::cargo_cmd::CLIENT_DESIRED_NOFILE_LIMIT,
+    );
     let transport = CoordinatorClientTransport::from_client_config(&config.client)?;
     let socket_parent = normalize_socket_parent(&socket_path);
     std::fs::create_dir_all(&socket_parent).with_context(|| {

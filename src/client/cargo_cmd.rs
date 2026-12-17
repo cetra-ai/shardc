@@ -21,6 +21,58 @@ use crate::proto::ClusterStatus;
 const CLUSTER_STATUS_TIMEOUT: Duration = Duration::from_millis(1500);
 const CARGO_METADATA_TIMEOUT: Duration = Duration::from_secs(5);
 pub const CARGO_SHIM_ACTIVE_ENV: &str = "SHARDC_CARGO_SHIM_ACTIVE";
+pub(crate) const CLIENT_DESIRED_NOFILE_LIMIT: u64 = 65_536;
+
+/// Best-effort raises the current process's soft `RLIMIT_NOFILE` up to `desired`
+/// (clamped to the hard limit `rlim_max`), preserving `rlim_max`.
+/// On macOS, falls back to `10_240` if `desired` fails with `EINVAL` (exceeds
+/// `kern.maxfilesperproc`). Never fails the caller.
+pub(crate) fn raise_nofile_rlimit(desired: u64) {
+    #[cfg(unix)]
+    {
+        let mut cur = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `cur` is a valid writable `libc::rlimit` struct.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut cur) } != 0 {
+            return;
+        }
+        let clamp = |target: u64| -> libc::rlim_t {
+            let t = libc::rlim_t::try_from(target).unwrap_or(libc::rlim_t::MAX);
+            if cur.rlim_max == libc::RLIM_INFINITY {
+                t
+            } else {
+                t.min(cur.rlim_max)
+            }
+        };
+        let target = clamp(desired);
+        if cur.rlim_cur >= target {
+            return;
+        }
+        let next = libc::rlimit {
+            rlim_cur: target,
+            rlim_max: cur.rlim_max,
+        };
+        // SAFETY: `next` is a valid `libc::rlimit` with `rlim_cur <= rlim_max`.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &next) } != 0 {
+            #[cfg(target_os = "macos")]
+            {
+                let fallback = clamp(10_240);
+                if cur.rlim_cur < fallback && fallback < target {
+                    let fallback_next = libc::rlimit {
+                        rlim_cur: fallback,
+                        rlim_max: cur.rlim_max,
+                    };
+                    // SAFETY: `fallback_next` is a valid `libc::rlimit` with `rlim_cur <= rlim_max`.
+                    let _ = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &fallback_next) };
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = desired;
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CargoShimDecision {
@@ -691,6 +743,127 @@ pub fn format_cargo_config_string_override(section: &str, key: &str, value: &str
     format!("{section}.{key}={}", toml::Value::String(value.to_string()))
 }
 
+/// Splices `default_configs` (placed before user `--config` flags so user values win)
+/// and `override_configs` (placed after user `--config` flags so `shardc` wrappers win)
+/// into `cargo_args` at `parsed.inject_idx`, hoisting any post-subcommand user `--config`
+/// flags (before `--`) to `parsed.inject_idx` so Cargo never drops pre-subcommand
+/// `--config` flags due to clap's global-option shadowing.
+pub fn splice_cargo_injected_configs(
+    cargo_args: &[String],
+    parsed: &ParsedCargoCommand<'_>,
+    default_configs: &[String],
+    override_configs: &[String],
+) -> Vec<String> {
+    if default_configs.is_empty() && override_configs.is_empty() {
+        return cargo_args.to_vec();
+    }
+
+    let inject_idx = parsed.inject_idx.min(cargo_args.len());
+    let tc_offset = usize::from(extract_cargo_plus_toolchain(cargo_args).is_some()).min(inject_idx);
+    let leading_prefix = &cargo_args[..tc_offset];
+
+    let mut pre_non_config: Vec<String> = Vec::new();
+    let mut pre_user_configs: Vec<String> = Vec::new();
+    let mut i = tc_offset;
+    while i < inject_idx {
+        let a = cargo_args[i].as_str();
+        if a == "--config" && i + 1 < inject_idx && cargo_args[i + 1] != "--" {
+            pre_user_configs.push(cargo_args[i].clone());
+            pre_user_configs.push(cargo_args[i + 1].clone());
+            i += 2;
+        } else if a.starts_with("--config=") {
+            pre_user_configs.push(cargo_args[i].clone());
+            i += 1;
+        } else if matches!(a, "--color" | "-Z" | "-C")
+            && i + 1 < inject_idx
+            && cargo_args[i + 1] != "--"
+        {
+            pre_non_config.push(cargo_args[i].clone());
+            pre_non_config.push(cargo_args[i + 1].clone());
+            i += 2;
+        } else {
+            pre_non_config.push(cargo_args[i].clone());
+            i += 1;
+        }
+    }
+
+    let mut hoisted_post_configs: Vec<String> = Vec::new();
+    let mut post_remaining: Vec<String> = Vec::new();
+    let mut j = if parsed.subcommand.is_some() && inject_idx < cargo_args.len() {
+        post_remaining.push(cargo_args[inject_idx].clone());
+        inject_idx + 1
+    } else {
+        inject_idx
+    };
+    while j < cargo_args.len() {
+        let a = cargo_args[j].as_str();
+        if a == "--" {
+            post_remaining.extend_from_slice(&cargo_args[j..]);
+            break;
+        }
+        if a == "--config" {
+            if cargo_args.get(j + 1).is_some_and(|v| v != "--") {
+                hoisted_post_configs.push(cargo_args[j].clone());
+                hoisted_post_configs.push(cargo_args[j + 1].clone());
+                j += 2;
+                continue;
+            }
+            post_remaining.extend_from_slice(&cargo_args[j..]);
+            break;
+        }
+        if a.starts_with("--config=") {
+            hoisted_post_configs.push(cargo_args[j].clone());
+            j += 1;
+            continue;
+        }
+        if matches!(
+            a,
+            "-p" | "--package"
+                | "--exclude"
+                | "--bin"
+                | "--example"
+                | "--test"
+                | "--bench"
+                | "-F"
+                | "--features"
+                | "--target"
+                | "--target-dir"
+                | "-m"
+                | "--manifest-path"
+                | "--profile"
+                | "--message-format"
+                | "--artifact-dir"
+                | "--out-dir"
+                | "-j"
+                | "--jobs"
+                | "--color"
+                | "-Z"
+                | "-C"
+                | "--lockfile-path"
+        ) && cargo_args.get(j + 1).is_some_and(|v| v != "--")
+        {
+            post_remaining.push(cargo_args[j].clone());
+            post_remaining.push(cargo_args[j + 1].clone());
+            j += 2;
+            continue;
+        }
+        post_remaining.push(cargo_args[j].clone());
+        j += 1;
+    }
+
+    let mut out = Vec::with_capacity(
+        cargo_args.len() + default_configs.len() + override_configs.len(),
+    );
+    out.extend_from_slice(leading_prefix);
+    out.extend(pre_non_config);
+    out.extend_from_slice(default_configs);
+    out.extend(pre_user_configs);
+    out.extend(hoisted_post_configs);
+    out.extend_from_slice(override_configs);
+    out.extend(post_remaining);
+    out
+}
+
 /// Returns `true` for invocations that do not target a Cargo project where
 /// `CARGO_TARGET_DIR` should be left untouched:
 /// - empty `args`, OR
@@ -1328,8 +1501,11 @@ pub async fn run_cargo(
         return Ok(exit_code_from_status(status));
     }
 
+    raise_nofile_rlimit(CLIENT_DESIRED_NOFILE_LIMIT);
+
     let parsed = parse_cargo_command(cargo_args);
-    let mut injected_configs: Vec<String> = Vec::new();
+    let mut default_injected_configs: Vec<String> = Vec::new();
+    let mut override_injected_configs: Vec<String> = Vec::new();
 
     let mut cmd = tokio::process::Command::new(&cargo_bin);
     cmd.current_dir(cwd)
@@ -1418,8 +1594,8 @@ pub async fn run_cargo(
             if parsed.is_builtin_subcommand
                 && let Some(td_str) = thin_target_dir.to_str()
             {
-                injected_configs.push("--config".to_string());
-                injected_configs.push(format_cargo_config_string_override(
+                default_injected_configs.push("--config".to_string());
+                default_injected_configs.push(format_cargo_config_string_override(
                     "build",
                     "target-dir",
                     td_str,
@@ -1463,7 +1639,7 @@ pub async fn run_cargo(
                 {
                     let user_rustdoc = extract_cargo_config_string(
                         cargo_args,
-                        parsed.inject_idx,
+                        cargo_args.len(),
                         "build",
                         "rustdoc",
                     )
@@ -1478,8 +1654,8 @@ pub async fn run_cargo(
                     {
                         cmd.env("SHARDC_REAL_RUSTDOC", ur);
                     }
-                    injected_configs.push("--config".to_string());
-                    injected_configs.push(format_cargo_config_string_override(
+                    override_injected_configs.push("--config".to_string());
+                    override_injected_configs.push(format_cargo_config_string_override(
                         "build",
                         "rustdoc",
                         ws_str,
@@ -1497,15 +1673,12 @@ pub async fn run_cargo(
         }
     }
 
-    let final_cargo_args: Vec<String> = if injected_configs.is_empty() {
-        cargo_args.to_vec()
-    } else {
-        let mut out = Vec::with_capacity(cargo_args.len() + injected_configs.len());
-        out.extend_from_slice(&cargo_args[..parsed.inject_idx]);
-        out.extend(injected_configs);
-        out.extend_from_slice(&cargo_args[parsed.inject_idx..]);
-        out
-    };
+    let final_cargo_args = splice_cargo_injected_configs(
+        cargo_args,
+        &parsed,
+        &default_injected_configs,
+        &override_injected_configs,
+    );
     cmd.args(&final_cargo_args);
 
     if let Some(p) = cli_config_path {
@@ -3042,6 +3215,126 @@ mod tests {
                 "round-trip failed for {input:?}"
             );
         }
+    }
+
+    #[test]
+    fn raise_nofile_rlimit_raises_or_preserves_soft_limit_without_exceeding_hard() {
+        #[cfg(unix)]
+        {
+            let mut before = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            assert_eq!(
+                unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut before) },
+                0
+            );
+            raise_nofile_rlimit(CLIENT_DESIRED_NOFILE_LIMIT);
+            let mut after = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            assert_eq!(
+                unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut after) },
+                0
+            );
+            assert!(after.rlim_cur <= after.rlim_max);
+            assert!(after.rlim_cur >= before.rlim_cur);
+            #[cfg(target_os = "linux")]
+            {
+                let desired_rlim =
+                    libc::rlim_t::try_from(CLIENT_DESIRED_NOFILE_LIMIT).unwrap_or(libc::rlim_t::MAX);
+                let expected = if after.rlim_max == libc::RLIM_INFINITY {
+                    desired_rlim
+                } else {
+                    desired_rlim.min(after.rlim_max)
+                };
+                assert!(
+                    after.rlim_cur >= expected,
+                    "expected rlim_cur ({}) >= expected ({expected})",
+                    after.rlim_cur
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn splice_cargo_injected_configs_hoists_post_subcommand_config_preserving_precedence() {
+        let default_cfg = vec_args(&["--config", "build.target-dir=\"/ws/target/shardc\""]);
+        let override_cfg = vec_args(&["--config", "build.rustdoc=\"/bin/shardc-rustdoc\""]);
+
+        // Empty defaults and overrides returns args untouched.
+        let untouched_args = vec_args(&["build", "--config", "a=1"]);
+        let untouched_parsed = parse_cargo_command(&untouched_args);
+        assert_eq!(
+            splice_cargo_injected_configs(&untouched_args, &untouched_parsed, &[], &[]),
+            untouched_args
+        );
+
+        // +nightly prefix, pre- and post-subcommand --config and --config=, --timings --config,
+        // value-taking --profile --config (NOT falsely hoisted), and -- passthrough untouched.
+        let args = vec_args(&[
+            "+nightly",
+            "-vv",
+            "--config",
+            "pre.a=1",
+            "--color",
+            "always",
+            "--config=pre.b=2",
+            "build",
+            "--timings",
+            "--config",
+            "post.c=3",
+            "--config=post.d=4",
+            "--profile",
+            "--config",
+            "--",
+            "--config",
+            "passthrough.e=5",
+        ]);
+        let parsed = parse_cargo_command(&args);
+        let spliced = splice_cargo_injected_configs(&args, &parsed, &default_cfg, &override_cfg);
+        assert_eq!(
+            spliced,
+            vec_args(&[
+                "+nightly",
+                "-vv",
+                "--color",
+                "always",
+                "--config",
+                "build.target-dir=\"/ws/target/shardc\"",
+                "--config",
+                "pre.a=1",
+                "--config=pre.b=2",
+                "--config",
+                "post.c=3",
+                "--config=post.d=4",
+                "--config",
+                "build.rustdoc=\"/bin/shardc-rustdoc\"",
+                "build",
+                "--timings",
+                "--profile",
+                "--config",
+                "--",
+                "--config",
+                "passthrough.e=5",
+            ])
+        );
+
+        // Missing --config value at end or right before `--` stays in post_remaining without panic.
+        let dangling = vec_args(&["build", "--config", "--", "arg"]);
+        let dangling_parsed = parse_cargo_command(&dangling);
+        assert_eq!(
+            splice_cargo_injected_configs(&dangling, &dangling_parsed, &default_cfg, &[]),
+            vec_args(&[
+                "--config",
+                "build.target-dir=\"/ws/target/shardc\"",
+                "build",
+                "--config",
+                "--",
+                "arg",
+            ])
+        );
     }
 
     #[test]
