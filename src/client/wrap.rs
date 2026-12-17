@@ -2681,6 +2681,7 @@ async fn run_wrap_traced(
                     DriverKind::Rustc as i32
                 },
                 rustdoc_merge_mode: crate::proto::RustdocMergeMode::RustdocMergeDefault as i32,
+        real_ws_manifest_root: String::new(),
             };
 
             let mut mapping = PathMapping {
@@ -3902,6 +3903,7 @@ async fn run_wrap_traced(
             DriverKind::Rustc as i32
         },
         rustdoc_merge_mode: crate::proto::RustdocMergeMode::RustdocMergeDefault as i32,
+        real_ws_manifest_root: String::new(),
     };
 
     let emit_renames = build_extra_filename_emit_renames(
@@ -7296,6 +7298,7 @@ async fn try_client_assembler_sharding(
             parallel_frontend_threads: config.client.parallel_frontend_threads,
             driver_kind: crate::proto::DriverKind::Rustc as i32,
             rustdoc_merge_mode: crate::proto::RustdocMergeMode::RustdocMergeDefault as i32,
+        real_ws_manifest_root: String::new(),
         };
 
         let mapping = PathMapping {
@@ -9103,6 +9106,7 @@ mod tests {
             supports_out_dir_mount: false,
                     supports_workspace_layout: false,
                     supports_ws_manifest: false,
+            supports_real_ws_manifest: false,
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
@@ -9125,6 +9129,7 @@ mod tests {
             supports_out_dir_mount: false,
                     supports_workspace_layout: false,
                     supports_ws_manifest: false,
+            supports_real_ws_manifest: false,
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
@@ -9177,6 +9182,7 @@ mod tests {
             supports_out_dir_mount: false,
                 supports_workspace_layout: false,
                 supports_ws_manifest: false,
+            supports_real_ws_manifest: false,
                 clang: None,
                 supports_darwin_dsymutil: false,
                 supports_darwin_llvm_ar: false,
@@ -9224,6 +9230,7 @@ mod tests {
                 supports_out_dir_mount: true,
                 supports_workspace_layout: true,
                 supports_ws_manifest: false,
+            supports_real_ws_manifest: false,
                 clang: None,
                 supports_darwin_dsymutil: false,
                 supports_darwin_llvm_ar: false,
@@ -9320,6 +9327,7 @@ mod tests {
             supports_out_dir_mount: false,
             supports_workspace_layout: false,
             supports_ws_manifest: false,
+            supports_real_ws_manifest: false,
             clang: None,
             supports_darwin_dsymutil: false,
             supports_darwin_llvm_ar: false,
@@ -9771,6 +9779,7 @@ mod tests {
             supports_out_dir_mount: false,
                     supports_workspace_layout: false,
                     supports_ws_manifest: false,
+            supports_real_ws_manifest: false,
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
@@ -9809,6 +9818,7 @@ mod tests {
             supports_out_dir_mount: false,
                     supports_workspace_layout: false,
                     supports_ws_manifest: false,
+            supports_real_ws_manifest: false,
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
@@ -9876,6 +9886,7 @@ mod tests {
             supports_out_dir_mount: false,
                     supports_workspace_layout: false,
                     supports_ws_manifest: false,
+            supports_real_ws_manifest: false,
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
@@ -9917,6 +9928,7 @@ mod tests {
             supports_out_dir_mount: false,
                     supports_workspace_layout: false,
                     supports_ws_manifest: false,
+            supports_real_ws_manifest: false,
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
@@ -9955,6 +9967,7 @@ mod tests {
             supports_out_dir_mount: false,
                     supports_workspace_layout: false,
                     supports_ws_manifest: false,
+            supports_real_ws_manifest: false,
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
@@ -9993,6 +10006,7 @@ mod tests {
             supports_out_dir_mount: false,
                     supports_workspace_layout: false,
                     supports_ws_manifest: false,
+            supports_real_ws_manifest: false,
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
@@ -10066,6 +10080,7 @@ mod tests {
             supports_out_dir_mount: false,
                     supports_workspace_layout: false,
                     supports_ws_manifest: false,
+            supports_real_ws_manifest: false,
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
@@ -10107,6 +10122,7 @@ mod tests {
             supports_out_dir_mount: false,
                     supports_workspace_layout: false,
                     supports_ws_manifest: false,
+            supports_real_ws_manifest: false,
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
@@ -10279,6 +10295,7 @@ mod tests {
             supports_out_dir_mount: false,
                         supports_workspace_layout: false,
                         supports_ws_manifest: false,
+            supports_real_ws_manifest: false,
                         clang: None,
                         supports_darwin_dsymutil: false,
                         supports_darwin_llvm_ar: false,
@@ -16733,6 +16750,7 @@ mod tests {
                         supports_out_dir_mount: false,
                         supports_workspace_layout: false,
                         supports_ws_manifest: false,
+            supports_real_ws_manifest: false,
                         clang: None,
                         supports_darwin_dsymutil: false,
                         supports_darwin_llvm_ar: false,
@@ -17269,6 +17287,7 @@ exit 0
                         supports_out_dir_mount: false,
                         supports_workspace_layout: false,
                         supports_ws_manifest: false,
+            supports_real_ws_manifest: false,
                         clang: None,
                         supports_darwin_dsymutil: false,
                         supports_darwin_llvm_ar: false,

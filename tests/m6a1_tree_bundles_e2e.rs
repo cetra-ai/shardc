@@ -612,6 +612,7 @@ impl LegacyWorkerHandle {
                                                     slot_control_tx: None,
                                                     rustdoc_test: None,
                                                     min_memory_bytes: 0,
+                                                    real_ws_manifest_root: None,
                                                 },
                                                 cancel_rx,
                                                 uploader,

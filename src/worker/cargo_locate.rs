@@ -66,7 +66,16 @@ fn parse_message_format(val: &str) -> Result<bool, String> {
     }
 }
 
+#[cfg(test)]
 fn resolve_locate_project(args: &[String], cwd: &Path) -> Result<String, String> {
+    resolve_locate_project_with_env(args, cwd, None)
+}
+
+fn resolve_locate_project_with_env(
+    args: &[String],
+    cwd: &Path,
+    manifest_dir_env: Option<&Path>,
+) -> Result<String, String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -151,11 +160,30 @@ fn resolve_locate_project(args: &[String], cwd: &Path) -> Result<String, String>
     // NEVER call `std::fs::canonicalize`: non-ns workspace layout symlinks
     // `<job_dir>/ws/<rel> -> ../../src`, so canonicalize would jump into `<job_dir>/src`
     // and miss `<job_dir>/ws/Cargo.toml`.
+    let norm_cwd = crate::client::classify::lexical_normalize(cwd);
+    let base_dir = if norm_cwd == Path::new(crate::action_key::CANONICAL_SRC_DIR)
+        && let Some(mdir) = manifest_dir_env
+        && mdir.is_absolute()
+    {
+        let norm_mdir = crate::client::classify::lexical_normalize(mdir);
+        if !norm_mdir.starts_with(Path::new(crate::proto::CANONICAL_PREFIX)) {
+            norm_mdir
+        } else {
+            norm_cwd
+        }
+    } else {
+        norm_cwd
+    };
+
     let start_dir = if let Some(p) = manifest_path {
         if p.as_os_str().is_empty() {
             return Err("error: manifest path is empty".to_string());
         }
-        let resolved = if p.is_absolute() { p } else { cwd.join(p) };
+        let resolved = if p.is_absolute() {
+            p
+        } else {
+            base_dir.join(p)
+        };
         let norm = crate::client::classify::lexical_normalize(&resolved);
         if !norm.exists() {
             return Err(format!(
@@ -169,7 +197,7 @@ fn resolve_locate_project(args: &[String], cwd: &Path) -> Result<String, String>
             norm
         }
     } else {
-        crate::client::classify::lexical_normalize(cwd)
+        base_dir
     };
 
     let mut nearest_manifest: Option<PathBuf> = None;
@@ -223,7 +251,8 @@ pub fn run_cargo_locate_from_args(args: &[String]) -> i32 {
             return 101;
         }
     };
-    match resolve_locate_project(args, &cwd) {
+    let manifest_dir_env = std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from);
+    match resolve_locate_project_with_env(args, &cwd, manifest_dir_env.as_deref()) {
         Ok(out) => {
             println!("{out}");
             0
@@ -409,5 +438,89 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("does not exist"), "got: {err}");
+    }
+
+    #[test]
+    fn locate_project_falls_back_to_cargo_manifest_dir_when_cwd_is_canonical_src() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let member = ws.join("crates/core");
+        std::fs::create_dir_all(&member).unwrap();
+        let ws_manifest = ws.join("Cargo.toml");
+        std::fs::write(
+            &ws_manifest,
+            "[workspace]\nmembers = [\"crates/core\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            member.join("Cargo.toml"),
+            "[package]\nname = \"core\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        let canonical_src = Path::new(crate::action_key::CANONICAL_SRC_DIR);
+
+        // 1. Absent --manifest-path with cwd == /__shardc__/src uses CARGO_MANIFEST_DIR.
+        let plain_absent = resolve_locate_project_with_env(
+            &sargs(&["locate-project", "--workspace", "--message-format=plain"]),
+            canonical_src,
+            Some(&member),
+        )
+        .unwrap();
+        assert_eq!(plain_absent, ws_manifest.display().to_string());
+
+        // 2. Relative --manifest-path Cargo.toml with cwd == /__shardc__/src/ resolves relative to CARGO_MANIFEST_DIR.
+        let plain_rel = resolve_locate_project_with_env(
+            &sargs(&[
+                "locate-project",
+                "--workspace",
+                "--message-format=plain",
+                "--manifest-path",
+                "Cargo.toml",
+            ]),
+            &canonical_src.join("."),
+            Some(&member),
+        )
+        .unwrap();
+        assert_eq!(plain_rel, ws_manifest.display().to_string());
+
+        // 3. Canonical CARGO_MANIFEST_DIR (e.g. /__shardc__/ws/crates/core or /__shardc__/src) is NOT accepted as fallback.
+        for canonical_mdir in [
+            Path::new("/__shardc__/src"),
+            Path::new("/__shardc__/ws"),
+            Path::new("/__shardc__/ws/crates/core"),
+            Path::new("/__shardc__/other/../ws/crates/core"),
+        ] {
+            let err = resolve_locate_project_with_env(
+                &sargs(&["locate-project", "--workspace", "--message-format=plain"]),
+                canonical_src,
+                Some(canonical_mdir),
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("could not find Cargo.toml"),
+                "expected canonical mdir {canonical_mdir:?} not to be used, got: {err}"
+            );
+        }
+
+        // 4. Relative CARGO_MANIFEST_DIR is ignored.
+        let err_rel_mdir = resolve_locate_project_with_env(
+            &sargs(&["locate-project", "--workspace", "--message-format=plain"]),
+            canonical_src,
+            Some(Path::new("crates/core")),
+        )
+        .unwrap_err();
+        assert!(err_rel_mdir.contains("could not find Cargo.toml"));
+
+        // 5. Non-/__shardc__/src cwd ignores CARGO_MANIFEST_DIR and resolves from cwd.
+        let other_dir = tmp.path().join("other");
+        std::fs::create_dir_all(&other_dir).unwrap();
+        let err_other_cwd = resolve_locate_project_with_env(
+            &sargs(&["locate-project", "--workspace", "--message-format=plain"]),
+            &other_dir,
+            Some(&member),
+        )
+        .unwrap_err();
+        assert!(err_other_cwd.contains("could not find Cargo.toml"));
     }
 }

@@ -82,6 +82,39 @@ pub fn mount_paths_overlap(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 
+/// Validates a `real_ws_manifest_root` against `real_manifest_dir` and optional `real_out_dir`.
+pub fn validate_real_ws_manifest_root(
+    real_ws_manifest_root: &str,
+    real_manifest_dir: &str,
+    real_out_dir: Option<&str>,
+) -> Result<(), String> {
+    validate_real_manifest_dir_mount_path(real_ws_manifest_root)?;
+    validate_real_manifest_dir_mount_path(real_manifest_dir)?;
+    let Some(rel) = real_manifest_dir
+        .strip_prefix(real_ws_manifest_root)
+        .and_then(|s| s.strip_prefix('/'))
+    else {
+        return Err(format!(
+            "real_ws_manifest_root {real_ws_manifest_root:?} must be a strict ancestor of CARGO_MANIFEST_DIR {real_manifest_dir:?}"
+        ));
+    };
+    if !crate::action_key::can_stage_ws_manifest_for_rel(rel) {
+        return Err(format!(
+            "ws_manifest/Cargo.toml cannot be staged for relative CARGO_MANIFEST_DIR {rel:?}"
+        ));
+    }
+    if let Some(real_out) = real_out_dir {
+        let ws_toml = Path::new(real_ws_manifest_root).join("Cargo.toml");
+        if mount_paths_overlap(&ws_toml, Path::new(real_out)) {
+            return Err(format!(
+                "real ws manifest path {} overlaps real OUT_DIR mount {real_out:?}",
+                ws_toml.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Validates a canonical workspace manifest dir (`/__shardc__/ws` or `/__shardc__/ws/<rel>`).
 /// Rules: UTF-8, len <= 4096, no NUL/CR/LF/control chars, no `..`/`.`/empty segments after
 /// `/__shardc__/ws/`, no trailing `/`, and no segment equal to `"__shardc__"`.
@@ -221,7 +254,11 @@ pub fn validate_execute_request_args_and_env_with_inline_limits(
     }
 
     validate_clippy_conf_manifest(&req.input_manifest, driver_kind)?;
-    validate_ws_manifest_manifest(&req.input_manifest, &req.normalized_env)?;
+    validate_ws_manifest_manifest(
+        &req.input_manifest,
+        &req.normalized_env,
+        &req.real_ws_manifest_root,
+    )?;
     validate_inline_inputs_with_limits(
         &req.input_manifest,
         &req.inline_inputs,
@@ -296,10 +333,11 @@ pub fn validate_clippy_conf_manifest(
 
 /// Validates `ws_manifest/` entries in `manifest` for regular file kind, exact canonical path,
 /// non-executable/non-symlink attributes, at-most-one cardinality, and non-colliding
-/// `CARGO_MANIFEST_DIR` workspace-relative layout.
+/// `CARGO_MANIFEST_DIR` workspace-relative layout (or `real_ws_manifest_root`).
 pub fn validate_ws_manifest_manifest(
     manifest: &[InputFile],
     normalized_env: &[EnvVar],
+    real_ws_manifest_root: &str,
 ) -> Result<(), String> {
     let mut seen_ws_manifest = false;
     for entry in manifest {
@@ -327,20 +365,46 @@ pub fn validate_ws_manifest_manifest(
             if seen_ws_manifest {
                 return Err("duplicate ws_manifest manifest entry".to_string());
             }
-            let Some(ws_rel) = crate::action_key::canonical_ws_rel_dir_from_env(normalized_env)
-            else {
-                return Err(
-                    "ws_manifest/Cargo.toml requires canonical workspace layout CARGO_MANIFEST_DIR"
-                        .to_string(),
-                );
-            };
-            if !crate::action_key::can_stage_ws_manifest_for_rel(ws_rel) {
-                return Err(format!(
-                    "ws_manifest/Cargo.toml cannot be staged for workspace rel path {ws_rel:?}"
-                ));
+            if real_ws_manifest_root.is_empty() {
+                let Some(ws_rel) = crate::action_key::canonical_ws_rel_dir_from_env(normalized_env)
+                else {
+                    return Err(
+                        "ws_manifest/Cargo.toml requires canonical workspace layout CARGO_MANIFEST_DIR"
+                            .to_string(),
+                    );
+                };
+                if !crate::action_key::can_stage_ws_manifest_for_rel(ws_rel) {
+                    return Err(format!(
+                        "ws_manifest/Cargo.toml cannot be staged for workspace rel path {ws_rel:?}"
+                    ));
+                }
+            } else {
+                if crate::action_key::canonical_ws_rel_dir_from_env(normalized_env).is_some() {
+                    return Err(
+                        "real_ws_manifest_root cannot be combined with canonical workspace CARGO_MANIFEST_DIR"
+                            .to_string(),
+                    );
+                }
+                let Some(real_mdir) =
+                    crate::action_key::requested_manifest_dir_mount_from_env(normalized_env)
+                else {
+                    return Err(
+                        "real_ws_manifest_root requires real CARGO_MANIFEST_DIR mount".to_string(),
+                    );
+                };
+                validate_real_ws_manifest_root(
+                    real_ws_manifest_root,
+                    real_mdir,
+                    crate::action_key::requested_out_dir_mount_from_env(normalized_env),
+                )?;
             }
             seen_ws_manifest = true;
         }
+    }
+    if !real_ws_manifest_root.is_empty() && !seen_ws_manifest {
+        return Err(
+            "real_ws_manifest_root requires ws_manifest/Cargo.toml in input_manifest".to_string(),
+        );
     }
     Ok(())
 }
@@ -3913,6 +3977,99 @@ mod tests {
             assert!(
                 validate_execute_request_args_and_env(&req).is_err(),
                 "expected rejection for ws_manifest path {bad_path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_ws_manifest_manifest_accepts_strict_ancestor_real_ws_root_and_rejects_overlap_or_reserved()
+    {
+        let ws_manifest_entry = InputFile {
+            canonical_path: "ws_manifest/Cargo.toml".to_string(),
+            kind: InputKind::Regular as i32,
+            is_executable: false,
+            digest: "a".repeat(64),
+            symlink_target: String::new(),
+        };
+
+        // 1. Valid strict ancestor real_ws_manifest_root with real CARGO_MANIFEST_DIR and real OUT_DIR.
+        let mut valid_req = base_valid_request();
+        valid_req.real_ws_manifest_root = "/home/dev/ws".to_string();
+        valid_req.normalized_env = vec![
+            EnvVar {
+                key: "CARGO_MANIFEST_DIR".to_string(),
+                value: "/home/dev/ws/crates/core".to_string(),
+            },
+            EnvVar {
+                key: "OUT_DIR".to_string(),
+                value: "/home/dev/ws/target/debug/build/core/out".to_string(),
+            },
+        ];
+        valid_req.input_manifest = vec![ws_manifest_entry.clone()];
+        assert_eq!(validate_execute_request_args_and_env(&valid_req), Ok(()));
+
+        // 2. Reject real_ws_manifest_root without ws_manifest/Cargo.toml.
+        let mut missing_manifest = valid_req.clone();
+        missing_manifest.input_manifest.clear();
+        assert!(validate_execute_request_args_and_env(&missing_manifest).is_err());
+
+        // 3. Reject combining real_ws_manifest_root with canonical workspace layout or missing real CARGO_MANIFEST_DIR.
+        let mut canonical_ws = valid_req.clone();
+        canonical_ws.normalized_env = vec![EnvVar {
+            key: "CARGO_MANIFEST_DIR".to_string(),
+            value: "/__shardc__/ws/crates/core".to_string(),
+        }];
+        assert!(validate_execute_request_args_and_env(&canonical_ws).is_err());
+
+        let mut canonical_src = valid_req.clone();
+        canonical_src.normalized_env = vec![EnvVar {
+            key: "CARGO_MANIFEST_DIR".to_string(),
+            value: "/__shardc__/src".to_string(),
+        }];
+        assert!(validate_execute_request_args_and_env(&canonical_src).is_err());
+
+        // 4. Reject equal or non-ancestor real_ws_manifest_root, Cargo.toml rel collision, and reserved prefix.
+        for (bad_root, bad_mdir) in [
+            ("/home/dev/ws/crates/core", "/home/dev/ws/crates/core"),
+            ("/home/dev/other", "/home/dev/ws/crates/core"),
+            ("/home/dev/ws", "/home/dev/ws/Cargo.toml"),
+            ("/home/dev/ws", "/home/dev/ws/Cargo.toml/sub"),
+            ("/usr", "/usr/local/crates/core"),
+            ("/tmp", "/tmp/ws/crates/core"),
+            ("/__shardc__", "/__shardc__/ws/crates/core"),
+        ] {
+            let mut req = valid_req.clone();
+            req.real_ws_manifest_root = bad_root.to_string();
+            req.normalized_env = vec![EnvVar {
+                key: "CARGO_MANIFEST_DIR".to_string(),
+                value: bad_mdir.to_string(),
+            }];
+            assert!(
+                validate_execute_request_args_and_env(&req).is_err(),
+                "expected rejection for root={bad_root:?}, mdir={bad_mdir:?}"
+            );
+        }
+
+        // 5. Reject OUT_DIR overlapping {real_ws_root}/Cargo.toml.
+        for bad_out in [
+            "/home/dev/ws/Cargo.toml",
+            "/home/dev/ws/Cargo.toml/sub",
+            "/home/dev/ws",
+        ] {
+            let mut req = valid_req.clone();
+            req.normalized_env = vec![
+                EnvVar {
+                    key: "CARGO_MANIFEST_DIR".to_string(),
+                    value: "/home/dev/ws/crates/core".to_string(),
+                },
+                EnvVar {
+                    key: "OUT_DIR".to_string(),
+                    value: bad_out.to_string(),
+                },
+            ];
+            assert!(
+                validate_execute_request_args_and_env(&req).is_err(),
+                "expected rejection for overlapping OUT_DIR={bad_out:?}"
             );
         }
     }

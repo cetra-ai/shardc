@@ -504,6 +504,7 @@ fn build_rustc_job_req(
         enable_slot_control: false,
         bitcode_shard_spec: None,
         min_memory_bytes: 0,
+        real_ws_manifest_root: String::new(),
     }
 }
 
@@ -586,6 +587,7 @@ fn dummy_rustc_job_req(job_id: &str) -> RunRustcJobRequest {
         enable_slot_control: false,
         bitcode_shard_spec: None,
         min_memory_bytes: 0,
+        real_ws_manifest_root: String::new(),
     }
 }
 

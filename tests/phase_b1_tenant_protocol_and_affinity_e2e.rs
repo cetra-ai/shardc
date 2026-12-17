@@ -389,6 +389,7 @@ impl MockWorker {
                 supports_out_dir_mount: false,
                 supports_workspace_layout: false,
                 supports_ws_manifest: false,
+                supports_real_ws_manifest: false,
                 clang: Some(sample_clang()),
                 supports_darwin_dsymutil: false,
                 supports_darwin_llvm_ar: false,
@@ -547,6 +548,7 @@ fn sample_rust_execute_request(
         parallel_frontend_threads: 0,
         driver_kind: 0,
         rustdoc_merge_mode: 0,
+        real_ws_manifest_root: String::new(),
     }
 }
 
@@ -1807,6 +1809,7 @@ async fn b1_e2e_live_worker_debounced_warm_tenants_heartbeat_and_pressure_ack() 
         parallel_frontend_threads: 0,
         driver_kind: 0,
         rustdoc_merge_mode: 0,
+        real_ws_manifest_root: String::new(),
     };
 
     let mut alpha_exec =
@@ -1871,6 +1874,7 @@ async fn b1_e2e_live_worker_debounced_warm_tenants_heartbeat_and_pressure_ack() 
         parallel_frontend_threads: 0,
         driver_kind: 0,
         rustdoc_merge_mode: 0,
+        real_ws_manifest_root: String::new(),
     };
 
     let mut beta_exec =

@@ -10465,6 +10465,7 @@ mod tests {
             parallel_frontend_threads: 0,
             driver_kind: crate::proto::DriverKind::Rustc as i32,
             rustdoc_merge_mode: crate::proto::RustdocMergeMode::RustdocMergeDefault as i32,
+            real_ws_manifest_root: String::new(),
         }
     }
 
@@ -19883,6 +19884,7 @@ mod tests {
                 supports_manifest_dir_mount: false,
                     supports_out_dir_mount: false,
                     supports_ws_manifest: false,
+                    supports_real_ws_manifest: false,
                 supports_workspace_layout: false,
                 clang: None,
                 supports_darwin_dsymutil: false,
@@ -20624,6 +20626,7 @@ mod tests {
                     supports_manifest_dir_mount: false,
                     supports_out_dir_mount: false,
                     supports_ws_manifest: false,
+                    supports_real_ws_manifest: false,
                     supports_workspace_layout: false,
                     clang: None,
                     supports_darwin_dsymutil: false,
@@ -20907,6 +20910,7 @@ mod tests {
                     supports_manifest_dir_mount: false,
                     supports_out_dir_mount: false,
                     supports_ws_manifest: false,
+                    supports_real_ws_manifest: false,
                     supports_workspace_layout: false,
                     clang: None,
                     supports_darwin_dsymutil: false,
@@ -22822,6 +22826,7 @@ mod tests {
                     supports_manifest_dir_mount: false,
                     supports_out_dir_mount: false,
                     supports_ws_manifest: false,
+                    supports_real_ws_manifest: false,
                     supports_workspace_layout: false,
                     clang: None,
                     supports_darwin_dsymutil: false,
@@ -23692,6 +23697,7 @@ mod tests {
                     supports_manifest_dir_mount: false,
                     supports_out_dir_mount: false,
                     supports_ws_manifest: false,
+                    supports_real_ws_manifest: false,
                     supports_workspace_layout: false,
                     clang: Some(worker_clang.clone()),
                     supports_darwin_dsymutil: false,
@@ -23967,6 +23973,7 @@ mod tests {
                     supports_manifest_dir_mount: false,
                     supports_out_dir_mount: false,
                     supports_ws_manifest: false,
+                    supports_real_ws_manifest: false,
                     supports_workspace_layout: false,
                     clang: Some(ClangToolchainInfo {
                         clang_version: "19.1.7".to_string(),
@@ -24389,6 +24396,7 @@ mod tests {
                     supports_manifest_dir_mount: false,
                     supports_out_dir_mount: false,
                     supports_ws_manifest: false,
+                    supports_real_ws_manifest: false,
                     supports_workspace_layout: false,
                     clang: Some(ClangToolchainInfo {
                         clang_version: "19.1.7".to_string(),

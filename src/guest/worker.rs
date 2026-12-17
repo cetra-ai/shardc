@@ -1053,11 +1053,12 @@ async fn execute_rustc_job(
             .normalized_env
             .iter()
             .any(|e| e.key.contains('\0') || e.value.contains('\0'))
+        || req.real_ws_manifest_root.contains('\0')
     {
         send_rustc_error(
             &resp_tx,
             stream_id,
-            "NUL byte in normalized_args or normalized_env",
+            "NUL byte in normalized_args, normalized_env, or real_ws_manifest_root",
             0,
         )
         .await;
@@ -1347,6 +1348,8 @@ async fn execute_rustc_job(
         min_memory_bytes: req.min_memory_bytes,
         slot_control_tx,
         rustdoc_test: None,
+        real_ws_manifest_root: (!req.real_ws_manifest_root.is_empty())
+            .then_some(req.real_ws_manifest_root),
     };
 
     let uploader: Arc<dyn OutputUploader> = Arc::new(VsockOutputUploader {

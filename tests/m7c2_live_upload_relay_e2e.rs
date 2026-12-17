@@ -822,6 +822,7 @@ fn make_execute_request_from_toolchain(
         parallel_frontend_threads: 0,
         driver_kind: shardc::proto::DriverKind::Rustc as i32,
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
+        real_ws_manifest_root: String::new(),
     }
 }
 

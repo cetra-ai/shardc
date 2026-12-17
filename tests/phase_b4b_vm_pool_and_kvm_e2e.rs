@@ -445,6 +445,7 @@ fn build_rust_execute_request(
         parallel_frontend_threads: 0,
         driver_kind: 0,
         rustdoc_merge_mode: 0,
+        real_ws_manifest_root: String::new(),
     }
 }
 

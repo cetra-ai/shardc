@@ -1498,6 +1498,7 @@ pub fn leaked_dir() -> &'static str {
                 supports_manifest_dir_mount: true,
                 supports_workspace_layout: true,
                 supports_ws_manifest: false,
+                supports_real_ws_manifest: false,
                 clang: None,
                 supports_darwin_dsymutil: false,
                 supports_darwin_llvm_ar: false,

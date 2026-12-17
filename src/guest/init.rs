@@ -649,6 +649,7 @@ mod linux_ops {
                 supports_darwin_llvm_ar,
                 supports_gnu_lld,
                 supports_darwin_lld,
+                supports_real_ws_manifest: true,
             })
         }
 
@@ -1355,6 +1356,7 @@ mod tests {
                 supports_darwin_llvm_ar: true,
                 supports_gnu_lld: true,
                 supports_darwin_lld: false,
+                supports_real_ws_manifest: false,
             })
         }
 

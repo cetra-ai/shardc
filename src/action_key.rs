@@ -205,6 +205,15 @@ pub fn request_has_ws_manifest(req: &ExecuteRequest) -> bool {
         .any(|f| f.canonical_path == "ws_manifest" || f.canonical_path.starts_with("ws_manifest/"))
 }
 
+pub fn requested_real_ws_manifest_root(req: &ExecuteRequest) -> Option<&str> {
+    (!req.real_ws_manifest_root.is_empty()).then_some(req.real_ws_manifest_root.as_str())
+}
+
+pub fn request_requires_real_ws_manifest(req: &ExecuteRequest) -> bool {
+    requested_real_ws_manifest_root(req).is_some()
+        || (requested_manifest_dir_mount(req).is_some() && request_has_ws_manifest(req))
+}
+
 fn is_safe_rustdoc_filter_token(tok: &str) -> bool {
     !tok.is_empty()
         && !tok.starts_with('-')
@@ -586,6 +595,11 @@ pub fn compute_action_key(req: &ExecuteRequest) -> String {
             write_str(&mut h, "rustdoc-merge-mode");
             write_i32(&mut h, req.rustdoc_merge_mode);
         }
+    }
+
+    if !req.real_ws_manifest_root.is_empty() {
+        write_str(&mut h, "real-ws-manifest-root");
+        write_str(&mut h, &req.real_ws_manifest_root);
     }
 
     h.finalize().to_hex().to_string()
@@ -1379,6 +1393,7 @@ mod tests {
             parallel_frontend_threads: 0,
             driver_kind: crate::proto::DriverKind::Rustc as i32,
             rustdoc_merge_mode: crate::proto::RustdocMergeMode::RustdocMergeDefault as i32,
+            real_ws_manifest_root: String::new(),
         }
     }
 
@@ -3322,5 +3337,65 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(requested_out_dir_mount(&real_req), Some(real_path));
+    }
+
+    #[test]
+    fn compute_action_key_keys_real_ws_manifest_root_only_when_non_empty() {
+        use crate::proto::{EnvVar, InputFile, InputKind};
+
+        let mut base = ExecuteRequest {
+            protocol_version: crate::proto::PROTOCOL_VERSION,
+            rustc_release: "1.90.0".to_string(),
+            rustc_commit_hash: "abcdef0123456789".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "20.1.0".to_string(),
+            normalized_args: vec!["--crate-type".to_string(), "lib".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(requested_real_ws_manifest_root(&base), None);
+        assert!(!request_requires_real_ws_manifest(&base));
+        let k_empty = compute_action_key(&base);
+
+        // Combining real CARGO_MANIFEST_DIR mount + ws_manifest/Cargo.toml triggers real_ws_manifest
+        // even before real_ws_manifest_root is populated.
+        base.normalized_env = vec![EnvVar {
+            key: "CARGO_MANIFEST_DIR".to_string(),
+            value: "/workspace/crates/core".to_string(),
+        }];
+        base.input_manifest = vec![InputFile {
+            canonical_path: WS_MANIFEST_CANONICAL_PATH.to_string(),
+            kind: InputKind::Regular as i32,
+            is_executable: false,
+            digest: "a".repeat(64),
+            symlink_target: String::new(),
+        }];
+        assert!(request_requires_real_ws_manifest(&base));
+        let k_with_env_empty_root = compute_action_key(&base);
+
+        let mut req_a = base.clone();
+        req_a.real_ws_manifest_root = "/workspace".to_string();
+        assert_eq!(requested_real_ws_manifest_root(&req_a), Some("/workspace"));
+        assert!(request_requires_real_ws_manifest(&req_a));
+        let k_a = compute_action_key(&req_a);
+
+        let mut req_b = base.clone();
+        req_b.real_ws_manifest_root = "/other_workspace".to_string();
+        let k_b = compute_action_key(&req_b);
+
+        assert_ne!(k_with_env_empty_root, k_a);
+        assert_ne!(k_a, k_b);
+        assert_ne!(k_empty, k_a);
+
+        // Empty real_ws_manifest_root stays identical to default (no extra domain tag).
+        let mut base2 = ExecuteRequest {
+            real_ws_manifest_root: String::new(),
+            normalized_env: Vec::new(),
+            input_manifest: Vec::new(),
+            ..base
+        };
+        assert_eq!(compute_action_key(&base2), k_empty);
+        base2.real_ws_manifest_root = "/ws".to_string();
+        assert_ne!(compute_action_key(&base2), k_empty);
     }
 }

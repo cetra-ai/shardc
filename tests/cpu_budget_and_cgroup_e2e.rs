@@ -461,6 +461,7 @@ fn make_mock_exec_request(
         parallel_frontend_threads: 0,
         driver_kind: shardc::proto::DriverKind::Rustc as i32,
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
+        real_ws_manifest_root: String::new(),
     }
 }
 
@@ -502,6 +503,7 @@ async fn connect_mock_worker(
             supports_out_dir_mount: false,
             supports_workspace_layout: false,
             supports_ws_manifest: false,
+            supports_real_ws_manifest: false,
             clang: None,
             supports_darwin_dsymutil: false,
             supports_darwin_llvm_ar: false,
@@ -1078,6 +1080,7 @@ fn make_rlib_execute_request(
         parallel_frontend_threads: 0,
         driver_kind: shardc::proto::DriverKind::Rustc as i32,
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
+        real_ws_manifest_root: String::new(),
     }
 }
 
@@ -2864,6 +2867,7 @@ async fn coordinator_oom_retries_on_higher_memory_worker_with_min_memory_bytes_a
                     supports_out_dir_mount: false,
                     supports_workspace_layout: false,
                     supports_ws_manifest: false,
+            supports_real_ws_manifest: false,
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
@@ -3094,6 +3098,7 @@ async fn client_falls_back_locally_when_all_workers_oom() {
             supports_out_dir_mount: true,
             supports_workspace_layout: true,
             supports_ws_manifest: true,
+            supports_real_ws_manifest: false,
             clang: None,
             supports_darwin_dsymutil: false,
             supports_darwin_llvm_ar: false,

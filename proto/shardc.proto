@@ -262,6 +262,7 @@ message WorkerSummary {
   string sandbox_mode = 18;
   bool supports_out_dir_mount = 19;
   bool supports_ws_manifest = 20;
+  bool supports_real_ws_manifest = 21;
 }
 
 message ClusterStatus {
@@ -383,6 +384,9 @@ message ExecuteRequest {
   uint32 parallel_frontend_threads = 28;
   DriverKind driver_kind = 29;
   RustdocMergeMode rustdoc_merge_mode = 30;
+  // Optional real host workspace root directory when combining real_manifest_dir_mount
+  // with ws_manifest/Cargo.toml. Must be a strict validated ancestor of CARGO_MANIFEST_DIR.
+  string real_ws_manifest_root = 31;
 }
 
 message MissingBlobsEvent {
@@ -563,6 +567,7 @@ message WorkerRegister {
   // Effective maximum per-job memory limit (bytes) this worker can allocate
   // to a single Rust compilation job. 0 means unknown/legacy or uncapped.
   uint64 max_job_memory_bytes = 22;
+  bool supports_real_ws_manifest = 23;
 }
 
 message WorkerHeartbeat {

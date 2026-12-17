@@ -643,6 +643,7 @@ fn make_mock_exec_request(commit_hash: &str, tag_cfg: &str) -> ExecuteRequest {
         parallel_frontend_threads: 0,
         driver_kind: shardc::proto::DriverKind::Rustc as i32,
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
+        real_ws_manifest_root: String::new(),
     }
 }
 
@@ -698,6 +699,7 @@ fn make_real_rlib_execute_request(
         parallel_frontend_threads: 0,
         driver_kind: shardc::proto::DriverKind::Rustc as i32,
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
+        real_ws_manifest_root: String::new(),
     }
 }
 

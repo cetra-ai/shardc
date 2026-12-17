@@ -216,6 +216,8 @@ pub struct GuestCapabilities {
     pub supports_gnu_lld: bool,
     #[prost(bool, tag = "10")]
     pub supports_darwin_lld: bool,
+    #[prost(bool, tag = "11")]
+    pub supports_real_ws_manifest: bool,
 }
 
 // --- Data Port ---
@@ -334,6 +336,8 @@ pub struct RunRustcJobRequest {
     pub bitcode_shard_spec: Option<crate::proto::BitcodeShardSpec>,
     #[prost(uint64, tag = "18")]
     pub min_memory_bytes: u64,
+    #[prost(string, tag = "19")]
+    pub real_ws_manifest_root: String,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -1333,6 +1337,7 @@ mod tests {
                     supports_darwin_llvm_ar: true,
                     supports_gnu_lld: true,
                     supports_darwin_lld: true,
+                    supports_real_ws_manifest: true,
                 },
             )),
         };
@@ -1647,6 +1652,7 @@ mod tests {
                         explicit_codegen_units: 16,
                     }),
                     min_memory_bytes: 0,
+                    real_ws_manifest_root: "/workspace".to_string(),
                 })),
             },
             DataRequest {

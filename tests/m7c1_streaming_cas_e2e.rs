@@ -1299,6 +1299,7 @@ async fn m7c1_e2e_uds_disconnect_unlinks_unclaimed_staged_files_immediately() {
         parallel_frontend_threads: 0,
         driver_kind: shardc::proto::DriverKind::Rustc as i32,
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
+        real_ws_manifest_root: String::new(),
     };
 
     let outcome = DaemonClient::for_socket(&socket_path)

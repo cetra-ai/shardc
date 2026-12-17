@@ -2209,6 +2209,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
             parallel_frontend_threads: 0,
             driver_kind: DriverKind::RustdocTest as i32,
             rustdoc_merge_mode: classified.merge_mode as i32,
+            real_ws_manifest_root: String::new(),
         };
 
         let mut reactive_retry_count: u8 = 0;

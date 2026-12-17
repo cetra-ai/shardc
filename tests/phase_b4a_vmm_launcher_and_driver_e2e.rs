@@ -994,6 +994,7 @@ fn main() {
         enable_slot_control: false,
         bitcode_shard_spec: None,
         min_memory_bytes: 0,
+        real_ws_manifest_root: String::new(),
     };
     let expected_glibc = GlibcVersion {
         major: base_info.capabilities.glibc_major,
@@ -1581,6 +1582,7 @@ fn main() {
         enable_slot_control: false,
         bitcode_shard_spec: None,
         min_memory_bytes: 0,
+        real_ws_manifest_root: String::new(),
     };
     let expected_glibc = GlibcVersion {
         major: base_info.capabilities.glibc_major,

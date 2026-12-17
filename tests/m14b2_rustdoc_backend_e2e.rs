@@ -668,6 +668,7 @@ fn build_rustdoc_execute_request(
         parallel_frontend_threads: 0,
         driver_kind: DriverKind::RustdocTest as i32,
         rustdoc_merge_mode: merge_mode as i32,
+        real_ws_manifest_root: String::new(),
     }
 }
 
@@ -793,6 +794,7 @@ async fn connect_mock_worker(
             supports_out_dir_mount: false,
             supports_workspace_layout: false,
             supports_ws_manifest: false,
+            supports_real_ws_manifest: false,
             clang: None,
             supports_darwin_dsymutil: false,
             supports_darwin_llvm_ar: false,
@@ -1524,6 +1526,7 @@ async fn m14b2_e2e_rustdoc_coordinator_security_validation_and_multitenant_routi
         link_mode: LinkMode::ClientVirtualSysroot as i32,
         driver_kind: DriverKind::RustdocTest as i32,
         rustdoc_merge_mode: RustdocMergeMode::RustdocMergeDefault as i32,
+        real_ws_manifest_root: String::new(),
         ..Default::default()
     };
 

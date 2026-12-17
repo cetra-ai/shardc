@@ -1147,6 +1147,7 @@ pub mod tests {
                                 supports_darwin_llvm_ar: false,
                                 supports_gnu_lld: true,
                                 supports_darwin_lld: false,
+                                supports_real_ws_manifest: false,
                             },
                         )),
                     }

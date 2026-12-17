@@ -284,6 +284,7 @@ pub struct KvmRustcJobParams {
     pub bitcode_result_rx: Option<mpsc::UnboundedReceiver<crate::proto::BitcodeCguResult>>,
     pub slot_control_tx: Option<mpsc::UnboundedSender<SlotControlMsg>>,
     pub timeout: Duration,
+    pub real_ws_manifest_root: String,
 }
 
 pub struct KvmClangJobParams {
@@ -470,6 +471,7 @@ pub async fn execute_rustc_job_in_vm(
         enable_slot_control,
         bitcode_shard_spec: params.bitcode_shard_spec,
         min_memory_bytes: params.min_memory_bytes,
+        real_ws_manifest_root: params.real_ws_manifest_root,
     };
 
     let bridge = params
@@ -817,6 +819,7 @@ mod tests {
                     supports_darwin_llvm_ar: false,
                     supports_gnu_lld: true,
                     supports_darwin_lld: false,
+                    supports_real_ws_manifest: false,
                 },
                 vcpu_count: 4,
                 mem_size_mib: 2048,
@@ -1273,6 +1276,7 @@ mod tests {
                 bitcode_result_rx: None,
                 slot_control_tx: None,
                 timeout: Duration::from_secs(5),
+                real_ws_manifest_root: String::new(),
             },
             cancel_rx,
         )
@@ -1311,6 +1315,7 @@ mod tests {
                 bitcode_result_rx: None,
                 slot_control_tx: None,
                 timeout: Duration::from_secs(5),
+                real_ws_manifest_root: String::new(),
             },
             rx_r,
         )

@@ -39,6 +39,7 @@ pub struct BwrapMountSpec<'a> {
     pub max_job_fsize_bytes: u64,
     pub real_manifest_dir_mount: Option<&'a str>,
     pub real_out_dir_mount: Option<&'a str>,
+    pub real_ws_manifest_root: Option<&'a str>,
     /// Optional workspace-relative subdirectory (`""` for `/__shardc__/ws`,
     /// or `"crates/foo"` for `/__shardc__/ws/crates/foo`). When `Some(rel)`,
     /// bwrap mounts `<job_dir>/src` RO at `/__shardc__/ws[/<rel>]` (in addition
@@ -1176,7 +1177,11 @@ mod imp {
             crate::action_key::can_stage_ws_manifest_for_rel(rel)
                 && spec.job_dir.join("ws_manifest").join("Cargo.toml").is_file()
         });
-        let mount_cargo_locate = ws_manifest_staged && spec.cargo_locate_host_exe.is_some();
+        let real_ws_manifest_staged = spec.real_ws_manifest_root.is_some()
+            && spec.real_manifest_dir_mount.is_some()
+            && spec.job_dir.join("ws_manifest").join("Cargo.toml").is_file();
+        let mount_cargo_locate =
+            (ws_manifest_staged || real_ws_manifest_staged) && spec.cargo_locate_host_exe.is_some();
         if spec.lld_driver_host_exe.is_some()
             || spec.dsymutil_bin_host.is_some()
             || spec.doctest_capture_host_exe.is_some()
@@ -1265,6 +1270,13 @@ mod imp {
 
         if spec.real_manifest_dir_mount.is_some() && spec.canonical_ws_rel_dir.is_some() {
             anyhow::bail!("real_manifest_dir_mount and canonical_ws_rel_dir cannot both be set");
+        }
+        if spec.real_ws_manifest_root.is_some()
+            && (spec.canonical_ws_rel_dir.is_some() || spec.real_manifest_dir_mount.is_none())
+        {
+            anyhow::bail!(
+                "real_ws_manifest_root requires real_manifest_dir_mount and cannot be combined with canonical_ws_rel_dir"
+            );
         }
         if let Some(ws_rel) = spec.canonical_ws_rel_dir {
             let ws_dest = if ws_rel.is_empty() {
@@ -1359,6 +1371,33 @@ mod imp {
             args.push(spec.job_dir.join("out").into_os_string());
             args.push(OsString::from(out_mount_str));
             mounted_ro.push(PathBuf::from(out_mount_str));
+        }
+
+        if let Some(real_ws_root) = spec.real_ws_manifest_root {
+            let real_mdir = spec.real_manifest_dir_mount.ok_or_else(|| {
+                anyhow::anyhow!("real_ws_manifest_root requires real_manifest_dir_mount")
+            })?;
+            crate::coordinator::validate::validate_real_ws_manifest_root(
+                real_ws_root,
+                real_mdir,
+                spec.real_out_dir_mount,
+            )
+            .map_err(|e| anyhow::anyhow!("invalid real_ws_manifest_root: {e}"))?;
+            let ws_toml_dest = Path::new(real_ws_root).join("Cargo.toml");
+            if let Some(conflict) = path_overlaps_any(&ws_toml_dest, &mounted_ro) {
+                anyhow::bail!(
+                    "real ws manifest path {} overlaps worker read-only mount {}",
+                    ws_toml_dest.display(),
+                    conflict.display()
+                );
+            }
+            let ws_manifest_host = spec.job_dir.join("ws_manifest").join("Cargo.toml");
+            if ws_manifest_host.is_file() {
+                args.push(OsString::from("--ro-bind"));
+                args.push(ws_manifest_host.into_os_string());
+                args.push(ws_toml_dest.clone().into_os_string());
+                mounted_ro.push(ws_toml_dest);
+            }
         }
 
         args.push(OsString::from("--chdir"));
@@ -1729,6 +1768,7 @@ mod tests {
                     slot_control_tx: None,
                     rustdoc_test: None,
                     min_memory_bytes: 0,
+                    real_ws_manifest_root: None,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -1820,6 +1860,7 @@ mod tests {
                     slot_control_tx: None,
                     rustdoc_test: None,
                     min_memory_bytes: 0,
+                    real_ws_manifest_root: None,
                 },
                 cancel_rx,
                 Arc::new(MockUploader::default()),
@@ -1933,6 +1974,7 @@ exit 0
                     slot_control_tx: None,
                     rustdoc_test: None,
                     min_memory_bytes: 0,
+                    real_ws_manifest_root: None,
                 },
                 cancel_rx,
                 Arc::new(MockUploader::default()),
@@ -2283,6 +2325,7 @@ pub const DATA: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/data.t
                         slot_control_tx: None,
                         rustdoc_test: None,
                         min_memory_bytes: 0,
+                        real_ws_manifest_root: None,
                     },
                     cancel_rx,
                     uploader.clone(),
@@ -2394,6 +2437,7 @@ exit 0
                         slot_control_tx: None,
                         rustdoc_test: None,
                         min_memory_bytes: 0,
+                        real_ws_manifest_root: None,
                     },
                     cancel_ro_rx,
                     Arc::new(MockUploader::default()),
@@ -2454,6 +2498,7 @@ exit 0
                 max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
                 real_manifest_dir_mount: mount,
                 real_out_dir_mount: None,
+                real_ws_manifest_root: None,
                 canonical_ws_rel_dir: None,
                 cpu_slots: 1,
                 min_memory_bytes: 0,
@@ -2622,6 +2667,7 @@ fn main() {
                     slot_control_tx: None,
                     rustdoc_test: None,
                     min_memory_bytes: 0,
+                    real_ws_manifest_root: None,
                 },
                 cancel_rx,
                 Arc::new(MockUploader::default()),
@@ -2738,6 +2784,7 @@ fn main() {
                 max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
                 real_manifest_dir_mount: None,
                 real_out_dir_mount: None,
+                real_ws_manifest_root: None,
                 canonical_ws_rel_dir: ws_rel,
                 cpu_slots: 1,
                 min_memory_bytes: 0,
@@ -3064,6 +3111,7 @@ fn main() {{
                 max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
                 real_manifest_dir_mount: None,
                 real_out_dir_mount: None,
+                real_ws_manifest_root: None,
                 canonical_ws_rel_dir: None,
                 cpu_slots: 1,
                 min_memory_bytes: 0,
@@ -3123,6 +3171,7 @@ fn main() {{
             max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
             real_manifest_dir_mount: None,
             real_out_dir_mount: None,
+            real_ws_manifest_root: None,
             canonical_ws_rel_dir: None,
             cpu_slots: 1,
             min_memory_bytes: 0,
@@ -3215,6 +3264,7 @@ fn main() {{
             max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
             real_manifest_dir_mount: None,
             real_out_dir_mount: None,
+            real_ws_manifest_root: None,
             canonical_ws_rel_dir: None,
             cpu_slots: 1,
             min_memory_bytes: 0,
@@ -3306,6 +3356,7 @@ fn main() {{
             max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
             real_manifest_dir_mount: None,
             real_out_dir_mount: None,
+            real_ws_manifest_root: None,
             canonical_ws_rel_dir: None,
             cpu_slots: 1,
             min_memory_bytes: 0,
@@ -3376,6 +3427,7 @@ fn main() {{
             max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
             real_manifest_dir_mount: None,
             real_out_dir_mount: None,
+            real_ws_manifest_root: None,
             canonical_ws_rel_dir: None,
             cpu_slots: 1,
             min_memory_bytes: 0,
@@ -3511,6 +3563,7 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
                     slot_control_tx: None,
                     rustdoc_test: None,
                     min_memory_bytes: 0,
+                    real_ws_manifest_root: None,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -3596,6 +3649,7 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
                 max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
                 real_manifest_dir_mount: manifest,
                 real_out_dir_mount: out,
+                real_ws_manifest_root: None,
                 canonical_ws_rel_dir: None,
                 cpu_slots: 1,
                 min_memory_bytes: 0,
@@ -3677,6 +3731,7 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
                 max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
                 real_manifest_dir_mount: None,
                 real_out_dir_mount: None,
+                real_ws_manifest_root: None,
                 canonical_ws_rel_dir: ws_rel,
                 cpu_slots: 1,
                 min_memory_bytes: 0,
@@ -3782,6 +3837,182 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
         assert!(
             !argv_without.windows(2).any(|w| w == ["--setenv", "CARGO"]),
             "missing ws_manifest/Cargo.toml must not set CARGO: {argv_without:?}"
+        );
+    }
+
+    #[test]
+    fn build_bwrap_command_mounts_real_ws_manifest_and_cargo_locate_without_overlapping_real_out_dir()
+    {
+        let dir = TempDir::new().unwrap();
+        let fake_tc = dir.path().join("fake-tc");
+        let rustc_sysroot = fake_tc.join("sysroot");
+        let rustc_bin_dir = fake_tc.join("bin");
+        let rustc_bin = rustc_bin_dir.join("rustc");
+        std::fs::create_dir_all(&rustc_sysroot).unwrap();
+        std::fs::create_dir_all(&rustc_bin_dir).unwrap();
+        std::fs::write(&rustc_bin, b"#!/bin/sh\n").unwrap();
+
+        let ctl_dir = dir.path().join("ctl");
+        let locate_exe = dir.path().join("shardc-cargo-locate");
+        std::fs::write(&locate_exe, b"#!/bin/sh\n").unwrap();
+        let canon_locate = std::fs::canonicalize(&locate_exe)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let args: Vec<String> = Vec::new();
+        let env: Vec<(String, String)> = vec![("CARGO".to_string(), "/bad/cargo".to_string())];
+
+        let job_dir = dir.path().join("job_real_ws");
+        std::fs::create_dir_all(job_dir.join("src")).unwrap();
+        std::fs::create_dir_all(job_dir.join("out")).unwrap();
+        std::fs::create_dir_all(job_dir.join("ws_manifest")).unwrap();
+        let ws_manifest_host = job_dir.join("ws_manifest").join("Cargo.toml");
+        std::fs::write(&ws_manifest_host, b"[workspace]\n").unwrap();
+
+        let real_ws_root = "/home/dev/ws";
+        let real_mdir = "/home/dev/ws/crates/core";
+        let real_out = "/home/dev/ws/target/debug/build/core/out";
+
+        let run_bwrap = |job: &Path,
+                         ws_root: Option<&str>,
+                         mdir: Option<&str>,
+                         out_dir: Option<&str>,
+                         ws_rel: Option<&str>,
+                         custom_rustc: Option<(&Path, &Path)>|
+         -> anyhow::Result<Vec<String>> {
+            let (r_bin, r_sysroot) = custom_rustc.unwrap_or((&rustc_bin, &rustc_sysroot));
+            let spec = BwrapMountSpec {
+                bwrap_bin: Path::new("/usr/bin/bwrap"),
+                job_dir: job,
+                ctl_dir: &ctl_dir,
+                rustc_bin: r_bin,
+                rustc_sysroot: r_sysroot,
+                lld_driver_host_exe: None,
+                lld_bin_host: None,
+                dsymutil_bin_host: None,
+                bc_objs_host_dir: None,
+                bc_lld_sock_host_path: None,
+                lld_boost_sock_host_path: None,
+                mount_emit_dir: true,
+                doctest_capture_host_exe: None,
+                doctest_capture_host_dir: None,
+                cargo_locate_host_exe: Some(&locate_exe),
+                env_vars: &env,
+                jobserver_fifo_in_sandbox: None,
+                in_sandbox_cwd: "/__shardc__/src",
+                in_sandbox_args: &args,
+                max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+                real_manifest_dir_mount: mdir,
+                real_out_dir_mount: out_dir,
+                real_ws_manifest_root: ws_root,
+                canonical_ws_rel_dir: ws_rel,
+                cpu_slots: 1,
+                min_memory_bytes: 0,
+                cgroup_cpu: &CgroupCpuController::Disabled,
+                seccomp_mode: crate::worker::seccomp::SeccompMode::Enforce,
+            };
+            let (cmd, _, _) = build_bwrap_rustc_command(&spec)?;
+            Ok(cmd
+                .as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect())
+        };
+
+        // 1. Valid real_ws_manifest_root alongside real_manifest_dir_mount and real_out_dir_mount mounts
+        //    {real_ws_root}/Cargo.toml + shardc-cargo-locate + CARGO=/__shardc__/bin/shardc-cargo-locate.
+        let argv = run_bwrap(
+            &job_dir,
+            Some(real_ws_root),
+            Some(real_mdir),
+            Some(real_out),
+            None,
+            None,
+        )
+        .expect("valid real_ws_manifest_root must build cleanly alongside real_out_dir_mount");
+        let expected_host_str = ws_manifest_host.to_string_lossy().into_owned();
+        let expected_dest_str = format!("{real_ws_root}/Cargo.toml");
+        assert!(
+            argv.windows(3).any(|w| {
+                w == [
+                    "--ro-bind",
+                    expected_host_str.as_str(),
+                    expected_dest_str.as_str(),
+                ]
+            }),
+            "expected --ro-bind for real ws Cargo.toml in {argv:?}"
+        );
+        assert!(
+            argv.windows(3).any(|w| {
+                w == [
+                    "--ro-bind",
+                    canon_locate.as_str(),
+                    "/__shardc__/bin/shardc-cargo-locate",
+                ]
+            }),
+            "expected --ro-bind for shardc-cargo-locate in {argv:?}"
+        );
+        assert!(
+            argv.windows(3).any(|w| {
+                w == [
+                    "--setenv",
+                    "CARGO",
+                    "/__shardc__/bin/shardc-cargo-locate",
+                ]
+            }),
+            "expected --setenv CARGO in {argv:?}"
+        );
+
+        // 2. Rejects missing real_manifest_dir_mount or combined canonical_ws_rel_dir.
+        assert!(run_bwrap(&job_dir, Some(real_ws_root), None, None, None, None).is_err());
+        assert!(
+            run_bwrap(
+                &job_dir,
+                Some(real_ws_root),
+                Some(real_mdir),
+                None,
+                Some("crates/core"),
+                None,
+            )
+            .is_err()
+        );
+
+        // 3. Rejects real_out_dir_mount overlapping {real_ws_root}/Cargo.toml.
+        assert!(
+            run_bwrap(
+                &job_dir,
+                Some(real_ws_root),
+                Some(real_mdir),
+                Some("/home/dev/ws/Cargo.toml/out"),
+                None,
+                None,
+            )
+            .is_err()
+        );
+
+        // 4. Rejects {real_ws_root}/Cargo.toml overlapping mounted_ro (e.g. fake toolchain sysroot).
+        //    Use a path under /tmp where fake_tc lives, and create a fake_tc/Cargo.toml/sysroot-like layout.
+        let overlap_ws = dir.path().join("overlap_ws");
+        let overlap_tc_bin_dir = overlap_ws.join("Cargo.toml").join("bin");
+        let overlap_tc_sysroot = overlap_ws.join("Cargo.toml").join("sysroot");
+        std::fs::create_dir_all(&overlap_tc_bin_dir).unwrap();
+        std::fs::create_dir_all(&overlap_tc_sysroot).unwrap();
+        let overlap_rustc = overlap_tc_bin_dir.join("rustc");
+        std::fs::write(&overlap_rustc, b"#!/bin/sh\n").unwrap();
+        let overlap_ws_str = overlap_ws.to_string_lossy().into_owned();
+        let overlap_mdir = overlap_ws.join("crates/core").to_string_lossy().into_owned();
+        let err = run_bwrap(
+            &job_dir,
+            Some(&overlap_ws_str),
+            Some(&overlap_mdir),
+            None,
+            None,
+            Some((&overlap_rustc, &overlap_tc_sysroot)),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("overlaps worker read-only mount"),
+            "expected overlap error, got: {err:#}"
         );
     }
 }

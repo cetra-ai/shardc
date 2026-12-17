@@ -3746,6 +3746,9 @@ async fn run_worker_inner(
                 supports_out_dir_mount: is_sandboxed,
                 supports_workspace_layout: true,
                 supports_ws_manifest: true,
+                supports_real_ws_manifest: kvm_ctx
+                    .as_ref()
+                    .map_or(is_sandboxed, |k| k.guest_caps.supports_real_ws_manifest),
                 clang: advertised_clang,
                 supports_darwin_dsymutil: advertised_darwin_dsymutil,
                 supports_darwin_llvm_ar: advertised_darwin_llvm_ar,
@@ -6601,6 +6604,31 @@ async fn run_assigned_job(
         .await;
         return;
     }
+    if crate::action_key::requested_real_ws_manifest_root(&req).is_some() {
+        if !is_sandboxed {
+            remove_cancel(&active_cancels, &job_id);
+            send_job_error(
+                &out_tx,
+                job_id,
+                "real ws manifest root requires a sandboxed worker".to_string(),
+            )
+            .await;
+            return;
+        }
+        if kvm_ctx
+            .as_ref()
+            .is_some_and(|k| !k.guest_caps.supports_real_ws_manifest)
+        {
+            remove_cancel(&active_cancels, &job_id);
+            send_job_error(
+                &out_tx,
+                job_id,
+                "kvm guest does not support real_ws_manifest_root".to_string(),
+            )
+            .await;
+            return;
+        }
+    }
     if req.driver_kind != crate::proto::DriverKind::Rustc as i32
         && (shard_spec.is_some() || bitcode_shard_spec.is_some())
     {
@@ -7438,6 +7466,7 @@ async fn run_assigned_job(
             bitcode_result_rx,
             slot_control_tx,
             timeout: job_timeout,
+            real_ws_manifest_root: req.real_ws_manifest_root,
         };
         crate::worker::vm_exec::execute_rustc_job_in_vm(&kvm.pool, params, exec_cancel_rx).await
     } else {
@@ -7478,6 +7507,8 @@ async fn run_assigned_job(
                     min_memory_bytes: requested_min_memory_bytes,
                     slot_control_tx,
                     rustdoc_test,
+                    real_ws_manifest_root: (!req.real_ws_manifest_root.is_empty())
+                        .then_some(req.real_ws_manifest_root),
                 },
                 exec_cancel_rx,
                 uploader,
