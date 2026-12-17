@@ -129,6 +129,9 @@ pub struct ClientConfig {
     pub remote_rustdoc_tests: bool,
     pub remote_rustdoc_merge_bootstrap: bool,
     pub optimistic_execute: bool,
+    pub local_ac_enabled: bool,
+    pub local_ac_max_entries: u64,
+    pub local_ac_max_bytes: u64,
 }
 
 impl Default for ClientConfig {
@@ -177,6 +180,9 @@ impl Default for ClientConfig {
             remote_rustdoc_tests: true,
             remote_rustdoc_merge_bootstrap: false,
             optimistic_execute: true,
+            local_ac_enabled: true,
+            local_ac_max_entries: 50_000,
+            local_ac_max_bytes: 256 * 1024 * 1024,
         }
     }
 }
@@ -819,6 +825,18 @@ impl Config {
         if let Some(val) = env("SHARDC_CLIENT_OPTIMISTIC_EXECUTE") {
             config.client.optimistic_execute =
                 parse_env_bool("SHARDC_CLIENT_OPTIMISTIC_EXECUTE", &val)?;
+        }
+        if let Some(val) = env("SHARDC_CLIENT_LOCAL_AC_ENABLED") {
+            config.client.local_ac_enabled =
+                parse_env_bool("SHARDC_CLIENT_LOCAL_AC_ENABLED", &val)?;
+        }
+        if let Some(val) = env("SHARDC_CLIENT_LOCAL_AC_MAX_ENTRIES") {
+            config.client.local_ac_max_entries =
+                parse_env_int::<u64>("SHARDC_CLIENT_LOCAL_AC_MAX_ENTRIES", &val)?;
+        }
+        if let Some(val) = env("SHARDC_CLIENT_LOCAL_AC_MAX_BYTES") {
+            config.client.local_ac_max_bytes =
+                parse_env_int::<u64>("SHARDC_CLIENT_LOCAL_AC_MAX_BYTES", &val)?;
         }
         if let Some(val) = env("SHARDC_WORKER_CAS_LISTEN") {
             config.worker.cas_listen = Some(val);
@@ -1647,6 +1665,10 @@ impl Config {
         self.resolved_data_dir()
             .join("client")
             .join("learned_env.json")
+    }
+
+    pub fn client_local_ac_path(&self) -> PathBuf {
+        self.resolved_data_dir().join("client").join("local_ac.db")
     }
 
     pub fn worker_codegen_plugins_dir(&self) -> PathBuf {
@@ -5619,5 +5641,70 @@ async_c_cache_puts = false
                 .contains("SHARDC_CLIENT_OPTIMISTIC_EXECUTE"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn client_local_ac_defaults_toml_and_env_overrides() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert!(default_cfg.client.local_ac_enabled);
+        assert_eq!(default_cfg.client.local_ac_max_entries, 50_000);
+        assert_eq!(default_cfg.client.local_ac_max_bytes, 256 * 1024 * 1024);
+        assert_eq!(
+            default_cfg.client_local_ac_path(),
+            default_cfg
+                .resolved_data_dir()
+                .join("client")
+                .join("local_ac.db")
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("m18b2_local_ac.toml");
+        std::fs::write(
+            &cfg_path,
+            "data_dir = \"/tmp/shardc-custom-data\"\n\
+             [client]\n\
+             local_ac_enabled = false\n\
+             local_ac_max_entries = 1234\n\
+             local_ac_max_bytes = 65536\n",
+        )
+        .unwrap();
+        let toml_cfg = Config::load_with_env(Some(&cfg_path), &|_| None).unwrap();
+        assert!(!toml_cfg.client.local_ac_enabled);
+        assert_eq!(toml_cfg.client.local_ac_max_entries, 1234);
+        assert_eq!(toml_cfg.client.local_ac_max_bytes, 65536);
+        assert_eq!(
+            toml_cfg.client_local_ac_path(),
+            PathBuf::from("/tmp/shardc-custom-data/client/local_ac.db")
+        );
+
+        let env_cfg = Config::load_with_env(Some(&cfg_path), &|k| match k {
+            "SHARDC_CLIENT_LOCAL_AC_ENABLED" => Some("1".to_string()),
+            "SHARDC_CLIENT_LOCAL_AC_MAX_ENTRIES" => Some("999".to_string()),
+            "SHARDC_CLIENT_LOCAL_AC_MAX_BYTES" => Some("1048576".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(env_cfg.client.local_ac_enabled);
+        assert_eq!(env_cfg.client.local_ac_max_entries, 999);
+        assert_eq!(env_cfg.client.local_ac_max_bytes, 1_048_576);
+
+        let env_disable = Config::load_with_env(None, &|k| {
+            (k == "SHARDC_CLIENT_LOCAL_AC_ENABLED").then(|| "0".to_string())
+        })
+        .unwrap();
+        assert!(!env_disable.client.local_ac_enabled);
+
+        for (key, bad_val) in [
+            ("SHARDC_CLIENT_LOCAL_AC_ENABLED", "not-a-bool"),
+            ("SHARDC_CLIENT_LOCAL_AC_MAX_ENTRIES", "not-an-int"),
+            ("SHARDC_CLIENT_LOCAL_AC_MAX_BYTES", "-5"),
+        ] {
+            let err = Config::load_with_env(None, &|k| (k == key).then(|| bad_val.to_string()))
+                .unwrap_err();
+            assert!(
+                err.to_string().contains(key),
+                "expected error for {key} to mention key, got: {err}"
+            );
+        }
     }
 }

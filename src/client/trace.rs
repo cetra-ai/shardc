@@ -22,6 +22,7 @@ pub struct RemoteTraceStats {
     pub was_sharded: bool,
     pub orig_compile_ms: u64,
     pub orig_worker_speed_score: f64,
+    pub local_ac_hit: bool,
 }
 
 impl RemoteTraceStats {
@@ -40,6 +41,7 @@ impl RemoteTraceStats {
             .saturating_add(other.thin_target_bytes_avoided);
         self.output_files = other.output_files;
         self.from_action_cache = other.from_action_cache;
+        self.local_ac_hit = other.local_ac_hit;
         self.was_sharded = self.was_sharded || other.was_sharded;
         if other.orig_compile_ms > 0 {
             self.orig_compile_ms = other.orig_compile_ms;
@@ -97,6 +99,8 @@ pub struct TraceRecord {
     pub cgu_sharded: bool,
     pub from_action_cache: bool,
     pub link_mode: Option<String>,
+    #[serde(default)]
+    pub local_ac_hit: bool,
 }
 
 fn take_flag_value<'a>(args: &'a [String], i: usize, flag: &str) -> Option<(&'a str, usize)> {
@@ -404,6 +408,7 @@ impl TraceSession {
                 cgu_sharded: false,
                 from_action_cache: false,
                 link_mode: None,
+                local_ac_hit: false,
             },
         }
     }
@@ -584,6 +589,7 @@ impl TraceSession {
         self.record.output_files = stats.output_files;
         self.record.cgu_sharded |= stats.was_sharded;
         self.record.from_action_cache = stats.from_action_cache;
+        self.record.local_ac_hit = stats.local_ac_hit;
         if stats.orig_compile_ms > 0 {
             self.orig_compile_ms = stats.orig_compile_ms;
         }
@@ -598,6 +604,7 @@ impl TraceSession {
         if !matches!(outcome, "remote_hit" | "remote_miss" | "sharded") {
             self.orig_compile_ms = 0;
             self.orig_worker_speed_score = 0.0;
+            self.record.local_ac_hit = false;
         }
     }
 
@@ -606,6 +613,7 @@ impl TraceSession {
         self.record.fallback_reason = Some(reason.into());
         self.orig_compile_ms = 0;
         self.orig_worker_speed_score = 0.0;
+        self.record.local_ac_hit = false;
     }
 
     pub fn set_cgu_sharded(&mut self, sharded: bool) {
@@ -795,6 +803,7 @@ mod tests {
                         cgu_sharded: false,
                         from_action_cache: false,
                         link_mode: None,
+                        local_ac_hit: false,
                     };
                     write_trace_record(&path, &rec).unwrap();
                 }
@@ -837,6 +846,7 @@ mod tests {
             was_sharded: false,
             orig_compile_ms: 1200,
             orig_worker_speed_score: 2.5,
+            local_ac_hit: true,
         };
         let next = RemoteTraceStats {
             ac_lookup_ms: 2,
@@ -853,6 +863,7 @@ mod tests {
             was_sharded: true,
             orig_compile_ms: 900,
             orig_worker_speed_score: 1.75,
+            local_ac_hit: false,
         };
         acc.merge_from(&next);
         assert_eq!(
@@ -872,8 +883,32 @@ mod tests {
                 was_sharded: true,
                 orig_compile_ms: 900,
                 orig_worker_speed_score: 1.75,
+                local_ac_hit: false,
             }
         );
+
+        let local_hit_stats = RemoteTraceStats {
+            from_action_cache: true,
+            local_ac_hit: true,
+            ..Default::default()
+        };
+        acc.merge_from(&local_hit_stats);
+        assert!(acc.local_ac_hit);
+
+        let legacy_trace_json = r#"{"crate_name":"legacy","crate_type":"lib","opt_level":"2","target_triple":"x86_64-unknown-linux-gnu","is_build_script":false,"is_proc_macro":false,"pid":1,"start_unix_ms":1700000000000,"total_ms":42,"exit_code":0,"classify_ms":1,"collect_ms":2,"ac_lookup_ms":1,"find_missing_ms":3,"upload_ms":4,"queue_wait_ms":5,"remote_exec_ms":20,"download_ms":7,"local_exec_ms":0,"bytes_uploaded":1024,"bytes_downloaded":2048,"thin_target_bytes_avoided":0,"input_files":10,"output_files":2,"outcome":"remote_hit","fallback_reason":null,"cgu_sharded":false,"from_action_cache":true,"link_mode":null}"#;
+        let legacy_rec: TraceRecord = serde_json::from_str(legacy_trace_json).unwrap();
+        assert!(!legacy_rec.local_ac_hit);
+
+        let mut session = TraceSession::start(None, &vec_args(&["--crate-name", "demo"]));
+        session.merge_remote_stats(&local_hit_stats);
+        session.set_outcome("remote_hit", None);
+        assert!(session.record.local_ac_hit);
+        session.set_outcome("local_only", None);
+        assert!(!session.record.local_ac_hit);
+
+        session.merge_remote_stats(&local_hit_stats);
+        session.set_fallback("env_dep_mismatch");
+        assert!(!session.record.local_ac_hit);
     }
 
     #[test]

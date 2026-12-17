@@ -388,6 +388,16 @@ impl CoordinatorClientTransport {
         self.ca_cert_pem.as_deref()
     }
 
+    /// Deterministic 0-RTT tenant partition key for local client caches:
+    /// `"legacy"` when no auth token is configured, or lowercase 64-char BLAKE3 hex
+    /// of the configured bearer token (never returning or persisting the raw secret).
+    pub fn tenant_scope(&self) -> String {
+        match self.auth_token.as_ref() {
+            Some(secret) => blake3::hash(secret.as_str().as_bytes()).to_hex().to_string(),
+            None => "legacy".to_string(),
+        }
+    }
+
     pub fn build_endpoint(
         &self,
         coordinator_url: &str,
@@ -685,6 +695,34 @@ mod tests {
         let with_override =
             CoordinatorClientTransport::new(None, None, Some(&secret), true).unwrap();
         assert_ne!(with_override.fingerprint(), with_tok.fingerprint());
+    }
+
+    #[test]
+    fn tenant_scope_is_legacy_without_token_and_blake3_with_token() {
+        let default_t = CoordinatorClientTransport::default();
+        let none_t = CoordinatorClientTransport::new(None, None, None, false).unwrap();
+        assert_eq!(default_t.tenant_scope(), "legacy");
+        assert_eq!(none_t.tenant_scope(), "legacy");
+
+        let raw_a = "tenant-secret-alpha-123";
+        let raw_b = "tenant-secret-beta-456";
+        let secret_a = AuthTokenSecret::new(raw_a.to_string()).unwrap();
+        let secret_b = AuthTokenSecret::new(raw_b.to_string()).unwrap();
+        let transport_a =
+            CoordinatorClientTransport::new(None, None, Some(&secret_a), false).unwrap();
+        let transport_b =
+            CoordinatorClientTransport::new(None, None, Some(&secret_b), true).unwrap();
+
+        let scope_a = transport_a.tenant_scope();
+        let scope_b = transport_b.tenant_scope();
+        assert_eq!(scope_a.len(), 64);
+        assert!(scope_a
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert_eq!(scope_a, blake3::hash(raw_a.as_bytes()).to_hex().as_str());
+        assert!(!scope_a.contains(raw_a));
+        assert_ne!(scope_a, scope_b);
+        assert_ne!(scope_a, "legacy");
     }
 
     #[test]
