@@ -1,21 +1,34 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 
+use crate::client::cargo_cmd::EXEC_STUB_BIN_NAME;
 use crate::client::daemon::{CasBlobRequest, DaemonClient, HydrateOutcome, HydrateTarget};
 use crate::config::Config;
 use crate::stub::{
-    ExecStubMetadata, StubArtifactKind, StubMetadata, hydrate_exec_stub_from_file,
-    read_exec_stub_file,
+    ExecStubMetadata, MAX_EXEC_STUB_BYTES, StubArtifactKind, StubMetadata,
+    hydrate_exec_stub_from_file, read_exec_stub_file,
 };
 use crate::transport::CoordinatorClientTransport;
 
 /// Multi-call entry point when `argv[0]` basename is `shardc-exec-stub`.
 /// Accepts raw `OsString` args from `std::env::args_os()` to preserve non-UTF-8 arguments.
 pub fn run_exec_stub_cli(raw_os_args: &[OsString]) -> anyhow::Result<i32> {
+    run_exec_stub_cli_with_config_loader(raw_os_args, || Config::load(None))
+}
+
+fn run_exec_stub_cli_with_config_loader<F>(
+    raw_os_args: &[OsString],
+    load_config: F,
+) -> anyhow::Result<i32>
+where
+    F: FnOnce() -> anyhow::Result<Config>,
+{
     if raw_os_args.len() < 2 {
         eprintln!("usage: shardc-exec-stub <stub-path> [args...]");
         return Ok(1);
@@ -27,10 +40,17 @@ pub fn run_exec_stub_cli(raw_os_args: &[OsString]) -> anyhow::Result<i32> {
         .with_context(|| format!("failed to resolve stub path {}", invoked_path.display()))?;
 
     let Some(meta) = read_exec_stub_file(&target_path)? else {
+        if has_exec_stub_shebang(&target_path) {
+            eprintln!(
+                "shardc-exec-stub: refusing to execute corrupted or tampered stub {} (invalid SHARDC_EXEC_STUB_V1 header or checksum); rebuild to regenerate it",
+                target_path.display()
+            );
+            return Ok(1);
+        }
         return exec_replacing_process(&target_path, &invoked_path, user_args);
     };
 
-    let config = Config::load(None)?;
+    let config = load_config()?;
     let stub_coord = meta.coordinator_url.trim_end_matches('/');
     let cfg_coord = config.client.coordinator_url.trim_end_matches('/');
     if stub_coord != cfg_coord {
@@ -53,14 +73,75 @@ pub fn run_exec_stub_cli(raw_os_args: &[OsString]) -> anyhow::Result<i32> {
     };
     drop(rt);
 
-    if read_exec_stub_file(&exec_path)?.is_some() {
-        anyhow::bail!(
-            "refusing to exec {} because it is still an unhydrated SHARDC_EXEC_STUB_V1 stub",
+    if read_exec_stub_file(&exec_path)?.is_some() || has_exec_stub_shebang(&exec_path) {
+        eprintln!(
+            "shardc-exec-stub: refusing to exec {} because it is still an unhydrated or tampered SHARDC_EXEC_STUB_V1 stub",
             exec_path.display()
         );
+        return Ok(1);
     }
 
     exec_replacing_process(&exec_path, &invoked_path, user_args)
+}
+
+fn has_exec_stub_shebang(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    let Ok(file) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    else {
+        return false;
+    };
+    let mut buf = Vec::with_capacity(MAX_EXEC_STUB_BYTES);
+    if file
+        .take(MAX_EXEC_STUB_BYTES as u64)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return false;
+    }
+    has_exec_stub_shebang_bytes(&buf)
+}
+
+fn has_exec_stub_shebang_bytes(buf: &[u8]) -> bool {
+    if !buf.starts_with(b"#!") {
+        return false;
+    }
+    let first_line = buf.split(|&b| b == b'\n').next().unwrap_or(buf);
+    let first_line = first_line.strip_suffix(b"\r").unwrap_or(first_line);
+    let after_shebang = &first_line[2..];
+    let trimmed_start = after_shebang
+        .iter()
+        .position(|&b| b != b' ' && b != b'\t')
+        .map(|idx| &after_shebang[idx..])
+        .unwrap_or(&[]);
+    let interp_end = trimmed_start
+        .iter()
+        .position(|b| b.is_ascii_whitespace())
+        .unwrap_or(trimmed_start.len());
+    let interp_bytes = &trimmed_start[..interp_end];
+    if interp_bytes.is_empty() {
+        return false;
+    }
+    let interp = OsStr::from_bytes(interp_bytes);
+    if Path::new(interp).file_name() == Some(OsStr::new(EXEC_STUB_BIN_NAME)) {
+        return true;
+    }
+    match (
+        fs::canonicalize(interp).ok(),
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| fs::canonicalize(p).ok()),
+    ) {
+        (Some(interp_canon), Some(exe_canon)) => interp_canon == exe_canon,
+        _ => false,
+    }
 }
 
 async fn hydrate_exec_stub_target(
@@ -286,4 +367,91 @@ fn exec_replacing_process(
     } else {
         126
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stub::write_exec_stub_atomic;
+    use tempfile::TempDir;
+
+    #[test]
+    fn tampered_exec_stub_is_rejected_without_exec_loop() {
+        let tmp = TempDir::new().unwrap();
+        let stub_path = tmp.path().join("tampered_bin");
+        let content = format!(
+            "#!/usr/local/bin/{EXEC_STUB_BIN_NAME}\n# SHARDC_EXEC_STUB_V1\n# digest={}\n# size=42\n# coordinator=http://127.0.0.1:19999\n# config=tampered\n# checksum={}\n",
+            "a".repeat(64),
+            "0".repeat(32),
+        );
+        fs::write(&stub_path, content).unwrap();
+        fs::set_permissions(&stub_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let code = run_exec_stub_cli(&[
+            OsString::from(EXEC_STUB_BIN_NAME),
+            stub_path.into_os_string(),
+        ])
+        .unwrap();
+        assert_eq!(code, 1);
+    }
+
+    #[test]
+    fn oversized_exec_stub_with_shebang_is_rejected_without_exec_loop() {
+        let tmp = TempDir::new().unwrap();
+        let stub_path = tmp.path().join("oversized_bin");
+        let mut content = format!(
+            "#! /usr/local/bin/{EXEC_STUB_BIN_NAME} --extra\r\n# SHARDC_EXEC_STUB_V1\n"
+        );
+        content.push_str(&"# padding\n".repeat(100));
+        assert!(content.len() > MAX_EXEC_STUB_BYTES);
+        fs::write(&stub_path, content).unwrap();
+        fs::set_permissions(&stub_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let code = run_exec_stub_cli(&[
+            OsString::from(EXEC_STUB_BIN_NAME),
+            stub_path.into_os_string(),
+        ])
+        .unwrap();
+        assert_eq!(code, 1);
+    }
+
+    #[test]
+    fn coordinator_url_mismatch_is_rejected_without_redirecting() {
+        let tmp = TempDir::new().unwrap();
+        let stub_path = tmp.path().join("valid_stub_bin");
+        let shebang_path = PathBuf::from(format!("/tmp/{EXEC_STUB_BIN_NAME}"));
+        let meta = ExecStubMetadata {
+            digest: "b".repeat(64),
+            size_bytes: 123,
+            coordinator_url: "http://127.0.0.1:19999".to_string(),
+        };
+        write_exec_stub_atomic(&stub_path, &shebang_path, &meta).unwrap();
+
+        let mut config = Config::default();
+        config.client.coordinator_url = "http://127.0.0.1:18888".to_string();
+
+        let code = run_exec_stub_cli_with_config_loader(
+            &[
+                OsString::from(EXEC_STUB_BIN_NAME),
+                stub_path.into_os_string(),
+            ],
+            || Ok(config),
+        )
+        .unwrap();
+        assert_eq!(code, 1);
+    }
+
+    #[test]
+    fn has_exec_stub_shebang_handles_non_stub_and_whitespace() {
+        assert!(has_exec_stub_shebang_bytes(
+            b"#!/tmp/bin/shardc-exec-stub\n# SHARDC_EXEC_STUB_V1\n"
+        ));
+        assert!(has_exec_stub_shebang_bytes(
+            b"#! \t /tmp/bin/shardc-exec-stub --flag\r\n"
+        ));
+        assert!(!has_exec_stub_shebang_bytes(b"#!/bin/sh\necho hi\n"));
+        assert!(!has_exec_stub_shebang_bytes(b"\x7fELF\x02\x01\x01"));
+        assert!(!has_exec_stub_shebang_bytes(b"#!   \n"));
+        assert!(!has_exec_stub_shebang_bytes(b""));
+    }
 }

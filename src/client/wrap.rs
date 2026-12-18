@@ -555,6 +555,19 @@ fn should_stub_linked_binary(
 }
 
 fn resolve_exec_stub_shebang_path(config: &Config) -> Option<PathBuf> {
+    let coordinator_url = config.client.coordinator_url.as_str();
+    if coordinator_url.is_empty()
+        || coordinator_url
+            .chars()
+            .any(|c| c.is_ascii_whitespace() || c.is_ascii_control() || c.is_whitespace() || c.is_control())
+    {
+        tracing::debug!(
+            coordinator_url = %coordinator_url,
+            "coordinator_url is empty or contains ASCII whitespace/control chars for SHARDC_EXEC_STUB_V1; falling back to eager binary"
+        );
+        return None;
+    }
+
     let bin_dir = config.client_bin_dir();
     if let Err(err) = fs::create_dir_all(&bin_dir) {
         tracing::debug!(
@@ -600,6 +613,25 @@ fn resolve_exec_stub_shebang_path(config: &Config) -> Option<PathBuf> {
             shebang = %link_path.display(),
             "shardc-exec-stub shebang path is invalid or exceeds {} bytes; falling back to eager binary",
             crate::stub::MAX_EXEC_STUB_SHEBANG_PATH_BYTES
+        );
+        return None;
+    }
+    let Some(shebang_str) = link_path.to_str() else {
+        return None;
+    };
+    let worst_case_len = format!(
+        "#!{shebang_str}\n{}\n# digest={}\n# size={}\n# coordinator={coordinator_url}\n# checksum={}\n",
+        crate::stub::EXEC_STUB_HEADER,
+        "0".repeat(64),
+        u64::MAX,
+        "0".repeat(32),
+    )
+    .len();
+    if worst_case_len > crate::stub::MAX_EXEC_STUB_BYTES {
+        tracing::debug!(
+            worst_case_len,
+            max_bytes = crate::stub::MAX_EXEC_STUB_BYTES,
+            "worst-case SHARDC_EXEC_STUB_V1 size exceeds MAX_EXEC_STUB_BYTES; falling back to eager binary"
         );
         return None;
     }
@@ -14430,6 +14462,29 @@ mod tests {
             Some("my-test"),
             &hydrate,
         ));
+    }
+
+    #[test]
+    fn resolve_exec_stub_shebang_path_rejects_invalid_or_overlong_coordinator_url() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = Config::default();
+        config.data_dir = Some(tmp.path().to_path_buf());
+
+        for bad_url in [
+            String::new(),
+            "http://127.0.0.1:8080/with space".to_string(),
+            "http://127.0.0.1:8080/\n".to_string(),
+            format!("http://example.com/{}", "a".repeat(512)),
+        ] {
+            config.client.coordinator_url = bad_url.clone();
+            assert!(
+                resolve_exec_stub_shebang_path(&config).is_none(),
+                "expected None for invalid coordinator_url {bad_url:?}"
+            );
+        }
+
+        config.client.coordinator_url = "http://127.0.0.1:19999".to_string();
+        assert!(resolve_exec_stub_shebang_path(&config).is_some());
     }
 
     #[test]

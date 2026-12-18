@@ -11,7 +11,6 @@ use std::process::Output;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use shardc::action_key::{compute_action_key, compute_bitcode_sharded_action_key};
 use shardc::client::daemon::{DaemonClient, DaemonRequest};
 use shardc::config::Config;
 use shardc::coordinator::{CoordinatorState, serve_coordinator_on_listener};
@@ -28,7 +27,7 @@ use shardc::proto::{
     PrepareActionRequest, PrepareActionResponse, PutCObjectResultRequest,
     PutCObjectResultResponse, ReleaseSessionLeaseRequest, ReleaseSessionLeaseResponse,
     RenewSessionLeaseRequest, RenewSessionLeaseResponse, UploadBlobLiveAck, UploadBlobResponse,
-    WorkerSummary, execute_event,
+    WorkerSummary,
 };
 use shardc::stub::{
     ExecStubMetadata, MAX_EXEC_STUB_BYTES, STUB_FILE_LEN, read_exec_stub_file, read_stub_file,
@@ -734,7 +733,6 @@ impl ExecutionService for ProxyExecutionService {
         let crate_name = request_crate_name(&req).map(ToString::to_string);
         let link_mode = req.link_mode;
         let is_test = req.normalized_args.iter().any(|a| a == "--test");
-        let _ = (compute_action_key(&req), compute_bitcode_sharded_action_key(&req));
         self.recorded_executes
             .lock()
             .await
@@ -755,9 +753,6 @@ impl ExecutionService for ProxyExecutionService {
                             for blob in &ev.inline_blobs {
                                 inlined.push(blob.digest.clone());
                             }
-                        }
-                        if matches!(ev.event, Some(execute_event::Event::Completed(_))) {
-                            // forwarded directly below
                         }
                         if tx.send(Ok(ev)).await.is_err() {
                             break;
