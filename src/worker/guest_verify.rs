@@ -1630,24 +1630,51 @@ pub fn verify_rlib_has_no_bitcode_members<R: std::io::Read + std::io::Seek>(
                     "GNU long-name offset {name_off} out of bounds in .rlib {rel_path:?}"
                 ))
             })?;
-            let nl_pos = slice.iter().position(|&b| b == b'\n').ok_or_else(|| {
-                GuestProtocolViolation::Policy(format!(
-                    "unterminated GNU long member name at offset {name_off} in .rlib {rel_path:?}"
-                ))
-            })?;
-            let mut name_bytes = &slice[..nl_pos];
-            if let Some(stripped) = name_bytes.strip_suffix(b"/") {
-                name_bytes = stripped;
-            }
-            if name_bytes.contains(&0) {
-                return Err(GuestProtocolViolation::Policy(format!(
-                    "embedded NUL byte in GNU long member name in .rlib {rel_path:?}"
-                )));
-            }
+            let coff_table_body = gnu_long_names
+                .strip_suffix(b"\n")
+                .unwrap_or(&gnu_long_names);
+            let is_coff_longnames =
+                coff_table_body.ends_with(b"\0") && !coff_table_body.contains(&b'\n');
+
+            let name_bytes = if is_coff_longnames {
+                let nul_pos = slice.iter().position(|&b| b == 0).ok_or_else(|| {
+                    GuestProtocolViolation::Policy(format!(
+                        "unterminated COFF long member name at offset {name_off} in .rlib {rel_path:?}"
+                    ))
+                })?;
+                let bytes = &slice[..nul_pos];
+                if bytes.is_empty() {
+                    return Err(GuestProtocolViolation::Policy(format!(
+                        "empty COFF long member name at offset {name_off} in .rlib {rel_path:?}"
+                    )));
+                }
+                if bytes.contains(&b'/') || bytes.contains(&b'\\') {
+                    return Err(GuestProtocolViolation::Policy(format!(
+                        "path separator in COFF long member name at offset {name_off} in .rlib {rel_path:?}"
+                    )));
+                }
+                bytes
+            } else {
+                let nl_pos = slice.iter().position(|&b| b == b'\n').ok_or_else(|| {
+                    GuestProtocolViolation::Policy(format!(
+                        "unterminated GNU long member name at offset {name_off} in .rlib {rel_path:?}"
+                    ))
+                })?;
+                let mut bytes = &slice[..nl_pos];
+                if let Some(stripped) = bytes.strip_suffix(b"/") {
+                    bytes = stripped;
+                }
+                if bytes.contains(&0) {
+                    return Err(GuestProtocolViolation::Policy(format!(
+                        "embedded NUL byte in GNU long member name in .rlib {rel_path:?}"
+                    )));
+                }
+                bytes
+            };
             let name = std::str::from_utf8(name_bytes)
                 .map_err(|e| {
                     GuestProtocolViolation::Policy(format!(
-                        "non-UTF8 GNU long member name in .rlib {rel_path:?}: {e}"
+                        "non-UTF8 long member name in .rlib {rel_path:?}: {e}"
                     ))
                 })?
                 .to_string();
@@ -2843,6 +2870,75 @@ mod tests {
                 assert_eq!(inline_outputs.len(), MAX_INLINE_OUTPUT_BLOBS);
             }
             other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn verify_rlib_has_no_bitcode_members_handles_coff_nul_longnames_and_blocks_smuggling_and_gnu_nul()
+    {
+        let elf_obj = make_minimal_elf64_le_rel(62, b"clean");
+        let bc = crate::worker::bitcode::LLVM_BITCODE_MAGIC.to_vec();
+
+        // 1. Valid COFF .rlib with \0-terminated `//` table (with and without trailing `\n` pad) -> Ok
+        for coff_longnames in [
+            b"very_long_crate_name.rcgu.o\0".as_slice(),
+            b"very_long_crate_name.rcgu.o\0\n".as_slice(),
+        ] {
+            let mut coff_rlib = b"!<arch>\n".to_vec();
+            push_ar_member(&mut coff_rlib, "/", b"\0\0\0\0");
+            push_ar_member(&mut coff_rlib, "//", coff_longnames);
+            push_ar_member(&mut coff_rlib, "/0", &elf_obj);
+            let mut cur = std::io::Cursor::new(&coff_rlib);
+            verify_rlib_has_no_bitcode_members(&mut cur, coff_rlib.len() as u64, "libcoff.rlib")
+                .unwrap();
+        }
+
+        // 2. COFF .rlib whose long-named `.rcgu.o` contains LLVM_BITCODE_MAGIC -> Policy
+        let mut coff_bc_rlib = b"!<arch>\n".to_vec();
+        push_ar_member(&mut coff_bc_rlib, "/", b"\0\0\0\0");
+        push_ar_member(&mut coff_bc_rlib, "//", b"very_long_crate_name.rcgu.o\0");
+        push_ar_member(&mut coff_bc_rlib, "/0", &bc);
+        let mut cur = std::io::Cursor::new(&coff_bc_rlib);
+        assert!(matches!(
+            verify_rlib_has_no_bitcode_members(
+                &mut cur,
+                coff_bc_rlib.len() as u64,
+                "libcoff_bc.rlib"
+            ),
+            Err(GuestProtocolViolation::Policy(_))
+        ));
+
+        // 3. COFF .rlib with `"evil.rcgu.o/\0"` -> Policy (blocks suffix/path-separator smuggling)
+        let mut coff_smuggle = b"!<arch>\n".to_vec();
+        push_ar_member(&mut coff_smuggle, "/", b"\0\0\0\0");
+        push_ar_member(&mut coff_smuggle, "//", b"evil.rcgu.o/\0");
+        push_ar_member(&mut coff_smuggle, "/0", &elf_obj);
+        let mut cur = std::io::Cursor::new(&coff_smuggle);
+        assert!(matches!(
+            verify_rlib_has_no_bitcode_members(
+                &mut cur,
+                coff_smuggle.len() as u64,
+                "libcoff_smuggle.rlib"
+            ),
+            Err(GuestProtocolViolation::Policy(_))
+        ));
+
+        // 4. GNU .rlib with embedded NUL `b"foo\0bar/\n"` -> Policy ("embedded NUL byte in GNU long member name")
+        let mut gnu_nul = b"!<arch>\n".to_vec();
+        push_ar_member(&mut gnu_nul, "/", b"\0\0\0\0");
+        push_ar_member(&mut gnu_nul, "//", b"foo\0bar/\n");
+        push_ar_member(&mut gnu_nul, "/0", &elf_obj);
+        let mut cur = std::io::Cursor::new(&gnu_nul);
+        let err = verify_rlib_has_no_bitcode_members(&mut cur, gnu_nul.len() as u64, "libgnu_nul.rlib")
+            .unwrap_err();
+        match err {
+            GuestProtocolViolation::Policy(msg) => {
+                assert!(
+                    msg.contains("embedded NUL byte in GNU long member name"),
+                    "unexpected message: {msg}"
+                );
+            }
+            other => panic!("expected Policy error, got {other:?}"),
         }
     }
 }
