@@ -185,7 +185,7 @@ impl UploadScheduler {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     async fn acquire(self: &Arc<Self>, priority: UploadPriority) -> Option<UploadPermit> {
         self.acquire_with_wan(priority, false).await
     }
@@ -1003,7 +1003,7 @@ struct DaemonRuntimeMeta {
     socket_path: PathBuf,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl DaemonRuntimeMeta {
     fn for_test() -> Self {
         Self {
@@ -1665,7 +1665,7 @@ impl ClusterHostSnapshot {
                     }
                     crate::proto::LinkMode::SelfContained => {
                         if !w.supports_self_contained_linking
-                            || !crate::worker::toolchain::is_self_contained_wasm_target(
+                            || !crate::toolchain::is_self_contained_wasm_target(
                                 &req.target_triple,
                             )
                         {
@@ -1674,7 +1674,7 @@ impl ClusterHostSnapshot {
                     }
                 }
                 let require_darwin_lld =
-                    crate::worker::toolchain::is_darwin_target(&req.target_triple);
+                    crate::toolchain::is_darwin_target(&req.target_triple);
                 w.toolchains.iter().any(|tc| {
                     tc.commit_hash != "unknown"
                         && tc.rustc_release == req.rustc_release
@@ -1833,9 +1833,9 @@ impl ByteLru {
 struct TreeBundleCache {
     meta_cache: std::sync::Mutex<MetaLru>,
     byte_cache: std::sync::Mutex<ByteLru>,
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     meta_hits: AtomicU64,
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pack_calls: AtomicU64,
 }
 
@@ -1844,9 +1844,9 @@ impl TreeBundleCache {
         Self {
             meta_cache: std::sync::Mutex::new(MetaLru::new(max_meta_entries)),
             byte_cache: std::sync::Mutex::new(ByteLru::new(max_bytes)),
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             meta_hits: AtomicU64::new(0),
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             pack_calls: AtomicU64::new(0),
         }
     }
@@ -1943,7 +1943,7 @@ fn pack_tree_bundle_with_cache(
         && let Some(cached) = tree_cache.get_meta(&meta_key)
         && cached.fingerprint == pre_fp.fingerprint
     {
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         tree_cache.meta_hits.fetch_add(1, Ordering::Relaxed);
         return Ok(Some(PackedTreeMeta {
             digest: cached.digest,
@@ -1954,7 +1954,7 @@ fn pack_tree_bundle_with_cache(
         }));
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     tree_cache.pack_calls.fetch_add(1, Ordering::Relaxed);
     let Some(packed) = pack_directory(&root_norm, exclusions, track_rel_path, max_bytes)? else {
         return Ok(None);
@@ -2227,7 +2227,7 @@ impl CasChannelPool {
                 unique_digests.push(d.clone());
             }
         }
-        for chunk in unique_digests.chunks(crate::s3_cas::MAX_PRESIGNED_RPC_ITEMS) {
+        for chunk in unique_digests.chunks(crate::proto::MAX_PRESIGNED_RPC_ITEMS) {
             if !self.presigned_download_supported.load(Ordering::Relaxed) {
                 break;
             }
@@ -2297,7 +2297,7 @@ impl DirectCasPool {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn disabled() -> Self {
         Self::new(
             false,
@@ -4567,7 +4567,7 @@ impl DaemonState {
             }
         }
         tokio::spawn(async move {
-            let is_darwin = crate::worker::toolchain::is_darwin_target(&target_triple);
+            let is_darwin = crate::toolchain::is_darwin_target(&target_triple);
             let has_sysroot_lld = state
                 .resolve_cluster_host_snapshot(&coordinator_url)
                 .await
@@ -5254,7 +5254,7 @@ pub async fn run_daemon_with_shutdown(
     });
 
     let (speed_res, exe_res) = tokio::join!(
-        tokio::task::spawn_blocking(crate::worker::runner::measure_cpu_speed_score),
+        tokio::task::spawn_blocking(crate::toolchain::measure_cpu_speed_score),
         tokio::task::spawn_blocking(compute_current_exe_fingerprint),
     );
     let local_speed_score = speed_res.unwrap_or(1.0);
@@ -5581,7 +5581,7 @@ async fn serve_granted_local_permit(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyhow::Result<()> {
     handle_connection_with_guard(state, stream, None).await
 }
@@ -8462,7 +8462,7 @@ pub fn linked_glibc_compatible_for_request(
             (Some(built), Some(max_g)) if (built.major, built.minor) <= (max_g.major, max_g.minor)
         ),
         Ok(crate::proto::LinkMode::ClientVirtualSysroot) => {
-            if crate::worker::toolchain::is_darwin_target(&req.target_triple) {
+            if crate::toolchain::is_darwin_target(&req.target_triple) {
                 req.client_glibc.is_none() && result.linked_glibc.is_none()
             } else {
                 matches!(
@@ -8848,7 +8848,7 @@ async fn handle_pipeline_rpc_error(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[allow(clippy::too_many_arguments)]
 async fn execute_remote_pipeline(
     state: &DaemonState,
@@ -15759,7 +15759,7 @@ impl DaemonClient {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::config::DEFAULT_CLIENT_CAS_POOL_SIZE;
@@ -15932,7 +15932,7 @@ esac
         assert_eq!(probe1.sysroot_rustc, sysroot_rustc);
         assert_eq!(
             glibc1,
-            crate::worker::toolchain::detect_glibc_version()
+            crate::toolchain::detect_glibc_version()
         );
 
         let (probe2, _) = client
@@ -24507,7 +24507,7 @@ esac
                 .expect("rustc -vV");
             assert!(vv.status.success());
             let (_, _, _, host_triple, _) =
-                crate::worker::toolchain::parse_rustc_vv(&String::from_utf8_lossy(&vv.stdout))
+                crate::toolchain::parse_rustc_vv(&String::from_utf8_lossy(&vv.stdout))
                     .expect("parse rustc -vV");
 
             let (r1, r2) = tokio::join!(
@@ -25300,7 +25300,7 @@ esac
             .expect("rustc -vV");
         assert!(vv.status.success());
         let (_, _, _, host_triple, _) =
-            crate::worker::toolchain::parse_rustc_vv(&String::from_utf8_lossy(&vv.stdout))
+            crate::toolchain::parse_rustc_vv(&String::from_utf8_lossy(&vv.stdout))
                 .expect("parse rustc -vV");
 
         let state = make_daemon_state_for_test(dir.path());

@@ -2004,7 +2004,7 @@ pub(crate) async fn try_remote_execute(
     };
 
     if is_remote_link
-        && crate::worker::toolchain::is_darwin_target(&req.target_triple)
+        && crate::toolchain::is_darwin_target(&req.target_triple)
         && debuginfo_enabled
         && !caps.has_darwin_dsymutil_worker
     {
@@ -2164,7 +2164,7 @@ pub(crate) async fn try_remote_execute(
         };
         if selected == LinkMode::ClientVirtualSysroot {
             if !is_proc_macro_crate
-                && (!crate::worker::toolchain::is_darwin_target(&req.target_triple)
+                && (!crate::toolchain::is_darwin_target(&req.target_triple)
                     || !debuginfo_enabled)
             {
                 req.allow_cgu_sharding =

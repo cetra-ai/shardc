@@ -3,6 +3,12 @@ use std::path::{Path, PathBuf};
 
 use clap::Parser;
 
+pub const CARGO_LOCATE_BIN_NAME: &str = "shardc-cargo-locate";
+pub const GUEST_INIT_BIN_NAME: &str = "shardc-guest-init";
+pub const INTERNAL_BITCODE_COMPILE_SUBCOMMAND: &str = "__internal-bitcode-compile";
+pub const INTERNAL_GUEST_INIT_SUBCOMMAND: &str = "__internal-guest-init";
+pub const INTERNAL_GUEST_WORKER_SUBCOMMAND: &str = "__internal-guest-worker";
+
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum Invocation {
@@ -46,6 +52,8 @@ pub enum Invocation {
 pub struct Cli {
     #[arg(long, global = false)]
     pub config: Option<PathBuf>,
+    #[arg(long, global = false, conflicts_with = "config")]
+    pub no_config: bool,
     #[arg(long, global = false)]
     pub no_cache: bool,
     #[arg(long, global = false, conflicts_with = "no_thin_target")]
@@ -725,12 +733,12 @@ pub fn parse_invocation(
             args: raw_args[1..].to_vec(),
         });
     }
-    if argv0_name == Some(crate::worker::cargo_locate::CARGO_LOCATE_BIN_NAME) {
+    if argv0_name == Some(CARGO_LOCATE_BIN_NAME) {
         return Ok(Invocation::CargoLocate {
             args: raw_args[1..].to_vec(),
         });
     }
-    if argv0_name == Some(crate::guest::GUEST_INIT_BIN_NAME) {
+    if argv0_name == Some(GUEST_INIT_BIN_NAME) {
         return Ok(Invocation::GuestInit {
             args: raw_args[1..].to_vec(),
         });
@@ -753,21 +761,17 @@ pub fn parse_invocation(
         });
     }
 
-    if raw_args.get(1).map(String::as_str)
-        == Some(crate::worker::bitcode::INTERNAL_BITCODE_COMPILE_SUBCOMMAND)
-    {
+    if raw_args.get(1).map(String::as_str) == Some(INTERNAL_BITCODE_COMPILE_SUBCOMMAND) {
         return Ok(Invocation::InternalBitcodeCompile {
             args: raw_args[2..].to_vec(),
         });
     }
-    if raw_args.get(1).map(String::as_str) == Some(crate::guest::INTERNAL_GUEST_INIT_SUBCOMMAND) {
+    if raw_args.get(1).map(String::as_str) == Some(INTERNAL_GUEST_INIT_SUBCOMMAND) {
         return Ok(Invocation::GuestInit {
             args: raw_args[2..].to_vec(),
         });
     }
-    if raw_args.get(1).map(String::as_str)
-        == Some(crate::guest::INTERNAL_GUEST_WORKER_SUBCOMMAND)
-    {
+    if raw_args.get(1).map(String::as_str) == Some(INTERNAL_GUEST_WORKER_SUBCOMMAND) {
         return Ok(Invocation::InternalGuestWorker {
             args: raw_args[2..].to_vec(),
         });
@@ -3427,5 +3431,24 @@ mod tests {
             }
             other => panic!("expected Invocation::CargoLocate, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn cli_parses_no_config_flag_and_rejects_conflict_with_config() {
+        let inv = parse_invocation(&args(&["shardc", "--no-config", "status"]), false).unwrap();
+        match inv {
+            Invocation::Command(cli) => {
+                assert!(cli.no_config);
+                assert_eq!(cli.config, None);
+            }
+            other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+
+        let err = parse_invocation(
+            &args(&["shardc", "--no-config", "--config", "/tmp/a.toml", "status"]),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 }

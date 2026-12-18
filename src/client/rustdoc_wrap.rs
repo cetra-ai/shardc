@@ -252,7 +252,7 @@ pub(crate) fn classify_rustdoc_test_args(
             };
             if val.is_empty()
                 || val.to_ascii_lowercase().ends_with(".json")
-                || !crate::worker::toolchain::validate_toolchain_spec(val)
+                || !crate::toolchain::validate_toolchain_spec(val)
             {
                 return RustdocClassification::LocalOnly("custom or empty target");
             }
@@ -339,7 +339,7 @@ pub(crate) fn classify_rustdoc_test_args(
         return RustdocClassification::LocalOnly(reason);
     }
 
-    let is_darwin = crate::worker::toolchain::is_darwin_target(effective_target);
+    let is_darwin = crate::toolchain::is_darwin_target(effective_target);
     let mut darwin_link_arg_validator =
         crate::coordinator::validate::DarwinLinkArgValidator::default();
     let mut external_framework_search_dirs: Vec<PathBuf> = Vec::new();
@@ -1624,7 +1624,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
     }
     let client_glibc = daemon_glibc
         .flatten()
-        .or_else(crate::worker::toolchain::detect_glibc_version);
+        .or_else(crate::toolchain::detect_glibc_version);
 
     let classified = match classify_rustdoc_test_args(
         args,
@@ -1720,7 +1720,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
     let mut shadow_fallback_reason: Option<String> = None;
 
     if resolved_deps.has_dylib_inputs
-        && crate::worker::toolchain::is_darwin_target(effective_target)
+        && crate::toolchain::is_darwin_target(effective_target)
         && matches!(
             dc.has_matching_host_worker(&config.client.coordinator_url, &toolchain.host_triple)
                 .await,
@@ -1826,7 +1826,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
     }
 
     let min_macos_version_override: Option<String> =
-        if crate::worker::toolchain::is_darwin_target(effective_target) {
+        if crate::toolchain::is_darwin_target(effective_target) {
             client_env
                 .get("MACOSX_DEPLOYMENT_TARGET")
                 .map(|s| s.trim().to_string())

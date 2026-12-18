@@ -30,7 +30,7 @@ use crate::proto::{
     GetUsageRequest, MAX_GRPC_MESSAGE_BYTES, TokenRole, ToolchainInfo, WhoAmIRequest,
 };
 use crate::transport::{is_https_url, load_auth_token_file};
-use crate::worker::toolchain::{detect_glibc_version, probe_native_linker_available};
+use crate::toolchain::{detect_glibc_version, probe_native_linker_available};
 
 pub use model::*;
 use remediate::{

@@ -1,10 +1,241 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 
 use crate::proto::{GlibcVersion, ToolchainInfo};
+
+pub fn is_nightly_release(rustc_release: &str) -> bool {
+    rustc_release.contains("-nightly")
+}
+
+pub fn is_safe_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.bytes().any(|b| b < 0x20)
+}
+
+pub(crate) fn build_scalar_probe_table() -> Vec<u32> {
+    const LEN: usize = 65_536;
+    let mut table: Vec<u32> = (0..LEN as u32).collect();
+    let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+    for i in (1..LEN).rev() {
+        rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = rng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let j = (z as usize) % i;
+        table.swap(i, j);
+    }
+    table
+}
+
+#[inline(never)]
+pub(crate) fn run_scalar_compiler_probe(table: &[u32]) -> u64 {
+    const STEPS: usize = 200_000;
+    let table: &[u32; 65_536] = table.try_into().expect("probe table must be 65536 entries");
+
+    let mut regs: [u64; 16] = [
+        0x9E37_79B9_7F4A_7C15,
+        0xBF58_476D_1CE4_E5B9,
+        0x94D0_49BB_1331_11EB,
+        0x243F_6A88_85A3_08D3,
+        0x1319_8A2E_0370_7344,
+        0xA409_3822_299F_31D0,
+        0x082E_FA98_EC4E_6C89,
+        0x4528_21E6_38D0_1377,
+        0xBE54_66CF_34E9_0C6C,
+        0xC0AC_29B7_C97C_50DD,
+        0x3F84_D5B5_B547_0917,
+        0x9216_D5D9_8979_FB1B,
+        0xD131_0BA6_98DF_B5AC,
+        0x2FFD_72DB_D01A_DFB7,
+        0xB8E1_AFED_6A26_7E96,
+        0xBA7C_9045_F12C_7F99,
+    ];
+    let mut state: u64 = 0x517C_C1B7_2722_0A95;
+    let mut idx: u32 = 0;
+
+    for _ in 0..STEPS {
+        idx = table[(idx as usize) & 0xFFFF];
+        let x = u64::from(idx);
+        let r_dst = (idx & 15) as usize;
+        let r_src = ((state >> 4) & 15) as usize;
+        let src = regs[r_src];
+        let mut dst = regs[r_dst];
+        match (state ^ x) & 7 {
+            0 => {
+                state = state.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(src);
+                dst = dst.wrapping_add(state);
+            }
+            1 => {
+                state = state.rotate_left(((x & 31) as u32) | 1) ^ src;
+                dst ^= state.rotate_right(7);
+            }
+            2 => {
+                if (state & 1) == 0 {
+                    state = state.wrapping_add(x ^ src);
+                } else {
+                    state = state.wrapping_sub(x.wrapping_add(dst));
+                }
+            }
+            3 => {
+                let tmp = dst;
+                dst = src.wrapping_mul(x | 1);
+                state ^= tmp;
+            }
+            4 => {
+                dst = dst.wrapping_add(x ^ src).rotate_left(13);
+                state = state.wrapping_add(dst);
+            }
+            5 => {
+                if ((src ^ x) & 0x3F) > 24 {
+                    state = state.wrapping_mul(3).wrapping_add(src);
+                } else {
+                    state = (state >> 1) ^ dst;
+                }
+            }
+            6 => {
+                dst = (dst ^ src).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                state ^= dst >> 17;
+            }
+            _ => {
+                dst = src.rotate_left(19).wrapping_sub(x);
+                state = state.wrapping_add(dst);
+            }
+        }
+        regs[r_dst] = dst;
+    }
+
+    state ^ regs[(idx & 15) as usize] ^ u64::from(idx)
+}
+
+fn measure_single_thread_cpu_speed_score(table: &[u32], iterations: usize) -> f64 {
+    std::hint::black_box(run_scalar_compiler_probe(std::hint::black_box(table)));
+
+    let mut min_elapsed = Duration::MAX;
+    for _ in 0..iterations.max(1) {
+        let start = Instant::now();
+        let out = run_scalar_compiler_probe(std::hint::black_box(table));
+        std::hint::black_box(out);
+        let elapsed = start.elapsed();
+        if elapsed < min_elapsed {
+            min_elapsed = elapsed;
+        }
+    }
+
+    let elapsed_secs = min_elapsed.as_secs_f64();
+    if !elapsed_secs.is_finite() || elapsed_secs <= 0.0 {
+        return 1.0;
+    }
+    let score = 0.010 / elapsed_secs;
+    if !score.is_finite() {
+        return 1.0;
+    }
+    score.clamp(0.2, 20.0)
+}
+
+#[cfg(target_os = "linux")]
+fn allowed_cpus() -> Vec<usize> {
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 {
+            return Vec::new();
+        }
+        let mut cpus = Vec::new();
+        for cpu in 0..libc::CPU_SETSIZE as usize {
+            if libc::CPU_ISSET(cpu, &set) {
+                cpus.push(cpu);
+            }
+        }
+        cpus
+    }
+}
+
+pub fn measure_cpu_speed_score() -> f64 {
+    const PROBE_ITERATIONS: usize = 3;
+
+    let table = Arc::new(build_scalar_probe_table());
+
+    #[cfg(target_os = "linux")]
+    {
+        const MAX_CPU_PROBES: usize = 10;
+        static PROBE_CPU_OFFSET: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        let cpus = allowed_cpus();
+        if cpus.len() > 1 {
+            let probe_count = cpus.len().min(MAX_CPU_PROBES);
+            let start_offset = PROBE_CPU_OFFSET
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_add(std::process::id() as usize);
+            let mut best: Option<f64> = None;
+            for step in 0..probe_count {
+                let i = (step + start_offset) % probe_count;
+                let cpu = cpus[i * cpus.len() / probe_count];
+                let table_c = Arc::clone(&table);
+                if let Ok(handle) = std::thread::Builder::new()
+                    .name("cpu-speed-probe".to_string())
+                    .spawn(move || {
+                        unsafe {
+                            let mut set: libc::cpu_set_t = std::mem::zeroed();
+                            libc::CPU_ZERO(&mut set);
+                            libc::CPU_SET(cpu, &mut set);
+                            let _ = libc::sched_setaffinity(
+                                0,
+                                std::mem::size_of::<libc::cpu_set_t>(),
+                                &set,
+                            );
+                        }
+                        measure_single_thread_cpu_speed_score(&table_c, PROBE_ITERATIONS)
+                    })
+                    && let Ok(score) = handle.join()
+                    && score.is_finite()
+                {
+                    best = Some(best.map_or(score, |prev| prev.max(score)));
+                }
+            }
+            if let Some(score) = best {
+                return score;
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let ncpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        if ncpus > 1 {
+            let probe_count = ncpus.min(4);
+            let mut best: Option<f64> = None;
+            for _ in 0..probe_count {
+                let table_c = Arc::clone(&table);
+                if let Ok(handle) = std::thread::Builder::new()
+                    .name("cpu-speed-probe".to_string())
+                    .spawn(move || measure_single_thread_cpu_speed_score(&table_c, PROBE_ITERATIONS))
+                    && let Ok(score) = handle.join()
+                    && score.is_finite()
+                {
+                    best = Some(best.map_or(score, |prev| prev.max(score)));
+                }
+            }
+            if let Some(score) = best {
+                return score;
+            }
+        }
+    }
+
+    measure_single_thread_cpu_speed_score(&table, 5)
+}
 
 /// Returns `true` iff `target_triple` targets Apple macOS Darwin (`*-apple-darwin`).
 pub fn is_darwin_target(target_triple: &str) -> bool {
@@ -341,6 +572,7 @@ pub fn parse_rustc_vv(output: &str) -> Option<(String, String, String, String, S
 }
 
 /// Returns true when the LLVM major version supports bitcode sharding (LLVM 18+).
+#[cfg_attr(not(unix), allow(dead_code))]
 fn llvm_version_supports_bitcode_sharding(llvm_version: &str) -> bool {
     llvm_version
         .split('.')
@@ -427,23 +659,35 @@ pub fn probe_rustc_binary_in_dir(
         return Ok(None);
     }
     let sysroot_path = PathBuf::from(&sysroot);
-    let direct_bin = sysroot_path.join("bin").join("rustc");
+    let direct_bin = sysroot_path
+        .join("bin")
+        .join(format!("rustc{}", std::env::consts::EXE_SUFFIX));
     if !direct_bin.is_file() {
         return Ok(None);
     }
     let probed_lld = probe_lld_bins_for_toolchain(&sysroot_path, &host_triple);
     let supports_sysroot_lld_linking = probed_lld.gnu_lld_bin.is_some();
     let supports_darwin_lld_linking = probed_lld.darwin_lld_bin.is_some();
-    let llvm_probe = if llvm_version_supports_bitcode_sharding(&llvm_version) {
-        crate::worker::bitcode::probe_llvm_lib_for_toolchain(&sysroot_path)
-    } else {
-        None
+    #[cfg(unix)]
+    let (bitcode_sharding_supported, llvm_lib_path, llvm_targets) = {
+        let llvm_probe = if llvm_version_supports_bitcode_sharding(&llvm_version) {
+            crate::worker::bitcode::probe_llvm_lib_for_toolchain(&sysroot_path)
+        } else {
+            None
+        };
+        let supported = llvm_probe.is_some();
+        let (lib_path, targets) = match llvm_probe {
+            Some(probe) => (Some(probe.llvm_lib_path), probe.llvm_targets),
+            None => (None, Vec::new()),
+        };
+        (supported, lib_path, targets)
     };
-    let bitcode_sharding_supported = llvm_probe.is_some();
-    let (llvm_lib_path, llvm_targets) = match llvm_probe {
-        Some(probe) => (Some(probe.llvm_lib_path), probe.llvm_targets),
-        None => (None, Vec::new()),
-    };
+    #[cfg(not(unix))]
+    let (bitcode_sharding_supported, llvm_lib_path, llvm_targets): (
+        bool,
+        Option<PathBuf>,
+        Vec<String>,
+    ) = (false, None, Vec::new());
     let parallel_frontend_supported = probe_parallel_frontend_support(&direct_bin, &rustc_release);
     let cranelift_supported = probe_cranelift_for_toolchain(&sysroot_path, &host_triple);
     let clippy_bin = probe_clippy_for_toolchain(&sysroot_path);
@@ -2348,6 +2592,7 @@ Available unstable options:
         assert!(!try_install_cranelift_component("nightly&&id"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn discover_darwin_dsymutil_and_llvm_ar_find_installed_and_fail_closed_on_missing_configured_path()
     {
@@ -2480,6 +2725,7 @@ nightly-2026-11-03-x86_64-unknown-linux-gnu
         assert!(uninstall_toolchain_blocking("").is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn probe_clippy_and_merge_and_install_validation() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -2854,6 +3100,7 @@ esac
         assert!(tc_mismatch.exists(), "mismatched pre-existing toolchain must not be deleted");
     }
 
+    #[cfg(unix)]
     #[test]
     fn probe_rustdoc_and_merge() {
         use std::os::unix::fs::PermissionsExt as _;

@@ -18,7 +18,7 @@ use crate::client::rewrite::EnvDepMismatch;
 use crate::client::trace::TraceSession;
 use crate::config::Config;
 use crate::proto::{CrateKindProto, CrateOutcomeProto, GlibcVersion};
-use crate::worker::toolchain::parse_rustc_vv;
+use crate::toolchain::parse_rustc_vv;
 
 #[derive(Debug)]
 pub struct WrapOutput {
@@ -594,7 +594,7 @@ pub(crate) fn build_crate_span_wire(
     } else if trace.is_rustdoc_test() {
         "remote_rustdoc_test"
     } else if link_mode == "client_virtual_sysroot"
-        && crate::worker::toolchain::is_darwin_target(target_triple)
+        && crate::toolchain::is_darwin_target(target_triple)
     {
         if trace.debuginfo_enabled() {
             "remote_macho_link_dsym"

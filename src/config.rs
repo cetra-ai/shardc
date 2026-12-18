@@ -24,6 +24,7 @@ pub const DEFAULT_COLD_SHARD_MIN_WORKSPACE_SOURCE_BYTES: u64 = 64 * 1024;
 pub const DEFAULT_COLD_SHARD_MIN_REGISTRY_SOURCE_BYTES: u64 = 512 * 1024;
 pub const MAX_PARALLEL_FRONTEND_THREADS: u32 = 8;
 pub const DEFAULT_TENANT_POOL: &str = "default";
+pub const DEFAULT_GUEST_SCRATCH_CAS_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 pub const SANDBOX_MODE_NONE: &str = "none";
 pub const SANDBOX_MODE_LINUX_NS: &str = "linux-ns";
 pub const SANDBOX_MODE_KVM_MICROVM: &str = "kvm-microvm";
@@ -525,7 +526,7 @@ impl Default for WorkerConfig {
             vm_max_vcpus: DEFAULT_VM_MAX_VCPUS,
             vm_max_mem_mib: 0,
             vm_scratch_size_mib: DEFAULT_VM_SCRATCH_SIZE_MIB,
-            vm_scratch_cas_max_bytes: crate::guest_proto::DEFAULT_GUEST_SCRATCH_CAS_MAX_BYTES,
+            vm_scratch_cas_max_bytes: DEFAULT_GUEST_SCRATCH_CAS_MAX_BYTES,
             max_warm_vms: DEFAULT_MAX_WARM_VMS,
             vm_idle_ttl_secs: DEFAULT_VM_IDLE_TTL_SECS,
             vm_drop_caches_grace_secs: DEFAULT_VM_DROP_CACHES_GRACE_SECS,
@@ -544,11 +545,25 @@ impl Config {
         Self::load_with_env(cli_config_path, &|k| std::env::var(k).ok())
     }
 
+    pub fn load_without_file() -> anyhow::Result<Self> {
+        Self::load_with_env_options(None, true, &|k| std::env::var(k).ok())
+    }
+
     pub fn load_with_env(
         cli_config_path: Option<&Path>,
         env: &dyn Fn(&str) -> Option<String>,
     ) -> anyhow::Result<Self> {
-        let mut config = if let Some(path) = cli_config_path {
+        Self::load_with_env_options(cli_config_path, false, env)
+    }
+
+    pub fn load_with_env_options(
+        cli_config_path: Option<&Path>,
+        no_config: bool,
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> anyhow::Result<Self> {
+        let mut config = if no_config {
+            Config::default()
+        } else if let Some(path) = cli_config_path {
             let contents = std::fs::read_to_string(path)
                 .with_context(|| format!("failed to read config file {}", path.display()))?;
             toml::from_str(&contents)
@@ -5491,7 +5506,7 @@ async_c_cache_puts = false
         assert_eq!(cfg.worker.vm_scratch_size_mib, DEFAULT_VM_SCRATCH_SIZE_MIB);
         assert_eq!(
             cfg.worker.vm_scratch_cas_max_bytes,
-            crate::guest_proto::DEFAULT_GUEST_SCRATCH_CAS_MAX_BYTES
+            DEFAULT_GUEST_SCRATCH_CAS_MAX_BYTES
         );
         assert!(cfg.worker.kvm_launcher_socket.is_none());
         assert!(cfg.worker.kvm_kernel_path.is_none());
@@ -6060,5 +6075,29 @@ async_c_cache_puts = false
             err.to_string().contains("SHARDC_THIN_BINARIES"),
             "expected error to mention SHARDC_THIN_BINARIES, got: {err}"
         );
+    }
+
+    #[test]
+    fn config_load_without_file_ignores_config_file_and_keeps_env_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad_cfg = dir.path().join("shardc").join("config.toml");
+        std::fs::create_dir_all(bad_cfg.parent().unwrap()).unwrap();
+        std::fs::write(&bad_cfg, "this is not valid toml = [").unwrap();
+        let explicit_cfg = dir.path().join("explicit.toml");
+        std::fs::write(&explicit_cfg, "this is also invalid toml = [").unwrap();
+
+        let xdg = dir.path().to_string_lossy().into_owned();
+        let cfg = Config::load_with_env_options(Some(&explicit_cfg), true, &|k| match k {
+            "XDG_CONFIG_HOME" => Some(xdg.clone()),
+            "SHARDC_COORDINATOR" => Some("http://127.0.0.1:9999".to_string()),
+            "SHARDC_DISABLE" => Some("1".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(cfg.client.coordinator_url, "http://127.0.0.1:9999");
+        assert!(cfg.client.disable);
+
+        // And Config::load_without_file() compiles and returns a valid Config.
+        let _ = Config::load_without_file();
     }
 }

@@ -149,9 +149,9 @@ pub fn is_standard_os_runtime_lib(name: &str) -> bool {
 /// Returns `true` iff `name` is a standard OS runtime library provided by the
 /// base virtual sysroot for `target_triple`.
 pub fn is_standard_os_runtime_lib_for_target(name: &str, target_triple: &str) -> bool {
-    if crate::worker::toolchain::is_self_contained_wasm_target(target_triple) {
+    if crate::toolchain::is_self_contained_wasm_target(target_triple) {
         false
-    } else if crate::worker::toolchain::is_darwin_target(target_triple) {
+    } else if crate::toolchain::is_darwin_target(target_triple) {
         DARWIN_STANDARD_RUNTIME_LIBS.contains(&name)
     } else {
         is_standard_os_runtime_lib(name)

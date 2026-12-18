@@ -16,7 +16,7 @@ use crate::config::{Config, MAX_C_OBJECT_STDIO_BYTES};
 #[cfg(test)]
 use crate::proto::BuildSourceProto;
 use crate::proto::{CrateKindProto, CrateOutcomeProto};
-use crate::worker::codegen_plugin::is_safe_filename;
+use crate::toolchain::is_safe_filename;
 
 const CC_CACHE_KEY_DOMAIN: &str = "shardc-cc-key-v1";
 

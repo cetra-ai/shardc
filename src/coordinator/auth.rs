@@ -9,10 +9,12 @@ use anyhow::Context;
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
-use crate::action_cache::{LEGACY_NAMESPACE, PUBLIC_NAMESPACE};
 use crate::config::{DEFAULT_TENANT_POOL, validate_pool_name};
 use crate::direct_fetch::constant_time_eq_32;
 use crate::transport::AuthTokenSecret;
+
+pub const LEGACY_NAMESPACE: &str = "legacy";
+pub const PUBLIC_NAMESPACE: &str = "public";
 
 pub const STARTER_FAIR_SHARE_WEIGHT: u32 = 1;
 pub const STARTER_MAX_CONCURRENT_JOBS: u32 = 32;

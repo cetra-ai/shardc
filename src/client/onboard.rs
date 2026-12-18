@@ -19,7 +19,7 @@ use crate::coordinator::auth::AuthRole;
 use crate::proto::identity_service_client::IdentityServiceClient;
 use crate::proto::{MAX_GRPC_MESSAGE_BYTES, TokenRole, WhoAmIRequest};
 use crate::transport::{AuthTokenSecret, is_https_url, load_auth_token_file};
-use crate::worker::toolchain::{detect_glibc_version, probe_rustc_binary_in_dir};
+use crate::toolchain::{detect_glibc_version, probe_rustc_binary_in_dir};
 
 static ATOMIC_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 

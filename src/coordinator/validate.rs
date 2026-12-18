@@ -252,7 +252,7 @@ pub fn validate_execute_request_args_and_env_with_inline_limits(
         );
     }
     if link_mode == LinkMode::SelfContained {
-        if !crate::worker::toolchain::is_self_contained_wasm_target(&req.target_triple) {
+        if !crate::toolchain::is_self_contained_wasm_target(&req.target_triple) {
             return Err(format!(
                 "LINK_MODE_SELF_CONTAINED is only supported for wasm32-unknown-unknown, got {:?}",
                 req.target_triple
@@ -265,7 +265,7 @@ pub fn validate_execute_request_args_and_env_with_inline_limits(
         }
     }
 
-    if !crate::worker::toolchain::validate_toolchain_spec(&req.target_triple)
+    if !crate::toolchain::validate_toolchain_spec(&req.target_triple)
         || req.target_triple.to_ascii_lowercase().ends_with(".json")
     {
         return Err(format!("invalid target_triple: {:?}", req.target_triple));
@@ -1297,7 +1297,7 @@ fn validate_normalized_args(
         }
     }
 
-    let is_darwin = crate::worker::toolchain::is_darwin_target(target_triple);
+    let is_darwin = crate::toolchain::is_darwin_target(target_triple);
     let mut darwin_link_arg_state = DarwinLinkArgValidator::default();
     let mut after_double_dash = false;
     let mut i = 0usize;
@@ -1494,7 +1494,7 @@ pub fn validate_rustdoc_normalized_args(
         }
     }
 
-    let is_darwin = crate::worker::toolchain::is_darwin_target(target_triple);
+    let is_darwin = crate::toolchain::is_darwin_target(target_triple);
     let mut darwin_link_arg_state = DarwinLinkArgValidator::default();
     let mut after_double_dash = false;
     let mut saw_test = false;
@@ -2033,7 +2033,7 @@ fn validate_c_deployment_target(
     target_triple: &str,
     deployment_target: &str,
 ) -> Result<(), String> {
-    if crate::worker::toolchain::is_darwin_target(target_triple) {
+    if crate::toolchain::is_darwin_target(target_triple) {
         if deployment_target.is_empty() {
             return Ok(());
         }
@@ -2109,7 +2109,7 @@ pub fn validate_execute_c_request(req: &crate::proto::ExecuteCRequest) -> Result
             req.preprocessed_size_bytes
         ));
     }
-    if !crate::worker::codegen_plugin::is_safe_filename(&req.output_rel_path)
+    if !crate::toolchain::is_safe_filename(&req.output_rel_path)
         || req.output_rel_path.len() > 255
         || req.output_rel_path.bytes().any(|b| b == 0x7f)
     {

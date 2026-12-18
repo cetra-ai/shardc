@@ -17,7 +17,7 @@ use crate::config::{
 use crate::direct_fetch::{current_unix_secs, hex_encode_32, hmac_sha256};
 use crate::transport::AuthTokenSecret;
 
-pub const MAX_PRESIGNED_RPC_ITEMS: usize = 256;
+pub use crate::proto::MAX_PRESIGNED_RPC_ITEMS;
 
 const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const MAX_PRESIGN_TTL_AWS_SECS: u64 = 7 * 24 * 3600;

@@ -7,7 +7,8 @@ use std::sync::atomic::AtomicBool;
 use anyhow::Context;
 use tempfile::{NamedTempFile, TempDir};
 
-pub const INTERNAL_BITCODE_COMPILE_SUBCOMMAND: &str = "__internal-bitcode-compile";
+pub use crate::action_key::BitcodeCodeGenSpec;
+pub use crate::cli::INTERNAL_BITCODE_COMPILE_SUBCOMMAND;
 pub const MAX_BITCODE_INPUT_BYTES: usize = 512 * 1024 * 1024;
 pub const MAX_BITCODE_SPEC_BYTES: usize = 64 * 1024;
 pub const MAX_BITCODE_OBJECT_BYTES: usize = 512 * 1024 * 1024;
@@ -36,75 +37,6 @@ const LLVM_BC_PADDED: &[u8; 10] = b".llvmbc\0\0\0";
 pub struct LlvmLibProbe {
     pub llvm_lib_path: PathBuf,
     pub llvm_targets: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct BitcodeCodeGenSpec {
-    /// "1", "2", "3", "s", or "z"
-    pub opt_level: String,
-    /// Empty string means target default CPU.
-    pub target_cpu: String,
-    /// Empty string means target default features (comma-separated if multiple `-C target-feature`).
-    pub target_features: String,
-    /// LLVMRelocMode: 0=Default, 1=Static, 2=PIC (Linux ELF default), 3=DynamicNoPic, 4=ROPI, 5=RWPI, 6=ROPI_RWPI
-    pub reloc_model: u32,
-    /// LLVMCodeModel: 0=Default, 2=Tiny, 3=Small, 4=Kernel, 5=Medium, 6=Large
-    pub code_model: u32,
-    /// When true, run `assign-guid,embed-bitcode<thinlto>` on LLVM 23+ (falling back to
-    /// `embed-bitcode<thinlto>` on LLVM 18–22 where `assign-guid` is absent) and rewrite `.llvm.lto` -> `.llvmbc`.
-    pub embed_bitcode: bool,
-}
-
-impl Default for BitcodeCodeGenSpec {
-    fn default() -> Self {
-        Self {
-            opt_level: "2".to_string(),
-            target_cpu: String::new(),
-            target_features: String::new(),
-            reloc_model: 2, // PIC
-            code_model: 0,  // Default
-            embed_bitcode: true,
-        }
-    }
-}
-
-impl BitcodeCodeGenSpec {
-    pub fn to_proto(&self) -> crate::proto::BitcodeCodeGenSpecProto {
-        crate::proto::BitcodeCodeGenSpecProto {
-            opt_level: self.opt_level.clone(),
-            target_cpu: self.target_cpu.clone(),
-            target_features: self.target_features.clone(),
-            reloc_model: self.reloc_model,
-            code_model: self.code_model,
-            embed_bitcode: self.embed_bitcode,
-        }
-    }
-
-    pub fn try_from_proto(proto: &crate::proto::BitcodeCodeGenSpecProto) -> anyhow::Result<Self> {
-        anyhow::ensure!(
-            matches!(proto.opt_level.as_str(), "1" | "2" | "3" | "s" | "z"),
-            "invalid bitcode codegen opt_level {:?}",
-            proto.opt_level
-        );
-        anyhow::ensure!(
-            proto.reloc_model <= 6,
-            "invalid bitcode reloc_model {} (must be 0..=6)",
-            proto.reloc_model
-        );
-        anyhow::ensure!(
-            proto.code_model == 0 || (2..=6).contains(&proto.code_model),
-            "invalid bitcode code_model {} (must be 0 or 2..=6)",
-            proto.code_model
-        );
-        Ok(Self {
-            opt_level: proto.opt_level.clone(),
-            target_cpu: proto.target_cpu.clone(),
-            target_features: proto.target_features.clone(),
-            reloc_model: proto.reloc_model,
-            code_model: proto.code_model,
-            embed_bitcode: proto.embed_bitcode,
-        })
-    }
 }
 
 /// Returns true iff `bytes` begins with raw LLVM bitcode magic (`42 43 c0 de`) or a

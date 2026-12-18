@@ -4,7 +4,9 @@ use std::fs;
 use std::io::{IsTerminal, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
-use std::path::{Component, Path, PathBuf};
+#[cfg(unix)]
+use std::path::Component;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,10 +28,9 @@ use crate::client::collect::{
     detect_is_workspace_crate, discover_clippy_config, discover_workspace_root_manifest,
     try_collect_cargo_inputs_with_daemon_options, try_collect_cargo_inputs_with_options,
 };
-use crate::client::daemon::{
-    ClientShardsEvent, ClusterCapabilities, DaemonClient, ExecuteRemoteStreamEvent,
-    LocalPermitHandle, WireRemapOverride,
-};
+#[cfg(unix)]
+use crate::client::daemon::{ClientShardsEvent, LocalPermitHandle, WireRemapOverride};
+use crate::client::daemon::{ClusterCapabilities, DaemonClient, ExecuteRemoteStreamEvent};
 use crate::client::dag::{
     ArtifactKind, BUILD_RECIPE_VERSION, BuildRecipe, DagStore, DepEntry, NativeLibSpec,
     RecipeExtern, SHADOW_TAINT_RECORD_VERSION, ShadowTaintRecord,
@@ -51,29 +52,37 @@ use crate::client::hydrate::{
     hydrate_for_local_invocation_isolated, parse_local_invocation_inputs,
     resolve_hydration_log_target_root,
 };
+#[cfg(unix)]
 use crate::client::rewrite::{
-    PathMapping, build_extra_filename_emit_renames, extract_missing_compile_env_keys,
-    find_manifest_path_env_dep_in_lines, rewrite_dep_info_paths, rewrite_stderr,
-    rewrite_stderr_with_rules, should_fallback_on_compile_error, verify_env_dep_lines,
+    extract_missing_compile_env_keys, find_manifest_path_env_dep_in_lines, rewrite_stderr,
+    should_fallback_on_compile_error, verify_env_dep_lines,
+};
+use crate::client::rewrite::{
+    PathMapping, build_extra_filename_emit_renames, rewrite_dep_info_paths,
+    rewrite_stderr_with_rules,
 };
 use crate::client::trace::TraceSession;
 use crate::config::Config;
 use crate::proto::execution_service_client::ExecutionServiceClient;
 use crate::proto::identity_service_client::IdentityServiceClient;
+#[cfg(unix)]
+use crate::proto::{CANONICAL_PREFIX, OutputFile};
 use crate::proto::{
-    CANONICAL_PREFIX, ClusterStatus, DriverKind, ExecuteRequest, GetClusterStatusRequest,
-    GlibcVersion, InputFile, InputKind, LinkMode, MAX_GRPC_MESSAGE_BYTES, OutputFile,
-    PROTOCOL_VERSION, WhoAmIRequest,
+    ClusterStatus, DriverKind, ExecuteRequest, GetClusterStatusRequest, GlibcVersion, InputFile,
+    InputKind, LinkMode, MAX_GRPC_MESSAGE_BYTES, PROTOCOL_VERSION, WhoAmIRequest,
 };
 use crate::stub::read_stub_file;
+use crate::toolchain::{detect_glibc_version, is_nightly_release};
+#[cfg(unix)]
+use crate::toolchain::is_safe_filename;
+#[cfg(unix)]
 use crate::worker::codegen_plugin::{
     AssembleIpcBarrier, BarrierDecision, ENV_CGU_IPC_SOCKET, ENV_CGU_MODE, ENV_CGU_SENTINEL,
     ENV_CGU_SHARD, ENV_CGU_SHARD_DIR, IMPORTED_MANIFEST_FILENAME, ShardManifestModule,
-    ensure_plugin_built_async, format_imported_manifest, is_nightly_release, is_safe_filename,
-    read_plugin_sentinel,
+    ensure_plugin_built_async, format_imported_manifest, read_plugin_sentinel,
 };
+#[cfg(unix)]
 use crate::worker::executor::is_plugin_loader_error;
-use crate::worker::toolchain::detect_glibc_version;
 
 pub use crate::client::wrap_common::WrapOutput;
 pub(crate) use crate::client::wrap_common::resolve_local_program;
@@ -541,7 +550,7 @@ fn should_stub_linked_binary(
     if !thin_target_enabled
         || no_cache
         || mode == ThinBinariesMode::Off
-        || crate::worker::toolchain::is_self_contained_wasm_target(target_triple)
+        || crate::toolchain::is_self_contained_wasm_target(target_triple)
     {
         return false;
     }
@@ -1887,7 +1896,7 @@ async fn run_wrap_traced(
     }
 
     let min_macos_version_override: Option<String> =
-        if crate::worker::toolchain::is_darwin_target(&target_triple) {
+        if crate::toolchain::is_darwin_target(&target_triple) {
             client_env
                 .get("MACOSX_DEPLOYMENT_TARGET")
                 .map(|s| s.trim().to_string())
@@ -2019,8 +2028,8 @@ async fn run_wrap_traced(
         shadow_fallback_reason = Some("shadow_proc_macro_disabled".to_string());
     } else if resolved_deps.has_dylib_inputs
         && (!is_remote_link
-            || ((crate::worker::toolchain::is_darwin_target(&target_triple)
-                || crate::worker::toolchain::is_self_contained_wasm_target(&target_triple))
+            || ((crate::toolchain::is_darwin_target(&target_triple)
+                || crate::toolchain::is_self_contained_wasm_target(&target_triple))
                 && !classified.is_proc_macro_crate))
         && let Some(dc) = daemon
         && matches!(
@@ -2035,12 +2044,12 @@ async fn run_wrap_traced(
                 &toolchain.commit_hash,
                 &toolchain.llvm_version,
                 &target_triple,
-                is_remote_link && crate::worker::toolchain::is_darwin_target(&target_triple),
+                is_remote_link && crate::toolchain::is_darwin_target(&target_triple),
                 is_remote_link
-                    && crate::worker::toolchain::is_darwin_target(&target_triple)
+                    && crate::toolchain::is_darwin_target(&target_triple)
                     && classified.debuginfo_enabled,
                 is_remote_link
-                    && crate::worker::toolchain::is_self_contained_wasm_target(&target_triple),
+                    && crate::toolchain::is_self_contained_wasm_target(&target_triple),
                 is_clippy,
                 false,
             )
@@ -2497,7 +2506,7 @@ async fn run_wrap_traced(
     let allow_cgu_sharding = (!is_remote_link
         || (selected_link_mode == Some(LinkMode::ClientVirtualSysroot)
             && !classified.is_proc_macro_crate
-            && (!crate::worker::toolchain::is_darwin_target(&target_triple)
+            && (!crate::toolchain::is_darwin_target(&target_triple)
                 || !classified.debuginfo_enabled)))
         && should_allow_cgu_sharding(config.client.cgu_sharding, classified.is_metadata_only);
     let forced_split_debuginfo = forced_remote_split_debuginfo_mode(
@@ -4890,7 +4899,7 @@ pub async fn run_status_with_options(
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("rustc"));
-        crate::worker::toolchain::probe_rustc_binary_in_dir(&rustc_bin, Some(&cwd_owned))
+        crate::toolchain::probe_rustc_binary_in_dir(&rustc_bin, Some(&cwd_owned))
             .ok()
             .flatten()
             .map(|tc| tc.info.rustc_release)
@@ -5349,7 +5358,7 @@ pub async fn collect_status_report(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn pre_hash_direct_externs(dag_ctx: &DagLocalContext) -> Option<Vec<DepEntry>> {
     pre_hash_direct_externs_with_overlay(dag_ctx, None)
 }
@@ -7052,6 +7061,7 @@ async fn run_local_with_dag(
     })
 }
 
+#[cfg(unix)]
 fn stage_shard_output_file(
     shard_dir: &Path,
     filename: &str,
@@ -7073,6 +7083,7 @@ fn stage_shard_output_file(
     Ok(())
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 async fn abort_local_shard0(
     decision_tx: &mut Option<tokio::sync::oneshot::Sender<BarrierDecision>>,
@@ -7113,6 +7124,7 @@ async fn abort_local_shard0(
     drop(shard_dir);
 }
 
+#[cfg(unix)]
 fn resolve_same_cwd_input_rs_arg(input_rs_raw: &str, rel_rs_canonical: &str) -> String {
     if Path::new(input_rs_raw)
         .components()
@@ -7124,6 +7136,35 @@ fn resolve_same_cwd_input_rs_arg(input_rs_raw: &str, rel_rs_canonical: &str) -> 
     }
 }
 
+#[cfg(not(unix))]
+#[allow(clippy::too_many_arguments)]
+async fn try_client_assembler_sharding(
+    _config: &Config,
+    _rustc_path: &Path,
+    _args: &[String],
+    _cwd: &Path,
+    _client_env: &HashMap<String, String>,
+    _inherit_os_env: bool,
+    _stream_stdio: bool,
+    _dag_store: &DagStore,
+    _dag_ctx_opt: Option<&DagLocalContext>,
+    _dc: &DaemonClient,
+    _toolchain: &ProbedToolchain,
+    _sysroot_rustc: &Path,
+    _daemon_glibc: Option<GlibcVersion>,
+    _target_triple: String,
+    _manifest_dir: Option<&Path>,
+    _out_dir_env: Option<&Path>,
+    _out_dir_env_norm: Option<PathBuf>,
+    _crate_time_key: Option<&str>,
+    _local_link: ClassifiedLocalLink,
+    _shard_fallback_reason: &mut Option<String>,
+    _trace: Option<&mut TraceSession>,
+) -> anyhow::Result<Option<WrapOutput>> {
+    Ok(None)
+}
+
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 async fn try_client_assembler_sharding(
     config: &Config,
@@ -8373,7 +8414,7 @@ async fn try_client_assembler_sharding(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::time::Instant;
@@ -17171,7 +17212,7 @@ mod tests {
 
     #[tokio::test]
     async fn clippy_linking_proc_macro_and_helper_lib_records_host_build_recipe() {
-        let Some(tc) = crate::worker::toolchain::discover_toolchains()
+        let Some(tc) = crate::toolchain::discover_toolchains()
             .into_iter()
             .find(|tc| {
                 tc.info.clippy_supported && tc.clippy_bin.as_ref().is_some_and(|p| p.is_file())

@@ -11,7 +11,7 @@ use anyhow::Context;
 
 use crate::client::classify::lexical_normalize;
 use crate::proto::GlibcVersion;
-use crate::worker::toolchain::{detect_glibc_version, parse_rustc_vv};
+use crate::toolchain::{detect_glibc_version, parse_rustc_vv};
 
 const PROBE_CACHE_MAX_ENTRIES: usize = 512;
 
