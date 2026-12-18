@@ -3411,3 +3411,281 @@ async fn high_memory_lto_compile_soft_prefers_large_worker_and_sets_8gib_attempt
         coord.shutdown().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bitcode_shard0_attempt0_floor_and_sharded_oom_retry_e2e() {
+    use shardc::config::HIGH_MEMORY_JOB_FLOOR_BYTES;
+    use shardc::proto::{BitcodeCguDone, BitcodeCguEmit};
+    use shardc::worker::bitcode::compress_bitcode_inline;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+    assert_eq!(HIGH_MEMORY_JOB_FLOOR_BYTES, 8 * GIB);
+
+    let sec_dir = TempDir::new().unwrap();
+    let (ca_pem, server_pem, server_key) = generate_ephemeral_test_pki(sec_dir.path());
+    let coord = TestCoordinator::start_https_multitenant_with_config(
+        ca_pem,
+        server_pem,
+        server_key,
+        |cfg| {
+            cfg.coordinator.require_sandboxed_workers = Some(true);
+            cfg.coordinator.enable_bitcode_sharding = true;
+            cfg.coordinator.cgu_shard_min_duration_ms = 0;
+        },
+    )
+    .await;
+
+    let tenant_secret = create_token(
+        &coord,
+        AuthRole::Tenant,
+        Some("acme"),
+        &["default"],
+        None,
+        "bc-shard0-oom-tenant",
+    );
+    let worker_secret = create_token(
+        &coord,
+        AuthRole::Worker,
+        None,
+        &["default"],
+        None,
+        "bc-shard0-oom-worker",
+    );
+
+    async fn connect_bitcode_worker(
+        coord: &TestCoordinator,
+        worker_secret: &AuthTokenSecret,
+        worker_id: &str,
+        speed_score: f64,
+        max_job_memory_bytes: u64,
+        supports_tree_bundles: bool,
+        toolchain: ToolchainInfo,
+    ) -> (
+        mpsc::Sender<WorkerToCoordinator>,
+        tonic::Streaming<shardc::proto::CoordinatorToWorker>,
+    ) {
+        let ch = coord.connect_channel_with_secret(worker_secret).await;
+        let mut wrk = TestCoordinator::worker_client(ch);
+        let (tx, rx) = mpsc::channel::<WorkerToCoordinator>(64);
+        tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                worker_id: worker_id.to_string(),
+                cpu_cores: 4,
+                max_concurrent_jobs: 4,
+                toolchains: vec![toolchain],
+                glibc_version: Some(GlibcVersion {
+                    major: 2,
+                    minor: 35,
+                }),
+                auto_install_toolchains: false,
+                speed_score,
+                rtt_ms: 1.0,
+                supports_tree_bundles,
+                supports_native_linking: false,
+                cas_advertise_url: String::new(),
+                supports_conditional_overlapped_upload: false,
+                tenant_pool: "default".to_string(),
+                sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
+                supports_manifest_dir_mount: false,
+                supports_out_dir_mount: false,
+                supports_workspace_layout: false,
+                supports_ws_manifest: false,
+                supports_real_ws_manifest: false,
+                supports_self_contained_linking: false,
+                clang: None,
+                supports_darwin_dsymutil: false,
+                supports_darwin_llvm_ar: false,
+                max_job_memory_bytes,
+            })),
+        })
+        .await
+        .unwrap();
+        let mut inbound = wrk
+            .worker_session(ReceiverStream::new(rx))
+            .await
+            .unwrap()
+            .into_inner();
+        let reg = inbound.message().await.unwrap().unwrap();
+        assert!(matches!(
+            reg.msg,
+            Some(coordinator_to_worker::Msg::Registered(_))
+        ));
+        (tx, inbound)
+    }
+
+    let mut x86_tc = sample_toolchain("commit-bc-oom");
+    x86_tc.bitcode_sharding_supported = true;
+    x86_tc.llvm_targets = vec!["x86_64".to_string()];
+
+    let mut peer_tc = sample_toolchain("commit-bc-oom");
+    peer_tc.host_triple = "aarch64-unknown-linux-gnu".to_string();
+    peer_tc.target_triples = vec!["aarch64-unknown-linux-gnu".to_string()];
+    peer_tc.bitcode_sharding_supported = true;
+    peer_tc.llvm_targets = vec!["aarch64".to_string(), "x86_64".to_string()];
+
+    let (small_tx, mut small_in) = connect_bitcode_worker(
+        &coord,
+        &worker_secret,
+        "w-4g-fast",
+        30.0,
+        4 * GIB,
+        true,
+        x86_tc.clone(),
+    )
+    .await;
+    let (big_tx, mut big_in) = connect_bitcode_worker(
+        &coord,
+        &worker_secret,
+        "w-16g-slow",
+        10.0,
+        16 * GIB,
+        true,
+        x86_tc,
+    )
+    .await;
+    let (peer_tx, mut peer_in) = connect_bitcode_worker(
+        &coord,
+        &worker_secret,
+        "w-peer-cgu",
+        50.0,
+        4 * GIB,
+        false,
+        peer_tc,
+    )
+    .await;
+
+    let mut tenant_exec =
+        TestCoordinator::exec_client(coord.connect_channel_with_secret(&tenant_secret).await);
+    let mut req = make_mock_exec_request("commit-bc-oom", "bc_oom_crate", 100, true, 128 * 1024);
+    req.allow_cgu_sharding = true;
+    req.normalized_args
+        .extend(["-C".to_string(), "opt-level=2".to_string()]);
+
+    let mut stream = tenant_exec.execute(req).await.unwrap().into_inner();
+
+    // Attempt 0: prefers 16 GiB worker with bitcode_shard_spec and 8 GiB Attempt-0 floor.
+    let assign0 = recv_assign_job(&mut big_in, Duration::from_secs(5)).await;
+    assert!(
+        assign0.bitcode_shard_spec.is_some(),
+        "Attempt 0 must be bitcode-sharded"
+    );
+    assert_eq!(assign0.min_memory_bytes, HIGH_MEMORY_JOB_FLOOR_BYTES);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), small_in.message())
+            .await
+            .is_err(),
+        "4 GiB fast worker must not receive Attempt 0 when 16 GiB worker is available"
+    );
+
+    // Attempt 0 OOM-kills at 8192 MiB.
+    big_tx
+        .send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                job_id: assign0.job_id,
+                result: Some(ActionResult {
+                    exit_code: 137,
+                    stdout: Vec::new(),
+                    stderr: b"shardc: compilation exceeded worker memory limit (8192 MiB)\n"
+                        .to_vec(),
+                    outputs: Vec::new(),
+                    linked_glibc: None,
+                    orig_compile_ms: 0,
+                    orig_worker_speed_score: 0.0,
+                    embeds_canonical_src_path: false,
+                    embeds_canonical_out_path: false,
+                }),
+                inline_outputs: Vec::new(),
+                duration_ms: 25,
+            })),
+        })
+        .await
+        .unwrap();
+
+    // Attempt 1: stays bitcode-sharded on 16 GiB worker with min_memory_bytes == 16 GiB.
+    let assign1 = recv_assign_job(&mut big_in, Duration::from_secs(5)).await;
+    assert!(
+        assign1.bitcode_shard_spec.is_some(),
+        "Attempt 1 OOM retry must stay bitcode-sharded"
+    );
+    assert_eq!(assign1.min_memory_bytes, 16 * GIB);
+
+    // Complete Attempt 1 sharded via peer CGU worker.
+    let bc0 = b"BC\xc0\xde-cgu0-oom-retry".to_vec();
+    let bc0_digest = blake3::hash(&bc0).to_hex().to_string();
+    let bc0_zstd = compress_bitcode_inline(&bc0).unwrap().unwrap();
+    big_tx
+        .send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::BitcodeCguEmit(BitcodeCguEmit {
+                parent_job_id: assign1.job_id.clone(),
+                cgu_id: "cgu.0".to_string(),
+                bc_digest: bc0_digest,
+                bc_raw_size: bc0.len() as u64,
+                bc_zstd_inline: bc0_zstd,
+            })),
+        })
+        .await
+        .unwrap();
+
+    let cgu_task = match tokio::time::timeout(Duration::from_secs(5), peer_in.message())
+        .await
+        .expect("timed out waiting for BitcodeCguTask on peer")
+        .unwrap()
+        .unwrap()
+        .msg
+    {
+        Some(coordinator_to_worker::Msg::BitcodeCguTask(t)) => t,
+        other => panic!("expected BitcodeCguTask on peer, got {other:?}"),
+    };
+    assert_eq!(cgu_task.parent_job_id, assign1.job_id);
+    assert_eq!(cgu_task.cgu_id, "cgu.0");
+
+    let obj0 = b"\x7fELF-cgu0-oom-retry-obj".to_vec();
+    let obj0_digest = blake3::hash(&obj0).to_hex().to_string();
+    let obj0_zstd = compress_bitcode_inline(&obj0).unwrap().unwrap();
+    peer_tx
+        .send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::BitcodeCguDone(BitcodeCguDone {
+                task_id: cgu_task.task_id,
+                parent_job_id: assign1.job_id.clone(),
+                cgu_id: "cgu.0".to_string(),
+                ok: true,
+                error: String::new(),
+                obj_digest: obj0_digest.clone(),
+                obj_raw_size: obj0.len() as u64,
+                obj_zstd_inline: obj0_zstd.clone(),
+                duration_ms: 15,
+            })),
+        })
+        .await
+        .unwrap();
+
+    let cgu_res = match tokio::time::timeout(Duration::from_secs(5), big_in.message())
+        .await
+        .expect("timed out waiting for BitcodeCguResult on shard0")
+        .unwrap()
+        .unwrap()
+        .msg
+    {
+        Some(coordinator_to_worker::Msg::BitcodeCguResult(r)) => r,
+        other => panic!("expected BitcodeCguResult on shard0, got {other:?}"),
+    };
+    assert_eq!(cgu_res.cgu_id, "cgu.0");
+    assert!(!cgu_res.compile_locally);
+    assert_eq!(cgu_res.obj_digest, obj0_digest);
+    assert_eq!(cgu_res.obj_zstd_inline, obj0_zstd);
+
+    big_tx
+        .send(completed_job_msg(assign1.job_id, 60))
+        .await
+        .unwrap();
+
+    match recv_execute_terminal_event(&mut stream, Duration::from_secs(5)).await {
+        execute_event::Event::Completed(res) => assert_eq!(res.exit_code, 0),
+        other => panic!("expected Completed(exit_code=0), got {other:?}"),
+    }
+
+    drop(small_tx);
+    drop(big_tx);
+    drop(peer_tx);
+    coord.shutdown().await;
+}
