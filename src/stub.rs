@@ -255,19 +255,15 @@ fn read_matching_stub_mtime(
 fn copy_staged_file_to_stub(
     staged_path: &Path,
     stub_path: &Path,
-    mode: u32,
+    is_executable: bool,
     orig_mtime: std::time::SystemTime,
 ) -> anyhow::Result<()> {
-    let mut src = fs::File::open(staged_path)?;
-    let parent = normalized_parent(stub_path);
-    let mut tmp = NamedTempFile::new_in(parent)?;
-    std::io::copy(&mut src, &mut tmp)?;
-    tmp.as_file_mut().flush()?;
-    tmp.as_file()
-        .set_permissions(fs::Permissions::from_mode(mode))?;
-    tmp.as_file()
-        .set_times(FileTimes::new().set_modified(orig_mtime))?;
-    tmp.persist(stub_path).map_err(|e| e.error)?;
+    crate::client::materialize::reflink_or_copy_to_dest_atomic(
+        staged_path,
+        stub_path,
+        is_executable,
+        Some(orig_mtime),
+    )?;
     Ok(())
 }
 
@@ -383,13 +379,18 @@ pub fn hydrate_stub_from_file(
         match fs::rename(staged_path, stub_path) {
             Ok(()) => {}
             Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
-                copy_staged_file_to_stub(staged_path, stub_path, mode, orig_mtime)?;
+                copy_staged_file_to_stub(
+                    staged_path,
+                    stub_path,
+                    expected.is_executable,
+                    orig_mtime,
+                )?;
                 let _ = fs::remove_file(staged_path);
             }
             Err(e) => return Err(e.into()),
         }
     } else {
-        copy_staged_file_to_stub(staged_path, stub_path, mode, orig_mtime)?;
+        copy_staged_file_to_stub(staged_path, stub_path, expected.is_executable, orig_mtime)?;
     }
 
     Ok(true)

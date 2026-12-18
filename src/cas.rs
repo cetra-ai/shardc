@@ -98,6 +98,16 @@ impl Drop for PinGuard {
     }
 }
 
+impl PinGuard {
+    pub fn key(&self) -> &CasBlobKey {
+        &self.key
+    }
+
+    pub fn path(&self) -> Result<PathBuf, CasError> {
+        self.store.blob_path(&self.key)
+    }
+}
+
 struct TempFileGuard {
     path: Option<PathBuf>,
 }
@@ -2870,5 +2880,23 @@ mod tests {
         assert!(decode_inline_blobs_bounded(vec![b2.clone(), b3], 4, 64, 64).is_err());
         // Single blob 40 > 32 per-blob cap
         assert!(decode_inline_blobs_bounded(vec![b2], 4, 32, 256).is_err());
+    }
+
+    #[test]
+    fn cas_pin_guard_exposes_key_and_path() {
+        let dir = TempDir::new().unwrap();
+        let store = CasStore::open(dir.path().to_path_buf(), CasKeyMode::DigestAndExec, 1024 * 1024)
+            .unwrap();
+        let payload = b"pin-guard-key-and-path";
+        let (digest, pin) = store
+            .put_bytes_and_pin(None, true, payload, Duration::ZERO)
+            .unwrap();
+        let expected_key = CasBlobKey::new(digest, true);
+        assert_eq!(pin.key(), &expected_key);
+        assert_eq!(
+            pin.path().unwrap(),
+            store.blob_path(&expected_key).unwrap()
+        );
+        assert!(pin.path().unwrap().exists());
     }
 }

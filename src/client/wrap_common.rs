@@ -476,19 +476,12 @@ pub(crate) fn copy_staged_to_dest_atomic(
     is_executable: bool,
     unlink_staged: bool,
 ) -> anyhow::Result<()> {
-    let dest_parent = dest
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("output path {} has no parent", dest.display()))?;
-    let mut src = fs::File::open(staged_path)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dest_parent)?;
-    std::io::copy(&mut src, &mut tmp)?;
-    tmp.as_file().flush()?;
-    let mode = if is_executable { 0o755 } else { 0o644 };
-    tmp.as_file()
-        .set_permissions(fs::Permissions::from_mode(mode))?;
-    let tmp_path = tmp.into_temp_path();
-    maybe_codesign_staged_macho(&tmp_path, is_executable)?;
-    tmp_path.persist(dest).map_err(|e| e.error)?;
+    crate::client::materialize::reflink_or_copy_to_dest_atomic(
+        staged_path,
+        dest,
+        is_executable,
+        None,
+    )?;
     if unlink_staged {
         let _ = fs::remove_file(staged_path);
     }

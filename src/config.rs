@@ -15,6 +15,7 @@ pub struct Config {
 pub const DEFAULT_THIN_TARGET_MAX_EXTERNAL_STATIC_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_CLIENT_CAS_POOL_SIZE: usize = 4;
 pub const DEFAULT_CLIENT_MAX_SOURCE_BYTES: u64 = 128 * 1024 * 1024;
+pub const DEFAULT_CLIENT_LOCAL_CAS_MAX_BYTES: u64 = 10 * 1024 * 1024 * 1024; // 10 GiB
 pub const DEFAULT_MAX_CACHED_BINARY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const DEFAULT_MAX_CACHED_BINARIES_PER_TARGET: u64 = 3;
 pub const DEFAULT_MAX_CACHED_C_OBJECT_BYTES: u64 = 64 * 1024 * 1024;
@@ -136,6 +137,7 @@ pub struct ClientConfig {
     pub local_ac_enabled: bool,
     pub local_ac_max_entries: u64,
     pub local_ac_max_bytes: u64,
+    pub local_cas_max_bytes: u64,
 }
 
 impl Default for ClientConfig {
@@ -187,6 +189,7 @@ impl Default for ClientConfig {
             local_ac_enabled: true,
             local_ac_max_entries: 50_000,
             local_ac_max_bytes: 256 * 1024 * 1024,
+            local_cas_max_bytes: DEFAULT_CLIENT_LOCAL_CAS_MAX_BYTES,
         }
     }
 }
@@ -841,6 +844,10 @@ impl Config {
         if let Some(val) = env("SHARDC_CLIENT_LOCAL_AC_MAX_BYTES") {
             config.client.local_ac_max_bytes =
                 parse_env_int::<u64>("SHARDC_CLIENT_LOCAL_AC_MAX_BYTES", &val)?;
+        }
+        if let Some(val) = env("SHARDC_CLIENT_LOCAL_CAS_MAX_BYTES") {
+            config.client.local_cas_max_bytes =
+                parse_env_int::<u64>("SHARDC_CLIENT_LOCAL_CAS_MAX_BYTES", &val)?;
         }
         if let Some(val) = env("SHARDC_WORKER_CAS_LISTEN") {
             config.worker.cas_listen = Some(val);
@@ -1675,6 +1682,18 @@ impl Config {
         self.resolved_data_dir().join("client").join("local_ac.db")
     }
 
+    pub fn client_cas_dir_for_key(&self, key: &str) -> PathBuf {
+        self.resolved_data_dir()
+            .join("client")
+            .join(format!("cas-{key}"))
+    }
+
+    pub fn client_overlays_dir_for_key(&self, key: &str) -> PathBuf {
+        self.resolved_data_dir()
+            .join("client")
+            .join(format!("overlays-{key}"))
+    }
+
     pub fn worker_codegen_plugins_dir(&self) -> PathBuf {
         self.resolved_data_dir()
             .join("worker")
@@ -1741,6 +1760,65 @@ impl Config {
             .or_else(|| dirs::home_dir().map(|h| h.join(".shardc").join("shims")))
     }
 
+    pub fn default_daemon_socket_for_transport_with_env(
+        transport: &crate::transport::CoordinatorClientTransport,
+        xdg_runtime_dir: Option<&Path>,
+        tmp_base: &Path,
+    ) -> PathBuf {
+        let default_fp = crate::transport::CoordinatorClientTransport::default();
+        let sock_name = if transport.fingerprint() == default_fp.fingerprint() {
+            "daemon.sock".to_string()
+        } else {
+            format!("daemon-{}.sock", &transport.fingerprint()[..16])
+        };
+
+        let uid = unsafe { libc::geteuid() };
+        let dir = if let Some(dir) = xdg_runtime_dir
+            && !dir.as_os_str().is_empty()
+            && dir.is_dir()
+        {
+            dir.join("shardc")
+        } else {
+            tmp_base.join(format!("shardc-{uid}"))
+        };
+
+        dir.join(&sock_name)
+    }
+
+    pub fn default_daemon_socket_for_transport(
+        transport: &crate::transport::CoordinatorClientTransport,
+    ) -> PathBuf {
+        let xdg_runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+        Self::default_daemon_socket_for_transport_with_env(
+            transport,
+            xdg_runtime_dir.as_deref(),
+            Path::new("/tmp"),
+        )
+    }
+
+    /// Returns the 16-hex CAS/overlay scope key for a daemon listening at `actual_socket`:
+    /// - If `lexical_normalize(actual_socket) == lexical_normalize(default_daemon_socket_for_transport(transport))`:
+    ///   returns `&transport.fingerprint()[..16]` (shared across all worktrees of this account/transport).
+    /// - Otherwise (explicit custom socket):
+    ///   returns the first 16 hex chars of BLAKE3 over `lexical_normalize(actual_socket)` raw Unix OS bytes
+    ///   (`std::os::unix::ffi::OsStrExt::as_bytes()`, strict 1:1 daemon <-> CasStore isolation).
+    pub fn resolved_client_cas_key(
+        actual_socket: &Path,
+        transport: &crate::transport::CoordinatorClientTransport,
+    ) -> String {
+        use std::os::unix::ffi::OsStrExt;
+        let normalized_actual = crate::client::classify::lexical_normalize(actual_socket);
+        let normalized_default = crate::client::classify::lexical_normalize(
+            &Self::default_daemon_socket_for_transport(transport),
+        );
+        if normalized_actual == normalized_default {
+            transport.fingerprint()[..16].to_string()
+        } else {
+            let hex = blake3::hash(normalized_actual.as_os_str().as_bytes()).to_hex();
+            hex[..16].to_string()
+        }
+    }
+
     /// Computes the daemon socket path WITHOUT creating any parent directories.
     /// Returns `(socket_path, needs_private_dir_check)` where `needs_private_dir_check`
     /// is `false` when `client.daemon_socket` was explicitly configured, and `true`
@@ -1761,24 +1839,14 @@ impl Config {
 
         let transport =
             crate::transport::CoordinatorClientTransport::from_client_config(&self.client)?;
-        let default_fp = crate::transport::CoordinatorClientTransport::default();
-        let sock_name = if transport.fingerprint() == default_fp.fingerprint() {
-            "daemon.sock".to_string()
-        } else {
-            format!("daemon-{}.sock", &transport.fingerprint()[..16])
-        };
-
-        let uid = unsafe { libc::geteuid() };
-        let dir = if let Some(dir) = xdg_runtime_dir
-            && !dir.as_os_str().is_empty()
-            && dir.is_dir()
-        {
-            dir.join("shardc")
-        } else {
-            tmp_base.join(format!("shardc-{uid}"))
-        };
-
-        Ok((dir.join(&sock_name), true))
+        Ok((
+            Self::default_daemon_socket_for_transport_with_env(
+                &transport,
+                xdg_runtime_dir,
+                tmp_base,
+            ),
+            true,
+        ))
     }
 
     /// Read-only permission/ownership check for a daemon runtime directory.
@@ -5710,5 +5778,126 @@ async_c_cache_puts = false
                 "expected error for {key} to mention key, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn client_local_cas_defaults_toml_and_env_overrides() {
+        assert_eq!(DEFAULT_CLIENT_LOCAL_CAS_MAX_BYTES, 10 * 1024 * 1024 * 1024);
+
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert_eq!(
+            default_cfg.client.local_cas_max_bytes,
+            DEFAULT_CLIENT_LOCAL_CAS_MAX_BYTES
+        );
+        assert_eq!(
+            default_cfg.client_cas_dir_for_key("0123456789abcdef"),
+            default_cfg
+                .resolved_data_dir()
+                .join("client")
+                .join("cas-0123456789abcdef")
+        );
+        assert_eq!(
+            default_cfg.client_overlays_dir_for_key("0123456789abcdef"),
+            default_cfg
+                .resolved_data_dir()
+                .join("client")
+                .join("overlays-0123456789abcdef")
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("m3a_local_cas.toml");
+        std::fs::write(
+            &cfg_path,
+            "data_dir = \"/tmp/shardc-custom-cas\"\n\
+             [client]\n\
+             local_cas_max_bytes = 524288\n",
+        )
+        .unwrap();
+        let toml_cfg = Config::load_with_env(Some(&cfg_path), &|_| None).unwrap();
+        assert_eq!(toml_cfg.client.local_cas_max_bytes, 524_288);
+        assert_eq!(
+            toml_cfg.client_cas_dir_for_key("abcdef0123456789"),
+            PathBuf::from("/tmp/shardc-custom-cas/client/cas-abcdef0123456789")
+        );
+        assert_eq!(
+            toml_cfg.client_overlays_dir_for_key("abcdef0123456789"),
+            PathBuf::from("/tmp/shardc-custom-cas/client/overlays-abcdef0123456789")
+        );
+
+        let env_zero = Config::load_with_env(Some(&cfg_path), &|k| {
+            (k == "SHARDC_CLIENT_LOCAL_CAS_MAX_BYTES").then(|| "0".to_string())
+        })
+        .unwrap();
+        assert_eq!(env_zero.client.local_cas_max_bytes, 0);
+
+        let env_override = Config::load_with_env(Some(&cfg_path), &|k| {
+            (k == "SHARDC_CLIENT_LOCAL_CAS_MAX_BYTES").then(|| "2097152".to_string())
+        })
+        .unwrap();
+        assert_eq!(env_override.client.local_cas_max_bytes, 2_097_152);
+
+        for bad_val in ["not-an-int", "-1"] {
+            let err = Config::load_with_env(None, &|k| {
+                (k == "SHARDC_CLIENT_LOCAL_CAS_MAX_BYTES").then(|| bad_val.to_string())
+            })
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("SHARDC_CLIENT_LOCAL_CAS_MAX_BYTES"),
+                "expected error to mention SHARDC_CLIENT_LOCAL_CAS_MAX_BYTES, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolved_client_cas_key_shares_default_socket_and_isolates_custom_sockets() {
+        let default_transport = crate::transport::CoordinatorClientTransport::default();
+        let default_sock = Config::default_daemon_socket_for_transport(&default_transport);
+        let default_key = Config::resolved_client_cas_key(&default_sock, &default_transport);
+        assert_eq!(default_key, &default_transport.fingerprint()[..16]);
+        assert_eq!(default_key.len(), 16);
+
+        // Lexically equivalent default socket (e.g. with ./ component) resolves to same shared key.
+        let default_parent = default_sock.parent().unwrap();
+        let default_name = default_sock.file_name().unwrap();
+        let unnormalized_default = default_parent.join(".").join(default_name);
+        assert_eq!(
+            Config::resolved_client_cas_key(&unnormalized_default, &default_transport),
+            default_key
+        );
+
+        // Different auth token changes transport fingerprint -> different shared CAS key.
+        let secret =
+            crate::transport::AuthTokenSecret::new("m3a-tenant-token-alpha".to_string()).unwrap();
+        let authed_transport =
+            crate::transport::CoordinatorClientTransport::new(None, None, Some(&secret), false)
+                .unwrap();
+        let authed_default_sock = Config::default_daemon_socket_for_transport(&authed_transport);
+        let authed_key =
+            Config::resolved_client_cas_key(&authed_default_sock, &authed_transport);
+        assert_eq!(authed_key, &authed_transport.fingerprint()[..16]);
+        assert_ne!(authed_key, default_key);
+
+        // Explicit custom sockets get distinct 16-hex hashes distinct from default and each other.
+        let custom_a = Path::new("/tmp/shardc-custom-a.sock");
+        let custom_b = Path::new("/tmp/shardc-custom-b.sock");
+        let key_a = Config::resolved_client_cas_key(custom_a, &default_transport);
+        let key_b = Config::resolved_client_cas_key(custom_b, &default_transport);
+        for k in [&key_a, &key_b] {
+            assert_eq!(k.len(), 16);
+            assert!(
+                k.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+                "expected lowercase 16-hex key, got {k}"
+            );
+            assert_ne!(k, &default_key);
+            assert_ne!(k, &authed_key);
+        }
+        assert_ne!(key_a, key_b);
+
+        // Lexically equivalent custom socket maps to the exact same key.
+        let custom_a_equiv = Path::new("/tmp/subdir/../shardc-custom-a.sock");
+        assert_eq!(
+            Config::resolved_client_cas_key(custom_a_equiv, &default_transport),
+            key_a
+        );
     }
 }
