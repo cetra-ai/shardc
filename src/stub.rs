@@ -86,6 +86,242 @@ pub fn is_stub_eligible_output(rel_path: &str) -> bool {
     ) || is_rcgu_object_output(rel_path)
 }
 
+pub const EXEC_STUB_HEADER: &str = "# SHARDC_EXEC_STUB_V1";
+pub const MAX_EXEC_STUB_BYTES: usize = 512;
+pub const MAX_EXEC_STUB_SHEBANG_PATH_BYTES: usize = 120;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecStubMetadata {
+    pub digest: String,
+    pub size_bytes: u64,
+    pub coordinator_url: String,
+}
+
+/// Returns `true` for linked executable outputs eligible for `SHARDC_EXEC_STUB_V1`:
+/// `is_executable` is `true`, `!is_stub_eligible_output(rel_path)`, `!rel_path.contains(".dSYM/")`,
+/// filename does not contain `".so."` (versioned shared library), and extension is not one of
+/// `rlib | rmeta | so | dylib | dll | d | pdb | a | o | dwo | bc`.
+pub fn is_exec_stub_eligible_output(rel_path: &str, is_executable: bool) -> bool {
+    if !is_executable || is_stub_eligible_output(rel_path) || rel_path.contains(".dSYM/") {
+        return false;
+    }
+    let path = Path::new(rel_path);
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if file_name.contains(".so.") {
+        return false;
+    }
+    if matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some("rlib" | "rmeta" | "so" | "dylib" | "dll" | "d" | "pdb" | "a" | "o" | "dwo" | "bc")
+    ) {
+        return false;
+    }
+    true
+}
+
+fn is_valid_exec_stub_coordinator_url(coordinator_url: &str) -> bool {
+    !coordinator_url.is_empty()
+        && !coordinator_url
+            .chars()
+            .any(|c| c.is_ascii_whitespace() || c.is_ascii_control() || c.is_whitespace() || c.is_control())
+}
+
+/// Computes the 32-char lowercase hex BLAKE3 checksum over canonical lines 2..=5:
+/// `format!("{EXEC_STUB_HEADER}\n# digest={digest}\n# size={size_bytes}\n# coordinator={coordinator_url}\n")`
+/// (first 16 bytes of BLAKE3 hash = 32 hex chars).
+pub fn compute_exec_stub_checksum(digest: &str, size_bytes: u64, coordinator_url: &str) -> String {
+    let payload = format!(
+        "{EXEC_STUB_HEADER}\n# digest={digest}\n# size={size_bytes}\n# coordinator={coordinator_url}\n"
+    );
+    let hash = blake3::hash(payload.as_bytes());
+    hash.to_hex().as_str()[..32].to_string()
+}
+
+/// Parses a `SHARDC_EXEC_STUB_V1` shebang stub strictly:
+/// - `bytes.len() <= MAX_EXEC_STUB_BYTES` and starts with `b"#!"`
+/// - Exactly 6 non-empty lines (optional trailing `\n`, no extra lines):
+///   - Line 1: `#!<path>` (non-empty path)
+///   - Line 2: `# SHARDC_EXEC_STUB_V1`
+///   - Line 3: `# digest=<64_hex>` (validated via `CasStore::validate_digest`)
+///   - Line 4: `# size=<u64>`
+///   - Line 5: `# coordinator=<non-empty, no whitespace/control chars>`
+///   - Line 6: `# checksum=<32_hex>` matching `compute_exec_stub_checksum(digest, size, coordinator)`
+pub fn parse_exec_stub_bytes(bytes: &[u8]) -> Option<ExecStubMetadata> {
+    if bytes.is_empty() || bytes.len() > MAX_EXEC_STUB_BYTES || !bytes.starts_with(b"#!") {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    let mut lines = body.split('\n');
+    let line1 = lines.next()?;
+    let line2 = lines.next()?;
+    let line3 = lines.next()?;
+    let line4 = lines.next()?;
+    let line5 = lines.next()?;
+    let line6 = lines.next()?;
+    if lines.next().is_some() {
+        return None;
+    }
+
+    let shebang_target = line1.strip_prefix("#!")?;
+    if shebang_target.is_empty() || shebang_target.bytes().any(|b| b == 0 || b.is_ascii_control()) {
+        return None;
+    }
+    if line2 != EXEC_STUB_HEADER {
+        return None;
+    }
+    let digest = line3.strip_prefix("# digest=")?;
+    CasStore::validate_digest(digest).ok()?;
+
+    let size_str = line4.strip_prefix("# size=")?;
+    if size_str.is_empty() || !size_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let size_bytes: u64 = size_str.parse().ok()?;
+
+    let coordinator_url = line5.strip_prefix("# coordinator=")?;
+    if !is_valid_exec_stub_coordinator_url(coordinator_url) {
+        return None;
+    }
+
+    let checksum = line6.strip_prefix("# checksum=")?;
+    if checksum.len() != 32 || !checksum.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let expected_checksum = compute_exec_stub_checksum(digest, size_bytes, coordinator_url);
+    if checksum != expected_checksum {
+        return None;
+    }
+
+    Some(ExecStubMetadata {
+        digest: digest.to_string(),
+        size_bytes,
+        coordinator_url: coordinator_url.to_string(),
+    })
+}
+
+/// Reads `path` (non-following via `symlink_metadata`, regular file `1..=MAX_EXEC_STUB_BYTES`)
+/// and returns `Ok(Some(meta))` iff it is a valid `SHARDC_EXEC_STUB_V1` stub.
+pub fn read_exec_stub_file(path: &Path) -> anyhow::Result<Option<ExecStubMetadata>> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > MAX_EXEC_STUB_BYTES as u64 {
+        return Ok(None);
+    }
+
+    let file = fs::File::open(path)?;
+    let mut buf = Vec::with_capacity(MAX_EXEC_STUB_BYTES + 1);
+    file.take((MAX_EXEC_STUB_BYTES + 1) as u64)
+        .read_to_end(&mut buf)?;
+    if buf.is_empty() || buf.len() > MAX_EXEC_STUB_BYTES {
+        return Ok(None);
+    }
+    Ok(parse_exec_stub_bytes(&buf))
+}
+
+/// Validates that `shebang_path` is absolute, UTF-8, `<= MAX_EXEC_STUB_SHEBANG_PATH_BYTES`,
+/// non-empty, and contains no ASCII whitespace or NUL.
+pub fn is_valid_exec_stub_shebang_path(shebang_path: &Path) -> bool {
+    let Some(s) = shebang_path.to_str() else {
+        return false;
+    };
+    !s.is_empty()
+        && shebang_path.is_absolute()
+        && s.len() <= MAX_EXEC_STUB_SHEBANG_PATH_BYTES
+        && !s
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == 0)
+}
+
+/// Atomically writes a `0o755` `SHARDC_EXEC_STUB_V1` stub file at `dest`
+/// (rejecting invalid `shebang_path`, invalid digest, `coordinator_url` that is empty or
+/// contains ASCII whitespace/control chars, or rendered output `> MAX_EXEC_STUB_BYTES`).
+pub fn write_exec_stub_atomic(
+    dest: &Path,
+    shebang_path: &Path,
+    meta: &ExecStubMetadata,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        is_valid_exec_stub_shebang_path(shebang_path),
+        "invalid SHARDC_EXEC_STUB_V1 shebang path: {}",
+        shebang_path.display()
+    );
+    CasStore::validate_digest(&meta.digest)?;
+    anyhow::ensure!(
+        is_valid_exec_stub_coordinator_url(&meta.coordinator_url),
+        "invalid SHARDC_EXEC_STUB_V1 coordinator URL: {:?}",
+        meta.coordinator_url
+    );
+
+    let shebang_str = shebang_path
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("exec stub shebang path must be valid UTF-8"))?;
+    let checksum = compute_exec_stub_checksum(&meta.digest, meta.size_bytes, &meta.coordinator_url);
+    let rendered = format!(
+        "#!{shebang_str}\n{EXEC_STUB_HEADER}\n# digest={}\n# size={}\n# coordinator={}\n# checksum={checksum}\n",
+        meta.digest, meta.size_bytes, meta.coordinator_url
+    );
+    anyhow::ensure!(
+        rendered.len() <= MAX_EXEC_STUB_BYTES,
+        "rendered SHARDC_EXEC_STUB_V1 exceeds {} bytes ({} bytes)",
+        MAX_EXEC_STUB_BYTES,
+        rendered.len()
+    );
+
+    let parent = normalized_parent(dest);
+    fs::create_dir_all(parent)?;
+
+    let mut tmp = NamedTempFile::new_in(parent)?;
+    tmp.write_all(rendered.as_bytes())?;
+    tmp.as_file_mut().flush()?;
+    tmp.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o755))?;
+    tmp.persist(dest).map_err(|e| e.error)?;
+    Ok(())
+}
+
+/// Atomically hydrates a `SHARDC_EXEC_STUB_V1` stub at `stub_path` from a verified
+/// staged/CAS file at `staged_path` without mutating or unlinking `staged_path`,
+/// using `reflink_or_copy_to_dest_atomic(..., is_executable = true, Some(orig_mtime))`.
+/// Returns `Ok(false)` if `stub_path` was already hydrated concurrently.
+pub fn hydrate_exec_stub_from_file(
+    stub_path: &Path,
+    expected: &ExecStubMetadata,
+    staged_path: &Path,
+    verified_digest: &str,
+) -> anyhow::Result<bool> {
+    if verified_digest != expected.digest {
+        anyhow::bail!(
+            "staged BLAKE3 digest mismatch for {}: expected {}, got {}",
+            stub_path.display(),
+            expected.digest,
+            verified_digest
+        );
+    }
+    let staged_meta = fs::symlink_metadata(staged_path)?;
+    if !staged_meta.file_type().is_file() {
+        anyhow::bail!(
+            "staged hydration source is not a regular file: {}",
+            staged_path.display()
+        );
+    }
+    if staged_meta.len() != expected.size_bytes {
+        anyhow::bail!(
+            "hydrated byte length mismatch for {}: expected {}, got {}",
+            stub_path.display(),
+            expected.size_bytes,
+            staged_meta.len()
+        );
+    }
+
+    let Some(orig_mtime) = read_matching_stub_mtime(stub_path, &expected.digest)? else {
+        return Ok(false);
+    };
+    copy_staged_file_to_stub(staged_path, stub_path, true, orig_mtime)?;
+    Ok(true)
+}
+
 fn normalized_parent(path: &Path) -> &Path {
     path.parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -229,27 +465,43 @@ fn read_matching_stub_mtime(
             stub_path.display()
         );
     }
-    if stub_meta.len() != STUB_FILE_LEN as u64 {
+    let file_len = stub_meta.len();
+    if file_len == 0 || file_len > MAX_EXEC_STUB_BYTES as u64 {
         return Ok(None);
     }
 
     let file = fs::File::open(stub_path)?;
     let orig_mtime = file.metadata()?.modified()?;
-    let Some(buf) = read_bounded_stub_candidate(file)? else {
-        return Ok(None);
-    };
-    let Ok(on_disk) = decode_stub(&buf) else {
-        return Ok(None);
-    };
-    if on_disk.digest != expected_digest {
-        anyhow::bail!(
-            "on-disk stub digest mismatch at {}: expected {}, found {}",
-            stub_path.display(),
-            expected_digest,
-            on_disk.digest
-        );
+    let mut buf = Vec::with_capacity(MAX_EXEC_STUB_BYTES + 1);
+    file.take((MAX_EXEC_STUB_BYTES + 1) as u64)
+        .read_to_end(&mut buf)?;
+    if buf.len() == STUB_FILE_LEN {
+        if let Ok(on_disk) = decode_stub(&buf) {
+            if on_disk.digest != expected_digest {
+                anyhow::bail!(
+                    "on-disk stub digest mismatch at {}: expected {}, found {}",
+                    stub_path.display(),
+                    expected_digest,
+                    on_disk.digest
+                );
+            }
+            return Ok(Some(orig_mtime));
+        }
     }
-    Ok(Some(orig_mtime))
+    if buf.len() <= MAX_EXEC_STUB_BYTES {
+        if let Some(exec_meta) = parse_exec_stub_bytes(&buf) {
+            if exec_meta.digest != expected_digest {
+                anyhow::bail!(
+                    "on-disk exec stub digest mismatch at {}: expected {}, found {}",
+                    stub_path.display(),
+                    expected_digest,
+                    exec_meta.digest
+                );
+            }
+            return Ok(Some(orig_mtime));
+        }
+    }
+    Ok(None)
 }
 
 fn copy_staged_file_to_stub(
@@ -318,9 +570,13 @@ pub fn hydrate_stub_atomic(
     let mode = if expected.is_executable { 0o755 } else { 0o644 };
     tmp.as_file()
         .set_permissions(fs::Permissions::from_mode(mode))?;
-    tmp.as_file()
+    let tmp_path = tmp.into_temp_path();
+    crate::client::wrap_common::maybe_codesign_staged_macho(&tmp_path, expected.is_executable)?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&tmp_path)?
         .set_times(FileTimes::new().set_modified(orig_mtime))?;
-    tmp.persist(stub_path).map_err(|e| e.error)?;
+    tmp_path.persist(stub_path).map_err(|e| e.error)?;
 
     Ok(true)
 }
@@ -373,8 +629,15 @@ pub fn hydrate_stub_from_file(
     if consume_staged {
         let staged_file = fs::OpenOptions::new().write(true).open(staged_path)?;
         staged_file.set_permissions(fs::Permissions::from_mode(mode))?;
-        staged_file.set_times(FileTimes::new().set_modified(orig_mtime))?;
         drop(staged_file);
+        crate::client::wrap_common::maybe_codesign_staged_macho(
+            staged_path,
+            expected.is_executable,
+        )?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(staged_path)?
+            .set_times(FileTimes::new().set_modified(orig_mtime))?;
 
         match fs::rename(staged_path, stub_path) {
             Ok(()) => {}
@@ -778,5 +1041,164 @@ mod tests {
         );
         assert!(staged_short.exists());
         assert_eq!(fs::read(&stub_err).unwrap(), raw_stub_before);
+    }
+
+    #[test]
+    fn exec_stub_roundtrip_validation_and_rejection_of_tampered_checksum_extra_lines_or_bad_shebang() {
+        let dir = TempDir::new().unwrap();
+        let shebang = dir.path().join("shardc-exec-stub");
+        let real_bin = b"\x7fELFexecutable-payload-bytes";
+        let meta = ExecStubMetadata {
+            digest: sample_digest(real_bin),
+            size_bytes: real_bin.len() as u64,
+            coordinator_url: "https://coord.example.com:9876".to_string(),
+        };
+
+        let stub_path = dir.path().join("deps/my_test-abc123");
+        write_exec_stub_atomic(&stub_path, &shebang, &meta).unwrap();
+
+        let disk_meta = fs::symlink_metadata(&stub_path).unwrap();
+        assert_eq!(disk_meta.permissions().mode() & 0o777, 0o755);
+        assert!(disk_meta.len() as usize <= MAX_EXEC_STUB_BYTES);
+        assert_eq!(read_exec_stub_file(&stub_path).unwrap(), Some(meta.clone()));
+        assert_eq!(read_stub_file(&stub_path).unwrap(), None);
+
+        // Symlink to exec stub must not be treated as a stub by read_exec_stub_file.
+        let link_path = dir.path().join("alias_bin");
+        symlink(&stub_path, &link_path).unwrap();
+        assert_eq!(read_exec_stub_file(&link_path).unwrap(), None);
+
+        let raw = fs::read_to_string(&stub_path).unwrap();
+        assert!(raw.starts_with(&format!("#!{}\n{EXEC_STUB_HEADER}\n", shebang.display())));
+
+        // Tampered checksum rejected.
+        let bad_checksum = raw.replacen("# checksum=", "# checksum=0", 1);
+        assert_eq!(parse_exec_stub_bytes(bad_checksum.as_bytes()), None);
+
+        // Tampered digest rejected.
+        let alt_digest = sample_digest(b"different");
+        let bad_digest = raw.replace(&meta.digest, &alt_digest);
+        assert_eq!(parse_exec_stub_bytes(bad_digest.as_bytes()), None);
+
+        // Tampered size rejected.
+        let bad_size = raw.replace(
+            &format!("# size={}", meta.size_bytes),
+            &format!("# size={}", meta.size_bytes + 1),
+        );
+        assert_eq!(parse_exec_stub_bytes(bad_size.as_bytes()), None);
+
+        // Extra untrusted line (e.g. config=) rejected even with valid checksum of lines 2..5.
+        let extra_line = format!("{raw}# config=/tmp/evil.toml\n");
+        assert_eq!(parse_exec_stub_bytes(extra_line.as_bytes()), None);
+
+        // Bad shebang paths rejected by both validator and writer.
+        let rel_shebang = Path::new("relative/shardc-exec-stub");
+        assert!(!is_valid_exec_stub_shebang_path(rel_shebang));
+        assert!(write_exec_stub_atomic(&stub_path, rel_shebang, &meta).is_err());
+
+        let space_shebang = Path::new("/tmp/with space/shardc-exec-stub");
+        assert!(!is_valid_exec_stub_shebang_path(space_shebang));
+        assert!(write_exec_stub_atomic(&stub_path, space_shebang, &meta).is_err());
+
+        let long_shebang_str = format!("/{}/shardc-exec-stub", "a".repeat(110));
+        let long_shebang = Path::new(&long_shebang_str);
+        assert!(long_shebang_str.len() > MAX_EXEC_STUB_SHEBANG_PATH_BYTES);
+        assert!(!is_valid_exec_stub_shebang_path(long_shebang));
+        assert!(write_exec_stub_atomic(&stub_path, long_shebang, &meta).is_err());
+
+        // Eligibility classification checks.
+        assert!(is_exec_stub_eligible_output("deps/it_test-1234", true));
+        assert!(is_exec_stub_eligible_output("my_bin", true));
+        assert!(!is_exec_stub_eligible_output("my_bin", false));
+        assert!(!is_exec_stub_eligible_output("deps/libfoo.rlib", true));
+        assert!(!is_exec_stub_eligible_output("deps/libfoo.so", true));
+        assert!(!is_exec_stub_eligible_output("deps/libfoo.so.1", true));
+        assert!(!is_exec_stub_eligible_output("deps/libfoo.dylib", true));
+        assert!(!is_exec_stub_eligible_output("deps/foo.dll", true));
+        assert!(!is_exec_stub_eligible_output("deps/foo.d", true));
+        assert!(!is_exec_stub_eligible_output("deps/foo.rcgu.o", true));
+        assert!(!is_exec_stub_eligible_output("deps/foo.o", true));
+        assert!(!is_exec_stub_eligible_output("deps/foo.dwo", true));
+        assert!(!is_exec_stub_eligible_output("deps/foo.bc", true));
+        assert!(!is_exec_stub_eligible_output("foo.dSYM/Contents/Info.plist", true));
+    }
+
+    #[test]
+    fn hydrate_exec_stub_from_file_preserves_mtime_sets_0755_and_is_idempotent() {
+        let dir = TempDir::new().unwrap();
+        let shebang = dir.path().join("shardc-exec-stub");
+        let real_bytes = b"\x7fELF-real-linked-test-binary-payload-bytes".to_vec();
+        let digest = sample_digest(&real_bytes);
+        let meta = ExecStubMetadata {
+            digest: digest.clone(),
+            size_bytes: real_bytes.len() as u64,
+            coordinator_url: "http://127.0.0.1:9876".to_string(),
+        };
+
+        let staged_cas = dir.path().join("cas-blob");
+        fs::write(&staged_cas, &real_bytes).unwrap();
+        fs::set_permissions(&staged_cas, fs::Permissions::from_mode(0o444)).unwrap();
+
+        // 1. Direct hydrate_exec_stub_from_file preserves mtime, sets 0o755, leaves CAS intact, and is idempotent.
+        let stub1 = dir.path().join("deps/it_one");
+        write_exec_stub_atomic(&stub1, &shebang, &meta).unwrap();
+        let backdated = SystemTime::now() - Duration::from_secs(180);
+        {
+            let f = fs::OpenOptions::new().write(true).open(&stub1).unwrap();
+            f.set_times(FileTimes::new().set_modified(backdated)).unwrap();
+        }
+        let exact_mtime1 = fs::metadata(&stub1).unwrap().modified().unwrap();
+
+        assert!(hydrate_exec_stub_from_file(&stub1, &meta, &staged_cas, &digest).unwrap());
+        assert!(staged_cas.exists());
+        assert_eq!(fs::read(&stub1).unwrap(), real_bytes);
+        assert_eq!(fs::metadata(&stub1).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(fs::metadata(&stub1).unwrap().modified().unwrap(), exact_mtime1);
+        assert_eq!(read_exec_stub_file(&stub1).unwrap(), None);
+
+        // Second call returns Ok(false) without mutating stub1 or staged_cas.
+        assert!(!hydrate_exec_stub_from_file(&stub1, &meta, &staged_cas, &digest).unwrap());
+        assert!(staged_cas.exists());
+        assert_eq!(fs::metadata(&stub1).unwrap().modified().unwrap(), exact_mtime1);
+
+        // 2. Generic hydrate_stub_from_file also recognizes SHARDC_EXEC_STUB_V1 (shared & consumed paths).
+        let stub2 = dir.path().join("deps/it_two");
+        write_exec_stub_atomic(&stub2, &shebang, &meta).unwrap();
+        {
+            let f = fs::OpenOptions::new().write(true).open(&stub2).unwrap();
+            f.set_times(FileTimes::new().set_modified(backdated)).unwrap();
+        }
+        let exact_mtime2 = fs::metadata(&stub2).unwrap().modified().unwrap();
+        let generic_meta = StubMetadata {
+            digest: digest.clone(),
+            size_bytes: real_bytes.len() as u64,
+            is_executable: true,
+            artifact_kind: StubArtifactKind::Other,
+            linked_glibc: None,
+        };
+        assert!(hydrate_stub_from_file(&stub2, &generic_meta, &staged_cas, &digest, false).unwrap());
+        assert!(staged_cas.exists());
+        assert_eq!(fs::read(&stub2).unwrap(), real_bytes);
+        assert_eq!(fs::metadata(&stub2).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(fs::metadata(&stub2).unwrap().modified().unwrap(), exact_mtime2);
+        assert!(!hydrate_stub_from_file(&stub2, &generic_meta, &staged_cas, &digest, false).unwrap());
+
+        // 3. Generic hydrate_stub_from_file with consume_staged = true also works on SHARDC_EXEC_STUB_V1.
+        let stub3 = dir.path().join("deps/it_three");
+        write_exec_stub_atomic(&stub3, &shebang, &meta).unwrap();
+        {
+            let f = fs::OpenOptions::new().write(true).open(&stub3).unwrap();
+            f.set_times(FileTimes::new().set_modified(backdated)).unwrap();
+        }
+        let exact_mtime3 = fs::metadata(&stub3).unwrap().modified().unwrap();
+        let staged_consume = dir.path().join("staged-consume");
+        fs::write(&staged_consume, &real_bytes).unwrap();
+        assert!(
+            hydrate_stub_from_file(&stub3, &generic_meta, &staged_consume, &digest, true).unwrap()
+        );
+        assert!(!staged_consume.exists());
+        assert_eq!(fs::read(&stub3).unwrap(), real_bytes);
+        assert_eq!(fs::metadata(&stub3).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(fs::metadata(&stub3).unwrap().modified().unwrap(), exact_mtime3);
     }
 }

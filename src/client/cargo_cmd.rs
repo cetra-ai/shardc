@@ -1022,6 +1022,20 @@ pub fn ensure_rustdoc_wrapper_symlink(bin_dir: &Path, self_exe: &Path) -> anyhow
     install_wrapper_symlink(bin_dir, self_exe, "shardc-rustdoc")
 }
 
+pub const EXEC_STUB_BIN_NAME: &str = "shardc-exec-stub";
+
+/// Atomically creates or updates `<bin_dir>/shardc-exec-stub` pointing to `self_exe`
+/// (calling `std::fs::create_dir_all(bin_dir)` first, mirroring `ensure_rustdoc_wrapper_symlink`).
+pub fn ensure_exec_stub_symlink(bin_dir: &Path, self_exe: &Path) -> anyhow::Result<PathBuf> {
+    std::fs::create_dir_all(bin_dir).with_context(|| {
+        format!(
+            "failed to create client bin directory {}",
+            bin_dir.display()
+        )
+    })?;
+    install_wrapper_symlink(bin_dir, self_exe, EXEC_STUB_BIN_NAME)
+}
+
 pub(crate) const CC_WRAP_SUBDIR: &str = "cc-wrap";
 
 /// Atomically creates or updates `<bin_dir>/cc-wrap/cc` and `<bin_dir>/cc-wrap/c++`

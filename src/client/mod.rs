@@ -8,6 +8,7 @@ pub mod daemon;
 pub mod daemon_cli;
 pub mod doctor;
 pub mod env;
+pub mod exec_stub;
 pub mod hydrate;
 pub mod linker_script;
 pub mod local_ac;

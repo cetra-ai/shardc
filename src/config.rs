@@ -88,6 +88,15 @@ pub const DEFAULT_VM_FREE_RAM_WATERMARK_FRACTION: f64 = 0.20;
 pub const DEFAULT_VM_MAX_LIFETIME_SECS: u64 = 86_400;
 pub const DEFAULT_VM_MAX_JOBS: u64 = 5_000;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThinBinariesMode {
+    Off,
+    #[default]
+    Tests,
+    All,
+}
+
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct ClientConfig {
@@ -139,6 +148,7 @@ pub struct ClientConfig {
     pub local_ac_max_bytes: u64,
     pub local_cas_max_bytes: u64,
     pub local_overlay_hydration: bool,
+    pub thin_binaries: ThinBinariesMode,
 }
 
 impl Default for ClientConfig {
@@ -192,6 +202,7 @@ impl Default for ClientConfig {
             local_ac_max_bytes: 256 * 1024 * 1024,
             local_cas_max_bytes: DEFAULT_CLIENT_LOCAL_CAS_MAX_BYTES,
             local_overlay_hydration: true,
+            thin_binaries: ThinBinariesMode::Tests,
         }
     }
 }
@@ -854,6 +865,19 @@ impl Config {
         if let Some(val) = env("SHARDC_LOCAL_OVERLAY_HYDRATION") {
             config.client.local_overlay_hydration =
                 parse_env_bool("SHARDC_LOCAL_OVERLAY_HYDRATION", &val)?;
+        }
+        if let Some(val) = env("SHARDC_THIN_BINARIES") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                config.client.thin_binaries = match trimmed.to_ascii_lowercase().as_str() {
+                    "off" => ThinBinariesMode::Off,
+                    "tests" => ThinBinariesMode::Tests,
+                    "all" => ThinBinariesMode::All,
+                    _ => anyhow::bail!(
+                        "invalid value for SHARDC_THIN_BINARIES ({val:?}): expected \"off\", \"tests\", or \"all\""
+                    ),
+                };
+            }
         }
         if let Some(val) = env("SHARDC_WORKER_CAS_LISTEN") {
             config.worker.cas_listen = Some(val);
@@ -5960,6 +5984,50 @@ async_c_cache_puts = false
         assert!(
             err.to_string().contains("SHARDC_LOCAL_OVERLAY_HYDRATION"),
             "expected error to mention SHARDC_LOCAL_OVERLAY_HYDRATION, got: {err}"
+        );
+    }
+
+    #[test]
+    fn client_thin_binaries_mode_defaults_toml_and_env_overrides() {
+        let default_cfg = Config::default();
+        assert_eq!(default_cfg.client.thin_binaries, ThinBinariesMode::Tests);
+
+        let dir = tempfile::tempdir().unwrap();
+        for (raw, expected) in [
+            ("off", ThinBinariesMode::Off),
+            ("tests", ThinBinariesMode::Tests),
+            ("all", ThinBinariesMode::All),
+        ] {
+            let cfg_path = dir.path().join(format!("thin_bin_{raw}.toml"));
+            std::fs::write(&cfg_path, format!("[client]\nthin_binaries = \"{raw}\"\n")).unwrap();
+            let parsed = Config::load_with_env(Some(&cfg_path), &|_| None).unwrap();
+            assert_eq!(parsed.client.thin_binaries, expected);
+        }
+
+        let bad_toml_path = dir.path().join("thin_bin_bad.toml");
+        std::fs::write(&bad_toml_path, "[client]\nthin_binaries = \"bogus\"\n").unwrap();
+        assert!(Config::load_with_env(Some(&bad_toml_path), &|_| None).is_err());
+
+        let toml_off_path = dir.path().join("thin_bin_off.toml");
+        for (env_val, expected) in [
+            ("OFF", ThinBinariesMode::Off),
+            ("Tests", ThinBinariesMode::Tests),
+            (" aLl ", ThinBinariesMode::All),
+        ] {
+            let overridden = Config::load_with_env(Some(&toml_off_path), &|k| {
+                (k == "SHARDC_THIN_BINARIES").then(|| env_val.to_string())
+            })
+            .unwrap();
+            assert_eq!(overridden.client.thin_binaries, expected);
+        }
+
+        let err = Config::load_with_env(None, &|k| {
+            (k == "SHARDC_THIN_BINARIES").then(|| "invalid_mode".to_string())
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("SHARDC_THIN_BINARIES"),
+            "expected error to mention SHARDC_THIN_BINARIES, got: {err}"
         );
     }
 }

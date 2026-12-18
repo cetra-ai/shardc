@@ -29,6 +29,15 @@ fn init_tracing(default_level: &str) {
 }
 
 fn run() -> anyhow::Result<i32> {
+    let raw_os_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let invoked_exec_stub = raw_os_args
+        .first()
+        .and_then(|a| Path::new(a).file_name())
+        .is_some_and(|name| name == shardc::client::cargo_cmd::EXEC_STUB_BIN_NAME);
+    if invoked_exec_stub {
+        return shardc::client::exec_stub::run_exec_stub_cli(&raw_os_args);
+    }
+
     let raw_args: Vec<String> = std::env::args().collect();
     let wrapper_mode_env = std::env::var("SHARDC_WRAPPER_MODE").ok().as_deref() == Some("1");
 
