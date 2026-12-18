@@ -1911,7 +1911,10 @@ async fn m8b_e2e_client_virtual_sysroot_bin_and_test_warm_ac_hit_with_zero_worke
     let cfg_path = ws.path().join("shardc.toml");
     write_file(
         &cfg_path,
-        &format!("[client]\ncoordinator_url = \"{}\"\n", client_proxy.proxy_url),
+        &format!(
+            "[client]\ncoordinator_url = \"{}\"\nthin_binaries = \"off\"\n",
+            client_proxy.proxy_url
+        ),
     );
     let cfg_arg = cfg_path.to_str().unwrap();
 

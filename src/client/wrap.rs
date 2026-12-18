@@ -497,6 +497,19 @@ fn should_allow_speculative_hedge(
         && !any_direct_extern_stub
 }
 
+fn crate_matches_hydrate_list(
+    crate_name: Option<&str>,
+    thin_target_hydrate_crates: &[String],
+) -> bool {
+    let Some(name) = crate_name else {
+        return false;
+    };
+    let norm = name.trim().replace('-', "_");
+    thin_target_hydrate_crates
+        .iter()
+        .any(|entry| entry.trim().replace('-', "_") == norm)
+}
+
 /// Returns whether remote execution should omit stub-eligible output blobs (`.rlib`/`.rmeta`),
 /// returning `false` when thin `./target` is disabled, for non-proc-macro remote links, or when
 /// `crate_name` matches an entry in `thin_target_hydrate_crates`.
@@ -510,16 +523,87 @@ fn should_omit_output_blobs(
     if !thin_target_enabled || (is_remote_link && !is_proc_macro_crate) {
         return false;
     }
-    if let Some(name) = crate_name {
-        let norm = name.trim().replace('-', "_");
-        if thin_target_hydrate_crates
-            .iter()
-            .any(|entry| entry.trim().replace('-', "_") == norm)
-        {
-            return false;
-        }
+    !crate_matches_hydrate_list(crate_name, thin_target_hydrate_crates)
+}
+
+/// Returns whether a daemon-executed remote-linked binary should emit a lazy
+/// `SHARDC_EXEC_STUB_V1` executable stub instead of downloading the linked binary eagerly.
+fn should_stub_linked_binary(
+    thin_target_enabled: bool,
+    mode: crate::config::ThinBinariesMode,
+    link_kind: RemoteLinkKind,
+    no_cache: bool,
+    crate_name: Option<&str>,
+    thin_target_hydrate_crates: &[String],
+) -> bool {
+    use crate::config::ThinBinariesMode;
+    if !thin_target_enabled || no_cache || mode == ThinBinariesMode::Off {
+        return false;
     }
-    true
+    if crate_name.is_some_and(|n| n.starts_with("build_script_")) {
+        return false;
+    }
+    let kind_eligible = match mode {
+        ThinBinariesMode::Tests => matches!(link_kind, RemoteLinkKind::Test),
+        ThinBinariesMode::All => matches!(link_kind, RemoteLinkKind::Test | RemoteLinkKind::Bin),
+        ThinBinariesMode::Off => false,
+    };
+    if !kind_eligible {
+        return false;
+    }
+    !crate_matches_hydrate_list(crate_name, thin_target_hydrate_crates)
+}
+
+fn resolve_exec_stub_shebang_path(config: &Config) -> Option<PathBuf> {
+    let bin_dir = config.client_bin_dir();
+    if let Err(err) = fs::create_dir_all(&bin_dir) {
+        tracing::debug!(
+            error = %err,
+            bin_dir = %bin_dir.display(),
+            "failed to create client bin dir for shardc-exec-stub; falling back to eager binary"
+        );
+        return None;
+    }
+    let abs_bin_dir = match fs::canonicalize(&bin_dir) {
+        Ok(p) => p,
+        Err(_) if bin_dir.is_absolute() => bin_dir,
+        Err(_) => match std::env::current_dir() {
+            Ok(cwd) => cwd.join(&bin_dir),
+            Err(err) => {
+                tracing::debug!(error = %err, "failed to absolutize client bin dir for shardc-exec-stub");
+                return None;
+            }
+        },
+    };
+    let exe = match std::env::current_exe().and_then(fs::canonicalize) {
+        Ok(p) => p,
+        Err(err) => {
+            tracing::debug!(
+                error = %err,
+                "failed to resolve canonical current_exe for shardc-exec-stub; falling back to eager binary"
+            );
+            return None;
+        }
+    };
+    let link_path = match crate::client::cargo_cmd::ensure_exec_stub_symlink(&abs_bin_dir, &exe) {
+        Ok(p) => p,
+        Err(err) => {
+            tracing::debug!(
+                error = %err,
+                "failed to install shardc-exec-stub symlink; falling back to eager binary"
+            );
+            return None;
+        }
+    };
+    if !crate::stub::is_valid_exec_stub_shebang_path(&link_path) {
+        tracing::debug!(
+            shebang = %link_path.display(),
+            "shardc-exec-stub shebang path is invalid or exceeds {} bytes; falling back to eager binary",
+            crate::stub::MAX_EXEC_STUB_SHEBANG_PATH_BYTES
+        );
+        return None;
+    }
+    Some(link_path)
 }
 
 pub async fn run_wrap_with_env(
@@ -2398,13 +2482,6 @@ async fn run_wrap_traced(
         .collect();
 
     let is_proc_macro_crate = classified.is_proc_macro_crate;
-    let omit_output_blobs = should_omit_output_blobs(
-        thin_target_enabled,
-        is_remote_link,
-        is_proc_macro_crate,
-        classified.crate_name.as_deref(),
-        &config.client.thin_target_hydrate_crates,
-    );
     let no_cache = should_set_no_cache_for_remote_link(
         is_remote_link,
         is_proc_macro_crate,
@@ -2412,6 +2489,30 @@ async fn run_wrap_traced(
         config.client.no_cache,
         config.client.cache_linked_binaries,
     );
+    let emit_stubs = should_omit_output_blobs(
+        thin_target_enabled,
+        is_remote_link,
+        is_proc_macro_crate,
+        classified.crate_name.as_deref(),
+        &config.client.thin_target_hydrate_crates,
+    );
+    let exec_stub_shebang = if daemon.is_some()
+        && should_stub_linked_binary(
+            thin_target_enabled,
+            config.client.thin_binaries,
+            classified.remote_link_kind,
+            no_cache,
+            classified.crate_name.as_deref(),
+            &config.client.thin_target_hydrate_crates,
+        ) {
+        resolve_exec_stub_shebang_path(config)
+    } else {
+        None
+    };
+    let exec_stub_target = exec_stub_shebang
+        .as_deref()
+        .map(|p| (p, config.client.coordinator_url.as_str()));
+    let omit_output_blobs = emit_stubs || exec_stub_shebang.is_some();
     let link_mode = match selected_link_mode {
         Some(mode) => mode as i32,
         None if is_remote_link => LinkMode::WorkerNativeLibc as i32,
@@ -2863,7 +2964,8 @@ async fn run_wrap_traced(
                                     &dag_native_libs,
                                     pipelined_emitted.as_ref(),
                                     stream_stdio,
-                                    req.omit_output_blobs,
+                                    emit_stubs,
+                                    exec_stub_target,
                                     is_proc_macro_crate,
                                     is_test_crate,
                                     reject_manifest_path_env_dep,
@@ -3232,7 +3334,8 @@ async fn run_wrap_traced(
                                     &dag_native_libs,
                                     pipelined_emitted.as_ref(),
                                     stream_stdio,
-                                    req.omit_output_blobs,
+                                    emit_stubs,
+                                    exec_stub_target,
                                     is_proc_macro_crate,
                                     is_test_crate,
                                     reject_manifest_path_env_dep,
@@ -4017,7 +4120,7 @@ async fn run_wrap_traced(
         req,
         &mut collected.blob_bytes,
         &collected.stub_input_paths,
-        omit_output_blobs,
+        emit_stubs,
         is_remote_link,
         is_proc_macro_crate,
         is_test_crate,
@@ -12488,6 +12591,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             false,
             false,
             false,
@@ -12700,6 +12804,7 @@ mod tests {
                 uds_claim_guard: None,
                 from_action_cache: false,
                 was_sharded: false,
+                cas_retained: false,
                 stats: Default::default(),
             }),
             &mapping,
@@ -12712,6 +12817,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             false,
             false,
             false,
@@ -12765,6 +12871,7 @@ mod tests {
                 uds_claim_guard: None,
                 from_action_cache: false,
                 was_sharded: false,
+                cas_retained: false,
                 stats: Default::default(),
             }),
             &mapping,
@@ -12777,6 +12884,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             false,
             false,
             false,
@@ -12887,6 +12995,7 @@ mod tests {
                 uds_claim_guard: None,
                 from_action_cache: false,
                 was_sharded: false,
+                cas_retained: false,
                 stats: Default::default(),
             }),
             &mapping,
@@ -12899,6 +13008,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             false,
             true,
             true,
@@ -12944,6 +13054,7 @@ mod tests {
                 uds_claim_guard: None,
                 from_action_cache: false,
                 was_sharded: false,
+                cas_retained: false,
                 stats: Default::default(),
             }),
             &mapping,
@@ -12956,6 +13067,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             false,
             false,
             true,
@@ -13296,6 +13408,7 @@ mod tests {
                 uds_claim_guard: None,
                 from_action_cache: false,
                 was_sharded: false,
+                cas_retained: false,
                 stats: Default::default(),
             }),
             &mapping,
@@ -13308,6 +13421,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             false,
             false,
             false,
@@ -13347,6 +13461,7 @@ mod tests {
                 uds_claim_guard: None,
                 from_action_cache: false,
                 was_sharded: false,
+                cas_retained: false,
                 stats: Default::default(),
             }),
             &mapping,
@@ -13359,6 +13474,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             false,
             false,
             false,
@@ -14174,6 +14290,149 @@ mod tests {
     }
 
     #[test]
+    fn should_stub_linked_binary_matrix_excludes_cdylib_proc_macro_and_no_cache() {
+        use crate::config::ThinBinariesMode;
+
+        let hydrate = vec!["pinned_bin".to_string(), "my-test".to_string()];
+        let all_kinds = [
+            RemoteLinkKind::None,
+            RemoteLinkKind::Bin,
+            RemoteLinkKind::Test,
+            RemoteLinkKind::ProcMacro,
+            RemoteLinkKind::Cdylib,
+        ];
+
+        for mode in [
+            ThinBinariesMode::Off,
+            ThinBinariesMode::Tests,
+            ThinBinariesMode::All,
+        ] {
+            for kind in all_kinds {
+                assert!(
+                    !should_stub_linked_binary(false, mode, kind, false, Some("app"), &[]),
+                    "thin_target_enabled=false must always be false ({mode:?}, {kind:?})"
+                );
+                assert!(
+                    !should_stub_linked_binary(true, mode, kind, true, Some("app"), &[]),
+                    "no_cache=true must always be false ({mode:?}, {kind:?})"
+                );
+                assert!(
+                    !should_stub_linked_binary(
+                        true,
+                        mode,
+                        kind,
+                        false,
+                        Some("build_script_build"),
+                        &[],
+                    ),
+                    "build_script_* must always be false ({mode:?}, {kind:?})"
+                );
+            }
+        }
+
+        // Off mode disables all binary stubbing.
+        for kind in all_kinds {
+            assert!(!should_stub_linked_binary(
+                true,
+                ThinBinariesMode::Off,
+                kind,
+                false,
+                Some("app"),
+                &[],
+            ));
+        }
+
+        // Tests mode stubs ONLY RemoteLinkKind::Test.
+        assert!(should_stub_linked_binary(
+            true,
+            ThinBinariesMode::Tests,
+            RemoteLinkKind::Test,
+            false,
+            Some("it_test"),
+            &hydrate,
+        ));
+        for kind in [
+            RemoteLinkKind::None,
+            RemoteLinkKind::Bin,
+            RemoteLinkKind::ProcMacro,
+            RemoteLinkKind::Cdylib,
+        ] {
+            assert!(
+                !should_stub_linked_binary(
+                    true,
+                    ThinBinariesMode::Tests,
+                    kind,
+                    false,
+                    Some("app"),
+                    &[],
+                ),
+                "Tests mode must exclude {kind:?}"
+            );
+        }
+
+        // All mode stubs Test + Bin, strictly excluding Cdylib, ProcMacro, and None.
+        assert!(should_stub_linked_binary(
+            true,
+            ThinBinariesMode::All,
+            RemoteLinkKind::Test,
+            false,
+            Some("it_test"),
+            &hydrate,
+        ));
+        assert!(should_stub_linked_binary(
+            true,
+            ThinBinariesMode::All,
+            RemoteLinkKind::Bin,
+            false,
+            Some("app_bin"),
+            &hydrate,
+        ));
+        for kind in [
+            RemoteLinkKind::None,
+            RemoteLinkKind::ProcMacro,
+            RemoteLinkKind::Cdylib,
+        ] {
+            assert!(
+                !should_stub_linked_binary(
+                    true,
+                    ThinBinariesMode::All,
+                    kind,
+                    false,
+                    Some("app"),
+                    &[],
+                ),
+                "All mode must exclude {kind:?}"
+            );
+        }
+
+        // thin_target_hydrate_crates normalization (`-` <-> `_`) opts crates out of stubbing.
+        assert!(!should_stub_linked_binary(
+            true,
+            ThinBinariesMode::All,
+            RemoteLinkKind::Bin,
+            false,
+            Some("pinned_bin"),
+            &hydrate,
+        ));
+        assert!(!should_stub_linked_binary(
+            true,
+            ThinBinariesMode::Tests,
+            RemoteLinkKind::Test,
+            false,
+            Some("my_test"),
+            &hydrate,
+        ));
+        assert!(!should_stub_linked_binary(
+            true,
+            ThinBinariesMode::Tests,
+            RemoteLinkKind::Test,
+            false,
+            Some("my-test"),
+            &hydrate,
+        ));
+    }
+
+    #[test]
     fn try_finalize_remote_missing_shadow_stub_evicts_mapping_and_falls_back() {
         use crate::client::dag::{SHADOW_MAPPING_VERSION, ShadowArtifactEntry, ShadowMapping};
 
@@ -14251,6 +14510,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             false,
             false,
             false,
@@ -15431,6 +15691,7 @@ mod tests {
                     uds_claim_guard: None,
                     from_action_cache: false,
                     was_sharded: false,
+                    cas_retained: false,
                     stats: Default::default(),
                 })
             };
@@ -15447,6 +15708,7 @@ mod tests {
                 None,
                 false,
                 false,
+                None,
                 false,
                 false,
                 false,
@@ -15495,6 +15757,7 @@ mod tests {
                 None,
                 false,
                 false,
+                None,
                 false,
                 false,
                 false,
@@ -15540,6 +15803,7 @@ mod tests {
                 None,
                 false,
                 false,
+                None,
                 false,
                 false,
                 false,
@@ -15657,6 +15921,7 @@ mod tests {
                 uds_claim_guard: None,
                 from_action_cache: false,
                 was_sharded: false,
+                cas_retained: false,
                 stats: Default::default(),
             })
         };
@@ -15674,6 +15939,7 @@ mod tests {
             Some(&pipelined_emitted),
             false,
             false,
+            None,
             false,
             false,
             true,
@@ -15749,6 +16015,7 @@ mod tests {
                 uds_claim_guard: None,
                 from_action_cache: false,
                 was_sharded: false,
+                cas_retained: false,
                 stats: Default::default(),
             }),
             &mapping,
@@ -15761,6 +16028,7 @@ mod tests {
             Some(&pipelined_emitted),
             false,
             false,
+            None,
             false,
             false,
             true,
@@ -15837,6 +16105,7 @@ mod tests {
                 uds_claim_guard: None,
                 from_action_cache: false,
                 was_sharded: false,
+                cas_retained: false,
                 stats: Default::default(),
             }),
             &mapping,
@@ -15849,6 +16118,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             false,
             false,
             false,

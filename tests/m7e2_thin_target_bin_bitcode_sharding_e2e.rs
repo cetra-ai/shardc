@@ -1799,7 +1799,7 @@ async fn m7e2_e2e_thin_target_cargo_release_bin_and_test_cross_arch_bitcode_shar
     write_file(
         &cfg_path,
         &format!(
-            "[client]\ncoordinator_url = \"{}\"\ncgu_sharding = true\nthin_target = true\n",
+            "[client]\ncoordinator_url = \"{}\"\ncgu_sharding = true\nthin_target = true\nthin_binaries = \"off\"\n",
             client_proxy.proxy_url
         ),
     );

@@ -760,6 +760,8 @@ pub enum RemoteDaemonOutcomeWire {
         #[serde(default)]
         was_sharded: bool,
         #[serde(default)]
+        cas_retained: bool,
+        #[serde(default)]
         stats: RemoteTraceStats,
     },
     Fallback {
@@ -1129,6 +1131,7 @@ pub enum RemoteDaemonOutcome {
         uds_claim_guard: Option<UdsClaimGuard>,
         from_action_cache: bool,
         was_sharded: bool,
+        cas_retained: bool,
         stats: RemoteTraceStats,
     },
     Fallback {
@@ -5932,6 +5935,7 @@ async fn handle_connection_with_guard(
                     from_action_cache,
                     remote_duration_ms,
                     was_sharded,
+                    cas_retained,
                     executed_speed_score,
                     stats,
                 } => {
@@ -5961,6 +5965,7 @@ async fn handle_connection_with_guard(
                             cas_pinned_digests,
                             from_action_cache,
                             was_sharded,
+                            cas_retained,
                             stats,
                         },
                     };
@@ -8134,6 +8139,7 @@ enum RemotePipelineOutcome {
         from_action_cache: bool,
         remote_duration_ms: u64,
         was_sharded: bool,
+        cas_retained: bool,
         executed_speed_score: f64,
         stats: RemoteTraceStats,
     },
@@ -8454,7 +8460,8 @@ async fn download_outputs_with_transport_retry(
     cas_pool: &mut Arc<CasChannelPool>,
     result: &ActionResult,
     preloaded: &HashMap<String, Vec<u8>>,
-    omit_output_blobs: bool,
+    omit_stub_eligible: bool,
+    omit_exec_stubs: bool,
     staging_target: Option<(&Path, &SharedStagedTracker)>,
     direct_fetch: Option<(&DirectCasPool, &DirectBlobHintMap)>,
     max_attempts: usize,
@@ -8465,7 +8472,8 @@ async fn download_outputs_with_transport_retry(
             cas_pool,
             result,
             preloaded.clone(),
-            omit_output_blobs,
+            omit_stub_eligible,
+            omit_exec_stubs,
             staging_target,
             direct_fetch.map(|(p, h)| (p, h.clone())),
             state.preferred_download_zstd_level(coordinator_url),
@@ -8639,6 +8647,10 @@ async fn try_complete_from_ac_hit(
             });
         }
     };
+    let cas_retained = matched_action_key.as_deref().is_some_and(|k| !k.is_empty());
+    let is_linked_binary = crate::action_key::request_is_linked_binary(req);
+    let omit_stub_eligible = req.omit_output_blobs && !is_linked_binary;
+    let omit_exec_stubs = req.omit_output_blobs && cas_retained && is_linked_binary;
     let dl_started = Instant::now();
     let dl_res = download_outputs_with_transport_retry(
         state,
@@ -8646,7 +8658,8 @@ async fn try_complete_from_ac_hit(
         cas_pool,
         &result,
         &preloaded,
-        req.omit_output_blobs,
+        omit_stub_eligible,
+        omit_exec_stubs,
         staging_target,
         None,
         CAS_TRANSPORT_RETRY_ATTEMPTS,
@@ -8689,6 +8702,7 @@ async fn try_complete_from_ac_hit(
                 from_action_cache: true,
                 remote_duration_ms: 0,
                 was_sharded: false,
+                cas_retained,
                 executed_speed_score: 0.0,
                 stats: stats.clone(),
             })
@@ -8936,8 +8950,11 @@ async fn execute_remote_pipeline_with_options(
             };
 
             if gates_3_and_6_pass {
+                let cas_retained = !entry.matched_action_key.is_empty();
+                let omit_stub_eligible = req.omit_output_blobs && !is_linked_binary;
+                let omit_exec_stubs = req.omit_output_blobs && cas_retained && is_linked_binary;
                 let needs_cas_download = entry.result.outputs.iter().any(|o| {
-                    !(req.omit_output_blobs && is_stub_eligible_output(&o.rel_path))
+                    !should_omit_action_output(o, omit_stub_eligible, omit_exec_stubs)
                         && !entry.cached_blobs.contains_key(&o.digest)
                 });
 
@@ -8947,7 +8964,7 @@ async fn execute_remote_pipeline_with_options(
                     let mut thin_target_bytes_avoided: u64 = 0;
                     let mut mismatch_digest: Option<String> = None;
                     for out in &entry.result.outputs {
-                        if req.omit_output_blobs && is_stub_eligible_output(&out.rel_path) {
+                        if should_omit_action_output(out, omit_stub_eligible, omit_exec_stubs) {
                             if skipped_digests.insert(out.digest.as_str()) {
                                 thin_target_bytes_avoided =
                                     thin_target_bytes_avoided.saturating_add(out.size_bytes);
@@ -9001,7 +9018,8 @@ async fn execute_remote_pipeline_with_options(
                         &mut cas_pool,
                         &entry.result,
                         &entry.cached_blobs,
-                        req.omit_output_blobs,
+                        omit_stub_eligible,
+                        omit_exec_stubs,
                         staging_target,
                         None,
                         DOWNLOAD_TRANSPORT_RETRY_ATTEMPTS,
@@ -9084,6 +9102,7 @@ async fn execute_remote_pipeline_with_options(
                         from_action_cache: true,
                         remote_duration_ms: 0,
                         was_sharded: false,
+                        cas_retained,
                         executed_speed_score: 0.0,
                         stats,
                     };
@@ -10011,6 +10030,13 @@ async fn execute_remote_pipeline_with_options(
                                 .ac_lookup_ms
                                 .saturating_add(exec_submit_started.elapsed().as_millis() as u64);
                         }
+                        let cas_retained = ev
+                            .matched_action_key
+                            .as_deref()
+                            .is_some_and(|k| !k.is_empty());
+                        let omit_stub_eligible = req.omit_output_blobs && !is_linked_binary;
+                        let omit_exec_stubs =
+                            req.omit_output_blobs && cas_retained && is_linked_binary;
                         let dl_started = Instant::now();
                         let dl_res = download_outputs_with_transport_retry(
                             state,
@@ -10018,7 +10044,8 @@ async fn execute_remote_pipeline_with_options(
                             &mut cas_pool,
                             &result,
                             &preloaded,
-                            req.omit_output_blobs,
+                            omit_stub_eligible,
+                            omit_exec_stubs,
                             staging_target,
                             direct_fetch.as_ref().map(|(p, h)| (*p, h)),
                             DOWNLOAD_TRANSPORT_RETRY_ATTEMPTS,
@@ -10067,6 +10094,7 @@ async fn execute_remote_pipeline_with_options(
                                     from_action_cache: is_ac_hit,
                                     remote_duration_ms: ev.remote_duration_ms,
                                     was_sharded: ev.was_sharded,
+                                    cas_retained,
                                     executed_speed_score: ev.executed_speed_score,
                                     stats,
                                 };
@@ -10133,6 +10161,7 @@ async fn execute_remote_pipeline_with_options(
                             from_action_cache: false,
                             remote_duration_ms: ev.remote_duration_ms,
                             was_sharded: ev.was_sharded,
+                            cas_retained: false,
                             executed_speed_score: ev.executed_speed_score,
                             stats,
                         };
@@ -10608,6 +10637,7 @@ async fn run_execute_shards_uds(
                             embeds_canonical_out_path: false,
                         },
                         preloaded,
+                        false,
                         false,
                         None,
                         state.preferred_download_zstd_level(coordinator_url),
@@ -11365,11 +11395,22 @@ where
     coord_fn().await
 }
 
+fn should_omit_action_output(
+    output: &OutputFile,
+    omit_stub_eligible: bool,
+    omit_exec_stubs: bool,
+) -> bool {
+    (omit_stub_eligible && is_stub_eligible_output(&output.rel_path))
+        || (omit_exec_stubs
+            && crate::stub::is_exec_stub_eligible_output(&output.rel_path, output.is_executable))
+}
+
 async fn download_action_outputs(
     cas_pool: &CasChannelPool,
     result: &ActionResult,
     mut preloaded: HashMap<String, Vec<u8>>,
     omit_stub_eligible: bool,
+    omit_exec_stubs: bool,
     direct_fetch: Option<(&DirectCasPool, DirectBlobHintMap)>,
     preferred_zstd_level: u32,
 ) -> Result<(HashMap<String, Vec<u8>>, u64), OutputDownloadError> {
@@ -11378,7 +11419,7 @@ async fn download_action_outputs(
     let mut skipped_digests: HashSet<&str> = HashSet::new();
     let mut thin_target_bytes_avoided: u64 = 0;
     for output in &result.outputs {
-        if omit_stub_eligible && is_stub_eligible_output(&output.rel_path) {
+        if should_omit_action_output(output, omit_stub_eligible, omit_exec_stubs) {
             if skipped_digests.insert(output.digest.as_str()) {
                 thin_target_bytes_avoided =
                     thin_target_bytes_avoided.saturating_add(output.size_bytes);
@@ -12693,6 +12734,7 @@ async fn download_outputs_for_pipeline(
     result: &ActionResult,
     preloaded: HashMap<String, Vec<u8>>,
     omit_stub_eligible: bool,
+    omit_exec_stubs: bool,
     staging_target: Option<(&Path, &SharedStagedTracker)>,
     direct_fetch: Option<(&DirectCasPool, DirectBlobHintMap)>,
     preferred_zstd_level: u32,
@@ -12704,6 +12746,7 @@ async fn download_outputs_for_pipeline(
             result,
             preloaded,
             omit_stub_eligible,
+            omit_exec_stubs,
             staging_dir,
             tracker,
             direct_fetch,
@@ -12717,6 +12760,7 @@ async fn download_outputs_for_pipeline(
             result,
             preloaded,
             omit_stub_eligible,
+            omit_exec_stubs,
             direct_fetch,
             preferred_zstd_level,
         )
@@ -12739,6 +12783,7 @@ async fn download_action_outputs_staged(
     result: &ActionResult,
     mut preloaded: HashMap<String, Vec<u8>>,
     omit_stub_eligible: bool,
+    omit_exec_stubs: bool,
     staging_dir: &Path,
     tracker: &SharedStagedTracker,
     direct_fetch: Option<(&DirectCasPool, DirectBlobHintMap)>,
@@ -12751,7 +12796,7 @@ async fn download_action_outputs_staged(
     let mut skipped_digests: HashSet<&str> = HashSet::new();
     let mut thin_target_bytes_avoided: u64 = 0;
     for output in &result.outputs {
-        if omit_stub_eligible && is_stub_eligible_output(&output.rel_path) {
+        if should_omit_action_output(output, omit_stub_eligible, omit_exec_stubs) {
             if skipped_digests.insert(output.digest.as_str()) {
                 thin_target_bytes_avoided =
                     thin_target_bytes_avoided.saturating_add(output.size_bytes);
@@ -14370,6 +14415,7 @@ impl DaemonClient {
                         cas_pinned_digests,
                         from_action_cache,
                         was_sharded,
+                        cas_retained,
                         stats,
                     } => {
                         let action_result = ActionResult::decode(result.prost_bytes.as_slice())
@@ -14390,6 +14436,7 @@ impl DaemonClient {
                             uds_claim_guard,
                             from_action_cache,
                             was_sharded,
+                            cas_retained,
                             stats,
                         });
                     }
@@ -16431,7 +16478,7 @@ esac
             embeds_canonical_out_path: false,
         };
         let (downloaded, thin_target_avoided) =
-            download_action_outputs(&cas_pool, &result, HashMap::new(), false, None, 0)
+            download_action_outputs(&cas_pool, &result, HashMap::new(), false, false, None, 0)
                 .await
                 .map_err(|e| match e {
                     OutputDownloadError::NotFound(d) => anyhow::anyhow!("not found: {d}"),
@@ -16460,6 +16507,7 @@ esac
             },
             HashMap::new(),
             false,
+            false,
             None,
             0,
         )
@@ -16487,6 +16535,7 @@ esac
                 embeds_canonical_out_path: false,
             },
             HashMap::new(),
+            false,
             false,
             None,
             0,
@@ -26273,6 +26322,7 @@ esac
                         output_blob_count,
                         from_action_cache,
                         was_sharded,
+                        cas_retained,
                         stats,
                         ..
                     },
@@ -26280,6 +26330,7 @@ esac
                 assert_eq!(output_blob_count, 0);
                 assert!(from_action_cache);
                 assert!(!was_sharded);
+                assert!(!cas_retained);
                 assert_eq!(stats, RemoteTraceStats::default());
             }
             other => panic!("unexpected completed legacy response: {other:?}"),
@@ -34164,6 +34215,7 @@ esac
             &action_result,
             HashMap::new(),
             false,
+            false,
             &staging_dir,
             &tracker,
             None,
@@ -34189,6 +34241,7 @@ esac
             &cas_pool,
             &action_result,
             HashMap::new(),
+            false,
             false,
             None,
             0,
@@ -34233,6 +34286,7 @@ esac
                 &unimpl_pool,
                 &action_result,
                 HashMap::new(),
+                false,
                 false,
                 &staging_dir,
                 &tracker,
@@ -35314,6 +35368,7 @@ esac
             &result,
             &HashMap::new(),
             false,
+            false,
             None,
             None,
             DOWNLOAD_TRANSPORT_RETRY_ATTEMPTS,
@@ -35337,6 +35392,7 @@ esac
             &result,
             &HashMap::new(),
             false,
+            false,
             None,
             None,
             DOWNLOAD_TRANSPORT_RETRY_ATTEMPTS,
@@ -35354,6 +35410,7 @@ esac
             &mut cas_pool,
             &result,
             &HashMap::new(),
+            false,
             false,
             None,
             None,

@@ -1250,7 +1250,10 @@ async fn e2e_m6d1_newer_glibc_worker_links_runnable_bin_test_and_proc_macro_via_
     let cfg_path = ws.path().join("shardc.toml");
     write_file(
         &cfg_path,
-        &format!("[client]\ncoordinator_url = \"{}\"\n", client_proxy.proxy_url),
+        &format!(
+            "[client]\ncoordinator_url = \"{}\"\nthin_binaries = \"off\"\n",
+            client_proxy.proxy_url
+        ),
     );
     let cfg_arg = cfg_path.to_str().unwrap();
 

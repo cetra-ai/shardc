@@ -56,7 +56,10 @@ use crate::proto::{
     HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputFile, LinkMode,
     MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, execute_event,
 };
-use crate::stub::{StubArtifactKind, StubMetadata, is_stub_eligible_output, write_stub_atomic};
+use crate::stub::{
+    ExecStubMetadata, StubArtifactKind, StubMetadata, is_exec_stub_eligible_output,
+    is_stub_eligible_output, write_exec_stub_atomic, write_stub_atomic,
+};
 use crate::transport::{CoordinatorChannel, CoordinatorClientTransport};
 
 /// Connects a Coordinator gRPC channel using `config` transport settings.
@@ -498,6 +501,7 @@ pub(crate) fn materialize_remote_outputs(
         pipelined_emitted,
         stream_stdio,
         emit_stubs,
+        None,
         is_proc_macro_crate,
         reject_manifest_path_env_dep,
         reject_canonical_src_path_leak,
@@ -521,6 +525,7 @@ pub(crate) fn materialize_remote_outputs_with_cas_pins(
     pipelined_emitted: Option<&EmittedPipelinedMetadata>,
     stream_stdio: bool,
     emit_stubs: bool,
+    exec_stub_target: Option<(&Path, &str)>,
     is_proc_macro_crate: bool,
     reject_manifest_path_env_dep: bool,
     reject_canonical_src_path_leak: bool,
@@ -531,6 +536,7 @@ pub(crate) fn materialize_remote_outputs_with_cas_pins(
 ) -> Result<WrapOutput, MaterializeError> {
     enum StagedContent<'a> {
         Stub(StubMetadata),
+        ExecStub(ExecStubMetadata),
         Real {
             data: std::borrow::Cow<'a, [u8]>,
             is_executable: bool,
@@ -571,6 +577,16 @@ pub(crate) fn materialize_remote_outputs_with_cas_pins(
                 is_executable: output.is_executable,
                 artifact_kind: StubArtifactKind::from_path(&rel_path),
                 linked_glibc,
+            })
+        } else if let Some((_shebang, coord_url)) = exec_stub_target
+            && is_exec_stub_eligible_output(&output.rel_path, output.is_executable)
+        {
+            CasStore::validate_digest(&output.digest)
+                .map_err(|e| MaterializeError::Other(e.into()))?;
+            StagedContent::ExecStub(ExecStubMetadata {
+                digest: output.digest.clone(),
+                size_bytes: output.size_bytes,
+                coordinator_url: coord_url.to_string(),
             })
         } else if let Some(raw) = output_blobs.get(&output.digest) {
             if raw.len() as u64 != output.size_bytes {
@@ -715,6 +731,11 @@ pub(crate) fn materialize_remote_outputs_with_cas_pins(
         match &entry.content {
             StagedContent::Stub(meta) => {
                 write_stub_atomic(&dest, meta).map_err(MaterializeError::Other)?;
+            }
+            StagedContent::ExecStub(meta) => {
+                let (shebang, _) = exec_stub_target
+                    .expect("ExecStub content requires exec_stub_target");
+                write_exec_stub_atomic(&dest, shebang, meta).map_err(MaterializeError::Other)?;
             }
             StagedContent::Real {
                 data,
@@ -1021,6 +1042,7 @@ pub(crate) fn try_finalize_remote(
     pipelined_emitted: Option<&EmittedPipelinedMetadata>,
     stream_stdio: bool,
     emit_stubs: bool,
+    exec_stub_target: Option<(&Path, &str)>,
     is_proc_macro_crate: bool,
     is_test_crate: bool,
     reject_manifest_path_env_dep: bool,
@@ -1045,6 +1067,7 @@ pub(crate) fn try_finalize_remote(
             uds_claim_guard,
             from_action_cache,
             was_sharded,
+            cas_retained,
             stats,
         }) => {
             if let Some(t) = trace.as_deref_mut() {
@@ -1060,6 +1083,7 @@ pub(crate) fn try_finalize_remote(
                     reject_canonical_src_path_leak && !pipelined_already_emitted;
                 let effective_reject_out_leak =
                     reject_canonical_out_path_leak && !pipelined_already_emitted;
+                let effective_exec_stub = if cas_retained { exec_stub_target } else { None };
                 let mat_res = materialize_remote_outputs_with_cas_pins(
                     &result,
                     &output_blobs,
@@ -1072,6 +1096,7 @@ pub(crate) fn try_finalize_remote(
                     pipelined_emitted,
                     stream_stdio,
                     emit_stubs,
+                    effective_exec_stub,
                     is_proc_macro_crate,
                     effective_reject_manifest,
                     effective_reject_src_leak,

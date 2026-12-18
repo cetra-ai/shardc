@@ -21,7 +21,9 @@ use crate::client::daemon::{
 };
 use crate::client::shadow::ShadowFileLock;
 use crate::config::Config;
-use crate::stub::{StubArtifactKind, StubMetadata, read_stub_file};
+use crate::stub::{
+    MAX_EXEC_STUB_BYTES, StubArtifactKind, StubMetadata, read_exec_stub_file, read_stub_file,
+};
 
 /// Distinguishes the local compiler/driver invocation being prepared for hydration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3684,10 +3686,17 @@ pub fn cleanup_stale_stubs(
         if path.as_os_str().is_empty() {
             continue;
         }
-        let Ok(Some(stub)) = read_stub_file(path) else {
+        if let Ok(Some(stub)) = read_stub_file(path) {
+            if stub.digest != *digest {
+                continue;
+            }
+        } else if let Ok(Some(exec_stub)) = read_exec_stub_file(path) {
+            if exec_stub.digest != *digest {
+                continue;
+            }
+            to_delete.push(path.clone());
             continue;
-        };
-        if stub.digest != *digest {
+        } else {
             continue;
         }
 
@@ -4109,13 +4118,28 @@ async fn discover_stubs_recursively(root: PathBuf) -> Vec<HydrateTarget> {
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
-            if meta.len() != crate::stub::STUB_FILE_LEN as u64 {
-                continue;
-            }
-            if let Ok(Some(stub)) = read_stub_file(entry.path()) {
+            let file_len = meta.len();
+            if file_len == crate::stub::STUB_FILE_LEN as u64 {
+                if let Ok(Some(stub)) = read_stub_file(entry.path()) {
+                    targets.push(HydrateTarget {
+                        path: lexical_normalize(entry.path()),
+                        stub,
+                    });
+                }
+            } else if file_len > 0
+                && file_len as usize <= MAX_EXEC_STUB_BYTES
+                && (meta.permissions().mode() & 0o111) != 0
+                && let Ok(Some(exec_meta)) = read_exec_stub_file(entry.path())
+            {
                 targets.push(HydrateTarget {
                     path: lexical_normalize(entry.path()),
-                    stub,
+                    stub: StubMetadata {
+                        digest: exec_meta.digest,
+                        size_bytes: exec_meta.size_bytes,
+                        is_executable: true,
+                        artifact_kind: StubArtifactKind::Other,
+                        linked_glibc: None,
+                    },
                 });
             }
         }
