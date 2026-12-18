@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use tempfile::NamedTempFile;
@@ -16,7 +16,9 @@ use crate::client::cache::{DepFileInfo, inspect_dep_file_uncached};
 use crate::client::cargo_cmd::{is_rustdoc_wrapper_path, resolve_cargo_thin_target_dir};
 use crate::client::classify::{expand_response_files, lexical_normalize};
 use crate::client::dag::{ArtifactKind, DagStore, DepEntry, RlibPair, RmetaPair, ShadowTaintRecord};
-use crate::client::daemon::{DaemonClient, HydrateOutcome, HydrateTarget};
+use crate::client::daemon::{
+    CasBlobRequest, DaemonClient, HydrateOutcome, HydrateTarget, UdsClaimGuard,
+};
 use crate::client::shadow::ShadowFileLock;
 use crate::config::Config;
 use crate::stub::{StubArtifactKind, StubMetadata, read_stub_file};
@@ -442,8 +444,8 @@ fn resolve_overlay_dir_in_map<'a>(
 }
 
 /// Isolated per-invocation overlay directory and rewritten compiler/driver arguments
-/// for shadow-tainted local fallbacks. Keeps shared `target/shardc/*/deps` stubs and
-/// `DagStore` entries untouched.
+/// for local invocations consuming thin-target stubs or shadow-tainted rebuilds.
+/// Keeps shared `target/shardc/*/deps` stubs and `DagStore` entries untouched.
 #[derive(Debug)]
 pub struct LocalInvocationOverlay {
     /// Complete rewritten argv (expanded `@rsp`, or compacted into `@outer_args.rsp` inside
@@ -452,6 +454,14 @@ pub struct LocalInvocationOverlay {
     /// Map from normalized (and canonical, when distinct) original dep directory
     /// (e.g. `target/shardc/debug/deps`) to its isolated overlay directory inside `_scratch_dir`.
     pub overlay_dir_map: HashMap<PathBuf, PathBuf>,
+    /// `true` iff any dependency in this overlay was locally rebuilt due to M13a shadow-taint.
+    /// `false` for pure CAS-hardlinked / untainted overlays (safe for `BuildRecipe` and `ShardableLocalLink`).
+    pub has_shadow_tainted_rebuilds: bool,
+    /// Reverse `(overlay_dir_bytes, preferred_orig_dir_bytes)` pairs (including canonicalized
+    /// `overlay_dir` spellings when distinct), sorted longest-prefix-first for `.d` rewriting.
+    dep_info_rewrite_pairs: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Holds daemon CAS `PinGuard` leases alive for the lifetime of the local child process.
+    _uds_claim_guard: Option<UdsClaimGuard>,
     /// Keeps the overlay `TempDir` alive for the lifetime of the local child process.
     _scratch_dir: tempfile::TempDir,
 }
@@ -471,6 +481,205 @@ impl LocalInvocationOverlay {
     ) -> anyhow::Result<Vec<String>> {
         compact_args_if_oversized(kind, args, self._scratch_dir.path(), rsp_filename)
     }
+
+    #[allow(dead_code)] // Wired into wrap.rs staged fallback in Phase 2.
+    pub(crate) fn dep_info_rewrite_pairs(&self) -> &[(Vec<u8>, Vec<u8>)] {
+        &self.dep_info_rewrite_pairs
+    }
+
+    /// Rewrites any `.d` dep-info files emitted by a local invocation (`kind`, `args`, `cwd`),
+    /// replacing ephemeral overlay dir paths with original `./target/...` paths atomically
+    /// while preserving permissions and mtime.
+    #[allow(dead_code)] // Wired into wrap.rs and rustdoc local exit sites in Phase 2.
+    pub(crate) fn rewrite_emitted_dep_info_files(
+        &self,
+        kind: LocalInvocationKind,
+        args: &[String],
+        cwd: &Path,
+    ) -> anyhow::Result<()> {
+        if self.dep_info_rewrite_pairs.is_empty() {
+            return Ok(());
+        }
+        let expanded = expand_response_files(args, cwd).map_err(|reason| {
+            anyhow::anyhow!("failed to expand response files for dep-info rewrite: {reason}")
+        })?;
+        let start_idx = invocation_parse_start_idx(kind, &expanded);
+
+        let mut explicit_d_paths: Vec<PathBuf> = Vec::new();
+        let mut bare_dep_info = false;
+        let mut output_path: Option<PathBuf> = None;
+        let mut out_dir: Option<PathBuf> = None;
+        let mut crate_name: Option<String> = None;
+        let mut extra_filename = String::new();
+
+        let mut i = start_idx;
+        while i < expanded.len() {
+            let arg = &expanded[i];
+            if arg == "--" {
+                break;
+            }
+            if let Some((val, two)) = take_eq_or_next(&expanded, i, "--emit") {
+                for item in val.split(',') {
+                    if item == "dep-info" {
+                        bare_dep_info = true;
+                    } else if let Some(path) = item.strip_prefix("dep-info=")
+                        && !path.is_empty()
+                    {
+                        explicit_d_paths.push(lexical_normalize(&cwd.join(path)));
+                    }
+                }
+                i += if two { 2 } else { 1 };
+                continue;
+            }
+            if arg == "--emit" {
+                break;
+            }
+            if arg == "-o" {
+                if let Some(val) = expanded.get(i + 1) {
+                    output_path = Some(lexical_normalize(&cwd.join(val)));
+                    i += 2;
+                    continue;
+                }
+                break;
+            }
+            if let Some(val) = arg.strip_prefix("-o")
+                && !val.is_empty()
+            {
+                output_path = Some(lexical_normalize(&cwd.join(val)));
+                i += 1;
+                continue;
+            }
+            if let Some((val, two)) = take_eq_or_next(&expanded, i, "--out-dir") {
+                out_dir = Some(lexical_normalize(&cwd.join(val)));
+                i += if two { 2 } else { 1 };
+                continue;
+            }
+            if arg == "--out-dir" {
+                break;
+            }
+            if let Some((val, two)) = take_eq_or_next(&expanded, i, "--crate-name") {
+                crate_name = Some(val.to_string());
+                i += if two { 2 } else { 1 };
+                continue;
+            }
+            if arg == "--crate-name" {
+                break;
+            }
+            if arg == "-C" {
+                if let Some(val) = expanded.get(i + 1) {
+                    if let Some(sfx) = parse_extra_filename_codegen_val(val) {
+                        extra_filename = sfx.to_string();
+                    }
+                    i += 2;
+                    continue;
+                }
+                break;
+            }
+            if let Some(val) = arg.strip_prefix("-C")
+                && !val.is_empty()
+            {
+                if let Some(sfx) = parse_extra_filename_codegen_val(val) {
+                    extra_filename = sfx.to_string();
+                }
+                i += 1;
+                continue;
+            }
+            if let Some((val, two)) = take_eq_or_next(&expanded, i, "--codegen") {
+                if let Some(sfx) = parse_extra_filename_codegen_val(val) {
+                    extra_filename = sfx.to_string();
+                }
+                i += if two { 2 } else { 1 };
+                continue;
+            }
+            if arg == "--codegen" {
+                break;
+            }
+            if is_two_arg_local_flag(arg)
+                || matches!(arg.as_str(), "--extern" | "-L" | "--crate-type")
+            {
+                i += if i + 1 < expanded.len() { 2 } else { 1 };
+                continue;
+            }
+            i += 1;
+        }
+
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        let mut seen_candidates: HashSet<PathBuf> = HashSet::new();
+        let mut push_candidate = |p: PathBuf| {
+            let norm = lexical_normalize(&p);
+            if seen_candidates.insert(norm.clone()) {
+                candidates.push(norm);
+            }
+        };
+
+        for p in explicit_d_paths {
+            push_candidate(p);
+        }
+
+        if bare_dep_info {
+            if let Some(out_p) = output_path {
+                push_candidate(out_p.with_extension("d"));
+            } else if let Some(od) = out_dir.as_deref().or_else(|| crate_name.as_ref().map(|_| cwd))
+            {
+                if let Some(ref cname) = crate_name {
+                    push_candidate(od.join(format!("{cname}{extra_filename}.d")));
+                    push_candidate(od.join(format!("lib{cname}{extra_filename}.d")));
+                } else if let Ok(entries) = std::fs::read_dir(od) {
+                    for entry in entries.flatten() {
+                        if entry.file_type().is_ok_and(|ft| ft.is_file())
+                            && entry.path().extension().is_some_and(|e| e == "d")
+                        {
+                            push_candidate(entry.path());
+                        }
+                    }
+                }
+            }
+        }
+
+        if candidates.is_empty() {
+            return Ok(());
+        }
+
+        let rules: Vec<(&[u8], &[u8])> = self
+            .dep_info_rewrite_pairs
+            .iter()
+            .map(|(from, to)| (from.as_slice(), to.as_slice()))
+            .collect();
+
+        for d_path in candidates {
+            let Ok(meta) = std::fs::symlink_metadata(&d_path) else {
+                continue;
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            let raw = std::fs::read(&d_path)?;
+            let rewritten = crate::client::rewrite::rewrite_dep_info_paths(&raw, &rules);
+            if rewritten != raw {
+                let parent = d_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                let mut tmp = NamedTempFile::new_in(parent)?;
+                tmp.write_all(&rewritten)?;
+                tmp.flush()?;
+                if let Ok(mtime) = meta.modified() {
+                    tmp.as_file()
+                        .set_times(std::fs::FileTimes::new().set_modified(mtime))?;
+                }
+                tmp.as_file().set_permissions(meta.permissions())?;
+                tmp.persist(&d_path).map_err(|e| e.error)?;
+            }
+        }
+
+        Ok(())
+    }
+}
+
+#[allow(dead_code)] // Used by rewrite_emitted_dep_info_files (wired in Phase 2).
+fn parse_extra_filename_codegen_val(val: &str) -> Option<&str> {
+    val.strip_prefix("extra-filename=")
+        .or_else(|| val.strip_prefix("extra_filename="))
 }
 
 /// Outcome of pre-local isolated hydration for automatic local fallbacks.
@@ -2762,50 +2971,39 @@ async fn rebuild_shadow_tainted_closure_isolated(
         }
     }
 
+    let overlays_base_dir = if let Some(dc) = daemon {
+        dc.get_info(Duration::from_secs(2))
+            .await
+            .ok()
+            .map(|i| i.overlays_dir)
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| config.client_overlays_direct_dir())
+    } else {
+        config.client_overlays_direct_dir()
+    };
+    std::fs::create_dir_all(&overlays_base_dir)?;
     let scratch_dir = tempfile::Builder::new()
-        .prefix(".shardc-shadow-overlay-")
-        .tempdir()?;
+        .prefix(&format!(".shardc-overlay-{}-", std::process::id()))
+        .tempdir_in(&overlays_base_dir)?;
     let mut overlay_dir_map: HashMap<PathBuf, PathBuf> = HashMap::new();
+    let mut dep_info_rewrite_pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
 
     for (idx, (canon_dir, original_spellings)) in dir_spellings.into_iter().enumerate() {
         let overlay_dir = scratch_dir.path().join(format!("overlay_{idx}"));
         std::fs::create_dir_all(&overlay_dir)?;
+        let preferred_orig = original_spellings
+            .first()
+            .cloned()
+            .unwrap_or_else(|| canon_dir.clone());
+        record_dep_info_pair(&mut dep_info_rewrite_pairs, &overlay_dir, &preferred_orig);
         for spelling in original_spellings {
             overlay_dir_map.insert(spelling, overlay_dir.clone());
         }
         overlay_dir_map.insert(canon_dir.clone(), overlay_dir.clone());
 
-        if canon_dir.is_dir() {
-            for entry_res in std::fs::read_dir(&canon_dir)? {
-                let entry = match entry_res {
-                    Ok(e) => e,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(e) => return Err(e.into()),
-                };
-                let fname = entry.file_name();
-                if fname
-                    .to_str()
-                    .is_some_and(|s| s.starts_with(".shardc-") || s.starts_with(".tmp"))
-                {
-                    continue;
-                }
-                let entry_path = canon_dir.join(&fname);
-                let entry_norm = lexical_normalize(&entry_path);
-                if excluded_tainted_paths.contains(&entry_norm)
-                    || excluded_tainted_paths.contains(&entry_path)
-                {
-                    continue;
-                }
-                let link_path = overlay_dir.join(&fname);
-                if let Err(e) = std::os::unix::fs::symlink(&entry_path, &link_path) {
-                    if e.kind() == std::io::ErrorKind::NotFound {
-                        continue;
-                    }
-                    return Err(e.into());
-                }
-            }
-        }
+        symlink_non_stub_entries(&canon_dir, &overlay_dir, &excluded_tainted_paths)?;
     }
+    sort_and_dedup_dep_info_pairs(&mut dep_info_rewrite_pairs);
 
     let permit = match daemon {
         Some(dc) => dc.acquire_local_permit().await.ok(),
@@ -3004,6 +3202,9 @@ async fn rebuild_shadow_tainted_closure_isolated(
     let overlay = LocalInvocationOverlay {
         rewritten_args,
         overlay_dir_map,
+        has_shadow_tainted_rebuilds: true,
+        dep_info_rewrite_pairs,
+        _uds_claim_guard: None,
         _scratch_dir: scratch_dir,
     };
 
@@ -3015,10 +3216,183 @@ async fn rebuild_shadow_tainted_closure_isolated(
     })
 }
 
+fn target_parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn sort_and_dedup_dep_info_pairs(pairs: &mut Vec<(Vec<u8>, Vec<u8>)>) {
+    pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.cmp(b)));
+    pairs.dedup();
+}
+
+fn record_dep_info_pair(
+    pairs: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    overlay_dir: &Path,
+    preferred_orig: &Path,
+) {
+    let orig_bytes = preferred_orig.as_os_str().as_encoded_bytes().to_vec();
+    pairs.push((
+        overlay_dir.as_os_str().as_encoded_bytes().to_vec(),
+        orig_bytes.clone(),
+    ));
+    if let Ok(canon_overlay) = std::fs::canonicalize(overlay_dir)
+        && canon_overlay != overlay_dir
+    {
+        pairs.push((
+            canon_overlay.as_os_str().as_encoded_bytes().to_vec(),
+            orig_bytes,
+        ));
+    }
+}
+
+fn symlink_non_stub_entries(
+    canon_dir: &Path,
+    overlay_dir: &Path,
+    excluded_paths: &HashSet<PathBuf>,
+) -> anyhow::Result<()> {
+    if !canon_dir.is_dir() {
+        return Ok(());
+    }
+    for entry_res in std::fs::read_dir(canon_dir)? {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let fname = entry.file_name();
+        if fname
+            .to_str()
+            .is_some_and(|s| s.starts_with(".shardc-") || s.starts_with(".tmp"))
+        {
+            continue;
+        }
+        let entry_path = canon_dir.join(&fname);
+        let entry_norm = lexical_normalize(&entry_path);
+        if excluded_paths.contains(&entry_norm)
+            || excluded_paths.contains(&entry_path)
+            || std::fs::canonicalize(&entry_path)
+                .ok()
+                .is_some_and(|c| excluded_paths.contains(&c))
+        {
+            continue;
+        }
+        let link_path = overlay_dir.join(&fname);
+        if let Err(e) = std::os::unix::fs::symlink(&entry_path, &link_path) {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                continue;
+            }
+            return Err(e.into());
+        }
+    }
+    Ok(())
+}
+
+fn prepare_overlay_dirs_for_targets(
+    scratch_dir: &Path,
+    targets: &[HydrateTarget],
+    overlay_dir_map: &mut HashMap<PathBuf, PathBuf>,
+    dep_info_rewrite_pairs: &mut Vec<(Vec<u8>, Vec<u8>)>,
+) -> anyhow::Result<()> {
+    let mut stub_target_paths: HashSet<PathBuf> = HashSet::with_capacity(targets.len() * 2);
+    let mut unique_parents: Vec<PathBuf> = Vec::new();
+    for t in targets {
+        stub_target_paths.insert(lexical_normalize(&t.path));
+        if let Ok(canon_path) = std::fs::canonicalize(&t.path) {
+            stub_target_paths.insert(canon_path);
+        }
+        let parent = target_parent_dir(&t.path);
+        if !unique_parents.iter().any(|p| p == parent) {
+            unique_parents.push(parent.to_path_buf());
+        }
+    }
+
+    for (idx, orig_dir) in unique_parents.into_iter().enumerate() {
+        if resolve_overlay_dir_in_map(overlay_dir_map, &orig_dir).is_some() {
+            continue;
+        }
+        let ov_dir = scratch_dir.join(format!("overlay_cas_{idx}"));
+        std::fs::create_dir_all(&ov_dir)?;
+        let norm_orig = lexical_normalize(&orig_dir);
+        let canon_orig = std::fs::canonicalize(&norm_orig).unwrap_or_else(|_| norm_orig.clone());
+        record_dep_info_pair(dep_info_rewrite_pairs, &ov_dir, &norm_orig);
+        overlay_dir_map.insert(norm_orig.clone(), ov_dir.clone());
+        if canon_orig != norm_orig {
+            overlay_dir_map.insert(canon_orig.clone(), ov_dir.clone());
+        }
+        symlink_non_stub_entries(&canon_orig, &ov_dir, &stub_target_paths)?;
+    }
+    Ok(())
+}
+
+fn unpack_or_create_overlay_state(
+    existing: Option<LocalInvocationOverlay>,
+    parent_dir: &Path,
+) -> anyhow::Result<(
+    tempfile::TempDir,
+    HashMap<PathBuf, PathBuf>,
+    Vec<(Vec<u8>, Vec<u8>)>,
+    bool,
+)> {
+    if let Some(ov) = existing {
+        Ok((
+            ov._scratch_dir,
+            ov.overlay_dir_map,
+            ov.dep_info_rewrite_pairs,
+            ov.has_shadow_tainted_rebuilds,
+        ))
+    } else {
+        std::fs::create_dir_all(parent_dir)?;
+        let scratch = tempfile::Builder::new()
+            .prefix(&format!(".shardc-overlay-{}-", std::process::id()))
+            .tempdir_in(parent_dir)?;
+        Ok((scratch, HashMap::new(), Vec::new(), false))
+    }
+}
+
+fn place_cas_blob_into_overlay(
+    cas_path: &Path,
+    ov_file: &Path,
+    is_executable: bool,
+) -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    let force_private_copy = is_executable;
+    #[cfg(not(target_os = "macos"))]
+    let force_private_copy = false;
+
+    if force_private_copy {
+        crate::client::materialize::reflink_or_copy_to_dest_atomic(cas_path, ov_file, true, None)?;
+        return Ok(());
+    }
+
+    match std::fs::hard_link(cas_path, ov_file) {
+        Ok(()) => Ok(()),
+        Err(err)
+            if matches!(
+                err.raw_os_error(),
+                Some(
+                    libc::EXDEV | libc::EMLINK | libc::EPERM | libc::EACCES | libc::EOPNOTSUPP
+                )
+            ) =>
+        {
+            crate::client::materialize::reflink_or_copy_to_dest_atomic(
+                cas_path,
+                ov_file,
+                is_executable,
+                None,
+            )?;
+            Ok(())
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
 /// Pre-local hydration entry point for automatic local fallbacks (`rustc`, `clippy-driver`,
-/// `rustdoc`). Rebuilds any M13a shadow-tainted closure into an isolated per-invocation overlay
-/// `TempDir` with rewritten `--extern`/`-L`/`--library-path` args, leaving `target/shardc/*/deps`
-/// stubs and `DagStore` entries untouched.
+/// `rustdoc`). Rebuilds any M13a shadow-tainted closure and/or materializes non-tainted stubs
+/// into an isolated per-invocation overlay `TempDir` with rewritten `--extern`/`-L`/`--library-path`
+/// args, leaving `target/shardc/*/deps` stubs and `DagStore` entries untouched (unless
+/// `config.client.local_overlay_hydration == false`).
 pub async fn hydrate_for_local_invocation_isolated(
     config: &Config,
     kind: LocalInvocationKind,
@@ -3060,17 +3434,215 @@ pub async fn hydrate_for_local_invocation_isolated(
         });
     }
 
-    match hydrate_targets_with_daemon_or_direct(config, &plan.targets, daemon).await? {
+    if plan.targets.is_empty() {
+        return Ok(LocalInvocationHydration::Hydrated {
+            hydrated_count: pre_count,
+            hydrated_bytes: pre_bytes,
+            overlay: overlay_opt,
+        });
+    }
+
+    if !config.client.local_overlay_hydration {
+        return match hydrate_targets_with_daemon_or_direct(config, &plan.targets, daemon).await? {
+            LocalHydrationResult::Hydrated {
+                hydrated_count,
+                hydrated_bytes,
+            } => Ok(LocalInvocationHydration::Hydrated {
+                hydrated_count: pre_count + hydrated_count,
+                hydrated_bytes: pre_bytes + hydrated_bytes,
+                overlay: overlay_opt,
+            }),
+            LocalHydrationResult::MissingStubs { missing } => {
+                Ok(LocalInvocationHydration::MissingStubs { missing })
+            }
+        };
+    }
+
+    // Path A: Daemon with client CAS enabled (hardlink CAS blobs into overlay + hold UdsClaimGuard).
+    let fallback_daemon: Option<&DaemonClient> = if let Some(dc) = daemon {
+        let requests: Vec<CasBlobRequest> = plan
+            .targets
+            .iter()
+            .map(|t| CasBlobRequest {
+                digest: t.stub.digest.clone(),
+                size_bytes: t.stub.size_bytes,
+                is_executable: t.stub.is_executable,
+            })
+            .collect();
+        match dc
+            .ensure_cas_blobs(&config.client.coordinator_url, requests)
+            .await
+        {
+            Ok(outcome) if !outcome.missing_digests.is_empty() => {
+                return Ok(LocalInvocationHydration::MissingStubs {
+                    missing: map_missing_digests_to_paths(&outcome.missing_digests, &plan.targets),
+                });
+            }
+            Ok(outcome) if outcome.cas_enabled => {
+                let (
+                    scratch_dir,
+                    mut overlay_dir_map,
+                    mut dep_info_rewrite_pairs,
+                    has_shadow_tainted_rebuilds,
+                ) = unpack_or_create_overlay_state(overlay_opt, &outcome.overlays_dir)?;
+                prepare_overlay_dirs_for_targets(
+                    scratch_dir.path(),
+                    &plan.targets,
+                    &mut overlay_dir_map,
+                    &mut dep_info_rewrite_pairs,
+                )?;
+                let pinned_map: HashMap<(String, bool), PathBuf> = outcome
+                    .pinned
+                    .into_iter()
+                    .map(|p| ((p.digest, p.is_executable), p.path))
+                    .collect();
+
+                let mut total_stub_bytes: u64 = 0;
+                for target in &plan.targets {
+                    total_stub_bytes = total_stub_bytes.saturating_add(target.stub.size_bytes);
+                    let parent = target_parent_dir(&target.path);
+                    let fname = target.path.file_name().ok_or_else(|| {
+                        anyhow::anyhow!("stub target {} has no filename", target.path.display())
+                    })?;
+                    let ov_dir =
+                        resolve_overlay_dir_in_map(&overlay_dir_map, parent).ok_or_else(|| {
+                            anyhow::anyhow!("missing overlay dir for {}", parent.display())
+                        })?;
+                    let ov_file = ov_dir.join(fname);
+                    let _ = std::fs::remove_file(&ov_file);
+                    let cas_path = pinned_map
+                        .get(&(target.stub.digest.clone(), target.stub.is_executable))
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "missing pinned CAS blob for {} (exec={})",
+                                target.stub.digest,
+                                target.stub.is_executable
+                            )
+                        })?;
+                    place_cas_blob_into_overlay(cas_path, &ov_file, target.stub.is_executable)?;
+                }
+
+                sort_and_dedup_dep_info_pairs(&mut dep_info_rewrite_pairs);
+                let rewritten_args = rewrite_invocation_args_for_overlay(
+                    kind,
+                    args,
+                    cwd,
+                    &overlay_dir_map,
+                    scratch_dir.path(),
+                    "outer_args.rsp",
+                )?;
+                return Ok(LocalInvocationHydration::Hydrated {
+                    hydrated_count: pre_count + plan.targets.len(),
+                    hydrated_bytes: pre_bytes + total_stub_bytes,
+                    overlay: Some(LocalInvocationOverlay {
+                        rewritten_args,
+                        overlay_dir_map,
+                        has_shadow_tainted_rebuilds,
+                        dep_info_rewrite_pairs,
+                        _uds_claim_guard: outcome.uds_claim_guard,
+                        _scratch_dir: scratch_dir,
+                    }),
+                });
+            }
+            Ok(_) => Some(dc),
+            Err(err) => {
+                tracing::debug!(
+                    error = %err,
+                    "ensure_cas_blobs failed; falling back to overlays-direct"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // Path B: Fallback when daemon is absent, CAS is disabled, or ensure_cas_blobs errored.
+    let overlays_direct = config.client_overlays_direct_dir();
+    let (
+        scratch_dir,
+        mut overlay_dir_map,
+        mut dep_info_rewrite_pairs,
+        has_shadow_tainted_rebuilds,
+    ) = unpack_or_create_overlay_state(overlay_opt, &overlays_direct)?;
+    prepare_overlay_dirs_for_targets(
+        scratch_dir.path(),
+        &plan.targets,
+        &mut overlay_dir_map,
+        &mut dep_info_rewrite_pairs,
+    )?;
+
+    let mut seen_ov_files: HashSet<PathBuf> = HashSet::with_capacity(plan.targets.len());
+    let mut overlay_targets: Vec<HydrateTarget> = Vec::with_capacity(plan.targets.len());
+    let mut ov_to_orig_paths: HashMap<PathBuf, Vec<PathBuf>> =
+        HashMap::with_capacity(plan.targets.len());
+    for target in &plan.targets {
+        let parent = target_parent_dir(&target.path);
+        let fname = target.path.file_name().ok_or_else(|| {
+            anyhow::anyhow!("stub target {} has no filename", target.path.display())
+        })?;
+        let ov_dir = resolve_overlay_dir_in_map(&overlay_dir_map, parent)
+            .ok_or_else(|| anyhow::anyhow!("missing overlay dir for {}", parent.display()))?;
+        let ov_file = ov_dir.join(fname);
+        ov_to_orig_paths
+            .entry(ov_file.clone())
+            .or_default()
+            .push(target.path.clone());
+        if seen_ov_files.insert(ov_file.clone()) {
+            let _ = std::fs::remove_file(&ov_file);
+            std::fs::copy(&target.path, &ov_file).with_context(|| {
+                format!(
+                    "failed to copy stub {} to overlay {}",
+                    target.path.display(),
+                    ov_file.display()
+                )
+            })?;
+            overlay_targets.push(HydrateTarget {
+                path: ov_file,
+                stub: target.stub.clone(),
+            });
+        }
+    }
+
+    match hydrate_targets_with_daemon_or_direct(config, &overlay_targets, fallback_daemon).await? {
         LocalHydrationResult::Hydrated {
             hydrated_count,
             hydrated_bytes,
-        } => Ok(LocalInvocationHydration::Hydrated {
-            hydrated_count: pre_count + hydrated_count,
-            hydrated_bytes: pre_bytes + hydrated_bytes,
-            overlay: overlay_opt,
-        }),
+        } => {
+            sort_and_dedup_dep_info_pairs(&mut dep_info_rewrite_pairs);
+            let rewritten_args = rewrite_invocation_args_for_overlay(
+                kind,
+                args,
+                cwd,
+                &overlay_dir_map,
+                scratch_dir.path(),
+                "outer_args.rsp",
+            )?;
+            Ok(LocalInvocationHydration::Hydrated {
+                hydrated_count: pre_count + hydrated_count,
+                hydrated_bytes: pre_bytes + hydrated_bytes,
+                overlay: Some(LocalInvocationOverlay {
+                    rewritten_args,
+                    overlay_dir_map,
+                    has_shadow_tainted_rebuilds,
+                    dep_info_rewrite_pairs,
+                    _uds_claim_guard: None,
+                    _scratch_dir: scratch_dir,
+                }),
+            })
+        }
         LocalHydrationResult::MissingStubs { missing } => {
-            Ok(LocalInvocationHydration::MissingStubs { missing })
+            let mut remapped = Vec::with_capacity(missing.len());
+            for (digest, ov_path) in missing {
+                if let Some(orig_paths) = ov_to_orig_paths.get(&ov_path) {
+                    for orig in orig_paths {
+                        remapped.push((digest.clone(), orig.clone()));
+                    }
+                } else {
+                    remapped.push((digest, ov_path));
+                }
+            }
+            Ok(LocalInvocationHydration::MissingStubs { missing: remapped })
         }
     }
 }
@@ -6394,6 +6966,63 @@ pub fn extra_marker_for_svh_diff(_input: TokenStream) -> TokenStream {
             "src/main.rs",
         ]);
 
+        // 1. Default `local_overlay_hydration = true`: returns Some(overlay) with
+        //    `has_shadow_tainted_rebuilds == false`, keeps `./target` stub untouched, and
+        //    populates real bytes inside the overlay under `overlays-direct`.
+        let res_overlay = hydrate_for_local_invocation_isolated(
+            &config,
+            LocalInvocationKind::Rustc,
+            &args,
+            dir.path(),
+            &dag_store,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let overlay = match res_overlay {
+            LocalInvocationHydration::Hydrated {
+                hydrated_count,
+                hydrated_bytes,
+                overlay,
+            } => {
+                assert_eq!(hydrated_count, 1);
+                assert_eq!(hydrated_bytes, pure_bytes.len() as u64);
+                overlay.expect("default local_overlay_hydration must return an overlay")
+            }
+            other => panic!("expected Hydrated, got {other:?}"),
+        };
+        assert!(!overlay.has_shadow_tainted_rebuilds);
+        assert!(
+            read_stub_file(&pure_rlib).unwrap().is_some(),
+            "./target stub must remain untouched in overlay mode"
+        );
+        assert_eq!(
+            fs::metadata(&pure_rlib).unwrap().modified().unwrap(),
+            t_pure
+        );
+        let ov_deps = overlay
+            .resolve_overlay_dir(&deps_dir)
+            .expect("deps_dir must be mapped in overlay");
+        assert!(
+            ov_deps.starts_with(config.client_overlays_direct_dir()),
+            "no-daemon fallback overlay must live under overlays-direct: {}",
+            ov_deps.display()
+        );
+        let ov_pure_rlib = ov_deps.join("libpure_dep-000.rlib");
+        assert!(read_stub_file(&ov_pure_rlib).unwrap().is_none());
+        assert_eq!(fs::read(&ov_pure_rlib).unwrap(), pure_bytes);
+        assert!(
+            overlay
+                .rewritten_args
+                .iter()
+                .any(|a| a == &format!("pure_dep={}", ov_pure_rlib.display()))
+        );
+        drop(overlay);
+
+        // 2. Opt-out `local_overlay_hydration = false`: returns None and hydrates `./target`
+        //    in-place while preserving `t_pure`.
+        config.client.local_overlay_hydration = false;
         let res = hydrate_for_local_invocation_isolated(
             &config,
             LocalInvocationKind::Rustc,
@@ -6413,7 +7042,10 @@ pub fn extra_marker_for_svh_diff(_input: TokenStream) -> TokenStream {
             } => {
                 assert_eq!(hydrated_count, 1);
                 assert_eq!(hydrated_bytes, pure_bytes.len() as u64);
-                assert!(overlay.is_none(), "untainted fast path must return no overlay");
+                assert!(
+                    overlay.is_none(),
+                    "untainted opt-out path must return no overlay"
+                );
             }
             other => panic!("expected Hydrated, got {other:?}"),
         }
@@ -6424,6 +7056,278 @@ pub fn extra_marker_for_svh_diff(_input: TokenStream) -> TokenStream {
             fs::metadata(&pure_rlib).unwrap().modified().unwrap(),
             t_pure
         );
+        server_task.abort();
+    }
+
+    #[test]
+    fn overlay_rewrite_emitted_dep_info_files_strips_overlay_prefix_including_spaces_and_preserves_mtime()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let space_root = dir.path().join("space root");
+        let orig_deps = space_root.join("target/shardc/debug/deps");
+        let orig_top = space_root.join("target/shardc/debug");
+        fs::create_dir_all(&orig_deps).unwrap();
+        fs::create_dir_all(&orig_top).unwrap();
+
+        let scratch = tempfile::Builder::new()
+            .prefix(".shardc-overlay-test-")
+            .tempdir_in(&space_root)
+            .unwrap();
+        let ov_deps = scratch.path().join("overlay_cas_0");
+        let ov_top = scratch.path().join("overlay_cas_1");
+        fs::create_dir_all(&ov_deps).unwrap();
+        fs::create_dir_all(&ov_top).unwrap();
+
+        let mut overlay_dir_map = HashMap::new();
+        overlay_dir_map.insert(orig_deps.clone(), ov_deps.clone());
+        overlay_dir_map.insert(orig_top.clone(), ov_top.clone());
+
+        let mut dep_info_rewrite_pairs = Vec::new();
+        record_dep_info_pair(&mut dep_info_rewrite_pairs, &ov_deps, &orig_deps);
+        record_dep_info_pair(&mut dep_info_rewrite_pairs, &ov_top, &orig_top);
+        sort_and_dedup_dep_info_pairs(&mut dep_info_rewrite_pairs);
+
+        let overlay = LocalInvocationOverlay {
+            rewritten_args: Vec::new(),
+            overlay_dir_map,
+            has_shadow_tainted_rebuilds: false,
+            dep_info_rewrite_pairs,
+            _uds_claim_guard: None,
+            _scratch_dir: scratch,
+        };
+        assert!(!overlay.dep_info_rewrite_pairs().is_empty());
+
+        let escape_spaces = |p: &Path| p.display().to_string().replace(' ', "\\ ");
+        let t_mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_123);
+
+        // Case 1: `--emit=dep-info,link` + `--out-dir` + `--crate-name` + `-C extra-filename=-abc123` -> `lib<crate><extra>.d`
+        let lib_d = orig_deps.join("libmy_lib-abc123.d");
+        let lib_d_content = format!(
+            "{orig}/libmy_lib-abc123.rlib: {ov}/libdep-1.rlib {ov_top}/libtop.rlib\n# env-dep:DEP={ov_raw}/libdep-1.rlib\n",
+            orig = escape_spaces(&orig_deps),
+            ov = escape_spaces(&ov_deps),
+            ov_top = escape_spaces(&ov_top),
+            ov_raw = ov_deps.display(),
+        );
+        fs::write(&lib_d, &lib_d_content).unwrap();
+        fs::set_permissions(&lib_d, fs::Permissions::from_mode(0o640)).unwrap();
+        fs::File::open(&lib_d)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(t_mtime))
+            .unwrap();
+
+        let lib_args = vec_args(&[
+            "--sysroot",
+            "--crate-name",
+            "--crate-name",
+            "my_lib",
+            "--emit=dep-info,link",
+            "--out-dir",
+            orig_deps.to_str().unwrap(),
+            "-C",
+            "extra-filename=-abc123",
+            "src/lib.rs",
+        ]);
+        overlay
+            .rewrite_emitted_dep_info_files(LocalInvocationKind::Rustc, &lib_args, &space_root)
+            .unwrap();
+
+        let rewritten_lib_d = fs::read_to_string(&lib_d).unwrap();
+        assert!(
+            !rewritten_lib_d.contains("overlay_cas_"),
+            "overlay prefix leaked into lib .d:\n{rewritten_lib_d}"
+        );
+        assert!(rewritten_lib_d.contains(&format!("{}/libdep-1.rlib", escape_spaces(&orig_deps))));
+        assert!(rewritten_lib_d.contains(&format!("{}/libtop.rlib", escape_spaces(&orig_top))));
+        assert!(rewritten_lib_d.contains(&format!("# env-dep:DEP={}/libdep-1.rlib", orig_deps.display())));
+        let lib_meta = fs::metadata(&lib_d).unwrap();
+        assert_eq!(lib_meta.modified().unwrap(), t_mtime);
+        assert_eq!(lib_meta.permissions().mode() & 0o777, 0o640);
+
+        // Case 2: attached `-o<path>` + explicit `--emit=dep-info=<path>` + bare `--emit dep-info` with default `out_dir = cwd`
+        let attached_out = orig_top.join("my_bin");
+        let attached_d = attached_out.with_extension("d");
+        fs::write(
+            &attached_d,
+            format!("{}: {}/libdep-2.rlib\n", escape_spaces(&attached_out), escape_spaces(&ov_deps)),
+        )
+        .unwrap();
+        let explicit_d = orig_top.join("custom.d");
+        fs::write(
+            &explicit_d,
+            format!("out: {}/libdep-3.rlib\n", escape_spaces(&ov_deps)),
+        )
+        .unwrap();
+        let cwd_default_d = space_root.join("cwd_crate.d");
+        fs::write(
+            &cwd_default_d,
+            format!("cwd_crate: {}/libdep-4.rlib\n", escape_spaces(&ov_deps)),
+        )
+        .unwrap();
+
+        let attached_args = vec_args(&[
+            "--crate-name",
+            "my_bin",
+            "--emit",
+            "dep-info,link",
+            "--emit=dep-info=target/shardc/debug/custom.d",
+            &format!("-o{}", attached_out.display()),
+            "src/main.rs",
+        ]);
+        overlay
+            .rewrite_emitted_dep_info_files(LocalInvocationKind::Rustc, &attached_args, &space_root)
+            .unwrap();
+        assert!(!fs::read_to_string(&attached_d).unwrap().contains("overlay_cas_"));
+        assert!(!fs::read_to_string(&explicit_d).unwrap().contains("overlay_cas_"));
+
+        let cwd_default_args = vec_args(&[
+            "--crate-name=cwd_crate",
+            "--emit=dep-info",
+            "src/lib.rs",
+        ]);
+        overlay
+            .rewrite_emitted_dep_info_files(
+                LocalInvocationKind::Rustc,
+                &cwd_default_args,
+                &space_root,
+            )
+            .unwrap();
+        let rewritten_cwd_d = fs::read_to_string(&cwd_default_d).unwrap();
+        assert!(!rewritten_cwd_d.contains("overlay_cas_"));
+        assert!(rewritten_cwd_d.contains(&format!("{}/libdep-4.rlib", escape_spaces(&orig_deps))));
+    }
+
+    #[tokio::test]
+    async fn hydrate_for_local_invocation_isolated_daemon_cas_hardlinks_and_holds_claim_guard() {
+        use crate::client::daemon::run_daemon_with_shutdown;
+        use crate::coordinator::{CoordinatorState, serve_coordinator_on_listener};
+        use std::os::unix::fs::MetadataExt;
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut coord_cfg = Config {
+            data_dir: Some(dir.path().join("coord_data")),
+            ..Config::default()
+        };
+        coord_cfg.coordinator.multi_tenant = false;
+        coord_cfg.coordinator.crates_io_fetch = false;
+        let state = CoordinatorState::open(&coord_cfg).unwrap();
+        let pure_bytes = b"real-cas-hardlinked-rlib-bytes".to_vec();
+        let pure_digest = state
+            .cas
+            .put_bytes(None, false, &pure_bytes, Duration::from_secs(60))
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let server_task = tokio::spawn(async move {
+            let _ = serve_coordinator_on_listener(listener, state).await;
+        });
+
+        let sock_path = dir.path().join("daemon.sock");
+        let mut config = Config {
+            data_dir: Some(dir.path().join("client_data")),
+            ..Config::default()
+        };
+        config.client.coordinator_url = coord_url;
+        config.client.daemon_socket = Some(sock_path.clone());
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let daemon_cfg = config.clone();
+        let daemon_sock = sock_path.clone();
+        let daemon_task = tokio::spawn(async move {
+            let _ = run_daemon_with_shutdown(
+                &daemon_cfg,
+                daemon_sock,
+                Duration::from_secs(30),
+                shutdown_rx,
+            )
+            .await;
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if tokio::net::UnixStream::connect(&sock_path).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let daemon = DaemonClient::for_socket(&sock_path);
+        let info = daemon.get_info(Duration::from_secs(2)).await.unwrap();
+
+        let deps_dir = dir.path().join("target/shardc/debug/deps");
+        fs::create_dir_all(&deps_dir).unwrap();
+        let pure_rlib = deps_dir.join("libpure_dep-000.rlib");
+        let real_non_stub = deps_dir.join("libreal_non_stub-111.rlib");
+        fs::write(&real_non_stub, b"non-stub-rlib").unwrap();
+        let t_pure = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_050);
+        write_stub_with_mtime(&pure_rlib, &pure_bytes, false, Some(t_pure));
+
+        let dag_store = DagStore::new(config.client_dag_dir());
+        dag_store.record(&pure_digest, &[]).unwrap();
+
+        let args = vec_args(&[
+            "--crate-name",
+            "app",
+            "--crate-type",
+            "bin",
+            "-L",
+            &format!("dependency={}", deps_dir.display()),
+            "--extern",
+            &format!("pure_dep={}", pure_rlib.display()),
+            "src/main.rs",
+        ]);
+
+        let res = hydrate_for_local_invocation_isolated(
+            &config,
+            LocalInvocationKind::Rustc,
+            &args,
+            dir.path(),
+            &dag_store,
+            Some(&daemon),
+        )
+        .await
+        .unwrap();
+
+        let overlay = match res {
+            LocalInvocationHydration::Hydrated {
+                hydrated_count,
+                hydrated_bytes,
+                overlay,
+            } => {
+                assert_eq!(hydrated_count, 1);
+                assert_eq!(hydrated_bytes, pure_bytes.len() as u64);
+                overlay.expect("daemon CAS path must return an overlay")
+            }
+            other => panic!("expected Hydrated, got {other:?}"),
+        };
+
+        assert!(!overlay.has_shadow_tainted_rebuilds);
+        assert!(overlay._uds_claim_guard.is_some());
+        assert!(
+            read_stub_file(&pure_rlib).unwrap().is_some(),
+            "./target stub must stay untouched"
+        );
+        let ov_deps = overlay.resolve_overlay_dir(&deps_dir).unwrap();
+        assert!(
+            ov_deps.starts_with(&info.overlays_dir),
+            "overlay dir {} must live inside daemon overlays_dir {}",
+            ov_deps.display(),
+            info.overlays_dir.display()
+        );
+        let ov_pure_rlib = ov_deps.join("libpure_dep-000.rlib");
+        assert_eq!(fs::read(&ov_pure_rlib).unwrap(), pure_bytes);
+        // Hardlinked to daemon CAS blob => nlink >= 2 (0 extra disk blocks).
+        assert!(
+            fs::metadata(&ov_pure_rlib).unwrap().nlink() >= 2,
+            "expected CAS hardlink nlink >= 2"
+        );
+        // Non-stub entry in deps_dir is symlinked back to orig_dir.
+        let ov_non_stub = ov_deps.join("libreal_non_stub-111.rlib");
+        assert!(ov_non_stub.symlink_metadata().unwrap().file_type().is_symlink());
+
+        drop(overlay);
+        let _ = shutdown_tx.send(());
+        let _ = daemon_task.await;
         server_task.abort();
     }
 }

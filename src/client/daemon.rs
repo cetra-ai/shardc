@@ -2393,6 +2393,62 @@ pub fn sweep_stale_staging_files(dir: &Path) -> usize {
     removed
 }
 
+const OVERLAY_STALE_MAX_AGE: Duration = Duration::from_secs(6 * 3600);
+
+/// Removes orphaned `.shardc-overlay-<pid>-*` and `.shardc-shadow-overlay-*` directories
+/// whose owning process is confirmed dead (`ESRCH`) or whose mtime is older than 6 hours.
+/// Uses non-following `file_type()` and `symlink_metadata()` so symlinks are never traversed.
+fn sweep_stale_overlay_dirs(overlays_dir: &Path) -> usize {
+    let entries = match std::fs::read_dir(overlays_dir) {
+        Ok(rd) => rd,
+        Err(_) => return 0,
+    };
+    let my_pid = std::process::id();
+    let now = std::time::SystemTime::now();
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !name.starts_with(".shardc-overlay-") && !name.starts_with(".shardc-shadow-overlay-") {
+            continue;
+        }
+
+        let dead_pid = name
+            .strip_prefix(".shardc-overlay-")
+            .and_then(|rest| rest.split('-').next())
+            .and_then(|pid_str| pid_str.parse::<libc::pid_t>().ok())
+            .filter(|&pid| pid > 0 && (pid as u32) != my_pid)
+            .is_some_and(|pid| {
+                let rc = unsafe { libc::kill(pid, 0) };
+                rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            });
+
+        let should_remove = if dead_pid {
+            true
+        } else {
+            std::fs::symlink_metadata(entry.path())
+                .ok()
+                .filter(|m| m.file_type().is_dir())
+                .and_then(|m| m.modified().ok())
+                .and_then(|mtime| now.duration_since(mtime).ok())
+                .is_some_and(|age| age > OVERLAY_STALE_MAX_AGE)
+        };
+
+        if should_remove && std::fs::remove_dir_all(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 fn maybe_sweep_staging_dir(state: &DaemonState, dir: &Path) {
     let newly_inserted = {
         let mut set = state
@@ -5199,11 +5255,14 @@ pub async fn run_daemon_with_shutdown(
     let client_cas_key = Config::resolved_client_cas_key(&socket_path, &transport);
     let overlays_dir = config.client_overlays_dir_for_key(&client_cas_key);
     let overlays_dir_bg = overlays_dir.clone();
+    let overlays_direct_dir_bg = config.client_overlays_direct_dir();
     let local_cas_max_bytes = config.client.local_cas_max_bytes;
     let candidate_cas_dir =
         (local_cas_max_bytes > 0).then(|| config.client_cas_dir_for_key(&client_cas_key));
     let (local_cas, client_cas_dir) = tokio::task::spawn_blocking(move || {
         let _ = std::fs::create_dir_all(&overlays_dir_bg);
+        let _ = sweep_stale_overlay_dirs(&overlays_dir_bg);
+        let _ = sweep_stale_overlay_dirs(&overlays_direct_dir_bg);
         match candidate_cas_dir {
             Some(cas_dir) => match CasStore::open(
                 cas_dir.clone(),
@@ -27286,6 +27345,48 @@ esac
         assert!(!dead_path.exists());
         assert!(live_path.exists());
         assert!(unrelated_path.exists());
+    }
+
+    #[test]
+    fn sweep_stale_overlay_dirs_removes_dead_pid_and_old_dirs_while_keeping_live_pid() {
+        let dir = tempfile::tempdir().unwrap();
+        let dead_dir = dir.path().join(".shardc-overlay-99999999-dead");
+        let live_dir = dir
+            .path()
+            .join(format!(".shardc-overlay-{}-live", std::process::id()));
+        let old_shadow_dir = dir.path().join(".shardc-shadow-overlay-old");
+        let fresh_shadow_dir = dir.path().join(".shardc-shadow-overlay-fresh");
+        let unrelated_dir = dir.path().join("unrelated-dir");
+        let target_dir = dir.path().join("symlink-target");
+        let symlink_overlay = dir.path().join(".shardc-overlay-99999999-symlink");
+
+        std::fs::create_dir_all(&dead_dir).unwrap();
+        std::fs::write(dead_dir.join("marker.txt"), b"dead").unwrap();
+        std::fs::create_dir_all(&live_dir).unwrap();
+        std::fs::write(live_dir.join("marker.txt"), b"live").unwrap();
+        std::fs::create_dir_all(&old_shadow_dir).unwrap();
+        std::fs::write(old_shadow_dir.join("marker.txt"), b"old").unwrap();
+        std::fs::create_dir_all(&fresh_shadow_dir).unwrap();
+        std::fs::create_dir_all(&unrelated_dir).unwrap();
+        std::fs::create_dir_all(&target_dir).unwrap();
+        std::fs::write(target_dir.join("keep.txt"), b"keep").unwrap();
+        std::os::unix::fs::symlink(&target_dir, &symlink_overlay).unwrap();
+
+        let old_mtime = std::time::SystemTime::now() - Duration::from_secs(7 * 3600);
+        std::fs::File::open(&old_shadow_dir)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(old_mtime))
+            .unwrap();
+
+        let removed = sweep_stale_overlay_dirs(dir.path());
+        assert_eq!(removed, 2);
+        assert!(!dead_dir.exists());
+        assert!(!old_shadow_dir.exists());
+        assert!(live_dir.exists());
+        assert!(fresh_shadow_dir.exists());
+        assert!(unrelated_dir.exists());
+        assert!(symlink_overlay.symlink_metadata().is_ok());
+        assert!(target_dir.join("keep.txt").exists());
     }
 
     #[test]

@@ -138,6 +138,7 @@ pub struct ClientConfig {
     pub local_ac_max_entries: u64,
     pub local_ac_max_bytes: u64,
     pub local_cas_max_bytes: u64,
+    pub local_overlay_hydration: bool,
 }
 
 impl Default for ClientConfig {
@@ -190,6 +191,7 @@ impl Default for ClientConfig {
             local_ac_max_entries: 50_000,
             local_ac_max_bytes: 256 * 1024 * 1024,
             local_cas_max_bytes: DEFAULT_CLIENT_LOCAL_CAS_MAX_BYTES,
+            local_overlay_hydration: true,
         }
     }
 }
@@ -848,6 +850,10 @@ impl Config {
         if let Some(val) = env("SHARDC_CLIENT_LOCAL_CAS_MAX_BYTES") {
             config.client.local_cas_max_bytes =
                 parse_env_int::<u64>("SHARDC_CLIENT_LOCAL_CAS_MAX_BYTES", &val)?;
+        }
+        if let Some(val) = env("SHARDC_LOCAL_OVERLAY_HYDRATION") {
+            config.client.local_overlay_hydration =
+                parse_env_bool("SHARDC_LOCAL_OVERLAY_HYDRATION", &val)?;
         }
         if let Some(val) = env("SHARDC_WORKER_CAS_LISTEN") {
             config.worker.cas_listen = Some(val);
@@ -1692,6 +1698,12 @@ impl Config {
         self.resolved_data_dir()
             .join("client")
             .join(format!("overlays-{key}"))
+    }
+
+    pub fn client_overlays_direct_dir(&self) -> PathBuf {
+        self.resolved_data_dir()
+            .join("client")
+            .join("overlays-direct")
     }
 
     pub fn worker_codegen_plugins_dir(&self) -> PathBuf {
@@ -5898,6 +5910,56 @@ async_c_cache_puts = false
         assert_eq!(
             Config::resolved_client_cas_key(custom_a_equiv, &default_transport),
             key_a
+        );
+    }
+
+    #[test]
+    fn client_local_overlay_hydration_default_and_env_override() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert!(default_cfg.client.local_overlay_hydration);
+        assert_eq!(
+            default_cfg.client_overlays_direct_dir(),
+            default_cfg
+                .resolved_data_dir()
+                .join("client")
+                .join("overlays-direct")
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("m3b_overlay_hydration.toml");
+        std::fs::write(
+            &cfg_path,
+            "data_dir = \"/tmp/shardc-custom-overlays\"\n\
+             [client]\n\
+             local_overlay_hydration = false\n",
+        )
+        .unwrap();
+        let toml_cfg = Config::load_with_env(Some(&cfg_path), &|_| None).unwrap();
+        assert!(!toml_cfg.client.local_overlay_hydration);
+        assert_eq!(
+            toml_cfg.client_overlays_direct_dir(),
+            PathBuf::from("/tmp/shardc-custom-overlays/client/overlays-direct")
+        );
+
+        let env_enable = Config::load_with_env(Some(&cfg_path), &|k| {
+            (k == "SHARDC_LOCAL_OVERLAY_HYDRATION").then(|| "1".to_string())
+        })
+        .unwrap();
+        assert!(env_enable.client.local_overlay_hydration);
+
+        let env_disable = Config::load_with_env(None, &|k| {
+            (k == "SHARDC_LOCAL_OVERLAY_HYDRATION").then(|| "0".to_string())
+        })
+        .unwrap();
+        assert!(!env_disable.client.local_overlay_hydration);
+
+        let err = Config::load_with_env(None, &|k| {
+            (k == "SHARDC_LOCAL_OVERLAY_HYDRATION").then(|| "not-a-bool".to_string())
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("SHARDC_LOCAL_OVERLAY_HYDRATION"),
+            "expected error to mention SHARDC_LOCAL_OVERLAY_HYDRATION, got: {err}"
         );
     }
 }
