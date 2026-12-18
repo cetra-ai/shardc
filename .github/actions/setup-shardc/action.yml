@@ -41,19 +41,20 @@ inputs:
 outputs:
   binary-path:
     description: 'Path to the installed shardc binary'
-    value: ${{ steps.install.outputs.binary-path }}
+    value: ${{ runner.os == 'Windows' && steps.install-windows.outputs.binary-path || steps.install-unix.outputs.binary-path }}
   config-path:
     description: 'Path to the generated shardc config file'
-    value: ${{ steps.auth.outputs.config-path }}
+    value: ${{ runner.os == 'Windows' && steps.auth-windows.outputs.config-path || steps.auth-unix.outputs.config-path }}
   token-file:
     description: 'Path to the 0600 bearer token file'
-    value: ${{ steps.auth.outputs.token-file }}
+    value: ${{ runner.os == 'Windows' && steps.auth-windows.outputs.token-file || steps.auth-unix.outputs.token-file }}
 
 runs:
   using: 'composite'
   steps:
-    - id: install
+    - id: install-unix
       name: Install shardc
+      if: runner.os != 'Windows'
       shell: bash
       env:
         SHARDC_VERSION: ${{ inputs.version }}
@@ -71,8 +72,39 @@ runs:
         fi
         printf 'binary-path=%s/shardc\n' "$INSTALL_DIR" >> "$GITHUB_OUTPUT"
 
-    - id: auth
+    - id: install-windows
+      name: Install shardc (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        SHARDC_VERSION: ${{ inputs.version }}
+        SHARDC_REPO: ${{ inputs.repository }}
+        SHARDC_DOWNLOAD_BASE_URL: ${{ inputs.download-base-url }}
+        CONFIGURE_CARGO: ${{ inputs.configure-cargo }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $installDir = Join-Path (Join-Path $env:RUNNER_TEMP 'shardc') 'bin'
+        $shimDir = Join-Path (Join-Path $env:RUNNER_TEMP 'shardc') 'shims'
+        $installScript = [System.IO.Path]::GetFullPath((Join-Path $env:GITHUB_ACTION_PATH '..\..\..\scripts\install.ps1'))
+        $env:SHARDC_INSTALL_DIR = $installDir
+        $env:SHARDC_SHIM_DIR = $shimDir
+        $env:SHARDC_MODIFY_PATH = '0'
+        $env:SHARDC_NO_SHIM = if ($env:CONFIGURE_CARGO -eq 'true') { '0' } else { '1' }
+        $global:LASTEXITCODE = 0
+        & $installScript
+        if ($LASTEXITCODE -ne 0) {
+          exit $LASTEXITCODE
+        }
+        Add-Content -LiteralPath $env:GITHUB_PATH -Value $installDir -Encoding utf8NoBOM
+        if ($env:CONFIGURE_CARGO -eq 'true') {
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $shimDir -Encoding utf8NoBOM
+        }
+        $binPath = Join-Path $installDir 'shardc.exe'
+        Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "binary-path=$binPath" -Encoding utf8NoBOM
+
+    - id: auth-unix
       name: Authenticate shardc
+      if: runner.os != 'Windows'
       shell: bash
       env:
         _SHARDC_INPUT_TOKEN: ${{ inputs.token }}
@@ -80,7 +112,7 @@ runs:
         TLS_CA_CERT: ${{ inputs.tls-ca-cert }}
         ALLOW_INSECURE: ${{ inputs.allow-insecure-http-token }}
         CONFIGURE_CARGO: ${{ inputs.configure-cargo }}
-        BIN_PATH: ${{ steps.install.outputs.binary-path }}
+        BIN_PATH: ${{ steps.install-unix.outputs.binary-path }}
       run: |
         set -euo pipefail
 
@@ -123,13 +155,75 @@ runs:
         printf 'config-path=%s\n' "$CONFIG_PATH" >> "$GITHUB_OUTPUT"
         printf 'token-file=%s\n' "$TOKEN_PATH" >> "$GITHUB_OUTPUT"
 
-    - id: doctor
+    - id: auth-windows
+      name: Authenticate shardc (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        _SHARDC_INPUT_TOKEN: ${{ inputs.token }}
+        COORDINATOR_URL: ${{ inputs.coordinator-url }}
+        TLS_CA_CERT: ${{ inputs.tls-ca-cert }}
+        ALLOW_INSECURE: ${{ inputs.allow-insecure-http-token }}
+        CONFIGURE_CARGO: ${{ inputs.configure-cargo }}
+        BIN_PATH: ${{ steps.install-windows.outputs.binary-path }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $token = $env:_SHARDC_INPUT_TOKEN
+        if ([string]::IsNullOrEmpty($token)) {
+          [Console]::Error.WriteLine('error: token input must not be empty')
+          exit 1
+        }
+        if ($token.Contains("`n") -or $token.Contains("`r")) {
+          [Console]::Error.WriteLine('error: token input must not contain newline or carriage-return characters')
+          exit 1
+        }
+        Write-Output "::add-mask::$token"
+        $authDir = Join-Path (Join-Path $env:RUNNER_TEMP 'shardc') 'auth'
+        New-Item -ItemType Directory -Path $authDir -Force | Out-Null
+        $configPath = Join-Path $authDir 'config.toml'
+        $tokenPath = Join-Path $authDir 'token'
+        $loginArgs = @('--config', $configPath, 'login', '--coordinator', $env:COORDINATOR_URL, '--token-out', $tokenPath, '--token-stdin')
+        if (-not [string]::IsNullOrEmpty($env:TLS_CA_CERT)) {
+          $loginArgs += @('--tls-ca-cert', $env:TLS_CA_CERT)
+        }
+        if ($env:ALLOW_INSECURE -eq 'true') {
+          $loginArgs += '--allow-insecure-http-token'
+        }
+        $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+        $global:LASTEXITCODE = 0
+        $token | & $env:BIN_PATH @loginArgs
+        if ($LASTEXITCODE -ne 0) {
+          exit $LASTEXITCODE
+        }
+        Add-Content -LiteralPath $env:GITHUB_ENV -Value "SHARDC_CONFIG=$configPath" -Encoding utf8NoBOM
+        if ($env:CONFIGURE_CARGO -eq 'true') {
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value 'CARGO_INCREMENTAL=0' -Encoding utf8NoBOM
+        }
+        Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "config-path=$configPath" -Encoding utf8NoBOM
+        Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "token-file=$tokenPath" -Encoding utf8NoBOM
+
+    - id: doctor-unix
       name: Run shardc doctor
-      if: inputs.run-doctor == 'true'
+      if: inputs.run-doctor == 'true' && runner.os != 'Windows'
       shell: bash
       env:
-        BIN_PATH: ${{ steps.install.outputs.binary-path }}
-        CONFIG_PATH: ${{ steps.auth.outputs.config-path }}
+        BIN_PATH: ${{ steps.install-unix.outputs.binary-path }}
+        CONFIG_PATH: ${{ steps.auth-unix.outputs.config-path }}
       run: |
         set -euo pipefail
         "$BIN_PATH" --config "$CONFIG_PATH" doctor
+
+    - id: doctor-windows
+      name: Run shardc doctor (Windows)
+      if: inputs.run-doctor == 'true' && runner.os == 'Windows'
+      shell: pwsh
+      env:
+        BIN_PATH: ${{ steps.install-windows.outputs.binary-path }}
+        CONFIG_PATH: ${{ steps.auth-windows.outputs.config-path }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $global:LASTEXITCODE = 0
+        & $env:BIN_PATH --config $env:CONFIG_PATH doctor
+        if ($LASTEXITCODE -ne 0) {
+          exit $LASTEXITCODE
+        }
