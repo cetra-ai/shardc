@@ -1710,7 +1710,7 @@ fn spawn_remote_obj_save(
                     &obj_bytes,
                     Some(&target_triple),
                 ),
-                "remote .o for {cgu_id_c} is not valid ELF/Mach-O object for {target_triple}"
+                "remote .o for {cgu_id_c} is not valid ELF/Mach-O/COFF object for {target_triple}"
             );
             let obj_path = bc_obj_dir.join(format!("{cgu_id_c}.o"));
             atomic_write_file(&bc_obj_dir, &obj_path, &obj_bytes)?;
@@ -1930,12 +1930,12 @@ async fn reconcile_and_repack_bitcode_rlibs(
     target_triple: &str,
     llvm_ar_bin: Option<&Path>,
 ) -> anyhow::Result<()> {
-    let use_darwin_format = crate::worker::toolchain::is_darwin_target(target_triple);
+    let archive_format = crate::worker::bitcode::RlibArchiveFormat::from_target_triple(target_triple);
     anyhow::ensure!(
-        !use_darwin_format || llvm_ar_bin.is_some(),
-        "Darwin .rlib repacking requires llvm-ar binary (fail-closed)"
+        !archive_format.requires_llvm_ar() || llvm_ar_bin.is_some(),
+        "{archive_format:?} .rlib repacking requires llvm-ar binary (fail-closed)"
     );
-    let ar_bin: Option<PathBuf> = if use_darwin_format {
+    let ar_bin: Option<PathBuf> = if archive_format.requires_llvm_ar() {
         llvm_ar_bin.map(Path::to_path_buf)
     } else {
         None
@@ -2051,11 +2051,11 @@ async fn reconcile_and_repack_bitcode_rlibs(
         let rlib_c = rlib_path;
         let ar_bin_repack = ar_bin.clone();
         tokio::task::spawn_blocking(move || {
-            crate::worker::bitcode::repack_rlib_with_objects_for_target(
+            crate::worker::bitcode::repack_rlib_with_objects_for_format(
                 &rlib_c,
                 &replacements,
                 ar_bin_repack.as_deref(),
-                use_darwin_format,
+                archive_format,
             )
         })
         .await

@@ -175,20 +175,28 @@ pub fn validate_bitcode_cgu_id(cgu_id: &str) -> bool {
 }
 
 /// Validates a compiled bitcode object buffer for `target_triple`:
-/// - `Some(t)` where `is_darwin_target(t)`: delegates to
-///   `crate::worker::clang::is_valid_object_for_target(bytes, t)` (ARM64 Mach-O `MH_OBJECT`).
-/// - `Some(_)` (non-Darwin): delegates to `crate::elf::is_elf_bytes(bytes)`.
+/// - `Some(t)` where `is_darwin_target(t) || t.ends_with("-windows-msvc")`: delegates to
+///   `crate::worker::clang::is_valid_object_for_target(bytes, t)` (ARM64 Mach-O `MH_OBJECT` or
+///   x86_64 COFF relocatable object).
+/// - `Some(_)` (non-Darwin, non-MSVC): delegates to `crate::elf::is_elf_bytes(bytes)`.
 /// - `None` (peer `CompileBitcodeCgu` worker without full triple):
-///   `crate::elf::is_elf_bytes(bytes) || crate::worker::clang::is_valid_object_for_target(bytes, "aarch64-apple-darwin")`.
+///   `crate::elf::is_elf_bytes(bytes) || crate::worker::clang::is_valid_object_for_target(bytes, "aarch64-apple-darwin") || crate::worker::clang::is_valid_object_for_target(bytes, "x86_64-pc-windows-msvc")`.
 pub fn is_valid_bitcode_object_bytes(bytes: &[u8], target_triple: Option<&str>) -> bool {
     match target_triple {
-        Some(t) if crate::worker::toolchain::is_darwin_target(t) => {
+        Some(t)
+            if crate::worker::toolchain::is_darwin_target(t)
+                || t.ends_with("-windows-msvc") =>
+        {
             crate::worker::clang::is_valid_object_for_target(bytes, t)
         }
         Some(_) => crate::elf::is_elf_bytes(bytes),
         None => {
             crate::elf::is_elf_bytes(bytes)
                 || crate::worker::clang::is_valid_object_for_target(bytes, "aarch64-apple-darwin")
+                || crate::worker::clang::is_valid_object_for_target(
+                    bytes,
+                    "x86_64-pc-windows-msvc",
+                )
         }
     }
 }
@@ -743,20 +751,51 @@ pub fn extract_rlib_member(rlib_path: &Path, member_name: &str) -> anyhow::Resul
     extract_rlib_member_with_ar(rlib_path, member_name, None)
 }
 
-/// Archive repacking accepting an optional custom `ar` binary and Darwin format flag:
-/// - When `use_darwin_format` is `true`, fails closed if `ar_bin` is `None`, uses `ar_bin` for
-///   `list_rlib_members_with_ar`, `extract_rlib_member_with_ar`, and repacks via
-///   `<ar_bin> --format=darwin rcsD <tmp_rlib> <objs...>`.
-/// - When `use_darwin_format` is `false`, uses `ar_bin.unwrap_or(Path::new("ar"))` with `rcsD`.
-pub fn repack_rlib_with_objects_for_target(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RlibArchiveFormat {
+    Gnu,
+    Darwin,
+    Coff,
+}
+
+impl RlibArchiveFormat {
+    pub fn from_target_triple(target_triple: &str) -> Self {
+        if crate::worker::toolchain::is_darwin_target(target_triple) {
+            Self::Darwin
+        } else if target_triple.ends_with("-windows-msvc") {
+            Self::Coff
+        } else {
+            Self::Gnu
+        }
+    }
+
+    pub fn requires_llvm_ar(self) -> bool {
+        matches!(self, Self::Darwin | Self::Coff)
+    }
+
+    pub fn llvm_ar_format_arg(self) -> Option<&'static str> {
+        match self {
+            Self::Gnu => None,
+            Self::Darwin => Some("--format=darwin"),
+            Self::Coff => Some("--format=coff"),
+        }
+    }
+}
+
+/// Archive repacking accepting an optional custom `ar` binary and explicit [`RlibArchiveFormat`]:
+/// - When `format.requires_llvm_ar()` is `true`, fails closed if `ar_bin` is `None`, uses `ar_bin`
+///   for `list_rlib_members_with_ar`, `extract_rlib_member_with_ar`, and repacks via
+///   `<ar_bin> [--format=darwin|--format=coff] rcsD <tmp_rlib> <objs...>`.
+/// - When `format` is `RlibArchiveFormat::Gnu`, uses `ar_bin.unwrap_or(Path::new("ar"))` with `rcsD`.
+pub fn repack_rlib_with_objects_for_format(
     rlib_path: &Path,
     replacements: &HashMap<String, PathBuf>,
     ar_bin: Option<&Path>,
-    use_darwin_format: bool,
+    format: RlibArchiveFormat,
 ) -> anyhow::Result<()> {
-    let resolved_ar: &Path = if use_darwin_format {
+    let resolved_ar: &Path = if format.requires_llvm_ar() {
         ar_bin.ok_or_else(|| {
-            anyhow::anyhow!("Darwin .rlib repacking requires llvm-ar binary (fail-closed)")
+            anyhow::anyhow!("{format:?} .rlib repacking requires llvm-ar binary (fail-closed)")
         })?
     } else {
         ar_bin.unwrap_or_else(|| Path::new("ar"))
@@ -821,8 +860,8 @@ pub fn repack_rlib_with_objects_for_target(
 
         let mut ar_args: Vec<&std::ffi::OsStr> =
             Vec::with_capacity(3 + staged_paths.len());
-        if use_darwin_format {
-            ar_args.push(std::ffi::OsStr::new("--format=darwin"));
+        if let Some(flag) = format.llvm_ar_format_arg() {
+            ar_args.push(std::ffi::OsStr::new(flag));
         }
         ar_args.push(std::ffi::OsStr::new("rcsD"));
         ar_args.push(tmp_rlib_path.as_os_str());
@@ -869,6 +908,23 @@ pub fn repack_rlib_with_objects_for_target(
     Ok(())
 }
 
+/// Archive repacking accepting an optional custom `ar` binary and Darwin format flag:
+/// - When `use_darwin_format` is `true`, delegates to `RlibArchiveFormat::Darwin`.
+/// - When `use_darwin_format` is `false`, delegates to `RlibArchiveFormat::Gnu`.
+pub fn repack_rlib_with_objects_for_target(
+    rlib_path: &Path,
+    replacements: &HashMap<String, PathBuf>,
+    ar_bin: Option<&Path>,
+    use_darwin_format: bool,
+) -> anyhow::Result<()> {
+    let format = if use_darwin_format {
+        RlibArchiveFormat::Darwin
+    } else {
+        RlibArchiveFormat::Gnu
+    };
+    repack_rlib_with_objects_for_format(rlib_path, replacements, ar_bin, format)
+}
+
 /// Replaces `.rcgu.o` members in `rlib_path` deterministically via `ar rcsD` and verifies zero
 /// `*.rcgu.o` members start with `LLVM_BITCODE_MAGIC` (`42 43 c0 de`).
 pub fn repack_rlib_with_objects(
@@ -894,6 +950,10 @@ mod linux_impl {
 
     fn is_darwin_module_triple(triple: &str) -> bool {
         triple.contains("-darwin") || triple.contains("-apple-")
+    }
+
+    pub(super) fn is_windows_msvc_module_triple(triple: &str) -> bool {
+        triple.contains("-windows-msvc")
     }
 
     #[allow(non_snake_case)]
@@ -1388,7 +1448,13 @@ mod linux_impl {
             dispose: rt.LLVMDisposePassBuilderOptions,
         };
 
-        let is_darwin_module = is_darwin_module_triple(&triple_cstr.to_string_lossy());
+        let triple_str = triple_cstr.to_string_lossy();
+        let is_darwin_module = is_darwin_module_triple(&triple_str);
+        let is_windows_msvc_module = is_windows_msvc_module_triple(&triple_str);
+        anyhow::ensure!(
+            !(spec.embed_bitcode && is_windows_msvc_module),
+            "COFF bitcode compilation does not support embed_bitcode=true (fail-closed)"
+        );
         if spec.embed_bitcode && is_darwin_module {
             if let Err(msg) =
                 run_llvm_passes_once(&rt, module.ptr, tm.ptr, pb_opts.ptr, opt_pass)?
@@ -1825,7 +1891,7 @@ pub async fn compile_bc_to_obj_in_sandbox(
                 let obj_bytes = compile_bc_to_obj(&llvm_lib_path, &bc_bytes, &spec)?;
                 anyhow::ensure!(
                     is_valid_bitcode_object_bytes(&obj_bytes, target_triple_owned.as_deref()),
-                    "compile_bc_to_obj output is empty or not a valid ELF/Mach-O object ({} bytes)",
+                    "compile_bc_to_obj output is empty or not a valid ELF/Mach-O/COFF object ({} bytes)",
                     obj_bytes.len()
                 );
                 Ok(obj_bytes)
@@ -3303,5 +3369,214 @@ fn main() {
         assert!(!validate_bitcode_cgu_id(
             &"a".repeat(crate::guest_proto::MAX_BITCODE_CGU_ID_BYTES + 1)
         ));
+    }
+
+    fn make_minimal_valid_coff_x86_64_obj() -> Vec<u8> {
+        let mut buf = vec![0u8; 20 + 40 + 4];
+        // IMAGE_FILE_HEADER: Machine = AMD64 (0x8664), NumberOfSections = 1, PtrToSymtab = 0, NumSymbols = 0, OptHdr = 0
+        buf[0..2].copy_from_slice(&0x8664u16.to_le_bytes());
+        buf[2..4].copy_from_slice(&1u16.to_le_bytes());
+        // IMAGE_SECTION_HEADER: ".text"
+        buf[20..28].copy_from_slice(b".text\0\0\0");
+        buf[36..40].copy_from_slice(&4u32.to_le_bytes()); // SizeOfRawData = 4
+        buf[40..44].copy_from_slice(&60u32.to_le_bytes()); // PointerToRawData = 60
+        buf[56..60].copy_from_slice(&0x6000_0020u32.to_le_bytes()); // CNT_CODE | MEM_EXECUTE | MEM_READ
+        buf[60..64].copy_from_slice(&[0xc3, 0x90, 0x90, 0x90]);
+        buf
+    }
+
+    #[test]
+    fn is_valid_bitcode_object_bytes_accepts_coff_x86_64_for_windows_msvc_and_none_triple() {
+        let coff = make_minimal_valid_coff_x86_64_obj();
+        assert!(is_valid_bitcode_object_bytes(
+            &coff,
+            Some("x86_64-pc-windows-msvc")
+        ));
+        assert!(is_valid_bitcode_object_bytes(&coff, None));
+        assert!(!is_valid_bitcode_object_bytes(
+            &coff,
+            Some("x86_64-unknown-linux-gnu")
+        ));
+        assert!(!is_valid_bitcode_object_bytes(
+            &coff,
+            Some("aarch64-apple-darwin")
+        ));
+        assert!(!is_valid_bitcode_object_bytes(
+            &coff,
+            Some("aarch64-pc-windows-msvc")
+        ));
+        assert!(!is_valid_bitcode_object_bytes(
+            b"MZ\x90\x00not-a-coff-object",
+            Some("x86_64-pc-windows-msvc")
+        ));
+        assert!(!is_valid_bitcode_object_bytes(
+            b"MZ\x90\x00not-a-coff-object",
+            None
+        ));
+    }
+
+    #[test]
+    fn rlib_archive_format_and_windows_msvc_module_triple_detection() {
+        assert_eq!(
+            RlibArchiveFormat::from_target_triple("x86_64-unknown-linux-gnu"),
+            RlibArchiveFormat::Gnu
+        );
+        assert!(!RlibArchiveFormat::Gnu.requires_llvm_ar());
+        assert_eq!(RlibArchiveFormat::Gnu.llvm_ar_format_arg(), None);
+
+        assert_eq!(
+            RlibArchiveFormat::from_target_triple("aarch64-apple-darwin"),
+            RlibArchiveFormat::Darwin
+        );
+        assert!(RlibArchiveFormat::Darwin.requires_llvm_ar());
+        assert_eq!(
+            RlibArchiveFormat::Darwin.llvm_ar_format_arg(),
+            Some("--format=darwin")
+        );
+
+        assert_eq!(
+            RlibArchiveFormat::from_target_triple("x86_64-pc-windows-msvc"),
+            RlibArchiveFormat::Coff
+        );
+        assert!(RlibArchiveFormat::Coff.requires_llvm_ar());
+        assert_eq!(
+            RlibArchiveFormat::Coff.llvm_ar_format_arg(),
+            Some("--format=coff")
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            assert!(linux_impl::is_windows_msvc_module_triple(
+                "x86_64-pc-windows-msvc"
+            ));
+            assert!(linux_impl::is_windows_msvc_module_triple(
+                "x86_64-pc-windows-msvc19.38.0"
+            ));
+            assert!(!linux_impl::is_windows_msvc_module_triple(
+                "x86_64-unknown-linux-gnu"
+            ));
+            assert!(!linux_impl::is_windows_msvc_module_triple(
+                "aarch64-apple-darwin"
+            ));
+        }
+    }
+
+    #[test]
+    fn repack_rlib_with_objects_for_format_coff_requires_llvm_ar_and_repacks_coff_archive() {
+        let dir = TempDir::new().unwrap();
+        let long_member = "long_crate_name_test.rcgu.o";
+        let rlib_path = dir.path().join("libcoff_test.rlib");
+
+        // 1. Fail-closed when ar_bin is None for RlibArchiveFormat::Coff.
+        let mut fake_replacements = HashMap::new();
+        fake_replacements.insert(long_member.to_string(), dir.path().join("missing.o"));
+        let err = repack_rlib_with_objects_for_format(
+            &rlib_path,
+            &fake_replacements,
+            None,
+            RlibArchiveFormat::Coff,
+        )
+        .expect_err("Coff format without llvm-ar must fail closed");
+        assert!(
+            err.to_string().contains("requires llvm-ar"),
+            "unexpected error: {err:#}"
+        );
+
+        // 2. When llvm-ar is available on the test host, construct a synthetic COFF .rlib via
+        //    `<llvm-ar> --format=coff rcSD` containing lib.rmeta + >16-char bitcode member,
+        //    repack with a valid COFF x86_64 .obj, and verify no bitcode + `\0` longname table.
+        let Some(llvm_ar) = crate::worker::toolchain::discover_darwin_llvm_ar(None) else {
+            eprintln!(
+                "skipping live llvm-ar COFF repack check: no llvm-ar installed on test host"
+            );
+            return;
+        };
+
+        let rmeta_src = dir.path().join("lib.rmeta");
+        std::fs::write(&rmeta_src, b"rust\0\0\0\x01metadata").unwrap();
+        let bc_src = dir.path().join(long_member);
+        let mut fake_bc = LLVM_BITCODE_MAGIC.to_vec();
+        fake_bc.extend_from_slice(&[0u8; 16]);
+        std::fs::write(&bc_src, &fake_bc).unwrap();
+
+        let init_out = Command::new(&llvm_ar)
+            .args(["--format=coff", "rcSD"])
+            .arg(&rlib_path)
+            .arg(&rmeta_src)
+            .arg(&bc_src)
+            .output()
+            .expect("failed to invoke llvm-ar --format=coff rcSD");
+        assert!(
+            init_out.status.success(),
+            "llvm-ar --format=coff rcSD failed: {}",
+            String::from_utf8_lossy(&init_out.stderr)
+        );
+
+        let valid_coff_obj = make_minimal_valid_coff_x86_64_obj();
+        let obj_path = dir.path().join("compiled_cgu0.o");
+        std::fs::write(&obj_path, &valid_coff_obj).unwrap();
+
+        let mut replacements = HashMap::new();
+        replacements.insert(long_member.to_string(), obj_path);
+
+        repack_rlib_with_objects_for_format(
+            &rlib_path,
+            &replacements,
+            Some(&llvm_ar),
+            RlibArchiveFormat::Coff,
+        )
+        .expect("Coff repack with llvm-ar must succeed");
+
+        let members = list_rlib_members_with_ar(&rlib_path, Some(&llvm_ar))
+            .expect("list_rlib_members_with_ar must succeed");
+        assert!(members.contains(&"lib.rmeta".to_string()));
+        assert!(members.contains(&long_member.to_string()));
+
+        let extracted = extract_rlib_member_with_ar(&rlib_path, long_member, Some(&llvm_ar))
+            .expect("extract_rlib_member_with_ar must succeed");
+        assert_eq!(extracted, valid_coff_obj);
+
+        let rlib_bytes = std::fs::read(&rlib_path).unwrap();
+        let mut cursor = std::io::Cursor::new(&rlib_bytes);
+        crate::worker::guest_verify::verify_rlib_has_no_bitcode_members(
+            &mut cursor,
+            rlib_bytes.len() as u64,
+            "libcoff_test.rlib",
+        )
+        .expect("verify_rlib_has_no_bitcode_members must accept repacked COFF .rlib");
+
+        // Verify the `//` longname table uses `\0`-terminated COFF entries.
+        let mut pos = 8usize;
+        let mut found_coff_longnames = false;
+        while pos + 60 <= rlib_bytes.len() {
+            let hdr = &rlib_bytes[pos..pos + 60];
+            let name = &hdr[0..16];
+            let size_str = std::str::from_utf8(&hdr[48..58]).unwrap().trim();
+            let size: usize = size_str.parse().unwrap();
+            let payload_start = pos + 60;
+            let payload_end = payload_start + size;
+            if name.starts_with(b"// ") || name == b"//              " {
+                let raw_payload = &rlib_bytes[payload_start..payload_end];
+                let payload = raw_payload.strip_suffix(b"\n").unwrap_or(raw_payload);
+                assert!(
+                    payload.ends_with(b"\0") && !payload.contains(&b'\n'),
+                    "expected COFF NUL-terminated `//` longname table, got {raw_payload:?}"
+                );
+                assert!(
+                    payload
+                        .windows(long_member.len() + 1)
+                        .any(|w| &w[..long_member.len()] == long_member.as_bytes()
+                            && w[long_member.len()] == 0),
+                    "expected {long_member} NUL-terminated in `//` table: {payload:?}"
+                );
+                found_coff_longnames = true;
+                break;
+            }
+            pos = payload_end + (size & 1);
+        }
+        assert!(
+            found_coff_longnames,
+            "expected `//` longname member in repacked COFF .rlib"
+        );
     }
 }

@@ -1145,7 +1145,9 @@ async fn execute_rustc_job(
                 return;
             }
         };
-        let llvm_ar_bin = if is_darwin_target(&req.target_triple) {
+        let llvm_ar_bin = if is_darwin_target(&req.target_triple)
+            || req.target_triple.ends_with("-windows-msvc")
+        {
             state.resolve_llvm_ar_bin().await
         } else {
             None

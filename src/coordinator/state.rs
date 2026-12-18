@@ -4007,7 +4007,8 @@ impl CoordinatorState {
         let requires_ws_manifest = request_has_ws_manifest(req) && !requires_real_ws_manifest;
         let require_cranelift = request_requires_cranelift(req);
         let require_darwin_dsymutil = crate::action_key::request_requires_darwin_dsymutil(req);
-        let require_darwin_llvm_ar = crate::worker::toolchain::is_darwin_target(&req.target_triple)
+        let require_darwin_llvm_ar = (crate::worker::toolchain::is_darwin_target(&req.target_triple)
+            || req.target_triple.ends_with("-windows-msvc"))
             && req.link_mode == crate::proto::LinkMode::None as i32;
         let effective_min_glibc = req.min_worker_glibc.as_ref().or(req.client_glibc.as_ref());
 
@@ -19206,5 +19207,135 @@ mod tests {
             }
             other => panic!("expected NoEligibleWorker with 1 auto-install target, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn windows_msvc_rlib_bitcode_shard0_requires_llvm_ar_capability() {
+        let msvc_tc = ToolchainInfo {
+            rustc_release: "1.99.1".to_string(),
+            commit_hash: "abcdef1234567890".to_string(),
+            commit_date: "2026-01-01".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "21.1.0".to_string(),
+            target_triples: vec![
+                "x86_64-unknown-linux-gnu".to_string(),
+                "x86_64-pc-windows-msvc".to_string(),
+            ],
+            cgu_sharding_supported: false,
+            supports_sysroot_lld_linking: false,
+            supports_darwin_lld_linking: false,
+            bitcode_sharding_supported: true,
+            llvm_targets: vec!["x86_64".to_string()],
+            parallel_frontend_supported: false,
+            cranelift_supported: false,
+            clippy_supported: false,
+            rustdoc_supported: false,
+        };
+        let worker_token = AuthPrincipal::Worker {
+            token_id: "tok_w".to_string(),
+            allowed_pools: vec![crate::config::DEFAULT_TENANT_POOL.to_string()],
+            worker_id_prefix: None,
+        };
+        let tenant = AuthPrincipal::Tenant {
+            token_id: "tok_acme".to_string(),
+            tenant_id: "acme".to_string(),
+            allowed_pools: vec![crate::config::DEFAULT_TENANT_POOL.to_string()],
+            quotas: Default::default(),
+            suspended: false,
+        };
+        let win_rlib_req = ExecuteRequest {
+            protocol_version: crate::proto::PROTOCOL_VERSION,
+            rustc_release: "1.99.1".to_string(),
+            rustc_commit_hash: "abcdef1234567890".to_string(),
+            host_triple: "x86_64-pc-windows-msvc".to_string(),
+            target_triple: "x86_64-pc-windows-msvc".to_string(),
+            llvm_version: "21.1.0".to_string(),
+            link_mode: crate::proto::LinkMode::None as i32,
+            ..Default::default()
+        };
+
+        let make_state = || {
+            let dir = TempDir::new().unwrap();
+            let cfg = Config {
+                data_dir: Some(dir.path().to_path_buf()),
+                coordinator: CoordinatorConfig {
+                    multi_tenant: true,
+                    require_sandboxed_workers: Some(false),
+                    ..CoordinatorConfig::default()
+                },
+                ..Config::default()
+            };
+            let state = CoordinatorState::open(&cfg).unwrap();
+            (dir, state)
+        };
+
+        let register = |state: &CoordinatorState, id: &str, llvm_ar: bool, speed_score: f64| {
+            let sid = state.alloc_session_id();
+            let (tx, rx) = mpsc::channel(8);
+            let (sd_tx, sd_rx) = oneshot::channel();
+            state
+                .register_worker_for_principal(
+                    &worker_token,
+                    sid,
+                    WorkerRegister {
+                        worker_id: id.to_string(),
+                        cpu_cores: 8,
+                        max_concurrent_jobs: 8,
+                        toolchains: vec![msvc_tc.clone()],
+                        glibc_version: None,
+                        auto_install_toolchains: false,
+                        speed_score,
+                        rtt_ms: 0.0,
+                        supports_tree_bundles: true,
+                        supports_native_linking: false,
+                        cas_advertise_url: String::new(),
+                        supports_conditional_overlapped_upload: false,
+                        tenant_pool: crate::config::DEFAULT_TENANT_POOL.to_string(),
+                        sandbox_mode: crate::config::SANDBOX_MODE_NONE.to_string(),
+                        supports_manifest_dir_mount: false,
+                        supports_workspace_layout: false,
+                        clang: None,
+                        supports_darwin_dsymutil: false,
+                        supports_darwin_llvm_ar: llvm_ar,
+                        supports_out_dir_mount: false,
+                        supports_ws_manifest: false,
+                        max_job_memory_bytes: 0,
+                        supports_real_ws_manifest: false,
+                        supports_self_contained_linking: false,
+                    },
+                    tx,
+                    sd_tx,
+                )
+                .unwrap();
+            (sid, rx, sd_rx)
+        };
+
+        // 1. Faster plain worker (supports_darwin_llvm_ar: false) + slower llvm_ar worker
+        //    (supports_darwin_llvm_ar: true): Windows MSVC .rlib Shard 0 routes exclusively
+        //    to the llvm_ar worker.
+        let (_dir1, state1) = make_state();
+        let (_sid_plain, _rx_plain, _sd_plain) = register(&state1, "w-win-plain", false, 10.0);
+        let (sid_ar, _rx_ar, _sd_ar) = register(&state1, "w-win-llvm-ar", true, 4.0);
+        let access1 = state1.dispatch_access_for_principal(&tenant);
+
+        let shard0 = state1
+            .try_assign_bitcode_shard0_with_access(&win_rlib_req, &access1)
+            .expect("windows-msvc rlib shard0 should assign to llvm-ar worker");
+        assert_eq!(shard0.worker_id, "w-win-llvm-ar");
+        assert_eq!(shard0.session_id, sid_ar);
+        state1.cancel_job_sync(&shard0.job_id, "test cleanup");
+
+        // 2. Two workers both lacking supports_darwin_llvm_ar: returns None.
+        let (_dir2, state2) = make_state();
+        let (_sid_a, _rx_a, _sd_a) = register(&state2, "w-win-no-ar-1", false, 10.0);
+        let (_sid_b, _rx_b, _sd_b) = register(&state2, "w-win-no-ar-2", false, 8.0);
+        let access2 = state2.dispatch_access_for_principal(&tenant);
+
+        assert!(
+            state2
+                .try_assign_bitcode_shard0_with_access(&win_rlib_req, &access2)
+                .is_none(),
+            "windows-msvc rlib shard0 must return None when no worker supports llvm-ar"
+        );
     }
 }

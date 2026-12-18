@@ -67,6 +67,7 @@ pub fn parse_clang_version(stdout: &str) -> Option<(u32, String, String)> {
 /// - `aarch64-apple-darwin`: 64-bit LE Mach-O (`[0xcf, 0xfa, 0xed, 0xfe]`), `cputype == 0x0100_000c` (`CPU_TYPE_ARM64`), `filetype == 1` (`MH_OBJECT`).
 /// - `x86_64-unknown-linux-gnu`: ELF64 LE (`bytes.len() >= 64`, `\x7fELF`, `EI_CLASS == 2`, `EI_DATA == 1`), `e_type == 1` (`ET_REL`), `e_machine == 62` (`EM_X86_64`).
 /// - `aarch64-unknown-linux-gnu`: ELF64 LE (`bytes.len() >= 64`, `\x7fELF`, `EI_CLASS == 2`, `EI_DATA == 1`), `e_type == 1` (`ET_REL`), `e_machine == 183` (`EM_AARCH64`).
+/// - `x86_64-pc-windows-msvc`: x86_64 COFF relocatable object (standard COFF or `ANON_OBJECT_HEADER_BIGOBJ`) validated structurally via `is_valid_coff_x86_64_object`.
 pub fn is_valid_object_for_target(bytes: &[u8], target_triple: &str) -> bool {
     match target_triple {
         "aarch64-apple-darwin" => {
@@ -79,6 +80,7 @@ pub fn is_valid_object_for_target(bytes: &[u8], target_triple: &str) -> bool {
         }
         "x86_64-unknown-linux-gnu" => is_valid_elf64_le_rel(bytes, 62),
         "aarch64-unknown-linux-gnu" => is_valid_elf64_le_rel(bytes, 183),
+        "x86_64-pc-windows-msvc" => is_valid_coff_x86_64_object(bytes),
         _ => false,
     }
 }
@@ -90,6 +92,121 @@ fn is_valid_elf64_le_rel(bytes: &[u8], expected_machine: u16) -> bool {
     let e_type = u16::from_le_bytes(bytes[16..18].try_into().unwrap());
     let e_machine = u16::from_le_bytes(bytes[18..20].try_into().unwrap());
     e_type == 1 && e_machine == expected_machine
+}
+
+const COFF_MACHINE_AMD64: u16 = 0x8664;
+const COFF_HEADER_SIZE: usize = 20;
+const COFF_BIGOBJ_HEADER_SIZE: usize = 56;
+const COFF_SECTION_HEADER_SIZE: usize = 40;
+const COFF_SYMBOL_SIZE: usize = 18;
+const COFF_BIGOBJ_SYMBOL_SIZE: usize = 20;
+const COFF_BIGOBJ_MAGIC: [u8; 4] = [0x00, 0x00, 0xff, 0xff];
+const COFF_BIGOBJ_MIN_VERSION: u16 = 2;
+const COFF_BIGOBJ_CLASS_ID: [u8; 16] = [
+    0xc7, 0xa1, 0xba, 0xd1, 0xee, 0xba, 0xa9, 0x4b, 0xaf, 0x20, 0xfa, 0xf6, 0x6a, 0xa4, 0xdc, 0xb8,
+];
+const MAX_COFF_BIGOBJ_SECTIONS: usize = 1_000_000;
+
+/// Structural validation of an x86_64 COFF relocatable object (standard COFF or `ANON_OBJECT_HEADER_BIGOBJ`):
+/// - Rejects PE executables (`MZ` / `PE\0\0`), short import headers (`Version == 0`), and `SizeOfOptionalHeader != 0`.
+/// - Validates header, full section table within `bytes.len()`, every non-BSS section raw data range
+///   (`ptr_to_raw >= sec_table_end && ptr_to_raw + size_of_raw <= bytes.len()`), and symbol table consistency
+///   (`ptr_to_symtab == 0 => num_symbols == 0`; `ptr_to_symtab != 0 => ptr_to_symtab >= sec_table_end`
+///   and `ptr_to_symtab + num_symbols * sym_size + 4 <= bytes.len()` for the mandatory 4-byte COFF string table header).
+pub(crate) fn is_valid_coff_x86_64_object(bytes: &[u8]) -> bool {
+    let (sec_table_off, num_sections, ptr_to_symtab, num_symbols, sym_size) =
+        if bytes.len() >= 4 && bytes[0..4] == COFF_BIGOBJ_MAGIC {
+            if bytes.len() < COFF_BIGOBJ_HEADER_SIZE {
+                return false;
+            }
+            let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+            let machine = u16::from_le_bytes([bytes[6], bytes[7]]);
+            if version < COFF_BIGOBJ_MIN_VERSION
+                || machine != COFF_MACHINE_AMD64
+                || bytes[12..28] != COFF_BIGOBJ_CLASS_ID
+            {
+                return false;
+            }
+            let nsec = u32::from_le_bytes(bytes[44..48].try_into().unwrap()) as usize;
+            if nsec == 0 || nsec > MAX_COFF_BIGOBJ_SECTIONS {
+                return false;
+            }
+            let sym_ptr = u32::from_le_bytes(bytes[48..52].try_into().unwrap()) as usize;
+            let nsym = u32::from_le_bytes(bytes[52..56].try_into().unwrap()) as usize;
+            (COFF_BIGOBJ_HEADER_SIZE, nsec, sym_ptr, nsym, COFF_BIGOBJ_SYMBOL_SIZE)
+        } else {
+            if bytes.len() < COFF_HEADER_SIZE {
+                return false;
+            }
+            let machine = u16::from_le_bytes([bytes[0], bytes[1]]);
+            let nsec = u16::from_le_bytes([bytes[2], bytes[3]]) as usize;
+            let sym_ptr = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+            let nsym = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+            let opt_hdr = u16::from_le_bytes([bytes[16], bytes[17]]);
+            if machine != COFF_MACHINE_AMD64 || opt_hdr != 0 || nsec == 0 {
+                return false;
+            }
+            (COFF_HEADER_SIZE, nsec, sym_ptr, nsym, COFF_SYMBOL_SIZE)
+        };
+
+    let Some(sec_table_bytes) = num_sections.checked_mul(COFF_SECTION_HEADER_SIZE) else {
+        return false;
+    };
+    let Some(sec_table_end) = sec_table_off.checked_add(sec_table_bytes) else {
+        return false;
+    };
+    if sec_table_end > bytes.len() {
+        return false;
+    }
+    for i in 0..num_sections {
+        let off = sec_table_off + i * COFF_SECTION_HEADER_SIZE;
+        let size_of_raw =
+            u32::from_le_bytes(bytes[off + 16..off + 20].try_into().unwrap()) as usize;
+        let ptr_to_raw =
+            u32::from_le_bytes(bytes[off + 20..off + 24].try_into().unwrap()) as usize;
+        if ptr_to_raw != 0 && size_of_raw != 0 {
+            if ptr_to_raw < sec_table_end {
+                return false;
+            }
+            let Some(end) = ptr_to_raw.checked_add(size_of_raw) else {
+                return false;
+            };
+            if end > bytes.len() {
+                return false;
+            }
+        }
+    }
+    if ptr_to_symtab == 0 {
+        if num_symbols != 0 {
+            return false;
+        }
+    } else {
+        if ptr_to_symtab < sec_table_end {
+            return false;
+        }
+        let Some(symtab_bytes) = num_symbols.checked_mul(sym_size) else {
+            return false;
+        };
+        let Some(symtab_end) = ptr_to_symtab.checked_add(symtab_bytes) else {
+            return false;
+        };
+        let Some(min_strtab_end) = symtab_end.checked_add(4) else {
+            return false;
+        };
+        if min_strtab_end > bytes.len() {
+            return false;
+        }
+        let strtab_size =
+            u32::from_le_bytes(bytes[symtab_end..min_strtab_end].try_into().unwrap()) as usize;
+        if strtab_size < 4
+            || !symtab_end
+                .checked_add(strtab_size)
+                .is_some_and(|end| end <= bytes.len())
+        {
+            return false;
+        }
+    }
+    true
 }
 
 pub(crate) fn is_executable_file(path: &Path) -> bool {
@@ -929,6 +1046,214 @@ mod tests {
         assert!(is_valid_object_for_target(
             &leak_obj,
             "aarch64-apple-darwin"
+        ));
+    }
+
+    #[test]
+    fn is_valid_object_for_target_validates_coff_x86_64_and_bigobj_structurally() {
+        let make_section_hdr = |name: &[u8; 8], size_of_raw: u32, ptr_to_raw: u32| -> [u8; 40] {
+            let mut sec = [0u8; 40];
+            sec[0..8].copy_from_slice(name);
+            sec[16..20].copy_from_slice(&size_of_raw.to_le_bytes());
+            sec[20..24].copy_from_slice(&ptr_to_raw.to_le_bytes());
+            sec
+        };
+        let make_std_coff = |sections: &[([u8; 8], u32, u32)],
+                             raw_tail: &[u8],
+                             ptr_to_symtab: u32,
+                             num_symbols: u32,
+                             strtab: Option<&[u8]>| {
+            let mut buf = vec![0u8; COFF_HEADER_SIZE];
+            buf[0..2].copy_from_slice(&COFF_MACHINE_AMD64.to_le_bytes());
+            buf[2..4].copy_from_slice(&(sections.len() as u16).to_le_bytes());
+            buf[8..12].copy_from_slice(&ptr_to_symtab.to_le_bytes());
+            buf[12..16].copy_from_slice(&num_symbols.to_le_bytes());
+            for (name, sz, ptr) in sections {
+                buf.extend_from_slice(&make_section_hdr(name, *sz, *ptr));
+            }
+            buf.extend_from_slice(raw_tail);
+            if let Some(st) = strtab {
+                buf.extend_from_slice(st);
+            }
+            buf
+        };
+        let make_bigobj = |version: u16,
+                           machine: u16,
+                           class_id: &[u8; 16],
+                           num_sections: u32,
+                           ptr_to_symtab: u32,
+                           num_symbols: u32| {
+            let mut buf = vec![0u8; COFF_BIGOBJ_HEADER_SIZE];
+            buf[0..4].copy_from_slice(&COFF_BIGOBJ_MAGIC);
+            buf[4..6].copy_from_slice(&version.to_le_bytes());
+            buf[6..8].copy_from_slice(&machine.to_le_bytes());
+            buf[12..28].copy_from_slice(class_id);
+            buf[44..48].copy_from_slice(&num_sections.to_le_bytes());
+            buf[48..52].copy_from_slice(&ptr_to_symtab.to_le_bytes());
+            buf[52..56].copy_from_slice(&num_symbols.to_le_bytes());
+            buf
+        };
+
+        // 1. Valid standard COFF object with .text raw data + .bss (ptr_to_raw == 0 && size_of_raw > 0)
+        //    and valid symbol table + 4-byte COFF string table header.
+        // Header (20) + 2 sections (80) = 100; raw data at 100..104; symtab (1 * 18) at 104..122; strtab at 122..126.
+        let mut sym_and_str = vec![0u8; COFF_SYMBOL_SIZE];
+        sym_and_str.extend_from_slice(&4u32.to_le_bytes());
+        let valid_std = make_std_coff(
+            &[(*b".text\0\0\0", 4, 100), (*b".bss\0\0\0\0", 64, 0)],
+            &[0xc3, 0x90, 0x90, 0x90],
+            104,
+            1,
+            Some(&sym_and_str),
+        );
+        assert!(is_valid_object_for_target(
+            &valid_std,
+            "x86_64-pc-windows-msvc"
+        ));
+        assert!(!is_valid_object_for_target(
+            &valid_std,
+            "x86_64-unknown-linux-gnu"
+        ));
+
+        // 2. Valid COFF bigobj with .text + .bss + symbol table + 4-byte string table header.
+        // Header (56) + 2 sections (80) = 136; raw data at 136..140; symtab (1 * 20) at 140..160; strtab at 160..164.
+        let mut valid_bigobj = make_bigobj(2, COFF_MACHINE_AMD64, &COFF_BIGOBJ_CLASS_ID, 2, 140, 1);
+        valid_bigobj.extend_from_slice(&make_section_hdr(b".text\0\0\0", 4, 136));
+        valid_bigobj.extend_from_slice(&make_section_hdr(b".bss\0\0\0\0", 128, 0));
+        valid_bigobj.extend_from_slice(&[0xc3, 0x90, 0x90, 0x90]);
+        valid_bigobj.extend_from_slice(&[0u8; COFF_BIGOBJ_SYMBOL_SIZE]);
+        valid_bigobj.extend_from_slice(&4u32.to_le_bytes());
+        assert!(is_valid_object_for_target(
+            &valid_bigobj,
+            "x86_64-pc-windows-msvc"
+        ));
+
+        // 3. Rejections:
+        // Bare 2-byte 0x64 0x86 and truncated headers.
+        assert!(!is_valid_object_for_target(
+            &[0x64, 0x86],
+            "x86_64-pc-windows-msvc"
+        ));
+        assert!(!is_valid_object_for_target(
+            &valid_std[..19],
+            "x86_64-pc-windows-msvc"
+        ));
+        assert!(!is_valid_object_for_target(
+            &valid_bigobj[..55],
+            "x86_64-pc-windows-msvc"
+        ));
+
+        // PE MZ image rejected.
+        let mut pe_mz = vec![0u8; 128];
+        pe_mz[0..2].copy_from_slice(b"MZ");
+        assert!(!is_valid_object_for_target(&pe_mz, "x86_64-pc-windows-msvc"));
+
+        // Short import header (0x0000 0xFFFF with Version == 0) and wrong bigobj ClassID rejected.
+        let short_import = make_bigobj(0, COFF_MACHINE_AMD64, &COFF_BIGOBJ_CLASS_ID, 1, 0, 0);
+        assert!(!is_valid_object_for_target(
+            &short_import,
+            "x86_64-pc-windows-msvc"
+        ));
+        let bad_class_bigobj = make_bigobj(2, COFF_MACHINE_AMD64, &[0u8; 16], 1, 0, 0);
+        assert!(!is_valid_object_for_target(
+            &bad_class_bigobj,
+            "x86_64-pc-windows-msvc"
+        ));
+
+        // Non-zero SizeOfOptionalHeader rejected.
+        let mut opt_hdr_coff = make_std_coff(&[(*b".text\0\0\0", 4, 60)], &[0u8; 4], 0, 0, None);
+        opt_hdr_coff[16..18].copy_from_slice(&16u16.to_le_bytes());
+        assert!(!is_valid_object_for_target(
+            &opt_hdr_coff,
+            "x86_64-pc-windows-msvc"
+        ));
+
+        // Zero sections rejected (standard COFF and bigobj).
+        let zero_sec_std = make_std_coff(&[], &[], 0, 0, None);
+        assert!(!is_valid_object_for_target(
+            &zero_sec_std,
+            "x86_64-pc-windows-msvc"
+        ));
+        let zero_sec_big = make_bigobj(2, COFF_MACHINE_AMD64, &COFF_BIGOBJ_CLASS_ID, 0, 0, 0);
+        assert!(!is_valid_object_for_target(
+            &zero_sec_big,
+            "x86_64-pc-windows-msvc"
+        ));
+
+        // ptr_to_raw < sec_table_end rejected.
+        let overlap_raw = make_std_coff(&[(*b".text\0\0\0", 4, 20)], &[0u8; 4], 0, 0, None);
+        assert!(!is_valid_object_for_target(
+            &overlap_raw,
+            "x86_64-pc-windows-msvc"
+        ));
+
+        // OOB section raw data rejected.
+        let oob_raw = make_std_coff(&[(*b".text\0\0\0", 16, 60)], &[0u8; 4], 0, 0, None);
+        assert!(!is_valid_object_for_target(
+            &oob_raw,
+            "x86_64-pc-windows-msvc"
+        ));
+
+        // ptr_to_symtab == 0 && num_symbols > 0 rejected.
+        let orphan_syms = make_std_coff(&[(*b".text\0\0\0", 4, 60)], &[0u8; 4], 0, 1, None);
+        assert!(!is_valid_object_for_target(
+            &orphan_syms,
+            "x86_64-pc-windows-msvc"
+        ));
+
+        // ptr_to_symtab < sec_table_end rejected.
+        let overlap_sym = make_std_coff(
+            &[(*b".text\0\0\0", 4, 60)],
+            &[0u8; 4],
+            20,
+            1,
+            Some(&sym_and_str),
+        );
+        assert!(!is_valid_object_for_target(
+            &overlap_sym,
+            "x86_64-pc-windows-msvc"
+        ));
+
+        // Missing 4-byte COFF string table header rejected.
+        let missing_strtab = make_std_coff(
+            &[(*b".text\0\0\0", 4, 60)],
+            &[0u8; 4],
+            64,
+            1,
+            Some(&vec![0u8; COFF_SYMBOL_SIZE]),
+        );
+        assert!(!is_valid_object_for_target(
+            &missing_strtab,
+            "x86_64-pc-windows-msvc"
+        ));
+
+        // Truncated string table size (declared larger than remaining bytes, or < 4) rejected.
+        let mut trunc_strtab_buf = vec![0u8; COFF_SYMBOL_SIZE];
+        trunc_strtab_buf.extend_from_slice(&32u32.to_le_bytes());
+        let trunc_strtab = make_std_coff(
+            &[(*b".text\0\0\0", 4, 60)],
+            &[0u8; 4],
+            64,
+            1,
+            Some(&trunc_strtab_buf),
+        );
+        assert!(!is_valid_object_for_target(
+            &trunc_strtab,
+            "x86_64-pc-windows-msvc"
+        ));
+
+        let mut small_strtab_buf = vec![0u8; COFF_SYMBOL_SIZE];
+        small_strtab_buf.extend_from_slice(&3u32.to_le_bytes());
+        let small_strtab = make_std_coff(
+            &[(*b".text\0\0\0", 4, 60)],
+            &[0u8; 4],
+            64,
+            1,
+            Some(&small_strtab_buf),
+        );
+        assert!(!is_valid_object_for_target(
+            &small_strtab,
+            "x86_64-pc-windows-msvc"
         ));
     }
 }
