@@ -751,6 +751,7 @@ pub(crate) fn classify_rustdoc_test_args(
                 &mut remote_link_strip_indices,
                 &mut remote_link_value_replacements,
                 is_darwin.then_some(&mut darwin_link_arg_validator),
+                false,
             );
             normalized_args.push(arg.clone());
             if two {
@@ -1734,6 +1735,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
                 effective_target,
                 true,  // require_darwin_lld
                 false, // require_darwin_dsymutil
+                false, // require_self_contained_linking
                 false, // require_clippy
                 true,  // require_rustdoc
             )

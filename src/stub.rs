@@ -100,7 +100,7 @@ pub struct ExecStubMetadata {
 /// Returns `true` for linked executable outputs eligible for `SHARDC_EXEC_STUB_V1`:
 /// `is_executable` is `true`, `!is_stub_eligible_output(rel_path)`, `!rel_path.contains(".dSYM/")`,
 /// filename does not contain `".so."` (versioned shared library), and extension is not one of
-/// `rlib | rmeta | so | dylib | dll | d | pdb | a | o | dwo | bc`.
+/// `rlib | rmeta | so | dylib | dll | d | pdb | a | o | dwo | bc | wasm`.
 pub fn is_exec_stub_eligible_output(rel_path: &str, is_executable: bool) -> bool {
     if !is_executable || is_stub_eligible_output(rel_path) || rel_path.contains(".dSYM/") {
         return false;
@@ -114,7 +114,20 @@ pub fn is_exec_stub_eligible_output(rel_path: &str, is_executable: bool) -> bool
     }
     if matches!(
         path.extension().and_then(|e| e.to_str()),
-        Some("rlib" | "rmeta" | "so" | "dylib" | "dll" | "d" | "pdb" | "a" | "o" | "dwo" | "bc")
+        Some(
+            "rlib"
+                | "rmeta"
+                | "so"
+                | "dylib"
+                | "dll"
+                | "d"
+                | "pdb"
+                | "a"
+                | "o"
+                | "dwo"
+                | "bc"
+                | "wasm"
+        )
     ) {
         return false;
     }
@@ -1200,5 +1213,14 @@ mod tests {
         assert_eq!(fs::read(&stub3).unwrap(), real_bytes);
         assert_eq!(fs::metadata(&stub3).unwrap().permissions().mode() & 0o777, 0o755);
         assert_eq!(fs::metadata(&stub3).unwrap().modified().unwrap(), exact_mtime3);
+    }
+
+    #[test]
+    fn is_exec_stub_eligible_output_excludes_wasm() {
+        assert!(!is_exec_stub_eligible_output("app.wasm", true));
+        assert!(!is_exec_stub_eligible_output(
+            "deps/fuel_core_wasm_executor-abc.wasm",
+            true
+        ));
     }
 }

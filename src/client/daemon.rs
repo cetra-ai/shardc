@@ -549,6 +549,8 @@ pub enum DaemonRequest {
         #[serde(default)]
         require_darwin_dsymutil: bool,
         #[serde(default)]
+        require_self_contained_linking: bool,
+        #[serde(default)]
         require_clippy: bool,
         #[serde(default)]
         require_rustdoc: bool,
@@ -6548,6 +6550,7 @@ async fn handle_connection_with_guard(
             target_triple,
             require_darwin_lld,
             require_darwin_dsymutil,
+            require_self_contained_linking,
             require_clippy,
             require_rustdoc,
         } => {
@@ -6563,6 +6566,7 @@ async fn handle_connection_with_guard(
                     &target_triple,
                     require_darwin_lld,
                     require_darwin_dsymutil,
+                    require_self_contained_linking,
                     require_clippy,
                     require_rustdoc,
                 ) {
@@ -9710,7 +9714,8 @@ async fn execute_remote_pipeline_with_options(
                     state.maybe_emit_trial_notice(&status);
                 let retry_without_tree_bundles = has_tree_bundles
                     && status.code() == Code::InvalidArgument
-                    && req.link_mode != crate::proto::LinkMode::ClientVirtualSysroot as i32;
+                    && req.link_mode != crate::proto::LinkMode::ClientVirtualSysroot as i32
+                    && req.link_mode != crate::proto::LinkMode::SelfContained as i32;
                 return RemotePipelineOutcome::Fallback {
                     reason: format!("Execute RPC failed: {status}"),
                     retry_without_tree_bundles,
@@ -9774,7 +9779,8 @@ async fn execute_remote_pipeline_with_options(
                         state.maybe_emit_trial_notice(&status);
                     let retry_without_tree_bundles = has_tree_bundles
                         && status.code() == Code::InvalidArgument
-                        && req.link_mode != crate::proto::LinkMode::ClientVirtualSysroot as i32;
+                        && req.link_mode != crate::proto::LinkMode::ClientVirtualSysroot as i32
+                        && req.link_mode != crate::proto::LinkMode::SelfContained as i32;
                     return RemotePipelineOutcome::Fallback {
                         reason: format!("Execute stream error: {status}"),
                         retry_without_tree_bundles,
@@ -14820,6 +14826,7 @@ impl DaemonClient {
             false,
             false,
             false,
+            false,
         )
         .await
     }
@@ -14834,6 +14841,7 @@ impl DaemonClient {
         target_triple: &str,
         require_darwin_lld: bool,
         require_darwin_dsymutil: bool,
+        require_self_contained_linking: bool,
         require_clippy: bool,
         require_rustdoc: bool,
     ) -> anyhow::Result<Option<crate::client::shadow::ShadowHostSelection>> {
@@ -14855,6 +14863,7 @@ impl DaemonClient {
                 target_triple: target_triple.to_string(),
                 require_darwin_lld,
                 require_darwin_dsymutil,
+                require_self_contained_linking,
                 require_clippy,
                 require_rustdoc,
             },
@@ -33674,6 +33683,7 @@ esac
                 false,
                 false,
                 false,
+                false,
             )
             .await
             .unwrap()
@@ -33692,6 +33702,7 @@ esac
                 "22.1",
                 "aarch64-apple-darwin",
                 true,
+                false,
                 false,
                 false,
                 false,

@@ -532,12 +532,17 @@ fn should_stub_linked_binary(
     thin_target_enabled: bool,
     mode: crate::config::ThinBinariesMode,
     link_kind: RemoteLinkKind,
+    target_triple: &str,
     no_cache: bool,
     crate_name: Option<&str>,
     thin_target_hydrate_crates: &[String],
 ) -> bool {
     use crate::config::ThinBinariesMode;
-    if !thin_target_enabled || no_cache || mode == ThinBinariesMode::Off {
+    if !thin_target_enabled
+        || no_cache
+        || mode == ThinBinariesMode::Off
+        || crate::worker::toolchain::is_self_contained_wasm_target(target_triple)
+    {
         return false;
     }
     if crate_name.is_some_and(|n| n.starts_with("build_script_")) {
@@ -2014,7 +2019,8 @@ async fn run_wrap_traced(
         shadow_fallback_reason = Some("shadow_proc_macro_disabled".to_string());
     } else if resolved_deps.has_dylib_inputs
         && (!is_remote_link
-            || (crate::worker::toolchain::is_darwin_target(&target_triple)
+            || ((crate::worker::toolchain::is_darwin_target(&target_triple)
+                || crate::worker::toolchain::is_self_contained_wasm_target(&target_triple))
                 && !classified.is_proc_macro_crate))
         && let Some(dc) = daemon
         && matches!(
@@ -2033,6 +2039,8 @@ async fn run_wrap_traced(
                 is_remote_link
                     && crate::worker::toolchain::is_darwin_target(&target_triple)
                     && classified.debuginfo_enabled,
+                is_remote_link
+                    && crate::worker::toolchain::is_self_contained_wasm_target(&target_triple),
                 is_clippy,
                 false,
             )
@@ -2533,6 +2541,7 @@ async fn run_wrap_traced(
             thin_target_enabled,
             config.client.thin_binaries,
             classified.remote_link_kind,
+            &target_triple,
             no_cache,
             classified.crate_name.as_deref(),
             &config.client.thin_target_hydrate_crates,
@@ -3028,7 +3037,13 @@ async fn run_wrap_traced(
                                     }
                                     FinalizeRemoteOutcome::RetryWithoutTreeBundles
                                         if use_bundles_this_attempt
-                                            && selected_link_mode != Some(LinkMode::ClientVirtualSysroot)
+                                            && !matches!(
+                                                selected_link_mode,
+                                                Some(
+                                                    LinkMode::ClientVirtualSysroot
+                                                        | LinkMode::SelfContained
+                                                )
+                                            )
                                             && pipelined_emitted.is_none()
                                             && !hedge_started.load(Ordering::Acquire) =>
                                     {
@@ -3392,7 +3407,13 @@ async fn run_wrap_traced(
                                     }
                                     FinalizeRemoteOutcome::RetryWithoutTreeBundles
                                         if use_bundles_this_attempt
-                                            && selected_link_mode != Some(LinkMode::ClientVirtualSysroot)
+                                            && !matches!(
+                                                selected_link_mode,
+                                                Some(
+                                                    LinkMode::ClientVirtualSysroot
+                                                        | LinkMode::SelfContained
+                                                )
+                                            )
                                             && pipelined_emitted.is_none() =>
                                     {
                                         break AttemptOutcome::RetryWithoutTreeBundles;
@@ -11916,6 +11937,45 @@ mod tests {
             select_remote_link_mode(false, linux_target, None, older_or_equal_caps, true, false),
             None
         );
+
+        // 6. Self-contained wasm32-unknown-unknown: never prepares base sysroot, selects
+        //    LinkMode::SelfContained iff !is_proc_macro && !requires_virtual_sysroot &&
+        //    has_self_contained_linking_worker.
+        let wasm_target = "wasm32-unknown-unknown";
+        let self_contained_caps = ClusterCapabilities {
+            has_self_contained_linking_worker: true,
+            ..ClusterCapabilities::default()
+        };
+        assert!(!should_prepare_base_sysroot(
+            false,
+            wasm_target,
+            None,
+            self_contained_caps,
+            false
+        ));
+        assert!(!should_prepare_base_sysroot(
+            false,
+            wasm_target,
+            client_glibc,
+            self_contained_caps,
+            false
+        ));
+        assert_eq!(
+            select_remote_link_mode(false, wasm_target, None, self_contained_caps, false, false),
+            Some(LinkMode::SelfContained)
+        );
+        assert_eq!(
+            select_remote_link_mode(false, wasm_target, None, older_or_equal_caps, false, false),
+            None
+        );
+        assert_eq!(
+            select_remote_link_mode(false, wasm_target, None, self_contained_caps, false, true),
+            None
+        );
+        assert_eq!(
+            select_remote_link_mode(true, wasm_target, None, self_contained_caps, false, false),
+            None
+        );
     }
 
     #[test]
@@ -12029,6 +12089,34 @@ mod tests {
         ));
         assert_eq!(
             select_remote_link_mode_opt(false, linux_target, client_glibc, Some(empty_caps), true, false),
+            None
+        );
+
+        // Self-contained wasm32-unknown-unknown with unknown capabilities (None): never prepares
+        // base sysroot, optimistically selects LinkMode::SelfContained iff !is_proc_macro &&
+        // !requires_virtual_sysroot.
+        let wasm_target = "wasm32-unknown-unknown";
+        assert!(!should_prepare_base_sysroot_opt(
+            false,
+            wasm_target,
+            None,
+            None,
+            false
+        ));
+        assert_eq!(
+            select_remote_link_mode_opt(false, wasm_target, None, None, false, false),
+            Some(LinkMode::SelfContained)
+        );
+        assert_eq!(
+            select_remote_link_mode_opt(false, wasm_target, None, None, false, true),
+            None
+        );
+        assert_eq!(
+            select_remote_link_mode_opt(true, wasm_target, None, None, false, false),
+            None
+        );
+        assert_eq!(
+            select_remote_link_mode_opt(false, wasm_target, None, Some(empty_caps), false, false),
             None
         );
     }
@@ -12685,6 +12773,7 @@ mod tests {
             Some(LinkMode::None),
             Some(LinkMode::WorkerNativeLibc),
             Some(LinkMode::ClientVirtualSysroot),
+            Some(LinkMode::SelfContained),
         ];
         for is_remote_link in [false, true] {
             for is_proc_macro_crate in [false, true] {
@@ -12699,8 +12788,10 @@ mod tests {
                                 cache_linked_binaries,
                             );
                             let expected = if is_remote_link && !is_proc_macro_crate {
-                                if selected_link_mode == Some(LinkMode::ClientVirtualSysroot)
-                                    && cache_linked_binaries
+                                if matches!(
+                                    selected_link_mode,
+                                    Some(LinkMode::ClientVirtualSysroot | LinkMode::SelfContained)
+                                ) && cache_linked_binaries
                                 {
                                     client_no_cache
                                 } else {
@@ -12725,6 +12816,27 @@ mod tests {
             false,
             Some(LinkMode::ClientVirtualSysroot),
             false,
+            true,
+        ));
+        assert!(!should_set_no_cache_for_remote_link(
+            true,
+            false,
+            Some(LinkMode::SelfContained),
+            false,
+            true,
+        ));
+        assert!(should_set_no_cache_for_remote_link(
+            true,
+            false,
+            Some(LinkMode::SelfContained),
+            false,
+            false,
+        ));
+        assert!(should_set_no_cache_for_remote_link(
+            true,
+            false,
+            Some(LinkMode::SelfContained),
+            true,
             true,
         ));
         assert!(should_set_no_cache_for_remote_link(
@@ -14341,6 +14453,8 @@ mod tests {
     fn should_stub_linked_binary_matrix_excludes_cdylib_proc_macro_and_no_cache() {
         use crate::config::ThinBinariesMode;
 
+        let linux = "x86_64-unknown-linux-gnu";
+        let wasm = "wasm32-unknown-unknown";
         let hydrate = vec!["pinned_bin".to_string(), "my-test".to_string()];
         let all_kinds = [
             RemoteLinkKind::None,
@@ -14357,11 +14471,11 @@ mod tests {
         ] {
             for kind in all_kinds {
                 assert!(
-                    !should_stub_linked_binary(false, mode, kind, false, Some("app"), &[]),
+                    !should_stub_linked_binary(false, mode, kind, linux, false, Some("app"), &[]),
                     "thin_target_enabled=false must always be false ({mode:?}, {kind:?})"
                 );
                 assert!(
-                    !should_stub_linked_binary(true, mode, kind, true, Some("app"), &[]),
+                    !should_stub_linked_binary(true, mode, kind, linux, true, Some("app"), &[]),
                     "no_cache=true must always be false ({mode:?}, {kind:?})"
                 );
                 assert!(
@@ -14369,11 +14483,16 @@ mod tests {
                         true,
                         mode,
                         kind,
+                        linux,
                         false,
                         Some("build_script_build"),
                         &[],
                     ),
                     "build_script_* must always be false ({mode:?}, {kind:?})"
+                );
+                assert!(
+                    !should_stub_linked_binary(true, mode, kind, wasm, false, Some("app"), &[]),
+                    "wasm32-unknown-unknown must never emit exec stubs ({mode:?}, {kind:?})"
                 );
             }
         }
@@ -14384,6 +14503,7 @@ mod tests {
                 true,
                 ThinBinariesMode::Off,
                 kind,
+                linux,
                 false,
                 Some("app"),
                 &[],
@@ -14395,6 +14515,7 @@ mod tests {
             true,
             ThinBinariesMode::Tests,
             RemoteLinkKind::Test,
+            linux,
             false,
             Some("it_test"),
             &hydrate,
@@ -14410,6 +14531,7 @@ mod tests {
                     true,
                     ThinBinariesMode::Tests,
                     kind,
+                    linux,
                     false,
                     Some("app"),
                     &[],
@@ -14423,6 +14545,7 @@ mod tests {
             true,
             ThinBinariesMode::All,
             RemoteLinkKind::Test,
+            linux,
             false,
             Some("it_test"),
             &hydrate,
@@ -14431,6 +14554,16 @@ mod tests {
             true,
             ThinBinariesMode::All,
             RemoteLinkKind::Bin,
+            linux,
+            false,
+            Some("app_bin"),
+            &hydrate,
+        ));
+        assert!(!should_stub_linked_binary(
+            true,
+            ThinBinariesMode::All,
+            RemoteLinkKind::Bin,
+            wasm,
             false,
             Some("app_bin"),
             &hydrate,
@@ -14445,6 +14578,7 @@ mod tests {
                     true,
                     ThinBinariesMode::All,
                     kind,
+                    linux,
                     false,
                     Some("app"),
                     &[],
@@ -14458,6 +14592,7 @@ mod tests {
             true,
             ThinBinariesMode::All,
             RemoteLinkKind::Bin,
+            linux,
             false,
             Some("pinned_bin"),
             &hydrate,
@@ -14466,6 +14601,7 @@ mod tests {
             true,
             ThinBinariesMode::Tests,
             RemoteLinkKind::Test,
+            linux,
             false,
             Some("my_test"),
             &hydrate,
@@ -14474,6 +14610,7 @@ mod tests {
             true,
             ThinBinariesMode::Tests,
             RemoteLinkKind::Test,
+            linux,
             false,
             Some("my-test"),
             &hydrate,
@@ -15130,6 +15267,60 @@ mod tests {
             ),
             Err("ineligible_remote_link_target")
         );
+
+        // Self-contained wasm32-unknown-unknown: Bin and Cdylib are eligible from both
+        // Linux and macOS hosts (even with client_glibc = None); Test and ProcMacro are not.
+        let wasm = "wasm32-unknown-unknown";
+        for host in [linux, darwin] {
+            assert_eq!(
+                is_remote_link_target_eligible(
+                    host,
+                    wasm,
+                    None,
+                    RemoteLinkKind::Bin,
+                    false,
+                    None,
+                    false,
+                ),
+                Ok(())
+            );
+            assert_eq!(
+                is_remote_link_target_eligible(
+                    host,
+                    wasm,
+                    None,
+                    RemoteLinkKind::Cdylib,
+                    false,
+                    None,
+                    false,
+                ),
+                Ok(())
+            );
+            assert_eq!(
+                is_remote_link_target_eligible(
+                    host,
+                    wasm,
+                    None,
+                    RemoteLinkKind::Test,
+                    false,
+                    None,
+                    false,
+                ),
+                Err("ineligible_remote_link_target")
+            );
+            assert_eq!(
+                is_remote_link_target_eligible(
+                    host,
+                    wasm,
+                    None,
+                    RemoteLinkKind::ProcMacro,
+                    false,
+                    None,
+                    false,
+                ),
+                Err("ineligible_remote_link_target")
+            );
+        }
     }
 
     #[test]

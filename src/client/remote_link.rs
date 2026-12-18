@@ -20,8 +20,8 @@ pub(crate) fn should_allow_cgu_sharding(client_cgu_sharding: bool, is_metadata_o
 }
 
 /// Returns whether Action Cache lookup/writes should be disabled (`ExecuteRequest.no_cache`)
-/// for an invocation, enabling caching for `LinkMode::ClientVirtualSysroot` non-`proc-macro`
-/// executables when `cache_linked_binaries` is enabled.
+/// for an invocation, enabling caching for `LinkMode::ClientVirtualSysroot` and
+/// `LinkMode::SelfContained` non-`proc-macro` executables when `cache_linked_binaries` is enabled.
 pub(crate) fn should_set_no_cache_for_remote_link(
     is_remote_link: bool,
     is_proc_macro_crate: bool,
@@ -30,7 +30,11 @@ pub(crate) fn should_set_no_cache_for_remote_link(
     cache_linked_binaries: bool,
 ) -> bool {
     if is_remote_link && !is_proc_macro_crate {
-        if selected_link_mode == Some(LinkMode::ClientVirtualSysroot) && cache_linked_binaries {
+        if matches!(
+            selected_link_mode,
+            Some(LinkMode::ClientVirtualSysroot | LinkMode::SelfContained)
+        ) && cache_linked_binaries
+        {
             client_no_cache
         } else {
             true
@@ -165,6 +169,7 @@ impl SysrootManifestDigests {
 /// - Linux glibc: native `target == host`, `client_glibc.is_some()`, non-musl Linux.
 /// - Apple Silicon macOS: native `aarch64-apple-darwin`, only `bin`/`--test` (NOT `proc-macro` or `cdylib`),
 ///   and either `debuginfo_enabled == false` OR (`split_debuginfo != Some("off")` && `has_darwin_dsymutil_worker`).
+/// - Self-contained wasm (`wasm32-unknown-unknown`): only `bin`/`cdylib` from any host (no glibc needed).
 pub(crate) fn is_remote_link_target_eligible(
     host_triple: &str,
     target_triple: &str,
@@ -188,6 +193,13 @@ pub(crate) fn is_remote_link_target_eligible(
             return Err("darwin_debuginfo_local_link");
         }
         return Ok(());
+    }
+    if crate::worker::toolchain::is_self_contained_wasm_target(target_triple) {
+        return if matches!(remote_link_kind, RemoteLinkKind::Bin | RemoteLinkKind::Cdylib) {
+            Ok(())
+        } else {
+            Err("ineligible_remote_link_target")
+        };
     }
     if target_triple == host_triple
         && client_glibc.is_some()
@@ -219,6 +231,9 @@ pub(crate) fn should_prepare_base_sysroot(
     caps: ClusterCapabilities,
     requires_virtual_sysroot: bool,
 ) -> bool {
+    if crate::worker::toolchain::is_self_contained_wasm_target(target_triple) {
+        return false;
+    }
     let is_darwin = crate::worker::toolchain::is_darwin_target(target_triple);
     let has_lld = if is_darwin {
         caps.has_darwin_lld_worker
@@ -245,6 +260,12 @@ pub(crate) fn select_remote_link_mode(
     has_base_sysroot: bool,
     requires_virtual_sysroot: bool,
 ) -> Option<LinkMode> {
+    if crate::worker::toolchain::is_self_contained_wasm_target(target_triple) {
+        return (!is_proc_macro
+            && !requires_virtual_sysroot
+            && caps.has_self_contained_linking_worker)
+            .then_some(LinkMode::SelfContained);
+    }
     let is_darwin = crate::worker::toolchain::is_darwin_target(target_triple);
     let has_lld = if is_darwin {
         caps.has_darwin_lld_worker
@@ -284,6 +305,9 @@ pub(crate) fn should_prepare_base_sysroot_opt(
     caps: Option<ClusterCapabilities>,
     requires_virtual_sysroot: bool,
 ) -> bool {
+    if crate::worker::toolchain::is_self_contained_wasm_target(target_triple) {
+        return false;
+    }
     match caps {
         Some(c) => should_prepare_base_sysroot(
             is_proc_macro,
@@ -320,6 +344,10 @@ pub(crate) fn select_remote_link_mode_opt(
             requires_virtual_sysroot,
         ),
         None => {
+            if crate::worker::toolchain::is_self_contained_wasm_target(target_triple) {
+                return (!is_proc_macro && !requires_virtual_sysroot)
+                    .then_some(LinkMode::SelfContained);
+            }
             let is_darwin = crate::worker::toolchain::is_darwin_target(target_triple);
             if has_base_sysroot && (is_darwin || client_glibc.is_some()) && (!is_darwin || !is_proc_macro) {
                 Some(LinkMode::ClientVirtualSysroot)

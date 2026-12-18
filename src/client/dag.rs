@@ -149,7 +149,9 @@ pub fn is_standard_os_runtime_lib(name: &str) -> bool {
 /// Returns `true` iff `name` is a standard OS runtime library provided by the
 /// base virtual sysroot for `target_triple`.
 pub fn is_standard_os_runtime_lib_for_target(name: &str, target_triple: &str) -> bool {
-    if crate::worker::toolchain::is_darwin_target(target_triple) {
+    if crate::worker::toolchain::is_self_contained_wasm_target(target_triple) {
+        false
+    } else if crate::worker::toolchain::is_darwin_target(target_triple) {
         DARWIN_STANDARD_RUNTIME_LIBS.contains(&name)
     } else {
         is_standard_os_runtime_lib(name)
@@ -3397,6 +3399,18 @@ mod tests {
                 "aarch64-apple-darwin"
             ));
         }
+    }
+
+    #[test]
+    fn is_standard_os_runtime_lib_for_target_returns_false_for_wasm32() {
+        assert!(!is_standard_os_runtime_lib_for_target(
+            "c",
+            "wasm32-unknown-unknown"
+        ));
+        assert!(!is_standard_os_runtime_lib_for_target(
+            "m",
+            "wasm32-unknown-unknown"
+        ));
     }
 
     #[test]

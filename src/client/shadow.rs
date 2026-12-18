@@ -43,6 +43,8 @@ pub struct ShadowSubstitutionEntry {
 /// (used when a Darwin `bin`/`--test` crate both uses proc-macros and links remotely). When
 /// `require_darwin_dsymutil` is true, also restricts eligible workers to those advertising
 /// `supports_darwin_dsymutil` (used when Darwin debug linking requires `.dSYM`).
+/// When `require_self_contained_linking` is true, restricts eligible workers to those
+/// advertising `supports_self_contained_linking` (used for remote `wasm32-unknown-unknown` links).
 /// When `require_clippy` is true, restricts eligible toolchains to those advertising `clippy_supported`.
 /// When `require_rustdoc` is true, restricts eligible toolchains to those advertising `rustdoc_supported`.
 /// Prefers `x86_64-unknown-linux-gnu` over `aarch64-unknown-linux-gnu`.
@@ -55,6 +57,7 @@ pub fn select_shadow_worker_host_for_link(
     target_triple: &str,
     require_darwin_lld: bool,
     require_darwin_dsymutil: bool,
+    require_self_contained_linking: bool,
     require_clippy: bool,
     require_rustdoc: bool,
 ) -> Option<ShadowHostSelection> {
@@ -69,6 +72,7 @@ pub fn select_shadow_worker_host_for_link(
             || !w.supports_tree_bundles
             || !w.supports_native_linking
             || (require_darwin_dsymutil && !w.supports_darwin_dsymutil)
+            || (require_self_contained_linking && !w.supports_self_contained_linking)
         {
             continue;
         }
@@ -141,6 +145,7 @@ pub fn select_shadow_worker_host(
         commit_hash,
         llvm_version,
         target_triple,
+        false,
         false,
         false,
         false,
@@ -1464,6 +1469,7 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
             ),
             Some(ShadowHostSelection {
                 worker_host_triple: "x86_64-unknown-linux-gnu".to_string(),
@@ -1478,6 +1484,7 @@ mod tests {
                 "22.1",
                 "aarch64-apple-darwin",
                 true,
+                false,
                 false,
                 false,
                 false,
@@ -1497,6 +1504,7 @@ mod tests {
                 "22.1",
                 "aarch64-apple-darwin",
                 true,
+                false,
                 false,
                 false,
                 false,
@@ -1555,6 +1563,7 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
             ),
             Some(ShadowHostSelection {
                 worker_host_triple: "x86_64-unknown-linux-gnu".to_string(),
@@ -1574,6 +1583,7 @@ mod tests {
                 true,
                 false,
                 false,
+                false,
             ),
             Some(ShadowHostSelection {
                 worker_host_triple: "aarch64-unknown-linux-gnu".to_string(),
@@ -1591,6 +1601,7 @@ mod tests {
                 "aarch64-apple-darwin",
                 true,
                 true,
+                false,
                 false,
                 false,
             ),
@@ -1646,6 +1657,7 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
             ),
             Some(ShadowHostSelection {
                 worker_host_triple: "x86_64-unknown-linux-gnu".to_string(),
@@ -1661,6 +1673,7 @@ mod tests {
                 "abc123",
                 "22.1",
                 "aarch64-apple-darwin",
+                false,
                 false,
                 false,
                 true,
@@ -1680,6 +1693,7 @@ mod tests {
                 "abc123",
                 "22.1",
                 "aarch64-apple-darwin",
+                false,
                 false,
                 false,
                 true,
@@ -1737,6 +1751,7 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
             ),
             Some(ShadowHostSelection {
                 worker_host_triple: "x86_64-unknown-linux-gnu".to_string(),
@@ -1752,6 +1767,7 @@ mod tests {
                 "abc123",
                 "22.1",
                 "aarch64-apple-darwin",
+                false,
                 false,
                 false,
                 false,
@@ -1774,7 +1790,99 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
                 true,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn select_shadow_worker_host_for_link_filters_on_self_contained_linking() {
+        let tc_x86 = make_toolchain(
+            "x86_64-unknown-linux-gnu",
+            &["x86_64-unknown-linux-gnu", "wasm32-unknown-unknown"],
+            "1.99.0",
+            "abc123",
+            "22.1",
+        );
+        let tc_arm = make_toolchain(
+            "aarch64-unknown-linux-gnu",
+            &["aarch64-unknown-linux-gnu", "wasm32-unknown-unknown"],
+            "1.99.0",
+            "abc123",
+            "22.1",
+        );
+
+        let w_x86_no_sc = make_worker(
+            "w-x86-no-self-contained",
+            8,
+            true,
+            true,
+            Some((2, 35)),
+            vec![tc_x86],
+        );
+        let mut w_arm_sc = make_worker(
+            "w-arm-self-contained",
+            8,
+            true,
+            true,
+            Some((2, 31)),
+            vec![tc_arm],
+        );
+        w_arm_sc.supports_self_contained_linking = true;
+        let workers = vec![w_x86_no_sc.clone(), w_arm_sc];
+
+        assert_eq!(
+            select_shadow_worker_host_for_link(
+                &workers,
+                "1.99.0",
+                "abc123",
+                "22.1",
+                "wasm32-unknown-unknown",
+                false,
+                false,
+                false,
+                false,
+                false,
+            ),
+            Some(ShadowHostSelection {
+                worker_host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                min_native_linking_glibc: (2, 35),
+            })
+        );
+
+        assert_eq!(
+            select_shadow_worker_host_for_link(
+                &workers,
+                "1.99.0",
+                "abc123",
+                "22.1",
+                "wasm32-unknown-unknown",
+                false,
+                false,
+                true,
+                false,
+                false,
+            ),
+            Some(ShadowHostSelection {
+                worker_host_triple: "aarch64-unknown-linux-gnu".to_string(),
+                min_native_linking_glibc: (2, 31),
+            })
+        );
+
+        assert_eq!(
+            select_shadow_worker_host_for_link(
+                &[w_x86_no_sc],
+                "1.99.0",
+                "abc123",
+                "22.1",
+                "wasm32-unknown-unknown",
+                false,
+                false,
+                true,
+                false,
+                false,
             ),
             None
         );

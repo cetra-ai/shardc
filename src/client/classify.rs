@@ -649,6 +649,7 @@ enum RemoteLinkCodegenAction {
 fn classify_remote_link_codegen_val(
     val: &str,
     mut darwin_link_arg_validator: Option<&mut DarwinLinkArgValidator>,
+    is_self_contained_wasm: bool,
 ) -> RemoteLinkCodegenAction {
     let (raw_key, opt_val) = match val.split_once('=') {
         Some((k, v)) => (k, Some(v)),
@@ -656,13 +657,22 @@ fn classify_remote_link_codegen_val(
     };
     match raw_key.replace('_', "-").as_str() {
         "linker" => {
-            if opt_val.is_some_and(is_strippable_remote_linker_driver) {
+            if is_self_contained_wasm {
+                RemoteLinkCodegenAction::Disqualify
+            } else if opt_val.is_some_and(is_strippable_remote_linker_driver) {
                 RemoteLinkCodegenAction::StripWhole
             } else {
                 RemoteLinkCodegenAction::Disqualify
             }
         }
         "linker-flavor" => RemoteLinkCodegenAction::Disqualify,
+        "link-self-contained" => {
+            if is_self_contained_wasm {
+                RemoteLinkCodegenAction::Disqualify
+            } else {
+                RemoteLinkCodegenAction::Keep
+            }
+        }
         "target-feature" => {
             if opt_val.is_some_and(|v| v.split(',').any(|item| item == "+crt-static")) {
                 RemoteLinkCodegenAction::Disqualify
@@ -671,6 +681,9 @@ fn classify_remote_link_codegen_val(
             }
         }
         "link-arg" => {
+            if is_self_contained_wasm {
+                return RemoteLinkCodegenAction::Disqualify;
+            }
             let Some(v) = opt_val else {
                 return RemoteLinkCodegenAction::Disqualify;
             };
@@ -693,6 +706,9 @@ fn classify_remote_link_codegen_val(
             }
         }
         "link-args" => {
+            if is_self_contained_wasm {
+                return RemoteLinkCodegenAction::Disqualify;
+            }
             let Some(v) = opt_val else {
                 return RemoteLinkCodegenAction::Disqualify;
             };
@@ -742,8 +758,9 @@ pub(crate) fn apply_remote_link_codegen_action(
     remote_link_strip_indices: &mut Vec<usize>,
     remote_link_value_replacements: &mut Vec<(usize, String)>,
     darwin_link_arg_validator: Option<&mut DarwinLinkArgValidator>,
+    is_self_contained_wasm: bool,
 ) {
-    match classify_remote_link_codegen_val(val, darwin_link_arg_validator) {
+    match classify_remote_link_codegen_val(val, darwin_link_arg_validator, is_self_contained_wasm) {
         RemoteLinkCodegenAction::Keep => {}
         RemoteLinkCodegenAction::StripWhole => {
             remote_link_strip_indices.push(base_idx);
@@ -1232,6 +1249,8 @@ pub fn classify_driver_args_for_host(
         .or(default_target_triple)
         .unwrap_or("");
     let is_darwin = crate::worker::toolchain::is_darwin_target(effective_target);
+    let is_self_contained_wasm =
+        crate::worker::toolchain::is_self_contained_wasm_target(effective_target);
     let derived_target_root = explicit_out_dir
         .as_deref()
         .and_then(Path::parent)
@@ -1531,6 +1550,7 @@ pub fn classify_driver_args_for_host(
                 &mut remote_link_strip_indices,
                 &mut remote_link_value_replacements,
                 is_darwin.then_some(&mut darwin_link_arg_validator),
+                is_self_contained_wasm,
             );
             if is_linker_only_codegen_val(val) {
                 linker_only_indices.push(normalized_args.len());
@@ -1575,6 +1595,7 @@ pub fn classify_driver_args_for_host(
                 &mut remote_link_strip_indices,
                 &mut remote_link_value_replacements,
                 is_darwin.then_some(&mut darwin_link_arg_validator),
+                is_self_contained_wasm,
             );
             if is_linker_only_codegen_val(val) {
                 linker_only_indices.push(normalized_args.len());
@@ -1615,6 +1636,7 @@ pub fn classify_driver_args_for_host(
                 &mut remote_link_strip_indices,
                 &mut remote_link_value_replacements,
                 is_darwin.then_some(&mut darwin_link_arg_validator),
+                is_self_contained_wasm,
             );
             if is_linker_only_codegen_val(val) {
                 linker_only_indices.push(normalized_args.len());
@@ -6134,6 +6156,107 @@ mod tests {
                 assert_eq!(remote.remote_link_kind, RemoteLinkKind::ProcMacro);
             }
             other => panic!("expected RemoteLinkable for proc-macro with -C prefer-dynamic, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn wasm32_remote_link_disqualifies_link_arg_and_linker_but_allows_lto_and_strip() {
+        let dir = TempDir::new().unwrap();
+        let cwd = dir.path();
+
+        let eligible_args = s(&[
+            "--crate-name",
+            "fuel_core_wasm_executor",
+            "--crate-type",
+            "bin",
+            "--target",
+            "wasm32-unknown-unknown",
+            "-C",
+            "lto=true",
+            "-C",
+            "opt-level=3",
+            "-C",
+            "codegen-units=1",
+            "-C",
+            "panic=abort",
+            "-C",
+            "strip=symbols",
+            "src/main.rs",
+        ]);
+        match classify_rustc_args(&eligible_args, cwd, Some(cwd), None, None, &[]) {
+            Classification::RemoteLinkable { remote, .. } => {
+                assert_eq!(remote.remote_link_kind, RemoteLinkKind::Bin);
+                assert_eq!(
+                    remote.target_triple.as_deref(),
+                    Some("wasm32-unknown-unknown")
+                );
+            }
+            other => panic!("expected RemoteLinkable for wasm32 bin, got {other:?}"),
+        }
+
+        for disqualifying in [
+            vec![
+                "--crate-name",
+                "w",
+                "--crate-type",
+                "bin",
+                "--target",
+                "wasm32-unknown-unknown",
+                "-C",
+                "link-arg=-s",
+                "src/main.rs",
+            ],
+            vec![
+                "--crate-name",
+                "w",
+                "--crate-type",
+                "bin",
+                "-C",
+                "link-arg=-s",
+                "--target",
+                "wasm32-unknown-unknown",
+                "src/main.rs",
+            ],
+            vec![
+                "--crate-name",
+                "w",
+                "--crate-type",
+                "bin",
+                "-C",
+                "link-args=--export=foo",
+                "--target",
+                "wasm32-unknown-unknown",
+                "src/main.rs",
+            ],
+            vec![
+                "--crate-name",
+                "w",
+                "--crate-type",
+                "bin",
+                "-C",
+                "linker=cc",
+                "--target",
+                "wasm32-unknown-unknown",
+                "src/main.rs",
+            ],
+            vec![
+                "--crate-name",
+                "w",
+                "--crate-type",
+                "bin",
+                "-C",
+                "link-self-contained=no",
+                "--target",
+                "wasm32-unknown-unknown",
+                "src/main.rs",
+            ],
+        ] {
+            let args = s(&disqualifying);
+            let class = classify_rustc_args(&args, cwd, Some(cwd), None, None, &[]);
+            assert!(
+                !matches!(class, Classification::RemoteLinkable { .. }),
+                "expected remote linking disqualified for {disqualifying:?}, got {class:?}"
+            );
         }
     }
 }
