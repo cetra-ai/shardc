@@ -1908,6 +1908,16 @@ fn handle_cgu_bg_outcome(
     }
 }
 
+fn max_bitcode_rlib_repack_bytes(sandbox_mode: &WorkerSandboxMode) -> u64 {
+    match sandbox_mode {
+        WorkerSandboxMode::LinuxNs {
+            max_job_fsize_bytes,
+            ..
+        } if *max_job_fsize_bytes > 0 => (*max_job_fsize_bytes).min(MAX_EMIT_DIR_TOTAL_BYTES),
+        _ => MAX_EMIT_DIR_TOTAL_BYTES,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn reconcile_and_repack_bitcode_rlibs(
     emit_dir: &Path,
@@ -1933,6 +1943,7 @@ async fn reconcile_and_repack_bitcode_rlibs(
 
     let emit_dir_c = emit_dir.to_path_buf();
     let ar_bin_scan = ar_bin.clone();
+    let max_rlib_bytes = max_bitcode_rlib_repack_bytes(sandbox_mode);
     let rlib_entries: Vec<(PathBuf, Vec<String>)> =
         tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<(PathBuf, Vec<String>)>> {
             let mut rlib_rels: Vec<PathBuf> = Vec::new();
@@ -1973,10 +1984,9 @@ async fn reconcile_and_repack_bitcode_rlibs(
                     .with_context(|| format!("failed stating rlib {}", rel.display()))?
                     .len();
                 anyhow::ensure!(
-                    len <= crate::worker::bitcode::MAX_BITCODE_INPUT_BYTES as u64,
-                    "rlib {} ({len} bytes) exceeds max size of {} bytes",
+                    len <= max_rlib_bytes,
+                    "rlib {} ({len} bytes) exceeds max size of {max_rlib_bytes} bytes",
                     rel.display(),
-                    crate::worker::bitcode::MAX_BITCODE_INPUT_BYTES
                 );
                 crate::worker::bitcode::verify_standard_ar_magic(&mut file)
                     .with_context(|| format!("invalid archive magic for {}", rel.display()))?;
@@ -11669,5 +11679,33 @@ done
             }
             other => panic!("expected LinkFallback for corrupt Darwin doctest, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn max_bitcode_rlib_repack_bytes_uses_fsize_and_emit_ceiling() {
+        assert_eq!(
+            max_bitcode_rlib_repack_bytes(&WorkerSandboxMode::None),
+            MAX_EMIT_DIR_TOTAL_BYTES
+        );
+        let linux_ns = |max_job_fsize_bytes| WorkerSandboxMode::LinuxNs {
+            bwrap_bin: PathBuf::from("/usr/bin/bwrap"),
+            max_job_fsize_bytes,
+            helper_exe: None,
+            cgroup_cpu: crate::worker::cgroup::CgroupCpuController::Disabled,
+            seccomp_mode: crate::worker::seccomp::SeccompMode::Off,
+        };
+        let default_cap = max_bitcode_rlib_repack_bytes(&linux_ns(
+            crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+        ));
+        assert_eq!(default_cap, crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES);
+        assert!(default_cap >= 850 * 1024 * 1024);
+        assert_eq!(
+            max_bitcode_rlib_repack_bytes(&linux_ns(0)),
+            MAX_EMIT_DIR_TOTAL_BYTES
+        );
+        assert_eq!(
+            max_bitcode_rlib_repack_bytes(&linux_ns(MAX_EMIT_DIR_TOTAL_BYTES * 2)),
+            MAX_EMIT_DIR_TOTAL_BYTES
+        );
     }
 }
