@@ -3749,6 +3749,9 @@ async fn run_worker_inner(
                 supports_real_ws_manifest: kvm_ctx
                     .as_ref()
                     .map_or(is_sandboxed, |k| k.guest_caps.supports_real_ws_manifest),
+                supports_self_contained_linking: kvm_ctx
+                    .as_ref()
+                    .map_or(true, |k| k.guest_caps.supports_self_contained_linking),
                 clang: advertised_clang,
                 supports_darwin_dsymutil: advertised_darwin_dsymutil,
                 supports_darwin_llvm_ar: advertised_darwin_llvm_ar,
@@ -6629,6 +6632,20 @@ async fn run_assigned_job(
             return;
         }
     }
+    if req.link_mode == crate::proto::LinkMode::SelfContained as i32
+        && kvm_ctx
+            .as_ref()
+            .is_some_and(|k| !k.guest_caps.supports_self_contained_linking)
+    {
+        remove_cancel(&active_cancels, &job_id);
+        send_job_error(
+            &out_tx,
+            job_id,
+            "kvm guest does not support LINK_MODE_SELF_CONTAINED".to_string(),
+        )
+        .await;
+        return;
+    }
     if req.driver_kind != crate::proto::DriverKind::Rustc as i32
         && (shard_spec.is_some() || bitcode_shard_spec.is_some())
     {
@@ -7787,6 +7804,12 @@ fn find_matching_toolchain_inner(
                 (true, true, false)
             }
             Ok(LinkMode::ClientVirtualSysroot) => (false, request_requires_host_abi(req), true),
+            Ok(LinkMode::SelfContained) => {
+                if !crate::worker::toolchain::is_self_contained_wasm_target(&req.target_triple) {
+                    return None;
+                }
+                (false, request_requires_host_abi(req), false)
+            }
             Err(_) => return None,
         };
     let require_cranelift = crate::action_key::request_requires_cranelift(req);
@@ -16669,6 +16692,72 @@ mod tests {
             pack_installed_toolchain_candidate(&store, &toolchains, &tc_fail)
                 .await
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn find_matching_toolchain_supports_self_contained_wasm() {
+        let tc = DiscoveredToolchain {
+            info: ToolchainInfo {
+                rustc_release: "1.88.0".to_string(),
+                commit_hash: "6b00bc3880198600130e1cf62b8f8a93494488cc".to_string(),
+                commit_date: "2025-06-23".to_string(),
+                host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                llvm_version: "20.1.5".to_string(),
+                target_triples: vec![
+                    "x86_64-unknown-linux-gnu".to_string(),
+                    "wasm32-unknown-unknown".to_string(),
+                ],
+                cgu_sharding_supported: false,
+                supports_sysroot_lld_linking: false,
+                bitcode_sharding_supported: false,
+                llvm_targets: Vec::new(),
+                parallel_frontend_supported: false,
+                cranelift_supported: false,
+                supports_darwin_lld_linking: false,
+                clippy_supported: false,
+                rustdoc_supported: false,
+            },
+            rustc_bin: PathBuf::from("/opt/x86_64/bin/rustc"),
+            clippy_bin: None,
+            rustdoc_bin: None,
+            cgu_plugin_path: None,
+            lld_bin: None,
+            darwin_lld_bin: None,
+            llvm_lib_path: None,
+            rustup_toolchain_name: None,
+        };
+        let toolchains = vec![tc];
+
+        let wasm_req = ExecuteRequest {
+            rustc_release: "1.88.0".to_string(),
+            rustc_commit_hash: "6b00bc3880198600130e1cf62b8f8a93494488cc".to_string(),
+            host_triple: "aarch64-apple-darwin".to_string(),
+            target_triple: "wasm32-unknown-unknown".to_string(),
+            llvm_version: "20.1.5".to_string(),
+            link_mode: LinkMode::SelfContained as i32,
+            ..Default::default()
+        };
+        assert_eq!(
+            find_matching_toolchain(&toolchains, &wasm_req, false),
+            Some(MatchedToolchain {
+                rustc_bin: PathBuf::from("/opt/x86_64/bin/rustc"),
+                clippy_bin: None,
+                rustdoc_bin: None,
+                host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                cgu_plugin_path: None,
+                lld_bin: None,
+                llvm_lib_path: None,
+                parallel_frontend_supported: false,
+                rustup_toolchain_name: None,
+            })
+        );
+
+        let mut non_wasm_req = wasm_req;
+        non_wasm_req.target_triple = "x86_64-unknown-linux-gnu".to_string();
+        assert_eq!(
+            find_matching_toolchain(&toolchains, &non_wasm_req, false),
+            None
         );
     }
 }

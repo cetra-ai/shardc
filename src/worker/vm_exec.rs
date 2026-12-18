@@ -820,6 +820,7 @@ mod tests {
                     supports_gnu_lld: true,
                     supports_darwin_lld: false,
                     supports_real_ws_manifest: false,
+                    supports_self_contained_linking: false,
                 },
                 vcpu_count: 4,
                 mem_size_mib: 2048,

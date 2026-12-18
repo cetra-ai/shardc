@@ -620,7 +620,7 @@ fn build_rustdoc_execute_request(
                 .expect("expected detect_glibc_version() to succeed on Linux gnu");
             (Some(glibc), Some(glibc))
         }
-        LinkMode::None => (None, None),
+        LinkMode::None | LinkMode::SelfContained => (None, None),
     };
 
     ExecuteRequest {
@@ -795,6 +795,7 @@ async fn connect_mock_worker(
             supports_workspace_layout: false,
             supports_ws_manifest: false,
             supports_real_ws_manifest: false,
+            supports_self_contained_linking: false,
             clang: None,
             supports_darwin_dsymutil: false,
             supports_darwin_llvm_ar: false,

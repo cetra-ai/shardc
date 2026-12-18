@@ -56,6 +56,7 @@ enum LinkMode {
   LINK_MODE_NONE = 0;
   LINK_MODE_WORKER_NATIVE_LIBC = 1;
   LINK_MODE_CLIENT_VIRTUAL_SYSROOT = 2;
+  LINK_MODE_SELF_CONTAINED = 3;
 }
 
 enum DriverKind {
@@ -263,6 +264,7 @@ message WorkerSummary {
   bool supports_out_dir_mount = 19;
   bool supports_ws_manifest = 20;
   bool supports_real_ws_manifest = 21;
+  bool supports_self_contained_linking = 22;
 }
 
 message ClusterStatus {
@@ -568,6 +570,7 @@ message WorkerRegister {
   // to a single Rust compilation job. 0 means unknown/legacy or uncapped.
   uint64 max_job_memory_bytes = 22;
   bool supports_real_ws_manifest = 23;
+  bool supports_self_contained_linking = 24;
 }
 
 message WorkerHeartbeat {

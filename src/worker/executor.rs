@@ -4905,7 +4905,7 @@ impl Executor for LocalProcessExecutor {
                 linked_glibc: match ctx.link_mode {
                     LinkMode::WorkerNativeLibc => ctx.worker_glibc,
                     LinkMode::ClientVirtualSysroot => sysroot_client_glibc,
-                    LinkMode::None => None,
+                    LinkMode::None | LinkMode::SelfContained => None,
                 },
                 orig_compile_ms: 0,
                 orig_worker_speed_score: 0.0,

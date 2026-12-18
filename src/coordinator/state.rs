@@ -656,6 +656,7 @@ struct WorkerSessionEntry {
     supports_workspace_layout: bool,
     supports_ws_manifest: bool,
     supports_real_ws_manifest: bool,
+    supports_self_contained_linking: bool,
     supports_conditional_overlapped_upload: bool,
     supports_darwin_dsymutil: bool,
     supports_darwin_llvm_ar: bool,
@@ -2195,6 +2196,7 @@ impl CoordinatorState {
                 supports_workspace_layout: reg.supports_workspace_layout,
                 supports_ws_manifest,
                 supports_real_ws_manifest,
+                supports_self_contained_linking: reg.supports_self_contained_linking,
                 supports_conditional_overlapped_upload: reg.supports_conditional_overlapped_upload,
                 supports_darwin_dsymutil: reg.supports_darwin_dsymutil,
                 supports_darwin_llvm_ar: reg.supports_darwin_llvm_ar,
@@ -4666,6 +4668,7 @@ impl CoordinatorState {
                     supports_workspace_layout: w.supports_workspace_layout,
                     supports_ws_manifest: w.supports_ws_manifest,
                     supports_real_ws_manifest: w.supports_real_ws_manifest,
+                    supports_self_contained_linking: w.supports_self_contained_linking,
                     clang: w.clang.clone(),
                     supports_darwin_dsymutil: w.supports_darwin_dsymutil,
                     supports_darwin_llvm_ar: w.supports_darwin_llvm_ar,
@@ -4839,20 +4842,22 @@ impl CoordinatorState {
                     speed_score: f64,
                 }
 
-                type GroupKey = (
-                    Vec<CanonicalToolchainKey>,
-                    Option<(u32, u32)>,
-                    bool,
-                    bool,
-                    bool,
-                    bool,
-                    bool,
-                    bool,
-                    bool,
-                    bool,
-                    bool,
-                    Option<CanonicalClangKey>,
-                );
+                #[derive(PartialEq, Eq, PartialOrd, Ord)]
+                struct GroupKey {
+                    canonical_toolchains: Vec<CanonicalToolchainKey>,
+                    glibc_key: Option<(u32, u32)>,
+                    supports_tree_bundles: bool,
+                    supports_native_linking: bool,
+                    supports_manifest_dir_mount: bool,
+                    supports_out_dir_mount: bool,
+                    supports_workspace_layout: bool,
+                    supports_ws_manifest: bool,
+                    supports_real_ws_manifest: bool,
+                    supports_self_contained_linking: bool,
+                    supports_darwin_dsymutil: bool,
+                    supports_darwin_llvm_ar: bool,
+                    clang_key: Option<CanonicalClangKey>,
+                }
 
                 let (grouped, any_worker_auto_install, worker_sandbox_modes): (
                     BTreeMap<GroupKey, GroupAcc>,
@@ -4877,20 +4882,21 @@ impl CoordinatorState {
                         canonical_toolchains.sort();
                         let glibc_key = w.glibc_version.map(|g| (g.major, g.minor));
                         let clang_key = w.clang.as_ref().map(CanonicalClangKey::from_proto);
-                        let key: GroupKey = (
+                        let key = GroupKey {
                             canonical_toolchains,
                             glibc_key,
-                            w.supports_tree_bundles,
-                            w.supports_native_linking,
-                            w.supports_manifest_dir_mount,
-                            w.supports_out_dir_mount,
-                            w.supports_workspace_layout,
-                            w.supports_ws_manifest,
-                            w.supports_real_ws_manifest,
-                            w.supports_darwin_dsymutil,
-                            w.supports_darwin_llvm_ar,
+                            supports_tree_bundles: w.supports_tree_bundles,
+                            supports_native_linking: w.supports_native_linking,
+                            supports_manifest_dir_mount: w.supports_manifest_dir_mount,
+                            supports_out_dir_mount: w.supports_out_dir_mount,
+                            supports_workspace_layout: w.supports_workspace_layout,
+                            supports_ws_manifest: w.supports_ws_manifest,
+                            supports_real_ws_manifest: w.supports_real_ws_manifest,
+                            supports_self_contained_linking: w.supports_self_contained_linking,
+                            supports_darwin_dsymutil: w.supports_darwin_dsymutil,
+                            supports_darwin_llvm_ar: w.supports_darwin_llvm_ar,
                             clang_key,
-                        );
+                        };
                         let acc = map.entry(key).or_default();
                         acc.raw_slots = acc.raw_slots.saturating_add(w.max_concurrent_jobs);
                         acc.raw_cpu_cores = acc.raw_cpu_cores.saturating_add(w.cpu_cores);
@@ -4915,8 +4921,8 @@ impl CoordinatorState {
                 for (
                     idx,
                     (
-                        (
-                            tcs,
+                        GroupKey {
+                            canonical_toolchains: tcs,
                             glibc_key,
                             supports_tree_bundles,
                             supports_native_linking,
@@ -4925,10 +4931,11 @@ impl CoordinatorState {
                             supports_workspace_layout,
                             supports_ws_manifest,
                             supports_real_ws_manifest,
+                            supports_self_contained_linking,
                             supports_darwin_dsymutil,
                             supports_darwin_llvm_ar,
                             clang_key,
-                        ),
+                        },
                         acc,
                     ),
                 ) in grouped.into_iter().enumerate()
@@ -4959,6 +4966,7 @@ impl CoordinatorState {
                         supports_workspace_layout,
                         supports_ws_manifest,
                         supports_real_ws_manifest,
+                        supports_self_contained_linking,
                         clang: clang_key.as_ref().map(CanonicalClangKey::to_proto),
                         supports_darwin_dsymutil,
                         supports_darwin_llvm_ar,
@@ -7644,6 +7652,14 @@ fn worker_matches_spec(
             }
             crate::proto::LinkMode::ClientVirtualSysroot
         }
+        Ok(crate::proto::LinkMode::SelfContained) => {
+            if !worker.supports_self_contained_linking
+                || !crate::worker::toolchain::is_self_contained_wasm_target(target_triple)
+            {
+                return false;
+            }
+            crate::proto::LinkMode::SelfContained
+        }
         Err(_) => return false,
     };
     worker.toolchains.iter().any(|tc| {
@@ -7908,6 +7924,13 @@ fn worker_eligible_for_auto_install(
                 return false;
             }
         }
+        Ok(crate::proto::LinkMode::SelfContained) => {
+            if !w.supports_self_contained_linking
+                || !crate::worker::toolchain::is_self_contained_wasm_target(&req.target_triple)
+            {
+                return false;
+            }
+        }
         Err(_) => return false,
     }
     if requires_host_abi
@@ -7995,6 +8018,13 @@ fn worker_eligible_for_auto_install_spec(
                         tc.supports_sysroot_lld_linking
                     }
                 })
+            {
+                return false;
+            }
+        }
+        Ok(crate::proto::LinkMode::SelfContained) => {
+            if !w.supports_self_contained_linking
+                || !crate::worker::toolchain::is_self_contained_wasm_target(&spec.target_triple)
             {
                 return false;
             }
@@ -10259,6 +10289,7 @@ mod tests {
                 supports_workspace_layout: false,
                 supports_ws_manifest: false,
                 supports_real_ws_manifest: false,
+                supports_self_contained_linking: false,
                 cas_advertise_url: None,
                 direct_fetch_hmac_secret: None,
                 supports_conditional_overlapped_upload: false,
@@ -10565,6 +10596,7 @@ mod tests {
                 supports_ws_manifest: false,
                 max_job_memory_bytes: 0,
                 supports_real_ws_manifest: false,
+                supports_self_contained_linking: false,
             }
         };
 
@@ -12301,6 +12333,7 @@ mod tests {
                 supports_ws_manifest: false,
                 max_job_memory_bytes: 0,
                 supports_real_ws_manifest: false,
+                supports_self_contained_linking: false,
             }
         };
 
@@ -13614,6 +13647,7 @@ mod tests {
                         supports_ws_manifest: false,
                         max_job_memory_bytes: 0,
                         supports_real_ws_manifest: false,
+                        supports_self_contained_linking: false,
                     },
                     tx,
                     sd_tx,
@@ -13848,6 +13882,7 @@ mod tests {
                         supports_ws_manifest: false,
                         max_job_memory_bytes: 0,
                         supports_real_ws_manifest: false,
+                        supports_self_contained_linking: false,
                     },
                     tx,
                     sd_tx,
@@ -18990,5 +19025,156 @@ mod tests {
                 )
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn register_and_schedule_respect_supports_self_contained_linking() {
+        use crate::coordinator::auth::TenantQuotas;
+
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                require_sandboxed_workers: Some(false),
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+
+        let worker_token = AuthPrincipal::Worker {
+            token_id: "tok_w".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            worker_id_prefix: None,
+        };
+        let tenant = AuthPrincipal::Tenant {
+            tenant_id: "acme".to_string(),
+            token_id: "tok_acme".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            quotas: TenantQuotas {
+                fair_share_weight: 1,
+                max_concurrent_jobs: 16,
+                max_private_cas_bytes: 1024,
+                max_session_pin_bytes: 512,
+                max_active_compile_ms: None,
+                trial_expires_at_unix_secs: None,
+            },
+            suspended: false,
+        };
+        let access = state.dispatch_access_for_principal(&tenant);
+
+        let mut wasm_tc = sharding_toolchain(false);
+        wasm_tc
+            .target_triples
+            .push("wasm32-unknown-unknown".to_string());
+
+        let reg_worker = |id: &str, supports_self_contained_linking: bool, speed: f64| {
+            let (tx, _rx) = mpsc::channel(8);
+            let (sd_tx, _sd_rx) = oneshot::channel();
+            let sid = state.alloc_session_id();
+            state
+                .register_worker_for_principal(
+                    &worker_token,
+                    sid,
+                    WorkerRegister {
+                        worker_id: id.to_string(),
+                        cpu_cores: 4,
+                        max_concurrent_jobs: 1,
+                        toolchains: vec![wasm_tc.clone()],
+                        auto_install_toolchains: true,
+                        speed_score: speed,
+                        tenant_pool: "default".to_string(),
+                        sandbox_mode: crate::config::SANDBOX_MODE_NONE.to_string(),
+                        supports_self_contained_linking,
+                        ..Default::default()
+                    },
+                    tx,
+                    sd_tx,
+                )
+                .unwrap();
+            sid
+        };
+
+        let _sid_no = reg_worker("w-no-self-contained", false, 300.0);
+
+        let mut wasm_req = sharding_request();
+        wasm_req.target_triple = "wasm32-unknown-unknown".to_string();
+        wasm_req.link_mode = crate::proto::LinkMode::SelfContained as i32;
+
+        // With only w-no-self-contained, both scheduling and auto_install skip it.
+        let mut missing_tc_req = wasm_req.clone();
+        missing_tc_req.rustc_commit_hash = "deadbeefdeadbeef".to_string();
+        match state.try_assign_job_for_waiter_with_access(
+            &missing_tc_req,
+            None,
+            None,
+            false,
+            &access,
+        ) {
+            AssignDecision::NoEligibleWorker {
+                auto_install_targets,
+            } => {
+                assert!(
+                    auto_install_targets.is_empty(),
+                    "auto_install_targets must skip workers without supports_self_contained_linking"
+                );
+            }
+            other => panic!("expected NoEligibleWorker, got {other:?}"),
+        }
+
+        let _sid_yes = reg_worker("w-yes-self-contained", true, 50.0);
+        let admin_status = state.cluster_status(None).unwrap();
+        assert!(
+            admin_status
+                .workers
+                .iter()
+                .find(|w| w.worker_id == "w-yes-self-contained")
+                .unwrap()
+                .supports_self_contained_linking
+        );
+        assert!(
+            !admin_status
+                .workers
+                .iter()
+                .find(|w| w.worker_id == "w-no-self-contained")
+                .unwrap()
+                .supports_self_contained_linking
+        );
+
+        // Tenant grouped status keeps w-no-self-contained and w-yes-self-contained in distinct GroupKeys.
+        let tenant_status = state.cluster_status_for_principal(&tenant, None).unwrap();
+        assert_eq!(tenant_status.workers.len(), 2);
+        assert_eq!(
+            tenant_status
+                .workers
+                .iter()
+                .filter(|w| w.supports_self_contained_linking)
+                .count(),
+            1
+        );
+
+        // SelfContained wasm request routes only to w-yes-self-contained.
+        match state.try_assign_job_for_waiter_with_access(&wasm_req, None, None, false, &access) {
+            AssignDecision::Assigned(j) => assert_eq!(j.worker_id, "w-yes-self-contained"),
+            other => panic!("expected Assigned to w-yes-self-contained, got {other:?}"),
+        }
+
+        // Auto-install eligible worker check targets only w-yes-self-contained.
+        match state.try_assign_job_for_waiter_with_access(
+            &missing_tc_req,
+            None,
+            None,
+            false,
+            &access,
+        ) {
+            AssignDecision::NoEligibleWorker {
+                auto_install_targets,
+            } => {
+                assert_eq!(auto_install_targets.len(), 1);
+                assert_eq!(auto_install_targets[0].0, "w-yes-self-contained");
+            }
+            other => panic!("expected NoEligibleWorker with 1 auto-install target, got {other:?}"),
+        }
     }
 }

@@ -218,6 +218,8 @@ pub struct GuestCapabilities {
     pub supports_darwin_lld: bool,
     #[prost(bool, tag = "11")]
     pub supports_real_ws_manifest: bool,
+    #[prost(bool, tag = "12")]
+    pub supports_self_contained_linking: bool,
 }
 
 // --- Data Port ---
@@ -1338,6 +1340,7 @@ mod tests {
                     supports_gnu_lld: true,
                     supports_darwin_lld: true,
                     supports_real_ws_manifest: true,
+                    supports_self_contained_linking: true,
                 },
             )),
         };

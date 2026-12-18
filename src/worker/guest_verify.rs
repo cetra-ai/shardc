@@ -1102,7 +1102,7 @@ impl HostOutputBlobReceiver {
                 let linked_glibc = match spec.link_mode {
                     LinkMode::WorkerNativeLibc => spec.guest_glibc,
                     LinkMode::ClientVirtualSysroot => spec.client_sysroot_glibc,
-                    LinkMode::None => None,
+                    LinkMode::None | LinkMode::SelfContained => None,
                 };
 
                 Ok(VerifiedRustcOutputs {

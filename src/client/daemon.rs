@@ -892,6 +892,8 @@ pub enum DaemonResponse {
         #[serde(default)]
         has_real_ws_manifest_worker: bool,
         #[serde(default)]
+        has_self_contained_linking_worker: bool,
+        #[serde(default)]
         has_clippy_worker: bool,
         #[serde(default)]
         has_rustdoc_worker: bool,
@@ -1386,6 +1388,7 @@ pub struct ClusterCapabilities {
     pub has_workspace_layout_worker: bool,
     pub has_ws_manifest_worker: bool,
     pub has_real_ws_manifest_worker: bool,
+    pub has_self_contained_linking_worker: bool,
     pub has_clippy_worker: bool,
     pub has_rustdoc_worker: bool,
     pub has_auto_install_worker: bool,
@@ -1440,6 +1443,10 @@ impl ClusterCapabilities {
             .workers
             .iter()
             .any(|w| w.supports_real_ws_manifest && w.supports_manifest_dir_mount);
+        let has_self_contained_linking_worker = status
+            .workers
+            .iter()
+            .any(|w| w.supports_self_contained_linking);
         let has_clippy_worker = status
             .workers
             .iter()
@@ -1463,6 +1470,7 @@ impl ClusterCapabilities {
             has_workspace_layout_worker,
             has_ws_manifest_worker,
             has_real_ws_manifest_worker,
+            has_self_contained_linking_worker,
             has_clippy_worker,
             has_rustdoc_worker,
             has_auto_install_worker,
@@ -1650,6 +1658,15 @@ impl ClusterHostSnapshot {
                     }
                     crate::proto::LinkMode::ClientVirtualSysroot => {
                         if !w.supports_tree_bundles {
+                            return false;
+                        }
+                    }
+                    crate::proto::LinkMode::SelfContained => {
+                        if !w.supports_self_contained_linking
+                            || !crate::worker::toolchain::is_self_contained_wasm_target(
+                                &req.target_triple,
+                            )
+                        {
                             return false;
                         }
                     }
@@ -6627,6 +6644,7 @@ async fn handle_connection_with_guard(
                     has_workspace_layout_worker: caps.has_workspace_layout_worker,
                     has_ws_manifest_worker: caps.has_ws_manifest_worker,
                     has_real_ws_manifest_worker: caps.has_real_ws_manifest_worker,
+                    has_self_contained_linking_worker: caps.has_self_contained_linking_worker,
                     has_clippy_worker: caps.has_clippy_worker,
                     has_rustdoc_worker: caps.has_rustdoc_worker,
                     has_auto_install_worker: caps.has_auto_install_worker,
@@ -8449,6 +8467,7 @@ pub fn linked_glibc_compatible_for_request(
                 )
             }
         }
+        Ok(crate::proto::LinkMode::SelfContained) => result.linked_glibc.is_none(),
         Err(_) => false,
     }
 }
@@ -14971,6 +14990,7 @@ impl DaemonClient {
                 has_workspace_layout_worker,
                 has_ws_manifest_worker,
                 has_real_ws_manifest_worker,
+                has_self_contained_linking_worker,
                 has_clippy_worker,
                 has_rustdoc_worker,
                 has_auto_install_worker,
@@ -14991,6 +15011,7 @@ impl DaemonClient {
                     has_workspace_layout_worker,
                     has_ws_manifest_worker,
                     has_real_ws_manifest_worker,
+                    has_self_contained_linking_worker,
                     has_clippy_worker,
                     has_rustdoc_worker,
                     has_auto_install_worker,
@@ -17350,6 +17371,7 @@ esac
                 supports_workspace_layout: false,
             supports_ws_manifest: false,
             supports_real_ws_manifest: false,
+            supports_self_contained_linking: false,
                 clang: None,
                 supports_darwin_dsymutil: false,
                 supports_darwin_llvm_ar: false,
@@ -17397,6 +17419,7 @@ esac
             supports_workspace_layout: false,
             supports_ws_manifest: false,
             supports_real_ws_manifest: false,
+            supports_self_contained_linking: false,
             clang: None,
             supports_darwin_dsymutil: false,
             supports_darwin_llvm_ar: false,
@@ -17494,6 +17517,7 @@ esac
                     supports_workspace_layout: false,
             supports_ws_manifest: false,
             supports_real_ws_manifest: false,
+            supports_self_contained_linking: false,
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
@@ -17520,6 +17544,7 @@ esac
                     supports_workspace_layout: false,
             supports_ws_manifest: false,
             supports_real_ws_manifest: false,
+            supports_self_contained_linking: false,
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
@@ -17649,6 +17674,7 @@ esac
             supports_workspace_layout: false,
             supports_ws_manifest: false,
             supports_real_ws_manifest: false,
+            supports_self_contained_linking: false,
             clang: None,
             supports_darwin_dsymutil: false,
             supports_darwin_llvm_ar: false,
@@ -20082,6 +20108,7 @@ esac
                         supports_workspace_layout: false,
             supports_ws_manifest: false,
             supports_real_ws_manifest: false,
+            supports_self_contained_linking: false,
                         clang: None,
                         supports_darwin_dsymutil: false,
                         supports_darwin_llvm_ar: false,
@@ -20229,6 +20256,7 @@ esac
                 has_workspace_layout_worker: false,
                 has_ws_manifest_worker: false,
                 has_real_ws_manifest_worker: false,
+                has_self_contained_linking_worker: false,
                 has_clippy_worker: false,
                 has_rustdoc_worker: false,
                 has_auto_install_worker: false,
@@ -20260,6 +20288,7 @@ esac
                 has_workspace_layout_worker: false,
                 has_ws_manifest_worker: false,
                 has_real_ws_manifest_worker: false,
+                has_self_contained_linking_worker: false,
                 has_clippy_worker: false,
                 has_rustdoc_worker: false,
                 has_auto_install_worker: false,
@@ -22757,6 +22786,7 @@ esac
                         supports_workspace_layout: false,
             supports_ws_manifest: false,
             supports_real_ws_manifest: false,
+            supports_self_contained_linking: false,
                         clang: None,
                         supports_darwin_dsymutil: false,
                         supports_darwin_llvm_ar: false,
@@ -23263,6 +23293,7 @@ esac
                 supports_workspace_layout: false,
             supports_ws_manifest: false,
             supports_real_ws_manifest: false,
+            supports_self_contained_linking: false,
                 clang: None,
                 supports_darwin_dsymutil: false,
                 supports_darwin_llvm_ar: false,
@@ -23299,6 +23330,7 @@ esac
                 has_workspace_layout_worker: false,
                 has_ws_manifest_worker: false,
                 has_real_ws_manifest_worker: false,
+                has_self_contained_linking_worker: false,
                 has_clippy_worker: false,
                 has_rustdoc_worker: false,
                 has_auto_install_worker: false,
@@ -23328,6 +23360,7 @@ esac
                     supports_workspace_layout: false,
             supports_ws_manifest: false,
             supports_real_ws_manifest: false,
+            supports_self_contained_linking: false,
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
@@ -23354,6 +23387,7 @@ esac
                     supports_workspace_layout: false,
             supports_ws_manifest: false,
             supports_real_ws_manifest: false,
+            supports_self_contained_linking: false,
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
@@ -23380,6 +23414,7 @@ esac
                     supports_workspace_layout: false,
             supports_ws_manifest: false,
             supports_real_ws_manifest: false,
+            supports_self_contained_linking: false,
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
@@ -23417,6 +23452,7 @@ esac
                 has_workspace_layout_worker: false,
                 has_ws_manifest_worker: false,
                 has_real_ws_manifest_worker: false,
+                has_self_contained_linking_worker: false,
                 has_clippy_worker: false,
                 has_rustdoc_worker: false,
                 has_auto_install_worker: false,
@@ -23559,6 +23595,7 @@ esac
                 has_workspace_layout_worker: false,
                 has_ws_manifest_worker: false,
                 has_real_ws_manifest_worker: false,
+                has_self_contained_linking_worker: false,
                 has_clippy_worker: false,
                 has_rustdoc_worker: false,
                 has_auto_install_worker: false,
@@ -23587,6 +23624,7 @@ esac
                 has_workspace_layout_worker: false,
                 has_ws_manifest_worker: false,
                 has_real_ws_manifest_worker: false,
+                has_self_contained_linking_worker: false,
                 has_clippy_worker: false,
                 has_rustdoc_worker: false,
                 has_auto_install_worker: false,
@@ -23637,6 +23675,7 @@ esac
             supports_workspace_layout: false,
             supports_ws_manifest: false,
             supports_real_ws_manifest: false,
+            supports_self_contained_linking: false,
             clang: None,
             supports_darwin_dsymutil: false,
             supports_darwin_llvm_ar: false,
@@ -23770,6 +23809,7 @@ esac
                 supports_workspace_layout: false,
             supports_ws_manifest: false,
             supports_real_ws_manifest: false,
+            supports_self_contained_linking: false,
                 clang: None,
                 supports_darwin_dsymutil: false,
                 supports_darwin_llvm_ar: false,
@@ -25497,6 +25537,7 @@ esac
                         supports_workspace_layout: false,
             supports_ws_manifest: false,
             supports_real_ws_manifest: false,
+            supports_self_contained_linking: false,
                         clang: None,
                         supports_darwin_dsymutil: false,
                         supports_darwin_llvm_ar: false,
@@ -25787,6 +25828,7 @@ esac
                         supports_workspace_layout: false,
             supports_ws_manifest: false,
             supports_real_ws_manifest: false,
+            supports_self_contained_linking: false,
                         clang: None,
                         supports_darwin_dsymutil: false,
                         supports_darwin_llvm_ar: false,
@@ -26090,6 +26132,7 @@ esac
                     supports_workspace_layout: false,
             supports_ws_manifest: false,
             supports_real_ws_manifest: false,
+            supports_self_contained_linking: false,
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
@@ -32566,6 +32609,7 @@ esac
             supports_workspace_layout: false,
             supports_ws_manifest: false,
             supports_real_ws_manifest: false,
+            supports_self_contained_linking: false,
             clang: None,
             supports_darwin_dsymutil: false,
             supports_darwin_llvm_ar: false,
@@ -32655,6 +32699,7 @@ esac
             supports_workspace_layout: false,
             supports_ws_manifest: false,
             supports_real_ws_manifest: false,
+            supports_self_contained_linking: false,
             clang: None,
             supports_darwin_dsymutil: false,
             supports_darwin_llvm_ar: false,
@@ -32744,6 +32789,7 @@ esac
             supports_workspace_layout,
             supports_ws_manifest: false,
             supports_real_ws_manifest: false,
+            supports_self_contained_linking: false,
             clang: None,
             supports_darwin_dsymutil: false,
             supports_darwin_llvm_ar: false,
@@ -32835,6 +32881,7 @@ esac
                     supports_workspace_layout,
                     supports_ws_manifest,
                     supports_real_ws_manifest: false,
+                    supports_self_contained_linking: false,
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
@@ -32940,6 +32987,7 @@ esac
                 supports_workspace_layout: false,
                 supports_ws_manifest,
                 supports_real_ws_manifest,
+                supports_self_contained_linking: false,
                 clang: None,
                 supports_darwin_dsymutil: false,
                 supports_darwin_llvm_ar: false,
@@ -33052,6 +33100,7 @@ esac
                     supports_workspace_layout: false,
             supports_ws_manifest: false,
             supports_real_ws_manifest: false,
+            supports_self_contained_linking: false,
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
@@ -33511,6 +33560,7 @@ esac
                     supports_workspace_layout: false,
             supports_ws_manifest: false,
             supports_real_ws_manifest: false,
+            supports_self_contained_linking: false,
                     clang: None,
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
@@ -39375,5 +39425,114 @@ esac
         uds_task.abort();
         grpc_task.abort();
         http_task.abort();
+    }
+
+    #[test]
+    fn cluster_capabilities_and_glibc_compat_for_self_contained() {
+        use crate::proto::{ActionResult, GlibcVersion, LinkMode, ToolchainInfo, WorkerSummary};
+
+        let mut req = make_client_test_request("1.101.0-nightly", false);
+        req.host_triple = "aarch64-apple-darwin".to_string();
+        req.target_triple = "wasm32-unknown-unknown".to_string();
+        req.link_mode = LinkMode::SelfContained as i32;
+
+        let tc = ToolchainInfo {
+            rustc_release: req.rustc_release.clone(),
+            commit_hash: req.rustc_commit_hash.clone(),
+            commit_date: req.rustc_commit_date.clone(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: req.llvm_version.clone(),
+            target_triples: vec![
+                "x86_64-unknown-linux-gnu".to_string(),
+                "wasm32-unknown-unknown".to_string(),
+            ],
+            cgu_sharding_supported: false,
+            supports_sysroot_lld_linking: false,
+            bitcode_sharding_supported: false,
+            llvm_targets: Vec::new(),
+            parallel_frontend_supported: false,
+            cranelift_supported: false,
+            supports_darwin_lld_linking: false,
+            clippy_supported: false,
+            rustdoc_supported: false,
+        };
+        let make_worker = |id: &str, speed: f64, supports_self_contained_linking: bool| {
+            WorkerSummary {
+                worker_id: id.to_string(),
+                cpu_cores: 8,
+                max_concurrent_jobs: 8,
+                active_jobs: 0,
+                toolchains: vec![tc.clone()],
+                glibc_version: None,
+                speed_score: speed,
+                auto_install_toolchains: false,
+                last_heartbeat_ms_ago: 0,
+                rtt_ms: 1.0,
+                supports_tree_bundles: false,
+                supports_native_linking: false,
+                supports_manifest_dir_mount: false,
+                supports_out_dir_mount: false,
+                supports_workspace_layout: false,
+                supports_ws_manifest: false,
+                supports_real_ws_manifest: false,
+                supports_self_contained_linking,
+                clang: None,
+                supports_darwin_dsymutil: false,
+                supports_darwin_llvm_ar: false,
+                sandbox_mode: String::new(),
+            }
+        };
+
+        let without_status = ClusterStatus {
+            workers: vec![make_worker("w-fast-no-sc", 20.0, false)],
+            ..Default::default()
+        };
+        assert!(!ClusterCapabilities::from_status(&without_status).has_self_contained_linking_worker);
+        assert_eq!(
+            ClusterHostSnapshot::from_status(&without_status)
+                .best_eligible_worker_speed(&req, None, false),
+            None
+        );
+
+        let mixed_status = ClusterStatus {
+            workers: vec![
+                make_worker("w-fast-no-sc", 20.0, false),
+                make_worker("w-slow-sc", 4.5, true),
+            ],
+            ..Default::default()
+        };
+        assert!(ClusterCapabilities::from_status(&mixed_status).has_self_contained_linking_worker);
+        assert_eq!(
+            ClusterHostSnapshot::from_status(&mixed_status)
+                .best_eligible_worker_speed(&req, None, false),
+            Some(4.5)
+        );
+
+        // Non-wasm target must not match LinkMode::SelfContained even if worker advertises capability.
+        let mut non_wasm_req = req.clone();
+        non_wasm_req.target_triple = "x86_64-unknown-linux-gnu".to_string();
+        assert_eq!(
+            ClusterHostSnapshot::from_status(&mixed_status).best_eligible_worker_speed(
+                &non_wasm_req,
+                None,
+                false
+            ),
+            None
+        );
+
+        // linked_glibc_compatible_for_request requires linked_glibc == None for SelfContained.
+        let ok_res = ActionResult {
+            linked_glibc: None,
+            ..Default::default()
+        };
+        let bad_res = ActionResult {
+            linked_glibc: Some(GlibcVersion {
+                major: 2,
+                minor: 35,
+            }),
+            ..Default::default()
+        };
+        assert!(linked_glibc_compatible_for_request(&req, &ok_res));
+        assert!(!linked_glibc_compatible_for_request(&req, &bad_res));
     }
 }

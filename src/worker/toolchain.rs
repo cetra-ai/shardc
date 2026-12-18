@@ -11,6 +11,11 @@ pub fn is_darwin_target(target_triple: &str) -> bool {
     target_triple.ends_with("-apple-darwin")
 }
 
+/// Returns `true` iff `target_triple` is a self-contained WebAssembly target (`wasm32-unknown-unknown`).
+pub fn is_self_contained_wasm_target(target_triple: &str) -> bool {
+    target_triple == "wasm32-unknown-unknown"
+}
+
 pub(crate) const DEFAULT_DARWIN_DSYMUTIL_NAMES: &[&str] = &[
     "dsymutil",
     "llvm-dsymutil",

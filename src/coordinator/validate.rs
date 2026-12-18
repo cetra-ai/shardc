@@ -246,6 +246,24 @@ pub fn validate_execute_request_args_and_env_with_inline_limits(
     if driver_kind == DriverKind::RustdocTest && link_mode == LinkMode::None {
         return Err("DRIVER_KIND_RUSTDOC_TEST requires link_mode != LINK_MODE_NONE".to_string());
     }
+    if driver_kind == DriverKind::RustdocTest && link_mode == LinkMode::SelfContained {
+        return Err(
+            "DRIVER_KIND_RUSTDOC_TEST does not support LINK_MODE_SELF_CONTAINED".to_string(),
+        );
+    }
+    if link_mode == LinkMode::SelfContained {
+        if !crate::worker::toolchain::is_self_contained_wasm_target(&req.target_triple) {
+            return Err(format!(
+                "LINK_MODE_SELF_CONTAINED is only supported for wasm32-unknown-unknown, got {:?}",
+                req.target_triple
+            ));
+        }
+        if crate::action_key::request_is_proc_macro(req) {
+            return Err(
+                "LINK_MODE_SELF_CONTAINED is not allowed for proc-macro crates".to_string(),
+            );
+        }
+    }
 
     if !crate::worker::toolchain::validate_toolchain_spec(&req.target_triple)
         || req.target_triple.to_ascii_lowercase().ends_with(".json")
@@ -1033,9 +1051,14 @@ fn validate_codegen_value(
             let Some(rhs) = opt_rhs.filter(|v| !v.is_empty()) else {
                 return Err(format!("missing/empty value for -C {key}"));
             };
-            if link_mode == LinkMode::None {
+            if matches!(link_mode, LinkMode::None | LinkMode::SelfContained) {
                 return Err(format!(
-                    "-C {key} is not allowed when link_mode is LINK_MODE_NONE"
+                    "-C {key} is not allowed when link_mode is {}",
+                    if link_mode == LinkMode::None {
+                        "LINK_MODE_NONE"
+                    } else {
+                        "LINK_MODE_SELF_CONTAINED"
+                    }
                 ));
             }
             let use_darwin_validator = is_darwin && link_mode == LinkMode::ClientVirtualSysroot;
@@ -4072,5 +4095,77 @@ mod tests {
                 "expected rejection for overlapping OUT_DIR={bad_out:?}"
             );
         }
+    }
+
+    #[test]
+    fn self_contained_link_mode_validation() {
+        let mut valid_wasm = base_valid_request();
+        valid_wasm.driver_kind = DriverKind::Rustc as i32;
+        valid_wasm.target_triple = "wasm32-unknown-unknown".to_string();
+        valid_wasm.link_mode = LinkMode::SelfContained as i32;
+        valid_wasm.normalized_args = vec![
+            "--crate-name".to_string(),
+            "wasm_exec".to_string(),
+            "--crate-type".to_string(),
+            "bin".to_string(),
+            "--out-dir".to_string(),
+            "/__shardc__/emit".to_string(),
+            "/__shardc__/src/main.rs".to_string(),
+        ];
+        if let Err(e) = validate_execute_request_args_and_env(&valid_wasm) {
+            panic!("expected Rustc + wasm32-unknown-unknown + bin with SelfContained to pass, got: {e}");
+        }
+
+        let mut non_wasm = valid_wasm.clone();
+        non_wasm.target_triple = "x86_64-unknown-linux-gnu".to_string();
+        let err = validate_execute_request_args_and_env(&non_wasm).unwrap_err();
+        assert!(
+            err.contains("LINK_MODE_SELF_CONTAINED is only supported for wasm32-unknown-unknown"),
+            "unexpected error for non-wasm target: {err}"
+        );
+
+        let mut rustdoc_test = valid_wasm.clone();
+        rustdoc_test.driver_kind = DriverKind::RustdocTest as i32;
+        let err = validate_execute_request_args_and_env(&rustdoc_test).unwrap_err();
+        assert!(
+            err.contains("DRIVER_KIND_RUSTDOC_TEST does not support LINK_MODE_SELF_CONTAINED"),
+            "unexpected error for RustdocTest: {err}"
+        );
+
+        let mut clippy = valid_wasm.clone();
+        clippy.driver_kind = DriverKind::Clippy as i32;
+        let err = validate_execute_request_args_and_env(&clippy).unwrap_err();
+        assert!(
+            err.contains("DRIVER_KIND_CLIPPY requires LINK_MODE_NONE"),
+            "unexpected error for Clippy: {err}"
+        );
+
+        let mut proc_macro = valid_wasm.clone();
+        proc_macro.normalized_args[3] = "proc-macro".to_string();
+        let err = validate_execute_request_args_and_env(&proc_macro).unwrap_err();
+        assert!(
+            err.contains("LINK_MODE_SELF_CONTAINED is not allowed for proc-macro crates"),
+            "unexpected error for proc-macro: {err}"
+        );
+
+        let mut with_link_arg = valid_wasm.clone();
+        with_link_arg.normalized_args.push("-C".to_string());
+        with_link_arg.normalized_args.push("link-arg=-s".to_string());
+        let err = validate_execute_request_args_and_env(&with_link_arg).unwrap_err();
+        assert!(
+            err.contains("-C link-arg is not allowed when link_mode is LINK_MODE_SELF_CONTAINED"),
+            "unexpected error for link-arg: {err}"
+        );
+
+        let mut with_link_args = valid_wasm;
+        with_link_args.normalized_args.push("-C".to_string());
+        with_link_args
+            .normalized_args
+            .push("link-args=--export=foo".to_string());
+        let err = validate_execute_request_args_and_env(&with_link_args).unwrap_err();
+        assert!(
+            err.contains("-C link-args is not allowed when link_mode is LINK_MODE_SELF_CONTAINED"),
+            "unexpected error for link-args: {err}"
+        );
     }
 }

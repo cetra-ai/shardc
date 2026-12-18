@@ -1874,6 +1874,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
         t.set_link_mode(match link_mode {
             LinkMode::ClientVirtualSysroot => Some("client_virtual_sysroot"),
             LinkMode::WorkerNativeLibc => Some("worker_native_libc"),
+            LinkMode::SelfContained => Some("self_contained"),
             LinkMode::None => None,
         });
     }
