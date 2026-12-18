@@ -30,6 +30,7 @@ use crate::coordinator::builds::BuildStore;
 use crate::coordinator::cas_visibility::CasVisibilityStore;
 use crate::coordinator::crates_io::CratesIoFetcher;
 use crate::coordinator::prewarm::{PrewarmQueueCounts, PrewarmQueueStore};
+use crate::coordinator::singleflight::InFlightCompileRegistry;
 use crate::coordinator::usage::{UsageCounters, UsageStore};
 use crate::direct_fetch::{
     DIRECT_FETCH_TOKEN_TTL_SECS, DirectFetchSecret, current_unix_secs, generate_session_secret,
@@ -1195,6 +1196,9 @@ pub struct CoordinatorMetricsSnapshot {
     pub tenant_session_pinned_bytes: HashMap<String, u64>,
     pub tenant_usage_totals: HashMap<String, UsageCounters>,
     pub prewarm_queue_counts: PrewarmQueueCounts,
+    pub singleflight_in_flight: usize,
+    pub singleflight_waiters: usize,
+    pub singleflight_coalesced_total: u64,
 }
 
 #[derive(Debug)]
@@ -1212,6 +1216,7 @@ pub struct CoordinatorState {
     pub live_uploads: Arc<LiveUploadRegistry>,
     pub s3_cas: Option<Arc<S3CasStore>>,
     pub admin_events: Arc<AdminEventRingBuffer>,
+    pub in_flight_compiles: Arc<InFlightCompileRegistry>,
     s3_spill_tx: Mutex<Option<mpsc::Sender<(String, u64)>>>,
     s3_spill_inflight: Arc<Mutex<HashSet<String>>>,
     pending_presigned_uploads: Mutex<HashMap<(String, String), PendingPresignedUpload>>,
@@ -1519,6 +1524,7 @@ impl CoordinatorState {
             live_uploads: Arc::new(LiveUploadRegistry::default()),
             s3_cas,
             admin_events: Arc::new(AdminEventRingBuffer::default()),
+            in_flight_compiles: InFlightCompileRegistry::new(),
             s3_spill_tx: Mutex::new(None),
             s3_spill_inflight: Arc::new(Mutex::new(HashSet::new())),
             pending_presigned_uploads: Mutex::new(HashMap::new()),
@@ -6210,6 +6216,25 @@ impl CoordinatorState {
             .unwrap_or(0)
     }
 
+    /// Returns `true` if `session_id` in `namespace` has an unexpired lease pinning `digest`
+    /// (in either local CAS or S3 CAS).
+    pub fn session_has_pinned_digest_in(
+        &self,
+        namespace: &str,
+        session_id: &str,
+        digest: &str,
+    ) -> bool {
+        let key = (namespace.to_string(), session_id.to_string());
+        let now = Instant::now();
+        let leases = self
+            .session_leases
+            .lock()
+            .expect("session leases mutex poisoned");
+        leases.sessions.get(&key).is_some_and(|l| {
+            l.expires_at > now && (l.digests.contains(digest) || l.s3_digests.contains(digest))
+        })
+    }
+
     pub fn tenant_active_job_count(&self, namespace: &str) -> u32 {
         if namespace.is_empty() {
             return 0;
@@ -6469,6 +6494,7 @@ impl CoordinatorState {
         let tenant_usage_totals = self.usage.snapshot_all_totals();
         let prewarm_queue_counts = self.prewarm_queue.snapshot_counts();
         let (s3_cas_blobs, s3_cas_bytes) = self.s3_cas.as_ref().map_or((0, 0), |s| s.stats());
+        let sf = self.in_flight_compiles.metrics();
 
         CoordinatorMetricsSnapshot {
             workers_connected,
@@ -6489,6 +6515,9 @@ impl CoordinatorState {
             tenant_session_pinned_bytes,
             tenant_usage_totals,
             prewarm_queue_counts,
+            singleflight_in_flight: sf.in_flight,
+            singleflight_waiters: sf.waiters,
+            singleflight_coalesced_total: sf.coalesced_total,
         }
     }
 
@@ -6742,6 +6771,7 @@ impl CoordinatorState {
                     "failed to purge action cache for tenant {tenant_id}: {err}"
                 ))
             })?;
+        self.in_flight_compiles.evict_namespace(tenant_id);
 
         let mut cas_visibility_entries_removed = 0u64;
         let mut cas_bytes_reclaimed = 0u64;

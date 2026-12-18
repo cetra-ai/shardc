@@ -243,6 +243,39 @@ pub fn render_prometheus_metrics(state: &CoordinatorState) -> String {
         snap.prewarm_queue_counts.failed
     );
 
+    let _ = writeln!(
+        out,
+        "# HELP shardc_singleflight_in_flight Number of active in-flight singleflight compilations."
+    );
+    let _ = writeln!(out, "# TYPE shardc_singleflight_in_flight gauge");
+    let _ = writeln!(
+        out,
+        "shardc_singleflight_in_flight {}",
+        snap.singleflight_in_flight
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP shardc_singleflight_waiters Number of coalesced follower requests currently waiting on in-flight compilations."
+    );
+    let _ = writeln!(out, "# TYPE shardc_singleflight_waiters gauge");
+    let _ = writeln!(
+        out,
+        "shardc_singleflight_waiters {}",
+        snap.singleflight_waiters
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP shardc_singleflight_coalesced_total Total requests coalesced onto an in-flight compilation."
+    );
+    let _ = writeln!(out, "# TYPE shardc_singleflight_coalesced_total counter");
+    let _ = writeln!(
+        out,
+        "shardc_singleflight_coalesced_total {}",
+        snap.singleflight_coalesced_total
+    );
+
     out
 }
 
@@ -980,6 +1013,74 @@ mod tests {
             assert!(
                 rendered.contains(expected),
                 "missing `{expected}` in:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn prometheus_metrics_renders_singleflight_gauges_and_counter() {
+        use crate::coordinator::singleflight::{
+            RustFlightTerminal, RustJoinOrStart, RustSingleflightKey,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(
+            tmp.path().join("cas"),
+            CasKeyMode::DigestOnly,
+            1024 * 1024,
+        )
+        .unwrap();
+        let ac = Arc::new(
+            ActionCache::open(&tmp.path().join("ac.db"), 100, 1024 * 1024).unwrap(),
+        );
+        let state = CoordinatorState::new(cas, ac, CoordinatorConfig::default());
+
+        let key = RustSingleflightKey {
+            namespace: "acme".to_string(),
+            action_key: "ak-metrics".to_string(),
+            max_worker_glibc: None,
+            sharding_eligible: true,
+        };
+        let (leader, _leader_sub) = match state.in_flight_compiles.join_or_start_rust(key.clone()) {
+            RustJoinOrStart::Leader {
+                leader, subscriber, ..
+            } => (leader, subscriber),
+            RustJoinOrStart::Follower(_) => panic!("expected leader"),
+        };
+        let follower = state
+            .in_flight_compiles
+            .try_join_rust(&key)
+            .expect("expected follower");
+
+        let active_rendered = render_prometheus_metrics(&state);
+        for expected in [
+            "# HELP shardc_singleflight_in_flight ",
+            "# TYPE shardc_singleflight_in_flight gauge",
+            "shardc_singleflight_in_flight 1",
+            "# HELP shardc_singleflight_waiters ",
+            "# TYPE shardc_singleflight_waiters gauge",
+            "shardc_singleflight_waiters 1",
+            "# HELP shardc_singleflight_coalesced_total ",
+            "# TYPE shardc_singleflight_coalesced_total counter",
+            "shardc_singleflight_coalesced_total 1",
+        ] {
+            assert!(
+                active_rendered.contains(expected),
+                "missing `{expected}` in:\n{active_rendered}"
+            );
+        }
+
+        drop(follower);
+        leader.finish(RustFlightTerminal::Fallback);
+        let idle_rendered = render_prometheus_metrics(&state);
+        for expected in [
+            "shardc_singleflight_in_flight 0",
+            "shardc_singleflight_waiters 0",
+            "shardc_singleflight_coalesced_total 1",
+        ] {
+            assert!(
+                idle_rendered.contains(expected),
+                "missing `{expected}` in:\n{idle_rendered}"
             );
         }
     }

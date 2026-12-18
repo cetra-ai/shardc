@@ -7,6 +7,7 @@ pub mod crates_io;
 pub mod metrics;
 pub mod prewarm;
 pub mod service;
+pub mod singleflight;
 pub mod state;
 pub mod usage;
 pub mod validate;
