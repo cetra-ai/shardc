@@ -10,6 +10,7 @@ pub mod doctor;
 pub mod env;
 pub mod exec_stub;
 pub mod hydrate;
+pub mod ipc;
 pub mod linker_script;
 pub mod local_ac;
 pub(crate) mod materialize;

@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
@@ -1830,23 +1831,40 @@ impl Config {
         tmp_base: &Path,
     ) -> PathBuf {
         let default_fp = crate::transport::CoordinatorClientTransport::default();
-        let sock_name = if transport.fingerprint() == default_fp.fingerprint() {
-            "daemon.sock".to_string()
-        } else {
-            format!("daemon-{}.sock", &transport.fingerprint()[..16])
-        };
-
-        let uid = unsafe { libc::geteuid() };
-        let dir = if let Some(dir) = xdg_runtime_dir
-            && !dir.as_os_str().is_empty()
-            && dir.is_dir()
+        #[cfg(unix)]
         {
-            dir.join("shardc")
-        } else {
-            tmp_base.join(format!("shardc-{uid}"))
-        };
+            let sock_name = if transport.fingerprint() == default_fp.fingerprint() {
+                "daemon.sock".to_string()
+            } else {
+                format!("daemon-{}.sock", &transport.fingerprint()[..16])
+            };
 
-        dir.join(&sock_name)
+            let uid = unsafe { libc::geteuid() };
+            let dir = if let Some(dir) = xdg_runtime_dir
+                && !dir.as_os_str().is_empty()
+                && dir.is_dir()
+            {
+                dir.join("shardc")
+            } else {
+                tmp_base.join(format!("shardc-{uid}"))
+            };
+
+            dir.join(&sock_name)
+        }
+        #[cfg(windows)]
+        {
+            let _ = (xdg_runtime_dir, tmp_base);
+            let user_tag = crate::platform::current_user_tag();
+            let pipe_name = if transport.fingerprint() == default_fp.fingerprint() {
+                format!(r"\\.\pipe\shardc-{user_tag}")
+            } else {
+                format!(
+                    r"\\.\pipe\shardc-{user_tag}-{}",
+                    &transport.fingerprint()[..16]
+                )
+            };
+            PathBuf::from(pipe_name)
+        }
     }
 
     pub fn default_daemon_socket_for_transport(
@@ -1870,7 +1888,6 @@ impl Config {
         actual_socket: &Path,
         transport: &crate::transport::CoordinatorClientTransport,
     ) -> String {
-        use std::os::unix::ffi::OsStrExt;
         let normalized_actual = crate::client::classify::lexical_normalize(actual_socket);
         let normalized_default = crate::client::classify::lexical_normalize(
             &Self::default_daemon_socket_for_transport(transport),
@@ -1878,7 +1895,7 @@ impl Config {
         if normalized_actual == normalized_default {
             transport.fingerprint()[..16].to_string()
         } else {
-            let hex = blake3::hash(normalized_actual.as_os_str().as_bytes()).to_hex();
+            let hex = blake3::hash(normalized_actual.as_os_str().as_encoded_bytes()).to_hex();
             hex[..16].to_string()
         }
     }
@@ -1909,7 +1926,7 @@ impl Config {
                 xdg_runtime_dir,
                 tmp_base,
             ),
-            true,
+            cfg!(unix),
         ))
     }
 
@@ -1917,21 +1934,29 @@ impl Config {
     /// Returns `Ok(false)` if `dir` does not exist (`NotFound`), `Ok(true)` if it exists
     /// as a real directory owned by current `euid` with mode `0o700`, or `Err` if unsafe.
     pub fn inspect_private_dir_0700(dir: &Path) -> anyhow::Result<bool> {
-        let meta = match std::fs::symlink_metadata(dir) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => {
-                return Err(e).with_context(|| {
-                    format!(
-                        "failed to inspect daemon socket directory {}",
-                        dir.display()
-                    )
-                });
-            }
-        };
-        let uid = unsafe { libc::geteuid() };
-        validate_private_dir_0700(dir, &meta, uid)?;
-        Ok(true)
+        #[cfg(unix)]
+        {
+            let meta = match std::fs::symlink_metadata(dir) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!(
+                            "failed to inspect daemon socket directory {}",
+                            dir.display()
+                        )
+                    });
+                }
+            };
+            let uid = unsafe { libc::geteuid() };
+            validate_private_dir_0700(dir, &meta, uid)?;
+            Ok(true)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = dir;
+            Ok(false)
+        }
     }
 
     pub fn resolved_daemon_socket(&self) -> anyhow::Result<PathBuf> {
@@ -1946,12 +1971,18 @@ impl Config {
     ) -> anyhow::Result<PathBuf> {
         let (sock_path, needs_private_dir_check) =
             self.daemon_socket_path_readonly_with_env(xdg_runtime_dir, tmp_base)?;
+        if crate::client::ipc::is_windows_named_pipe_path(&sock_path) {
+            return Ok(sock_path);
+        }
         if needs_private_dir_check {
-            let uid = unsafe { libc::geteuid() };
-            let dir = sock_path
-                .parent()
-                .expect("default daemon socket path always has a parent directory");
-            ensure_private_dir_0700(dir, uid)?;
+            #[cfg(unix)]
+            {
+                let uid = unsafe { libc::geteuid() };
+                let dir = sock_path
+                    .parent()
+                    .expect("default daemon socket path always has a parent directory");
+                ensure_private_dir_0700(dir, uid)?;
+            }
         } else if let Some(parent) = sock_path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -2041,6 +2072,7 @@ pub fn validate_and_normalize_coordinator_s3_config(
     Ok(())
 }
 
+#[cfg(unix)]
 fn validate_private_dir_0700(
     dir: &Path,
     meta: &std::fs::Metadata,
@@ -2067,6 +2099,7 @@ fn validate_private_dir_0700(
     Ok(())
 }
 
+#[cfg(unix)]
 fn ensure_private_dir_0700(dir: &Path, uid: u32) -> anyhow::Result<()> {
     create_dir_0700(dir)?;
     let meta = std::fs::symlink_metadata(dir).with_context(|| {
@@ -2078,6 +2111,7 @@ fn ensure_private_dir_0700(dir: &Path, uid: u32) -> anyhow::Result<()> {
     validate_private_dir_0700(dir, &meta, uid)
 }
 
+#[cfg(unix)]
 fn create_dir_0700(dir: &Path) -> anyhow::Result<()> {
     match std::fs::DirBuilder::new().mode(0o700).create(dir) {
         Ok(()) => Ok(()),
@@ -2434,6 +2468,7 @@ queue_wait_ms = 5000
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn config_resolved_daemon_socket_verifies_tmp_permissions() {
         use std::os::unix::fs::PermissionsExt;
@@ -3783,53 +3818,88 @@ async_c_cache_puts = false
         let tmp = tempfile::tempdir().unwrap();
         let xdg = tempfile::tempdir().unwrap();
 
-        // Default config (daemon_socket = None, no TLS/auth) -> ends with "daemon.sock".
+        // Default config (daemon_socket = None, no TLS/auth)
         let default_cfg = Config::default();
         let default_sock = default_cfg
             .resolved_daemon_socket_with_env(Some(xdg.path()), tmp.path())
             .unwrap();
-        assert_eq!(
-            default_sock.file_name().and_then(|s| s.to_str()),
-            Some("daemon.sock")
-        );
         let default_sock_tmp = default_cfg
             .resolved_daemon_socket_with_env(None, tmp.path())
             .unwrap();
-        assert_eq!(
-            default_sock_tmp.file_name().and_then(|s| s.to_str()),
-            Some("daemon.sock")
-        );
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                default_sock.file_name().and_then(|s| s.to_str()),
+                Some("daemon.sock")
+            );
+            assert_eq!(
+                default_sock_tmp.file_name().and_then(|s| s.to_str()),
+                Some("daemon.sock")
+            );
+        }
+        #[cfg(windows)]
+        {
+            let expected_prefix = format!(r"\\.\pipe\shardc-{}", crate::platform::current_user_tag());
+            assert_eq!(default_sock.to_string_lossy(), expected_prefix);
+            assert_eq!(default_sock_tmp.to_string_lossy(), expected_prefix);
+        }
 
-        // Config with auth_token_env = Some(token_a) -> ends with "daemon-<16hex>.sock".
+        // Config with auth_token_env = Some(token_a)
         let token_a = crate::transport::AuthTokenSecret::new("token-alpha".to_string()).unwrap();
         let mut cfg_a = Config::default();
         cfg_a.client.auth_token_env = Some(token_a);
         let sock_a = cfg_a
             .resolved_daemon_socket_with_env(Some(xdg.path()), tmp.path())
             .unwrap();
-        let name_a = sock_a.file_name().and_then(|s| s.to_str()).unwrap();
-        assert_ne!(name_a, "daemon.sock");
-        let hex_a = name_a
-            .strip_prefix("daemon-")
-            .and_then(|s| s.strip_suffix(".sock"))
-            .expect("expected daemon-<16hex>.sock");
-        assert_eq!(hex_a.len(), 16);
-        assert!(hex_a.chars().all(|c| c.is_ascii_hexdigit()));
+        #[cfg(unix)]
+        {
+            let name_a = sock_a.file_name().and_then(|s| s.to_str()).unwrap();
+            assert_ne!(name_a, "daemon.sock");
+            let hex_a = name_a
+                .strip_prefix("daemon-")
+                .and_then(|s| s.strip_suffix(".sock"))
+                .expect("expected daemon-<16hex>.sock");
+            assert_eq!(hex_a.len(), 16);
+            assert!(hex_a.chars().all(|c| c.is_ascii_hexdigit()));
+        }
+        #[cfg(windows)]
+        {
+            let pipe_prefix = format!(r"\\.\pipe\shardc-{}-", crate::platform::current_user_tag());
+            let sock_a_str = sock_a.to_string_lossy();
+            let hex_a = sock_a_str
+                .strip_prefix(&pipe_prefix)
+                .expect("expected \\\\.\\pipe\\shardc-<tag>-<16hex>");
+            assert_eq!(hex_a.len(), 16);
+            assert!(hex_a.chars().all(|c| c.is_ascii_hexdigit()));
+        }
 
-        // Config with auth_token_env = Some(token_b) -> different "daemon-<16hex>.sock" than token_a.
+        // Config with auth_token_env = Some(token_b) -> different scoped endpoint than token_a.
         let token_b = crate::transport::AuthTokenSecret::new("token-beta".to_string()).unwrap();
         let mut cfg_b = Config::default();
         cfg_b.client.auth_token_env = Some(token_b);
         let sock_b = cfg_b
             .resolved_daemon_socket_with_env(Some(xdg.path()), tmp.path())
             .unwrap();
-        let name_b = sock_b.file_name().and_then(|s| s.to_str()).unwrap();
-        let hex_b = name_b
-            .strip_prefix("daemon-")
-            .and_then(|s| s.strip_suffix(".sock"))
-            .expect("expected daemon-<16hex>.sock");
-        assert_eq!(hex_b.len(), 16);
-        assert!(hex_b.chars().all(|c| c.is_ascii_hexdigit()));
+        #[cfg(unix)]
+        {
+            let name_b = sock_b.file_name().and_then(|s| s.to_str()).unwrap();
+            let hex_b = name_b
+                .strip_prefix("daemon-")
+                .and_then(|s| s.strip_suffix(".sock"))
+                .expect("expected daemon-<16hex>.sock");
+            assert_eq!(hex_b.len(), 16);
+            assert!(hex_b.chars().all(|c| c.is_ascii_hexdigit()));
+        }
+        #[cfg(windows)]
+        {
+            let pipe_prefix = format!(r"\\.\pipe\shardc-{}-", crate::platform::current_user_tag());
+            let sock_b_str = sock_b.to_string_lossy();
+            let hex_b = sock_b_str
+                .strip_prefix(&pipe_prefix)
+                .expect("expected \\\\.\\pipe\\shardc-<tag>-<16hex>");
+            assert_eq!(hex_b.len(), 16);
+            assert!(hex_b.chars().all(|c| c.is_ascii_hexdigit()));
+        }
         assert_ne!(sock_a, sock_b);
 
         // Explicit daemon_socket = Some(custom) -> returns custom unchanged.
@@ -4215,6 +4285,7 @@ async_c_cache_puts = false
         assert_eq!(unset, expected_fallback);
     }
 
+    #[cfg(unix)]
     #[test]
     fn daemon_socket_path_readonly_does_not_create_dirs() {
         use std::os::unix::fs::PermissionsExt;

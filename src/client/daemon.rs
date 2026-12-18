@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{BufWriter, Write as _};
-use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -11,8 +11,6 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use prost::Message;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio_stream::wrappers::ReceiverStream;
@@ -32,9 +30,11 @@ use crate::client::cache::{
 };
 use crate::client::classify::lexical_normalize;
 use crate::client::collect::TreeBundleSpec;
+use crate::client::ipc::{IpcListener, IpcReadHalf, IpcStream, IpcWriteHalf};
 use crate::client::trace::RemoteTraceStats;
 use crate::config::{Config, MAX_C_OBJECT_STDIO_BYTES};
 use crate::direct_fetch::{current_unix_secs, validate_direct_cas_url};
+#[cfg(unix)]
 use crate::jobserver::{EpochJobserver, JobserverLease};
 use crate::proto::build_telemetry_service_client::BuildTelemetryServiceClient;
 use crate::proto::cas_service_client::CasServiceClient;
@@ -1278,7 +1278,7 @@ where
     Ok(blobs)
 }
 
-async fn wait_for_uds_eof(read_half: &mut OwnedReadHalf) {
+async fn wait_for_uds_eof(read_half: &mut IpcReadHalf) {
     let mut buf = [0u8; 64];
     loop {
         match read_half.read(&mut buf).await {
@@ -1288,6 +1288,7 @@ async fn wait_for_uds_eof(read_half: &mut OwnedReadHalf) {
     }
 }
 
+#[cfg(unix)]
 fn normalize_socket_parent(socket_path: &Path) -> PathBuf {
     socket_path
         .parent()
@@ -1296,12 +1297,14 @@ fn normalize_socket_parent(socket_path: &Path) -> PathBuf {
         .to_path_buf()
 }
 
+#[cfg(unix)]
 struct SocketFileGuard {
     path: PathBuf,
     dev: u64,
     ino: u64,
 }
 
+#[cfg(unix)]
 impl Drop for SocketFileGuard {
     fn drop(&mut self) {
         if let Ok(meta) = std::fs::symlink_metadata(&self.path)
@@ -1309,6 +1312,119 @@ impl Drop for SocketFileGuard {
             && meta.ino() == self.ino
         {
             let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[cfg(unix)]
+struct LocalSlotBroker(EpochJobserver);
+#[cfg(not(unix))]
+struct LocalSlotBroker {
+    sem: Arc<tokio::sync::Semaphore>,
+}
+
+#[cfg(unix)]
+struct LocalSlotLease(JobserverLease);
+#[cfg(not(unix))]
+struct LocalSlotLease {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl LocalSlotBroker {
+    fn new(_dir: PathBuf, budget: usize) -> anyhow::Result<Self> {
+        #[cfg(unix)]
+        {
+            EpochJobserver::new(_dir, budget).map(Self)
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self {
+                sem: Arc::new(tokio::sync::Semaphore::new(budget.max(1))),
+            })
+        }
+    }
+
+    fn free_slots_estimate(&self) -> u32 {
+        #[cfg(unix)]
+        {
+            self.0.free_slots_estimate()
+        }
+        #[cfg(not(unix))]
+        {
+            self.sem.available_permits().min(u32::MAX as usize) as u32
+        }
+    }
+
+    async fn acquire(&self) -> anyhow::Result<LocalSlotLease> {
+        #[cfg(unix)]
+        {
+            self.0.acquire().await.map(LocalSlotLease)
+        }
+        #[cfg(not(unix))]
+        {
+            Arc::clone(&self.sem)
+                .acquire_owned()
+                .await
+                .map(|p| LocalSlotLease { _permit: p })
+                .map_err(anyhow::Error::from)
+        }
+    }
+
+    fn try_acquire(&self, reserve: usize) -> anyhow::Result<Option<LocalSlotLease>> {
+        #[cfg(unix)]
+        {
+            self.0
+                .try_acquire(reserve)
+                .map(|opt| opt.map(LocalSlotLease))
+        }
+        #[cfg(not(unix))]
+        {
+            let Some(need) = reserve.checked_add(1).and_then(|n| u32::try_from(n).ok()) else {
+                return Ok(None);
+            };
+            match Arc::clone(&self.sem).try_acquire_many_owned(need) {
+                Ok(mut multi) => {
+                    let single = multi.split(1).expect("need >= 1");
+                    drop(multi);
+                    Ok(Some(LocalSlotLease { _permit: single }))
+                }
+                Err(_) => Ok(None),
+            }
+        }
+    }
+}
+
+impl LocalSlotLease {
+    fn fifo_path(&self) -> &Path {
+        #[cfg(unix)]
+        {
+            self.0.fifo_path()
+        }
+        #[cfg(not(unix))]
+        {
+            Path::new("")
+        }
+    }
+
+    fn release_normal(self) {
+        #[cfg(unix)]
+        {
+            self.0.release_normal();
+        }
+        #[cfg(not(unix))]
+        {
+            drop(self);
+        }
+    }
+
+    fn release_abnormal(self) {
+        #[cfg(unix)]
+        {
+            self.0.release_abnormal();
+        }
+        #[cfg(not(unix))]
+        {
+            drop(self);
         }
     }
 }
@@ -2392,10 +2508,10 @@ pub fn sweep_stale_staging_files(dir: &Path) -> usize {
         let Some((pid_str, _)) = rest.split_once('-') else {
             continue;
         };
-        let Ok(pid) = pid_str.parse::<i32>() else {
+        let Ok(pid) = pid_str.parse::<u32>() else {
             continue;
         };
-        if pid <= 0 || (pid as u32) == my_pid {
+        if pid == 0 || pid == my_pid {
             continue;
         }
         let path = entry.path();
@@ -2405,10 +2521,7 @@ pub fn sweep_stale_staging_files(dir: &Path) -> usize {
         if !meta.file_type().is_file() {
             continue;
         }
-        let alive_res = unsafe { libc::kill(pid, 0) };
-        if alive_res == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-            && std::fs::remove_file(&path).is_ok()
-        {
+        if crate::platform::is_pid_dead(pid) && std::fs::remove_file(&path).is_ok() {
             removed += 1;
         }
     }
@@ -2446,12 +2559,9 @@ fn sweep_stale_overlay_dirs(overlays_dir: &Path) -> usize {
         let dead_pid = name
             .strip_prefix(".shardc-overlay-")
             .and_then(|rest| rest.split('-').next())
-            .and_then(|pid_str| pid_str.parse::<libc::pid_t>().ok())
-            .filter(|&pid| pid > 0 && (pid as u32) != my_pid)
-            .is_some_and(|pid| {
-                let rc = unsafe { libc::kill(pid, 0) };
-                rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-            });
+            .and_then(|pid_str| pid_str.parse::<u32>().ok())
+            .filter(|&pid| pid > 0 && pid != my_pid)
+            .is_some_and(crate::platform::is_pid_dead);
 
         let should_remove = if dead_pid {
             true
@@ -3197,11 +3307,11 @@ async fn flush_all_pending_telemetry_and_drain(state: &Arc<DaemonState>, timeout
 
 #[derive(Debug)]
 pub struct UdsClaimGuard {
-    _stream: UnixStream,
+    _stream: IpcStream,
 }
 
 struct DaemonState {
-    jobserver: EpochJobserver,
+    jobserver: LocalSlotBroker,
     hash_cache: Arc<FileHashCache>,
     probe_cache: ProbeCache,
     transport: CoordinatorClientTransport,
@@ -5146,18 +5256,25 @@ pub async fn run_daemon(
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     tokio::spawn(async move {
-        let ctrl_c = tokio::signal::ctrl_c();
-        let mut sigterm =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-        tokio::select! {
-            _ = ctrl_c => {}
-            _ = async {
-                if let Some(ref mut s) = sigterm {
-                    s.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {}
+        #[cfg(unix)]
+        {
+            let ctrl_c = tokio::signal::ctrl_c();
+            let mut sigterm =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+            tokio::select! {
+                _ = ctrl_c => {}
+                _ = async {
+                    if let Some(ref mut s) = sigterm {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
         }
         let _ = shutdown_tx.send(());
     });
@@ -5175,31 +5292,35 @@ pub async fn run_daemon_with_shutdown(
         crate::client::cargo_cmd::CLIENT_DESIRED_NOFILE_LIMIT,
     );
     let transport = CoordinatorClientTransport::from_client_config(&config.client)?;
-    let socket_parent = normalize_socket_parent(&socket_path);
-    std::fs::create_dir_all(&socket_parent).with_context(|| {
-        format!(
-            "failed to create daemon socket parent directory {}",
-            socket_parent.display()
-        )
-    })?;
+    #[cfg(unix)]
+    let socket_parent = {
+        let socket_parent = normalize_socket_parent(&socket_path);
+        std::fs::create_dir_all(&socket_parent).with_context(|| {
+            format!(
+                "failed to create daemon socket parent directory {}",
+                socket_parent.display()
+            )
+        })?;
 
-    if std::fs::symlink_metadata(&socket_path).is_ok() {
-        if UnixStream::connect(&socket_path).await.is_ok() {
-            anyhow::bail!("daemon already running at {}", socket_path.display());
-        }
-        match std::fs::remove_file(&socket_path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(e).with_context(|| {
-                    format!(
-                        "failed to remove stale daemon socket {}",
-                        socket_path.display()
-                    )
-                });
+        if std::fs::symlink_metadata(&socket_path).is_ok() {
+            if IpcStream::connect(&socket_path).await.is_ok() {
+                anyhow::bail!("daemon already running at {}", socket_path.display());
+            }
+            match std::fs::remove_file(&socket_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!(
+                            "failed to remove stale daemon socket {}",
+                            socket_path.display()
+                        )
+                    });
+                }
             }
         }
-    }
+        socket_parent
+    };
 
     let budget = config
         .client
@@ -5210,33 +5331,40 @@ pub async fn run_daemon_with_shutdown(
                 .map(|n| n.get())
                 .unwrap_or(1)
         });
-    let jobserver = EpochJobserver::new(socket_parent, budget)?;
+    #[cfg(unix)]
+    let broker_dir = socket_parent;
+    #[cfg(not(unix))]
+    let broker_dir = PathBuf::new();
+    let jobserver = LocalSlotBroker::new(broker_dir, budget)?;
 
-    let listener = UnixListener::bind(&socket_path).with_context(|| {
+    let mut listener = IpcListener::bind(&socket_path).with_context(|| {
         format!(
-            "failed to bind daemon Unix socket at {}",
+            "failed to bind daemon IPC endpoint at {}",
             socket_path.display()
         )
     })?;
-    let socket_meta = std::fs::symlink_metadata(&socket_path).with_context(|| {
-        format!(
-            "failed to inspect daemon Unix socket at {}",
-            socket_path.display()
-        )
-    })?;
-    let _socket_guard = SocketFileGuard {
-        path: socket_path.clone(),
-        dev: socket_meta.dev(),
-        ino: socket_meta.ino(),
-    };
-    std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600)).with_context(
-        || {
+    #[cfg(unix)]
+    let _socket_guard = {
+        let socket_meta = std::fs::symlink_metadata(&socket_path).with_context(|| {
             format!(
-                "failed to set permissions on daemon Unix socket {}",
+                "failed to inspect daemon Unix socket at {}",
                 socket_path.display()
             )
-        },
-    )?;
+        })?;
+        let guard = SocketFileGuard {
+            path: socket_path.clone(),
+            dev: socket_meta.dev(),
+            ino: socket_meta.ino(),
+        };
+        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| {
+                format!(
+                    "failed to set permissions on daemon Unix socket {}",
+                    socket_path.display()
+                )
+            })?;
+        guard
+    };
 
     let dag_dir = config.client_dag_dir();
     tokio::task::spawn_blocking(move || {
@@ -5421,7 +5549,7 @@ pub async fn run_daemon_with_shutdown(
         tokio::select! {
             accept_res = listener.accept() => {
                 match accept_res {
-                    Ok((stream, _addr)) => {
+                    Ok(stream) => {
                         let mut guard = ConnGuard::new(state.clone());
                         let conn_state = state.clone();
                         tokio::spawn(async move {
@@ -5542,9 +5670,9 @@ pub async fn run_daemon_with_shutdown(
 }
 
 async fn serve_granted_local_permit(
-    lease: JobserverLease,
-    read_half: &mut OwnedReadHalf,
-    write_half: &mut OwnedWriteHalf,
+    lease: LocalSlotLease,
+    read_half: &mut IpcReadHalf,
+    write_half: &mut IpcWriteHalf,
 ) -> anyhow::Result<()> {
     let fifo_path = lease.fifo_path().to_path_buf();
     if write_json_frame(write_half, &DaemonResponse::LocalPermitGranted { fifo_path })
@@ -5582,16 +5710,19 @@ async fn serve_granted_local_permit(
 }
 
 #[cfg(all(test, unix))]
-async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyhow::Result<()> {
+async fn handle_connection(
+    state: Arc<DaemonState>,
+    stream: impl Into<IpcStream>,
+) -> anyhow::Result<()> {
     handle_connection_with_guard(state, stream, None).await
 }
 
 async fn handle_connection_with_guard(
     state: Arc<DaemonState>,
-    stream: UnixStream,
+    stream: impl Into<IpcStream>,
     conn_guard: Option<&mut ConnGuard>,
 ) -> anyhow::Result<()> {
-    let (mut read_half, mut write_half) = stream.into_split();
+    let (mut read_half, mut write_half) = stream.into().into_split();
     let Some(req) = read_json_frame_opt::<_, DaemonRequest>(&mut read_half).await? else {
         return Ok(());
     };
@@ -7333,8 +7464,7 @@ async fn stage_c_object_output(
             file.write_all(&bytes)?;
             file.flush()?;
             drop(file);
-            #[cfg(unix)]
-            std::fs::set_permissions(&staged_path, std::fs::Permissions::from_mode(0o644))?;
+            crate::platform::set_unix_mode(&staged_path, 0o644)?;
             if !tracker_clone.record(staged_path.clone()) {
                 anyhow::bail!("staging guard already closed");
             }
@@ -10318,7 +10448,7 @@ async fn execute_remote_pipeline_with_options(
 }
 
 async fn send_shards_unavailable(
-    write_half: &mut OwnedWriteHalf,
+    write_half: &mut IpcWriteHalf,
     reason: String,
     retry_without_tree_bundles: bool,
     user_notice: Option<String>,
@@ -10348,7 +10478,7 @@ async fn run_execute_shards_uds(
     inject_lto_off: bool,
     remap_overrides: Vec<WireRemapOverride>,
     build_id: Option<&str>,
-    write_half: &mut OwnedWriteHalf,
+    write_half: &mut IpcWriteHalf,
 ) -> anyhow::Result<()> {
     let has_tree_bundles = request_has_tree_bundles(&exec_req);
     let unique_entries = match collect_unique_input_sources(
@@ -13818,7 +13948,7 @@ async fn hydrate_targets_via_cas(
 
 #[derive(Debug)]
 pub struct ClientShardsStream {
-    stream: UnixStream,
+    stream: IpcStream,
 }
 
 impl ClientShardsStream {
@@ -13879,7 +14009,7 @@ pub struct DaemonClient {
 #[derive(Debug)]
 pub struct LocalPermitHandle {
     pub fifo_path: PathBuf,
-    stream: Option<UnixStream>,
+    stream: Option<IpcStream>,
 }
 
 impl LocalPermitHandle {
@@ -13925,12 +14055,12 @@ impl DaemonClient {
             .ok()
             .filter(|s| !s.is_empty());
 
-        Self::connect_or_spawn_with(socket_path, move |sock| async move {
+        let fallback_lock_dir = config.resolved_data_dir().join("client").join("locks");
+        Self::connect_or_spawn_with_lock_dir(socket_path, fallback_lock_dir, move |sock| async move {
             let exe = std::env::current_exe().context("failed to locate current executable")?;
-            let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+            let exe = crate::platform::canonicalize_clean(&exe).unwrap_or(exe);
             let mut cmd = tokio::process::Command::new(exe);
-            cmd.arg("--config")
-                .arg("/dev/null")
+            cmd.arg("--no-config")
                 .arg("daemon")
                 .arg("--socket")
                 .arg(&sock)
@@ -13997,16 +14127,7 @@ impl DaemonClient {
                 "SHARDC_CLIENT_LOCAL_CAS_MAX_BYTES",
                 local_cas_max_bytes.to_string(),
             );
-            // SAFETY: `setsid()` is async-signal-safe and detaches the spawned daemon into
-            // its own session so terminal signals sent to a foreground job do not kill it.
-            unsafe {
-                cmd.pre_exec(|| {
-                    if libc::setsid() == -1 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
+            crate::platform::configure_detached_command(&mut cmd);
             cmd.spawn()
                 .context("failed to spawn shardc daemon process")?;
             Ok(())
@@ -14028,7 +14149,24 @@ impl DaemonClient {
         F: FnOnce(PathBuf) -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<()>>,
     {
-        if UnixStream::connect(&socket_path).await.is_ok() {
+        Self::connect_or_spawn_with_lock_dir(
+            socket_path,
+            std::env::temp_dir().join("shardc-locks"),
+            spawn_fn,
+        )
+        .await
+    }
+
+    async fn connect_or_spawn_with_lock_dir<F, Fut>(
+        socket_path: PathBuf,
+        fallback_lock_dir: PathBuf,
+        spawn_fn: F,
+    ) -> anyhow::Result<Self>
+    where
+        F: FnOnce(PathBuf) -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<()>>,
+    {
+        if IpcStream::connect(&socket_path).await.is_ok() {
             return Ok(Self {
                 socket_path,
                 optimistic_execute: true,
@@ -14037,53 +14175,33 @@ impl DaemonClient {
             });
         }
 
-        let socket_parent = normalize_socket_parent(&socket_path);
-        std::fs::create_dir_all(&socket_parent).with_context(|| {
-            format!(
-                "failed to create daemon socket parent directory {}",
-                socket_parent.display()
-            )
-        })?;
-
-        let lock_path = {
-            let mut name = socket_path
-                .file_name()
-                .filter(|n| !n.is_empty())
-                .map(|n| n.to_os_string())
-                .unwrap_or_else(|| std::ffi::OsString::from("daemon"));
-            name.push(".lock");
-            socket_parent.join(name)
-        };
+        let lock_path =
+            crate::client::ipc::daemon_autostart_lock_path(&socket_path, &fallback_lock_dir);
         let _lock_file = tokio::task::spawn_blocking(move || -> anyhow::Result<std::fs::File> {
-            let file = std::fs::OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                .truncate(false)
-                .mode(0o600)
-                .open(&lock_path)
-                .with_context(|| {
-                    format!("failed to open daemon lockfile {}", lock_path.display())
+            if let Some(lock_parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(lock_parent).with_context(|| {
+                    format!(
+                        "failed to create daemon lockfile parent directory {}",
+                        lock_parent.display()
+                    )
                 })?;
-            loop {
-                let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-                if rc == 0 {
-                    break;
-                }
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(err).with_context(|| {
-                    format!("failed to lock daemon lockfile {}", lock_path.display())
-                });
             }
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create(true).read(true).write(true).truncate(false);
+            #[cfg(unix)]
+            opts.mode(0o600);
+            let file = opts.open(&lock_path).with_context(|| {
+                format!("failed to open daemon lockfile {}", lock_path.display())
+            })?;
+            crate::platform::lock_file_exclusive(&file).with_context(|| {
+                format!("failed to lock daemon lockfile {}", lock_path.display())
+            })?;
             Ok(file)
         })
         .await
         .context("daemon lockfile task panicked")??;
 
-        if UnixStream::connect(&socket_path).await.is_ok() {
+        if IpcStream::connect(&socket_path).await.is_ok() {
             return Ok(Self {
                 socket_path,
                 optimistic_execute: true,
@@ -14092,6 +14210,7 @@ impl DaemonClient {
             });
         }
 
+        #[cfg(unix)]
         match std::fs::remove_file(&socket_path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -14109,7 +14228,7 @@ impl DaemonClient {
 
         let deadline = tokio::time::Instant::now() + SPAWN_POLL_TIMEOUT;
         loop {
-            if UnixStream::connect(&socket_path).await.is_ok() {
+            if IpcStream::connect(&socket_path).await.is_ok() {
                 return Ok(Self {
                     socket_path,
                     optimistic_execute: true,
@@ -14166,7 +14285,7 @@ impl DaemonClient {
     }
 
     async fn acquire_permit_with(&self, req: &DaemonRequest) -> anyhow::Result<LocalPermitHandle> {
-        let mut stream = UnixStream::connect(&self.socket_path)
+        let mut stream = IpcStream::connect(&self.socket_path)
             .await
             .with_context(|| {
                 format!(
@@ -14191,7 +14310,7 @@ impl DaemonClient {
         cwd: &Path,
         client_env: &HashMap<String, String>,
     ) -> anyhow::Result<(Option<CachedToolchainProbe>, Option<GlibcVersion>)> {
-        let mut stream = UnixStream::connect(&self.socket_path)
+        let mut stream = IpcStream::connect(&self.socket_path)
             .await
             .with_context(|| {
                 format!(
@@ -14224,7 +14343,7 @@ impl DaemonClient {
         cwd: &Path,
         client_env: &HashMap<String, String>,
     ) -> anyhow::Result<Option<NativeTargetCpuResolution>> {
-        let mut stream = UnixStream::connect(&self.socket_path)
+        let mut stream = IpcStream::connect(&self.socket_path)
             .await
             .with_context(|| {
                 format!(
@@ -14249,7 +14368,7 @@ impl DaemonClient {
     }
 
     pub async fn hash_files(&self, paths: &[PathBuf]) -> anyhow::Result<Vec<Option<String>>> {
-        let mut stream = UnixStream::connect(&self.socket_path)
+        let mut stream = IpcStream::connect(&self.socket_path)
             .await
             .with_context(|| {
                 format!(
@@ -14278,7 +14397,7 @@ impl DaemonClient {
         if paths.is_empty() {
             return Ok(Vec::new());
         }
-        let mut stream = UnixStream::connect(&self.socket_path)
+        let mut stream = IpcStream::connect(&self.socket_path)
             .await
             .with_context(|| {
                 format!(
@@ -14336,7 +14455,7 @@ impl DaemonClient {
         on_event: Option<mpsc::Sender<ExecuteRemoteStreamEvent>>,
         output_staging_dir: Option<&Path>,
     ) -> anyhow::Result<RemoteDaemonOutcome> {
-        let mut stream = UnixStream::connect(&self.socket_path)
+        let mut stream = IpcStream::connect(&self.socket_path)
             .await
             .with_context(|| {
                 format!(
@@ -14513,7 +14632,7 @@ impl DaemonClient {
         inject_lto_off: bool,
         remap_overrides: Vec<WireRemapOverride>,
     ) -> anyhow::Result<ClientShardsStream> {
-        let mut stream = UnixStream::connect(&self.socket_path)
+        let mut stream = IpcStream::connect(&self.socket_path)
             .await
             .with_context(|| {
                 format!(
@@ -14555,7 +14674,7 @@ impl DaemonClient {
                 hydrated_bytes: 0,
             });
         }
-        let mut stream = UnixStream::connect(&self.socket_path)
+        let mut stream = IpcStream::connect(&self.socket_path)
             .await
             .with_context(|| {
                 format!(
@@ -14583,7 +14702,7 @@ impl DaemonClient {
         coordinator_url: &str,
         blobs: Vec<CasBlobRequest>,
     ) -> anyhow::Result<EnsureCasBlobsOutcome> {
-        let mut stream = UnixStream::connect(&self.socket_path)
+        let mut stream = IpcStream::connect(&self.socket_path)
             .await
             .with_context(|| {
                 format!(
@@ -14665,7 +14784,7 @@ impl DaemonClient {
     }
 
     pub async fn record_crate_time(&self, key: &str, duration_ms: u64) -> anyhow::Result<()> {
-        let mut stream = UnixStream::connect(&self.socket_path)
+        let mut stream = IpcStream::connect(&self.socket_path)
             .await
             .with_context(|| {
                 format!(
@@ -14689,7 +14808,7 @@ impl DaemonClient {
     }
 
     pub async fn get_learned_env(&self, key: &str) -> anyhow::Result<Vec<String>> {
-        let mut stream = UnixStream::connect(&self.socket_path)
+        let mut stream = IpcStream::connect(&self.socket_path)
             .await
             .with_context(|| {
                 format!(
@@ -14712,7 +14831,7 @@ impl DaemonClient {
     }
 
     pub async fn record_learned_env(&self, key: &str, keys: &[String]) -> anyhow::Result<()> {
-        let mut stream = UnixStream::connect(&self.socket_path)
+        let mut stream = IpcStream::connect(&self.socket_path)
             .await
             .with_context(|| {
                 format!(
@@ -14741,7 +14860,7 @@ impl DaemonClient {
         host_triple: Option<String>,
         timeout: Duration,
     ) -> anyhow::Result<Option<ClusterStatus>> {
-        let mut stream = UnixStream::connect(&self.socket_path)
+        let mut stream = IpcStream::connect(&self.socket_path)
             .await
             .with_context(|| {
                 format!(
@@ -14778,7 +14897,7 @@ impl DaemonClient {
         coordinator_url: &str,
         host_triple: &str,
     ) -> anyhow::Result<Option<bool>> {
-        let mut stream = UnixStream::connect(&self.socket_path)
+        let mut stream = IpcStream::connect(&self.socket_path)
             .await
             .with_context(|| {
                 format!(
@@ -14845,7 +14964,7 @@ impl DaemonClient {
         require_clippy: bool,
         require_rustdoc: bool,
     ) -> anyhow::Result<Option<crate::client::shadow::ShadowHostSelection>> {
-        let mut stream = UnixStream::connect(&self.socket_path)
+        let mut stream = IpcStream::connect(&self.socket_path)
             .await
             .with_context(|| {
                 format!(
@@ -14899,7 +15018,7 @@ impl DaemonClient {
         macos_digest: &str,
         worker_host_triple: &str,
     ) -> anyhow::Result<Option<String>> {
-        let mut stream = UnixStream::connect(&self.socket_path)
+        let mut stream = IpcStream::connect(&self.socket_path)
             .await
             .with_context(|| {
                 format!(
@@ -14941,7 +15060,7 @@ impl DaemonClient {
         worker_host_triple: &str,
         reason: &str,
     ) -> anyhow::Result<()> {
-        let mut stream = UnixStream::connect(&self.socket_path)
+        let mut stream = IpcStream::connect(&self.socket_path)
             .await
             .with_context(|| {
                 format!(
@@ -14970,7 +15089,7 @@ impl DaemonClient {
         &self,
         coordinator_url: &str,
     ) -> anyhow::Result<Option<ClusterCapabilities>> {
-        let mut stream = UnixStream::connect(&self.socket_path)
+        let mut stream = IpcStream::connect(&self.socket_path)
             .await
             .with_context(|| {
                 format!(
@@ -15036,7 +15155,7 @@ impl DaemonClient {
         coordinator_url: &str,
         target_triple: &str,
     ) -> anyhow::Result<()> {
-        let mut stream = UnixStream::connect(&self.socket_path)
+        let mut stream = IpcStream::connect(&self.socket_path)
             .await
             .with_context(|| {
                 format!(
@@ -15076,7 +15195,7 @@ impl DaemonClient {
         local_ac_enabled: bool,
         upload_telemetry: bool,
     ) -> anyhow::Result<()> {
-        let mut stream = UnixStream::connect(&self.socket_path)
+        let mut stream = IpcStream::connect(&self.socket_path)
             .await
             .with_context(|| {
                 format!(
@@ -15118,7 +15237,7 @@ impl DaemonClient {
         source: i32,
         span: CrateSpanWire,
     ) -> anyhow::Result<()> {
-        let mut stream = UnixStream::connect(&self.socket_path)
+        let mut stream = IpcStream::connect(&self.socket_path)
             .await
             .with_context(|| {
                 format!(
@@ -15150,7 +15269,7 @@ impl DaemonClient {
         exit_code: i32,
         wall_ms: u64,
     ) -> anyhow::Result<()> {
-        let mut stream = UnixStream::connect(&self.socket_path)
+        let mut stream = IpcStream::connect(&self.socket_path)
             .await
             .with_context(|| {
                 format!(
@@ -15187,7 +15306,7 @@ impl DaemonClient {
         target_triple: &str,
         min_macos_version: Option<String>,
     ) -> anyhow::Result<Option<CachedBaseSysrootMeta>> {
-        let mut stream = UnixStream::connect(&self.socket_path)
+        let mut stream = IpcStream::connect(&self.socket_path)
             .await
             .with_context(|| {
                 format!(
@@ -15245,7 +15364,7 @@ impl DaemonClient {
         max_external_static_bytes: u64,
         min_macos_version: Option<String>,
     ) -> anyhow::Result<Result<CachedBaseSysrootMeta, String>> {
-        let mut stream = UnixStream::connect(&self.socket_path)
+        let mut stream = IpcStream::connect(&self.socket_path)
             .await
             .with_context(|| {
                 format!(
@@ -15278,7 +15397,7 @@ impl DaemonClient {
         &self,
         dir: &Path,
     ) -> anyhow::Result<Result<Vec<InTargetNativeStubMeta>, String>> {
-        let mut stream = UnixStream::connect(&self.socket_path)
+        let mut stream = IpcStream::connect(&self.socket_path)
             .await
             .with_context(|| {
                 format!(
@@ -15307,7 +15426,7 @@ impl DaemonClient {
     }
 
     pub async fn invalidate_cluster_status(&self, coordinator_url: &str) -> anyhow::Result<()> {
-        let mut stream = UnixStream::connect(&self.socket_path)
+        let mut stream = IpcStream::connect(&self.socket_path)
             .await
             .with_context(|| {
                 format!(
@@ -15336,7 +15455,7 @@ impl DaemonClient {
         track_rel_path: Option<&str>,
         max_bytes: u64,
     ) -> anyhow::Result<Option<PackedTreeMeta>> {
-        let mut stream = UnixStream::connect(&self.socket_path)
+        let mut stream = IpcStream::connect(&self.socket_path)
             .await
             .with_context(|| {
                 format!(
@@ -15382,7 +15501,7 @@ impl DaemonClient {
         cache_key: &str,
         staging_dir: &Path,
     ) -> anyhow::Result<CObjectGetOutcome> {
-        let mut stream = UnixStream::connect(&self.socket_path)
+        let mut stream = IpcStream::connect(&self.socket_path)
             .await
             .with_context(|| {
                 format!(
@@ -15488,7 +15607,7 @@ impl DaemonClient {
         rel_path: &str,
         async_mode: bool,
     ) -> anyhow::Result<CObjectPutOutcome> {
-        let mut stream = UnixStream::connect(&self.socket_path)
+        let mut stream = IpcStream::connect(&self.socket_path)
             .await
             .with_context(|| {
                 format!(
@@ -15529,7 +15648,7 @@ impl DaemonClient {
         target_triple: &str,
         language: &str,
     ) -> anyhow::Result<bool> {
-        let mut stream = UnixStream::connect(&self.socket_path)
+        let mut stream = IpcStream::connect(&self.socket_path)
             .await
             .with_context(|| {
                 format!(
@@ -15595,7 +15714,7 @@ impl DaemonClient {
             prefer_remote_queue: request.prefer_remote_queue,
         };
 
-        let mut stream = UnixStream::connect(&self.socket_path)
+        let mut stream = IpcStream::connect(&self.socket_path)
             .await
             .with_context(|| {
                 format!(
@@ -15680,14 +15799,9 @@ impl DaemonClient {
         };
 
         match tokio::time::timeout(timeout, async {
-            let mut stream = match UnixStream::connect(&self.socket_path).await {
+            let mut stream = match IpcStream::connect(&self.socket_path).await {
                 Ok(s) => s,
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-                    ) =>
-                {
+                Err(err) if crate::client::ipc::is_not_running_io_err(&err) => {
                     return Err(DaemonGetInfoError::NotRunning(format!(
                         "cannot connect to daemon socket {}: {err}",
                         self.socket_path.display()
@@ -15731,7 +15845,7 @@ impl DaemonClient {
     }
 
     pub async fn shutdown(&self) -> anyhow::Result<()> {
-        let mut stream = UnixStream::connect(&self.socket_path)
+        let mut stream = IpcStream::connect(&self.socket_path)
             .await
             .with_context(|| {
                 format!(
@@ -15764,6 +15878,7 @@ mod tests {
     use super::*;
     use crate::config::DEFAULT_CLIENT_CAS_POOL_SIZE;
     use std::os::unix::fs::PermissionsExt;
+    use tokio::net::{UnixListener, UnixStream};
     use tokio::sync::Barrier;
 
     fn test_config(data_dir: &Path, max_local_jobs: Option<u32>) -> Config {
@@ -16579,7 +16694,7 @@ esac
     #[tokio::test]
     async fn daemon_try_claim_local_slot_prevents_overcommit_and_releases_on_drop() {
         let dir = tempfile::tempdir().unwrap();
-        let jobserver = EpochJobserver::new(dir.path().to_path_buf(), 2).unwrap();
+        let jobserver = LocalSlotBroker::new(dir.path().to_path_buf(), 2).unwrap();
         let (rpc_shutdown_tx, _rx) = watch::channel(false);
         let state = DaemonState {
             jobserver,
@@ -16703,14 +16818,14 @@ esac
             {
                 DaemonResponse::LocalPermitGranted { fifo_path } => LocalPermitHandle {
                     fifo_path,
-                    stream: Some(stream),
+                    stream: Some(stream.into()),
                 },
                 other => panic!("unexpected daemon response: {other:?}"),
             }
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let jobserver = EpochJobserver::new(dir.path().to_path_buf(), 1).unwrap();
+        let jobserver = LocalSlotBroker::new(dir.path().to_path_buf(), 1).unwrap();
         let (rpc_shutdown_tx, _rx) = watch::channel(false);
         let state = Arc::new(DaemonState {
             jobserver,
@@ -16915,7 +17030,7 @@ esac
         use tokio_stream::wrappers::ReceiverStream;
 
         let dir = tempfile::tempdir().unwrap();
-        let jobserver = EpochJobserver::new(dir.path().to_path_buf(), 2).unwrap();
+        let jobserver = LocalSlotBroker::new(dir.path().to_path_buf(), 2).unwrap();
         let (rpc_shutdown_tx, _rx) = watch::channel(false);
         let state = DaemonState {
             jobserver,
@@ -18030,7 +18145,7 @@ esac
     }
 
     fn make_daemon_state_for_test(dir: &Path) -> Arc<DaemonState> {
-        let jobserver = EpochJobserver::new(dir.to_path_buf(), 2).unwrap();
+        let jobserver = LocalSlotBroker::new(dir.to_path_buf(), 2).unwrap();
         let (rpc_shutdown_tx, _rx) = watch::channel(false);
         Arc::new(DaemonState {
             jobserver,
@@ -39271,7 +39386,7 @@ esac
         .unwrap();
 
         let sock_path = dir.path().join("daemon.sock");
-        let jobserver = EpochJobserver::new(dir.path().to_path_buf(), 2).unwrap();
+        let jobserver = LocalSlotBroker::new(dir.path().to_path_buf(), 2).unwrap();
         let (rpc_shutdown_tx, _rx) = watch::channel(false);
         let state = Arc::new(DaemonState {
             jobserver,
@@ -39545,5 +39660,42 @@ esac
         };
         assert!(linked_glibc_compatible_for_request(&req, &ok_res));
         assert!(!linked_glibc_compatible_for_request(&req, &bad_res));
+    }
+}
+
+#[cfg(test)]
+mod local_slot_broker_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn local_slot_broker_enforces_budget_and_reserve_and_releases_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let broker = LocalSlotBroker::new(dir.path().to_path_buf(), 2).unwrap();
+        assert_eq!(broker.free_slots_estimate(), 2);
+
+        let lease1 = broker.acquire().await.unwrap();
+        assert_eq!(broker.free_slots_estimate(), 1);
+        assert!(broker.try_acquire(1).unwrap().is_none());
+
+        let lease2 = broker
+            .try_acquire(0)
+            .unwrap()
+            .expect("second slot should be available with reserve=0");
+        assert_eq!(broker.free_slots_estimate(), 0);
+        assert!(broker.try_acquire(0).unwrap().is_none());
+
+        lease1.release_normal();
+        assert_eq!(broker.free_slots_estimate(), 1);
+
+        drop(lease2);
+        assert_eq!(broker.free_slots_estimate(), 2);
+
+        let lease3 = broker
+            .try_acquire(1)
+            .unwrap()
+            .expect("slot should be available with reserve=1 when 2 slots are free");
+        assert_eq!(broker.free_slots_estimate(), 1);
+        lease3.release_abnormal();
+        assert_eq!(broker.free_slots_estimate(), 2);
     }
 }

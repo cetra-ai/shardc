@@ -1,15 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use tempfile::NamedTempFile;
-use tokio::net::UnixStream;
 use walkdir::WalkDir;
 
 use crate::client::cache::{DepFileInfo, inspect_dep_file_uncached};
@@ -885,9 +884,7 @@ pub(crate) fn shadow_taint_lock_key(record: &ShadowTaintRecord, path_fallback: &
 }
 
 fn exit_code_from_status(status: std::process::ExitStatus) -> i32 {
-    status
-        .code()
-        .unwrap_or_else(|| status.signal().map(|s| 128 + s).unwrap_or(1))
+    crate::platform::exit_code_from_status(&status)
 }
 
 fn is_two_arg_local_flag(arg: &str) -> bool {
@@ -2505,7 +2502,9 @@ async fn rebuild_shadow_tainted_closure_for_parsed(
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
-            if let Some(ref p) = permit {
+            if let Some(ref p) = permit
+                && !p.fifo_path().as_os_str().is_empty()
+            {
                 cmd.env(
                     "CARGO_MAKEFLAGS",
                     format!("--jobserver-auth=fifo:{}", p.fifo_path().display()),
@@ -2519,8 +2518,7 @@ async fn rebuild_shadow_tainted_closure_for_parsed(
                     node.record.crate_name
                 )
             })?;
-            #[cfg(unix)]
-            if output.status.signal().is_some() {
+            if crate::platform::exit_status_signal_killed(&output.status) {
                 any_signal_killed = true;
             }
             if !output.status.success() {
@@ -3078,7 +3076,9 @@ async fn rebuild_shadow_tainted_closure_isolated(
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
-            if let Some(ref p) = permit {
+            if let Some(ref p) = permit
+                && !p.fifo_path().as_os_str().is_empty()
+            {
                 cmd.env(
                     "CARGO_MAKEFLAGS",
                     format!("--jobserver-auth=fifo:{}", p.fifo_path().display()),
@@ -3092,8 +3092,7 @@ async fn rebuild_shadow_tainted_closure_isolated(
                     node.record.crate_name
                 )
             })?;
-            #[cfg(unix)]
-            if output.status.signal().is_some() {
+            if crate::platform::exit_status_signal_killed(&output.status) {
                 any_signal_killed = true;
             }
             if !output.status.success() {
@@ -3278,11 +3277,40 @@ fn symlink_non_stub_entries(
             continue;
         }
         let link_path = overlay_dir.join(&fname);
+        #[cfg(unix)]
         if let Err(e) = std::os::unix::fs::symlink(&entry_path, &link_path) {
             if e.kind() == std::io::ErrorKind::NotFound {
                 continue;
             }
             return Err(e.into());
+        }
+        #[cfg(not(unix))]
+        {
+            let meta = match std::fs::metadata(&entry_path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if meta.is_dir() {
+                continue;
+            }
+            if meta.is_file() {
+                if let Err(e) = std::fs::hard_link(&entry_path, &link_path) {
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        continue;
+                    }
+                    if crate::platform::is_hardlink_fallback_error(&e) {
+                        if let Err(copy_err) = std::fs::copy(&entry_path, &link_path) {
+                            if copy_err.kind() == std::io::ErrorKind::NotFound {
+                                continue;
+                            }
+                            return Err(copy_err.into());
+                        }
+                    } else {
+                        return Err(e.into());
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -3367,14 +3395,7 @@ fn place_cas_blob_into_overlay(
 
     match std::fs::hard_link(cas_path, ov_file) {
         Ok(()) => Ok(()),
-        Err(err)
-            if matches!(
-                err.raw_os_error(),
-                Some(
-                    libc::EXDEV | libc::EMLINK | libc::EPERM | libc::EACCES | libc::EOPNOTSUPP
-                )
-            ) =>
-        {
+        Err(err) if crate::platform::is_hardlink_fallback_error(&err) => {
             crate::client::materialize::reflink_or_copy_to_dest_atomic(
                 cas_path,
                 ov_file,
@@ -3839,7 +3860,7 @@ pub fn format_missing_stubs_error(missing: &[(String, PathBuf)]) -> String {
 
 async fn connect_running_daemon(config: &Config) -> Option<DaemonClient> {
     let sock = config.resolved_daemon_socket().ok()?;
-    if UnixStream::connect(&sock).await.is_ok() {
+    if crate::client::ipc::IpcStream::connect(&sock).await.is_ok() {
         Some(DaemonClient::for_socket(sock))
     } else {
         None
@@ -3847,9 +3868,7 @@ async fn connect_running_daemon(config: &Config) -> Option<DaemonClient> {
 }
 
 fn is_executable_file(path: &Path) -> bool {
-    std::fs::metadata(path)
-        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
-        .unwrap_or(false)
+    crate::platform::is_executable_file(path)
 }
 
 fn resolve_real_rustdoc_with_env(
@@ -4128,7 +4147,7 @@ async fn discover_stubs_recursively(root: PathBuf) -> Vec<HydrateTarget> {
                 }
             } else if file_len > 0
                 && file_len as usize <= MAX_EXEC_STUB_BYTES
-                && (meta.permissions().mode() & 0o111) != 0
+                && crate::platform::metadata_is_unix_executable(&meta)
                 && let Ok(Some(exec_meta)) = read_exec_stub_file(entry.path())
             {
                 targets.push(HydrateTarget {
@@ -4311,7 +4330,7 @@ async fn run_hydrate_inner(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::client::dag::DepEntry;

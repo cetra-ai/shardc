@@ -5865,15 +5865,17 @@ async fn run_speculative_local(
         cmd.env_clear().envs(client_env);
     }
     cmd.env_remove("SHARDC_AUTH_TOKEN");
-    let mut makeflags = std::ffi::OsString::from("--jobserver-auth=fifo:");
-    makeflags.push(permit.fifo_path());
     cmd.env_remove("MAKEFLAGS")
         .env_remove("CARGO_MAKEFLAGS")
         .env_remove("MFLAGS")
-        .env("CARGO_MAKEFLAGS", makeflags)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if !permit.fifo_path().as_os_str().is_empty() {
+        let mut makeflags = std::ffi::OsString::from("--jobserver-auth=fifo:");
+        makeflags.push(permit.fifo_path());
+        cmd.env("CARGO_MAKEFLAGS", makeflags);
+    }
 
     #[cfg(unix)]
     {
@@ -6523,11 +6525,13 @@ async fn run_local_with_dag(
     if let Some(ref p) = permit {
         cmd.env_remove("MAKEFLAGS")
             .env_remove("CARGO_MAKEFLAGS")
-            .env_remove("MFLAGS")
-            .env(
+            .env_remove("MFLAGS");
+        if !p.fifo_path().as_os_str().is_empty() {
+            cmd.env(
                 "CARGO_MAKEFLAGS",
                 format!("--jobserver-auth=fifo:{}", p.fifo_path().display()),
             );
+        }
     }
 
     if let Some(staged) = staged_fallback {
