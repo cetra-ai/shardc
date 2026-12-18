@@ -1528,6 +1528,7 @@ pub fn verify_rlib_has_no_bitcode_members<R: std::io::Read + std::io::Seek>(
     let mut member_count: usize = 0;
     let mut gnu_long_names: Vec<u8> = Vec::new();
     let mut saw_gnu_long_names = false;
+    let mut is_coff_longnames = false;
 
     while offset < total_len {
         if member_count >= MAX_RLIB_AR_MEMBERS {
@@ -1616,6 +1617,10 @@ pub fn verify_rlib_has_no_bitcode_members<R: std::io::Read + std::io::Seek>(
                     "failed reading GNU long-name table in .rlib {rel_path:?}: {e}"
                 ))
             })?;
+            let coff_table_body = gnu_long_names
+                .strip_suffix(b"\n")
+                .unwrap_or(&gnu_long_names);
+            is_coff_longnames = coff_table_body.ends_with(b"\0") && !coff_table_body.contains(&b'\n');
             saw_gnu_long_names = true;
             offset = next_offset;
             continue;
@@ -1630,11 +1635,6 @@ pub fn verify_rlib_has_no_bitcode_members<R: std::io::Read + std::io::Seek>(
                     "GNU long-name offset {name_off} out of bounds in .rlib {rel_path:?}"
                 ))
             })?;
-            let coff_table_body = gnu_long_names
-                .strip_suffix(b"\n")
-                .unwrap_or(&gnu_long_names);
-            let is_coff_longnames =
-                coff_table_body.ends_with(b"\0") && !coff_table_body.contains(&b'\n');
 
             let name_bytes = if is_coff_longnames {
                 let nul_pos = slice.iter().position(|&b| b == 0).ok_or_else(|| {
