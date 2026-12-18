@@ -6226,7 +6226,10 @@ async fn run_local_with_dag(
     } else {
         None
     };
-    let effective_host_build_recipe = if overlay_guard.is_some() {
+    let effective_host_build_recipe = if overlay_guard
+        .as_ref()
+        .is_some_and(|o| o.has_shadow_tainted_rebuilds)
+    {
         None
     } else {
         host_build_recipe
@@ -6287,6 +6290,10 @@ async fn run_local_with_dag(
                             emit_bytes.to_vec(),
                         ));
                     }
+                    if let Some(ref ov) = overlay_guard {
+                        owned_pairs.extend(ov.dep_info_rewrite_pairs().iter().cloned());
+                    }
+                    owned_pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
                     let rmeta_norm = published_rmeta_norm.clone().unwrap_or_else(|| {
                         lexical_normalize(&cwd.join(&emitted_pm.rewritten_artifact_path))
                     });
@@ -6572,6 +6579,14 @@ async fn run_local_with_dag(
         && telemetry_stderr_out.is_some()
         && (!std::io::stderr().is_terminal() || args_specify_explicit_color(args));
 
+    let rewrite_overlay_dep_info = || {
+        if let Some(ref ov) = overlay_guard
+            && let Err(err) = ov.rewrite_emitted_dep_info_files(kind, args, cwd)
+        {
+            tracing::warn!(error = %err, "failed to rewrite local .d overlay paths");
+        }
+    };
+
     if !intercept_json {
         if stream_stdio {
             if !capture_streamed_stderr {
@@ -6598,10 +6613,11 @@ async fn run_local_with_dag(
                             p.release(status.signal().is_some()).await;
                         }
                         let exit_code = exit_code_from_status(status);
-                        if exit_code == 0
-                            && let (Some(dc), Some(key)) = (daemon, crate_time_key)
-                        {
-                            let _ = dc.record_crate_time(key, compile_ms).await;
+                        if exit_code == 0 {
+                            rewrite_overlay_dep_info();
+                            if let (Some(dc), Some(key)) = (daemon, crate_time_key) {
+                                let _ = dc.record_crate_time(key, compile_ms).await;
+                            }
                         }
                         Ok(WrapOutput {
                             exit_code,
@@ -6671,6 +6687,7 @@ async fn run_local_with_dag(
                     }
                     let exit_code = exit_code_from_status(status);
                     if exit_code == 0 {
+                        rewrite_overlay_dep_info();
                         if let (Some(dc), Some(key)) = (daemon, crate_time_key) {
                             let _ = dc.record_crate_time(key, compile_ms).await;
                         }
@@ -6717,10 +6734,11 @@ async fn run_local_with_dag(
                     p.release(output.status.signal().is_some()).await;
                 }
                 let exit_code = exit_code_from_status(output.status);
-                if exit_code == 0
-                    && let (Some(dc), Some(key)) = (daemon, crate_time_key)
-                {
-                    let _ = dc.record_crate_time(key, compile_ms).await;
+                if exit_code == 0 {
+                    rewrite_overlay_dep_info();
+                    if let (Some(dc), Some(key)) = (daemon, crate_time_key) {
+                        let _ = dc.record_crate_time(key, compile_ms).await;
+                    }
                 }
                 Ok(WrapOutput {
                     exit_code,
@@ -6843,6 +6861,7 @@ async fn run_local_with_dag(
 
     let exit_code = exit_code_from_status(status);
     if exit_code == 0 {
+        rewrite_overlay_dep_info();
         record_emitted_rmeta_pairs(dag_store, &emitted);
         if let Some(recipe) = effective_host_build_recipe {
             for (_, kind, digest) in &emitted {
@@ -7012,7 +7031,7 @@ async fn try_client_assembler_sharding(
         return Ok(None);
     }
 
-    match hydrate_for_local_invocation_isolated(
+    let overlay_guard: Option<LocalInvocationOverlay> = match hydrate_for_local_invocation_isolated(
         config,
         LocalInvocationKind::Rustc,
         args,
@@ -7027,7 +7046,10 @@ async fn try_client_assembler_sharding(
             hydrated_bytes,
             overlay,
         }) => {
-            if overlay.is_some() {
+            if overlay
+                .as_ref()
+                .is_some_and(|o| o.has_shadow_tainted_rebuilds)
+            {
                 tracing::debug!(
                     "isolated local hydration discovered shadow-tainted inputs for ShardableLocalLink; falling back locally"
                 );
@@ -7047,7 +7069,7 @@ async fn try_client_assembler_sharding(
                     hydrated_bytes,
                 );
             }
-            if hydrated_count > 0 {
+            if overlay.is_none() && hydrated_count > 0 {
                 resolved_deps = match resolve_transitive_deps(
                     dag_store,
                     Some(dc),
@@ -7069,6 +7091,7 @@ async fn try_client_assembler_sharding(
                     return Ok(None);
                 }
             }
+            overlay
         }
         Ok(LocalInvocationHydration::MissingStubs { missing }) => {
             if let Some(t) = trace.as_deref_mut() {
@@ -7085,7 +7108,7 @@ async fn try_client_assembler_sharding(
                 stream_stdio,
             )));
         }
-    }
+    };
 
     if resolved_deps.has_so_inputs && has_non_portable_local_so_dep(&resolved_deps.files) {
         tracing::debug!(
@@ -7526,14 +7549,27 @@ async fn try_client_assembler_sharding(
         barrier.wait_and_respond(decision_rx).await
     })));
 
-    let mut local_args = Vec::with_capacity(args.len() + 4);
+    let effective_args: &[String] = overlay_guard
+        .as_ref()
+        .map(|o| o.rewritten_args.as_slice())
+        .unwrap_or(args);
+    let mut local_args = Vec::with_capacity(effective_args.len() + 4);
     local_args.push("-Z".to_string());
     local_args.push(format!("codegen-backend={}", plugin_path.display()));
     if local_link.inject_lto_off {
         local_args.push("-C".to_string());
         local_args.push("lto=off".to_string());
     }
-    local_args.extend(args.iter().cloned());
+    local_args.extend(effective_args.iter().cloned());
+    if let Some(ref ov) = overlay_guard
+        && !ov.rewritten_args.iter().any(|a| a.starts_with('@'))
+    {
+        local_args = ov.compact_args_for_overlay(
+            LocalInvocationKind::Rustc,
+            local_args,
+            "local_shard0_args.rsp",
+        )?;
+    }
 
     let program = resolve_local_program(rustc_path, cwd, client_env, inherit_os_env);
     let mut cmd = tokio::process::Command::new(&program);
@@ -8116,6 +8152,15 @@ async fn try_client_assembler_sharding(
                 };
                 let exit_code = exit_code_from_status(status);
                 if exit_code == 0 {
+                    if let Some(ref ov) = overlay_guard
+                        && let Err(err) =
+                            ov.rewrite_emitted_dep_info_files(LocalInvocationKind::Rustc, args, cwd)
+                    {
+                        tracing::warn!(
+                            error = %err,
+                            "failed to rewrite ShardableLocalLink .d overlay paths"
+                        );
+                    }
                     if dag_ctx_opt.is_some() && local_link.dag_ctx.json_artifacts_requested {
                         let mut emitted = Vec::new();
                         for line in stderr.split_inclusive(|&b| b == b'\n') {
@@ -8133,6 +8178,7 @@ async fn try_client_assembler_sharding(
                         }
                         record_emitted_rmeta_pairs(dag_store, &emitted);
                     }
+                    drop(overlay_guard);
                     drop(shard_dir);
                     if let Some(t) = trace.as_deref_mut() {
                         t.set_cgu_sharded(true);

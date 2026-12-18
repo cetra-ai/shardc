@@ -482,7 +482,6 @@ impl LocalInvocationOverlay {
         compact_args_if_oversized(kind, args, self._scratch_dir.path(), rsp_filename)
     }
 
-    #[allow(dead_code)] // Wired into wrap.rs staged fallback in Phase 2.
     pub(crate) fn dep_info_rewrite_pairs(&self) -> &[(Vec<u8>, Vec<u8>)] {
         &self.dep_info_rewrite_pairs
     }
@@ -490,7 +489,6 @@ impl LocalInvocationOverlay {
     /// Rewrites any `.d` dep-info files emitted by a local invocation (`kind`, `args`, `cwd`),
     /// replacing ephemeral overlay dir paths with original `./target/...` paths atomically
     /// while preserving permissions and mtime.
-    #[allow(dead_code)] // Wired into wrap.rs and rustdoc local exit sites in Phase 2.
     pub(crate) fn rewrite_emitted_dep_info_files(
         &self,
         kind: LocalInvocationKind,
@@ -676,7 +674,6 @@ impl LocalInvocationOverlay {
     }
 }
 
-#[allow(dead_code)] // Used by rewrite_emitted_dep_info_files (wired in Phase 2).
 fn parse_extra_filename_codegen_val(val: &str) -> Option<&str> {
     val.strip_prefix("extra-filename=")
         .or_else(|| val.strip_prefix("extra_filename="))
@@ -4015,6 +4012,13 @@ pub(crate) async fn run_local_rustdoc_with_hydration(
         .status()
         .await
         .with_context(|| format!("failed to execute rustdoc at {}", real_rustdoc.display()))?;
+    if status.success()
+        && let Some(ref ov) = overlay_guard
+        && let Err(err) =
+            ov.rewrite_emitted_dep_info_files(LocalInvocationKind::Rustdoc, args, cwd)
+    {
+        tracing::warn!(error = %err, "failed to rewrite local rustdoc .d overlay paths");
+    }
     drop(overlay_guard);
     Ok(exit_code_from_status(status))
 }

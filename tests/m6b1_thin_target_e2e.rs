@@ -994,7 +994,7 @@ async fn e2e_thin_target_default_isolation_stubs_and_zero_intermediate_downloads
     assert_eq!(run_binary_stdout(&thin_target_bin).await, "thin-target-ok:42");
 
     for p in crate_a_rlibs.iter().chain(crate_b_rlibs.iter()) {
-        assert_is_real_artifact(p);
+        assert_is_stub(p);
     }
     let downloaded_after_bin = proxy.downloaded_digests().await;
     let inlined_after_bin = proxy.inlined_output_digests().await;
@@ -1305,7 +1305,7 @@ pub fn compute() -> i32 {
     assert_output_ok(&doc_out, "shardc cargo doc --no-deps");
 
     for p in ext_a_rmetas.iter().chain(ext_b_rmetas.iter()) {
-        assert_is_real_artifact(p);
+        assert_is_stub(p);
     }
 
     // Step C: Build .rlibs as MRSTUB01 stubs first, then run cargo test --doc with
@@ -1351,7 +1351,7 @@ pub fn compute() -> i32 {
         .chain(ext_b_rlibs.iter())
         .chain(lib_c_rlibs.iter())
     {
-        assert_is_real_artifact(p);
+        assert_is_stub(p);
     }
 
     // Step D: cargo clippy if clippy-driver is installed on the host toolchain.
@@ -1379,6 +1379,7 @@ pub fn compute() -> i32 {
         let clippy_out = env
             .shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "clippy"])
             .env("SHARDC_CLIENT_LOCAL_AC_ENABLED", "0")
+            .env("SHARDC_REMOTE_CLIPPY", "0")
             .output()
             .await
             .unwrap();
@@ -1404,14 +1405,18 @@ pub fn compute() -> i32 {
             .iter()
             .chain(clippy_ext_b_rmetas.iter())
         {
-            assert_is_real_artifact(p);
+            assert_is_stub(p);
         }
 
         let clippy_downloads = proxy.downloaded_digests().await;
+        assert!(
+            clippy_downloads.is_empty(),
+            "expected cargo clippy overlay hydration to hit daemon M3a client CAS without network downloads, got {clippy_downloads:?}"
+        );
         for digest in &ext_rmeta_digests {
             assert!(
-                clippy_downloads.contains(digest),
-                "expected proxy CAS hydration download for ext_lib .rmeta digest {digest} during cargo clippy"
+                !clippy_downloads.contains(digest),
+                "expected no proxy CAS hydration download for already-cached ext_lib .rmeta digest {digest} during cargo clippy"
             );
         }
     }

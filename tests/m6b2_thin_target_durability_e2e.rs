@@ -1178,7 +1178,7 @@ async fn e2e_m6b2_session_lease_protects_stubs_under_cas_pressure_and_releases_o
     let thin_target_bin = thin_target_profile.join("app_bin");
     assert_eq!(run_binary_stdout(&thin_target_bin).await, "session-ok:42");
     for p in &lib_a_rlibs {
-        assert_is_real_artifact(p);
+        assert_is_stub(p);
     }
 
     // Shutting down daemon releases the session lease so CAS eviction reclaims all blobs.
@@ -1521,19 +1521,9 @@ async fn e2e_m6b2_stub_byte_overflow_gate_and_prefer_remote_queue_extended_wait(
         execs_a[0].saw_try_local,
         "expected Coordinator to return TryLocalReason for Case A while worker busy"
     );
-    let hydrated_any_lib_a = ws_a_lib_a_rmetas
-        .iter()
-        .chain(ws_a_lib_a_rlibs.iter())
-        .any(|p| {
-            fs::symlink_metadata(p)
-                .map(|m| m.len() > STUB_FILE_LEN as u64)
-                .unwrap_or(false)
-                && read_stub_file(p).unwrap().is_none()
-        });
-    assert!(
-        hydrated_any_lib_a,
-        "expected Case A local overflow to hydrate lib_a (.rmeta or .rlib)"
-    );
+    for p in ws_a_lib_a_rmetas.iter().chain(ws_a_lib_a_rlibs.iter()) {
+        assert_is_stub(p);
+    }
     let lib_below_rlibs = find_crate_artifacts(&ws_a_profile, "lib_below", "rlib");
     assert!(!lib_below_rlibs.is_empty());
     for p in &lib_below_rlibs {

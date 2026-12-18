@@ -1679,7 +1679,7 @@ async fn e2e_m6d1_disqualified_flags_and_pre_6d1_worker_fall_back_cleanly() {
         let core_rlibs = find_crate_artifacts(&thin_target_profile, "core_lib", "rlib");
         assert!(!core_rlibs.is_empty());
         for p in &core_rlibs {
-            assert_is_real_artifact(p);
+            assert_is_stub(p);
         }
         assert!(
             !client_proxy.downloaded_digests().await.is_empty(),
@@ -1744,7 +1744,7 @@ async fn e2e_m6d1_disqualified_flags_and_pre_6d1_worker_fall_back_cleanly() {
         let core_rlibs = find_crate_artifacts(&thin_target_profile, "core_lib", "rlib");
         assert!(!core_rlibs.is_empty());
         for p in &core_rlibs {
-            assert_is_real_artifact(p);
+            assert_is_stub(p);
         }
         assert!(
             !client_proxy.downloaded_digests().await.is_empty(),

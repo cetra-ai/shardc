@@ -2053,7 +2053,7 @@ pub fn get() -> i32 {
     let dep_rlibs = find_crate_artifacts(&thin_target_profile, "dep_lib", "rlib");
     assert!(!dep_rlibs.is_empty(), "expected dep_lib .rlib artifact");
     for p in &dep_rlibs {
-        assert_is_real_artifact(p);
+        assert_is_stub(p);
     }
     assert!(
         !client_proxy.downloaded_digests().await.is_empty(),

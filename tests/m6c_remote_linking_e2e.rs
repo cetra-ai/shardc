@@ -1774,11 +1774,11 @@ async fn e2e_m6c_heterogeneous_dual_glibc_newer_laptop_older_worker_and_reverse_
         assert_is_executable(&app_bin);
         assert_eq!(run_binary_stdout(&app_bin).await, "macro-ok:42");
 
-        // `lib_user` ran remotely as a stub and was transparently hydrated for local `app_bin` link.
+        // `lib_user` ran remotely as a stub and was consumed via ephemeral overlay for local `app_bin` link.
         let lib_user_rlibs = find_crate_artifacts(&thin_target_profile, "lib_user", "rlib");
         assert!(!lib_user_rlibs.is_empty());
         for p in &lib_user_rlibs {
-            assert_is_real_artifact(p);
+            assert_is_stub(p);
         }
 
         // Coordinator must NEVER assign WORKER_NATIVE_LIBC jobs (`my_macro` / `app_bin`) to `newer_glibc`.
@@ -1897,7 +1897,7 @@ async fn e2e_m6c_worker_dt_needed_link_fallback_non_retryable_and_hydrates_local
     );
 
     for p in &lib_a_rlibs {
-        assert_is_real_artifact(p);
+        assert_is_stub(p);
     }
     let downloaded = client_proxy.downloaded_digests().await;
     for digest in &lib_a_digests {
@@ -1974,7 +1974,7 @@ async fn e2e_m6c_legacy_pre_6c_cluster_capability_gate_falls_back_cleanly() {
     assert_output_ok(&out_bin, "legacy cluster cargo build --release -p app_bin");
 
     for p in &lib_user_rlibs {
-        assert_is_real_artifact(p);
+        assert_is_stub(p);
     }
     let downloaded = proxy.downloaded_digests().await;
     for digest in &lib_user_digests {
@@ -2139,7 +2139,7 @@ async fn e2e_m6c_thin_target_remote_bin_takes_precedence_over_m5b_and_falls_back
         "disqualified app_ext must NOT use link_mode=WORKER_NATIVE_LIBC, got {execs_ext:?}"
     );
     for p in &lib_a_rlibs {
-        assert_is_real_artifact(p);
+        assert_is_stub(p);
     }
     let downloaded_ext = proxy.downloaded_digests().await;
     for digest in &lib_a_digests {
