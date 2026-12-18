@@ -8179,7 +8179,8 @@ mod tests {
     use crate::client::daemon::{CachedBaseSysrootMeta, RemoteDaemonOutcome};
     use crate::client::dag::{NativeLibKind, ResolvedDeps};
     use crate::client::remote_exec::{
-        finalize_remote_success, materialize_remote_outputs, strip_emitted_metadata_json_line,
+        finalize_remote_success, materialize_remote_outputs,
+        materialize_remote_outputs_with_cas_pins, strip_emitted_metadata_json_line,
         upload_missing_blobs,
     };
     use crate::client::remote_link::{
@@ -12357,6 +12358,129 @@ mod tests {
     }
 
     #[test]
+    fn materialize_remote_outputs_preserves_cas_pinned_file_without_renaming_or_chmod() {
+        use std::os::unix::fs::MetadataExt;
+
+        let tmp = TempDir::new().unwrap();
+        let src_root = tmp.path().join("src");
+        let emit_root = tmp.path().join("emit");
+        let cas_dir = tmp.path().join("cas_blobs");
+        fs::create_dir_all(&src_root).unwrap();
+        fs::create_dir_all(&emit_root).unwrap();
+        fs::create_dir_all(&cas_dir).unwrap();
+        let dag_store = DagStore::new(tmp.path().join("dag"));
+
+        let bin_bytes = b"cas-pinned-executable-payload".to_vec();
+        let bin_digest = blake3::hash(&bin_bytes).to_hex().to_string();
+        let cas_bin_path = cas_dir.join(format!("{bin_digest}.x"));
+        fs::write(&cas_bin_path, &bin_bytes).unwrap();
+        fs::set_permissions(&cas_bin_path, fs::Permissions::from_mode(0o555)).unwrap();
+        let cas_bin_ino_before = fs::metadata(&cas_bin_path).unwrap().ino();
+
+        let rlib_bytes = b"cas-pinned-rlib-payload".to_vec();
+        let rlib_digest = blake3::hash(&rlib_bytes).to_hex().to_string();
+        let cas_rlib_path = cas_dir.join(format!("{rlib_digest}.r"));
+        fs::write(&cas_rlib_path, &rlib_bytes).unwrap();
+        fs::set_permissions(&cas_rlib_path, fs::Permissions::from_mode(0o444)).unwrap();
+        let cas_rlib_ino_before = fs::metadata(&cas_rlib_path).unwrap().ino();
+
+        let result = ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: vec![
+                OutputFile {
+                    rel_path: "my_bin".to_string(),
+                    digest: bin_digest.clone(),
+                    size_bytes: bin_bytes.len() as u64,
+                    is_executable: true,
+                },
+                OutputFile {
+                    rel_path: "libfoo.rlib".to_string(),
+                    digest: rlib_digest.clone(),
+                    size_bytes: rlib_bytes.len() as u64,
+                    is_executable: false,
+                },
+            ],
+            linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
+        };
+
+        let mut staged_output_files = HashMap::new();
+        staged_output_files.insert(bin_digest.clone(), cas_bin_path.clone());
+        staged_output_files.insert(rlib_digest.clone(), cas_rlib_path.clone());
+        let mut cas_pinned_digests = HashSet::new();
+        cas_pinned_digests.insert(bin_digest);
+        cas_pinned_digests.insert(rlib_digest);
+
+        let mapping = PathMapping {
+            src_root: src_root.clone(),
+            out_dir_root: None,
+            emit_root: emit_root.clone(),
+            dep_dirs: Vec::new(),
+            native_dirs: Vec::new(),
+            canonical_manifest_dir: None,
+            canonical_ws_root: None,
+            ws_manifest_host_path: None,
+            clippy_conf_root: None,
+            synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
+        };
+
+        let out = materialize_remote_outputs_with_cas_pins(
+            &result,
+            &HashMap::new(),
+            &staged_output_files,
+            &cas_pinned_digests,
+            &mapping,
+            &HashMap::new(),
+            &dag_store,
+            &[],
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            &[],
+            None,
+            None,
+        )
+        .unwrap_or_else(|_| panic!("CAS-pinned materialization should succeed"));
+        assert_eq!(out.exit_code, 0);
+
+        let bin_dest = emit_root.join("my_bin");
+        let rlib_dest = emit_root.join("libfoo.rlib");
+        assert_eq!(fs::read(&bin_dest).unwrap(), bin_bytes);
+        assert_eq!(fs::read(&rlib_dest).unwrap(), rlib_bytes);
+        assert_eq!(
+            fs::metadata(&bin_dest).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::metadata(&rlib_dest).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        assert_ne!(fs::metadata(&bin_dest).unwrap().ino(), cas_bin_ino_before);
+        assert_ne!(fs::metadata(&rlib_dest).unwrap().ino(), cas_rlib_ino_before);
+
+        // Pinned CAS files must remain intact with original inode and 0o555/0o444 permissions.
+        let cas_bin_meta = fs::metadata(&cas_bin_path).unwrap();
+        assert_eq!(cas_bin_meta.ino(), cas_bin_ino_before);
+        assert_eq!(cas_bin_meta.permissions().mode() & 0o777, 0o555);
+        assert_eq!(fs::read(&cas_bin_path).unwrap(), bin_bytes);
+
+        let cas_rlib_meta = fs::metadata(&cas_rlib_path).unwrap();
+        assert_eq!(cas_rlib_meta.ino(), cas_rlib_ino_before);
+        assert_eq!(cas_rlib_meta.permissions().mode() & 0o777, 0o444);
+        assert_eq!(fs::read(&cas_rlib_path).unwrap(), rlib_bytes);
+    }
+
+    #[test]
     fn should_set_no_cache_for_remote_link_matrix() {
         let modes = [
             None,
@@ -12526,6 +12650,7 @@ mod tests {
                 },
                 output_blobs,
                 staged_output_files: HashMap::new(),
+                cas_pinned_digests: HashSet::new(),
                 uds_claim_guard: None,
                 from_action_cache: false,
                 was_sharded: false,
@@ -12590,6 +12715,7 @@ mod tests {
                 },
                 output_blobs: HashMap::new(),
                 staged_output_files: HashMap::new(),
+                cas_pinned_digests: HashSet::new(),
                 uds_claim_guard: None,
                 from_action_cache: false,
                 was_sharded: false,
@@ -12711,6 +12837,7 @@ mod tests {
                 result: test_result.clone(),
                 output_blobs: test_blobs.clone(),
                 staged_output_files: HashMap::new(),
+                cas_pinned_digests: HashSet::new(),
                 uds_claim_guard: None,
                 from_action_cache: false,
                 was_sharded: false,
@@ -12767,6 +12894,7 @@ mod tests {
                 result: test_result,
                 output_blobs: test_blobs,
                 staged_output_files: HashMap::new(),
+                cas_pinned_digests: HashSet::new(),
                 uds_claim_guard: None,
                 from_action_cache: false,
                 was_sharded: false,
@@ -13118,6 +13246,7 @@ mod tests {
                 result: both_leaks.clone(),
                 output_blobs: blobs.clone(),
                 staged_output_files: HashMap::new(),
+                cas_pinned_digests: HashSet::new(),
                 uds_claim_guard: None,
                 from_action_cache: false,
                 was_sharded: false,
@@ -13168,6 +13297,7 @@ mod tests {
                 result: src_only.clone(),
                 output_blobs: blobs.clone(),
                 staged_output_files: HashMap::new(),
+                cas_pinned_digests: HashSet::new(),
                 uds_claim_guard: None,
                 from_action_cache: false,
                 was_sharded: false,
@@ -15251,6 +15381,7 @@ mod tests {
                     },
                     output_blobs: HashMap::new(),
                     staged_output_files: HashMap::new(),
+                    cas_pinned_digests: HashSet::new(),
                     uds_claim_guard: None,
                     from_action_cache: false,
                     was_sharded: false,
@@ -15476,6 +15607,7 @@ mod tests {
                 },
                 output_blobs: output_blobs.clone(),
                 staged_output_files: staged_output_files.clone(),
+                cas_pinned_digests: HashSet::new(),
                 uds_claim_guard: None,
                 from_action_cache: false,
                 was_sharded: false,
@@ -15567,6 +15699,7 @@ mod tests {
                 },
                 output_blobs: blob_only_blobs,
                 staged_output_files: HashMap::new(),
+                cas_pinned_digests: HashSet::new(),
                 uds_claim_guard: None,
                 from_action_cache: false,
                 was_sharded: false,
@@ -15654,6 +15787,7 @@ mod tests {
                 },
                 output_blobs: HashMap::new(),
                 staged_output_files: HashMap::new(),
+                cas_pinned_digests: HashSet::new(),
                 uds_claim_guard: None,
                 from_action_cache: false,
                 was_sharded: false,

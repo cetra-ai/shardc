@@ -1200,6 +1200,7 @@ async fn m7c3_e2e_direct_lan_fetch_bypasses_coordinator_download_for_uncached_ou
         ..Config::default()
     };
     daemon_cfg.client.direct_fetch = true;
+    daemon_cfg.client.local_cas_max_bytes = 0;
     let daemon = TestDaemonHandle::spawn(daemon_cfg, socket_path.clone()).await;
 
     let src_dir = TempDir::new().unwrap();
@@ -1313,6 +1314,7 @@ async fn m7c3_e2e_tampered_or_expired_direct_hint_rejected_and_falls_back_to_coo
         ..Config::default()
     };
     daemon_cfg.client.direct_fetch = true;
+    daemon_cfg.client.local_cas_max_bytes = 0;
     let daemon = TestDaemonHandle::spawn(daemon_cfg, socket_path.clone()).await;
 
     let src_dir = TempDir::new().unwrap();
@@ -1474,6 +1476,7 @@ async fn m7c3_e2e_unreachable_direct_worker_times_out_fast_and_preserves_coord_c
     daemon_cfg.client.cas_pool_size = 2;
     daemon_cfg.client.direct_fetch = true;
     daemon_cfg.client.direct_fetch_connect_timeout_ms = 150;
+    daemon_cfg.client.local_cas_max_bytes = 0;
     let daemon = TestDaemonHandle::spawn(daemon_cfg, socket_path.clone()).await;
 
     let src_dir = TempDir::new().unwrap();
@@ -1778,6 +1781,7 @@ async fn m7c3_e2e_ssrf_invalid_advertise_url_rejected_across_layers() {
         ..Config::default()
     };
     daemon_cfg.client.direct_fetch = true;
+    daemon_cfg.client.local_cas_max_bytes = 0;
     let daemon = TestDaemonHandle::spawn(daemon_cfg, socket_path.clone()).await;
 
     let staging_dir = TempDir::new().unwrap();

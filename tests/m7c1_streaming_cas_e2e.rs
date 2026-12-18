@@ -1253,14 +1253,12 @@ async fn m7c1_e2e_uds_disconnect_unlinks_unclaimed_staged_files_immediately() {
     let dir = TempDir::new().unwrap();
     let data_dir = dir.path().join("client_data");
     let socket_path = dir.path().join("daemon.sock");
-    let daemon = TestDaemonHandle::spawn(
-        Config {
-            data_dir: Some(data_dir),
-            ..Config::default()
-        },
-        socket_path.clone(),
-    )
-    .await;
+    let mut daemon_cfg = Config {
+        data_dir: Some(data_dir),
+        ..Config::default()
+    };
+    daemon_cfg.client.local_cas_max_bytes = 0;
+    let daemon = TestDaemonHandle::spawn(daemon_cfg, socket_path.clone()).await;
 
     let tmp_staging = TempDir::new().unwrap();
     let req = ExecuteRequest {

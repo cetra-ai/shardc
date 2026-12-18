@@ -1174,6 +1174,7 @@ async fn m7c2_e2e_mid_stream_live_upload_abort_returns_data_loss_and_preserves_c
         ..Config::default()
     };
     daemon_cfg.client.cas_pool_size = 2;
+    daemon_cfg.client.local_cas_max_bytes = 0;
     let daemon = TestDaemonHandle::spawn(daemon_cfg, socket_path.clone()).await;
 
     let tmp_staging = TempDir::new().unwrap();

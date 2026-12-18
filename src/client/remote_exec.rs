@@ -485,6 +485,50 @@ pub(crate) fn materialize_remote_outputs(
     host_build_recipe: Option<&BuildRecipe>,
     shadow_taint_record: Option<&ShadowTaintRecord>,
 ) -> Result<WrapOutput, MaterializeError> {
+    let empty_cas_pins = HashSet::new();
+    materialize_remote_outputs_with_cas_pins(
+        result,
+        output_blobs,
+        staged_output_files,
+        &empty_cas_pins,
+        mapping,
+        client_env,
+        dag_store,
+        direct_dep_entries,
+        pipelined_emitted,
+        stream_stdio,
+        emit_stubs,
+        is_proc_macro_crate,
+        reject_manifest_path_env_dep,
+        reject_canonical_src_path_leak,
+        reject_canonical_out_path_leak,
+        dag_native_libs,
+        host_build_recipe,
+        shadow_taint_record,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn materialize_remote_outputs_with_cas_pins(
+    result: &ActionResult,
+    output_blobs: &HashMap<String, Vec<u8>>,
+    staged_output_files: &HashMap<String, PathBuf>,
+    cas_pinned_digests: &HashSet<String>,
+    mapping: &PathMapping,
+    client_env: &HashMap<String, String>,
+    dag_store: &DagStore,
+    direct_dep_entries: &[DepEntry],
+    pipelined_emitted: Option<&EmittedPipelinedMetadata>,
+    stream_stdio: bool,
+    emit_stubs: bool,
+    is_proc_macro_crate: bool,
+    reject_manifest_path_env_dep: bool,
+    reject_canonical_src_path_leak: bool,
+    reject_canonical_out_path_leak: bool,
+    dag_native_libs: &[NativeLibSpec],
+    host_build_recipe: Option<&BuildRecipe>,
+    shadow_taint_record: Option<&ShadowTaintRecord>,
+) -> Result<WrapOutput, MaterializeError> {
     enum StagedContent<'a> {
         Stub(StubMetadata),
         Real {
@@ -585,7 +629,7 @@ pub(crate) fn materialize_remote_outputs(
                     is_executable: output.is_executable,
                 }
             } else {
-                if !is_pipelined {
+                if !is_pipelined && !cas_pinned_digests.contains(output.digest.as_str()) {
                     *staged_digest_uses.entry(output.digest.as_str()).or_insert(0) += 1;
                 }
                 StagedContent::StagedFile {
@@ -707,26 +751,36 @@ pub(crate) fn materialize_remote_outputs(
                     anyhow::anyhow!("output path {} has no parent", dest.display())
                 })?;
                 fs::create_dir_all(dest_parent).map_err(|e| MaterializeError::Other(e.into()))?;
-                let rem = staged_digest_uses.get_mut(entry.digest).ok_or_else(|| {
-                    anyhow::anyhow!("missing staged digest count for {}", entry.digest)
-                })?;
-                if *rem > 1 {
-                    *rem -= 1;
-                    copy_staged_to_dest_atomic(path, &dest, *is_executable, false)
-                        .map_err(MaterializeError::Other)?;
+                if cas_pinned_digests.contains(entry.digest) {
+                    crate::client::materialize::reflink_or_copy_to_dest_atomic(
+                        path,
+                        &dest,
+                        *is_executable,
+                        None,
+                    )
+                    .map_err(MaterializeError::Other)?;
                 } else {
-                    let mode = if *is_executable { 0o755 } else { 0o644 };
-                    fs::set_permissions(path, fs::Permissions::from_mode(mode))
-                        .map_err(|e| MaterializeError::Other(e.into()))?;
-                    maybe_codesign_staged_macho(path, *is_executable)
-                        .map_err(MaterializeError::Other)?;
-                    match fs::rename(path, &dest) {
-                        Ok(()) => {}
-                        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
-                            copy_staged_to_dest_atomic(path, &dest, *is_executable, true)
-                                .map_err(MaterializeError::Other)?;
+                    let rem = staged_digest_uses.get_mut(entry.digest).ok_or_else(|| {
+                        anyhow::anyhow!("missing staged digest count for {}", entry.digest)
+                    })?;
+                    if *rem > 1 {
+                        *rem -= 1;
+                        copy_staged_to_dest_atomic(path, &dest, *is_executable, false)
+                            .map_err(MaterializeError::Other)?;
+                    } else {
+                        let mode = if *is_executable { 0o755 } else { 0o644 };
+                        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+                            .map_err(|e| MaterializeError::Other(e.into()))?;
+                        maybe_codesign_staged_macho(path, *is_executable)
+                            .map_err(MaterializeError::Other)?;
+                        match fs::rename(path, &dest) {
+                            Ok(()) => {}
+                            Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+                                copy_staged_to_dest_atomic(path, &dest, *is_executable, true)
+                                    .map_err(MaterializeError::Other)?;
+                            }
+                            Err(e) => return Err(MaterializeError::Other(e.into())),
                         }
-                        Err(e) => return Err(MaterializeError::Other(e.into())),
                     }
                 }
             }
@@ -987,6 +1041,7 @@ pub(crate) fn try_finalize_remote(
             result,
             output_blobs,
             staged_output_files,
+            cas_pinned_digests,
             uds_claim_guard,
             from_action_cache,
             was_sharded,
@@ -1005,10 +1060,11 @@ pub(crate) fn try_finalize_remote(
                     reject_canonical_src_path_leak && !pipelined_already_emitted;
                 let effective_reject_out_leak =
                     reject_canonical_out_path_leak && !pipelined_already_emitted;
-                let mat_res = materialize_remote_outputs(
+                let mat_res = materialize_remote_outputs_with_cas_pins(
                     &result,
                     &output_blobs,
                     &staged_output_files,
+                    &cas_pinned_digests,
                     mapping,
                     client_env,
                     dag_store,

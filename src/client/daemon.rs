@@ -754,6 +754,8 @@ pub enum RemoteDaemonOutcomeWire {
         output_blob_count: u32,
         #[serde(default)]
         staged_output_files: HashMap<String, PathBuf>,
+        #[serde(default)]
+        cas_pinned_digests: HashSet<String>,
         from_action_cache: bool,
         #[serde(default)]
         was_sharded: bool,
@@ -1123,6 +1125,7 @@ pub enum RemoteDaemonOutcome {
         result: ActionResult,
         output_blobs: HashMap<String, Vec<u8>>,
         staged_output_files: HashMap<String, PathBuf>,
+        cas_pinned_digests: HashSet<String>,
         uds_claim_guard: Option<UdsClaimGuard>,
         from_action_cache: bool,
         was_sharded: bool,
@@ -5865,6 +5868,8 @@ async fn handle_connection_with_guard(
                     result,
                     output_blobs,
                     staged_output_files,
+                    cas_pinned_digests,
+                    cas_pin_guards,
                     from_action_cache,
                     remote_duration_ms,
                     was_sharded,
@@ -5884,6 +5889,7 @@ async fn handle_connection_with_guard(
                         );
                     }
                     let has_staged_files = !staged_output_files.is_empty();
+                    let has_cas_pins = !cas_pin_guards.is_empty();
                     let output_blob_count = u32::try_from(output_blobs.len())
                         .context("output blob count exceeds u32::MAX")?;
                     let resp = DaemonResponse::ExecuteRemoteResult {
@@ -5893,6 +5899,7 @@ async fn handle_connection_with_guard(
                             },
                             output_blob_count,
                             staged_output_files,
+                            cas_pinned_digests,
                             from_action_cache,
                             was_sharded,
                             stats,
@@ -5902,9 +5909,10 @@ async fn handle_connection_with_guard(
                     if output_blob_count > 0 {
                         write_binary_blobs(&mut write_half, &output_blobs).await?;
                     }
-                    if has_staged_files {
+                    if has_staged_files || has_cas_pins {
                         wait_for_uds_eof(&mut read_half).await;
                     }
+                    drop(cas_pin_guards);
                 }
                 RemotePipelineOutcome::Fallback {
                     reason,
@@ -8062,6 +8070,8 @@ enum RemotePipelineOutcome {
         result: ActionResult,
         output_blobs: HashMap<String, Vec<u8>>,
         staged_output_files: HashMap<String, PathBuf>,
+        cas_pinned_digests: HashSet<String>,
+        cas_pin_guards: Vec<PinGuard>,
         from_action_cache: bool,
         remote_duration_ms: u64,
         was_sharded: bool,
@@ -8400,6 +8410,7 @@ async fn download_outputs_with_transport_retry(
             staging_target,
             direct_fetch.map(|(p, h)| (p, h.clone())),
             state.preferred_download_zstd_level(coordinator_url),
+            Some((state, coordinator_url)),
         )
         .await
         {
@@ -8614,6 +8625,8 @@ async fn try_complete_from_ac_hit(
                 result,
                 output_blobs: dl.output_blobs,
                 staged_output_files: dl.staged_output_files,
+                cas_pinned_digests: dl.cas_pinned_digests,
+                cas_pin_guards: dl.cas_pin_guards,
                 from_action_cache: true,
                 remote_duration_ms: 0,
                 was_sharded: false,
@@ -8902,6 +8915,8 @@ async fn execute_remote_pipeline_with_options(
                         Some(DownloadedActionOutputs {
                             output_blobs,
                             staged_output_files: HashMap::new(),
+                            cas_pinned_digests: HashSet::new(),
+                            cas_pin_guards: Vec::new(),
                             bytes_downloaded: 0,
                             thin_target_bytes_avoided,
                         })
@@ -9005,6 +9020,8 @@ async fn execute_remote_pipeline_with_options(
                         result: entry.result,
                         output_blobs: dl.output_blobs,
                         staged_output_files: dl.staged_output_files,
+                        cas_pinned_digests: dl.cas_pinned_digests,
+                        cas_pin_guards: dl.cas_pin_guards,
                         from_action_cache: true,
                         remote_duration_ms: 0,
                         was_sharded: false,
@@ -9986,6 +10003,8 @@ async fn execute_remote_pipeline_with_options(
                                     result,
                                     output_blobs: dl.output_blobs,
                                     staged_output_files: dl.staged_output_files,
+                                    cas_pinned_digests: dl.cas_pinned_digests,
+                                    cas_pin_guards: dl.cas_pin_guards,
                                     from_action_cache: is_ac_hit,
                                     remote_duration_ms: ev.remote_duration_ms,
                                     was_sharded: ev.was_sharded,
@@ -10050,6 +10069,8 @@ async fn execute_remote_pipeline_with_options(
                             result,
                             output_blobs: HashMap::new(),
                             staged_output_files: HashMap::new(),
+                            cas_pinned_digests: HashSet::new(),
+                            cas_pin_guards: Vec::new(),
                             from_action_cache: false,
                             remote_duration_ms: ev.remote_duration_ms,
                             was_sharded: ev.was_sharded,
@@ -12601,10 +12622,13 @@ async fn download_verified_blob_from_presigned_url_bytes(
 struct DownloadedActionOutputs {
     output_blobs: HashMap<String, Vec<u8>>,
     staged_output_files: HashMap<String, PathBuf>,
+    cas_pinned_digests: HashSet<String>,
+    cas_pin_guards: Vec<PinGuard>,
     bytes_downloaded: u64,
     thin_target_bytes_avoided: u64,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn download_outputs_for_pipeline(
     cas_pool: &CasChannelPool,
     result: &ActionResult,
@@ -12613,6 +12637,7 @@ async fn download_outputs_for_pipeline(
     staging_target: Option<(&Path, &SharedStagedTracker)>,
     direct_fetch: Option<(&DirectCasPool, DirectBlobHintMap)>,
     preferred_zstd_level: u32,
+    local_cas_ctx: Option<(&DaemonState, &str)>,
 ) -> Result<DownloadedActionOutputs, OutputDownloadError> {
     if let Some((staging_dir, tracker)) = staging_target {
         download_action_outputs_staged(
@@ -12624,6 +12649,7 @@ async fn download_outputs_for_pipeline(
             tracker,
             direct_fetch,
             preferred_zstd_level,
+            local_cas_ctx,
         )
         .await
     } else {
@@ -12640,6 +12666,8 @@ async fn download_outputs_for_pipeline(
         Ok(DownloadedActionOutputs {
             output_blobs,
             staged_output_files: HashMap::new(),
+            cas_pinned_digests: HashSet::new(),
+            cas_pin_guards: Vec::new(),
             bytes_downloaded,
             thin_target_bytes_avoided,
         })
@@ -12656,8 +12684,10 @@ async fn download_action_outputs_staged(
     tracker: &SharedStagedTracker,
     direct_fetch: Option<(&DirectCasPool, DirectBlobHintMap)>,
     preferred_zstd_level: u32,
+    local_cas_ctx: Option<(&DaemonState, &str)>,
 ) -> Result<DownloadedActionOutputs, OutputDownloadError> {
     let mut expected_sizes: HashMap<String, u64> = HashMap::with_capacity(result.outputs.len());
+    let mut digest_is_exec: HashMap<String, bool> = HashMap::with_capacity(result.outputs.len());
     let mut unique_outputs: Vec<(String, u64)> = Vec::with_capacity(result.outputs.len());
     let mut skipped_digests: HashSet<&str> = HashSet::new();
     let mut thin_target_bytes_avoided: u64 = 0;
@@ -12678,9 +12708,13 @@ async fn download_action_outputs_staged(
                     output.size_bytes
                 )));
             }
+            if let Some(exec_flag) = digest_is_exec.get_mut(&output.digest) {
+                *exec_flag |= output.is_executable;
+            }
             continue;
         }
         expected_sizes.insert(output.digest.clone(), output.size_bytes);
+        digest_is_exec.insert(output.digest.clone(), output.is_executable);
         unique_outputs.push((output.digest.clone(), output.size_bytes));
     }
 
@@ -12692,8 +12726,10 @@ async fn download_action_outputs_staged(
     let mut output_blobs: HashMap<String, Vec<u8>> = HashMap::new();
     let mut staged_output_files: HashMap<String, PathBuf> =
         HashMap::with_capacity(unique_outputs.len());
+    let mut cas_pinned_digests: HashSet<String> = HashSet::new();
+    let mut cas_pin_guards: Vec<PinGuard> = Vec::new();
     let mut bytes_downloaded: u64 = 0;
-    let mut pending_outputs: Vec<(String, u64)> = Vec::with_capacity(unique_outputs.len());
+    let mut pending_outputs: Vec<(String, u64, bool)> = Vec::with_capacity(unique_outputs.len());
 
     for (digest, expected_size) in unique_outputs {
         if let Some(data) = preloaded.remove(&digest) {
@@ -12708,107 +12744,194 @@ async fn download_action_outputs_staged(
             bytes_downloaded = bytes_downloaded.saturating_add(expected_size);
             output_blobs.insert(digest, data);
         } else {
-            pending_outputs.push((digest, expected_size));
+            let is_exec = digest_is_exec.get(&digest).copied().unwrap_or(false);
+            pending_outputs.push((digest, expected_size, is_exec));
         }
     }
 
-    let needed_digests: Vec<String> = pending_outputs.iter().map(|(d, _)| d.clone()).collect();
-    let mut presigned_urls = cas_pool.fetch_presigned_download_urls(&needed_digests).await;
-
-    let mut join_set: JoinSet<Result<(String, u64, PathBuf), OutputDownloadError>> = JoinSet::new();
-
-    for (digest, expected_size) in pending_outputs {
-        while join_set.len() >= MAX_CONCURRENT_CAS_TRANSFERS {
-            let (d, sz, path) = join_set
-                .join_next()
-                .await
-                .expect("join_set non-empty")
-                .map_err(|e| {
-                    OutputDownloadError::Other(anyhow::anyhow!(
-                        "output download task failed: {e}"
-                    ))
-                })??;
-            bytes_downloaded = bytes_downloaded.saturating_add(sz);
-            staged_output_files.insert(d, path);
-        }
-        let client = cas_pool.next_client();
-        let dir = staging_dir.to_path_buf();
-        let tr = tracker.clone();
-        let presigned_url = presigned_urls.remove(&digest);
-        let http_client = cas_pool.http_client.clone();
-        let direct_attempt = direct_pool_opt
-            .as_ref()
-            .and_then(|pool| direct_hints.remove(&digest).map(|hint| (pool.clone(), hint)));
-        join_set.spawn(async move {
-            if let Some(url) = presigned_url {
-                match download_verified_blob_from_presigned_url_to_staging(
-                    &http_client,
-                    &url,
-                    &digest,
-                    expected_size,
-                    &dir,
-                    Some(&tr),
-                )
-                .await
-                {
-                    Ok(path) => return Ok((digest, expected_size, path)),
-                    Err(err) => {
-                        tracing::debug!(
-                            %digest,
-                            error = %err,
-                            "presigned HTTP staged download failed; falling back to direct/gRPC CAS"
-                        );
-                    }
-                }
+    if let Some((state, coordinator_url)) = local_cas_ctx
+        && let Some(cas) = state.local_cas.as_ref()
+    {
+        // Pass 1: serve offline local CAS hits before touching coordinator/presigned/direct CAS.
+        // Pinned CAS blob paths MUST NEVER be registered in `tracker` (`SharedStagedTracker`).
+        let mut miss_outputs: Vec<(String, u64, bool)> = Vec::with_capacity(pending_outputs.len());
+        for (digest, expected_size, is_exec) in pending_outputs {
+            if let Some((pin, path)) =
+                try_pin_local_cas_blob_or_copy_exec(cas, &digest, expected_size, is_exec).await?
+            {
+                staged_output_files.insert(digest.clone(), path);
+                cas_pinned_digests.insert(digest);
+                cas_pin_guards.push(pin);
+            } else {
+                miss_outputs.push((digest, expected_size, is_exec));
             }
-            let path = fetch_with_direct_fallback(
-                &digest,
-                direct_attempt,
-                |direct_client, token, header_timeout| {
-                    let digest = &digest;
-                    let dir = &dir;
-                    let tr = &tr;
-                    async move {
-                        download_verified_blob_to_file_with_options(
-                            &direct_client,
-                            digest,
-                            expected_size,
-                            dir,
-                            Some(tr),
-                            Some(&token),
-                            Some(header_timeout),
-                            preferred_zstd_level,
-                        )
-                        .await
-                    }
-                },
-                || {
-                    download_verified_blob_to_file(
-                        &client,
+        }
+
+        // Pass 2: deduplicate network fetches via daemon singleflight into `CasStore`.
+        let miss_digests: Vec<String> = miss_outputs.iter().map(|(d, _, _)| d.clone()).collect();
+        let mut presigned_urls = cas_pool.fetch_presigned_download_urls(&miss_digests).await;
+        let mut join_set: JoinSet<Result<(String, u64, LocalCasFetchResult), OutputDownloadError>> =
+            JoinSet::new();
+
+        for (digest, expected_size, is_exec) in miss_outputs {
+            while join_set.len() >= MAX_CONCURRENT_CAS_TRANSFERS {
+                let (d, sz, res) = join_set
+                    .join_next()
+                    .await
+                    .expect("join_set non-empty")
+                    .map_err(|e| {
+                        OutputDownloadError::Other(anyhow::anyhow!(
+                            "output download task failed: {e}"
+                        ))
+                    })??;
+                if res.fetched_from_network {
+                    bytes_downloaded = bytes_downloaded.saturating_add(sz);
+                }
+                staged_output_files.insert(d.clone(), res.path);
+                cas_pinned_digests.insert(d);
+                cas_pin_guards.push(res.pin);
+            }
+            let cas_c = Arc::clone(cas);
+            let in_flight_c = Arc::clone(&state.in_flight_downloads);
+            let client = cas_pool.next_client();
+            let http_client = cas_pool.http_client.clone();
+            let coord_url = coordinator_url.to_string();
+            let presigned_url = presigned_urls.remove(&digest);
+            let direct_attempt = direct_pool_opt
+                .as_ref()
+                .and_then(|pool| direct_hints.remove(&digest).map(|hint| (pool.clone(), hint)));
+            join_set.spawn(async move {
+                let res = fetch_or_pin_local_cas_blob(
+                    cas_c,
+                    in_flight_c,
+                    client,
+                    http_client,
+                    coord_url,
+                    digest.clone(),
+                    expected_size,
+                    is_exec,
+                    presigned_url,
+                    direct_attempt,
+                    preferred_zstd_level,
+                )
+                .await?;
+                Ok((digest, expected_size, res))
+            });
+        }
+
+        while let Some(joined) = join_set.join_next().await {
+            let (d, sz, res) = joined.map_err(|e| {
+                OutputDownloadError::Other(anyhow::anyhow!("output download task failed: {e}"))
+            })??;
+            if res.fetched_from_network {
+                bytes_downloaded = bytes_downloaded.saturating_add(sz);
+            }
+            staged_output_files.insert(d.clone(), res.path);
+            cas_pinned_digests.insert(d);
+            cas_pin_guards.push(res.pin);
+        }
+    } else {
+        let needed_digests: Vec<String> = pending_outputs.iter().map(|(d, _, _)| d.clone()).collect();
+        let mut presigned_urls = cas_pool.fetch_presigned_download_urls(&needed_digests).await;
+
+        let mut join_set: JoinSet<Result<(String, u64, PathBuf), OutputDownloadError>> =
+            JoinSet::new();
+
+        for (digest, expected_size, _is_exec) in pending_outputs {
+            while join_set.len() >= MAX_CONCURRENT_CAS_TRANSFERS {
+                let (d, sz, path) = join_set
+                    .join_next()
+                    .await
+                    .expect("join_set non-empty")
+                    .map_err(|e| {
+                        OutputDownloadError::Other(anyhow::anyhow!(
+                            "output download task failed: {e}"
+                        ))
+                    })??;
+                bytes_downloaded = bytes_downloaded.saturating_add(sz);
+                staged_output_files.insert(d, path);
+            }
+            let client = cas_pool.next_client();
+            let dir = staging_dir.to_path_buf();
+            let tr = tracker.clone();
+            let presigned_url = presigned_urls.remove(&digest);
+            let http_client = cas_pool.http_client.clone();
+            let direct_attempt = direct_pool_opt
+                .as_ref()
+                .and_then(|pool| direct_hints.remove(&digest).map(|hint| (pool.clone(), hint)));
+            join_set.spawn(async move {
+                if let Some(url) = presigned_url {
+                    match download_verified_blob_from_presigned_url_to_staging(
+                        &http_client,
+                        &url,
                         &digest,
                         expected_size,
                         &dir,
                         Some(&tr),
-                        preferred_zstd_level,
                     )
-                },
-            )
-            .await?;
-            Ok((digest, expected_size, path))
-        });
-    }
+                    .await
+                    {
+                        Ok(path) => return Ok((digest, expected_size, path)),
+                        Err(err) => {
+                            tracing::debug!(
+                                %digest,
+                                error = %err,
+                                "presigned HTTP staged download failed; falling back to direct/gRPC CAS"
+                            );
+                        }
+                    }
+                }
+                let path = fetch_with_direct_fallback(
+                    &digest,
+                    direct_attempt,
+                    |direct_client, token, header_timeout| {
+                        let digest = &digest;
+                        let dir = &dir;
+                        let tr = &tr;
+                        async move {
+                            download_verified_blob_to_file_with_options(
+                                &direct_client,
+                                digest,
+                                expected_size,
+                                dir,
+                                Some(tr),
+                                Some(&token),
+                                Some(header_timeout),
+                                preferred_zstd_level,
+                            )
+                            .await
+                        }
+                    },
+                    || {
+                        download_verified_blob_to_file(
+                            &client,
+                            &digest,
+                            expected_size,
+                            &dir,
+                            Some(&tr),
+                            preferred_zstd_level,
+                        )
+                    },
+                )
+                .await?;
+                Ok((digest, expected_size, path))
+            });
+        }
 
-    while let Some(joined) = join_set.join_next().await {
-        let (d, sz, path) = joined.map_err(|e| {
-            OutputDownloadError::Other(anyhow::anyhow!("output download task failed: {e}"))
-        })??;
-        bytes_downloaded = bytes_downloaded.saturating_add(sz);
-        staged_output_files.insert(d, path);
+        while let Some(joined) = join_set.join_next().await {
+            let (d, sz, path) = joined.map_err(|e| {
+                OutputDownloadError::Other(anyhow::anyhow!("output download task failed: {e}"))
+            })??;
+            bytes_downloaded = bytes_downloaded.saturating_add(sz);
+            staged_output_files.insert(d, path);
+        }
     }
 
     Ok(DownloadedActionOutputs {
         output_blobs,
         staged_output_files,
+        cas_pinned_digests,
+        cas_pin_guards,
         bytes_downloaded,
         thin_target_bytes_avoided,
     })
@@ -14185,6 +14308,7 @@ impl DaemonClient {
                         result,
                         output_blob_count,
                         staged_output_files,
+                        cas_pinned_digests,
                         from_action_cache,
                         was_sharded,
                         stats,
@@ -14196,12 +14320,14 @@ impl DaemonClient {
                         } else {
                             HashMap::new()
                         };
-                        let uds_claim_guard = (!staged_output_files.is_empty())
+                        let uds_claim_guard = (!staged_output_files.is_empty()
+                            || !cas_pinned_digests.is_empty())
                             .then_some(UdsClaimGuard { _stream: stream });
                         return Ok(RemoteDaemonOutcome::Completed {
                             result: action_result,
                             output_blobs,
                             staged_output_files,
+                            cas_pinned_digests,
                             uds_claim_guard,
                             from_action_cache,
                             was_sharded,
@@ -33941,6 +34067,7 @@ esac
             &tracker,
             None,
             0,
+            None,
         )
         .await
         .expect("staged download with HTTP + fallback should succeed");
@@ -34010,6 +34137,7 @@ esac
                 &tracker,
                 None,
                 0,
+                None,
             )
             .await
             .expect("gRPC fallback after Unimplemented should succeed");
@@ -38014,6 +38142,8 @@ esac
         let dl_empty = DownloadedActionOutputs {
             output_blobs: HashMap::new(),
             staged_output_files: HashMap::new(),
+            cas_pinned_digests: HashSet::new(),
+            cas_pin_guards: Vec::new(),
             bytes_downloaded: 0,
             thin_target_bytes_avoided: 0,
         };
@@ -38096,6 +38226,8 @@ esac
         let dl_bin = DownloadedActionOutputs {
             output_blobs: dl_bin_blobs,
             staged_output_files: HashMap::new(),
+            cas_pinned_digests: HashSet::new(),
+            cas_pin_guards: Vec::new(),
             bytes_downloaded: 0,
             thin_target_bytes_avoided: 0,
         };
@@ -38170,6 +38302,8 @@ esac
         let dl_staged = DownloadedActionOutputs {
             output_blobs: HashMap::new(),
             staged_output_files: staged_files,
+            cas_pinned_digests: HashSet::new(),
+            cas_pin_guards: Vec::new(),
             bytes_downloaded: staged_d_bytes.len() as u64,
             thin_target_bytes_avoided: 0,
         };
