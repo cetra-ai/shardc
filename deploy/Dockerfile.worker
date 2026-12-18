@@ -18,7 +18,7 @@ RUN cargo build --release --locked --bin shardc
 FROM ${RUNTIME_BASE_IMAGE} AS runtime
 
 ARG RUST_TOOLCHAIN=stable
-ARG RUST_EXTRA_TARGETS="aarch64-apple-darwin"
+ARG RUST_EXTRA_TARGETS="aarch64-apple-darwin x86_64-pc-windows-msvc"
 ARG LLVM_VERSION=19
 
 RUN apt-get update \
