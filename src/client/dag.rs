@@ -1703,6 +1703,7 @@ impl DagStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;
 
@@ -1925,6 +1926,7 @@ mod tests {
         let dylib_path = deps.join("libpm-123.dylib");
         let rlib_path = deps.join("libconsumer-456.rlib");
         let dylib_digest = write_and_hash(&dylib_path, b"macos dylib");
+        #[cfg(unix)]
         fs::set_permissions(&dylib_path, fs::Permissions::from_mode(0o644)).unwrap();
         let rlib_digest = write_and_hash(&rlib_path, b"consumer rlib");
 

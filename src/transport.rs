@@ -1,4 +1,5 @@
 use std::fmt;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
@@ -287,15 +288,18 @@ pub fn is_https_url(url: &str) -> bool {
 }
 
 pub fn load_auth_token_file(path: &Path) -> anyhow::Result<AuthTokenSecret> {
-    let meta = std::fs::metadata(path)
-        .with_context(|| format!("failed to inspect auth token file {}", path.display()))?;
-    let mode = meta.permissions().mode();
-    if mode & 0o077 != 0 {
-        tracing::warn!(
-            path = %path.display(),
-            mode = format!("{:04o}", mode & 0o7777),
-            "auth token file is readable by group/others; recommend chmod 0600"
-        );
+    #[cfg(unix)]
+    {
+        let meta = std::fs::metadata(path)
+            .with_context(|| format!("failed to inspect auth token file {}", path.display()))?;
+        let mode = meta.permissions().mode();
+        if mode & 0o077 != 0 {
+            tracing::warn!(
+                path = %path.display(),
+                mode = format!("{:04o}", mode & 0o7777),
+                "auth token file is readable by group/others; recommend chmod 0600"
+            );
+        }
     }
     let contents = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read auth token file {}", path.display()))?;
@@ -824,9 +828,7 @@ mod tests {
 
         let token_file = dir.path().join("token");
         std::fs::write(&token_file, "server-secret-token\n").unwrap();
-        let mut perms = std::fs::metadata(&token_file).unwrap().permissions();
-        perms.set_mode(0o600);
-        std::fs::set_permissions(&token_file, perms).unwrap();
+        crate::platform::set_unix_mode(&token_file, 0o600).unwrap();
 
         let valid = CoordinatorConfig {
             tls_cert: Some(cert_path),

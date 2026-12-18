@@ -1,6 +1,5 @@
 use std::fs;
-use std::io::{self, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::io::Write;
 #[cfg(target_os = "linux")]
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
@@ -41,7 +40,7 @@ pub(crate) fn reflink_or_copy_to_dest_atomic(
         let used_reflink = if rc == 0 {
             true
         } else {
-            let err = io::Error::last_os_error();
+            let err = std::io::Error::last_os_error();
             if matches!(
                 err.raw_os_error(),
                 Some(
@@ -64,8 +63,7 @@ pub(crate) fn reflink_or_copy_to_dest_atomic(
         };
 
         let mode = if is_executable { 0o755 } else { 0o644 };
-        tmp.as_file()
-            .set_permissions(fs::Permissions::from_mode(mode))?;
+        crate::platform::set_file_unix_mode(tmp.as_file(), mode)?;
         let tmp_path = tmp.into_temp_path();
         crate::client::wrap_common::maybe_codesign_staged_macho(&tmp_path, is_executable)?;
         if let Some(mtime) = preserve_mtime {
@@ -118,7 +116,7 @@ pub(crate) fn reflink_or_copy_to_dest_atomic(
         if rc == 0 {
             let mut guard = UnlinkOnDrop(Some(tmp_path.clone()));
             let mode = if is_executable { 0o755 } else { 0o644 };
-            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode))?;
+            crate::platform::set_unix_mode(&tmp_path, mode)?;
             crate::client::wrap_common::maybe_codesign_staged_macho(&tmp_path, is_executable)?;
             if let Some(mtime) = preserve_mtime {
                 fs::OpenOptions::new()
@@ -183,8 +181,7 @@ fn streaming_copy_to_dest_atomic(
     std::io::copy(&mut src, &mut tmp)?;
     tmp.as_file().flush()?;
     let mode = if is_executable { 0o755 } else { 0o644 };
-    tmp.as_file()
-        .set_permissions(fs::Permissions::from_mode(mode))?;
+    crate::platform::set_file_unix_mode(tmp.as_file(), mode)?;
     let tmp_path = tmp.into_temp_path();
     crate::client::wrap_common::maybe_codesign_staged_macho(&tmp_path, is_executable)?;
     if let Some(mtime) = preserve_mtime {
@@ -197,10 +194,10 @@ fn streaming_copy_to_dest_atomic(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::time::{Duration, UNIX_EPOCH};
     use tempfile::TempDir;
 

@@ -1,4 +1,6 @@
-use std::ffi::{OsStr, OsString};
+#[cfg(unix)]
+mod unix_impl {
+    use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
@@ -454,4 +456,13 @@ mod tests {
         assert!(!has_exec_stub_shebang_bytes(b"#!   \n"));
         assert!(!has_exec_stub_shebang_bytes(b""));
     }
+}
+}
+
+#[cfg(unix)]
+pub use unix_impl::run_exec_stub_cli;
+
+#[cfg(not(unix))]
+pub fn run_exec_stub_cli(_raw_os_args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
+    anyhow::bail!("shardc-exec-stub is not yet supported on Windows (planned for W3)")
 }

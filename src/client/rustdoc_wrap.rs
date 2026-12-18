@@ -2,7 +2,6 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Instant;
@@ -1145,8 +1144,7 @@ fn materialize_single_doctest_exe(
         let mut tmp = NamedTempFile::new_in(bin_dir)?;
         tmp.write_all(raw)?;
         tmp.as_file().flush()?;
-        tmp.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o700))?;
+        crate::platform::set_file_unix_mode(tmp.as_file(), 0o700)?;
         let tmp_path = tmp.into_temp_path();
         maybe_codesign_staged_macho(&tmp_path, true)?;
         tmp_path.persist(dest).map_err(|e| e.error)?;
@@ -1218,8 +1216,7 @@ fn materialize_single_doctest_exe(
             );
         }
         tmp.as_file().flush()?;
-        tmp.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o700))?;
+        crate::platform::set_file_unix_mode(tmp.as_file(), 0o700)?;
         let tmp_path = tmp.into_temp_path();
         maybe_codesign_staged_macho(&tmp_path, true)?;
         tmp_path.persist(dest).map_err(|e| e.error)?;
@@ -1989,13 +1986,13 @@ pub(crate) async fn run_rustdoc_test_wrapper(
         .prefix("shardc-rustdoc-")
         .tempdir()
         .context("failed creating temporary directory for rustdoc doctests")?;
-    fs::set_permissions(temp_root.path(), fs::Permissions::from_mode(0o700))?;
+    crate::platform::set_unix_mode(temp_root.path(), 0o700)?;
     let stage_dir = temp_root.path().join("stage");
     let bin_dir = temp_root.path().join("bin");
     fs::create_dir(&stage_dir)?;
     fs::create_dir(&bin_dir)?;
-    fs::set_permissions(&stage_dir, fs::Permissions::from_mode(0o700))?;
-    fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o700))?;
+    crate::platform::set_unix_mode(&stage_dir, 0o700)?;
+    crate::platform::set_unix_mode(&bin_dir, 0o700)?;
 
     let rustup_toolchain_hint = client_env
         .get("RUSTUP_TOOLCHAIN")
@@ -2740,9 +2737,10 @@ pub(crate) async fn run_rustdoc_test_wrapper(
     .await
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     use crate::doctest::DoctestExecutableEntry;
     use tempfile::TempDir;
 

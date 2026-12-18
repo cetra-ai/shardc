@@ -18,6 +18,7 @@ pub mod guest_proto;
 pub mod jobserver;
 #[cfg(unix)]
 pub mod path_leak;
+pub mod platform;
 pub mod prewarm;
 pub mod proto;
 #[cfg(unix)]

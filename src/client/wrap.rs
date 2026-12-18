@@ -2,8 +2,6 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{IsTerminal, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::ExitStatusExt;
 #[cfg(unix)]
 use std::path::Component;
 use std::path::{Path, PathBuf};
@@ -5589,12 +5587,17 @@ impl SpeculativeProcessGuard {
 
 impl Drop for SpeculativeProcessGuard {
     fn drop(&mut self) {
+        #[cfg(unix)]
         if let Some(pid) = self.pid.take()
             && pid > 0
         {
             unsafe {
                 libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
             }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = self.pid.take();
         }
         if let Some(h) = self.stdout_abort.take() {
             h.abort();
@@ -5855,7 +5858,9 @@ async fn run_speculative_local(
 
     let program = resolve_local_program(rustc_path, cwd, client_env, inherit_os_env);
     let mut cmd = tokio::process::Command::new(&program);
-    cmd.args(&staged_args).current_dir(cwd).process_group(0);
+    cmd.args(&staged_args).current_dir(cwd);
+    #[cfg(unix)]
+    cmd.process_group(0);
     if !inherit_os_env {
         cmd.env_clear().envs(client_env);
     }
@@ -5870,27 +5875,30 @@ async fn run_speculative_local(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let parent_pid = unsafe { libc::getpid() };
-    unsafe {
-        cmd.pre_exec(move || {
-            #[cfg(target_os = "linux")]
-            {
-                if libc::prctl(
-                    libc::PR_SET_PDEATHSIG,
-                    libc::SIGKILL as libc::c_ulong,
-                    0 as libc::c_ulong,
-                    0 as libc::c_ulong,
-                    0 as libc::c_ulong,
-                ) != 0
+    #[cfg(unix)]
+    {
+        let parent_pid = unsafe { libc::getpid() };
+        unsafe {
+            cmd.pre_exec(move || {
+                #[cfg(target_os = "linux")]
                 {
-                    return Err(std::io::Error::last_os_error());
+                    if libc::prctl(
+                        libc::PR_SET_PDEATHSIG,
+                        libc::SIGKILL as libc::c_ulong,
+                        0 as libc::c_ulong,
+                        0 as libc::c_ulong,
+                        0 as libc::c_ulong,
+                    ) != 0
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
                 }
-            }
-            if libc::getppid() != parent_pid {
-                libc::_exit(1);
-            }
-            Ok(())
-        });
+                if libc::getppid() != parent_pid {
+                    libc::_exit(1);
+                }
+                Ok(())
+            });
+        }
     }
 
     let compile_started = Instant::now();
@@ -5939,12 +5947,18 @@ async fn run_speculative_local(
 
     let (status, duration_ms) = match wait_branch {
         SpeculativeWaitBranch::Cancelled => {
+            #[cfg(unix)]
             if let Some(p) = pid
                 && p > 0
             {
                 unsafe {
                     libc::kill(-(p as libc::pid_t), libc::SIGKILL);
                 }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = pid;
+                let _ = child.start_kill();
             }
             let _ = child.wait().await;
             pg_guard.disarm_process();
@@ -5963,7 +5977,7 @@ async fn run_speculative_local(
             let duration_ms =
                 u64::try_from(compile_started.elapsed().as_millis()).unwrap_or(u64::MAX);
             pg_guard.disarm_process();
-            let signal_killed = status.signal().is_some();
+            let signal_killed = crate::platform::exit_status_signal_killed(&status);
             permit.release(signal_killed).await;
             if signal_killed {
                 drop(pg_guard);
@@ -6540,7 +6554,8 @@ async fn run_local_with_dag(
         let output = match child.wait_with_output().await {
             Ok(o) => {
                 if let Some(p) = permit {
-                    p.release(o.status.signal().is_some()).await;
+                    p.release(crate::platform::exit_status_signal_killed(&o.status))
+                        .await;
                 }
                 o
             }
@@ -6776,7 +6791,8 @@ async fn run_local_with_dag(
                         let compile_ms =
                             u64::try_from(compile_started.elapsed().as_millis()).unwrap_or(u64::MAX);
                         if let Some(p) = permit {
-                            p.release(status.signal().is_some()).await;
+                            p.release(crate::platform::exit_status_signal_killed(&status))
+                                .await;
                         }
                         let exit_code = exit_code_from_status(status);
                         if exit_code == 0 {
@@ -6849,7 +6865,8 @@ async fn run_local_with_dag(
                     let compile_ms =
                         u64::try_from(compile_started.elapsed().as_millis()).unwrap_or(u64::MAX);
                     if let Some(p) = permit {
-                        p.release(status.signal().is_some()).await;
+                        p.release(crate::platform::exit_status_signal_killed(&status))
+                            .await;
                     }
                     let exit_code = exit_code_from_status(status);
                     if exit_code == 0 {
@@ -6897,7 +6914,8 @@ async fn run_local_with_dag(
                 let compile_ms =
                     u64::try_from(compile_started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 if let Some(p) = permit {
-                    p.release(output.status.signal().is_some()).await;
+                    p.release(crate::platform::exit_status_signal_killed(&output.status))
+                        .await;
                 }
                 let exit_code = exit_code_from_status(output.status);
                 if exit_code == 0 {
@@ -7008,7 +7026,8 @@ async fn run_local_with_dag(
             let compile_ms =
                 u64::try_from(compile_started.elapsed().as_millis()).unwrap_or(u64::MAX);
             if let Some(p) = permit {
-                p.release(s.signal().is_some()).await;
+                p.release(crate::platform::exit_status_signal_killed(&s))
+                    .await;
             }
             (s, compile_ms)
         }
@@ -7079,7 +7098,7 @@ fn stage_shard_output_file(
     );
     let dest = shard_dir.join(filename);
     fs::write(&dest, data)?;
-    fs::set_permissions(&dest, fs::Permissions::from_mode(0o644))?;
+    crate::platform::set_unix_mode(&dest, 0o644)?;
     Ok(())
 }
 
@@ -7793,27 +7812,30 @@ async fn try_client_assembler_sharding(
         .env(ENV_CGU_IPC_SOCKET, &ipc_socket_path)
         .env(ENV_CGU_SENTINEL, &sentinel_path);
 
-    let parent_pid = unsafe { libc::getpid() };
-    unsafe {
-        cmd.pre_exec(move || {
-            #[cfg(target_os = "linux")]
-            {
-                if libc::prctl(
-                    libc::PR_SET_PDEATHSIG,
-                    libc::SIGKILL as libc::c_ulong,
-                    0 as libc::c_ulong,
-                    0 as libc::c_ulong,
-                    0 as libc::c_ulong,
-                ) != 0
+    #[cfg(unix)]
+    {
+        let parent_pid = unsafe { libc::getpid() };
+        unsafe {
+            cmd.pre_exec(move || {
+                #[cfg(target_os = "linux")]
                 {
-                    return Err(std::io::Error::last_os_error());
+                    if libc::prctl(
+                        libc::PR_SET_PDEATHSIG,
+                        libc::SIGKILL as libc::c_ulong,
+                        0 as libc::c_ulong,
+                        0 as libc::c_ulong,
+                        0 as libc::c_ulong,
+                    ) != 0
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
                 }
-            }
-            if libc::getppid() != parent_pid {
-                libc::_exit(1);
-            }
-            Ok(())
-        });
+                if libc::getppid() != parent_pid {
+                    libc::_exit(1);
+                }
+                Ok(())
+            });
+        }
     }
 
     let mut child = match cmd.spawn() {
@@ -8324,7 +8346,9 @@ async fn try_client_assembler_sharding(
                     bt.abort();
                     let _ = bt.await;
                 }
-                permit.release(status.signal().is_some()).await;
+                permit
+                    .release(crate::platform::exit_status_signal_killed(&status))
+                    .await;
 
                 let stdout = match stdout_res {
                     Ok(Ok(b)) => b,
@@ -8417,6 +8441,7 @@ async fn try_client_assembler_sharding(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     use std::time::Instant;
 
     use crate::client::classify::{SearchDir, classify_rustc_args};

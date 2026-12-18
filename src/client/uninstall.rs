@@ -669,7 +669,9 @@ pub async fn run_uninstall(
 mod tests {
     use super::*;
     use std::io::Cursor;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
     #[test]
@@ -778,6 +780,7 @@ alias ll='ls -la'
         assert!(!declined);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn uninstall_plan_and_execution_in_temp_home() {
         let tmp = tempfile::tempdir().unwrap();
@@ -906,6 +909,7 @@ alias ll='ls -la'
         assert!(!config_dir.exists());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn symlinked_zshrc_updates_target_and_preserves_symlink() {
         let tmp = tempfile::tempdir().unwrap();

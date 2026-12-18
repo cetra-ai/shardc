@@ -2,7 +2,6 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -234,7 +233,7 @@ impl CasWriter {
         }
 
         let mode_bits = self.store.file_mode_bits(self.key.is_executable);
-        fs::set_permissions(&self.tmp_path, fs::Permissions::from_mode(mode_bits))?;
+        crate::platform::set_unix_mode(&self.tmp_path, mode_bits)?;
 
         let final_path = self.store.blob_path(&self.key)?;
         if let Some(parent) = final_path.parent() {
@@ -596,7 +595,7 @@ impl CasStore {
         }
 
         let mode_bits = self.file_mode_bits(key.is_executable);
-        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode_bits))?;
+        crate::platform::set_unix_mode(&tmp_path, mode_bits)?;
 
         if let Some(parent) = final_path.parent() {
             fs::create_dir_all(parent)?;
@@ -676,7 +675,10 @@ impl CasStore {
             .join(format!("put-{}.tmp", Uuid::new_v4()));
         let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
 
-        if meta.nlink() == 1 {
+        if crate::platform::file_identity_from_path(src_path)
+            .map(|id| id.nlink == 1)
+            .unwrap_or(false)
+        {
             if fs::hard_link(src_path, &tmp_path).is_err() {
                 let _ = fs::remove_file(&tmp_path);
                 fs::copy(src_path, &tmp_path)?;
@@ -686,7 +688,7 @@ impl CasStore {
         }
 
         let mode_bits = self.file_mode_bits(key.is_executable);
-        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode_bits))?;
+        crate::platform::set_unix_mode(&tmp_path, mode_bits)?;
 
         if let Some(parent) = final_path.parent() {
             fs::create_dir_all(parent)?;
@@ -1338,7 +1340,7 @@ pub fn spawn_stream_encode_file_chunks_with_level(
 
                 let handle = tokio::task::spawn_blocking(move || -> Result<BlobChunk, CasError> {
                     let mut raw = vec![0u8; chunk_len];
-                    file_c.read_exact_at(&mut raw, offset)?;
+                    crate::platform::file_read_exact_at(&file_c, &mut raw, offset)?;
                     let zstd_data = compress_chunk_level(&raw, level)?;
                     drop(raw);
                     Ok(BlobChunk {
@@ -1696,6 +1698,8 @@ impl HotChunkCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
     use tempfile::TempDir;
 
     use crate::proto::EMPTY_BLAKE3_HEX;
@@ -1861,11 +1865,14 @@ mod tests {
         let path_x = store.blob_path(&key_x).unwrap();
         assert_ne!(path_r, path_x);
 
-        let meta_r = fs::metadata(&path_r).unwrap();
-        let meta_x = fs::metadata(&path_x).unwrap();
-        assert_ne!(meta_r.ino(), meta_x.ino());
-        assert_eq!(meta_r.mode() & 0o777, 0o444);
-        assert_eq!(meta_x.mode() & 0o777, 0o555);
+        #[cfg(unix)]
+        {
+            let meta_r = fs::metadata(&path_r).unwrap();
+            let meta_x = fs::metadata(&path_x).unwrap();
+            assert_ne!(meta_r.ino(), meta_x.ino());
+            assert_eq!(meta_r.mode() & 0o777, 0o444);
+            assert_eq!(meta_x.mode() & 0o777, 0o555);
+        }
         assert_eq!(
             store.stats(),
             CasStats {
@@ -2552,6 +2559,7 @@ mod tests {
         assert_eq!(store.evict_to_bytes(0), 1);
     }
 
+    #[cfg(unix)]
     #[test]
     fn cas_put_verified_file_hardlinks_sets_mode_and_dedups() {
         let dir = TempDir::new().unwrap();

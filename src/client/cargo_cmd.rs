@@ -3,7 +3,6 @@ use std::ffi::OsStr;
 use std::io::IsTerminal;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -418,9 +417,7 @@ pub fn exec_real_cargo_passthrough(args: &[String], cwd: &Path) -> anyhow::Resul
 }
 
 fn exit_code_from_status(status: std::process::ExitStatus) -> i32 {
-    status
-        .code()
-        .unwrap_or_else(|| status.signal().map(|s| 128 + s).unwrap_or(1))
+    crate::platform::exit_code_from_status(&status)
 }
 
 /// Returns `true` when `args` (before `--`) explicitly specify `-j` / `--jobs`.
@@ -980,6 +977,7 @@ fn install_wrapper_symlink(
     name: &str,
 ) -> anyhow::Result<PathBuf> {
     let link_path = bin_dir.join(name);
+    #[cfg(unix)]
     if std::fs::read_link(&link_path).ok().as_deref() == Some(target_exe) {
         return Ok(link_path);
     }
@@ -989,6 +987,7 @@ fn install_wrapper_symlink(
         std::process::id(),
         uuid::Uuid::new_v4()
     ));
+    #[cfg(unix)]
     std::os::unix::fs::symlink(target_exe, &tmp_path).with_context(|| {
         format!(
             "failed to create temporary {name} wrapper symlink {} -> {}",
@@ -996,6 +995,26 @@ fn install_wrapper_symlink(
             target_exe.display()
         )
     })?;
+    #[cfg(not(unix))]
+    if let Err(err) = std::fs::hard_link(target_exe, &tmp_path) {
+        if crate::platform::is_hardlink_fallback_error(&err) {
+            std::fs::copy(target_exe, &tmp_path).with_context(|| {
+                format!(
+                    "failed to copy temporary {name} wrapper {} -> {}",
+                    tmp_path.display(),
+                    target_exe.display()
+                )
+            })?;
+        } else {
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to hardlink temporary {name} wrapper {} -> {}",
+                    tmp_path.display(),
+                    target_exe.display()
+                )
+            });
+        }
+    }
     if let Err(err) = std::fs::rename(&tmp_path, &link_path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err).with_context(|| {
@@ -2481,6 +2500,7 @@ mod tests {
         assert_eq!(resolved_non_project, None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn ensure_rustdoc_wrapper_symlink_is_atomic_and_detects_recursion() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2680,6 +2700,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn ensure_cc_wrapper_symlinks_and_env_gating_respects_all_user_cc_spellings() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3028,6 +3049,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn resolve_real_cargo_skips_self_symlink_and_preserves_un_canonicalized_proxy_path() {
         use std::os::unix::fs::PermissionsExt;
@@ -3525,6 +3547,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     #[test]
     fn resolve_real_cargo_skips_kache_shim_and_falls_through_to_real_cargo() {
         use std::os::unix::fs::PermissionsExt;

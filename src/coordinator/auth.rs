@@ -2003,6 +2003,7 @@ impl TokenStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -2012,8 +2013,11 @@ mod tests {
         let store = TokenStore::open(&db_path).unwrap();
 
         // File mode must be 0600 on Unix.
-        let mode = fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
 
         // Redacted Debug never prints secrets or hashes.
         let dbg = format!("{store:?}");

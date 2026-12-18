@@ -1,4 +1,3 @@
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 #[derive(Debug, thiserror::Error)]
@@ -111,7 +110,7 @@ pub fn is_elf_from_file(file: &std::fs::File) -> Result<bool, ElfError> {
     let mut buf = [0u8; 4];
     let mut read_total = 0usize;
     while read_total < 4 {
-        match file.read_at(&mut buf[read_total..], read_total as u64) {
+        match crate::platform::file_read_at(file, &mut buf[read_total..], read_total as u64) {
             Ok(0) => break,
             Ok(n) => read_total += n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -377,7 +376,7 @@ pub fn parse_dt_needed_from_file(file: &std::fs::File) -> Result<Vec<String>, El
 
     let hdr_len = usize::try_from(file_len.min(64)).unwrap_or(64);
     let mut hdr = [0u8; 64];
-    file.read_exact_at(&mut hdr[..hdr_len], 0)?;
+    crate::platform::file_read_exact_at(file, &mut hdr[..hdr_len], 0)?;
 
     let info = parse_elf_header(&hdr[..hdr_len])?;
 
@@ -402,7 +401,7 @@ pub fn parse_dt_needed_from_file(file: &std::fs::File) -> Result<Vec<String>, El
     }
 
     let mut ph_table = vec![0u8; ph_table_bytes];
-    file.read_exact_at(&mut ph_table, info.e_phoff)?;
+    crate::platform::file_read_exact_at(file, &mut ph_table, info.e_phoff)?;
 
     let ph = parse_program_headers(
         &ph_table,
@@ -428,7 +427,7 @@ pub fn parse_dt_needed_from_file(file: &std::fs::File) -> Result<Vec<String>, El
     }
 
     let mut dyn_buf = vec![0u8; dyn_sz];
-    file.read_exact_at(&mut dyn_buf, dyn_off_u64)?;
+    crate::platform::file_read_exact_at(file, &mut dyn_buf, dyn_off_u64)?;
 
     let dyn_info = parse_dynamic_segment(&dyn_buf, info.is_64, info.endian)?;
 
@@ -454,7 +453,7 @@ pub fn parse_dt_needed_from_file(file: &std::fs::File) -> Result<Vec<String>, El
     };
 
     let mut strtab_buf = vec![0u8; strtab_len];
-    file.read_exact_at(&mut strtab_buf, strtab_off)?;
+    crate::platform::file_read_exact_at(file, &mut strtab_buf, strtab_off)?;
 
     extract_dt_needed_names(&strtab_buf, &dyn_info.needed_offsets)
 }
