@@ -22,9 +22,9 @@ use uuid::Uuid;
 
 use crate::action_key::{compute_action_key, request_has_tree_bundles};
 use crate::cas::{
-    ADAPTIVE_ZSTD_FAST_THRESHOLD_BYTES, CasError, CasStore, decode_inline_blob,
-    decode_inline_blobs_bounded, decompress_chunk, encode_blob_chunks, encode_inline_blob,
-    hash_file_streaming, spawn_stream_encode_file_chunks,
+    ADAPTIVE_ZSTD_FAST_THRESHOLD_BYTES, CasBlobKey, CasError, CasKeyMode, CasStore, CasWriter,
+    PinGuard, decode_inline_blob, decode_inline_blobs_bounded, decompress_chunk,
+    encode_blob_chunks, encode_inline_blob, hash_file_streaming, spawn_stream_encode_file_chunks,
 };
 use crate::client::cache::{
     CRATE_TIME_MIN_SAMPLE_MS, CachedToolchainProbe, CrateTimeStore, DepFileInfo, FileHashCache,
@@ -108,6 +108,7 @@ const TRIAL_NOTICE_COOLDOWN: Duration = Duration::from_secs(30);
 const SESSION_LEASE_LIVENESS_SAFETY_MARGIN: Duration = Duration::from_secs(5);
 const VERIFY_AND_PIN_AWAIT_TIMEOUT: Duration = Duration::from_secs(3);
 const VERIFY_AND_PIN_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+const CLIENT_CAS_PIN_GRACE: Duration = Duration::ZERO;
 
 pub(crate) fn parse_trial_limit_notice(status: &tonic::Status) -> Option<String> {
     if status.code() != Code::ResourceExhausted {
@@ -421,6 +422,30 @@ pub enum HydrateOutcome {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CasBlobRequest {
+    pub digest: String,
+    pub size_bytes: u64,
+    pub is_executable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PinnedCasBlob {
+    pub digest: String,
+    pub is_executable: bool,
+    pub path: PathBuf,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug)]
+pub struct EnsureCasBlobsOutcome {
+    pub pinned: Vec<PinnedCasBlob>,
+    pub missing_digests: Vec<String>,
+    pub overlays_dir: PathBuf,
+    pub cas_enabled: bool,
+    pub uds_claim_guard: Option<UdsClaimGuard>,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -488,6 +513,10 @@ pub enum DaemonRequest {
     HydrateStubs {
         coordinator_url: String,
         targets: Vec<HydrateTarget>,
+    },
+    EnsureCasBlobs {
+        coordinator_url: String,
+        blobs: Vec<CasBlobRequest>,
     },
     RecordCrateTime {
         key: String,
@@ -807,6 +836,12 @@ pub enum DaemonResponse {
     HydrateStubsResult {
         outcome: HydrateOutcome,
     },
+    EnsureCasBlobsResult {
+        pinned: Vec<PinnedCasBlob>,
+        missing_digests: Vec<String>,
+        overlays_dir: PathBuf,
+        cas_enabled: bool,
+    },
     CrateTimeRecorded,
     LearnedEnv {
         keys: Vec<String>,
@@ -935,6 +970,16 @@ pub struct DaemonInfo {
     pub data_dir: PathBuf,
     pub socket_path: PathBuf,
     pub transport_fingerprint: String,
+    #[serde(default)]
+    pub client_cas_key: String,
+    #[serde(default)]
+    pub client_cas_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub overlays_dir: PathBuf,
+    #[serde(default)]
+    pub client_cas_blobs: u64,
+    #[serde(default)]
+    pub client_cas_bytes: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -1930,6 +1975,131 @@ enum UploadOutcome {
 type UploadOutcomeRx = watch::Receiver<Option<Result<(), UploadOutcome>>>;
 
 type InFlightUploadMap = Arc<std::sync::Mutex<HashMap<(String, u64, String), UploadOutcomeRx>>>;
+
+#[derive(Debug, Clone)]
+enum SingleflightDownloadErr {
+    NotFound(String),
+    Transport { code: tonic::Code, message: String },
+    Status { code: tonic::Code, message: String },
+    Other(String),
+}
+
+impl SingleflightDownloadErr {
+    fn from_output_download_error(err: &OutputDownloadError) -> Self {
+        match err {
+            OutputDownloadError::NotFound(d) => Self::NotFound(d.clone()),
+            OutputDownloadError::Transport(status) => Self::Transport {
+                code: status.code(),
+                message: status.message().to_string(),
+            },
+            OutputDownloadError::Other(err) => {
+                if let Some(status) = err.chain().find_map(|c| c.downcast_ref::<tonic::Status>()) {
+                    Self::Status {
+                        code: status.code(),
+                        message: status.message().to_string(),
+                    }
+                } else {
+                    Self::Other(format!("{err:#}"))
+                }
+            }
+        }
+    }
+
+    fn to_output_download_error(&self) -> OutputDownloadError {
+        match self {
+            Self::NotFound(d) => OutputDownloadError::NotFound(d.clone()),
+            Self::Transport { code, message } => {
+                OutputDownloadError::Transport(tonic::Status::new(*code, message.clone()))
+            }
+            Self::Status { code, message } => {
+                OutputDownloadError::Other(tonic::Status::new(*code, message.clone()).into())
+            }
+            Self::Other(msg) => OutputDownloadError::Other(anyhow::anyhow!("{msg}")),
+        }
+    }
+}
+
+type DownloadOutcomeRx = watch::Receiver<Option<Result<Arc<PinGuard>, SingleflightDownloadErr>>>;
+
+type InFlightDownloadMap =
+    Arc<std::sync::Mutex<HashMap<(String, String, bool), DownloadOutcomeRx>>>;
+
+struct InFlightDownloadGuard {
+    map: InFlightDownloadMap,
+    key: (String, String, bool),
+    tx: Option<watch::Sender<Option<Result<Arc<PinGuard>, SingleflightDownloadErr>>>>,
+}
+
+impl InFlightDownloadGuard {
+    fn complete(mut self, res: Result<Arc<PinGuard>, SingleflightDownloadErr>) {
+        {
+            let mut guard = self
+                .map
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.remove(&self.key);
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(res));
+        }
+    }
+}
+
+impl Drop for InFlightDownloadGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            {
+                let mut guard = self
+                    .map
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.remove(&self.key);
+            }
+            let _ = tx.send(Some(Err(SingleflightDownloadErr::Other(
+                "download task aborted".to_string(),
+            ))));
+        }
+    }
+}
+
+struct LocalCasFetchResult {
+    pin: PinGuard,
+    path: PathBuf,
+    fetched_from_network: bool,
+}
+
+struct CasIoWriter {
+    writer: CasWriter,
+    written: u64,
+    expected_size: u64,
+}
+
+impl std::io::Write for CasIoWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let next_written = self.written.checked_add(buf.len() as u64).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "CAS blob size overflow")
+        })?;
+        if next_written > self.expected_size {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "CAS download exceeded expected size: {next_written} > {}",
+                    self.expected_size
+                ),
+            ));
+        }
+        self.writer.write_chunk(buf).map_err(|e| match e {
+            CasError::Io(io_err) => io_err,
+            other => std::io::Error::other(other),
+        })?;
+        self.written = next_written;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone)]
 struct CoordinatorSessionLease {
@@ -3009,6 +3179,11 @@ struct DaemonState {
     local_ac_verify: std::sync::Mutex<HashMap<String, CoordinatorLocalAcState>>,
     local_ac_verify_notify: std::sync::Mutex<HashMap<String, Arc<Notify>>>,
     verify_and_pin_unsupported: std::sync::Mutex<HashMap<String, u64>>,
+    local_cas: Option<Arc<CasStore>>,
+    client_cas_key: String,
+    client_cas_dir: Option<PathBuf>,
+    overlays_dir: PathBuf,
+    in_flight_downloads: InFlightDownloadMap,
 }
 
 type ShadowNegativeCache = std::sync::Mutex<HashMap<(String, String, String), (String, Instant)>>;
@@ -5018,6 +5193,35 @@ pub async fn run_daemon_with_shutdown(
 
     let (rpc_shutdown_tx, mut rpc_shutdown_rx) = watch::channel(false);
     let direct_cas_ca_pem = transport.ca_cert_pem().map(|b| Arc::new(b.to_vec()));
+    let client_cas_key = Config::resolved_client_cas_key(&socket_path, &transport);
+    let overlays_dir = config.client_overlays_dir_for_key(&client_cas_key);
+    let overlays_dir_bg = overlays_dir.clone();
+    let local_cas_max_bytes = config.client.local_cas_max_bytes;
+    let candidate_cas_dir =
+        (local_cas_max_bytes > 0).then(|| config.client_cas_dir_for_key(&client_cas_key));
+    let (local_cas, client_cas_dir) = tokio::task::spawn_blocking(move || {
+        let _ = std::fs::create_dir_all(&overlays_dir_bg);
+        match candidate_cas_dir {
+            Some(cas_dir) => match CasStore::open(
+                cas_dir.clone(),
+                CasKeyMode::DigestAndExec,
+                local_cas_max_bytes,
+            ) {
+                Ok(store) => (Some(store), Some(cas_dir)),
+                Err(err) => {
+                    tracing::warn!(
+                        path = %cas_dir.display(),
+                        error = %err,
+                        "failed to open client local CAS store; disabling local CAS"
+                    );
+                    (None, None)
+                }
+            },
+            None => (None, None),
+        }
+    })
+    .await
+    .unwrap_or((None, None));
     let local_ac_path = config.client_local_ac_path();
     let local_ac = match crate::client::local_ac::LocalActionCache::open(
         &local_ac_path,
@@ -5107,6 +5311,11 @@ pub async fn run_daemon_with_shutdown(
         local_ac_verify: std::sync::Mutex::new(HashMap::new()),
         local_ac_verify_notify: std::sync::Mutex::new(HashMap::new()),
         verify_and_pin_unsupported: std::sync::Mutex::new(HashMap::new()),
+        local_cas,
+        client_cas_key,
+        client_cas_dir,
+        overlays_dir,
+        in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
     });
 
     let tick_interval = idle_timeout
@@ -5817,11 +6026,37 @@ async fn handle_connection_with_guard(
                 return Ok(());
             }
 
-            let staged_tracker = SharedStagedTracker::new();
-            let _staged_guard = StagedFilesGuard {
-                tracker: staged_tracker.clone(),
-            };
+            let staged_tracker = state.local_cas.is_none().then(SharedStagedTracker::new);
+            let _staged_guard = staged_tracker
+                .as_ref()
+                .map(|t| StagedFilesGuard { tracker: t.clone() });
             let hydrate_fut = async {
+                if let Some(cas) = state.local_cas.as_ref() {
+                    return match hydrate_targets_via_local_cas(
+                        &state,
+                        cas,
+                        &coordinator_url,
+                        &targets,
+                    )
+                    .await
+                    {
+                        Ok(outcome) => Ok(outcome),
+                        Err(OutputDownloadError::Transport(status)) => {
+                            Err(anyhow::Error::from(status))
+                        }
+                        Err(OutputDownloadError::NotFound(digest)) => {
+                            state.invalidate_stale_digests(
+                                &coordinator_url,
+                                std::slice::from_ref(&digest),
+                            );
+                            Ok(HydrateOutcome::MissingBlobs {
+                                missing_digests: vec![digest],
+                            })
+                        }
+                        Err(OutputDownloadError::Other(err)) => Err(err),
+                    };
+                }
+
                 let cas_pool = state.get_or_connect_cas_pool(&coordinator_url).await?;
                 let batch_unsupported = {
                     let map = state
@@ -5834,7 +6069,7 @@ async fn handle_connection_with_guard(
                     &cas_pool,
                     batch_unsupported,
                     &state.staging_dir,
-                    Some(&staged_tracker),
+                    staged_tracker.as_ref(),
                     &targets,
                     state.preferred_download_zstd_level(&coordinator_url),
                 )
@@ -5902,6 +6137,237 @@ async fn handle_connection_with_guard(
                     }
                 }
             }
+        }
+
+        DaemonRequest::EnsureCasBlobs {
+            coordinator_url,
+            blobs,
+        } => {
+            let mut seen_sizes: HashMap<String, u64> = HashMap::with_capacity(blobs.len());
+            let mut unique_reqs: Vec<CasBlobRequest> = Vec::with_capacity(blobs.len());
+            let mut seen_keys: HashSet<(String, bool)> = HashSet::with_capacity(blobs.len());
+            for req in blobs {
+                if let Err(err) = CasStore::validate_digest(&req.digest) {
+                    write_json_frame(
+                        &mut write_half,
+                        &DaemonResponse::Error {
+                            message: format!("EnsureCasBlobs invalid digest: {err}"),
+                        },
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                if let Some(&prev_size) = seen_sizes.get(&req.digest) {
+                    if prev_size != req.size_bytes {
+                        write_json_frame(
+                            &mut write_half,
+                            &DaemonResponse::Error {
+                                message: format!(
+                                    "EnsureCasBlobs conflicting size_bytes for digest {}: {} vs {}",
+                                    req.digest, prev_size, req.size_bytes
+                                ),
+                            },
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                } else {
+                    seen_sizes.insert(req.digest.clone(), req.size_bytes);
+                }
+                if seen_keys.insert((req.digest.clone(), req.is_executable)) {
+                    unique_reqs.push(req);
+                }
+            }
+
+            let Some(cas) = state.local_cas.clone() else {
+                write_json_frame(
+                    &mut write_half,
+                    &DaemonResponse::EnsureCasBlobsResult {
+                        pinned: Vec::new(),
+                        missing_digests: Vec::new(),
+                        overlays_dir: state.overlays_dir.clone(),
+                        cas_enabled: false,
+                    },
+                )
+                .await?;
+                return Ok(());
+            };
+
+            if unique_reqs.is_empty() {
+                write_json_frame(
+                    &mut write_half,
+                    &DaemonResponse::EnsureCasBlobsResult {
+                        pinned: Vec::new(),
+                        missing_digests: Vec::new(),
+                        overlays_dir: state.overlays_dir.clone(),
+                        cas_enabled: true,
+                    },
+                )
+                .await?;
+                return Ok(());
+            }
+
+            let ensure_fut = async {
+                let mut pinned: Vec<PinnedCasBlob> = Vec::with_capacity(unique_reqs.len());
+                let mut pin_guards: Vec<PinGuard> = Vec::with_capacity(unique_reqs.len());
+                let mut misses: Vec<CasBlobRequest> = Vec::new();
+
+                for req in unique_reqs {
+                    match try_pin_local_cas_blob_or_copy_exec(
+                        &cas,
+                        &req.digest,
+                        req.size_bytes,
+                        req.is_executable,
+                    )
+                    .await
+                    {
+                        Ok(Some((guard, path))) => {
+                            pinned.push(PinnedCasBlob {
+                                digest: req.digest,
+                                is_executable: req.is_executable,
+                                path,
+                                size_bytes: req.size_bytes,
+                            });
+                            pin_guards.push(guard);
+                        }
+                        Ok(None) => misses.push(req),
+                        Err(OutputDownloadError::Other(err)) => return Err(err),
+                        Err(OutputDownloadError::NotFound(d)) => {
+                            return Err(anyhow::anyhow!("unexpected NotFound in local CAS: {d}"));
+                        }
+                        Err(OutputDownloadError::Transport(status)) => {
+                            return Err(anyhow::Error::from(status));
+                        }
+                    }
+                }
+
+                let mut missing_set: BTreeSet<String> = BTreeSet::new();
+                if !misses.is_empty() {
+                    let cas_pool = state.get_or_connect_cas_pool(&coordinator_url).await?;
+                    let miss_digests: Vec<String> =
+                        misses.iter().map(|m| m.digest.clone()).collect();
+                    let presigned_urls =
+                        cas_pool.fetch_presigned_download_urls(&miss_digests).await;
+                    let preferred_zstd_level = state.preferred_download_zstd_level(&coordinator_url);
+
+                    let mut join_set: JoinSet<(
+                        CasBlobRequest,
+                        Result<LocalCasFetchResult, OutputDownloadError>,
+                    )> = JoinSet::new();
+                    let mut misses_iter = misses.into_iter().peekable();
+                    while misses_iter.peek().is_some() || !join_set.is_empty() {
+                        while join_set.len() < MAX_CONCURRENT_CAS_TRANSFERS
+                            && let Some(req) = misses_iter.next()
+                        {
+                            let presigned_url = presigned_urls.get(&req.digest).cloned();
+                            let cas_c = Arc::clone(&cas);
+                            let in_flight_c = Arc::clone(&state.in_flight_downloads);
+                            let cas_client = cas_pool.next_client();
+                            let http_client = cas_pool.http_client.clone();
+                            let coord_c = coordinator_url.clone();
+                            join_set.spawn(async move {
+                                let res = fetch_or_pin_local_cas_blob(
+                                    cas_c,
+                                    in_flight_c,
+                                    cas_client,
+                                    http_client,
+                                    coord_c,
+                                    req.digest.clone(),
+                                    req.size_bytes,
+                                    req.is_executable,
+                                    presigned_url,
+                                    None,
+                                    preferred_zstd_level,
+                                )
+                                .await;
+                                (req, res)
+                            });
+                        }
+
+                        if let Some(joined) = join_set.join_next().await {
+                            let (done_req, res) = joined.map_err(|e| {
+                                anyhow::anyhow!("EnsureCasBlobs fetch task failed: {e}")
+                            })?;
+                            match res {
+                                Ok(fetched) => {
+                                    tracing::debug!(
+                                        digest = %done_req.digest,
+                                        is_executable = done_req.is_executable,
+                                        fetched_from_network = fetched.fetched_from_network,
+                                        "EnsureCasBlobs pinned local CAS blob"
+                                    );
+                                    pinned.push(PinnedCasBlob {
+                                        digest: done_req.digest,
+                                        is_executable: done_req.is_executable,
+                                        path: fetched.path,
+                                        size_bytes: done_req.size_bytes,
+                                    });
+                                    pin_guards.push(fetched.pin);
+                                }
+                                Err(OutputDownloadError::NotFound(d)) => {
+                                    missing_set.insert(d);
+                                }
+                                Err(OutputDownloadError::Transport(status)) => {
+                                    state
+                                        .evict_cas_pool(&coordinator_url, cas_pool.channel_gen)
+                                        .await;
+                                    return Err(anyhow::Error::from(status));
+                                }
+                                Err(OutputDownloadError::Other(err)) => return Err(err),
+                            }
+                        }
+                    }
+                }
+
+                let missing_digests: Vec<String> = missing_set.into_iter().collect();
+                if !missing_digests.is_empty() {
+                    state.invalidate_stale_digests(&coordinator_url, &missing_digests);
+                }
+                Ok::<_, anyhow::Error>((pinned, missing_digests, pin_guards))
+            };
+
+            let pin_guards = tokio::select! {
+                biased;
+                () = wait_for_uds_eof(&mut read_half) => {
+                    tracing::debug!("UDS disconnected during EnsureCasBlobs; request cancelled");
+                    return Ok(());
+                }
+                res = ensure_fut => {
+                    match res {
+                        Ok((pinned, missing_digests, pin_guards)) => {
+                            write_json_frame(
+                                &mut write_half,
+                                &DaemonResponse::EnsureCasBlobsResult {
+                                    pinned,
+                                    missing_digests,
+                                    overlays_dir: state.overlays_dir.clone(),
+                                    cas_enabled: true,
+                                },
+                            )
+                            .await?;
+                            pin_guards
+                        }
+                        Err(err) => {
+                            let message = err
+                                .chain()
+                                .find_map(|c| c.downcast_ref::<tonic::Status>())
+                                .and_then(parse_trial_limit_notice)
+                                .unwrap_or_else(|| format!("EnsureCasBlobs failed: {err:#}"));
+                            write_json_frame(
+                                &mut write_half,
+                                &DaemonResponse::Error { message },
+                            )
+                            .await?;
+                            return Ok(());
+                        }
+                    }
+                }
+            };
+
+            if !pin_guards.is_empty() {
+                wait_for_uds_eof(&mut read_half).await;
+            }
+            drop(pin_guards);
         }
 
         DaemonRequest::RecordCrateTime { key, duration_ms } => {
@@ -6543,6 +7009,11 @@ async fn handle_connection_with_guard(
             let active_conns = state.active_conns.load(Ordering::SeqCst).saturating_sub(1);
             let bg_c_puts_in_flight = state.bg_c_puts_in_flight.load(Ordering::Acquire);
             let bg_telemetry_in_flight = state.bg_telemetry_in_flight.load(Ordering::Acquire);
+            let (client_cas_blobs, client_cas_bytes) =
+                state.local_cas.as_ref().map_or((0, 0), |cas| {
+                    let stats = cas.stats();
+                    (stats.blob_count, stats.total_bytes)
+                });
             let info = DaemonInfo {
                 pid: state.runtime_meta.pid,
                 version: state.runtime_meta.version.clone(),
@@ -6562,6 +7033,11 @@ async fn handle_connection_with_guard(
                 data_dir: state.runtime_meta.data_dir.clone(),
                 socket_path: state.runtime_meta.socket_path.clone(),
                 transport_fingerprint: state.transport.fingerprint().to_string(),
+                client_cas_key: state.client_cas_key.clone(),
+                client_cas_dir: state.client_cas_dir.clone(),
+                overlays_dir: state.overlays_dir.clone(),
+                client_cas_blobs,
+                client_cas_bytes,
             };
             write_json_frame(&mut write_half, &DaemonResponse::Info(info)).await?;
         }
@@ -11273,6 +11749,62 @@ async fn download_verified_blob_to_file(
     .await
 }
 
+fn spawn_cas_blob_writer(
+    cas: Arc<CasStore>,
+    expected_digest: String,
+    expected_size: u64,
+    is_executable: bool,
+) -> (
+    mpsc::Sender<DownloadWriterMsg>,
+    tokio::task::JoinHandle<anyhow::Result<PinGuard>>,
+) {
+    let (msg_tx, mut msg_rx) = mpsc::channel::<DownloadWriterMsg>(8);
+    let handle = tokio::task::spawn_blocking(move || -> anyhow::Result<PinGuard> {
+        let mut writer = cas.begin_write(expected_digest.clone(), is_executable)?;
+        let mut written: u64 = 0;
+        let mut saw_eof = false;
+
+        while let Some(msg) = msg_rx.blocking_recv() {
+            match msg {
+                DownloadWriterMsg::Chunk { zstd_data, raw_len } => {
+                    let raw = decompress_chunk(&zstd_data, raw_len)?;
+                    let next_written = written.checked_add(raw.len() as u64).ok_or_else(|| {
+                        anyhow::anyhow!("CAS file size overflow for {expected_digest}")
+                    })?;
+                    if next_written > expected_size {
+                        anyhow::bail!(
+                            "CAS file exceeded expected size for {expected_digest}: {next_written} > {expected_size}"
+                        );
+                    }
+                    writer.write_chunk(&raw)?;
+                    written = next_written;
+                }
+                DownloadWriterMsg::Eof => {
+                    saw_eof = true;
+                    break;
+                }
+            }
+        }
+
+        if !saw_eof {
+            anyhow::bail!("CAS download stream aborted before EOF for {expected_digest}");
+        }
+        if written != expected_size {
+            anyhow::bail!(
+                "CAS download size mismatch for {expected_digest}: expected {expected_size}, got {written}"
+            );
+        }
+
+        let (committed_bytes, guard) = writer.commit_and_pin(CLIENT_CAS_PIN_GRACE)?;
+        anyhow::ensure!(
+            committed_bytes == expected_size,
+            "CAS commit size mismatch for {expected_digest}: expected {expected_size}, got {committed_bytes}"
+        );
+        Ok(guard)
+    });
+    (msg_tx, handle)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn download_verified_blob_to_file_with_options<T>(
     cas_client: &CasServiceClient<T>,
@@ -11290,6 +11822,78 @@ where
     T::ResponseBody: tonic::codegen::Body<Data = tonic::codegen::Bytes> + Send + 'static,
     <T::ResponseBody as tonic::codegen::Body>::Error: Into<tonic::codegen::StdError> + Send,
 {
+    let (msg_tx, writer_handle) = spawn_staging_file_writer(
+        staging_dir.to_path_buf(),
+        digest.to_string(),
+        expected_size,
+        tracker.cloned(),
+    );
+    stream_download_blob_to_writer(
+        cas_client,
+        digest,
+        expected_size,
+        bearer_token,
+        header_timeout,
+        preferred_zstd_level,
+        msg_tx,
+        writer_handle,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_verified_blob_to_cas_with_options<T>(
+    cas_client: &CasServiceClient<T>,
+    cas: &Arc<CasStore>,
+    digest: &str,
+    expected_size: u64,
+    is_executable: bool,
+    bearer_token: Option<&str>,
+    header_timeout: Option<Duration>,
+    preferred_zstd_level: u32,
+) -> Result<PinGuard, OutputDownloadError>
+where
+    T: tonic::client::GrpcService<tonic::body::Body> + Clone,
+    T::Error: Into<tonic::codegen::StdError>,
+    T::ResponseBody: tonic::codegen::Body<Data = tonic::codegen::Bytes> + Send + 'static,
+    <T::ResponseBody as tonic::codegen::Body>::Error: Into<tonic::codegen::StdError> + Send,
+{
+    let (msg_tx, writer_handle) = spawn_cas_blob_writer(
+        Arc::clone(cas),
+        digest.to_string(),
+        expected_size,
+        is_executable,
+    );
+    stream_download_blob_to_writer(
+        cas_client,
+        digest,
+        expected_size,
+        bearer_token,
+        header_timeout,
+        preferred_zstd_level,
+        msg_tx,
+        writer_handle,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_download_blob_to_writer<T, R>(
+    cas_client: &CasServiceClient<T>,
+    digest: &str,
+    expected_size: u64,
+    bearer_token: Option<&str>,
+    header_timeout: Option<Duration>,
+    preferred_zstd_level: u32,
+    msg_tx: mpsc::Sender<DownloadWriterMsg>,
+    writer_handle: tokio::task::JoinHandle<anyhow::Result<R>>,
+) -> Result<R, OutputDownloadError>
+where
+    T: tonic::client::GrpcService<tonic::body::Body> + Clone,
+    T::Error: Into<tonic::codegen::StdError>,
+    T::ResponseBody: tonic::codegen::Body<Data = tonic::codegen::Bytes> + Send + 'static,
+    <T::ResponseBody as tonic::codegen::Body>::Error: Into<tonic::codegen::StdError> + Send,
+{
     let mut stream = open_download_blob_stream(
         cas_client,
         digest,
@@ -11298,13 +11902,6 @@ where
         preferred_zstd_level,
     )
     .await?;
-
-    let (msg_tx, writer_handle) = spawn_staging_file_writer(
-        staging_dir.to_path_buf(),
-        digest.to_string(),
-        expected_size,
-        tracker.cloned(),
-    );
 
     let recv_res: Result<bool, OutputDownloadError> = async move {
         let mut chunk_idx = 0usize;
@@ -11696,6 +12293,288 @@ async fn download_verified_blob_from_presigned_url_to_staging(
     .await
 }
 
+async fn download_verified_blob_from_presigned_url_to_cas(
+    cas: &Arc<CasStore>,
+    http: &reqwest::Client,
+    url: &str,
+    expected_digest: &str,
+    expected_size: u64,
+    is_executable: bool,
+) -> anyhow::Result<PinGuard> {
+    let cas_c = Arc::clone(cas);
+    let digest_owned = expected_digest.to_string();
+    stream_presigned_zstd_response_to_blocking(http, url, expected_digest, move |rx| {
+        tokio::task::spawn_blocking(move || -> anyhow::Result<PinGuard> {
+            let writer = cas_c.begin_write(digest_owned.clone(), is_executable)?;
+            let io_writer = CasIoWriter {
+                writer,
+                written: 0,
+                expected_size,
+            };
+            let io_writer =
+                decode_presigned_zstd_stream(rx, &digest_owned, expected_size, io_writer)?;
+            anyhow::ensure!(
+                io_writer.written == expected_size,
+                "local CAS presigned write size mismatch for {digest_owned}: expected {expected_size}, got {}",
+                io_writer.written
+            );
+            let (committed_bytes, guard) = io_writer.writer.commit_and_pin(CLIENT_CAS_PIN_GRACE)?;
+            anyhow::ensure!(
+                committed_bytes == expected_size,
+                "local CAS presigned commit size mismatch for {digest_owned}: expected {expected_size}, got {committed_bytes}"
+            );
+            Ok(guard)
+        })
+    })
+    .await
+}
+
+async fn try_pin_local_cas_blob_or_copy_exec(
+    cas: &Arc<CasStore>,
+    digest: &str,
+    expected_size: u64,
+    is_executable: bool,
+) -> Result<Option<(PinGuard, PathBuf)>, OutputDownloadError> {
+    let key = CasBlobKey::new(digest, is_executable);
+    match cas.pin_with_size(&key, CLIENT_CAS_PIN_GRACE) {
+        Ok((guard, sz)) => {
+            if sz != expected_size {
+                return Err(OutputDownloadError::Other(anyhow::anyhow!(
+                    "local CAS blob size mismatch for {digest} (exec={is_executable}): cached {sz}, expected {expected_size}"
+                )));
+            }
+            let path = guard.path().map_err(|e| OutputDownloadError::Other(e.into()))?;
+            return Ok(Some((guard, path)));
+        }
+        Err(CasError::NotFound(_)) => {}
+        Err(e) => return Err(OutputDownloadError::Other(e.into())),
+    }
+
+    let other_key = CasBlobKey::new(digest, !is_executable);
+    let other_guard = match cas.pin_with_size(&other_key, CLIENT_CAS_PIN_GRACE) {
+        Ok((other_guard, sz)) => {
+            if sz != expected_size {
+                return Err(OutputDownloadError::Other(anyhow::anyhow!(
+                    "local CAS blob size mismatch for {digest} (exec={}): cached {sz}, expected {expected_size}",
+                    !is_executable
+                )));
+            }
+            other_guard
+        }
+        Err(CasError::NotFound(_)) => return Ok(None),
+        Err(e) => return Err(OutputDownloadError::Other(e.into())),
+    };
+
+    let cas_c = Arc::clone(cas);
+    let digest_owned = digest.to_string();
+    let (guard, path) = tokio::task::spawn_blocking(move || -> anyhow::Result<(PinGuard, PathBuf)> {
+        let src_path = other_guard.path()?;
+        let mut src_file = std::fs::File::open(&src_path)
+            .with_context(|| format!("failed to open local CAS blob {}", src_path.display()))?;
+        let mut writer = cas_c.begin_write(digest_owned, is_executable)?;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = std::io::Read::read(&mut src_file, &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            writer.write_chunk(&buf[..n])?;
+        }
+        let (written, guard) = writer.commit_and_pin(CLIENT_CAS_PIN_GRACE)?;
+        anyhow::ensure!(
+            written == expected_size,
+            "local CAS cross-exec copy size mismatch: expected {expected_size}, wrote {written}"
+        );
+        drop(other_guard);
+        let path = guard.path()?;
+        Ok((guard, path))
+    })
+    .await
+    .map_err(|e| {
+        OutputDownloadError::Other(anyhow::anyhow!("local CAS cross-exec copy task failed: {e}"))
+    })?
+    .map_err(OutputDownloadError::Other)?;
+
+    Ok(Some((guard, path)))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_verified_blob_to_local_cas(
+    cas: &Arc<CasStore>,
+    cas_client: &CasServiceClient<CoordinatorChannel>,
+    http_client: &reqwest::Client,
+    digest: &str,
+    expected_size: u64,
+    is_executable: bool,
+    presigned_url: Option<&str>,
+    direct_attempt: Option<(DirectCasPool, (String, String))>,
+    preferred_zstd_level: u32,
+) -> Result<PinGuard, OutputDownloadError> {
+    if let Some(url) = presigned_url {
+        match download_verified_blob_from_presigned_url_to_cas(
+            cas,
+            http_client,
+            url,
+            digest,
+            expected_size,
+            is_executable,
+        )
+        .await
+        {
+            Ok(pin) => return Ok(pin),
+            Err(err) => {
+                tracing::debug!(
+                    %digest,
+                    error = %err,
+                    "presigned HTTP local CAS download failed; falling back to direct/coordinator CAS"
+                );
+            }
+        }
+    }
+
+    let cas_direct = Arc::clone(cas);
+    let cas_coord = Arc::clone(cas);
+    fetch_with_direct_fallback(
+        digest,
+        direct_attempt,
+        |direct_client, token, header_timeout| async move {
+            download_verified_blob_to_cas_with_options(
+                &direct_client,
+                &cas_direct,
+                digest,
+                expected_size,
+                is_executable,
+                Some(&token),
+                Some(header_timeout),
+                preferred_zstd_level,
+            )
+            .await
+        },
+        || async move {
+            download_verified_blob_to_cas_with_options(
+                cas_client,
+                &cas_coord,
+                digest,
+                expected_size,
+                is_executable,
+                None,
+                None,
+                preferred_zstd_level,
+            )
+            .await
+        },
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_or_pin_local_cas_blob(
+    cas: Arc<CasStore>,
+    in_flight: InFlightDownloadMap,
+    cas_client: CasServiceClient<CoordinatorChannel>,
+    http_client: reqwest::Client,
+    coordinator_url: String,
+    digest: String,
+    expected_size: u64,
+    is_executable: bool,
+    presigned_url: Option<String>,
+    direct_attempt: Option<(DirectCasPool, (String, String))>,
+    preferred_zstd_level: u32,
+) -> Result<LocalCasFetchResult, OutputDownloadError> {
+    if let Some((pin, path)) =
+        try_pin_local_cas_blob_or_copy_exec(&cas, &digest, expected_size, is_executable).await?
+    {
+        return Ok(LocalCasFetchResult {
+            pin,
+            path,
+            fetched_from_network: false,
+        });
+    }
+
+    let key = (coordinator_url, digest.clone(), is_executable);
+    let (mut rx, is_leader) = {
+        let mut guard = in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing_rx) = guard.get(&key) {
+            (existing_rx.clone(), false)
+        } else {
+            let (tx, rx) = watch::channel(None);
+            guard.insert(key.clone(), rx.clone());
+            let dl_guard = InFlightDownloadGuard {
+                map: Arc::clone(&in_flight),
+                key,
+                tx: Some(tx),
+            };
+            let cas_bg = Arc::clone(&cas);
+            let digest_bg = digest.clone();
+            tokio::spawn(async move {
+                let outcome = match try_pin_local_cas_blob_or_copy_exec(
+                    &cas_bg,
+                    &digest_bg,
+                    expected_size,
+                    is_executable,
+                )
+                .await
+                {
+                    Ok(Some((pin, _path))) => Ok(Arc::new(pin)),
+                    Ok(None) => download_verified_blob_to_local_cas(
+                        &cas_bg,
+                        &cas_client,
+                        &http_client,
+                        &digest_bg,
+                        expected_size,
+                        is_executable,
+                        presigned_url.as_deref(),
+                        direct_attempt,
+                        preferred_zstd_level,
+                    )
+                    .await
+                    .map(Arc::new)
+                    .map_err(|e| SingleflightDownloadErr::from_output_download_error(&e)),
+                    Err(e) => Err(SingleflightDownloadErr::from_output_download_error(&e)),
+                };
+                dl_guard.complete(outcome);
+            });
+            (rx, true)
+        }
+    };
+
+    let arc_pin = loop {
+        let borrowed = rx.borrow_and_update().clone();
+        if let Some(res) = borrowed {
+            match res {
+                Ok(arc_pin) => break arc_pin,
+                Err(err) => return Err(err.to_output_download_error()),
+            }
+        }
+        if rx.changed().await.is_err() {
+            return Err(OutputDownloadError::Other(anyhow::anyhow!(
+                "singleflight download channel closed unexpectedly for {digest}"
+            )));
+        }
+    };
+
+    let cas_key = CasBlobKey::new(&digest, is_executable);
+    let (pin, sz) = cas
+        .pin_with_size(&cas_key, CLIENT_CAS_PIN_GRACE)
+        .map_err(|e| OutputDownloadError::Other(e.into()))?;
+    if sz != expected_size {
+        return Err(OutputDownloadError::Other(anyhow::anyhow!(
+            "local CAS blob size mismatch for {digest} (exec={is_executable}): cached {sz}, expected {expected_size}"
+        )));
+    }
+    let path = pin.path().map_err(|e| OutputDownloadError::Other(e.into()))?;
+    drop(arc_pin);
+    drop(rx);
+
+    Ok(LocalCasFetchResult {
+        pin,
+        path,
+        fetched_from_network: is_leader,
+    })
+}
+
 async fn download_verified_blob_from_presigned_url_bytes(
     http: &reqwest::Client,
     url: &str,
@@ -11960,6 +12839,188 @@ fn hydrate_targets_from_staged_file(
     })();
     let _ = std::fs::remove_file(staged_path);
     res
+}
+
+fn hydrate_targets_from_pinned_file(
+    digest: &str,
+    pinned_path: &Path,
+    group_targets: &[HydrateTarget],
+) -> anyhow::Result<(usize, u64)> {
+    let mut count = 0usize;
+    let mut bytes_total = 0u64;
+    for target in group_targets {
+        if hydrate_stub_from_file(&target.path, &target.stub, pinned_path, digest, false)? {
+            count += 1;
+            bytes_total = bytes_total.saturating_add(target.stub.size_bytes);
+        }
+    }
+    Ok((count, bytes_total))
+}
+
+async fn hydrate_targets_via_local_cas(
+    state: &DaemonState,
+    cas: &Arc<CasStore>,
+    coordinator_url: &str,
+    targets: &[HydrateTarget],
+) -> Result<HydrateOutcome, OutputDownloadError> {
+    if targets.is_empty() {
+        return Ok(HydrateOutcome::Ok {
+            hydrated_count: 0,
+            hydrated_bytes: 0,
+        });
+    }
+
+    let mut remaining: BTreeMap<String, Vec<HydrateTarget>> = BTreeMap::new();
+    for target in targets {
+        CasStore::validate_digest(&target.stub.digest)
+            .map_err(|e| OutputDownloadError::Other(e.into()))?;
+        let group = remaining.entry(target.stub.digest.clone()).or_default();
+        if let Some(first) = group.first()
+            && first.stub.size_bytes != target.stub.size_bytes
+        {
+            return Err(OutputDownloadError::Other(anyhow::anyhow!(
+                "stub digest {} size_bytes mismatch across targets: {} vs {}",
+                target.stub.digest,
+                first.stub.size_bytes,
+                target.stub.size_bytes
+            )));
+        }
+        group.push(target.clone());
+    }
+
+    let mut hydrated_count = 0usize;
+    let mut hydrated_bytes = 0u64;
+
+    let candidate_digests: Vec<String> = remaining.keys().cloned().collect();
+    for digest in candidate_digests {
+        let (expected_size, is_executable) = {
+            let group = &remaining[&digest];
+            (group[0].stub.size_bytes, group[0].stub.is_executable)
+        };
+        if let Some((pin, pinned_path)) =
+            try_pin_local_cas_blob_or_copy_exec(cas, &digest, expected_size, is_executable).await?
+        {
+            let group = remaining.remove(&digest).expect("digest present in remaining");
+            let digest_c = digest.clone();
+            let (count, bytes) = tokio::task::spawn_blocking(move || {
+                hydrate_targets_from_pinned_file(&digest_c, &pinned_path, &group)
+            })
+            .await
+            .map_err(|e| {
+                OutputDownloadError::Other(anyhow::anyhow!("hydrate blocking task failed: {e}"))
+            })?
+            .map_err(OutputDownloadError::Other)?;
+            drop(pin);
+            hydrated_count += count;
+            hydrated_bytes = hydrated_bytes.saturating_add(bytes);
+        }
+    }
+
+    if remaining.is_empty() {
+        return Ok(HydrateOutcome::Ok {
+            hydrated_count,
+            hydrated_bytes,
+        });
+    }
+
+    let cas_pool = state
+        .get_or_connect_cas_pool(coordinator_url)
+        .await
+        .map_err(OutputDownloadError::Other)?;
+    let miss_digests: Vec<String> = remaining.keys().cloned().collect();
+    let presigned_urls = cas_pool.fetch_presigned_download_urls(&miss_digests).await;
+    let preferred_zstd_level = state.preferred_download_zstd_level(coordinator_url);
+
+    let mut join_set: JoinSet<Result<(usize, u64), OutputDownloadError>> = JoinSet::new();
+    let mut missing_set: BTreeSet<String> = BTreeSet::new();
+    let mut remaining_iter = remaining.into_iter().peekable();
+
+    while remaining_iter.peek().is_some() || !join_set.is_empty() {
+        while join_set.len() < MAX_CONCURRENT_CAS_TRANSFERS
+            && let Some((digest, group)) = remaining_iter.next()
+        {
+            let expected_size = group[0].stub.size_bytes;
+            let is_executable = group[0].stub.is_executable;
+            let presigned_url = presigned_urls.get(&digest).cloned();
+            let cas_c = Arc::clone(cas);
+            let in_flight_c = Arc::clone(&state.in_flight_downloads);
+            let cas_client = cas_pool.next_client();
+            let http_client = cas_pool.http_client.clone();
+            let coord_c = coordinator_url.to_string();
+            join_set.spawn(async move {
+                let fetched = fetch_or_pin_local_cas_blob(
+                    cas_c,
+                    in_flight_c,
+                    cas_client,
+                    http_client,
+                    coord_c,
+                    digest.clone(),
+                    expected_size,
+                    is_executable,
+                    presigned_url,
+                    None,
+                    preferred_zstd_level,
+                )
+                .await?;
+                tracing::debug!(
+                    %digest,
+                    is_executable,
+                    fetched_from_network = fetched.fetched_from_network,
+                    "HydrateStubs pinned local CAS blob"
+                );
+                let pin = fetched.pin;
+                let pinned_path = fetched.path;
+                let digest_c = digest.clone();
+                let (count, bytes) = tokio::task::spawn_blocking(move || {
+                    hydrate_targets_from_pinned_file(&digest_c, &pinned_path, &group)
+                })
+                .await
+                .map_err(|e| {
+                    OutputDownloadError::Other(anyhow::anyhow!(
+                        "hydrate blocking task failed: {e}"
+                    ))
+                })?
+                .map_err(OutputDownloadError::Other)?;
+                drop(pin);
+                Ok((count, bytes))
+            });
+        }
+
+        if let Some(joined) = join_set.join_next().await {
+            let res = joined.map_err(|e| {
+                OutputDownloadError::Other(anyhow::anyhow!("local CAS hydrate task failed: {e}"))
+            })?;
+            match res {
+                Ok((count, bytes)) => {
+                    hydrated_count += count;
+                    hydrated_bytes = hydrated_bytes.saturating_add(bytes);
+                }
+                Err(OutputDownloadError::NotFound(d)) => {
+                    missing_set.insert(d);
+                }
+                Err(OutputDownloadError::Transport(status)) => {
+                    state
+                        .evict_cas_pool(coordinator_url, cas_pool.channel_gen)
+                        .await;
+                    return Err(OutputDownloadError::Transport(status));
+                }
+                Err(OutputDownloadError::Other(err)) => {
+                    return Err(OutputDownloadError::Other(err));
+                }
+            }
+        }
+    }
+
+    if !missing_set.is_empty() {
+        let missing_digests: Vec<String> = missing_set.into_iter().collect();
+        state.invalidate_stale_digests(coordinator_url, &missing_digests);
+        Ok(HydrateOutcome::MissingBlobs { missing_digests })
+    } else {
+        Ok(HydrateOutcome::Ok {
+            hydrated_count,
+            hydrated_bytes,
+        })
+    }
 }
 
 async fn hydrate_targets_via_cas(
@@ -12607,6 +13668,7 @@ impl DaemonClient {
         let local_ac_enabled = config.client.local_ac_enabled;
         let local_ac_max_entries = config.client.local_ac_max_entries;
         let local_ac_max_bytes = config.client.local_ac_max_bytes;
+        let local_cas_max_bytes = config.client.local_cas_max_bytes;
         let build_id = std::env::var("SHARDC_BUILD_ID")
             .ok()
             .filter(|s| !s.is_empty());
@@ -12678,6 +13740,10 @@ impl DaemonClient {
             cmd.env(
                 "SHARDC_CLIENT_LOCAL_AC_MAX_BYTES",
                 local_ac_max_bytes.to_string(),
+            );
+            cmd.env(
+                "SHARDC_CLIENT_LOCAL_CAS_MAX_BYTES",
+                local_cas_max_bytes.to_string(),
             );
             // SAFETY: `setsid()` is async-signal-safe and detaches the spawned daemon into
             // its own session so terminal signals sent to a foreground job do not kill it.
@@ -13250,6 +14316,49 @@ impl DaemonClient {
         .await?;
         match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
             DaemonResponse::HydrateStubsResult { outcome } => Ok(outcome),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn ensure_cas_blobs(
+        &self,
+        coordinator_url: &str,
+        blobs: Vec<CasBlobRequest>,
+    ) -> anyhow::Result<EnsureCasBlobsOutcome> {
+        let mut stream = UnixStream::connect(&self.socket_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to connect to daemon socket {}",
+                    self.socket_path.display()
+                )
+            })?;
+        write_json_frame(
+            &mut stream,
+            &DaemonRequest::EnsureCasBlobs {
+                coordinator_url: coordinator_url.to_string(),
+                blobs,
+            },
+        )
+        .await?;
+        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            DaemonResponse::EnsureCasBlobsResult {
+                pinned,
+                missing_digests,
+                overlays_dir,
+                cas_enabled,
+            } => {
+                let uds_claim_guard =
+                    (!pinned.is_empty()).then_some(UdsClaimGuard { _stream: stream });
+                Ok(EnsureCasBlobsOutcome {
+                    pinned,
+                    missing_digests,
+                    overlays_dir,
+                    cas_enabled,
+                    uds_claim_guard,
+                })
+            }
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
         }
@@ -15283,6 +16392,11 @@ esac
             local_ac_verify: std::sync::Mutex::new(HashMap::new()),
             local_ac_verify_notify: std::sync::Mutex::new(HashMap::new()),
             verify_and_pin_unsupported: std::sync::Mutex::new(HashMap::new()),
+            local_cas: None,
+            client_cas_key: "test".to_string(),
+            client_cas_dir: None,
+            overlays_dir: PathBuf::from("/tmp/shardc-test-overlays"),
+            in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
         };
 
         let (c1, slots1) = state.try_claim_local_slot().expect("first claim");
@@ -15409,6 +16523,11 @@ esac
             local_ac_verify: std::sync::Mutex::new(HashMap::new()),
             local_ac_verify_notify: std::sync::Mutex::new(HashMap::new()),
             verify_and_pin_unsupported: std::sync::Mutex::new(HashMap::new()),
+            local_cas: None,
+            client_cas_key: "test".to_string(),
+            client_cas_dir: None,
+            overlays_dir: PathBuf::from("/tmp/shardc-test-overlays"),
+            in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
         });
 
         // 1. Speculative permit blocks while a normal permit is held and wakes immediately on release.
@@ -15609,6 +16728,11 @@ esac
             local_ac_verify: std::sync::Mutex::new(HashMap::new()),
             local_ac_verify_notify: std::sync::Mutex::new(HashMap::new()),
             verify_and_pin_unsupported: std::sync::Mutex::new(HashMap::new()),
+            local_cas: None,
+            client_cas_key: "test".to_string(),
+            client_cas_dir: None,
+            overlays_dir: PathBuf::from("/tmp/shardc-test-overlays"),
+            in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
         };
 
         // 1. Unit behavior: mark, check, forget, clear, and bounding.
@@ -16714,6 +17838,11 @@ esac
             local_ac_verify: std::sync::Mutex::new(HashMap::new()),
             local_ac_verify_notify: std::sync::Mutex::new(HashMap::new()),
             verify_and_pin_unsupported: std::sync::Mutex::new(HashMap::new()),
+            local_cas: None,
+            client_cas_key: "test".to_string(),
+            client_cas_dir: None,
+            overlays_dir: PathBuf::from("/tmp/shardc-test-overlays"),
+            in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
         })
     }
 
@@ -37073,5 +38202,886 @@ esac
         );
 
         harness.server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn local_cas_singleflight_deduplicates_concurrent_downloads_and_separates_exec_inodes() {
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::{
+            BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
+            FindMissingBlobsResponse, ReleaseSessionLeaseResponse, RenewSessionLeaseResponse,
+            UploadBlobResponse,
+        };
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        #[derive(Clone)]
+        struct CountingDownloadMockCas {
+            blobs: Arc<HashMap<String, Vec<u8>>>,
+            download_calls: Arc<AtomicUsize>,
+        }
+
+        #[tonic::async_trait]
+        impl CasService for CountingDownloadMockCas {
+            async fn find_missing_blobs(
+                &self,
+                _request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn upload_blob(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::UploadBlobLiveAck, tonic::Status>,
+            >;
+
+            async fn upload_blob_live(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type DownloadBlobStream =
+                tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+            async fn download_blob(
+                &self,
+                request: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                self.download_calls.fetch_add(1, Ordering::SeqCst);
+                let digest = request.into_inner().digest;
+                let Some(bytes) = self.blobs.get(&digest) else {
+                    return Err(tonic::Status::not_found(digest));
+                };
+                let chunks = encode_blob_chunks(&digest, bytes)
+                    .map_err(|e| tonic::Status::internal(e.to_string()))?;
+                let (tx, rx) = mpsc::channel(8);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    for c in chunks {
+                        let _ = tx.send(Ok(c)).await;
+                    }
+                });
+                Ok(tonic::Response::new(ReceiverStream::new(rx)))
+            }
+
+            async fn batch_upload_blobs(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<BatchUploadBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type BatchDownloadBlobsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<BatchDownloadBlobEvent, tonic::Status>,
+            >;
+
+            async fn batch_download_blobs(
+                &self,
+                _request: tonic::Request<BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn renew_session_lease(
+                &self,
+                _request: tonic::Request<RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<RenewSessionLeaseResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn release_session_lease(
+                &self,
+                _request: tonic::Request<ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<ReleaseSessionLeaseResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        let payload: Vec<u8> = (0..(128 * 1024 + 17)).map(|i| (i % 251) as u8).collect();
+        let digest = blake3::hash(&payload).to_hex().to_string();
+        let expected_size = payload.len() as u64;
+
+        let mut blob_map = HashMap::new();
+        blob_map.insert(digest.clone(), payload.clone());
+        let download_calls = Arc::new(AtomicUsize::new(0));
+        let mock_cas = CountingDownloadMockCas {
+            blobs: Arc::new(blob_map),
+            download_calls: Arc::clone(&download_calls),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let server_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(mock_cas))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let channel = Endpoint::from_shared(coord_url.clone())
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let cas_pool = CasChannelPool::from_single_channel(
+            1,
+            crate::transport::wrap_unauthenticated_channel(channel),
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(
+            dir.path().join("cas"),
+            CasKeyMode::DigestAndExec,
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+        let in_flight: InFlightDownloadMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let cas_c = Arc::clone(&cas);
+            let in_flight_c = Arc::clone(&in_flight);
+            let client_c = cas_pool.next_client();
+            let http_c = cas_pool.http_client.clone();
+            let coord_c = coord_url.clone();
+            let digest_c = digest.clone();
+            handles.push(tokio::spawn(async move {
+                fetch_or_pin_local_cas_blob(
+                    cas_c,
+                    in_flight_c,
+                    client_c,
+                    http_c,
+                    coord_c,
+                    digest_c,
+                    expected_size,
+                    false,
+                    None,
+                    None,
+                    0,
+                )
+                .await
+            }));
+        }
+
+        let mut non_exec_pins = Vec::new();
+        let mut leader_count = 0usize;
+        for h in handles {
+            let res = h.await.unwrap().expect("singleflight fetch should succeed");
+            if res.fetched_from_network {
+                leader_count += 1;
+            }
+            assert_eq!(std::fs::read(&res.path).unwrap(), payload);
+            non_exec_pins.push(res);
+        }
+        assert_eq!(
+            download_calls.load(Ordering::SeqCst),
+            1,
+            "expected exactly 1 remote download_blob call across 8 concurrent requests"
+        );
+        assert_eq!(leader_count, 1);
+
+        let non_exec_path = non_exec_pins[0].path.clone();
+        let non_exec_meta = std::fs::metadata(&non_exec_path).unwrap();
+        assert_eq!(non_exec_meta.permissions().mode() & 0o777, 0o444);
+
+        // Request the same digest with `is_executable = true` -> 0 extra remote downloads,
+        // distinct inode, and 0o555 vs 0o444 permissions.
+        let exec_res = fetch_or_pin_local_cas_blob(
+            Arc::clone(&cas),
+            Arc::clone(&in_flight),
+            cas_pool.next_client(),
+            cas_pool.http_client.clone(),
+            coord_url,
+            digest.clone(),
+            expected_size,
+            true,
+            None,
+            None,
+            0,
+        )
+        .await
+        .expect("cross-exec copy should succeed without network");
+        assert!(!exec_res.fetched_from_network);
+        assert_eq!(download_calls.load(Ordering::SeqCst), 1);
+
+        let exec_meta = std::fs::metadata(&exec_res.path).unwrap();
+        assert_eq!(exec_meta.permissions().mode() & 0o777, 0o555);
+        assert_ne!(
+            exec_meta.ino(),
+            non_exec_meta.ino(),
+            "executable and non-executable CAS entries must use separate inodes"
+        );
+        // Non-exec blob permissions must remain untouched at 0o444.
+        assert_eq!(
+            std::fs::metadata(&non_exec_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o444
+        );
+
+        // While pinned, evict_to_bytes(0) cannot evict either entry.
+        assert_eq!(cas.evict_to_bytes(0), 0);
+
+        drop(non_exec_pins);
+        drop(exec_res);
+        // With CLIENT_CAS_PIN_GRACE == Duration::ZERO, dropping pins allows immediate eviction.
+        assert_eq!(cas.evict_to_bytes(0), 2);
+        assert_eq!(cas.stats().blob_count, 0);
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn local_cas_hydrate_stubs_reuses_cached_blob_without_unlinking_cas_file() {
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::{
+            BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
+            FindMissingBlobsResponse, ReleaseSessionLeaseResponse, RenewSessionLeaseResponse,
+            UploadBlobResponse,
+        };
+        use crate::stub::{StubArtifactKind, write_stub_atomic};
+        use std::time::{Duration as StdDuration, SystemTime};
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        #[derive(Clone)]
+        struct HydrateMockCas {
+            blobs: Arc<HashMap<String, Vec<u8>>>,
+            download_calls: Arc<AtomicUsize>,
+        }
+
+        #[tonic::async_trait]
+        impl CasService for HydrateMockCas {
+            async fn find_missing_blobs(
+                &self,
+                _request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn upload_blob(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::UploadBlobLiveAck, tonic::Status>,
+            >;
+
+            async fn upload_blob_live(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type DownloadBlobStream =
+                tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+            async fn download_blob(
+                &self,
+                request: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                self.download_calls.fetch_add(1, Ordering::SeqCst);
+                let digest = request.into_inner().digest;
+                let Some(bytes) = self.blobs.get(&digest) else {
+                    return Err(tonic::Status::not_found(digest));
+                };
+                let chunks = encode_blob_chunks(&digest, bytes)
+                    .map_err(|e| tonic::Status::internal(e.to_string()))?;
+                let (tx, rx) = mpsc::channel(8);
+                tokio::spawn(async move {
+                    for c in chunks {
+                        let _ = tx.send(Ok(c)).await;
+                    }
+                });
+                Ok(tonic::Response::new(ReceiverStream::new(rx)))
+            }
+
+            async fn batch_upload_blobs(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<BatchUploadBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type BatchDownloadBlobsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<BatchDownloadBlobEvent, tonic::Status>,
+            >;
+
+            async fn batch_download_blobs(
+                &self,
+                _request: tonic::Request<BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn renew_session_lease(
+                &self,
+                _request: tonic::Request<RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<RenewSessionLeaseResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn release_session_lease(
+                &self,
+                _request: tonic::Request<ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<ReleaseSessionLeaseResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        let payload = b"cached-rlib-payload-for-local-cas-hydration".to_vec();
+        let digest = blake3::hash(&payload).to_hex().to_string();
+        let mut blobs = HashMap::new();
+        blobs.insert(digest.clone(), payload.clone());
+        let download_calls = Arc::new(AtomicUsize::new(0));
+
+        let mock_cas = HydrateMockCas {
+            blobs: Arc::new(blobs),
+            download_calls: Arc::clone(&download_calls),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let server_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(mock_cas))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(
+            dir.path().join("cas"),
+            CasKeyMode::DigestAndExec,
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+
+        let meta = StubMetadata {
+            digest: digest.clone(),
+            size_bytes: payload.len() as u64,
+            is_executable: false,
+            artifact_kind: StubArtifactKind::Rlib,
+            linked_glibc: None,
+        };
+        let t1 = SystemTime::UNIX_EPOCH + StdDuration::from_secs(1_700_000_111);
+        let t2 = SystemTime::UNIX_EPOCH + StdDuration::from_secs(1_700_000_222);
+
+        let stub1 = dir.path().join("libfirst.rlib");
+        write_stub_atomic(&stub1, &meta).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&stub1)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(t1))
+            .unwrap();
+
+        let out1 = hydrate_targets_via_local_cas(
+            &state,
+            &cas,
+            &coord_url,
+            &[HydrateTarget {
+                path: stub1.clone(),
+                stub: meta.clone(),
+            }],
+        )
+        .await
+        .expect("first hydration should succeed");
+        assert_eq!(
+            out1,
+            HydrateOutcome::Ok {
+                hydrated_count: 1,
+                hydrated_bytes: payload.len() as u64,
+            }
+        );
+        assert_eq!(download_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(std::fs::read(&stub1).unwrap(), payload);
+        assert_eq!(std::fs::metadata(&stub1).unwrap().modified().unwrap(), t1);
+
+        let cas_blob_path = cas
+            .blob_path(&CasBlobKey::new(&digest, false))
+            .expect("valid blob path");
+        assert!(cas_blob_path.is_file(), "CAS blob must not be unlinked");
+        assert_eq!(
+            std::fs::metadata(&cas_blob_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o444
+        );
+
+        // Shut down coordinator completely and evict any cached channels so second hydration
+        // proves 0 coordinator RPCs are attempted on a local CAS hit.
+        server_task.abort();
+        let _ = server_task.await;
+        state.cas_channels.lock().await.clear();
+
+        let stub2 = dir.path().join("libsecond.rlib");
+        write_stub_atomic(&stub2, &meta).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&stub2)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(t2))
+            .unwrap();
+
+        let out2 = hydrate_targets_via_local_cas(
+            &state,
+            &cas,
+            "http://127.0.0.1:1",
+            &[HydrateTarget {
+                path: stub2.clone(),
+                stub: meta,
+            }],
+        )
+        .await
+        .expect("second hydration should succeed offline from local CAS");
+        assert_eq!(
+            out2,
+            HydrateOutcome::Ok {
+                hydrated_count: 1,
+                hydrated_bytes: payload.len() as u64,
+            }
+        );
+        assert_eq!(download_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(std::fs::read(&stub2).unwrap(), payload);
+        assert_eq!(std::fs::metadata(&stub2).unwrap().modified().unwrap(), t2);
+        assert!(cas_blob_path.is_file(), "CAS blob must stay intact");
+        assert_eq!(
+            std::fs::metadata(&cas_blob_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o444
+        );
+    }
+
+    #[tokio::test]
+    async fn local_cas_ensure_cas_blobs_and_daemon_info_uds_pin_lifetime() {
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::{
+            BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
+            FindMissingBlobsResponse, PresignedBlobUrl, ReleaseSessionLeaseResponse,
+            RenewSessionLeaseResponse, UploadBlobResponse,
+        };
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        #[derive(Clone)]
+        struct EnsureMockCas {
+            blobs: Arc<HashMap<String, Vec<u8>>>,
+            presigned_urls: Arc<HashMap<String, String>>,
+        }
+
+        #[tonic::async_trait]
+        impl CasService for EnsureMockCas {
+            async fn find_missing_blobs(
+                &self,
+                _request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn upload_blob(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::UploadBlobLiveAck, tonic::Status>,
+            >;
+
+            async fn upload_blob_live(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type DownloadBlobStream =
+                tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+            async fn download_blob(
+                &self,
+                request: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                let digest = request.into_inner().digest;
+                let Some(bytes) = self.blobs.get(&digest) else {
+                    return Err(tonic::Status::not_found(digest));
+                };
+                let chunks = encode_blob_chunks(&digest, bytes)
+                    .map_err(|e| tonic::Status::internal(e.to_string()))?;
+                let (tx, rx) = mpsc::channel(8);
+                tokio::spawn(async move {
+                    for c in chunks {
+                        let _ = tx.send(Ok(c)).await;
+                    }
+                });
+                Ok(tonic::Response::new(ReceiverStream::new(rx)))
+            }
+
+            async fn batch_upload_blobs(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<BatchUploadBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type BatchDownloadBlobsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<BatchDownloadBlobEvent, tonic::Status>,
+            >;
+
+            async fn batch_download_blobs(
+                &self,
+                _request: tonic::Request<BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn renew_session_lease(
+                &self,
+                _request: tonic::Request<RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<RenewSessionLeaseResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn release_session_lease(
+                &self,
+                _request: tonic::Request<ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<ReleaseSessionLeaseResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn get_presigned_download_urls(
+                &self,
+                request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                let mut urls = Vec::new();
+                for digest in request.into_inner().digests {
+                    if let Some(url) = self.presigned_urls.get(&digest) {
+                        let raw_size_bytes =
+                            self.blobs.get(&digest).map_or(0, |b| b.len() as u64);
+                        urls.push(PresignedBlobUrl {
+                            digest,
+                            url: url.clone(),
+                            raw_size_bytes,
+                            expires_at_unix_secs: 0,
+                        });
+                    }
+                }
+                Ok(tonic::Response::new(
+                    crate::proto::GetPresignedDownloadUrlsResponse { urls },
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        let payload = b"ensure-cas-blobs-presigned-payload".to_vec();
+        let digest = blake3::hash(&payload).to_hex().to_string();
+        let missing_digest = blake3::hash(b"not-present").to_hex().to_string();
+        let zstd_payload = zstd::encode_all(payload.as_slice(), 0).unwrap();
+
+        let mut routes = HashMap::new();
+        routes.insert("/blob".to_string(), MockHttpRoute::Ok(zstd_payload));
+        let (http_base, http_task) = spawn_mock_presigned_http_server(routes).await;
+
+        let mut blobs = HashMap::new();
+        blobs.insert(digest.clone(), payload.clone());
+        let mut presigned_urls = HashMap::new();
+        presigned_urls.insert(digest.clone(), format!("{http_base}/blob"));
+
+        let mock_cas = EnsureMockCas {
+            blobs: Arc::new(blobs),
+            presigned_urls: Arc::new(presigned_urls),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let grpc_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(mock_cas))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas_dir = dir.path().join("cas-0123456789abcdef");
+        let overlays_dir = dir.path().join("overlays-0123456789abcdef");
+        std::fs::create_dir_all(&overlays_dir).unwrap();
+        let cas = CasStore::open(
+            cas_dir.clone(),
+            CasKeyMode::DigestAndExec,
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+
+        let sock_path = dir.path().join("daemon.sock");
+        let jobserver = EpochJobserver::new(dir.path().to_path_buf(), 2).unwrap();
+        let (rpc_shutdown_tx, _rx) = watch::channel(false);
+        let state = Arc::new(DaemonState {
+            jobserver,
+            hash_cache: Arc::new(FileHashCache::new(16)),
+            probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
+            transport: CoordinatorClientTransport::default(),
+            channels: Mutex::new(HashMap::new()),
+            cas_channels: Mutex::new(HashMap::new()),
+            cas_pool_size: DEFAULT_CLIENT_CAS_POOL_SIZE,
+            direct_cas_pool: DirectCasPool::disabled(),
+            control_channels: Mutex::new(HashMap::new()),
+            next_channel_gen: AtomicU64::new(1),
+            active_conns: AtomicUsize::new(0),
+            last_activity: std::sync::Mutex::new(Instant::now()),
+            rpc_shutdown_tx,
+            local_speed_score: 4.0,
+            pending_local_claims: Arc::new(AtomicUsize::new(0)),
+            handoff_claims: Arc::new(std::sync::Mutex::new(VecDeque::new())),
+            normal_permit_waiters: Arc::new(AtomicUsize::new(0)),
+            speculative_notify: Arc::new(Notify::new()),
+            known_remote_digests: std::sync::Mutex::new(HashMap::new()),
+            cluster_host_snapshots: std::sync::Mutex::new(HashMap::new()),
+            cluster_status_in_flight: std::sync::Mutex::new(HashMap::new()),
+            crate_times: CrateTimeStore::open(dir.path().join("crate_times.json")),
+            learned_env: LearnedEnvStore::open(dir.path().join("learned_env.json")),
+            in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            upload_scheduler: UploadScheduler::new(
+                MAX_CONCURRENT_CAS_TRANSFERS,
+                MAX_CONCURRENT_WAN_UPLOADS,
+                MAX_CONCURRENT_BG_C_PUTS,
+            ),
+            bg_c_put_queue_sem: Arc::new(Semaphore::new(MAX_QUEUED_BG_C_PUTS)),
+            bg_c_puts_in_flight: AtomicUsize::new(0),
+            bg_c_puts_notify: Notify::new(),
+            tree_cache: Arc::new(TreeBundleCache::new(
+                TREE_BUNDLE_META_CACHE_MAX_ENTRIES,
+                TREE_BUNDLE_BYTE_CACHE_MAX_BYTES,
+            )),
+            batch_cas_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            session_leases: Arc::new(Mutex::new(HashMap::new())),
+            session_lease_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            session_lease_in_flight: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            next_session_seq: AtomicU64::new(1),
+            base_sysroots: Mutex::new(HashMap::new()),
+            base_sysroot_bytes: std::sync::RwLock::new(HashMap::new()),
+            elf_stub_cache: Arc::new(std::sync::Mutex::new(
+                crate::client::sysroot::ElfStubCache::new(),
+            )),
+            in_memory_blobs: std::sync::RwLock::new(InMemoryBlobCache::default()),
+            staging_dir: dir.path().join("staging"),
+            swept_staging_dirs: std::sync::Mutex::new(HashSet::new()),
+            prepare_action_unsupported: std::sync::Mutex::new(HashMap::new()),
+            c_object_cache_unsupported: std::sync::Mutex::new(HashMap::new()),
+            execute_c_unsupported: std::sync::Mutex::new(HashMap::new()),
+            build_telemetry: Mutex::new(BuildTelemetryAggregator::default()),
+            build_telemetry_unsupported: std::sync::Mutex::new(HashMap::new()),
+            bg_telemetry_in_flight: AtomicUsize::new(0),
+            bg_telemetry_notify: Notify::new(),
+            coordinator_rtt_ms: std::sync::Mutex::new(HashMap::new()),
+            sysroot_prewarm_started: std::sync::Mutex::new(HashSet::new()),
+            wan_rtt_threshold_ms: 10,
+            wan_zstd_level: 5,
+            shadow_negative_cache: std::sync::Mutex::new(HashMap::new()),
+            last_trial_notice_at: std::sync::Mutex::new(None),
+            runtime_meta: DaemonRuntimeMeta::for_test(),
+            local_ac: None,
+            registered_builds: std::sync::Mutex::new(HashMap::new()),
+            local_ac_verify: std::sync::Mutex::new(HashMap::new()),
+            local_ac_verify_notify: std::sync::Mutex::new(HashMap::new()),
+            verify_and_pin_unsupported: std::sync::Mutex::new(HashMap::new()),
+            local_cas: Some(Arc::clone(&cas)),
+            client_cas_key: "0123456789abcdef".to_string(),
+            client_cas_dir: Some(cas_dir.clone()),
+            overlays_dir: overlays_dir.clone(),
+            in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        });
+
+        let uds_listener = UnixListener::bind(&sock_path).unwrap();
+        let state_srv = Arc::clone(&state);
+        let uds_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = uds_listener.accept().await else {
+                    break;
+                };
+                let s = Arc::clone(&state_srv);
+                tokio::spawn(async move {
+                    let _ = handle_connection_with_guard(s, stream, None).await;
+                });
+            }
+        });
+
+        let client = DaemonClient::for_socket(&sock_path);
+
+        // 1. Empty EnsureCasBlobs returns overlays_dir + cas_enabled=true without coordinator connect.
+        let empty_out = client
+            .ensure_cas_blobs("http://127.0.0.1:1", vec![])
+            .await
+            .expect("empty ensure_cas_blobs should succeed");
+        assert!(empty_out.cas_enabled);
+        assert_eq!(empty_out.overlays_dir, overlays_dir);
+        assert!(empty_out.pinned.is_empty());
+        assert!(empty_out.missing_digests.is_empty());
+        assert!(empty_out.uds_claim_guard.is_none());
+
+        // 2. Request same digest with both is_executable=false and is_executable=true + missing digest.
+        let out = client
+            .ensure_cas_blobs(
+                &coord_url,
+                vec![
+                    CasBlobRequest {
+                        digest: digest.clone(),
+                        size_bytes: payload.len() as u64,
+                        is_executable: false,
+                    },
+                    CasBlobRequest {
+                        digest: digest.clone(),
+                        size_bytes: payload.len() as u64,
+                        is_executable: true,
+                    },
+                    CasBlobRequest {
+                        digest: missing_digest.clone(),
+                        size_bytes: 11,
+                        is_executable: false,
+                    },
+                ],
+            )
+            .await
+            .expect("ensure_cas_blobs should succeed");
+        assert!(out.cas_enabled);
+        assert_eq!(out.missing_digests, vec![missing_digest]);
+        assert_eq!(out.pinned.len(), 2);
+        assert!(out.uds_claim_guard.is_some());
+
+        // While uds_claim_guard is alive, blobs cannot be evicted.
+        assert_eq!(cas.evict_to_bytes(0), 0);
+
+        // DaemonInfo reflects client CAS fields and live stats.
+        let info = client
+            .get_info(Duration::from_secs(2))
+            .await
+            .expect("get_info should succeed");
+        assert_eq!(info.client_cas_key, "0123456789abcdef");
+        assert_eq!(info.client_cas_dir, Some(cas_dir));
+        assert_eq!(info.overlays_dir, overlays_dir);
+        assert_eq!(info.client_cas_blobs, 2);
+        assert_eq!(info.client_cas_bytes, (payload.len() as u64) * 2);
+
+        // Dropping UdsClaimGuard releases the daemon UDS connection and drops PinGuards.
+        drop(out);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if cas.evict_to_bytes(0) == 2 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "expected EnsureCasBlobs PinGuards to drop after UdsClaimGuard drop"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        uds_task.abort();
+        grpc_task.abort();
+        http_task.abort();
     }
 }

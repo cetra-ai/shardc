@@ -853,6 +853,11 @@ mod tests {
                         data_dir: active_data_dir,
                         socket_path: active_sock_clone,
                         transport_fingerprint: "test".to_string(),
+                        client_cas_key: String::new(),
+                        client_cas_dir: None,
+                        overlays_dir: PathBuf::new(),
+                        client_cas_blobs: 0,
+                        client_cas_bytes: 0,
                     };
                     write_test_frame(&mut stream, &DaemonResponse::Info(info))
                         .await

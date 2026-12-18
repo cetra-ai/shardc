@@ -239,6 +239,14 @@ pub async fn run_daemon_status(
                 println!("  warm channels: {}", info.connected_coordinators.len());
                 println!("  socket:        {}", info.socket_path.display());
                 println!("  cache dir:     {}", info.data_dir.display());
+                if let Some(ref cas_dir) = info.client_cas_dir {
+                    println!(
+                        "  local cas:     {} ({} blobs, {} bytes)",
+                        cas_dir.display(),
+                        info.client_cas_blobs,
+                        info.client_cas_bytes
+                    );
+                }
             }
             Ok(0)
         }

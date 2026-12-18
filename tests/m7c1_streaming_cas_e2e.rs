@@ -881,10 +881,11 @@ async fn m7c1_e2e_legacy_coordinator_download_blob_fallback_hydrates_large_stub(
     let dir = TempDir::new().unwrap();
     let data_dir = dir.path().join("client_data");
     let socket_path = dir.path().join("daemon.sock");
-    let daemon_cfg = Config {
+    let mut daemon_cfg = Config {
         data_dir: Some(data_dir),
         ..Config::default()
     };
+    daemon_cfg.client.local_cas_max_bytes = 0;
     let staging_dir = daemon_cfg.client_staging_dir();
     let daemon = TestDaemonHandle::spawn(daemon_cfg, socket_path.clone()).await;
 
