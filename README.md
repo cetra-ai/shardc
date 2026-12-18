@@ -32,11 +32,11 @@ Burst up to **512 cloud CPUs** with intra-crate LLVM CGU sharding, remote linkin
 </p>
 
 <details>
-<summary><strong>Full benchmark table (4c CI, 8t local &amp; 484c shardc, verified 0-hit cold)</strong></summary>
+<summary><strong>Full benchmark table (4c CI, 8t local &amp; 484c shardc: first-ever 0% cache &amp; shared cache on empty ./target)</strong></summary>
 
 <br />
 
-| Project | 4c CI | 8t Local | `shardc` Cold (0 hits) | `shardc` Warm (`rm -rf`) | Local `./target` |
+| Project | 4c CI | 8t Local | First-ever (0% cache) | Shared cache (empty `./target`) | Local `./target` |
 |---|---:|---:|---:|---:|---:|
 | **typst**<br><sub>`dev-fast`</sub> | 7m&nbsp;10s | 5m&nbsp;41s | **1m&nbsp;50s** *(3.9x)* | **12.0s** *(36x)* | 8.0&nbsp;GB → **1.1&nbsp;GB** |
 | **datafusion**<br><sub>`release-nonlto`</sub> | 9m&nbsp;50s | 7m&nbsp;38s | **3m&nbsp;16s** *(3.0x)* | **15.6s** *(38x)* | 2.1&nbsp;GB → **636&nbsp;MB** |
