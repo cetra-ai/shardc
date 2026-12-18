@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::server::TcpIncoming;
@@ -39,6 +39,10 @@ use crate::coordinator::auth::{
     TokenStore, TokenStoreError, TrialLimitViolation, now_unix_secs,
 };
 use crate::coordinator::prewarm::extract_prewarm_spec_from_request;
+use crate::coordinator::singleflight::{
+    RustFlightAccepted, RustFlightCompleted, RustFlightTerminal, RustFollowerGuard,
+    RustJoinOrStart, RustLeaderGuard, RustSingleflightKey, RustSubscriberGuard,
+};
 use crate::coordinator::state::{
     AdminWorkerSnapshot, AssignCJobOutcome, AssignDecision, AssignedCJob, AssignedJob, AssignedShard,
     CAS_PIN_GRACE, ClientShardsAssignment, CoordinatorState, DispatchAccess, JobEvent,
@@ -1239,7 +1243,7 @@ async fn try_lookup_c_object_in(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn lookup_action_cache_entry(
+async fn lookup_action_cache_entry_inner(
     state: &CoordinatorState,
     caller_namespace: &str,
     primary_key: &str,
@@ -1248,10 +1252,13 @@ async fn lookup_action_cache_entry(
     omit_output_blobs: bool,
     max_worker_glibc: Option<&GlibcVersion>,
     is_linked_binary: bool,
+    record_miss: bool,
 ) -> anyhow::Result<Option<(ActionResult, Vec<InlineBlob>, String)>> {
     if is_linked_binary && state.config.max_cached_binary_bytes == 0 {
-        state.record_cache_miss();
-        state.usage.record_ac_miss(caller_namespace);
+        if record_miss {
+            state.record_cache_miss();
+            state.usage.record_ac_miss(caller_namespace);
+        }
         return Ok(None);
     }
     if let Some((result, inline_blobs, is_public)) = try_lookup_single_key(
@@ -1303,9 +1310,61 @@ async fn lookup_action_cache_entry(
         state.usage.record_ac_hit(caller_namespace, is_public);
         return Ok(Some((result, inline_blobs, bc.to_string())));
     }
-    state.record_cache_miss();
-    state.usage.record_ac_miss(caller_namespace);
+    if record_miss {
+        state.record_cache_miss();
+        state.usage.record_ac_miss(caller_namespace);
+    }
     Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn lookup_action_cache_entry(
+    state: &CoordinatorState,
+    caller_namespace: &str,
+    primary_key: &str,
+    secondary_key: Option<&str>,
+    bitcode_key: Option<&str>,
+    omit_output_blobs: bool,
+    max_worker_glibc: Option<&GlibcVersion>,
+    is_linked_binary: bool,
+) -> anyhow::Result<Option<(ActionResult, Vec<InlineBlob>, String)>> {
+    lookup_action_cache_entry_inner(
+        state,
+        caller_namespace,
+        primary_key,
+        secondary_key,
+        bitcode_key,
+        omit_output_blobs,
+        max_worker_glibc,
+        is_linked_binary,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn lookup_action_cache_entry_without_miss_accounting(
+    state: &CoordinatorState,
+    caller_namespace: &str,
+    primary_key: &str,
+    secondary_key: Option<&str>,
+    bitcode_key: Option<&str>,
+    omit_output_blobs: bool,
+    max_worker_glibc: Option<&GlibcVersion>,
+    is_linked_binary: bool,
+) -> anyhow::Result<Option<(ActionResult, Vec<InlineBlob>, String)>> {
+    lookup_action_cache_entry_inner(
+        state,
+        caller_namespace,
+        primary_key,
+        secondary_key,
+        bitcode_key,
+        omit_output_blobs,
+        max_worker_glibc,
+        is_linked_binary,
+        false,
+    )
+    .await
 }
 
 async fn send_execute_event(
@@ -7234,6 +7293,356 @@ fn maybe_record_prewarm_miss(
     });
 }
 
+fn rust_singleflight_key(
+    caller_namespace: &str,
+    action_key: &str,
+    req: &ExecuteRequest,
+    sharding_eligible: bool,
+) -> Option<RustSingleflightKey> {
+    if should_skip_action_cache(req) {
+        return None;
+    }
+    let max_worker_glibc = if req.link_mode == LinkMode::WorkerNativeLibc as i32 {
+        req.max_worker_glibc.as_ref().map(|g| (g.major, g.minor))
+    } else {
+        None
+    };
+    Some(RustSingleflightKey {
+        namespace: caller_namespace.to_string(),
+        action_key: action_key.to_string(),
+        max_worker_glibc,
+        sharding_eligible,
+    })
+}
+
+fn record_deferred_rust_ac_miss(
+    state: &CoordinatorState,
+    caller_namespace: &str,
+    pending_ac_miss: &mut bool,
+) {
+    if std::mem::take(pending_ac_miss) {
+        state.record_cache_miss();
+        state.usage.record_ac_miss(caller_namespace);
+    }
+}
+
+enum RustFollowerOutcome {
+    Done,
+    Fallback,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive_rust_singleflight_follower(
+    state: &Arc<CoordinatorState>,
+    caller_namespace: &str,
+    max_pin_bytes: Option<u64>,
+    req: &ExecuteRequest,
+    tx: &mpsc::Sender<Result<ExecuteEvent, Status>>,
+    pending_ac_miss: &mut bool,
+    mut follower: RustFollowerGuard,
+) -> RustFollowerOutcome {
+    let mut sent_installing = false;
+    let mut sent_accepted = false;
+    let mut sent_pipelined = false;
+    let mut pipelined_inlined_digests: HashSet<String> = HashSet::new();
+
+    loop {
+        let snap = follower.state_rx().borrow_and_update().clone();
+
+        if let Some(term) = snap.terminal {
+            drop(follower);
+            match term {
+                RustFlightTerminal::Fallback => {
+                    if sent_pipelined {
+                        record_deferred_rust_ac_miss(state, caller_namespace, pending_ac_miss);
+                        let _ = send_execute_event(
+                            tx,
+                            execute_event::Event::UnavailableReason(
+                                "in-flight leader failed after pipelined metadata".to_string(),
+                            ),
+                        )
+                        .await;
+                        return RustFollowerOutcome::Done;
+                    }
+                    return RustFollowerOutcome::Fallback;
+                }
+                RustFlightTerminal::Completed(comp) => {
+                    if comp.result.exit_code == 0 {
+                        if !existing_action_outputs_present_in_cas(
+                            state,
+                            caller_namespace,
+                            &comp.result,
+                        ) {
+                            if sent_pipelined {
+                                record_deferred_rust_ac_miss(
+                                    state,
+                                    caller_namespace,
+                                    pending_ac_miss,
+                                );
+                                let _ = send_execute_event(
+                                    tx,
+                                    execute_event::Event::UnavailableReason(
+                                        "in-flight outputs evicted after pipelined metadata"
+                                            .to_string(),
+                                    ),
+                                )
+                                .await;
+                                return RustFollowerOutcome::Done;
+                            }
+                            return RustFollowerOutcome::Fallback;
+                        }
+                        state.pin_digests_for_session_in(
+                            caller_namespace,
+                            &req.session_id,
+                            max_pin_bytes,
+                            comp.result.outputs.iter().map(|o| o.digest.as_str()),
+                        );
+                        let cas = Arc::clone(&state.cas);
+                        let hot_cache = Arc::clone(&state.hot_cache);
+                        let outputs = comp.result.outputs.clone();
+                        let skip_digests = pipelined_inlined_digests.clone();
+                        let omit_output_blobs = req.omit_output_blobs;
+                        let out_inline_blobs = tokio::task::spawn_blocking(move || {
+                            collect_inline_outputs_blocking(
+                                cas,
+                                hot_cache,
+                                &outputs,
+                                HashMap::new(),
+                                &skip_digests,
+                                omit_output_blobs,
+                            )
+                        })
+                        .await
+                        .unwrap_or_default();
+                        *pending_ac_miss = false;
+                        state.record_cache_hit();
+                        state
+                            .usage
+                            .record_ac_hit(caller_namespace, caller_namespace == PUBLIC_NAMESPACE);
+                        let _ = send_completed_event(
+                            tx,
+                            comp.result,
+                            out_inline_blobs,
+                            0,
+                            comp.was_sharded,
+                            comp.executed_speed_score,
+                            Vec::new(),
+                            comp.matched_action_key,
+                        )
+                        .await;
+                    } else {
+                        record_deferred_rust_ac_miss(state, caller_namespace, pending_ac_miss);
+                        let _ = send_completed_event(
+                            tx,
+                            comp.result,
+                            Vec::new(),
+                            0,
+                            comp.was_sharded,
+                            comp.executed_speed_score,
+                            Vec::new(),
+                            None,
+                        )
+                        .await;
+                    }
+                    return RustFollowerOutcome::Done;
+                }
+            }
+        }
+
+        if !sent_installing
+            && !sent_accepted
+            && snap.accepted.is_none()
+            && let Some(inst) = snap.installing_toolchain
+        {
+            if !send_execute_event(tx, execute_event::Event::InstallingToolchain(inst)).await {
+                return RustFollowerOutcome::Done;
+            }
+            sent_installing = true;
+        }
+        if !sent_accepted
+            && let Some(acc) = snap.accepted
+        {
+            if !send_accepted_event(tx, acc.job_id, acc.slow_spillover, acc.is_sharded).await {
+                return RustFollowerOutcome::Done;
+            }
+            sent_accepted = true;
+        }
+        if !sent_pipelined
+            && let Some(pm) = snap.pipelined
+        {
+            sent_pipelined = true;
+            let out_inline = if let Some(meta) = pm.metadata.as_ref() {
+                state.pin_digests_for_session_in(
+                    caller_namespace,
+                    &req.session_id,
+                    max_pin_bytes,
+                    std::iter::once(meta.digest.as_str()),
+                );
+                if !(req.omit_output_blobs && crate::stub::is_stub_eligible_output(&meta.rel_path))
+                    && meta.size_bytes <= MAX_INLINE_OUTPUT_FILE_BYTES as u64
+                {
+                    let cas = Arc::clone(&state.cas);
+                    let hot_cache = Arc::clone(&state.hot_cache);
+                    let meta_clone = meta.clone();
+                    let blobs = tokio::task::spawn_blocking(move || {
+                        collect_inline_outputs_blocking(
+                            cas,
+                            hot_cache,
+                            std::slice::from_ref(&meta_clone),
+                            HashMap::new(),
+                            &HashSet::new(),
+                            false,
+                        )
+                    })
+                    .await
+                    .unwrap_or_default();
+                    if !blobs.is_empty() {
+                        pipelined_inlined_digests.insert(meta.digest.clone());
+                    }
+                    blobs
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            if !send_execute_event_with_blobs(
+                tx,
+                execute_event::Event::PipelinedMetadata(pm),
+                out_inline,
+            )
+            .await
+            {
+                return RustFollowerOutcome::Done;
+            }
+        }
+
+        tokio::select! {
+            _ = tx.closed() => return RustFollowerOutcome::Done,
+            res = follower.state_rx().changed() => {
+                if res.is_err() {
+                    drop(follower);
+                    if sent_pipelined {
+                        record_deferred_rust_ac_miss(state, caller_namespace, pending_ac_miss);
+                        let _ = send_execute_event(
+                            tx,
+                            execute_event::Event::UnavailableReason(
+                                "in-flight leader disconnected after pipelined metadata".to_string(),
+                            ),
+                        )
+                        .await;
+                        return RustFollowerOutcome::Done;
+                    }
+                    return RustFollowerOutcome::Fallback;
+                }
+            }
+        }
+    }
+}
+
+async fn drive_rust_singleflight_broker(
+    state: Arc<CoordinatorState>,
+    caller_namespace: String,
+    mut broker_rx: mpsc::Receiver<Result<ExecuteEvent, Status>>,
+    leader: RustLeaderGuard,
+    mut leader_sub: Option<RustSubscriberGuard>,
+    mut all_gone_rx: watch::Receiver<bool>,
+    leader_tx: mpsc::Sender<Result<ExecuteEvent, Status>>,
+) {
+    let mut leader_alive = true;
+    let mut leader_opt = Some(leader);
+
+    loop {
+        let ev = tokio::select! {
+            _ = async { let _ = all_gone_rx.wait_for(|&gone| gone).await; } => {
+                break;
+            }
+            _ = leader_tx.closed(), if leader_alive => {
+                leader_alive = false;
+                leader_sub.take();
+                continue;
+            }
+            maybe_ev = broker_rx.recv() => {
+                match maybe_ev {
+                    Some(ev) => ev,
+                    None => break,
+                }
+            }
+        };
+        let mut is_terminal = false;
+        match &ev {
+            Ok(ee) => match ee.event.as_ref() {
+                Some(execute_event::Event::InstallingToolchain(inst)) => {
+                    if let Some(l) = leader_opt.as_ref() {
+                        l.set_installing_toolchain(inst.clone());
+                    }
+                }
+                Some(execute_event::Event::AcceptedJobId(job_id)) => {
+                    if let Some(l) = leader_opt.as_ref() {
+                        l.set_accepted(RustFlightAccepted {
+                            job_id: job_id.clone(),
+                            slow_spillover: ee.slow_spillover,
+                            is_sharded: ee.is_sharded,
+                        });
+                    }
+                }
+                Some(execute_event::Event::PipelinedMetadata(pm)) => {
+                    if let Some(l) = leader_opt.as_ref() {
+                        l.set_pipelined(pm.clone());
+                    }
+                }
+                Some(execute_event::Event::Completed(result)) => {
+                    is_terminal = true;
+                    let shareable = result.exit_code != 0
+                        || ee.matched_action_key.is_some()
+                        || existing_action_outputs_present_in_cas(
+                            &state,
+                            &caller_namespace,
+                            result,
+                        );
+                    if let Some(l) = leader_opt.take() {
+                        if shareable {
+                            l.finish(RustFlightTerminal::Completed(RustFlightCompleted {
+                                result: result.clone(),
+                                matched_action_key: ee.matched_action_key.clone(),
+                                was_sharded: ee.was_sharded,
+                                executed_speed_score: ee.executed_speed_score,
+                            }));
+                        } else {
+                            l.finish(RustFlightTerminal::Fallback);
+                        }
+                    }
+                }
+                Some(
+                    execute_event::Event::TryLocalReason(_)
+                    | execute_event::Event::UnavailableReason(_)
+                    | execute_event::Event::LinkFallback(_)
+                    | execute_event::Event::MissingBlobs(_),
+                )
+                | None => {
+                    is_terminal = true;
+                    if let Some(l) = leader_opt.take() {
+                        l.finish(RustFlightTerminal::Fallback);
+                    }
+                }
+            },
+            Err(_) => {
+                is_terminal = true;
+                if let Some(l) = leader_opt.take() {
+                    l.finish(RustFlightTerminal::Fallback);
+                }
+            }
+        }
+        if leader_alive && leader_tx.send(ev).await.is_err() {
+            leader_alive = false;
+            leader_sub.take();
+        }
+        if is_terminal {
+            break;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_execute_task(
     state: Arc<CoordinatorState>,
@@ -7249,6 +7658,7 @@ async fn run_execute_task(
     let secondary_key = compute_sharded_action_key(&req);
     let bitcode_sharding = analyze_bitcode_sharding(&req);
     let bitcode_key = compute_bitcode_sharded_action_key(&req);
+    let mut pending_ac_miss = false;
 
     if !should_skip_action_cache(&req) {
         let max_worker_glibc = if req.link_mode == LinkMode::WorkerNativeLibc as i32 {
@@ -7256,7 +7666,7 @@ async fn run_execute_task(
         } else {
             None
         };
-        match lookup_action_cache_entry(
+        match lookup_action_cache_entry_without_miss_accounting(
             &state,
             &caller_namespace,
             &action_key,
@@ -7288,11 +7698,38 @@ async fn run_execute_task(
                 .await;
                 return;
             }
-            Ok(None) => {}
+            Ok(None) => {
+                pending_ac_miss = true;
+            }
             Err(e) => {
                 tracing::warn!(%action_key, error = %e, "action cache lookup failed");
             }
         }
+    }
+
+    let sf_key = rust_singleflight_key(
+        &caller_namespace,
+        &action_key,
+        &req,
+        sharding.eligible || bitcode_sharding.eligible,
+    );
+    if let Some(ref key) = sf_key
+        && let Some(follower) = state.in_flight_compiles.try_join_rust(key)
+        && matches!(
+            drive_rust_singleflight_follower(
+                &state,
+                &caller_namespace,
+                max_pin_bytes,
+                &req,
+                &tx,
+                &mut pending_ac_miss,
+                follower,
+            )
+            .await,
+            RustFollowerOutcome::Done
+        )
+    {
+        return;
     }
 
     let _inline_input_pins = if !req.inline_inputs.is_empty() {
@@ -7310,6 +7747,7 @@ async fn run_execute_task(
                     true,
                     false,
                 ) {
+                    record_deferred_rust_ac_miss(&state, &caller_namespace, &mut pending_ac_miss);
                     let _ = send_execute_event(
                         &tx,
                         execute_event::Event::UnavailableReason(format!(
@@ -7325,6 +7763,7 @@ async fn run_execute_task(
                 pins
             }
             Ok(Err(err)) => {
+                record_deferred_rust_ac_miss(&state, &caller_namespace, &mut pending_ac_miss);
                 let _ = send_execute_event(
                     &tx,
                     execute_event::Event::UnavailableReason(format!(
@@ -7335,6 +7774,7 @@ async fn run_execute_task(
                 return;
             }
             Err(err) => {
+                record_deferred_rust_ac_miss(&state, &caller_namespace, &mut pending_ac_miss);
                 let _ = send_execute_event(
                     &tx,
                     execute_event::Event::UnavailableReason(format!(
@@ -7359,6 +7799,7 @@ async fn run_execute_task(
     {
         Ok(pins) => pins,
         Err(missing_digests) => {
+            record_deferred_rust_ac_miss(&state, &caller_namespace, &mut pending_ac_miss);
             let _ = send_execute_event(
                 &tx,
                 execute_event::Event::MissingBlobs(MissingBlobsEvent {
@@ -7377,6 +7818,114 @@ async fn run_execute_task(
         manifest_blob_digests(&req.input_manifest),
     );
     strip_oversized_inline_inputs_for_worker(&mut req.inline_inputs);
+
+    if let Some(key) = sf_key {
+        match state.in_flight_compiles.join_or_start_rust(key) {
+            RustJoinOrStart::Follower(follower) => {
+                if matches!(
+                    drive_rust_singleflight_follower(
+                        &state,
+                        &caller_namespace,
+                        max_pin_bytes,
+                        &req,
+                        &tx,
+                        &mut pending_ac_miss,
+                        follower,
+                    )
+                    .await,
+                    RustFollowerOutcome::Done
+                ) {
+                    return;
+                }
+                record_deferred_rust_ac_miss(&state, &caller_namespace, &mut pending_ac_miss);
+                run_execute_dispatch_body(
+                    state,
+                    caller_namespace,
+                    max_pin_bytes,
+                    access,
+                    is_tenant,
+                    req,
+                    action_key,
+                    sharding,
+                    secondary_key,
+                    bitcode_sharding,
+                    bitcode_key,
+                    _pins_guard,
+                    tx,
+                )
+                .await;
+            }
+            RustJoinOrStart::Leader {
+                leader,
+                subscriber,
+                all_gone_rx,
+            } => {
+                record_deferred_rust_ac_miss(&state, &caller_namespace, &mut pending_ac_miss);
+                let (broker_tx, broker_rx) = mpsc::channel(32);
+                tokio::spawn(run_execute_dispatch_body(
+                    Arc::clone(&state),
+                    caller_namespace.clone(),
+                    max_pin_bytes,
+                    access,
+                    is_tenant,
+                    req,
+                    action_key,
+                    sharding,
+                    secondary_key,
+                    bitcode_sharding,
+                    bitcode_key,
+                    _pins_guard,
+                    broker_tx,
+                ));
+                drive_rust_singleflight_broker(
+                    state,
+                    caller_namespace,
+                    broker_rx,
+                    leader,
+                    Some(subscriber),
+                    all_gone_rx,
+                    tx,
+                )
+                .await;
+            }
+        }
+    } else {
+        record_deferred_rust_ac_miss(&state, &caller_namespace, &mut pending_ac_miss);
+        run_execute_dispatch_body(
+            state,
+            caller_namespace,
+            max_pin_bytes,
+            access,
+            is_tenant,
+            req,
+            action_key,
+            sharding,
+            secondary_key,
+            bitcode_sharding,
+            bitcode_key,
+            _pins_guard,
+            tx,
+        )
+        .await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_execute_dispatch_body(
+    state: Arc<CoordinatorState>,
+    caller_namespace: String,
+    max_pin_bytes: Option<u64>,
+    access: DispatchAccess,
+    is_tenant: bool,
+    req: ExecuteRequest,
+    action_key: String,
+    sharding: crate::action_key::CguShardingAnalysis,
+    secondary_key: Option<String>,
+    bitcode_sharding: crate::action_key::BitcodeShardingAnalysis,
+    bitcode_key: Option<String>,
+    _pins_guard: Vec<PinGuard>,
+    tx: mpsc::Sender<Result<ExecuteEvent, Status>>,
+) {
 
     let mut exclude_worker_id: Option<String> = None;
     let mut last_failure_reason: Option<String> = None;
@@ -15796,7 +16345,10 @@ mod tests {
 
         // 3. While w-lld is busy, a second ClientVirtualSysroot request waits in wait_queue
         //    instead of dispatching to idle w-no-bundle / w-no-lld, then wakes on w-lld!
-        let mut s_bin2 = exec.execute(cross_bin_req.clone()).await.unwrap().into_inner();
+        let mut cross_bin_req_2 = cross_bin_req.clone();
+        cross_bin_req_2.normalized_args.push("--cfg".to_string());
+        cross_bin_req_2.normalized_args.push("bin2".to_string());
+        let mut s_bin2 = exec.execute(cross_bin_req_2).await.unwrap().into_inner();
         assert!(
             tokio::time::timeout(Duration::from_millis(50), w_nb_rx.message())
                 .await
