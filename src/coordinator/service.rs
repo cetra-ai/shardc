@@ -5902,6 +5902,7 @@ async fn run_bitcode_sharded_attempt(
     bitcode_key: Option<&str>,
     analysis: &BitcodeShardingAnalysis,
     shard0: AssignedJob,
+    min_memory_bytes: u64,
 ) -> ShardedAttemptOutcome {
     let AssignedJob {
         job_id: parent_job_id,
@@ -5956,7 +5957,7 @@ async fn run_bitcode_sharded_attempt(
             parallel_frontend_threads: shard0_parallel_frontend_threads,
             cpu_slots: shard0_cpu_slots,
             tenant_id: caller_namespace.to_string(),
-            min_memory_bytes: 0,
+            min_memory_bytes,
         })),
     };
     let send_res = tokio::select! {
@@ -6360,7 +6361,8 @@ async fn run_bitcode_sharded_attempt(
                                 .unwrap_or(
                                     crate::config::DEFAULT_JOB_MEMORY_BASE_BYTES
                                         + crate::config::DEFAULT_JOB_MEMORY_PER_SLOT_BYTES,
-                                );
+                                )
+                                .max(min_memory_bytes);
                             let failed_worker_id = (shard0_max_job_memory_bytes <= failed_limit)
                                 .then_some(shard0_worker_id.clone());
                             let total_cpu_ms = peer_cpu_ms
@@ -7388,7 +7390,12 @@ async fn run_execute_task(
         && crate::coordinator::state::should_try_bitcode_sharding(&state.config, &req)
         && let Some(shard0) = state.try_assign_bitcode_shard0_with_access(&req, &access)
     {
-        match run_bitcode_sharded_attempt(
+        let shard0_min_memory_bytes = if shard0.max_job_memory_bytes > 0 {
+            crate::config::HIGH_MEMORY_JOB_FLOOR_BYTES.min(shard0.max_job_memory_bytes)
+        } else {
+            crate::config::HIGH_MEMORY_JOB_FLOOR_BYTES
+        };
+        let mut outcome = run_bitcode_sharded_attempt(
             &state,
             &caller_namespace,
             max_pin_bytes,
@@ -7399,9 +7406,75 @@ async fn run_execute_task(
             bitcode_key.as_deref(),
             &bitcode_sharding,
             shard0,
+            shard0_min_memory_bytes,
         )
-        .await
+        .await;
+        if let ShardedAttemptOutcome::FallbackUnsharded {
+            reason: prev_reason,
+            failed_worker_id: prev_failed_worker_id,
+            disable_parallel_frontend: prev_disable_pf,
+            oom_min_memory_bytes: prev_oom_min_memory_bytes,
+            saved_oom_result: prev_saved_oom_result,
+        } = outcome
         {
+            if prev_oom_min_memory_bytes > 0
+                && let Some(retry_shard0) = state.try_assign_bitcode_shard0_with_memory_policy(
+                    &req,
+                    &access,
+                    prev_failed_worker_id.as_deref(),
+                    prev_oom_min_memory_bytes,
+                )
+            {
+                let retry_min_memory_bytes = retry_shard0
+                    .max_job_memory_bytes
+                    .max(prev_oom_min_memory_bytes);
+                tracing::warn!(
+                    %action_key,
+                    worker_id = %retry_shard0.worker_id,
+                    retry_min_memory_mib = retry_min_memory_bytes / (1024 * 1024),
+                    "retrying bitcode shard0 with elevated memory floor after OOM"
+                );
+                outcome = match run_bitcode_sharded_attempt(
+                    &state,
+                    &caller_namespace,
+                    max_pin_bytes,
+                    &access,
+                    is_tenant,
+                    &tx,
+                    &req,
+                    bitcode_key.as_deref(),
+                    &bitcode_sharding,
+                    retry_shard0,
+                    retry_min_memory_bytes,
+                )
+                .await
+                {
+                    ShardedAttemptOutcome::FallbackUnsharded {
+                        reason,
+                        failed_worker_id,
+                        disable_parallel_frontend,
+                        oom_min_memory_bytes,
+                        saved_oom_result,
+                    } => ShardedAttemptOutcome::FallbackUnsharded {
+                        reason,
+                        failed_worker_id: failed_worker_id.or(prev_failed_worker_id),
+                        disable_parallel_frontend: disable_parallel_frontend || prev_disable_pf,
+                        oom_min_memory_bytes: oom_min_memory_bytes.max(prev_oom_min_memory_bytes),
+                        saved_oom_result: saved_oom_result.or(prev_saved_oom_result),
+                    },
+                    other => other,
+                };
+            } else {
+                outcome = ShardedAttemptOutcome::FallbackUnsharded {
+                    reason: prev_reason,
+                    failed_worker_id: prev_failed_worker_id,
+                    disable_parallel_frontend: prev_disable_pf,
+                    oom_min_memory_bytes: prev_oom_min_memory_bytes,
+                    saved_oom_result: prev_saved_oom_result,
+                };
+            }
+        }
+        match outcome {
             ShardedAttemptOutcome::Done | ShardedAttemptOutcome::ClientDisconnected => return,
             ShardedAttemptOutcome::FallbackUnsharded {
                 reason,
@@ -26650,5 +26723,312 @@ mod tests {
         assert_eq!(renew.cache_epoch, boot.cache_epoch);
         assert!(!renew.epoch_mismatch);
         assert!(!renew.lease_created);
+    }
+
+    #[tokio::test]
+    async fn bitcode_shard0_prefers_high_memory_worker_and_retries_sharded_on_oom() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.enable_bitcode_sharding = true;
+        })
+        .await;
+        let mut client = exec_client(coord.channel.clone());
+
+        let (s0_tc, arm_tc, mut req) = sample_virtual_sysroot_bitcode_fixture(&coord);
+        req.estimated_duration_ms = 0;
+        req.is_workspace_crate = true;
+        req.source_bytes = 128 * 1024;
+        let glibc = req.client_glibc;
+
+        let connect_worker = |id: String,
+                              speed_score: f64,
+                              max_job_memory_bytes: u64,
+                              supports_tree_bundles: bool,
+                              toolchains: Vec<ToolchainInfo>,
+                              glibc_version: Option<GlibcVersion>| {
+            let ch = coord.channel.clone();
+            async move {
+                let mut wc = worker_client(ch);
+                let (tx, rx) = mpsc::channel(32);
+                tx.send(WorkerToCoordinator {
+                    msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                        worker_id: id.clone(),
+                        cpu_cores: 4,
+                        max_concurrent_jobs: 4,
+                        toolchains,
+                        glibc_version,
+                        auto_install_toolchains: false,
+                        speed_score,
+                        rtt_ms: 0.0,
+                        supports_tree_bundles,
+                        supports_native_linking: false,
+                        cas_advertise_url: String::new(),
+                        supports_conditional_overlapped_upload: false,
+                        max_job_memory_bytes,
+                        ..Default::default()
+                    })),
+                })
+                .await
+                .unwrap();
+                let mut resp_stream = wc
+                    .worker_session(ReceiverStream::new(rx))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                match resp_stream.message().await.unwrap().unwrap().msg {
+                    Some(coordinator_to_worker::Msg::Registered(reg)) => {
+                        assert_eq!(reg.worker_id, id);
+                    }
+                    other => panic!("expected WorkerRegistered, got {other:?}"),
+                }
+                (tx, resp_stream)
+            }
+        };
+
+        let (_w4_tx, _w4_rx) = connect_worker(
+            "w-4g-fast".to_string(),
+            30.0,
+            4 * GIB,
+            true,
+            vec![s0_tc.clone()],
+            glibc,
+        )
+        .await;
+        let (w16_tx, mut w16_rx) = connect_worker(
+            "w-16g-slow".to_string(),
+            10.0,
+            16 * GIB,
+            true,
+            vec![s0_tc],
+            glibc,
+        )
+        .await;
+        let (_arm_tx, _arm_rx) = connect_worker(
+            "w-arm-cgu".to_string(),
+            15.0,
+            4 * GIB,
+            false,
+            vec![arm_tc],
+            None,
+        )
+        .await;
+
+        let mut stream = client.execute(req).await.unwrap().into_inner();
+        let assign0 = recv_assign_job(&mut w16_rx).await;
+        assert!(assign0.bitcode_shard_spec.is_some());
+        assert_eq!(assign0.min_memory_bytes, 8 * GIB);
+
+        // Attempt 0 OOM-kills at 8192 MiB.
+        w16_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: assign0.job_id,
+                    result: Some(ActionResult {
+                        exit_code: 137,
+                        stdout: Vec::new(),
+                        stderr: b"shardc: compilation exceeded worker memory limit (8192 MiB)\n"
+                            .to_vec(),
+                        outputs: Vec::new(),
+                        linked_glibc: None,
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
+                        embeds_canonical_src_path: false,
+                        embeds_canonical_out_path: false,
+                    }),
+                    inline_outputs: Vec::new(),
+                    duration_ms: 20,
+                })),
+            })
+            .await
+            .unwrap();
+
+        // Attempt 1 stays bitcode-sharded on w-16g-slow with min_memory_bytes == 16 GiB.
+        let assign1 = recv_assign_job(&mut w16_rx).await;
+        assert!(assign1.bitcode_shard_spec.is_some());
+        assert_eq!(assign1.min_memory_bytes, 16 * GIB);
+
+        let bin_bytes = b"\x7fELF-sharded-ok".to_vec();
+        let bin_digest = blake3::hash(&bin_bytes).to_hex().to_string();
+        w16_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: assign1.job_id,
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        outputs: vec![OutputFile {
+                            rel_path: "app".to_string(),
+                            digest: bin_digest.clone(),
+                            size_bytes: bin_bytes.len() as u64,
+                            is_executable: true,
+                        }],
+                        linked_glibc: None,
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
+                        embeds_canonical_src_path: false,
+                        embeds_canonical_out_path: false,
+                    }),
+                    inline_outputs: vec![encode_inline_blob(bin_digest, bin_bytes)],
+                    duration_ms: 30,
+                })),
+            })
+            .await
+            .unwrap();
+
+        match recv_terminal_event(&mut stream).await {
+            execute_event::Event::Completed(res) => assert_eq!(res.exit_code, 0),
+            other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn bitcode_shard0_oom_on_small_worker_retries_sharded_on_larger_worker_and_preserves_oom_on_fallback()
+    {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.enable_bitcode_sharding = true;
+        })
+        .await;
+        let mut client = exec_client(coord.channel.clone());
+
+        let (s0_tc, arm_tc, mut req) = sample_virtual_sysroot_bitcode_fixture(&coord);
+        req.estimated_duration_ms = 0;
+        req.is_workspace_crate = true;
+        req.source_bytes = 128 * 1024;
+        let glibc = req.client_glibc;
+
+        let connect_worker = |id: String,
+                              speed_score: f64,
+                              max_job_memory_bytes: u64,
+                              supports_tree_bundles: bool,
+                              toolchains: Vec<ToolchainInfo>,
+                              glibc_version: Option<GlibcVersion>| {
+            let ch = coord.channel.clone();
+            async move {
+                let mut wc = worker_client(ch);
+                let (tx, rx) = mpsc::channel(32);
+                tx.send(WorkerToCoordinator {
+                    msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                        worker_id: id.clone(),
+                        cpu_cores: 4,
+                        max_concurrent_jobs: 4,
+                        toolchains,
+                        glibc_version,
+                        auto_install_toolchains: false,
+                        speed_score,
+                        rtt_ms: 0.0,
+                        supports_tree_bundles,
+                        supports_native_linking: false,
+                        cas_advertise_url: String::new(),
+                        supports_conditional_overlapped_upload: false,
+                        max_job_memory_bytes,
+                        ..Default::default()
+                    })),
+                })
+                .await
+                .unwrap();
+                let mut resp_stream = wc
+                    .worker_session(ReceiverStream::new(rx))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                match resp_stream.message().await.unwrap().unwrap().msg {
+                    Some(coordinator_to_worker::Msg::Registered(reg)) => {
+                        assert_eq!(reg.worker_id, id);
+                    }
+                    other => panic!("expected WorkerRegistered, got {other:?}"),
+                }
+                (tx, resp_stream)
+            }
+        };
+
+        // Start with only a 4 GiB worker + CGU peer so Attempt 0 lands on 4 GiB.
+        let (w4_tx, mut w4_rx) = connect_worker(
+            "w-4g".to_string(),
+            30.0,
+            4 * GIB,
+            true,
+            vec![s0_tc.clone()],
+            glibc,
+        )
+        .await;
+        let (_arm_tx, _arm_rx) = connect_worker(
+            "w-arm-cgu".to_string(),
+            15.0,
+            4 * GIB,
+            false,
+            vec![arm_tc],
+            None,
+        )
+        .await;
+
+        let mut stream = client.execute(req).await.unwrap().into_inner();
+        let assign0 = recv_assign_job(&mut w4_rx).await;
+        assert!(assign0.bitcode_shard_spec.is_some());
+        assert_eq!(assign0.min_memory_bytes, 4 * GIB);
+
+        // Register a 16 GiB worker after Attempt 0 is assigned, then fail Attempt 0 with 4096 MiB OOM.
+        let (w16_tx, mut w16_rx) = connect_worker(
+            "w-16g".to_string(),
+            10.0,
+            16 * GIB,
+            true,
+            vec![s0_tc],
+            glibc,
+        )
+        .await;
+
+        w4_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: assign0.job_id,
+                    result: Some(ActionResult {
+                        exit_code: 137,
+                        stdout: Vec::new(),
+                        stderr: b"shardc: compilation exceeded worker memory limit (4096 MiB)\n"
+                            .to_vec(),
+                        outputs: Vec::new(),
+                        linked_glibc: None,
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
+                        embeds_canonical_src_path: false,
+                        embeds_canonical_out_path: false,
+                    }),
+                    inline_outputs: Vec::new(),
+                    duration_ms: 20,
+                })),
+            })
+            .await
+            .unwrap();
+
+        // Attempt 1 retries sharded on w-16g with 16 GiB floor.
+        let assign1 = recv_assign_job(&mut w16_rx).await;
+        assert!(assign1.bitcode_shard_spec.is_some());
+        assert_eq!(assign1.min_memory_bytes, 16 * GIB);
+
+        // Disconnect w-16g (non-OOM transport failure).
+        drop(w16_tx);
+        drop(w16_rx);
+
+        // Unsharded fallback must preserve oom_min_memory_bytes > 4096 MiB (so w-4g is NOT retried)
+        // and return the saved Attempt-0 OOM result.
+        match recv_terminal_event(&mut stream).await {
+            execute_event::Event::Completed(res) => {
+                assert_eq!(res.exit_code, 137);
+                let stderr = String::from_utf8_lossy(&res.stderr);
+                assert!(
+                    stderr.contains("4096 MiB"),
+                    "expected saved Attempt-0 OOM result, got stderr: {stderr}"
+                );
+            }
+            other => panic!("expected saved OOM Completed event, got {other:?}"),
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), w4_rx.message())
+                .await
+                .is_err(),
+            "w-4g must not receive an unsharded fallback job after 4096 MiB OOM"
+        );
     }
 }

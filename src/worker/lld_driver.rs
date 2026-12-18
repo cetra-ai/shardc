@@ -1489,8 +1489,12 @@ fn swap_bitcode_objects_over_uds(
             sock_path.display()
         )
     })?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(600)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(600)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(
+        crate::config::DEFAULT_WORKER_JOB_TIMEOUT_SECS,
+    )));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(
+        crate::config::DEFAULT_WORKER_JOB_TIMEOUT_SECS,
+    )));
 
     let req = LldBitcodeSwapRequest { bitcode_objects };
     let mut payload = serde_json::to_string(&req)

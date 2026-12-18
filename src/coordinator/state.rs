@@ -3965,6 +3965,16 @@ impl CoordinatorState {
         req: &ExecuteRequest,
         access: &DispatchAccess,
     ) -> Option<AssignedJob> {
+        self.try_assign_bitcode_shard0_with_memory_policy(req, access, None, 0)
+    }
+
+    pub fn try_assign_bitcode_shard0_with_memory_policy(
+        &self,
+        req: &ExecuteRequest,
+        access: &DispatchAccess,
+        exclude_worker_id: Option<&str>,
+        min_job_memory_bytes: u64,
+    ) -> Option<AssignedJob> {
         if req.driver_kind != crate::proto::DriverKind::Rustc as i32 {
             return None;
         }
@@ -4014,6 +4024,9 @@ impl CoordinatorState {
             .filter(|w| {
                 !w.draining
                     && worker_matches_access(w, access)
+                    && exclude_worker_id.is_none_or(|ex| w.worker_id != ex)
+                    && (min_job_memory_bytes == 0
+                        || w.max_job_memory_bytes >= min_job_memory_bytes)
                     && worker_matches_spec(
                         w,
                         &req.rustc_release,
@@ -4068,14 +4081,18 @@ impl CoordinatorState {
             .min_by(|a, b| {
                 let a_free = (a.max_concurrent_jobs as usize).saturating_sub(worker_active_load(a));
                 let b_free = (b.max_concurrent_jobs as usize).saturating_sub(worker_active_load(b));
-                cmp_single_job_worker(
-                    a,
-                    a_free,
-                    b,
-                    b_free,
-                    unit_work_ms,
-                    Some(access.namespace.as_str()),
-                )
+                b.max_job_memory_bytes
+                    .cmp(&a.max_job_memory_bytes)
+                    .then_with(|| {
+                        cmp_single_job_worker(
+                            a,
+                            a_free,
+                            b,
+                            b_free,
+                            unit_work_ms,
+                            Some(access.namespace.as_str()),
+                        )
+                    })
             })
             .map(|w| w.worker_id.clone())?;
 
@@ -18874,5 +18891,104 @@ mod tests {
             other => panic!("expected NoEligibleWorker with auto_install_targets, got {other:?}"),
         }
         assert!(state.has_matching_in_flight_auto_install(&missing_tc_req, &access));
+    }
+
+    #[test]
+    fn try_assign_bitcode_shard0_with_memory_policy_prefers_high_memory_and_keeps_small_peer() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let (_dir, state) = test_state();
+        let access = state.legacy_dispatch_access();
+
+        let commit = "abcdef1234567890".to_string();
+        let llvm_ver = "21.1".to_string();
+        let x86_tc = ToolchainInfo {
+            rustc_release: "1.99.0".to_string(),
+            commit_hash: commit.clone(),
+            commit_date: "2026-11-03".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: llvm_ver.clone(),
+            target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+            cgu_sharding_supported: false,
+            supports_sysroot_lld_linking: false,
+            bitcode_sharding_supported: true,
+            llvm_targets: vec!["x86_64".to_string()],
+            parallel_frontend_supported: false,
+            cranelift_supported: false,
+            supports_darwin_lld_linking: false,
+            clippy_supported: false,
+            rustdoc_supported: false,
+        };
+
+        let mut req = sharding_request();
+        req.rustc_release = "1.99.0".to_string();
+        req.rustc_commit_hash = commit;
+        req.host_triple = "x86_64-unknown-linux-gnu".to_string();
+        req.target_triple = "x86_64-unknown-linux-gnu".to_string();
+        req.llvm_version = llvm_ver;
+        req.client_glibc = Some(GlibcVersion {
+            major: 2,
+            minor: 35,
+        });
+
+        let reg_worker = |id: &str, speed_score: f64, max_job_memory_bytes: u64| {
+            let sid = state.alloc_session_id();
+            let (tx, _rx) = mpsc::channel(32);
+            let (sd_tx, _sd_rx) = oneshot::channel();
+            state.register_worker(
+                sid,
+                WorkerRegister {
+                    worker_id: id.to_string(),
+                    cpu_cores: 4,
+                    max_concurrent_jobs: 4,
+                    toolchains: vec![x86_tc.clone()],
+                    glibc_version: Some(GlibcVersion {
+                        major: 2,
+                        minor: 39,
+                    }),
+                    auto_install_toolchains: false,
+                    speed_score,
+                    rtt_ms: 0.0,
+                    supports_tree_bundles: false,
+                    supports_native_linking: false,
+                    cas_advertise_url: String::new(),
+                    supports_conditional_overlapped_upload: false,
+                    max_job_memory_bytes,
+                    ..Default::default()
+                },
+                tx,
+                sd_tx,
+            );
+            sid
+        };
+
+        let _sid_4g = reg_worker("w-4g", 30.0, 4 * GIB);
+        let sid_16g = reg_worker("w-16g", 10.0, 16 * GIB);
+
+        // Attempt 0 prefers the 16 GiB worker despite lower speed_score (10 vs 30).
+        let j0 = state
+            .try_assign_bitcode_shard0_with_access(&req, &access)
+            .expect("Attempt 0 should assign shard0");
+        assert_eq!(j0.worker_id, "w-16g");
+        assert_eq!(j0.max_job_memory_bytes, 16 * GIB);
+        state.finish_job(sid_16g, &j0.job_id, JobEvent::Failed("reset".to_string()));
+
+        // With min_job_memory_bytes = 8 GiB + 1, w-16g still qualifies and keeps w-4g as CGU peer.
+        let j1 = state
+            .try_assign_bitcode_shard0_with_memory_policy(&req, &access, None, 8 * GIB + 1)
+            .expect("w-16g should still match with w-4g as CGU peer");
+        assert_eq!(j1.worker_id, "w-16g");
+        state.finish_job(sid_16g, &j1.job_id, JobEvent::Failed("reset".to_string()));
+
+        // Excluding w-16g with min_job_memory_bytes = 8 GiB + 1 leaves only w-4g, so None.
+        assert!(
+            state
+                .try_assign_bitcode_shard0_with_memory_policy(
+                    &req,
+                    &access,
+                    Some("w-16g"),
+                    8 * GIB + 1,
+                )
+                .is_none()
+        );
     }
 }

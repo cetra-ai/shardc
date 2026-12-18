@@ -62,6 +62,9 @@ pub const MAX_ALLOWED_CPU_SLOTS_PER_JOB: u32 = 64;
 pub const CGROUP_CPU_MODE_AUTO: &str = "auto";
 pub const CGROUP_CPU_MODE_REQUIRED: &str = "required";
 pub const CGROUP_CPU_MODE_OFF: &str = "off";
+pub const DEFAULT_WORKER_JOB_TIMEOUT_SECS: u64 = 1200;
+pub const MIN_WORKER_JOB_TIMEOUT_SECS: u64 = 1;
+pub const MAX_WORKER_JOB_TIMEOUT_SECS: u64 = 7200;
 pub const DEFAULT_WORKER_DRAIN_TIMEOUT_SECS: u64 = 110;
 pub const MIN_WORKER_DRAIN_TIMEOUT_SECS: u64 = 1;
 pub const MAX_WORKER_DRAIN_TIMEOUT_SECS: u64 = 3600;
@@ -480,7 +483,7 @@ impl Default for WorkerConfig {
             work_dir: None,
             cas_max_bytes: 20 * 1024 * 1024 * 1024,
             max_concurrent_jobs: default_worker_max_concurrent_jobs(),
-            job_timeout_secs: 600,
+            job_timeout_secs: DEFAULT_WORKER_JOB_TIMEOUT_SECS,
             allow_root: false,
             auto_install_toolchains: false,
             max_auto_installed_toolchains: DEFAULT_MAX_AUTO_INSTALLED_TOOLCHAINS,
@@ -1129,6 +1132,10 @@ impl Config {
                     Some(crate::transport::AuthTokenSecret::new(trimmed.to_string())?);
             }
         }
+        if let Some(val) = env("SHARDC_WORKER_JOB_TIMEOUT_SECS") {
+            config.worker.job_timeout_secs =
+                parse_env_int("SHARDC_WORKER_JOB_TIMEOUT_SECS", &val)?;
+        }
         if let Some(val) = env("SHARDC_WORKER_DRAIN_TIMEOUT_SECS") {
             config.worker.drain_timeout_secs =
                 parse_env_int("SHARDC_WORKER_DRAIN_TIMEOUT_SECS", &val)?;
@@ -1552,6 +1559,12 @@ impl Config {
                 config.worker.bitcode_job_pids
             );
         }
+        anyhow::ensure!(
+            (MIN_WORKER_JOB_TIMEOUT_SECS..=MAX_WORKER_JOB_TIMEOUT_SECS)
+                .contains(&config.worker.job_timeout_secs),
+            "worker.job_timeout_secs must be in {MIN_WORKER_JOB_TIMEOUT_SECS}..={MAX_WORKER_JOB_TIMEOUT_SECS}, got {}",
+            config.worker.job_timeout_secs
+        );
         anyhow::ensure!(
             (MIN_WORKER_DRAIN_TIMEOUT_SECS..=MAX_WORKER_DRAIN_TIMEOUT_SECS)
                 .contains(&config.worker.drain_timeout_secs),
@@ -2259,7 +2272,10 @@ mod tests {
         assert_eq!(cfg.client.parallel_frontend_threads, 0);
         assert_eq!(cfg.client.wan_rtt_threshold_ms, 10);
         assert_eq!(cfg.client.wan_zstd_level, 5);
-        assert_eq!(cfg.worker.job_timeout_secs, 600);
+        assert_eq!(
+            cfg.worker.job_timeout_secs,
+            DEFAULT_WORKER_JOB_TIMEOUT_SECS
+        );
         assert_eq!(cfg.worker.cas_max_bytes, 20 * 1024 * 1024 * 1024);
         assert_eq!(
             cfg.worker.max_concurrent_jobs,
@@ -4864,6 +4880,7 @@ async_c_cache_puts = false
     fn config_m11a_defaults_toml_env_and_validation() {
         let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
         assert_eq!(default_cfg.coordinator.advertised_burst_cores, 0);
+        assert_eq!(default_cfg.worker.job_timeout_secs, 1200);
         assert_eq!(default_cfg.worker.drain_timeout_secs, 110);
         assert!(!default_cfg.worker.imds_spot_monitor);
 
@@ -4886,6 +4903,7 @@ async_c_cache_puts = false
 
         let mut vars = HashMap::new();
         vars.insert("SHARDC_COORDINATOR_ADVERTISED_BURST_CORES", "128");
+        vars.insert("SHARDC_WORKER_JOB_TIMEOUT_SECS", "1800");
         vars.insert("SHARDC_WORKER_DRAIN_TIMEOUT_SECS", "45");
         vars.insert("SHARDC_WORKER_IMDS_SPOT_MONITOR", "false");
         let env_cfg = Config::load_with_env(Some(&cfg_path), &|k| {
@@ -4893,8 +4911,21 @@ async_c_cache_puts = false
         })
         .unwrap();
         assert_eq!(env_cfg.coordinator.advertised_burst_cores, 128);
+        assert_eq!(env_cfg.worker.job_timeout_secs, 1800);
         assert_eq!(env_cfg.worker.drain_timeout_secs, 45);
         assert!(!env_cfg.worker.imds_spot_monitor);
+
+        for bad_job_timeout in ["0", "7201"] {
+            let err = Config::load_with_env(None, &|k| {
+                (k == "SHARDC_WORKER_JOB_TIMEOUT_SECS").then(|| bad_job_timeout.to_string())
+            })
+            .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("worker.job_timeout_secs must be in 1..=7200"),
+                "unexpected error for job_timeout_secs={bad_job_timeout}: {err}"
+            );
+        }
 
         for bad_timeout in ["0", "3601"] {
             let err = Config::load_with_env(None, &|k| {
