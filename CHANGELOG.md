@@ -4,6 +4,15 @@ All notable changes to `shardc` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-18
+
+### Added
+- **Coordinator-Side In-Flight Compile Coalescing (Singleflight):** Deduplicates concurrent cache-miss compilations across parallel worktrees, agents, and CI jobs on both Rust (`ExecutionService::execute`) and C/C++ (`ExecutionService::execute_c`) paths via `InFlightCompileRegistry`.
+  - Streams live progress (`InstallingToolchain`, `AcceptedJobId`, and pipelined `.rmeta` `PipelinedMetadata`) to both live and late-joining followers while respecting each caller's own `omit_output_blobs`, inline blob hydration, and `session_id` CAS pins.
+  - Refcounted subscriber cancellation keeps the worker compile alive if the leader disconnects while followers remain, and cancels the worker job immediately once the last subscriber disconnects.
+  - Strictly isolates namespaces/tenants, `--no-cache` requests, cross-glibc `WorkerNativeLibc` proc-macro bounds, and CGU sharding eligibility, evicts in-flight entries on `purge_tenant_cache`, shares deterministic compile errors (`exit_code != 0`), and falls back cleanly on transient worker errors.
+  - Exposes Prometheus metrics `shardc_singleflight_in_flight`, `shardc_singleflight_waiters`, and `shardc_singleflight_coalesced_total`, with deferred Action Cache miss/hit accounting to prevent double-counting coalesced hits.
+
 ## [1.1.0] - 2026-12-18
 
 ### Added
@@ -35,5 +44,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 - Initial stable release of `shardc` distributed Rust & C/C++ compilation, intra-crate LLVM CGU sharding on stock `rustc` + `libLLVM.so`, thin `./target` stubs, macOS Apple Silicon remote cross-compilation to Linux workers, Linux namespace / KVM microVM sandboxing, and tiered S3 CAS.
 
+[1.2.0]: https://github.com/cetra-ai/shardc/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/cetra-ai/shardc/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/cetra-ai/shardc/releases/tag/v1.0.0
