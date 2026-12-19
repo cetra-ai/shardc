@@ -1112,6 +1112,7 @@ pub fn analyze_eligible_build_script_compile(
         let long_lint = [
             ("--allow", "--allow"),
             ("--warn", "--warn"),
+            ("--force-warn", "--force-warn"),
             ("--deny", "--deny"),
             ("--forbid", "--forbid"),
         ]
@@ -1119,7 +1120,7 @@ pub fn analyze_eligible_build_script_compile(
         .find_map(|(flag, canon)| take_eq_or_next(args, i, flag).map(|res| (canon, res)));
         if let Some((canon, res)) = long_lint {
             let (val, two) = res.ok()?;
-            if val.is_empty() || (canon == "--warn" && val == "help") {
+            if val.is_empty() || (matches!(canon, "--warn" | "--force-warn") && val == "help") {
                 return None;
             }
             kept_flags.push((canon.to_string(), val.to_string()));
@@ -5442,6 +5443,106 @@ mod tests {
         assert_ne!(
             res1.build_script_compile_digest,
             res_diff.build_script_compile_digest
+        );
+
+        // Reject --force-warn=help
+        let mut bad_fw = base_args.clone();
+        bad_fw.push("--force-warn=help".to_string());
+        assert!(
+            analyze_eligible_build_script_compile(
+                &bad_fw,
+                &manifest_dir,
+                &manifest_dir,
+                &pkg_sha,
+                "1.86.0",
+                "05f9846f",
+                "x86_64-unknown-linux-gnu",
+                &dag,
+            )
+            .is_none()
+        );
+
+        // Cargo 1.100+ layout (`--force-warn=unused_crate_dependencies`, `.../build/<pkg>/<hash>/out`,
+        // no `-C extra-filename`) must be accepted and produce matching digest across `=` vs space form.
+        let out_dir_1100 = tmp
+            .path()
+            .join("target/release/build/demo/5a08fde3c442482d/out");
+        fs::create_dir_all(&out_dir_1100).unwrap();
+        let bin_1100 = out_dir_1100.join("build_script_build");
+        let dep_1100 = out_dir_1100.join("build_script_build.d");
+        fs::write(&bin_1100, b"fake-elf").unwrap();
+        fs::write(
+            &dep_1100,
+            format!(
+                "{}: {}\n",
+                bin_1100.display(),
+                manifest_dir.join("build.rs").display()
+            ),
+        )
+        .unwrap();
+        let make_1100_args = |split_fw: bool| {
+            let mut a = vec![
+                "--crate-name".to_string(),
+                "build_script_build".to_string(),
+                "--edition=2024".to_string(),
+                "build.rs".to_string(),
+                "--error-format=json".to_string(),
+                "--json=diagnostic-rendered-ansi,artifacts,future-incompat,unused-externs-silent"
+                    .to_string(),
+                "--crate-type".to_string(),
+                "bin".to_string(),
+                "--emit=dep-info,link".to_string(),
+                "-C".to_string(),
+                "embed-bitcode=no".to_string(),
+                "-C".to_string(),
+                "debug-assertions=off".to_string(),
+                "--check-cfg".to_string(),
+                "cfg(docsrs,test)".to_string(),
+                "-C".to_string(),
+                "metadata=0d293a1ff3bb736c".to_string(),
+                "--out-dir".to_string(),
+                out_dir_1100.to_string_lossy().into_owned(),
+                "-C".to_string(),
+                "strip=debuginfo".to_string(),
+            ];
+            if split_fw {
+                a.push("--force-warn".to_string());
+                a.push("unused_crate_dependencies".to_string());
+            } else {
+                a.push("--force-warn=unused_crate_dependencies".to_string());
+            }
+            a
+        };
+        let res_1100_eq = analyze_eligible_build_script_compile(
+            &make_1100_args(false),
+            &manifest_dir,
+            &manifest_dir,
+            &pkg_sha,
+            "1.100.1",
+            "3acc79c0c",
+            "x86_64-unknown-linux-gnu",
+            &dag,
+        )
+        .expect("Cargo 1.100 --force-warn=unused_crate_dependencies must be accepted");
+        let res_1100_sp = analyze_eligible_build_script_compile(
+            &make_1100_args(true),
+            &manifest_dir,
+            &manifest_dir,
+            &pkg_sha,
+            "1.100.1",
+            "3acc79c0c",
+            "x86_64-unknown-linux-gnu",
+            &dag,
+        )
+        .expect("Cargo 1.100 --force-warn <lint> must be accepted");
+        assert_eq!(
+            res_1100_eq.build_script_compile_digest,
+            res_1100_sp.build_script_compile_digest
+        );
+        assert_eq!(res_1100_eq.binary_path, bin_1100);
+        assert_eq!(
+            res_1100_eq.host_target_profile_dir,
+            tmp.path().join("target/release")
         );
 
         // Reject -C target-cpu=native
