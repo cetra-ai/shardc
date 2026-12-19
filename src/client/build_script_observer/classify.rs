@@ -1,1 +1,2764 @@
-//! Placeholder for Phase 2b path resolver and syscall event classifier.
+#![cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#![allow(dead_code)] // Temporary until Phase 3 wires `supervisor.rs`.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
+
+use super::types::{
+    DisqualificationReason, MAX_BINFMT_SCRIPT_RECURSION, MAX_EXTERNAL_DIR_LISTINGS,
+    MAX_EXTERNAL_EXISTING_FILES, MAX_EXTERNAL_MISSING_PATHS, MAX_SYMLINK_DEPTH, ObservedOutcome,
+    ObservedPathSpec, ObservedTier, ObserverConfig, ObserverStats, RawExternalObs,
+};
+
+const FORBIDDEN_VCS_OR_CARGO_TOOLS: &[&str] = &["git", "hg", "svn", "cargo", "curl", "wget"];
+
+const STANDARD_SYSTEM_LIB_DIRS: &[&str] = &[
+    "/lib",
+    "/lib64",
+    "/usr/lib",
+    "/usr/lib64",
+    "/usr/lib/x86_64-linux-gnu",
+    "/usr/lib/aarch64-linux-gnu",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AccessKind {
+    ReadOrStat { follow_symlinks: bool },
+    DirListing,
+    Exec,
+    /// `follow_symlinks`: `true` for `open(O_WRONLY/O_RDWR/O_CREAT/O_TRUNC/O_APPEND/O_TMPFILE)`
+    /// (unless `O_NOFOLLOW`), `chmod`/`fchmodat`/`fchmodat2` (unless `AT_SYMLINK_NOFOLLOW`),
+    /// `chown`/`fchownat` (unless `AT_SYMLINK_NOFOLLOW`), `truncate`, `utime`/`utimes`/`utimensat`
+    /// (unless `AT_SYMLINK_NOFOLLOW`), `setxattr`/`removexattr`;
+    /// `false` for `unlink*`/`rmdir`/`mkdir*`/`symlink*`/`mknod*`/`lchown`/`lsetxattr`/`lremovexattr`.
+    Mutation { follow_symlinks: bool },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SocketEndpoint {
+    UnixPath(PathBuf),
+    AbstractUnix(Vec<u8>),
+    UnnamedUnix,
+    OtherDomain(i32),
+}
+
+/// Classification of a raw `/proc/<tid>/fd/<fd>` readlink target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FdTargetKind {
+    /// Non-filesystem kernel object (`pipe:[...]`, `socket:[...]`, `anon_inode:*`, `/memfd:*`).
+    NonFilesystemPseudo,
+    /// Real filesystem path (with trailing `" (deleted)"` stripped if present so unlinked
+    /// external files are never silently ignored as benign).
+    FilesystemPath(PathBuf),
+}
+
+/// Classifies a `/proc/<tid>/fd/<fd>` symlink target into a non-filesystem pseudo-path
+/// or a real filesystem path (stripping `" (deleted)"` suffix when present).
+pub(crate) fn classify_proc_fd_target(raw_target: &Path) -> FdTargetKind {
+    let bytes = raw_target.as_os_str().as_bytes();
+    if bytes.starts_with(b"pipe:[")
+        || bytes.starts_with(b"socket:[")
+        || bytes.starts_with(b"anon_inode:")
+        || bytes.starts_with(b"/memfd:")
+    {
+        return FdTargetKind::NonFilesystemPseudo;
+    }
+    if let Some(stripped) = bytes.strip_suffix(b" (deleted)") {
+        return FdTargetKind::FilesystemPath(PathBuf::from(OsStr::from_bytes(stripped)));
+    }
+    FdTargetKind::FilesystemPath(raw_target.to_path_buf())
+}
+
+/// Pure helper: parses a `#!` shebang header from the first <= 256 bytes of a file,
+/// returning `Some(interpreter_path)` (trimmed of leading spaces, split at first whitespace).
+pub(crate) fn parse_shebang_interpreter(head: &[u8]) -> Option<PathBuf> {
+    let rest = head.strip_prefix(b"#!")?;
+    let limit = rest.len().min(254);
+    let line_end = rest[..limit]
+        .iter()
+        .position(|&b| b == b'\n' || b == b'\0')
+        .unwrap_or(limit);
+    let line = &rest[..line_end];
+    let start = line.iter().position(|&b| b != b' ' && b != b'\t')?;
+    let trimmed = &line[start..];
+    let end = trimmed
+        .iter()
+        .position(|b| b.is_ascii_whitespace())
+        .unwrap_or(trimmed.len());
+    let interp = &trimmed[..end];
+    if interp.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(OsStr::from_bytes(interp)))
+    }
+}
+
+/// Pure helper: checks whether a filename is an exempted versioned runtime DSO
+/// (excluding unversioned `*.so` linker dev symlinks such as `libz.so`, `libc.so`, `libm.so`).
+pub(crate) fn is_exempt_runtime_dso_name(filename: &str, is_rustc_proc: bool) -> bool {
+    filename.starts_with("ld-linux")
+        || (filename.starts_with("ld-") && filename.ends_with(".so"))
+        || filename == "libc.so.6"
+        || (filename.starts_with("libc-") && filename.ends_with(".so"))
+        || filename == "libm.so.6"
+        || (filename.starts_with("libm-") && filename.ends_with(".so"))
+        || filename == "libgcc_s.so.1"
+        || (filename.starts_with("libgcc_s-") && filename.ends_with(".so.1"))
+        || filename == "libpthread.so.0"
+        || (filename.starts_with("libpthread-") && filename.ends_with(".so"))
+        || filename == "libdl.so.2"
+        || (filename.starts_with("libdl-") && filename.ends_with(".so"))
+        || filename == "librt.so.1"
+        || (filename.starts_with("librt-") && filename.ends_with(".so"))
+        || (is_rustc_proc && (filename == "libz.so.1" || filename.starts_with("libz.so.1.")))
+}
+
+/// Pure helper: checks whether a filename is a `$RUSTC` sysroot DSO (`librustc_driver-*.so`,
+/// `libLLVM-*.so`, `libLLVM.so.*`).
+pub(crate) fn is_rustc_sysroot_dso_name(filename: &str) -> bool {
+    (filename.starts_with("librustc_driver-") && filename.ends_with(".so"))
+        || (filename.starts_with("libLLVM-") && filename.ends_with(".so"))
+        || filename.starts_with("libLLVM.so.")
+}
+
+#[derive(Debug, Clone)]
+struct RootPair {
+    lexical: PathBuf,
+    canonical: Option<PathBuf>,
+}
+
+impl RootPair {
+    fn new(raw: &Path) -> Self {
+        let lexical = lexical_clean(raw);
+        let canonical = canonicalize_best_effort(&lexical).filter(|c| c != &lexical);
+        Self { lexical, canonical }
+    }
+
+    fn matches_exact(&self, path: &Path) -> bool {
+        path == self.lexical || self.canonical.as_deref().is_some_and(|c| path == c)
+    }
+
+    fn contains(&self, path: &Path) -> bool {
+        path.starts_with(&self.lexical)
+            || self
+                .canonical
+                .as_deref()
+                .is_some_and(|c| path.starts_with(c))
+    }
+
+    fn strictly_contains(&self, path: &Path) -> bool {
+        self.contains(path) && !self.matches_exact(path)
+    }
+
+    fn strip_strict_prefix<'a>(&self, path: &'a Path) -> Option<&'a Path> {
+        if let Ok(rel) = path.strip_prefix(&self.lexical)
+            && !rel.as_os_str().is_empty()
+        {
+            return Some(rel);
+        }
+        if let Some(canon) = self.canonical.as_deref()
+            && let Ok(rel) = path.strip_prefix(canon)
+            && !rel.as_os_str().is_empty()
+        {
+            return Some(rel);
+        }
+        None
+    }
+
+    fn insert_strict_ancestors(&self, out: &mut HashSet<PathBuf>) {
+        for anc in self.lexical.ancestors().skip(1) {
+            out.insert(anc.to_path_buf());
+        }
+        if let Some(canon) = &self.canonical {
+            for anc in canon.ancestors().skip(1) {
+                out.insert(anc.to_path_buf());
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DepRootEntry {
+    env_key: String,
+    root: RootPair,
+}
+
+#[derive(Debug, Clone)]
+enum PathProbeOutcome {
+    ExemptMissing,
+    Missing {
+        obs: Vec<RawExternalObs>,
+    },
+    FoundExec {
+        lexical_path: PathBuf,
+        obs: Vec<RawExternalObs>,
+    },
+    NonCollapsible,
+}
+
+#[derive(Debug, Clone)]
+enum PendingComp {
+    Root,
+    Cur,
+    Parent,
+    Normal(OsString),
+}
+
+#[derive(Debug, Clone)]
+enum ResolveOutcome {
+    Resolved {
+        path: PathBuf,
+        staged_symlinks: Vec<(PathBuf, PathBuf)>,
+        /// True when traversal already hit a missing component or `..` on a non-dir.
+        missing_intermediate: bool,
+    },
+    NonFilesystemPseudo,
+    ProcLinkReadError(String),
+    SymlinkLoop,
+}
+
+/// Stateful per-run classifier fed by `supervisor.rs` (and directly unit-testable
+/// without seccomp).
+pub(crate) struct ObserverState {
+    allow_tier2: bool,
+    manifest_dir: RootPair,
+    out_dir: RootPair,
+    private_tmp_dir: RootPair,
+    private_tmp_dir_exact_canon: Option<PathBuf>,
+    real_binary_path: RootPair,
+    rustc_sysroot: Option<RootPair>,
+    cargo_host_target_lib_dirs: Vec<RootPair>,
+    relocatable_dep_roots: Vec<DepRootEntry>,
+    shardc_readonly_paths: Vec<RootPair>,
+    shardc_rw_dirs: Vec<RootPair>,
+    shardc_staging_dir: Option<RootPair>,
+    daemon_socket_path: Option<RootPair>,
+    daemon_socket_parent_dir: Option<RootPair>,
+    strict_exempt_ancestors: HashSet<PathBuf>,
+
+    abs_outer_path_prefix: Vec<PathBuf>,
+    outer_path_all_absolute: bool,
+    raw_outer_path_joined: String,
+    outer_path_entries_empty: bool,
+
+    rustc_tgids: HashSet<u32>,
+    modified_path_tgids: HashSet<u32>,
+    disqualified: Option<DisqualificationReason>,
+
+    external_obs: BTreeSet<RawExternalObs>,
+    direct_external_obs: HashSet<RawExternalObs>,
+    path_probes: BTreeMap<(u32, String), BTreeMap<usize, PathProbeOutcome>>,
+
+    live_existing_and_symlink_count: usize,
+    live_missing_count: usize,
+    live_dir_listing_count: usize,
+    notifications_handled: u64,
+}
+
+impl ObserverState {
+    pub(crate) fn new(config: &ObserverConfig, private_tmp_dir: PathBuf) -> Self {
+        let manifest_dir = RootPair::new(&config.manifest_dir);
+        let out_dir = RootPair::new(&config.out_dir);
+        let private_tmp_dir_exact_canon = fs::canonicalize(&private_tmp_dir).ok();
+        let private_tmp_pair = RootPair::new(&private_tmp_dir);
+        let real_binary_path = RootPair::new(&config.real_binary_path);
+        let rustc_sysroot = config.rustc_sysroot.as_deref().map(RootPair::new);
+        let cargo_host_target_lib_dirs: Vec<RootPair> = config
+            .cargo_host_target_lib_dirs
+            .iter()
+            .map(|p| RootPair::new(p))
+            .collect();
+        let relocatable_dep_roots: Vec<DepRootEntry> = config
+            .relocatable_dep_roots
+            .iter()
+            .map(|(k, p)| DepRootEntry {
+                env_key: k.clone(),
+                root: RootPair::new(p),
+            })
+            .collect();
+        let shardc_readonly_paths: Vec<RootPair> = config
+            .shardc_readonly_paths
+            .iter()
+            .map(|p| RootPair::new(p))
+            .collect();
+        let shardc_rw_dirs: Vec<RootPair> = config
+            .shardc_rw_dirs
+            .iter()
+            .map(|p| RootPair::new(p))
+            .collect();
+        let shardc_staging_dir = config.shardc_staging_dir.as_deref().map(RootPair::new);
+        let daemon_socket_path = config.daemon_socket_path.as_deref().map(RootPair::new);
+        let daemon_socket_parent_dir = config
+            .daemon_socket_parent_dir
+            .as_deref()
+            .map(RootPair::new);
+
+        let mut strict_exempt_ancestors = HashSet::new();
+        manifest_dir.insert_strict_ancestors(&mut strict_exempt_ancestors);
+        out_dir.insert_strict_ancestors(&mut strict_exempt_ancestors);
+        private_tmp_pair.insert_strict_ancestors(&mut strict_exempt_ancestors);
+        real_binary_path.insert_strict_ancestors(&mut strict_exempt_ancestors);
+        if let Some(ref sysroot) = rustc_sysroot {
+            sysroot.insert_strict_ancestors(&mut strict_exempt_ancestors);
+        }
+        for p in &shardc_rw_dirs {
+            p.insert_strict_ancestors(&mut strict_exempt_ancestors);
+        }
+        for p in &shardc_readonly_paths {
+            p.insert_strict_ancestors(&mut strict_exempt_ancestors);
+        }
+
+        let abs_outer_path_prefix: Vec<PathBuf> = config
+            .outer_path_entries
+            .iter()
+            .take_while(|p| p.is_absolute())
+            .map(|p| lexical_clean(p))
+            .collect();
+        let outer_path_all_absolute =
+            !config.outer_path_entries.is_empty() && config.outer_path_entries.iter().all(|p| p.is_absolute());
+        let raw_outer_path_joined = config
+            .outer_path_entries
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(":");
+        let outer_path_entries_empty = config.outer_path_entries.is_empty();
+
+        Self {
+            allow_tier2: config.allow_tier2,
+            manifest_dir,
+            out_dir,
+            private_tmp_dir: private_tmp_pair,
+            private_tmp_dir_exact_canon,
+            real_binary_path,
+            rustc_sysroot,
+            cargo_host_target_lib_dirs,
+            relocatable_dep_roots,
+            shardc_readonly_paths,
+            shardc_rw_dirs,
+            shardc_staging_dir,
+            daemon_socket_path,
+            daemon_socket_parent_dir,
+            strict_exempt_ancestors,
+            abs_outer_path_prefix,
+            outer_path_all_absolute,
+            raw_outer_path_joined,
+            outer_path_entries_empty,
+            rustc_tgids: HashSet::new(),
+            modified_path_tgids: HashSet::new(),
+            disqualified: None,
+            external_obs: BTreeSet::new(),
+            direct_external_obs: HashSet::new(),
+            path_probes: BTreeMap::new(),
+            live_existing_and_symlink_count: 0,
+            live_missing_count: 0,
+            live_dir_listing_count: 0,
+            notifications_handled: 0,
+        }
+    }
+
+    pub(crate) fn private_tmp_dir_canonical(&self) -> Option<&Path> {
+        self.private_tmp_dir_exact_canon.as_deref()
+    }
+
+    pub(crate) fn is_disqualified(&self) -> bool {
+        self.disqualified.is_some()
+    }
+
+    pub(crate) fn disqualify(&mut self, reason: DisqualificationReason) {
+        if self.disqualified.is_none() {
+            self.disqualified = Some(reason);
+        }
+    }
+
+    pub(crate) fn note_process_is_rustc(&mut self, tgid: u32, is_rustc: bool) {
+        if is_rustc {
+            self.rustc_tgids.insert(tgid);
+        } else {
+            self.rustc_tgids.remove(&tgid);
+        }
+    }
+
+    pub(crate) fn is_rustc_process(&self, tgid: u32) -> bool {
+        self.rustc_tgids.contains(&tgid)
+    }
+
+    pub(crate) fn observe_path_op(
+        &mut self,
+        tgid: u32,
+        tid: u32,
+        base_dir: &Path,
+        raw_path: &Path,
+        kind: AccessKind,
+        is_tty_readonly_open: bool,
+        restricted_openat2_resolve: bool,
+    ) {
+        if self.is_disqualified() {
+            return;
+        }
+        self.notifications_handled += 1;
+        self.observe_path_op_inner(
+            tgid,
+            tid,
+            base_dir,
+            raw_path,
+            kind,
+            is_tty_readonly_open,
+            restricted_openat2_resolve,
+            true,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn observe_path_op_inner(
+        &mut self,
+        tgid: u32,
+        tid: u32,
+        base_dir: &Path,
+        raw_path: &Path,
+        kind: AccessKind,
+        is_tty_readonly_open: bool,
+        restricted_openat2_resolve: bool,
+        allow_outer_path_probe: bool,
+    ) {
+        if self.is_disqualified() || raw_path.as_os_str().is_empty() {
+            return;
+        }
+
+        let joined = join_raw(base_dir, raw_path);
+        let lexical_abs = lexical_clean(&joined);
+
+        // Rule A (lexical): `.git` component anywhere in joined path.
+        if has_git_component(&joined) {
+            self.disqualify(DisqualificationReason::VcsOrNestedCargo(format!(
+                "accessed .git path: {}",
+                joined.display()
+            )));
+            return;
+        }
+
+        let follow_symlinks = match kind {
+            AccessKind::ReadOrStat { follow_symlinks } => follow_symlinks,
+            AccessKind::DirListing | AccessKind::Exec => true,
+            AccessKind::Mutation { follow_symlinks } => follow_symlinks,
+        };
+
+        let resolved_outcome = resolve_path_components(tgid, tid, &joined, follow_symlinks);
+
+        // Rule B: `openat2` with `RESOLVE_IN_ROOT` or `RESOLVE_BENEATH` requires BOTH
+        // resolved `base_dir` and resolved target to stay strictly within scratch roots.
+        if restricted_openat2_resolve {
+            let base_ok = match resolve_path_components(tgid, tid, base_dir, true) {
+                ResolveOutcome::Resolved { path, .. } => self.is_in_scratch_roots(&path),
+                _ => false,
+            };
+            let target_ok = match &resolved_outcome {
+                ResolveOutcome::Resolved { path, .. } => self.is_in_scratch_roots(path),
+                _ => false,
+            };
+            if !base_ok || !target_ok {
+                self.disqualify(DisqualificationReason::UnsupportedSandboxOrAsyncIo(
+                    format!(
+                        "openat2 RESOLVE_IN_ROOT/RESOLVE_BENEATH escaped scratch roots: base={}, target={}",
+                        base_dir.display(),
+                        raw_path.display()
+                    ),
+                ));
+                return;
+            }
+        }
+
+        let (resolved_path, staged_symlinks, missing_intermediate) = match resolved_outcome {
+            ResolveOutcome::Resolved {
+                path,
+                staged_symlinks,
+                missing_intermediate,
+            } => (path, staged_symlinks, missing_intermediate),
+            ResolveOutcome::NonFilesystemPseudo => return,
+            ResolveOutcome::ProcLinkReadError(msg) => {
+                if matches!(kind, AccessKind::Mutation { .. }) {
+                    self.disqualify(DisqualificationReason::SideEffectOutsideOutDir(msg));
+                }
+                // On read/stat, treat unread proc magic symlink as ENOENT at lexical_abs;
+                // since `/proc/...` is not an exempted non-magic path, classify it cleanly
+                // unless exempted.
+                else {
+                    self.classify_missing_non_magic_fallback(
+                        tgid,
+                        &lexical_abs,
+                        follow_symlinks,
+                        kind,
+                        allow_outer_path_probe,
+                    );
+                }
+                return;
+            }
+            ResolveOutcome::SymlinkLoop => {
+                if matches!(kind, AccessKind::Mutation { .. }) {
+                    self.disqualify(DisqualificationReason::SideEffectOutsideOutDir(format!(
+                        "symlink loop on mutation: {}",
+                        joined.display()
+                    )));
+                } else {
+                    self.disqualify(DisqualificationReason::UnboundedExternalScan(format!(
+                        "symlink loop exceeded MAX_SYMLINK_DEPTH: {}",
+                        joined.display()
+                    )));
+                }
+                return;
+            }
+        };
+
+        // Rule A (resolved): `.git` component anywhere in resolved path.
+        if has_git_component(&resolved_path) {
+            self.disqualify(DisqualificationReason::VcsOrNestedCargo(format!(
+                "accessed .git path: {}",
+                resolved_path.display()
+            )));
+            return;
+        }
+
+        // Rule C: Mutations.
+        if matches!(kind, AccessKind::Mutation { .. }) {
+            if self.is_allowed_single_mutation(&resolved_path, tgid, tid) {
+                return;
+            }
+            self.disqualify(DisqualificationReason::SideEffectOutsideOutDir(format!(
+                "mutation outside allowed roots: {}",
+                resolved_path.display()
+            )));
+            return;
+        }
+
+        // Query final metadata at `resolved_path`.
+        let meta_opt = if missing_intermediate {
+            None
+        } else if follow_symlinks {
+            fs::metadata(&resolved_path).ok()
+        } else {
+            fs::symlink_metadata(&resolved_path).ok()
+        };
+
+        // Rule E: `/etc/ld.so.preload` & `/etc/malloc.conf`.
+        if resolved_path == Path::new("/etc/ld.so.preload") {
+            if meta_opt.is_some() {
+                self.disqualify(DisqualificationReason::LdSoPreloadExists);
+            }
+            return;
+        }
+        if resolved_path == Path::new("/etc/malloc.conf") && meta_opt.is_none() {
+            return;
+        }
+
+        let is_rustc = self.is_rustc_process(tgid);
+        let outer_matches = if allow_outer_path_probe
+            && matches!(
+                kind,
+                AccessKind::Exec | AccessKind::ReadOrStat { follow_symlinks: true }
+            )
+            && !self.modified_path_tgids.contains(&tgid)
+        {
+            self.match_outer_path_indices(&lexical_abs)
+        } else {
+            None
+        };
+
+        // Rule F: Exempted roots & empirical Linux ld.so/rustc exemptions.
+        if self.is_exempt_by_rule_f(
+            tgid,
+            tid,
+            &resolved_path,
+            kind,
+            meta_opt.as_ref(),
+            is_rustc,
+            is_tty_readonly_open,
+        ) {
+            if self.is_disqualified() {
+                return;
+            }
+            if meta_opt.is_none()
+                && let Some((name, indices)) = outer_matches
+            {
+                self.record_outer_path_probe(tgid, &name, &indices, PathProbeOutcome::ExemptMissing);
+            }
+            return;
+        }
+        if self.is_disqualified() {
+            return;
+        }
+
+        // Rule G: External special files.
+        if let Some(ref meta) = meta_opt {
+            let ft = meta.file_type();
+            if ft.is_fifo() || ft.is_socket() || ft.is_char_device() || ft.is_block_device() {
+                self.disqualify(DisqualificationReason::ExternalSpecialFile(format!(
+                    "accessed external special file: {}",
+                    resolved_path.display()
+                )));
+                return;
+            }
+        }
+
+        // Rule H: External observation, bounds & staged symlink commit.
+        if !self.allow_tier2 {
+            self.disqualify(DisqualificationReason::ExternalDependencyInTier1Only(
+                resolved_path.display().to_string(),
+            ));
+            return;
+        }
+
+        let mut committed_obs = Vec::with_capacity(staged_symlinks.len() + 1);
+        for (sym_abs, target) in staged_symlinks {
+            committed_obs.push(RawExternalObs::SymlinkTarget {
+                spec: self.to_path_spec(&sym_abs),
+                target,
+            });
+        }
+
+        let mut is_found_exec = false;
+        let mut is_missing_probe = false;
+
+        let main_obs = match kind {
+            AccessKind::DirListing => match meta_opt {
+                Some(ref meta) if meta.is_dir() => RawExternalObs::DirListing {
+                    spec: self.to_path_spec(&resolved_path),
+                    local_path: resolved_path.clone(),
+                },
+                Some(_) => RawExternalObs::FileExists {
+                    spec: self.to_path_spec(&resolved_path),
+                    local_path: resolved_path.clone(),
+                },
+                None => RawExternalObs::PathMissing {
+                    spec: self.to_path_spec(&resolved_path),
+                    follow_symlinks: true,
+                },
+            },
+            AccessKind::ReadOrStat { .. } | AccessKind::Exec => match meta_opt {
+                None => {
+                    is_missing_probe = true;
+                    RawExternalObs::PathMissing {
+                        spec: self.to_path_spec(&resolved_path),
+                        follow_symlinks,
+                    }
+                }
+                Some(ref meta) if meta.file_type().is_symlink() => {
+                    match fs::read_link(&resolved_path) {
+                        Ok(target) => RawExternalObs::SymlinkTarget {
+                            spec: self.to_path_spec(&resolved_path),
+                            target,
+                        },
+                        Err(_) => RawExternalObs::PathMissing {
+                            spec: self.to_path_spec(&resolved_path),
+                            follow_symlinks,
+                        },
+                    }
+                }
+                Some(ref meta) if meta.is_dir() => RawExternalObs::DirExists {
+                    spec: self.to_path_spec(&resolved_path),
+                },
+                Some(ref meta) => {
+                    if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 {
+                        is_found_exec = true;
+                    }
+                    RawExternalObs::FileExists {
+                        spec: self.to_path_spec(&resolved_path),
+                        local_path: resolved_path.clone(),
+                    }
+                }
+            },
+            AccessKind::Mutation { .. } => unreachable!(),
+        };
+        committed_obs.push(main_obs);
+
+        for obs in &committed_obs {
+            self.insert_external_obs(obs.clone());
+            if self.is_disqualified() {
+                return;
+            }
+        }
+
+        if let Some((name, indices)) = outer_matches {
+            if is_missing_probe {
+                self.record_outer_path_probe(
+                    tgid,
+                    &name,
+                    &indices,
+                    PathProbeOutcome::Missing { obs: committed_obs },
+                );
+            } else if is_found_exec {
+                self.record_outer_path_probe(
+                    tgid,
+                    &name,
+                    &indices,
+                    PathProbeOutcome::FoundExec {
+                        lexical_path: lexical_abs,
+                        obs: committed_obs,
+                    },
+                );
+            } else {
+                for obs in committed_obs {
+                    self.direct_external_obs.insert(obs);
+                }
+                self.record_outer_path_probe(
+                    tgid,
+                    &name,
+                    &indices,
+                    PathProbeOutcome::NonCollapsible,
+                );
+            }
+        } else {
+            for obs in committed_obs {
+                self.direct_external_obs.insert(obs);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn observe_dual_path_mutation(
+        &mut self,
+        tgid: u32,
+        tid: u32,
+        old_base: &Path,
+        old_raw: &Path,
+        old_follow_symlinks: bool,
+        new_base: &Path,
+        new_raw: &Path,
+        is_rename: bool,
+    ) {
+        if self.is_disqualified() {
+            return;
+        }
+        self.notifications_handled += 1;
+        if old_raw.as_os_str().is_empty() || new_raw.as_os_str().is_empty() {
+            return;
+        }
+
+        let old_joined = join_raw(old_base, old_raw);
+        let new_joined = join_raw(new_base, new_raw);
+        if has_git_component(&old_joined) || has_git_component(&new_joined) {
+            self.disqualify(DisqualificationReason::VcsOrNestedCargo(format!(
+                "dual-path mutation on .git path: {} -> {}",
+                old_joined.display(),
+                new_joined.display()
+            )));
+            return;
+        }
+
+        let old_resolved = match resolve_path_components(tgid, tid, &old_joined, old_follow_symlinks)
+        {
+            ResolveOutcome::Resolved { path, .. } => path,
+            ResolveOutcome::NonFilesystemPseudo
+            | ResolveOutcome::ProcLinkReadError(_)
+            | ResolveOutcome::SymlinkLoop => {
+                self.disqualify(DisqualificationReason::SideEffectOutsideOutDir(format!(
+                    "dual-path mutation failed resolution on old path: {}",
+                    old_joined.display()
+                )));
+                return;
+            }
+        };
+        let new_resolved = match resolve_path_components(tgid, tid, &new_joined, false) {
+            ResolveOutcome::Resolved { path, .. } => path,
+            ResolveOutcome::NonFilesystemPseudo
+            | ResolveOutcome::ProcLinkReadError(_)
+            | ResolveOutcome::SymlinkLoop => {
+                self.disqualify(DisqualificationReason::SideEffectOutsideOutDir(format!(
+                    "dual-path mutation failed resolution on new path: {}",
+                    new_joined.display()
+                )));
+                return;
+            }
+        };
+
+        if has_git_component(&old_resolved) || has_git_component(&new_resolved) {
+            self.disqualify(DisqualificationReason::VcsOrNestedCargo(format!(
+                "dual-path mutation on .git path: {} -> {}",
+                old_resolved.display(),
+                new_resolved.display()
+            )));
+            return;
+        }
+
+        let allowed = (self.is_in_scratch_roots(&old_resolved)
+            && self.is_in_scratch_roots(&new_resolved))
+            || (self.is_in_shardc_rw_dirs(&old_resolved)
+                && self.is_in_shardc_rw_dirs(&new_resolved))
+            || (is_rename
+                && self
+                    .shardc_staging_dir
+                    .as_ref()
+                    .is_some_and(|s| s.contains(&old_resolved))
+                && self.is_in_scratch_roots(&new_resolved));
+
+        if !allowed {
+            self.disqualify(DisqualificationReason::SideEffectOutsideOutDir(format!(
+                "dual-path mutation outside allowed roots: {} -> {}",
+                old_resolved.display(),
+                new_resolved.display()
+            )));
+        }
+    }
+
+    pub(crate) fn observe_exec(
+        &mut self,
+        tgid: u32,
+        tid: u32,
+        base_dir: &Path,
+        raw_path: &Path,
+        child_path_env: Option<&str>,
+    ) {
+        if self.is_disqualified() {
+            return;
+        }
+        self.notifications_handled += 1;
+
+        let path_modified = match child_path_env {
+            Some(p) => p != self.raw_outer_path_joined,
+            None => !self.outer_path_entries_empty,
+        };
+        if path_modified {
+            self.modified_path_tgids.insert(tgid);
+        }
+
+        if raw_path.as_os_str().is_empty() {
+            return;
+        }
+
+        if is_forbidden_tool_name(raw_path) {
+            self.disqualify(DisqualificationReason::VcsOrNestedCargo(format!(
+                "forbidden tool exec: {}",
+                raw_path.display()
+            )));
+            return;
+        }
+
+        let joined = join_raw(base_dir, raw_path);
+        let resolved_exec = match resolve_path_components(tgid, tid, &joined, true) {
+            ResolveOutcome::Resolved {
+                path,
+                missing_intermediate,
+                ..
+            } => {
+                if is_forbidden_tool_name(&path) {
+                    self.disqualify(DisqualificationReason::VcsOrNestedCargo(format!(
+                        "forbidden tool exec (resolved): {}",
+                        path.display()
+                    )));
+                    return;
+                }
+                if !missing_intermediate && fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+                    let is_rustc = self.is_under_rustc_sysroot(&path);
+                    self.note_process_is_rustc(tgid, is_rustc);
+                    Some(path)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+
+        self.observe_path_op_inner(tgid, tid, base_dir, raw_path, AccessKind::Exec, false, false, true);
+        if self.is_disqualified() {
+            return;
+        }
+
+        let Some(mut current_script) = resolved_exec else {
+            return;
+        };
+
+        for _ in 0..MAX_BINFMT_SCRIPT_RECURSION {
+            let Ok(mut file) = fs::File::open(&current_script) else {
+                break;
+            };
+            let mut head = [0u8; 256];
+            let Ok(n) = file.read(&mut head) else {
+                break;
+            };
+            let Some(interp_raw) = parse_shebang_interpreter(&head[..n]) else {
+                break;
+            };
+            if is_forbidden_tool_name(&interp_raw) {
+                self.disqualify(DisqualificationReason::VcsOrNestedCargo(format!(
+                    "forbidden shebang interpreter: {}",
+                    interp_raw.display()
+                )));
+                return;
+            }
+            let interp_joined = join_raw(base_dir, &interp_raw);
+            let next_script = match resolve_path_components(tgid, tid, &interp_joined, true) {
+                ResolveOutcome::Resolved {
+                    path,
+                    missing_intermediate,
+                    ..
+                } => {
+                    if is_forbidden_tool_name(&path) {
+                        self.disqualify(DisqualificationReason::VcsOrNestedCargo(format!(
+                            "forbidden shebang interpreter (resolved): {}",
+                            path.display()
+                        )));
+                        return;
+                    }
+                    if !missing_intermediate && fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+                        Some(path)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            self.observe_path_op_inner(
+                tgid,
+                tid,
+                base_dir,
+                &interp_raw,
+                AccessKind::Exec,
+                false,
+                false,
+                false,
+            );
+            if self.is_disqualified() {
+                return;
+            }
+            let Some(next) = next_script else {
+                break;
+            };
+            current_script = next;
+        }
+    }
+
+    pub(crate) fn observe_socket_op(
+        &mut self,
+        tgid: u32,
+        tid: u32,
+        op_name: &'static str,
+        is_bind: bool,
+        base_dir: &Path,
+        endpoint: SocketEndpoint,
+    ) {
+        if self.is_disqualified() {
+            return;
+        }
+        self.notifications_handled += 1;
+
+        match endpoint {
+            SocketEndpoint::OtherDomain(d) => {
+                self.disqualify(DisqualificationReason::NetworkAccess(format!(
+                    "{op_name} used non-AF_UNIX domain {d}"
+                )));
+            }
+            SocketEndpoint::AbstractUnix(_) => {
+                self.disqualify(DisqualificationReason::ExternalSocketAccess(format!(
+                    "{op_name} targeted abstract Unix socket"
+                )));
+            }
+            SocketEndpoint::UnnamedUnix => {}
+            SocketEndpoint::UnixPath(p) => {
+                if p.as_os_str().is_empty() {
+                    self.disqualify(DisqualificationReason::ExternalSocketAccess(format!(
+                        "{op_name} targeted empty Unix socket path"
+                    )));
+                    return;
+                }
+                let joined = join_raw(base_dir, &p);
+                if has_git_component(&joined) {
+                    self.disqualify(DisqualificationReason::VcsOrNestedCargo(format!(
+                        "{op_name} socket path contains .git: {}",
+                        joined.display()
+                    )));
+                    return;
+                }
+                let resolved = match resolve_path_components(tgid, tid, &joined, !is_bind) {
+                    ResolveOutcome::Resolved { path, .. } => path,
+                    _ => {
+                        self.disqualify(DisqualificationReason::ExternalSocketAccess(format!(
+                            "{op_name} Unix socket failed path resolution: {}",
+                            joined.display()
+                        )));
+                        return;
+                    }
+                };
+                if has_git_component(&resolved) {
+                    self.disqualify(DisqualificationReason::VcsOrNestedCargo(format!(
+                        "{op_name} socket path contains .git: {}",
+                        resolved.display()
+                    )));
+                    return;
+                }
+                let allowed = if is_bind {
+                    self.is_in_scratch_roots(&resolved)
+                } else {
+                    self.is_in_scratch_roots(&resolved)
+                        || self
+                            .daemon_socket_path
+                            .as_ref()
+                            .is_some_and(|sock| sock.matches_exact(&resolved))
+                };
+                if !allowed {
+                    self.disqualify(DisqualificationReason::ExternalSocketAccess(format!(
+                        "{op_name} Unix socket outside allowed scope: {}",
+                        resolved.display()
+                    )));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn finish(mut self, exit_code: i32) -> (ObservedOutcome, ObserverStats) {
+        if let Some(reason) = self.disqualified.take() {
+            let stats = self.build_stats();
+            return (ObservedOutcome::Disqualified(reason), stats);
+        }
+        if exit_code != 0 {
+            let stats = self.build_stats();
+            return (
+                ObservedOutcome::Disqualified(DisqualificationReason::NonZeroExit(exit_code)),
+                stats,
+            );
+        }
+
+        // Collapse outer-`$PATH` probes per `(tgid, name)` while retaining any observations
+        // also belonging to `direct_external_obs` OR any uncollapsed `(tgid, name)` entries.
+        let mut retained_obs = self.direct_external_obs.clone();
+        let mut collapsed_obs_to_remove: HashSet<RawExternalObs> = HashSet::new();
+        let mut collapsed_path_executables: Vec<RawExternalObs> = Vec::new();
+
+        for ((_tgid, name), by_idx) in &self.path_probes {
+            let mut prefix_obs: Vec<RawExternalObs> = Vec::new();
+            let mut has_external_obs = false;
+            let mut collapsed_at: Option<(usize, Option<PathBuf>)> = None;
+
+            for idx in 0..self.abs_outer_path_prefix.len() {
+                match by_idx.get(&idx) {
+                    Some(PathProbeOutcome::ExemptMissing) => {}
+                    Some(PathProbeOutcome::Missing { obs }) => {
+                        has_external_obs = true;
+                        prefix_obs.extend(obs.iter().cloned());
+                    }
+                    Some(PathProbeOutcome::FoundExec { lexical_path, obs }) => {
+                        has_external_obs = true;
+                        prefix_obs.extend(obs.iter().cloned());
+                        collapsed_at = Some((idx, Some(lexical_path.clone())));
+                        break;
+                    }
+                    Some(PathProbeOutcome::NonCollapsible) | None => {
+                        break;
+                    }
+                }
+                if idx + 1 == self.abs_outer_path_prefix.len()
+                    && self.outer_path_all_absolute
+                    && !self.abs_outer_path_prefix.is_empty()
+                    && has_external_obs
+                {
+                    collapsed_at = Some((idx, None));
+                }
+            }
+
+            if let Some((last_idx, resolved_path)) = collapsed_at
+                && has_external_obs
+            {
+                collapsed_obs_to_remove.extend(prefix_obs);
+                collapsed_path_executables.push(RawExternalObs::PathExecutable {
+                    name: name.clone(),
+                    resolved_path,
+                });
+                // Retain any observations in this map at indices beyond the collapsed prefix.
+                for (&idx, outcome) in by_idx {
+                    if idx > last_idx {
+                        retain_probe_outcome(outcome, &mut retained_obs);
+                    }
+                }
+            } else {
+                for outcome in by_idx.values() {
+                    retain_probe_outcome(outcome, &mut retained_obs);
+                }
+            }
+        }
+
+        for obs in collapsed_obs_to_remove {
+            if !retained_obs.contains(&obs) {
+                self.external_obs.remove(&obs);
+            }
+        }
+        for path_exec in collapsed_path_executables {
+            self.external_obs.insert(path_exec);
+        }
+
+        if !self.allow_tier2 && !self.external_obs.is_empty() {
+            let first = self
+                .external_obs
+                .iter()
+                .next()
+                .map(|o| format!("{o:?}"))
+                .unwrap_or_default();
+            let stats = self.build_stats();
+            return (
+                ObservedOutcome::Disqualified(
+                    DisqualificationReason::ExternalDependencyInTier1Only(first),
+                ),
+                stats,
+            );
+        }
+
+        let tier = if self.external_obs.is_empty() {
+            ObservedTier::Tier1Portable
+        } else {
+            ObservedTier::Tier2Observed
+        };
+        let stats = self.build_stats();
+        (
+            ObservedOutcome::Qualified {
+                tier,
+                external_deps: self.external_obs,
+            },
+            stats,
+        )
+    }
+
+    fn build_stats(&self) -> ObserverStats {
+        let mut stats = ObserverStats {
+            notifications_handled: self.notifications_handled,
+            ..ObserverStats::default()
+        };
+        for obs in &self.external_obs {
+            match obs {
+                RawExternalObs::FileExists { .. } | RawExternalObs::DirExists { .. } => {
+                    stats.existing_files_observed += 1;
+                }
+                RawExternalObs::PathMissing { .. } => {
+                    stats.missing_paths_observed += 1;
+                }
+                RawExternalObs::DirListing { .. } => {
+                    stats.dir_listings_observed += 1;
+                }
+                RawExternalObs::PathExecutable { .. } => {
+                    stats.path_executables_observed += 1;
+                }
+                RawExternalObs::SymlinkTarget { .. } => {
+                    stats.symlinks_observed += 1;
+                }
+            }
+        }
+        stats
+    }
+
+    fn insert_external_obs(&mut self, obs: RawExternalObs) {
+        if !self.external_obs.insert(obs.clone()) {
+            return;
+        }
+        match obs {
+            RawExternalObs::FileExists { .. }
+            | RawExternalObs::DirExists { .. }
+            | RawExternalObs::SymlinkTarget { .. } => {
+                self.live_existing_and_symlink_count += 1;
+                if self.live_existing_and_symlink_count > MAX_EXTERNAL_EXISTING_FILES {
+                    self.disqualify(DisqualificationReason::UnboundedExternalScan(format!(
+                        "exceeded MAX_EXTERNAL_EXISTING_FILES ({MAX_EXTERNAL_EXISTING_FILES})"
+                    )));
+                }
+            }
+            RawExternalObs::PathMissing { .. } => {
+                self.live_missing_count += 1;
+                if self.live_missing_count > MAX_EXTERNAL_MISSING_PATHS {
+                    self.disqualify(DisqualificationReason::UnboundedExternalScan(format!(
+                        "exceeded MAX_EXTERNAL_MISSING_PATHS ({MAX_EXTERNAL_MISSING_PATHS})"
+                    )));
+                }
+            }
+            RawExternalObs::DirListing { .. } => {
+                self.live_dir_listing_count += 1;
+                if self.live_dir_listing_count > MAX_EXTERNAL_DIR_LISTINGS {
+                    self.disqualify(DisqualificationReason::UnboundedExternalScan(format!(
+                        "exceeded MAX_EXTERNAL_DIR_LISTINGS ({MAX_EXTERNAL_DIR_LISTINGS})"
+                    )));
+                }
+            }
+            RawExternalObs::PathExecutable { .. } => {}
+        }
+    }
+
+    fn classify_missing_non_magic_fallback(
+        &mut self,
+        tgid: u32,
+        lexical_abs: &Path,
+        follow_symlinks: bool,
+        kind: AccessKind,
+        allow_outer_path_probe: bool,
+    ) {
+        if !self.allow_tier2 {
+            self.disqualify(DisqualificationReason::ExternalDependencyInTier1Only(
+                lexical_abs.display().to_string(),
+            ));
+            return;
+        }
+        let obs = RawExternalObs::PathMissing {
+            spec: self.to_path_spec(lexical_abs),
+            follow_symlinks,
+        };
+        self.insert_external_obs(obs.clone());
+        if self.is_disqualified() {
+            return;
+        }
+        if allow_outer_path_probe
+            && matches!(
+                kind,
+                AccessKind::Exec | AccessKind::ReadOrStat { follow_symlinks: true }
+            )
+            && !self.modified_path_tgids.contains(&tgid)
+            && let Some((name, indices)) = self.match_outer_path_indices(lexical_abs)
+        {
+            self.record_outer_path_probe(
+                tgid,
+                &name,
+                &indices,
+                PathProbeOutcome::Missing { obs: vec![obs] },
+            );
+            return;
+        }
+        self.direct_external_obs.insert(obs);
+    }
+
+    fn match_outer_path_indices(&self, lexical_abs: &Path) -> Option<(String, Vec<usize>)> {
+        if self.abs_outer_path_prefix.is_empty() {
+            return None;
+        }
+        let name_os = lexical_abs.file_name()?;
+        let name = name_os.to_str()?;
+        if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+            return None;
+        }
+        let indices: Vec<usize> = self
+            .abs_outer_path_prefix
+            .iter()
+            .enumerate()
+            .filter_map(|(i, prefix)| (prefix.join(name) == lexical_abs).then_some(i))
+            .collect();
+        if indices.is_empty() {
+            None
+        } else {
+            Some((name.to_string(), indices))
+        }
+    }
+
+    fn record_outer_path_probe(
+        &mut self,
+        tgid: u32,
+        name: &str,
+        indices: &[usize],
+        outcome: PathProbeOutcome,
+    ) {
+        let entry = self
+            .path_probes
+            .entry((tgid, name.to_string()))
+            .or_default();
+        for &idx in indices {
+            // Never overwrite a NonCollapsible marker at the same index.
+            if matches!(entry.get(&idx), Some(PathProbeOutcome::NonCollapsible)) {
+                continue;
+            }
+            entry.insert(idx, outcome.clone());
+        }
+    }
+
+    fn is_in_scratch_roots(&self, path: &Path) -> bool {
+        self.out_dir.contains(path) || self.private_tmp_dir.contains(path)
+    }
+
+    fn is_in_shardc_rw_dirs(&self, path: &Path) -> bool {
+        self.shardc_rw_dirs.iter().any(|r| r.contains(path))
+    }
+
+    fn is_under_rustc_sysroot(&self, path: &Path) -> bool {
+        self.rustc_sysroot
+            .as_ref()
+            .is_some_and(|sysroot| sysroot.strictly_contains(path))
+    }
+
+    fn is_allowed_single_mutation(&self, resolved_path: &Path, tgid: u32, tid: u32) -> bool {
+        self.is_in_scratch_roots(resolved_path)
+            || resolved_path == Path::new("/dev/null")
+            || self.is_in_shardc_rw_dirs(resolved_path)
+            || self
+                .daemon_socket_path
+                .as_ref()
+                .is_some_and(|s| s.matches_exact(resolved_path))
+            || is_allowed_proc_comm_mutation(resolved_path, tgid, tid)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn is_exempt_by_rule_f(
+        &mut self,
+        tgid: u32,
+        tid: u32,
+        resolved_path: &Path,
+        kind: AccessKind,
+        meta_opt: Option<&fs::Metadata>,
+        is_rustc: bool,
+        is_tty_readonly_open: bool,
+    ) -> bool {
+        // 1. Inside exempted roots (all access kinds including DirListing).
+        if self.manifest_dir.contains(resolved_path)
+            || self.out_dir.contains(resolved_path)
+            || self.private_tmp_dir.contains(resolved_path)
+            || self.real_binary_path.contains(resolved_path)
+            || self
+                .rustc_sysroot
+                .as_ref()
+                .is_some_and(|r| r.contains(resolved_path))
+            || self
+                .shardc_readonly_paths
+                .iter()
+                .any(|r| r.contains(resolved_path))
+            || self
+                .shardc_rw_dirs
+                .iter()
+                .any(|r| r.contains(resolved_path))
+        {
+            return true;
+        }
+
+        // Remaining Rule F exemptions apply strictly to ReadOrStat (never DirListing or Exec).
+        if !matches!(kind, AccessKind::ReadOrStat { .. }) {
+            return false;
+        }
+
+        // 2. Daemon socket / parent dir / strict path ancestors of exempted roots.
+        if self
+            .daemon_socket_path
+            .as_ref()
+            .is_some_and(|r| r.matches_exact(resolved_path))
+            || self
+                .daemon_socket_parent_dir
+                .as_ref()
+                .is_some_and(|r| r.matches_exact(resolved_path))
+            || self.strict_exempt_ancestors.contains(resolved_path)
+        {
+            return true;
+        }
+
+        // 3. `ReadOrStat` on `cargo_host_target_lib_dirs` itself.
+        if self
+            .cargo_host_target_lib_dirs
+            .iter()
+            .any(|r| r.matches_exact(resolved_path))
+        {
+            return true;
+        }
+
+        let fname = resolved_path.file_name().and_then(|f| f.to_str());
+
+        // 4. Inside `cargo_host_target_lib_dirs`: strictly ENOENT probes on `glibc-hwcaps*`/`tls*`
+        //    first relative component or versioned runtime/rustc sysroot DSO names.
+        if meta_opt.is_none()
+            && self.cargo_host_target_lib_dirs.iter().any(|dir| {
+                dir.strip_strict_prefix(resolved_path)
+                    .is_some_and(is_hwcaps_or_tls_rel_path)
+            })
+        {
+            return true;
+        }
+        if meta_opt.is_none()
+            && self
+                .cargo_host_target_lib_dirs
+                .iter()
+                .any(|dir| dir.strictly_contains(resolved_path))
+            && fname.is_some_and(|f| {
+                is_exempt_runtime_dso_name(f, is_rustc) || is_rustc_sysroot_dso_name(f)
+            })
+        {
+            return true;
+        }
+
+        // 5. Standard system lib dirs.
+        let in_std_lib_dir = STANDARD_SYSTEM_LIB_DIRS.iter().any(|dir| {
+            resolved_path
+                .strip_prefix(dir)
+                .is_ok_and(|rel| !rel.as_os_str().is_empty())
+        });
+        if in_std_lib_dir {
+            if meta_opt.is_none() {
+                let is_hwcaps_or_tls = STANDARD_SYSTEM_LIB_DIRS.iter().any(|dir| {
+                    resolved_path
+                        .strip_prefix(dir)
+                        .is_ok_and(|rel| !rel.as_os_str().is_empty() && is_hwcaps_or_tls_rel_path(rel))
+                });
+                if is_hwcaps_or_tls
+                    || fname.is_some_and(|f| {
+                        is_exempt_runtime_dso_name(f, is_rustc) || is_rustc_sysroot_dso_name(f)
+                    })
+                {
+                    return true;
+                }
+            } else if fname.is_some_and(|f| is_exempt_runtime_dso_name(f, is_rustc)) {
+                return true;
+            }
+        }
+
+        // 6. Benign runtime/procfs/sysfs/dev files.
+        if resolved_path == Path::new("/etc/ld.so.cache")
+            || resolved_path == Path::new("/dev/null")
+            || resolved_path == Path::new("/dev/urandom")
+            || resolved_path == Path::new("/proc/cpuinfo")
+            || resolved_path == Path::new("/proc/sys/vm/overcommit_memory")
+            || resolved_path == Path::new("/sys/kernel/mm/transparent_hugepage/enabled")
+            || resolved_path == Path::new("/sys/devices/system/cpu")
+            || resolved_path.starts_with("/sys/devices/system/cpu/")
+            || is_exempt_cgroup_cpu_file(resolved_path)
+            || is_exempt_proc_metadata(resolved_path, tgid, tid)
+        {
+            return true;
+        }
+
+        if resolved_path == Path::new("/dev/tty") {
+            if is_tty_readonly_open && is_rustc {
+                return true;
+            }
+            self.disqualify(DisqualificationReason::ExternalSpecialFile(
+                "accessed /dev/tty outside read-only $RUSTC probe".to_string(),
+            ));
+            return true;
+        }
+
+        false
+    }
+
+    fn to_path_spec(&self, resolved_path: &Path) -> ObservedPathSpec {
+        let mut best: Option<(usize, &str, &Path)> = None;
+        for entry in &self.relocatable_dep_roots {
+            for candidate_root in std::iter::once(entry.root.lexical.as_path())
+                .chain(entry.root.canonical.as_deref())
+            {
+                if let Ok(rel) = resolved_path.strip_prefix(candidate_root) {
+                    let root_len = candidate_root.as_os_str().as_bytes().len();
+                    let replace = match best {
+                        None => true,
+                        Some((best_len, best_key, _)) => {
+                            root_len > best_len
+                                || (root_len == best_len && entry.env_key.as_str() < best_key)
+                        }
+                    };
+                    if replace {
+                        best = Some((root_len, entry.env_key.as_str(), rel));
+                    }
+                }
+            }
+        }
+        if let Some((_, env_key, rel)) = best
+            && let Some(rel_str) = rel.to_str()
+        {
+            return ObservedPathSpec::DepRoot {
+                env_key: env_key.to_string(),
+                rel_path: rel_str.to_string(),
+            };
+        }
+        ObservedPathSpec::Absolute(resolved_path.to_path_buf())
+    }
+}
+
+fn retain_probe_outcome(outcome: &PathProbeOutcome, retained: &mut HashSet<RawExternalObs>) {
+    match outcome {
+        PathProbeOutcome::Missing { obs } | PathProbeOutcome::FoundExec { obs, .. } => {
+            for item in obs {
+                retained.insert(item.clone());
+            }
+        }
+        PathProbeOutcome::ExemptMissing | PathProbeOutcome::NonCollapsible => {}
+    }
+}
+
+fn join_raw(base_dir: &Path, raw_path: &Path) -> PathBuf {
+    if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        base_dir.join(raw_path)
+    }
+}
+
+fn lexical_clean(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    let mut rooted = false;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => {
+                out = PathBuf::from("/");
+                rooted = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if let Some(Component::Normal(_)) = out.components().next_back() {
+                    out.pop();
+                } else if !rooted {
+                    out.push("..");
+                }
+            }
+            Component::Normal(c) => out.push(c),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
+fn canonicalize_best_effort(path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return Some(canon);
+    }
+    let cleaned = lexical_clean(path);
+    let mut tail: Vec<OsString> = Vec::new();
+    let mut cur = cleaned.as_path();
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        let parent = cur.parent()?;
+        if let Ok(parent_canon) = fs::canonicalize(parent) {
+            let mut out = parent_canon;
+            for comp in tail.into_iter().rev() {
+                out.push(comp);
+            }
+            return Some(out);
+        }
+        cur = parent;
+    }
+    None
+}
+
+fn has_git_component(path: &Path) -> bool {
+    path.components()
+        .any(|c| c == Component::Normal(OsStr::new(".git")))
+}
+
+fn is_forbidden_tool_name(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|f| f.to_str())
+        .is_some_and(|name| FORBIDDEN_VCS_OR_CARGO_TOOLS.contains(&name))
+}
+
+fn is_hwcaps_or_tls_rel_path(rel: &Path) -> bool {
+    rel.components().next().is_some_and(|c| match c {
+        Component::Normal(name) => {
+            let s = name.to_string_lossy();
+            s.starts_with("glibc-hwcaps") || s.starts_with("tls")
+        }
+        _ => false,
+    })
+}
+
+fn is_exempt_cgroup_cpu_file(path: &Path) -> bool {
+    path.starts_with("/sys/fs/cgroup")
+        && path != Path::new("/sys/fs/cgroup")
+        && path.file_name().and_then(|f| f.to_str()).is_some_and(|f| {
+            matches!(
+                f,
+                "cpu.max" | "cpu.cfs_quota_us" | "cpu.cfs_period_us" | "cgroup.controllers"
+            )
+        })
+}
+
+fn is_all_ascii_digits(s: &OsStr) -> bool {
+    let bytes = s.as_bytes();
+    !bytes.is_empty() && bytes.iter().all(|b| b.is_ascii_digit())
+}
+
+fn is_proc_magic_symlink_path(path: &Path) -> bool {
+    let mut comps = path.components();
+    if comps.next() != Some(Component::RootDir) {
+        return false;
+    }
+    if comps.next() != Some(Component::Normal(OsStr::new("proc"))) {
+        return false;
+    }
+    let Some(Component::Normal(pid)) = comps.next() else {
+        return false;
+    };
+    if !is_all_ascii_digits(pid) {
+        return false;
+    }
+    let Some(Component::Normal(first)) = comps.next() else {
+        return false;
+    };
+    let check_sub = |sub: &OsStr, rest: &mut std::path::Components<'_>| -> bool {
+        if sub == OsStr::new("cwd") || sub == OsStr::new("root") || sub == OsStr::new("exe") {
+            return rest.next().is_none();
+        }
+        if sub == OsStr::new("fd") || sub == OsStr::new("map_files") {
+            return matches!(rest.next(), Some(Component::Normal(_))) && rest.next().is_none();
+        }
+        false
+    };
+    if first == OsStr::new("task") {
+        let Some(Component::Normal(tid)) = comps.next() else {
+            return false;
+        };
+        if !is_all_ascii_digits(tid) {
+            return false;
+        }
+        let Some(Component::Normal(sub)) = comps.next() else {
+            return false;
+        };
+        check_sub(sub, &mut comps)
+    } else {
+        check_sub(first, &mut comps)
+    }
+}
+
+fn is_allowed_proc_comm_mutation(path: &Path, tgid: u32, tid: u32) -> bool {
+    let tgid_s = tgid.to_string();
+    let tid_s = tid.to_string();
+    let mut comps = path.components();
+    if comps.next() != Some(Component::RootDir) {
+        return false;
+    }
+    if comps.next() != Some(Component::Normal(OsStr::new("proc"))) {
+        return false;
+    }
+    let Some(Component::Normal(pid)) = comps.next() else {
+        return false;
+    };
+    let Some(Component::Normal(next)) = comps.next() else {
+        return false;
+    };
+    if pid == OsStr::new(&tgid_s) && next == OsStr::new("task") {
+        let Some(Component::Normal(task_tid)) = comps.next() else {
+            return false;
+        };
+        if !is_all_ascii_digits(task_tid) {
+            return false;
+        }
+        return comps.next() == Some(Component::Normal(OsStr::new("comm")))
+            && comps.next().is_none();
+    }
+    (pid == OsStr::new(&tgid_s) || pid == OsStr::new(&tid_s))
+        && next == OsStr::new("comm")
+        && comps.next().is_none()
+}
+
+fn is_exempt_proc_metadata(path: &Path, tgid: u32, tid: u32) -> bool {
+    let tgid_s = tgid.to_string();
+    let tid_s = tid.to_string();
+    let mut comps = path.components();
+    if comps.next() != Some(Component::RootDir) {
+        return false;
+    }
+    if comps.next() != Some(Component::Normal(OsStr::new("proc"))) {
+        return false;
+    }
+    let Some(Component::Normal(pid)) = comps.next() else {
+        return false;
+    };
+    let Some(Component::Normal(next)) = comps.next() else {
+        return false;
+    };
+    let is_allowed_leaf = |leaf: &OsStr| -> bool {
+        matches!(
+            leaf.to_str(),
+            Some(
+                "stat"
+                    | "statm"
+                    | "status"
+                    | "maps"
+                    | "smaps"
+                    | "auxv"
+                    | "cmdline"
+                    | "environ"
+                    | "limits"
+                    | "mountinfo"
+                    | "cgroup"
+                    | "comm"
+            )
+        )
+    };
+    if pid == OsStr::new(&tgid_s) && next == OsStr::new("task") {
+        let Some(Component::Normal(task_tid)) = comps.next() else {
+            return false;
+        };
+        if !is_all_ascii_digits(task_tid) {
+            return false;
+        }
+        let Some(Component::Normal(leaf)) = comps.next() else {
+            return false;
+        };
+        return comps.next().is_none() && is_allowed_leaf(leaf);
+    }
+    (pid == OsStr::new(&tgid_s) || pid == OsStr::new(&tid_s))
+        && is_allowed_leaf(next)
+        && comps.next().is_none()
+}
+
+fn push_path_components_front(path: &Path, pending: &mut VecDeque<PendingComp>) {
+    let mut items = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => items.push(PendingComp::Root),
+            Component::CurDir => items.push(PendingComp::Cur),
+            Component::ParentDir => items.push(PendingComp::Parent),
+            Component::Normal(c) => items.push(PendingComp::Normal(c.to_os_string())),
+            Component::Prefix(p) => items.push(PendingComp::Normal(p.as_os_str().to_os_string())),
+        }
+    }
+    for item in items.into_iter().rev() {
+        pending.push_front(item);
+    }
+}
+
+fn resolve_path_components(
+    tgid: u32,
+    tid: u32,
+    joined: &Path,
+    follow_final_symlinks: bool,
+) -> ResolveOutcome {
+    let mut pending: VecDeque<PendingComp> = VecDeque::new();
+    push_path_components_front(joined, &mut pending);
+
+    let mut current = PathBuf::new();
+    let mut symlink_depth = 0usize;
+    let mut staged_symlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut missing_intermediate = false;
+
+    while let Some(comp) = pending.pop_front() {
+        match comp {
+            PendingComp::Root => {
+                current = PathBuf::from("/");
+            }
+            PendingComp::Cur => {}
+            PendingComp::Parent => {
+                if missing_intermediate {
+                    return ResolveOutcome::Resolved {
+                        path: current,
+                        staged_symlinks,
+                        missing_intermediate: true,
+                    };
+                }
+                match fs::symlink_metadata(&current) {
+                    Ok(meta) if meta.is_dir() => {
+                        current.pop();
+                    }
+                    Ok(_) => {
+                        // Current prefix is a non-directory (file/symlink not followed); cannot pop `..`.
+                        current.push("..");
+                        return ResolveOutcome::Resolved {
+                            path: current,
+                            staged_symlinks,
+                            missing_intermediate: true,
+                        };
+                    }
+                    Err(_) => {
+                        // Current prefix does not exist; stop without popping `..`.
+                        return ResolveOutcome::Resolved {
+                            path: current,
+                            staged_symlinks,
+                            missing_intermediate: true,
+                        };
+                    }
+                }
+            }
+            PendingComp::Normal(name) => {
+                // In-walker `/proc/self` & `/proc/thread-self` translation.
+                if current == Path::new("/proc") {
+                    if name == OsStr::new("self") {
+                        pending.push_front(PendingComp::Normal(OsString::from(tgid.to_string())));
+                        continue;
+                    }
+                    if name == OsStr::new("thread-self") {
+                        pending.push_front(PendingComp::Normal(OsString::from(tid.to_string())));
+                        pending.push_front(PendingComp::Normal(OsString::from("task")));
+                        pending.push_front(PendingComp::Normal(OsString::from(tgid.to_string())));
+                        continue;
+                    }
+                }
+
+                current.push(&name);
+
+                if missing_intermediate {
+                    continue;
+                }
+
+                if is_proc_magic_symlink_path(&current) {
+                    symlink_depth += 1;
+                    if symlink_depth > MAX_SYMLINK_DEPTH {
+                        return ResolveOutcome::SymlinkLoop;
+                    }
+                    match fs::read_link(&current) {
+                        Ok(target) => match classify_proc_fd_target(&target) {
+                            FdTargetKind::NonFilesystemPseudo => {
+                                return ResolveOutcome::NonFilesystemPseudo;
+                            }
+                            FdTargetKind::FilesystemPath(real) => {
+                                if real.is_absolute() {
+                                    current = PathBuf::new();
+                                } else {
+                                    current.pop();
+                                }
+                                push_path_components_front(&real, &mut pending);
+                                continue;
+                            }
+                        },
+                        Err(e) => {
+                            return ResolveOutcome::ProcLinkReadError(format!(
+                                "failed to readlink {}: {e}",
+                                current.display()
+                            ));
+                        }
+                    }
+                }
+
+                if pending.is_empty() && !follow_final_symlinks {
+                    break;
+                }
+
+                match fs::symlink_metadata(&current) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        symlink_depth += 1;
+                        if symlink_depth > MAX_SYMLINK_DEPTH {
+                            return ResolveOutcome::SymlinkLoop;
+                        }
+                        match fs::read_link(&current) {
+                            Ok(target) => {
+                                staged_symlinks.push((current.clone(), target.clone()));
+                                if target.is_absolute() {
+                                    current = PathBuf::new();
+                                } else {
+                                    current.pop();
+                                }
+                                push_path_components_front(&target, &mut pending);
+                            }
+                            Err(_) => {
+                                missing_intermediate = true;
+                            }
+                        }
+                    }
+                    Ok(meta) => {
+                        if !pending.is_empty() && !meta.is_dir() {
+                            missing_intermediate = true;
+                        }
+                    }
+                    Err(_) => {
+                        if !pending.is_empty() {
+                            missing_intermediate = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    ResolveOutcome::Resolved {
+        path: current,
+        staged_symlinks,
+        missing_intermediate,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::io::AsRawFd;
+
+    fn base_test_config(root: &Path) -> ObserverConfig {
+        ObserverConfig {
+            manifest_dir: root.join("manifest"),
+            out_dir: root.join("out"),
+            private_tmp_parent: root.join("tmp_parent"),
+            real_binary_path: root.join("bin/build-script-build.shardc-real"),
+            rustc_sysroot: Some(root.join("sysroot")),
+            cargo_host_target_lib_dirs: vec![root.join("target/debug/deps")],
+            relocatable_dep_roots: Vec::new(),
+            shardc_readonly_paths: vec![root.join("config/shardc.toml")],
+            shardc_rw_dirs: vec![root.join("data"), root.join("cache")],
+            shardc_staging_dir: Some(root.join("data/client/staging")),
+            daemon_socket_path: Some(root.join("runtime/daemon.sock")),
+            daemon_socket_parent_dir: Some(root.join("runtime")),
+            outer_path_entries: Vec::new(),
+            allow_tier2: true,
+        }
+    }
+
+    #[test]
+    fn shebang_parser_handles_whitespace_args_and_non_scripts() {
+        assert_eq!(
+            parse_shebang_interpreter(b"#!/bin/sh\necho hi\n"),
+            Some(PathBuf::from("/bin/sh"))
+        );
+        assert_eq!(
+            parse_shebang_interpreter(b"#!   /usr/bin/env -S python3 -u\nprint(1)\n"),
+            Some(PathBuf::from("/usr/bin/env"))
+        );
+        assert_eq!(
+            parse_shebang_interpreter(b"#!\t/usr/bin/python3\r\n"),
+            Some(PathBuf::from("/usr/bin/python3"))
+        );
+        assert_eq!(
+            parse_shebang_interpreter(b"#!/bin/bash"),
+            Some(PathBuf::from("/bin/bash"))
+        );
+        assert_eq!(parse_shebang_interpreter(b"#!   \n/bin/sh\n"), None);
+        assert_eq!(parse_shebang_interpreter(b"\x7fELF\x02\x01"), None);
+        assert_eq!(parse_shebang_interpreter(b""), None);
+    }
+
+    #[test]
+    fn dso_name_matcher_allows_versioned_and_fedora_and_rejects_unversioned_dev_symlinks() {
+        assert!(is_exempt_runtime_dso_name("libc.so.6", false));
+        assert!(is_exempt_runtime_dso_name("libc-2.31.so", false));
+        assert!(is_exempt_runtime_dso_name("libm.so.6", false));
+        assert!(is_exempt_runtime_dso_name("libm-2.31.so", false));
+        assert!(is_exempt_runtime_dso_name("ld-linux-x86-64.so.2", false));
+        assert!(is_exempt_runtime_dso_name("ld-linux-aarch64.so.1", false));
+        assert!(is_exempt_runtime_dso_name("ld-2.31.so", false));
+        assert!(is_exempt_runtime_dso_name("libgcc_s.so.1", false));
+        assert!(is_exempt_runtime_dso_name(
+            "libgcc_s-16-20261029.so.1",
+            false
+        ));
+        assert!(is_exempt_runtime_dso_name("libpthread.so.0", false));
+        assert!(is_exempt_runtime_dso_name("libdl.so.2", false));
+        assert!(is_exempt_runtime_dso_name("librt.so.1", false));
+
+        // libz.so.1* strictly scoped to `$RUSTC` processes.
+        assert!(!is_exempt_runtime_dso_name("libz.so.1", false));
+        assert!(!is_exempt_runtime_dso_name("libz.so.1.3.1.zlib-ng", false));
+        assert!(is_exempt_runtime_dso_name("libz.so.1", true));
+        assert!(is_exempt_runtime_dso_name("libz.so.1.3.1.zlib-ng", true));
+
+        // Reject unversioned linker dev symlinks even for rustc.
+        assert!(!is_exempt_runtime_dso_name("libz.so", true));
+        assert!(!is_exempt_runtime_dso_name("libc.so", true));
+        assert!(!is_exempt_runtime_dso_name("libm.so", true));
+        assert!(!is_exempt_runtime_dso_name("libssl.so.3", true));
+
+        // Sysroot DSO matcher.
+        assert!(is_rustc_sysroot_dso_name("librustc_driver-abc123.so"));
+        assert!(is_rustc_sysroot_dso_name("libLLVM-19-rust-1.82.0.so"));
+        assert!(is_rustc_sysroot_dso_name("libLLVM.so.23.1-rust-1.101.0"));
+        assert!(!is_rustc_sysroot_dso_name("libLLVM.so"));
+    }
+
+    #[test]
+    fn classify_proc_fd_target_handles_pseudo_and_deleted_paths() {
+        assert_eq!(
+            classify_proc_fd_target(Path::new("pipe:[1]")),
+            FdTargetKind::NonFilesystemPseudo
+        );
+        assert_eq!(
+            classify_proc_fd_target(Path::new("socket:[2]")),
+            FdTargetKind::NonFilesystemPseudo
+        );
+        assert_eq!(
+            classify_proc_fd_target(Path::new("anon_inode:[eventfd]")),
+            FdTargetKind::NonFilesystemPseudo
+        );
+        assert_eq!(
+            classify_proc_fd_target(Path::new("/memfd:foo (deleted)")),
+            FdTargetKind::NonFilesystemPseudo
+        );
+        assert_eq!(
+            classify_proc_fd_target(Path::new("/etc/foo (deleted)")),
+            FdTargetKind::FilesystemPath(PathBuf::from("/etc/foo"))
+        );
+        assert_eq!(
+            classify_proc_fd_target(Path::new("/tmp/plain")),
+            FdTargetKind::FilesystemPath(PathBuf::from("/tmp/plain"))
+        );
+    }
+
+    #[test]
+    fn usr_merge_and_root_ancestor_symlinks_stay_tier1() {
+        let td = tempfile::tempdir().unwrap();
+        let real_root = td.path().join("real");
+        fs::create_dir_all(real_root.join("manifest/src")).unwrap();
+        fs::create_dir_all(real_root.join("out")).unwrap();
+        fs::create_dir_all(real_root.join("private_tmp")).unwrap();
+        fs::create_dir_all(real_root.join("sysroot/bin")).unwrap();
+        fs::create_dir_all(real_root.join("target/debug/deps")).unwrap();
+        fs::write(real_root.join("manifest/src/lib.rs"), b"pub fn f() {}").unwrap();
+
+        let sym_root = td.path().join("sym");
+        symlink(&real_root, &sym_root).unwrap();
+
+        let cfg = base_test_config(&sym_root);
+        let mut state = ObserverState::new(&cfg, sym_root.join("private_tmp"));
+        assert!(state.private_tmp_dir_canonical().is_some());
+
+        // `lstat` on symlinked ancestor of exempted root stays exempt.
+        state.observe_path_op(
+            100,
+            100,
+            Path::new("/"),
+            &sym_root,
+            AccessKind::ReadOrStat {
+                follow_symlinks: false,
+            },
+            false,
+            false,
+        );
+        // Reading manifest file through symlinked root stays exempt (staged symlink discarded).
+        state.observe_path_op(
+            100,
+            100,
+            &sym_root.join("manifest"),
+            Path::new("src/lib.rs"),
+            AccessKind::ReadOrStat {
+                follow_symlinks: true,
+            },
+            false,
+            false,
+        );
+        // `DirListing` on manifest_dir stays exempt.
+        state.observe_path_op(
+            100,
+            100,
+            &sym_root.join("manifest"),
+            Path::new("src"),
+            AccessKind::DirListing,
+            false,
+            false,
+        );
+        // Direct `/sys/fs/cgroup/cpu.max` and nested `glibc-hwcaps/x86-64-v3/` ENOENT probes stay exempt.
+        state.observe_path_op(
+            100,
+            100,
+            Path::new("/"),
+            Path::new("/sys/fs/cgroup/cpu.max"),
+            AccessKind::ReadOrStat {
+                follow_symlinks: true,
+            },
+            false,
+            false,
+        );
+        state.observe_path_op(
+            100,
+            100,
+            Path::new("/"),
+            &sym_root.join("target/debug/deps/glibc-hwcaps/x86-64-v3"),
+            AccessKind::ReadOrStat {
+                follow_symlinks: true,
+            },
+            false,
+            false,
+        );
+        state.observe_path_op(
+            100,
+            100,
+            Path::new("/"),
+            Path::new("/usr/lib/x86_64-linux-gnu/glibc-hwcaps/x86-64-v3/libc.so.6"),
+            AccessKind::ReadOrStat {
+                follow_symlinks: true,
+            },
+            false,
+            false,
+        );
+        // `..` on a nonexistent path inside out_dir never pops out to external `/etc/passwd`.
+        state.observe_path_op(
+            100,
+            100,
+            &sym_root.join("out"),
+            Path::new("nonexistent/../../../../../etc/passwd"),
+            AccessKind::ReadOrStat {
+                follow_symlinks: true,
+            },
+            false,
+            false,
+        );
+
+        let (outcome, _stats) = state.finish(0);
+        match outcome {
+            ObservedOutcome::Qualified {
+                tier,
+                external_deps,
+            } => {
+                assert_eq!(tier, ObservedTier::Tier1Portable);
+                assert!(external_deps.is_empty(), "unexpected deps: {external_deps:?}");
+            }
+            other => panic!("expected Tier1Portable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn proc_self_fd_magic_symlink_does_not_escape() {
+        let td = tempfile::tempdir().unwrap();
+        let cfg = base_test_config(td.path());
+        fs::create_dir_all(&cfg.out_dir).unwrap();
+        let private_tmp = td.path().join("priv");
+        fs::create_dir_all(&private_tmp).unwrap();
+
+        let ext_file = td.path().join("external_secret.txt");
+        fs::write(&ext_file, b"secret").unwrap();
+        let opened = fs::File::open(&ext_file).unwrap();
+        let self_pid = std::process::id();
+        let fd_path = PathBuf::from(format!("/proc/self/fd/{}", opened.as_raw_fd()));
+
+        // Write through `/proc/self/fd/<N>` to an external file must disqualify!
+        let mut state = ObserverState::new(&cfg, private_tmp.clone());
+        state.observe_path_op(
+            self_pid,
+            self_pid,
+            Path::new("/"),
+            &fd_path,
+            AccessKind::Mutation {
+                follow_symlinks: true,
+            },
+            false,
+            false,
+        );
+        let (outcome, _) = state.finish(0);
+        assert!(matches!(
+            outcome,
+            ObservedOutcome::Disqualified(DisqualificationReason::SideEffectOutsideOutDir(_))
+        ));
+
+        // Write through an in-OUT_DIR symlink pointing outside OUT_DIR must also disqualify!
+        let escape_link = cfg.out_dir.join("escape");
+        symlink(&ext_file, &escape_link).unwrap();
+        let mut state2 = ObserverState::new(&cfg, private_tmp);
+        state2.observe_path_op(
+            self_pid,
+            self_pid,
+            &cfg.out_dir,
+            Path::new("escape"),
+            AccessKind::Mutation {
+                follow_symlinks: true,
+            },
+            false,
+            false,
+        );
+        let (outcome2, _) = state2.finish(0);
+        assert!(matches!(
+            outcome2,
+            ObservedOutcome::Disqualified(DisqualificationReason::SideEffectOutsideOutDir(_))
+        ));
+    }
+
+    #[test]
+    fn external_file_dir_missing_dep_root_and_empty_rel_path() {
+        let td = tempfile::tempdir().unwrap();
+        let mut cfg = base_test_config(td.path());
+        let dep_inc = td.path().join("dep_foo/include");
+        fs::create_dir_all(&dep_inc).unwrap();
+        fs::write(dep_inc.join("foo.h"), b"// header").unwrap();
+        let ext_dir = td.path().join("ext_dir");
+        fs::create_dir_all(&ext_dir).unwrap();
+        let ext_file = ext_dir.join("bar.txt");
+        fs::write(&ext_file, b"bar").unwrap();
+        fs::create_dir_all(cfg.out_dir.clone()).unwrap();
+        let priv_tmp = td.path().join("priv");
+        fs::create_dir_all(&priv_tmp).unwrap();
+
+        cfg.relocatable_dep_roots = vec![("DEP_FOO_INCLUDE".to_string(), dep_inc.clone())];
+
+        let mut state = ObserverState::new(&cfg, priv_tmp);
+        // DepRoot itself (`rel_path == ""`).
+        state.observe_path_op(
+            1,
+            1,
+            Path::new("/"),
+            &dep_inc,
+            AccessKind::ReadOrStat {
+                follow_symlinks: true,
+            },
+            false,
+            false,
+        );
+        // File inside DepRoot (`rel_path == "foo.h"`).
+        state.observe_path_op(
+            1,
+            1,
+            &dep_inc,
+            Path::new("foo.h"),
+            AccessKind::ReadOrStat {
+                follow_symlinks: true,
+            },
+            false,
+            false,
+        );
+        // External file & dir.
+        state.observe_path_op(
+            1,
+            1,
+            Path::new("/"),
+            &ext_file,
+            AccessKind::ReadOrStat {
+                follow_symlinks: true,
+            },
+            false,
+            false,
+        );
+        state.observe_path_op(
+            1,
+            1,
+            Path::new("/"),
+            &ext_dir,
+            AccessKind::ReadOrStat {
+                follow_symlinks: true,
+            },
+            false,
+            false,
+        );
+        // Missing paths with both `follow_symlinks: true` and `false`.
+        state.observe_path_op(
+            1,
+            1,
+            &dep_inc,
+            Path::new("missing_follow.h"),
+            AccessKind::ReadOrStat {
+                follow_symlinks: true,
+            },
+            false,
+            false,
+        );
+        state.observe_path_op(
+            1,
+            1,
+            &dep_inc,
+            Path::new("missing_nofollow.h"),
+            AccessKind::ReadOrStat {
+                follow_symlinks: false,
+            },
+            false,
+            false,
+        );
+        // `daemon_socket_path` ReadOrStat exemption.
+        let sock_path = cfg.daemon_socket_path.clone().unwrap();
+        state.observe_path_op(
+            1,
+            1,
+            Path::new("/"),
+            &sock_path,
+            AccessKind::ReadOrStat {
+                follow_symlinks: true,
+            },
+            false,
+            false,
+        );
+
+        let (outcome, _) = state.finish(0);
+        let ObservedOutcome::Qualified {
+            tier,
+            external_deps,
+        } = outcome
+        else {
+            panic!("expected Qualified, got {outcome:?}");
+        };
+        assert_eq!(tier, ObservedTier::Tier2Observed);
+        assert!(external_deps.contains(&RawExternalObs::DirExists {
+            spec: ObservedPathSpec::DepRoot {
+                env_key: "DEP_FOO_INCLUDE".to_string(),
+                rel_path: String::new(),
+            },
+        }));
+        assert!(external_deps.contains(&RawExternalObs::FileExists {
+            spec: ObservedPathSpec::DepRoot {
+                env_key: "DEP_FOO_INCLUDE".to_string(),
+                rel_path: "foo.h".to_string(),
+            },
+            local_path: fs::canonicalize(dep_inc.join("foo.h")).unwrap(),
+        }));
+        assert!(external_deps.contains(&RawExternalObs::PathMissing {
+            spec: ObservedPathSpec::DepRoot {
+                env_key: "DEP_FOO_INCLUDE".to_string(),
+                rel_path: "missing_follow.h".to_string(),
+            },
+            follow_symlinks: true,
+        }));
+        assert!(external_deps.contains(&RawExternalObs::PathMissing {
+            spec: ObservedPathSpec::DepRoot {
+                env_key: "DEP_FOO_INCLUDE".to_string(),
+                rel_path: "missing_nofollow.h".to_string(),
+            },
+            follow_symlinks: false,
+        }));
+        assert!(external_deps.contains(&RawExternalObs::DirExists {
+            spec: ObservedPathSpec::Absolute(fs::canonicalize(&ext_dir).unwrap()),
+        }));
+        assert!(external_deps.contains(&RawExternalObs::FileExists {
+            spec: ObservedPathSpec::Absolute(fs::canonicalize(&ext_file).unwrap()),
+            local_path: fs::canonicalize(&ext_file).unwrap(),
+        }));
+        assert!(!external_deps.iter().any(|o| format!("{o:?}").contains("daemon.sock")));
+    }
+
+    #[test]
+    fn outer_path_prefix_collapses_positive_and_negative_symlinked_tool_while_direct_stays_concrete()
+    {
+        let td = tempfile::tempdir().unwrap();
+        let mut cfg = base_test_config(td.path());
+        fs::create_dir_all(cfg.rustc_sysroot.as_ref().unwrap().join("bin")).unwrap();
+        let p1 = td.path().join("path1");
+        let p2_real = td.path().join("path2_real");
+        let p2_link = td.path().join("path2_link");
+        fs::create_dir_all(&p1).unwrap();
+        fs::create_dir_all(&p2_real).unwrap();
+        symlink(&p2_real, &p2_link).unwrap();
+
+        let tool_real = p2_real.join("mytool-1.0");
+        fs::write(&tool_real, b"#!/bin/true\n").unwrap();
+        fs::set_permissions(&tool_real, fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&tool_real, p2_real.join("mytool")).unwrap();
+
+        let non_exec = p2_real.join("non_exec");
+        fs::write(&non_exec, b"data").unwrap();
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let direct_other = td.path().join("other/direct_file");
+        fs::create_dir_all(direct_other.parent().unwrap()).unwrap();
+        fs::write(&direct_other, b"x").unwrap();
+
+        // Trailing slash on `p2_link` exercises Precision Note #3.
+        let p2_with_slash = PathBuf::from(format!("{}/", p2_link.display()));
+        cfg.outer_path_entries = vec![
+            cfg.rustc_sysroot.as_ref().unwrap().join("bin"),
+            p1.clone(),
+            p2_with_slash.clone(),
+        ];
+        let joined_outer_path = format!(
+            "{}:{}:{}",
+            cfg.outer_path_entries[0].display(),
+            p1.display(),
+            p2_with_slash.display()
+        );
+
+        let priv_tmp = td.path().join("priv");
+        fs::create_dir_all(&priv_tmp).unwrap();
+        let mut state = ObserverState::new(&cfg, priv_tmp);
+
+        // 1. Positive `$PATH` walk in tgid=10 (index 0 exempt missing, index 1 missing, index 2 FoundExec).
+        state.observe_exec(10, 10, Path::new("/"), &cfg.outer_path_entries[0].join("mytool"), Some(&joined_outer_path));
+        state.observe_exec(10, 10, Path::new("/"), &p1.join("mytool"), Some(&joined_outer_path));
+        state.observe_exec(10, 10, Path::new("/"), &p2_link.join("mytool"), Some(&joined_outer_path));
+
+        // 2. Negative `$PATH` walk in tgid=10 for `absent_tool`.
+        for dir in &cfg.outer_path_entries {
+            state.observe_path_op(
+                10,
+                10,
+                Path::new("/"),
+                &dir.join("absent_tool"),
+                AccessKind::ReadOrStat { follow_symlinks: true },
+                false,
+                false,
+            );
+        }
+
+        // 3. Non-executable file in `p2_link` does NOT collapse.
+        for dir in &cfg.outer_path_entries {
+            state.observe_path_op(
+                10,
+                10,
+                Path::new("/"),
+                &dir.join("non_exec"),
+                AccessKind::ReadOrStat { follow_symlinks: true },
+                false,
+                false,
+            );
+        }
+
+        // 4. Direct non-prefix probe stays concrete FileExists.
+        state.observe_path_op(
+            10,
+            10,
+            Path::new("/"),
+            &direct_other,
+            AccessKind::ReadOrStat { follow_symlinks: true },
+            false,
+            false,
+        );
+
+        // 5. Partial `$PATH` probe by tgid=20 on `partial_only` vs full walk by tgid=21 (Precision Note #1).
+        state.observe_path_op(
+            20,
+            20,
+            Path::new("/"),
+            &p1.join("shared_probe"),
+            AccessKind::ReadOrStat { follow_symlinks: true },
+            false,
+            false,
+        );
+        state.observe_path_op(
+            21,
+            21,
+            Path::new("/"),
+            &cfg.outer_path_entries[0].join("shared_probe"),
+            AccessKind::ReadOrStat { follow_symlinks: true },
+            false,
+            false,
+        );
+        state.observe_path_op(
+            21,
+            21,
+            Path::new("/"),
+            &p1.join("shared_probe"),
+            AccessKind::ReadOrStat { follow_symlinks: true },
+            false,
+            false,
+        );
+        state.observe_path_op(
+            21,
+            21,
+            Path::new("/"),
+            &p2_link.join("shared_probe"),
+            AccessKind::ReadOrStat { follow_symlinks: true },
+            false,
+            false,
+        );
+
+        // 6. Child-modified `$PATH` (tgid=30) stays concrete rather than collapsing.
+        state.observe_exec(
+            30,
+            30,
+            Path::new("/"),
+            &p1.join("mod_tool"),
+            Some("/custom/bin"),
+        );
+
+        let (outcome, _) = state.finish(0);
+        let ObservedOutcome::Qualified {
+            tier,
+            external_deps,
+        } = outcome
+        else {
+            panic!("expected Qualified, got {outcome:?}");
+        };
+        assert_eq!(tier, ObservedTier::Tier2Observed);
+
+        assert!(external_deps.contains(&RawExternalObs::PathExecutable {
+            name: "mytool".to_string(),
+            resolved_path: Some(p2_link.join("mytool")),
+        }));
+        // Collapsed `mytool` probes and symlinks should be removed.
+        assert!(!external_deps.iter().any(|o| matches!(
+            o,
+            RawExternalObs::FileExists { local_path, .. } if local_path.ends_with("mytool-1.0")
+        )));
+        assert!(external_deps.contains(&RawExternalObs::PathExecutable {
+            name: "absent_tool".to_string(),
+            resolved_path: None,
+        }));
+        // Non-executable stays concrete FileExists (not PathExecutable).
+        assert!(!external_deps.iter().any(|o| matches!(
+            o,
+            RawExternalObs::PathExecutable { name, .. } if name == "non_exec"
+        )));
+        assert!(external_deps.iter().any(|o| matches!(
+            o,
+            RawExternalObs::FileExists { local_path, .. } if local_path.ends_with("non_exec")
+        )));
+        // Direct probe stays concrete.
+        assert!(external_deps.iter().any(|o| matches!(
+            o,
+            RawExternalObs::FileExists { local_path, .. } if local_path.ends_with("direct_file")
+        )));
+        // Cross-tgid partial probe retention: `p1/shared_probe` retained AND `PathExecutable("shared_probe")` added.
+        assert!(external_deps.contains(&RawExternalObs::PathExecutable {
+            name: "shared_probe".to_string(),
+            resolved_path: None,
+        }));
+        assert!(external_deps.contains(&RawExternalObs::PathMissing {
+            spec: ObservedPathSpec::Absolute(fs::canonicalize(&p1).unwrap().join("shared_probe")),
+            follow_symlinks: true,
+        }));
+        // Modified `$PATH` probe stays concrete PathMissing.
+        assert!(external_deps.contains(&RawExternalObs::PathMissing {
+            spec: ObservedPathSpec::Absolute(fs::canonicalize(&p1).unwrap().join("mod_tool")),
+            follow_symlinks: true,
+        }));
+    }
+
+    #[test]
+    fn rustc_tty_readonly_exempt_only_for_sysroot_rustc_and_resets_on_other_exec() {
+        let td = tempfile::tempdir().unwrap();
+        let cfg = base_test_config(td.path());
+        let sysroot_rustc = cfg.rustc_sysroot.as_ref().unwrap().join("bin/rustc");
+        fs::create_dir_all(sysroot_rustc.parent().unwrap()).unwrap();
+        fs::write(&sysroot_rustc, b"\x7fELF").unwrap();
+
+        let fake_rustc = td.path().join("fake/rustc");
+        fs::create_dir_all(fake_rustc.parent().unwrap()).unwrap();
+        fs::write(&fake_rustc, b"\x7fELF").unwrap();
+
+        let priv_tmp = td.path().join("priv");
+        fs::create_dir_all(&priv_tmp).unwrap();
+
+        // Sysroot rustc + O_RDONLY /dev/tty -> exempt!
+        let mut state = ObserverState::new(&cfg, priv_tmp.clone());
+        state.observe_exec(42, 42, Path::new("/"), &sysroot_rustc, None);
+        assert!(state.is_rustc_process(42));
+        // ENOENT exec leaves `is_rustc_process` unchanged.
+        state.observe_exec(42, 42, Path::new("/"), &td.path().join("no_such_bin"), None);
+        assert!(state.is_rustc_process(42));
+
+        state.observe_path_op(
+            42,
+            42,
+            Path::new("/"),
+            Path::new("/dev/tty"),
+            AccessKind::ReadOrStat {
+                follow_symlinks: true,
+            },
+            true,
+            false,
+        );
+        assert!(!state.is_disqualified());
+
+        // Exec'ing a non-sysroot binary named `rustc` resets `is_rustc_process(42)` to false.
+        state.observe_exec(42, 42, Path::new("/"), &fake_rustc, None);
+        assert!(!state.is_rustc_process(42));
+        state.observe_path_op(
+            42,
+            42,
+            Path::new("/"),
+            Path::new("/dev/tty"),
+            AccessKind::ReadOrStat {
+                follow_symlinks: true,
+            },
+            true,
+            false,
+        );
+        assert!(matches!(
+            state.finish(0).0,
+            ObservedOutcome::Disqualified(DisqualificationReason::ExternalSpecialFile(_))
+        ));
+
+        // Sysroot rustc with O_WRONLY /dev/tty (`is_tty_readonly_open = false` / Mutation) -> disqualified!
+        let mut state_wr = ObserverState::new(&cfg, priv_tmp);
+        state_wr.observe_exec(43, 43, Path::new("/"), &sysroot_rustc, None);
+        state_wr.observe_path_op(
+            43,
+            43,
+            Path::new("/"),
+            Path::new("/dev/tty"),
+            AccessKind::Mutation {
+                follow_symlinks: true,
+            },
+            false,
+            false,
+        );
+        assert!(matches!(
+            state_wr.finish(0).0,
+            ObservedOutcome::Disqualified(DisqualificationReason::SideEffectOutsideOutDir(_))
+        ));
+    }
+
+    #[test]
+    fn dual_mutation_allows_out_dir_and_shardc_staging_and_rejects_external_hardlink_and_symlink_follow()
+     {
+        let td = tempfile::tempdir().unwrap();
+        let cfg = base_test_config(td.path());
+        fs::create_dir_all(&cfg.out_dir).unwrap();
+        fs::create_dir_all(cfg.shardc_staging_dir.as_ref().unwrap()).unwrap();
+        fs::create_dir_all(&cfg.shardc_rw_dirs[0]).unwrap();
+        fs::create_dir_all(&cfg.shardc_rw_dirs[1]).unwrap();
+        let priv_tmp = td.path().join("priv");
+        fs::create_dir_all(&priv_tmp).unwrap();
+
+        let ext = td.path().join("ext.txt");
+        fs::write(&ext, b"ext").unwrap();
+        let out_sym_to_ext = cfg.out_dir.join("sym_to_ext");
+        symlink(&ext, &out_sym_to_ext).unwrap();
+
+        // Allowed: staging -> out_dir (rename), data -> cache (rename), out_dir -> out_dir.
+        let mut ok_state = ObserverState::new(&cfg, priv_tmp.clone());
+        ok_state.observe_dual_path_mutation(
+            1,
+            1,
+            Path::new("/"),
+            &cfg.shardc_staging_dir.as_ref().unwrap().join("tmp.o"),
+            false,
+            Path::new("/"),
+            &cfg.out_dir.join("foo.o"),
+            true,
+        );
+        ok_state.observe_dual_path_mutation(
+            1,
+            1,
+            Path::new("/"),
+            &cfg.shardc_rw_dirs[0].join("tmp.json"),
+            false,
+            Path::new("/"),
+            &cfg.shardc_rw_dirs[1].join("cc_probe_cache.json"),
+            true,
+        );
+        assert!(matches!(
+            ok_state.finish(0).0,
+            ObservedOutcome::Qualified {
+                tier: ObservedTier::Tier1Portable,
+                ..
+            }
+        ));
+
+        // Rejected: link(external, out_dir).
+        let mut bad1 = ObserverState::new(&cfg, priv_tmp.clone());
+        bad1.observe_dual_path_mutation(
+            1,
+            1,
+            Path::new("/"),
+            &ext,
+            false,
+            &cfg.out_dir,
+            Path::new("hardlink"),
+            false,
+        );
+        assert!(matches!(
+            bad1.finish(0).0,
+            ObservedOutcome::Disqualified(DisqualificationReason::SideEffectOutsideOutDir(_))
+        ));
+
+        // Rejected: linkat(out_dir/sym_to_ext, out_dir/x, AT_SYMLINK_FOLLOW).
+        let mut bad2 = ObserverState::new(&cfg, priv_tmp);
+        bad2.observe_dual_path_mutation(
+            1,
+            1,
+            &cfg.out_dir,
+            Path::new("sym_to_ext"),
+            true,
+            &cfg.out_dir,
+            Path::new("x"),
+            false,
+        );
+        assert!(matches!(
+            bad2.finish(0).0,
+            ObservedOutcome::Disqualified(DisqualificationReason::SideEffectOutsideOutDir(_))
+        ));
+    }
+
+    #[test]
+    fn socket_openat2_git_and_bounds_disqualifications() {
+        let td = tempfile::tempdir().unwrap();
+        let cfg = base_test_config(td.path());
+        fs::create_dir_all(&cfg.out_dir).unwrap();
+        let priv_tmp = td.path().join("priv");
+        fs::create_dir_all(&priv_tmp).unwrap();
+
+        // AF_INET / AF_NETLINK -> NetworkAccess.
+        let mut s_net = ObserverState::new(&cfg, priv_tmp.clone());
+        s_net.observe_socket_op(1, 1, "socket", false, Path::new("/"), SocketEndpoint::OtherDomain(libc::AF_INET));
+        assert!(matches!(
+            s_net.finish(0).0,
+            ObservedOutcome::Disqualified(DisqualificationReason::NetworkAccess(_))
+        ));
+        let mut s_nl = ObserverState::new(&cfg, priv_tmp.clone());
+        s_nl.observe_socket_op(1, 1, "socket", false, Path::new("/"), SocketEndpoint::OtherDomain(libc::AF_NETLINK));
+        assert!(matches!(
+            s_nl.finish(0).0,
+            ObservedOutcome::Disqualified(DisqualificationReason::NetworkAccess(_))
+        ));
+
+        // Abstract & external Unix sockets -> ExternalSocketAccess; daemon socket -> allowed.
+        let mut s_abs = ObserverState::new(&cfg, priv_tmp.clone());
+        s_abs.observe_socket_op(1, 1, "connect", false, Path::new("/"), SocketEndpoint::AbstractUnix(b"dbus".to_vec()));
+        assert!(matches!(
+            s_abs.finish(0).0,
+            ObservedOutcome::Disqualified(DisqualificationReason::ExternalSocketAccess(_))
+        ));
+        let mut s_ext = ObserverState::new(&cfg, priv_tmp.clone());
+        s_ext.observe_socket_op(1, 1, "connect", false, Path::new("/"), SocketEndpoint::UnixPath(PathBuf::from("/var/run/docker.sock")));
+        assert!(matches!(
+            s_ext.finish(0).0,
+            ObservedOutcome::Disqualified(DisqualificationReason::ExternalSocketAccess(_))
+        ));
+        let mut s_daemon = ObserverState::new(&cfg, priv_tmp.clone());
+        s_daemon.observe_socket_op(
+            1,
+            1,
+            "connect",
+            false,
+            Path::new("/"),
+            SocketEndpoint::UnixPath(cfg.daemon_socket_path.clone().unwrap()),
+        );
+        assert!(matches!(
+            s_daemon.finish(0).0,
+            ObservedOutcome::Qualified {
+                tier: ObservedTier::Tier1Portable,
+                ..
+            }
+        ));
+
+        // `openat2` RESOLVE_BENEATH outside scratch -> UnsupportedSandboxOrAsyncIo.
+        let mut s_openat2 = ObserverState::new(&cfg, priv_tmp.clone());
+        s_openat2.observe_path_op(
+            1,
+            1,
+            td.path(),
+            Path::new("out/foo"),
+            AccessKind::ReadOrStat {
+                follow_symlinks: true,
+            },
+            false,
+            true,
+        );
+        assert!(matches!(
+            s_openat2.finish(0).0,
+            ObservedOutcome::Disqualified(DisqualificationReason::UnsupportedSandboxOrAsyncIo(_))
+        ));
+
+        // `.git` path & `git` exec -> VcsOrNestedCargo.
+        let mut s_dotgit = ObserverState::new(&cfg, priv_tmp.clone());
+        s_dotgit.observe_path_op(
+            1,
+            1,
+            &cfg.manifest_dir,
+            Path::new(".git/HEAD"),
+            AccessKind::ReadOrStat {
+                follow_symlinks: true,
+            },
+            false,
+            false,
+        );
+        assert!(matches!(
+            s_dotgit.finish(0).0,
+            ObservedOutcome::Disqualified(DisqualificationReason::VcsOrNestedCargo(_))
+        ));
+        let mut s_git = ObserverState::new(&cfg, priv_tmp.clone());
+        s_git.observe_exec(1, 1, Path::new("/"), Path::new("/usr/bin/git"), None);
+        assert!(matches!(
+            s_git.finish(0).0,
+            ObservedOutcome::Disqualified(DisqualificationReason::VcsOrNestedCargo(_))
+        ));
+
+        // `DirExists` counts toward `MAX_EXTERNAL_EXISTING_FILES` (8,192).
+        let mut s_bounds = ObserverState::new(&cfg, priv_tmp.clone());
+        for i in 0..=MAX_EXTERNAL_EXISTING_FILES {
+            let obs = RawExternalObs::DirExists {
+                spec: ObservedPathSpec::Absolute(PathBuf::from(format!("/nonexistent_bound_dir/{i}"))),
+            };
+            s_bounds.insert_external_obs(obs);
+        }
+        assert!(matches!(
+            s_bounds.finish(0).0,
+            ObservedOutcome::Disqualified(DisqualificationReason::UnboundedExternalScan(_))
+        ));
+
+        // `#!` binfmt_script interpreter chain tracks external interpreter and rejects `#!.../git`.
+        let interp = td.path().join("ext_interp");
+        fs::write(&interp, b"\x7fELF").unwrap();
+        let script = cfg.out_dir.join("run.sh");
+        fs::write(&script, format!("#!{}\necho hi\n", interp.display())).unwrap();
+        let mut s_shebang = ObserverState::new(&cfg, priv_tmp.clone());
+        s_shebang.observe_exec(50, 50, Path::new("/"), &script, None);
+        let ObservedOutcome::Qualified {
+            tier,
+            external_deps,
+        } = s_shebang.finish(0).0
+        else {
+            panic!("expected Tier2Observed for external shebang interpreter");
+        };
+        assert_eq!(tier, ObservedTier::Tier2Observed);
+        assert!(external_deps.contains(&RawExternalObs::FileExists {
+            spec: ObservedPathSpec::Absolute(fs::canonicalize(&interp).unwrap()),
+            local_path: fs::canonicalize(&interp).unwrap(),
+        }));
+
+        let bad_script = cfg.out_dir.join("bad_git.sh");
+        fs::write(&bad_script, b"#!/usr/bin/git\n").unwrap();
+        let mut s_bad_shebang = ObserverState::new(&cfg, priv_tmp);
+        s_bad_shebang.observe_exec(51, 51, Path::new("/"), &bad_script, None);
+        assert!(matches!(
+            s_bad_shebang.finish(0).0,
+            ObservedOutcome::Disqualified(DisqualificationReason::VcsOrNestedCargo(_))
+        ));
+    }
+}
