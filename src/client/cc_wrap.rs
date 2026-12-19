@@ -1641,7 +1641,17 @@ pub async fn run_cc_wrapper_with_mode(
         return exec_local_passthrough(&real_compiler, args, cwd).await;
     }
 
-    let dc = match DaemonClient::connect_or_spawn(config).await {
+    let dc_res = if std::env::var_os(
+        crate::client::build_script_observer::ENV_IN_BUILD_SCRIPT_OBSERVER,
+    )
+    .as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+    {
+        DaemonClient::connect_existing_readonly(config).await
+    } else {
+        DaemonClient::connect_or_spawn(config).await
+    };
+    let dc = match dc_res {
         Ok(dc) => dc,
         Err(err) => {
             tracing::debug!(error = %err, "daemon unavailable; compiling locally");
@@ -2711,7 +2721,17 @@ async fn run_msvc_cc_wrapper(
         .await;
     }
 
-    let dc = match DaemonClient::connect_or_spawn(config).await {
+    let dc_res = if std::env::var_os(
+        crate::client::build_script_observer::ENV_IN_BUILD_SCRIPT_OBSERVER,
+    )
+    .as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+    {
+        DaemonClient::connect_existing_readonly(config).await
+    } else {
+        DaemonClient::connect_or_spawn(config).await
+    };
+    let dc = match dc_res {
         Ok(dc) => dc,
         Err(err) => {
             tracing::debug!(error = %err, "daemon unavailable; compiling locally with cl.exe");
