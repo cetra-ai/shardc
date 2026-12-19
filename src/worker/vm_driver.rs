@@ -754,6 +754,7 @@ pub mod tests {
                 parallel_frontend_supported: true,
                 cranelift_supported: false,
                 supports_darwin_lld_linking: false,
+                supports_msvc_lld_linking: false,
                 clippy_supported: false,
                 rustdoc_supported: false,
             },
@@ -1149,6 +1150,7 @@ pub mod tests {
                                 supports_darwin_lld: false,
                                 supports_real_ws_manifest: false,
                                 supports_self_contained_linking: false,
+                                supports_msvc_lld: false,
                             },
                         )),
                     }

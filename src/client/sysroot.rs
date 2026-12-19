@@ -12,6 +12,7 @@ pub const SYSROOT_METADATA_VERSION: u32 = 1;
 pub const MAX_SYSROOT_METADATA_BYTES: usize = 64 * 1024;
 pub const MAX_SYSROOT_EXT_DIRS: usize = 128;
 pub const MAX_SYSROOT_FRAMEWORK_DIRS: usize = 128;
+pub const MAX_SYSROOT_SDK_LIB_DIRS: usize = 16;
 pub const MAX_ELF_STUB_CACHE_ENTRIES: usize = 512;
 pub const MAX_TBD_STUB_CACHE_ENTRIES: usize = 512;
 pub const MIN_DARWIN_SDK_MAJOR: u32 = 13;
@@ -25,6 +26,7 @@ pub enum SysrootFlavor {
     #[default]
     Linux,
     Darwin,
+    WindowsMsvc,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -60,6 +62,13 @@ pub struct SysrootMetadata {
     /// Darwin-only: ordered external framework subdirs (`ext/frameworks/0`, ...).
     #[serde(default)]
     pub framework_dirs: Vec<String>,
+    /// WindowsMsvc-only: MSVC toolset version (e.g. `"14.42.34433"`). `None` for Linux/Darwin.
+    #[serde(default)]
+    pub msvc_version: Option<String>,
+    /// WindowsMsvc-only: ordered relative library subdirs inside the sysroot
+    /// (e.g. `["sdk/msvc/lib/x64", "sdk/ucrt/x64", "sdk/um/x64"]`). Empty for Linux/Darwin.
+    #[serde(default)]
+    pub sdk_lib_dirs: Vec<String>,
 }
 
 impl SysrootMetadata {
@@ -72,6 +81,8 @@ impl SysrootMetadata {
     pub fn expected_flavor_for_target(target_triple: &str) -> SysrootFlavor {
         if crate::toolchain::is_darwin_target(target_triple) {
             SysrootFlavor::Darwin
+        } else if crate::toolchain::is_windows_msvc_target(target_triple) {
+            SysrootFlavor::WindowsMsvc
         } else {
             SysrootFlavor::Linux
         }
@@ -399,6 +410,67 @@ fn validate_darwin_dotted_version(label: &str, v: &str, min_major: u32) -> anyho
     Ok(())
 }
 
+fn validate_windows_dotted_version(label: &str, v: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !v.is_empty() && v.len() <= 64,
+        "invalid WindowsMsvc sysroot {label} {v:?} (must be 1..=64 bytes)"
+    );
+    let parts: Vec<&str> = v.split('.').collect();
+    anyhow::ensure!(
+        (1..=4).contains(&parts.len()),
+        "invalid WindowsMsvc sysroot {label} {v:?} (expected 1 to 4 numeric segments)"
+    );
+    for seg in &parts {
+        anyhow::ensure!(
+            !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()),
+            "invalid WindowsMsvc sysroot {label} segment {seg:?} in {v:?}"
+        );
+    }
+    Ok(())
+}
+
+fn validate_sdk_lib_dirs(dirs: &[String]) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !dirs.is_empty(),
+        "WindowsMsvc sysroot metadata requires non-empty sdk_lib_dirs"
+    );
+    anyhow::ensure!(
+        dirs.len() <= MAX_SYSROOT_SDK_LIB_DIRS,
+        "WindowsMsvc sysroot metadata sdk_lib_dirs count {} exceeds max {MAX_SYSROOT_SDK_LIB_DIRS}",
+        dirs.len()
+    );
+    let mut seen = HashSet::with_capacity(dirs.len());
+    for dir in dirs {
+        anyhow::ensure!(
+            dir.len() <= 256,
+            "WindowsMsvc sysroot sdk_lib_dirs entry exceeds 256 bytes: {dir:?}"
+        );
+        anyhow::ensure!(
+            dir.starts_with("sdk/")
+                && !dir.contains('\\')
+                && !dir.starts_with('/')
+                && !dir.ends_with('/'),
+            "invalid WindowsMsvc sysroot sdk_lib_dirs entry {dir:?}"
+        );
+        for seg in dir.split('/') {
+            anyhow::ensure!(
+                !seg.is_empty()
+                    && seg != "."
+                    && seg != ".."
+                    && seg
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')),
+                "invalid WindowsMsvc sysroot sdk_lib_dirs segment {seg:?} in {dir:?}"
+            );
+        }
+        anyhow::ensure!(
+            seen.insert(dir.as_str()),
+            "duplicate WindowsMsvc sysroot sdk_lib_dirs entry: {dir:?}"
+        );
+    }
+    Ok(())
+}
+
 fn validate_sysroot_metadata(meta: &SysrootMetadata) -> anyhow::Result<()> {
     anyhow::ensure!(
         meta.version == SYSROOT_METADATA_VERSION,
@@ -416,8 +488,9 @@ fn validate_sysroot_metadata(meta: &SysrootMetadata) -> anyhow::Result<()> {
     match meta.flavor {
         SysrootFlavor::Linux => {
             anyhow::ensure!(
-                !crate::toolchain::is_darwin_target(&meta.target_triple),
-                "Linux sysroot metadata cannot target Darwin {:?}",
+                !crate::toolchain::is_darwin_target(&meta.target_triple)
+                    && !crate::toolchain::is_windows_msvc_target(&meta.target_triple),
+                "Linux sysroot metadata cannot target Darwin or Windows MSVC {:?}",
                 meta.target_triple
             );
             let Some((major, minor)) = meta.client_glibc else {
@@ -439,8 +512,10 @@ fn validate_sysroot_metadata(meta: &SysrootMetadata) -> anyhow::Result<()> {
                 meta.sdk_version.is_none()
                     && meta.min_macos_version.is_none()
                     && meta.arch.is_none()
-                    && meta.framework_dirs.is_empty(),
-                "Linux sysroot metadata must not set Darwin-only fields"
+                    && meta.framework_dirs.is_empty()
+                    && meta.msvc_version.is_none()
+                    && meta.sdk_lib_dirs.is_empty(),
+                "Linux sysroot metadata must not set Darwin-only or WindowsMsvc-only fields"
             );
         }
         SysrootFlavor::Darwin => {
@@ -453,8 +528,10 @@ fn validate_sysroot_metadata(meta: &SysrootMetadata) -> anyhow::Result<()> {
                 meta.client_glibc.is_none()
                     && meta.pt_interp.is_none()
                     && !meta.has_pie_crt
-                    && !meta.has_non_pie_crt,
-                "Darwin sysroot metadata must not set Linux-only fields"
+                    && !meta.has_non_pie_crt
+                    && meta.msvc_version.is_none()
+                    && meta.sdk_lib_dirs.is_empty(),
+                "Darwin sysroot metadata must not set Linux-only or WindowsMsvc-only fields"
             );
             let Some(ref sdk_version) = meta.sdk_version else {
                 anyhow::bail!("Darwin sysroot metadata requires sdk_version");
@@ -474,6 +551,36 @@ fn validate_sysroot_metadata(meta: &SysrootMetadata) -> anyhow::Result<()> {
                 meta.arch
             );
             validate_framework_dirs(&meta.framework_dirs)?;
+        }
+        SysrootFlavor::WindowsMsvc => {
+            anyhow::ensure!(
+                meta.target_triple == "x86_64-pc-windows-msvc",
+                "WindowsMsvc sysroot metadata target_triple must be \"x86_64-pc-windows-msvc\", got {:?}",
+                meta.target_triple
+            );
+            anyhow::ensure!(
+                meta.client_glibc.is_none()
+                    && meta.pt_interp.is_none()
+                    && !meta.has_pie_crt
+                    && !meta.has_non_pie_crt
+                    && meta.min_macos_version.is_none()
+                    && meta.framework_dirs.is_empty(),
+                "WindowsMsvc sysroot metadata must not set Linux-only or Darwin-only fields"
+            );
+            anyhow::ensure!(
+                meta.arch.as_deref() == Some("x64"),
+                "WindowsMsvc sysroot metadata arch must be Some(\"x64\"), got {:?}",
+                meta.arch
+            );
+            let Some(ref msvc_version) = meta.msvc_version else {
+                anyhow::bail!("WindowsMsvc sysroot metadata requires msvc_version");
+            };
+            validate_windows_dotted_version("msvc_version", msvc_version)?;
+            let Some(ref sdk_version) = meta.sdk_version else {
+                anyhow::bail!("WindowsMsvc sysroot metadata requires sdk_version");
+            };
+            validate_windows_dotted_version("sdk_version", sdk_version)?;
+            validate_sdk_lib_dirs(&meta.sdk_lib_dirs)?;
         }
     }
     Ok(())
@@ -742,6 +849,11 @@ pub fn build_client_base_sysroot_with_data(
             "Darwin client virtual sysroot cannot be built on a Linux host for {target_triple:?}"
         );
     }
+    if crate::toolchain::is_windows_msvc_target(target_triple) {
+        anyhow::bail!(
+            "Windows MSVC client virtual sysroot cannot be built on a Linux host for {target_triple:?}"
+        );
+    }
     linux::build_client_base_sysroot_with_data_impl(target_triple)
 }
 
@@ -792,6 +904,9 @@ pub fn build_augmented_sysroot(
             stub_cache,
             &darwin::default_tapi_stubify,
         ),
+        SysrootFlavor::WindowsMsvc => Err(ExternalSysrootError::Other(
+            "Windows MSVC augmented sysroot bundling not yet wired (W2b)".to_string(),
+        )),
     }
 }
 
@@ -1196,6 +1311,8 @@ mod linux {
             arch: None,
             ext_dirs: Vec::new(),
             framework_dirs: Vec::new(),
+            msvc_version: None,
+            sdk_lib_dirs: Vec::new(),
         };
         let meta_bytes =
             serde_json::to_vec_pretty(&metadata).context("failed to serialize SysrootMetadata")?;
@@ -2782,6 +2899,8 @@ pub mod darwin {
             arch: Some("arm64".to_string()),
             ext_dirs: Vec::new(),
             framework_dirs: Vec::new(),
+            msvc_version: None,
+            sdk_lib_dirs: Vec::new(),
         };
         validate_sysroot_metadata(&metadata)?;
         let meta_bytes = serde_json::to_vec_pretty(&metadata)
@@ -3862,6 +3981,8 @@ mod tests {
             arch: None,
             ext_dirs: Vec::new(),
             framework_dirs: Vec::new(),
+            msvc_version: None,
+            sdk_lib_dirs: Vec::new(),
         }
     }
 
@@ -3879,6 +4000,8 @@ mod tests {
             arch: Some("arm64".to_string()),
             ext_dirs: Vec::new(),
             framework_dirs: Vec::new(),
+            msvc_version: None,
+            sdk_lib_dirs: Vec::new(),
         }
     }
 
@@ -5815,6 +5938,8 @@ exports:
             arch: None,
             ext_dirs: vec!["ext/0".to_string()],
             framework_dirs: Vec::new(),
+            msvc_version: None,
+            sdk_lib_dirs: Vec::new(),
         };
         let bytes = serde_json::to_vec(&valid_meta).unwrap();
         let parsed = parse_sysroot_metadata_bytes(&bytes).unwrap();
@@ -5834,5 +5959,138 @@ exports:
         let bad_bytes = serde_json::to_vec(&bad_ext).unwrap();
         assert!(parse_sysroot_metadata_bytes(&bad_bytes).is_err());
         assert!(parse_sysroot_metadata_bytes(b"{not json").is_err());
+    }
+
+    #[test]
+    fn validate_windows_msvc_sysroot_metadata_accepts_valid_and_rejects_cross_flavor_and_traversal() {
+        assert_eq!(
+            SysrootMetadata::expected_flavor_for_target("x86_64-pc-windows-msvc"),
+            SysrootFlavor::WindowsMsvc
+        );
+        let valid_win = SysrootMetadata {
+            version: SYSROOT_METADATA_VERSION,
+            flavor: SysrootFlavor::WindowsMsvc,
+            target_triple: "x86_64-pc-windows-msvc".to_string(),
+            client_glibc: None,
+            pt_interp: None,
+            has_pie_crt: false,
+            has_non_pie_crt: false,
+            sdk_version: Some("10.0.26100.0".to_string()),
+            min_macos_version: None,
+            arch: Some("x64".to_string()),
+            ext_dirs: vec!["ext/0".to_string()],
+            framework_dirs: Vec::new(),
+            msvc_version: Some("14.42.34433".to_string()),
+            sdk_lib_dirs: vec![
+                "sdk/msvc/lib/x64".to_string(),
+                "sdk/ucrt/x64".to_string(),
+                "sdk/um/x64".to_string(),
+            ],
+        };
+        let bytes = serde_json::to_vec(&valid_win).unwrap();
+        let parsed = parse_sysroot_metadata_bytes(&bytes).unwrap();
+        assert_eq!(parsed, valid_win);
+        assert!(validate_sysroot_flavor_matches_target(&parsed, "x86_64-pc-windows-msvc").is_ok());
+        assert!(validate_sysroot_flavor_matches_target(&parsed, "x86_64-unknown-linux-gnu").is_err());
+
+        // Reject cross-flavor fields on WindowsMsvc
+        assert!(
+            validate_sysroot_metadata(&SysrootMetadata {
+                client_glibc: Some((2, 39)),
+                ..valid_win.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_sysroot_metadata(&SysrootMetadata {
+                pt_interp: Some("/lib64/ld-linux-x86-64.so.2".to_string()),
+                ..valid_win.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_sysroot_metadata(&SysrootMetadata {
+                has_pie_crt: true,
+                ..valid_win.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_sysroot_metadata(&SysrootMetadata {
+                min_macos_version: Some("13.0".to_string()),
+                ..valid_win.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_sysroot_metadata(&SysrootMetadata {
+                framework_dirs: vec!["ext/frameworks/0".to_string()],
+                ..valid_win.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_sysroot_metadata(&SysrootMetadata {
+                arch: Some("arm64".to_string()),
+                ..valid_win.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_sysroot_metadata(&SysrootMetadata {
+                target_triple: "aarch64-apple-darwin".to_string(),
+                ..valid_win.clone()
+            })
+            .is_err()
+        );
+
+        // Reject WindowsMsvc-only fields on Linux and Darwin
+        assert!(
+            validate_sysroot_metadata(&SysrootMetadata {
+                msvc_version: Some("14.42.34433".to_string()),
+                ..valid_sample_metadata()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_sysroot_metadata(&SysrootMetadata {
+                sdk_lib_dirs: vec!["sdk/um/x64".to_string()],
+                ..valid_darwin_sample_metadata()
+            })
+            .is_err()
+        );
+
+        // Reject traversal, backslash, empty, non-sdk prefix, trailing slash, and duplicates in sdk_lib_dirs
+        for bad_dirs in [
+            vec![],
+            vec!["sdk/.".to_string()],
+            vec!["sdk/../x64".to_string()],
+            vec!["sdk\\msvc\\x64".to_string()],
+            vec!["other/x64".to_string()],
+            vec!["/sdk/x64".to_string()],
+            vec!["sdk/x64/".to_string()],
+            vec!["sdk/x64".to_string(), "sdk/x64".to_string()],
+        ] {
+            assert!(
+                validate_sysroot_metadata(&SysrootMetadata {
+                    sdk_lib_dirs: bad_dirs.clone(),
+                    ..valid_win.clone()
+                })
+                .is_err(),
+                "expected sdk_lib_dirs rejection for {bad_dirs:?}"
+            );
+        }
+
+        // Reject invalid versions
+        for bad_ver in ["", "14.42.abc", "1.2.3.4.5", "14..34433"] {
+            assert!(
+                validate_sysroot_metadata(&SysrootMetadata {
+                    msvc_version: Some(bad_ver.to_string()),
+                    ..valid_win.clone()
+                })
+                .is_err(),
+                "expected msvc_version rejection for {bad_ver:?}"
+            );
+        }
     }
 }

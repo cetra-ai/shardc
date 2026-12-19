@@ -3602,15 +3602,17 @@ fn validate_input_manifest(
     }
 
     if link_mode == LinkMode::ClientVirtualSysroot as i32 {
-        if crate::worker::toolchain::is_darwin_target(target_triple) {
+        if crate::worker::toolchain::is_darwin_target(target_triple)
+            || crate::worker::toolchain::is_windows_msvc_target(target_triple)
+        {
             if seen_tree_roots.contains("sysroot") {
                 return Err(Status::invalid_argument(
-                    "Darwin CLIENT_VIRTUAL_SYSROOT does not allow single-mount \"sysroot\" TreeBundle",
+                    "Darwin/Windows MSVC CLIENT_VIRTUAL_SYSROOT does not allow single-mount \"sysroot\" TreeBundle",
                 ));
             }
             if !seen_tree_roots.contains("sysroot/sdk") || !has_sysroot_metadata_file {
                 return Err(Status::invalid_argument(
-                    "Darwin CLIENT_VIRTUAL_SYSROOT requires \"sysroot/sdk\" TreeBundle and \"sysroot/metadata.json\" Regular input",
+                    "Darwin/Windows MSVC CLIENT_VIRTUAL_SYSROOT requires \"sysroot/sdk\" TreeBundle and \"sysroot/metadata.json\" Regular input",
                 ));
             }
         } else {
@@ -11245,6 +11247,7 @@ mod tests {
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
         }
@@ -13886,6 +13889,7 @@ mod tests {
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
         };
@@ -13969,6 +13973,7 @@ mod tests {
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
         };
@@ -14028,6 +14033,7 @@ mod tests {
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
         };
@@ -17608,6 +17614,7 @@ mod tests {
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
         };
@@ -17625,6 +17632,7 @@ mod tests {
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
         };
@@ -18253,6 +18261,7 @@ mod tests {
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
         };
@@ -18270,6 +18279,7 @@ mod tests {
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
         };
@@ -27775,6 +27785,92 @@ mod tests {
                 .await
                 .is_err(),
             "w-4g must not receive an unsharded fallback job after 4096 MiB OOM"
+        );
+    }
+
+    #[test]
+    fn windows_msvc_virtual_sysroot_manifest_requires_split_layout() {
+        let d1 = blake3::hash(b"sdk").to_hex().to_string();
+        let d2 = blake3::hash(b"meta").to_hex().to_string();
+        let d3 = blake3::hash(b"ext").to_hex().to_string();
+        let d4 = blake3::hash(b"sysroot").to_hex().to_string();
+
+        let tree_entry = |path: &str, digest: &str| InputFile {
+            canonical_path: path.to_string(),
+            kind: InputKind::TreeBundle as i32,
+            is_executable: false,
+            digest: digest.to_string(),
+            symlink_target: String::new(),
+        };
+        let reg_entry = |path: &str, digest: &str| InputFile {
+            canonical_path: path.to_string(),
+            kind: InputKind::Regular as i32,
+            is_executable: false,
+            digest: digest.to_string(),
+            symlink_target: String::new(),
+        };
+
+        let win_target = "x86_64-pc-windows-msvc";
+        let vsys_mode = LinkMode::ClientVirtualSysroot as i32;
+        let none_mode = LinkMode::None as i32;
+
+        // Valid Windows MSVC split layout without ext
+        assert!(
+            validate_input_manifest(
+                &[
+                    tree_entry("sysroot/sdk", &d1),
+                    reg_entry("sysroot/metadata.json", &d2),
+                ],
+                vsys_mode,
+                win_target,
+            )
+            .is_ok()
+        );
+
+        // Valid Windows MSVC split layout with optional sysroot/ext
+        assert!(
+            validate_input_manifest(
+                &[
+                    tree_entry("sysroot/sdk", &d1),
+                    reg_entry("sysroot/metadata.json", &d2),
+                    tree_entry("sysroot/ext", &d3),
+                ],
+                vsys_mode,
+                win_target,
+            )
+            .is_ok()
+        );
+
+        // Reject single-mount "sysroot"
+        assert!(
+            validate_input_manifest(&[tree_entry("sysroot", &d4)], vsys_mode, win_target).is_err()
+        );
+
+        // Reject missing metadata.json or missing sysroot/sdk
+        assert!(
+            validate_input_manifest(&[tree_entry("sysroot/sdk", &d1)], vsys_mode, win_target)
+                .is_err()
+        );
+        assert!(
+            validate_input_manifest(
+                &[reg_entry("sysroot/metadata.json", &d2)],
+                vsys_mode,
+                win_target,
+            )
+            .is_err()
+        );
+
+        // Reject split layout under LinkMode::None
+        assert!(
+            validate_input_manifest(
+                &[
+                    tree_entry("sysroot/sdk", &d1),
+                    reg_entry("sysroot/metadata.json", &d2),
+                ],
+                none_mode,
+                win_target,
+            )
+            .is_err()
         );
     }
 }

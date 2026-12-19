@@ -684,6 +684,7 @@ fn sample_clippy_test_toolchain(commit_hash: &str, clippy_supported: bool) -> To
         parallel_frontend_supported: false,
         cranelift_supported: false,
         supports_darwin_lld_linking: false,
+        supports_msvc_lld_linking: false,
         clippy_supported,
         rustdoc_supported: false,
     }

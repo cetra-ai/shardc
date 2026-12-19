@@ -24,6 +24,7 @@ message ToolchainInfo {
   bool supports_darwin_lld_linking = 13;
   bool clippy_supported = 14;
   bool rustdoc_supported = 15;
+  bool supports_msvc_lld_linking = 16;
 }
 
 enum InputKind {

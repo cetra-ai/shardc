@@ -1247,6 +1247,7 @@ mod tests {
                     parallel_frontend_supported: false,
                     cranelift_supported: false,
                     supports_darwin_lld_linking: true,
+                    supports_msvc_lld_linking: false,
                     clippy_supported: true,
                     rustdoc_supported: true,
                 }],

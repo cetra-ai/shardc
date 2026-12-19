@@ -840,6 +840,7 @@ pub fn probe_rustc_binary_in_dir(
             parallel_frontend_supported,
             cranelift_supported,
             supports_darwin_lld_linking,
+            supports_msvc_lld_linking: false,
             clippy_supported,
             rustdoc_supported,
         },
@@ -1879,6 +1880,7 @@ release: 1.88.0
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
         };
@@ -1941,6 +1943,7 @@ release: 1.88.0
                 parallel_frontend_supported: false,
                 cranelift_supported: false,
                 supports_darwin_lld_linking: false,
+                supports_msvc_lld_linking: false,
                 clippy_supported: false,
                 rustdoc_supported: false,
             },
@@ -2070,6 +2073,7 @@ release: 1.88.0
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
         };
@@ -2198,6 +2202,7 @@ release: 1.88.0
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
         };
@@ -2344,6 +2349,7 @@ release: 1.88.0
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
         };
@@ -2413,6 +2419,7 @@ release: 1.88.0
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
         };
@@ -2544,6 +2551,7 @@ Available unstable options:
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
         };
@@ -2658,6 +2666,7 @@ Available unstable options:
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
         };
@@ -2896,6 +2905,7 @@ nightly-2026-11-03-x86_64-unknown-linux-gnu
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
         };
@@ -3271,6 +3281,7 @@ esac
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
         };

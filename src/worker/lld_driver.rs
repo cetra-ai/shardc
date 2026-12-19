@@ -1024,6 +1024,11 @@ pub fn translate_cc_args_to_lld_with_cwd(
                 cwd,
             );
         }
+        crate::client::sysroot::SysrootFlavor::WindowsMsvc => {
+            return Err(LldDriverError::UnsupportedFlavor(
+                "windows_msvc not yet wired".into(),
+            ));
+        }
     };
     if !sysroot_dir.is_absolute() {
         return Err(LldDriverError::InvalidEnv(format!(
@@ -1884,6 +1889,8 @@ mod tests {
             arch: None,
             ext_dirs: Vec::new(),
             framework_dirs: Vec::new(),
+            msvc_version: None,
+            sdk_lib_dirs: Vec::new(),
         }
     }
 
@@ -2731,6 +2738,8 @@ mod tests {
             arch: Some("arm64".to_string()),
             ext_dirs: Vec::new(),
             framework_dirs: Vec::new(),
+            msvc_version: None,
+            sdk_lib_dirs: Vec::new(),
         }
     }
 
@@ -3295,6 +3304,8 @@ mod tests {
             arch: Some("arm64".to_string()),
             ext_dirs: Vec::new(),
             framework_dirs: Vec::new(),
+            msvc_version: None,
+            sdk_lib_dirs: Vec::new(),
         };
         let rust_lld = dir.path().join("rust-lld");
 

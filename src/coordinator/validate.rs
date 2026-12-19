@@ -995,11 +995,203 @@ impl DarwinLinkArgValidator {
     }
 }
 
+fn is_ascii_dec_u32(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u32>().is_ok()
+}
+
+fn is_ascii_dec_u64(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u64>().is_ok()
+}
+
+fn is_ascii_dec_or_hex_u32(s: &str) -> bool {
+    is_ascii_dec_u32(s)
+        || s.strip_prefix("0x")
+            .or_else(|| s.strip_prefix("0X"))
+            .is_some_and(|hex| {
+                !hex.is_empty()
+                    && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                    && u32::from_str_radix(hex, 16).is_ok()
+            })
+}
+
+fn is_ascii_dec_or_hex_u64(s: &str) -> bool {
+    is_ascii_dec_u64(s)
+        || s.strip_prefix("0x")
+            .or_else(|| s.strip_prefix("0X"))
+            .is_some_and(|hex| {
+                !hex.is_empty()
+                    && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                    && u64::from_str_radix(hex, 16).is_ok()
+            })
+}
+
+/// Stateless validator for `-C link-arg` / `-C link-args` tokens targeting
+/// `x86_64-pc-windows-msvc` under `LinkMode::ClientVirtualSysroot` (`lld-link`).
+#[derive(Debug, Clone, Default)]
+pub struct MsvcLinkArgValidator;
+
+impl MsvcLinkArgValidator {
+    pub fn is_idle(&self) -> bool {
+        true
+    }
+
+    pub fn push_token(&mut self, tok: &str) -> Result<(), String> {
+        if tok.is_empty()
+            || !tok.is_ascii()
+            || tok.len() > 256
+            || tok
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b < 0x20 || b == 0x7f)
+            || tok.starts_with('@')
+            || tok.contains('\\')
+            || tok.contains("..")
+        {
+            return Err(format!("disallowed MSVC link-arg token: {tok:?}"));
+        }
+
+        let Some(body) = tok.strip_prefix('/').or_else(|| tok.strip_prefix('-')) else {
+            return Err(format!(
+                "MSVC link-arg token must start with '/' or '-': {tok:?}"
+            ));
+        };
+
+        let (raw_flag, opt_val) = match body.split_once(':') {
+            Some((f, v)) => (f, Some(v)),
+            None => (body, None),
+        };
+        if raw_flag.is_empty() || opt_val == Some("") {
+            return Err(format!("invalid MSVC link-arg flag syntax: {tok:?}"));
+        }
+
+        let flag = raw_flag.to_ascii_uppercase();
+        let allowed = match (flag.as_str(), opt_val) {
+            (
+                "NOLOGO"
+                | "DLL"
+                | "DEBUG"
+                | "DYNAMICBASE"
+                | "HIGHENTROPYVA"
+                | "NXCOMPAT"
+                | "LARGEADDRESSAWARE"
+                | "CETCOMPAT"
+                | "RELEASE"
+                | "BREPRO"
+                | "NODEFAULTLIB"
+                | "WX",
+                None,
+            ) => true,
+            ("DEBUG", Some(val)) => matches!(
+                val.to_ascii_uppercase().as_str(),
+                "NONE" | "FULL" | "FASTLINK" | "GHASH" | "NOGHASH"
+            ),
+            ("OPT", Some(val)) => {
+                !val.is_empty()
+                    && val.split(',').all(|item| {
+                        matches!(
+                            item.to_ascii_uppercase().as_str(),
+                            "REF" | "NOREF" | "ICF" | "NOICF" | "LBR" | "NOLBR"
+                        )
+                    })
+            }
+            (
+                "INCREMENTAL"
+                | "DYNAMICBASE"
+                | "HIGHENTROPYVA"
+                | "NXCOMPAT"
+                | "LARGEADDRESSAWARE"
+                | "FIXED"
+                | "WX",
+                Some(val),
+            ) => val.eq_ignore_ascii_case("NO"),
+            ("SUBSYSTEM", Some(val)) => {
+                let (kind, opt_ver) = match val.split_once(',') {
+                    Some((k, v)) => (k, Some(v)),
+                    None => (val, None),
+                };
+                let kind_ok = matches!(
+                    kind.to_ascii_uppercase().as_str(),
+                    "CONSOLE" | "WINDOWS" | "NATIVE" | "POSIX" | "EFI_APPLICATION"
+                );
+                let ver_ok = match opt_ver {
+                    None => true,
+                    Some(ver) => match ver.split_once('.') {
+                        Some((maj, min)) => is_ascii_dec_u32(maj) && is_ascii_dec_u32(min),
+                        None => is_ascii_dec_u32(ver),
+                    },
+                };
+                kind_ok && ver_ok
+            }
+            ("STACK" | "HEAP", Some(val)) => match val.split_once(',') {
+                Some((reserve, commit)) => {
+                    is_ascii_dec_or_hex_u64(reserve) && is_ascii_dec_or_hex_u64(commit)
+                }
+                None => is_ascii_dec_or_hex_u64(val),
+            },
+            ("ENTRY", Some(val)) => {
+                !val.is_empty()
+                    && val
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'@' | b'$' | b'?'))
+            }
+            ("MACHINE", Some(val)) => {
+                val.eq_ignore_ascii_case("X64") || val.eq_ignore_ascii_case("AMD64")
+            }
+            ("GUARD", Some(val)) => {
+                matches!(val.to_ascii_uppercase().as_str(), "CF" | "NO" | "EHCONT")
+            }
+            ("MANIFEST", Some(val)) => {
+                if val.eq_ignore_ascii_case("NO") || val.eq_ignore_ascii_case("EMBED") {
+                    true
+                } else if let Some((prefix, id_part)) = val.split_once(',') {
+                    prefix.eq_ignore_ascii_case("EMBED")
+                        && id_part
+                            .split_once('=')
+                            .is_some_and(|(k, v)| k.eq_ignore_ascii_case("ID") && is_ascii_dec_u32(v))
+                } else {
+                    false
+                }
+            }
+            ("NODEFAULTLIB" | "DEFAULTLIB", Some(val)) => {
+                crate::toolchain::is_safe_filename(val)
+                    && val
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            }
+            ("EXPORT", Some(val)) => {
+                !val.is_empty()
+                    && val.bytes().all(|b| {
+                        b.is_ascii_alphanumeric()
+                            || matches!(b, b'_' | b'@' | b'$' | b'?' | b'=' | b',')
+                    })
+            }
+            ("PDBALTPATH", Some(val)) => val.eq_ignore_ascii_case("%_PDB%"),
+            ("IGNORE", Some(val)) => !val.is_empty() && val.split(',').all(is_ascii_dec_u32),
+            ("DEPENDENTLOADFLAG" | "ALIGN" | "FILEALIGN", Some(val)) => is_ascii_dec_or_hex_u32(val),
+            ("VERSION", Some(val)) => match val.split_once('.') {
+                Some((maj, min)) => is_ascii_dec_u32(maj) && is_ascii_dec_u32(min),
+                None => is_ascii_dec_u32(val),
+            },
+            _ => false,
+        };
+
+        if !allowed {
+            return Err(format!("disallowed MSVC link-arg token: {tok:?}"));
+        }
+        Ok(())
+    }
+
+    pub fn finish(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 fn validate_codegen_value(
     val: &str,
     link_mode: LinkMode,
     is_darwin: bool,
+    is_windows_msvc: bool,
     darwin_link_arg_state: &mut DarwinLinkArgValidator,
+    msvc_link_arg_state: &mut MsvcLinkArgValidator,
 ) -> Result<(), String> {
     if val.is_empty() || val.starts_with('=') {
         return Err(format!("invalid -C/--codegen value: {val:?}"));
@@ -1062,9 +1254,13 @@ fn validate_codegen_value(
                 ));
             }
             let use_darwin_validator = is_darwin && link_mode == LinkMode::ClientVirtualSysroot;
+            let use_msvc_validator =
+                is_windows_msvc && link_mode == LinkMode::ClientVirtualSysroot;
             if key == "link-arg" {
                 if use_darwin_validator {
                     darwin_link_arg_state.push_token(rhs)?;
+                } else if use_msvc_validator {
+                    msvc_link_arg_state.push_token(rhs)?;
                 } else {
                     validate_link_arg_token(rhs)?;
                 }
@@ -1074,6 +1270,8 @@ fn validate_codegen_value(
                     count += 1;
                     if use_darwin_validator {
                         darwin_link_arg_state.push_token(tok)?;
+                    } else if use_msvc_validator {
+                        msvc_link_arg_state.push_token(tok)?;
                     } else {
                         validate_link_arg_token(tok)?;
                     }
@@ -1298,7 +1496,9 @@ fn validate_normalized_args(
     }
 
     let is_darwin = crate::toolchain::is_darwin_target(target_triple);
+    let is_windows_msvc = crate::toolchain::is_windows_msvc_target(target_triple);
     let mut darwin_link_arg_state = DarwinLinkArgValidator::default();
+    let mut msvc_link_arg_state = MsvcLinkArgValidator::default();
     let mut after_double_dash = false;
     let mut i = 0usize;
     while i < args.len() {
@@ -1330,7 +1530,14 @@ fn validate_normalized_args(
             .or_else(|| take_long_flag_val(args, i, "--codegen"))
         {
             let (val, step) = res?;
-            validate_codegen_value(val, link_mode, is_darwin, &mut darwin_link_arg_state)?;
+            validate_codegen_value(
+                val,
+                link_mode,
+                is_darwin,
+                is_windows_msvc,
+                &mut darwin_link_arg_state,
+                &mut msvc_link_arg_state,
+            )?;
             i += step;
             continue;
         }
@@ -1474,6 +1681,9 @@ fn validate_normalized_args(
     if is_darwin && link_mode == LinkMode::ClientVirtualSysroot {
         darwin_link_arg_state.finish()?;
     }
+    if is_windows_msvc && link_mode == LinkMode::ClientVirtualSysroot {
+        msvc_link_arg_state.finish()?;
+    }
 
     Ok(())
 }
@@ -1495,7 +1705,9 @@ pub fn validate_rustdoc_normalized_args(
     }
 
     let is_darwin = crate::toolchain::is_darwin_target(target_triple);
+    let is_windows_msvc = crate::toolchain::is_windows_msvc_target(target_triple);
     let mut darwin_link_arg_state = DarwinLinkArgValidator::default();
+    let mut msvc_link_arg_state = MsvcLinkArgValidator::default();
     let mut after_double_dash = false;
     let mut saw_test = false;
     let mut i = 0usize;
@@ -1533,7 +1745,14 @@ pub fn validate_rustdoc_normalized_args(
             .or_else(|| take_long_flag_val(args, i, "--codegen"))
         {
             let (val, step) = res?;
-            validate_codegen_value(val, link_mode, is_darwin, &mut darwin_link_arg_state)?;
+            validate_codegen_value(
+                val,
+                link_mode,
+                is_darwin,
+                is_windows_msvc,
+                &mut darwin_link_arg_state,
+                &mut msvc_link_arg_state,
+            )?;
             i += step;
             continue;
         }
@@ -1649,6 +1868,9 @@ pub fn validate_rustdoc_normalized_args(
     }
     if is_darwin && link_mode == LinkMode::ClientVirtualSysroot {
         darwin_link_arg_state.finish()?;
+    }
+    if is_windows_msvc && link_mode == LinkMode::ClientVirtualSysroot {
+        msvc_link_arg_state.finish()?;
     }
 
     Ok(())
@@ -4167,5 +4389,111 @@ mod tests {
             err.contains("-C link-args is not allowed when link_mode is LINK_MODE_SELF_CONTAINED"),
             "unexpected error for link-args: {err}"
         );
+    }
+
+    #[test]
+    fn msvc_link_arg_validator_allows_safe_flags_and_rejects_paths_rsp_and_forbidden_flags() {
+        let mut msvc_req = req_with_args(
+            &[
+                "--crate-name",
+                "win_app",
+                "--crate-type",
+                "bin",
+                "--out-dir",
+                "/__shardc__/emit",
+                "-C",
+                "link-arg=/NOLOGO",
+                "-C",
+                "link-arg=-dll",
+                "-C",
+                "link-arg=/DEBUG:GHASH",
+                "-C",
+                "link-arg=/OPT:REF,NOICF",
+                "-C",
+                "link-arg=/INCREMENTAL:NO",
+                "-C",
+                "link-arg=/SUBSYSTEM:CONSOLE,6.01",
+                "-C",
+                "link-arg=/STACK:8388608",
+                "-C",
+                "link-arg=/HEAP:0x100000,0x1000",
+                "-C",
+                "link-arg=/ENTRY:_WinMain@16",
+                "-C",
+                "link-arg=/MACHINE:X64",
+                "-C",
+                "link-arg=/GUARD:CF",
+                "-C",
+                "link-arg=/MANIFEST:EMBED,ID=1",
+                "-C",
+                "link-arg=/NODEFAULTLIB:libcmt.lib",
+                "-C",
+                "link-arg=/DEFAULTLIB:kernel32.lib",
+                "-C",
+                "link-arg=/EXPORT:foo=@1",
+                "-C",
+                "link-arg=/PDBALTPATH:%_PDB%",
+                "-C",
+                "link-arg=/IGNORE:4099,4217",
+                "-C",
+                "link-arg=/ALIGN:0x1000",
+                "-C",
+                "link-arg=/VERSION:1.2",
+                "-C",
+                "link-args=/DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /LARGEADDRESSAWARE /CETCOMPAT /RELEASE /BREPRO /WX:NO",
+                "/__shardc__/src/main.rs",
+            ],
+            LinkMode::ClientVirtualSysroot,
+        );
+        msvc_req.target_triple = "x86_64-pc-windows-msvc".to_string();
+        assert_eq!(validate_execute_request_args_and_env(&msvc_req), Ok(()));
+
+        let bad_tokens = [
+            "/STACK:+1024",
+            "/STACK:-1024",
+            "/DEBUG:",
+            "/OPT:",
+            "/OPT:REF,",
+            "@evil.rsp",
+            "foo.lib",
+            "/LIBPATH:C:/sdk",
+            "/LIBPATH:/__shardc__/sysroot",
+            "/OUT:evil.exe",
+            "/IMPLIB:evil.lib",
+            "/PDB:evil.pdb",
+            "/DEF:evil.def",
+            "/NATVIS:foo.natvis",
+            "/WHOLEARCHIVE:foo.lib",
+            "/LTCG",
+            "/MANIFESTINPUT:app.manifest",
+            "/MANIFESTFILE:app.manifest",
+            "/VFSOVERLAY:/tmp/vfs.json",
+            "/WINMD",
+            "/WINMDFILE:foo.winmd",
+            "/DELAYLOAD:foo.dll",
+            "/STUB:stub.exe",
+            "/ENTRY:foo/bar",
+            "/EXPORT:foo\\bar",
+            "/DEFAULTLIB:../evil.lib",
+            "/PDBALTPATH:C:/secret.pdb",
+            "/MACHINE:ARM64",
+            "/SUBSYSTEM:CONSOLE,6.",
+        ];
+        for bad in bad_tokens {
+            let mut validator = MsvcLinkArgValidator::default();
+            assert!(
+                validator.push_token(bad).is_err(),
+                "expected MsvcLinkArgValidator rejection for {bad:?}"
+            );
+            let mut req = req_with_args(
+                &["-C", &format!("link-arg={bad}"), "/__shardc__/src/main.rs"],
+                LinkMode::ClientVirtualSysroot,
+            );
+            req.target_triple = "x86_64-pc-windows-msvc".to_string();
+            assert!(
+                validate_execute_request_args_and_env(&req).is_err(),
+                "expected execute request rejection for MSVC link-arg {bad:?}"
+            );
+        }
     }
 }

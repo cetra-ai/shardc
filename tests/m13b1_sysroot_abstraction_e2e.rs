@@ -300,6 +300,7 @@ fn toolchain_with_lld(
         parallel_frontend_supported: false,
         cranelift_supported: false,
         supports_darwin_lld_linking,
+        supports_msvc_lld_linking: false,
         clippy_supported: false,
         rustdoc_supported: false,
     }
@@ -467,6 +468,8 @@ fn valid_darwin_metadata() -> SysrootMetadata {
         arch: Some("arm64".to_string()),
         ext_dirs: vec!["ext/0".to_string()],
         framework_dirs: vec!["ext/frameworks/0".to_string()],
+        msvc_version: None,
+        sdk_lib_dirs: Vec::new(),
     }
 }
 
@@ -484,6 +487,8 @@ fn valid_linux_metadata() -> SysrootMetadata {
         arch: None,
         ext_dirs: Vec::new(),
         framework_dirs: Vec::new(),
+        msvc_version: None,
+        sdk_lib_dirs: Vec::new(),
     }
 }
 

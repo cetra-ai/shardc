@@ -112,6 +112,7 @@ impl From<CachedToolchainInfo> for ToolchainInfo {
             parallel_frontend_supported: info.parallel_frontend_supported,
             cranelift_supported: info.cranelift_supported,
             supports_darwin_lld_linking: info.supports_darwin_lld_linking,
+            supports_msvc_lld_linking: false,
             clippy_supported: info.clippy_supported,
             rustdoc_supported: info.rustdoc_supported,
         }
@@ -1099,6 +1100,7 @@ mod tests {
                     parallel_frontend_supported: false,
                     cranelift_supported: false,
                     supports_darwin_lld_linking: false,
+                    supports_msvc_lld_linking: false,
                     clippy_supported: false,
                     rustdoc_supported: false,
                 },

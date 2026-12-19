@@ -246,6 +246,7 @@ fn make_synthetic_toolchain(
             parallel_frontend_supported: true,
             cranelift_supported: cranelift,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported: clippy,
             rustdoc_supported: false,
         },

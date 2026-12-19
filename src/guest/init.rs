@@ -651,6 +651,7 @@ mod linux_ops {
                 supports_darwin_lld,
                 supports_real_ws_manifest: true,
                 supports_self_contained_linking: true,
+                supports_msvc_lld: false,
             })
         }
 
@@ -1359,6 +1360,7 @@ mod tests {
                 supports_darwin_lld: false,
                 supports_real_ws_manifest: false,
                 supports_self_contained_linking: false,
+                supports_msvc_lld: false,
             })
         }
 

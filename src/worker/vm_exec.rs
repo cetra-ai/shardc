@@ -821,6 +821,7 @@ mod tests {
                     supports_darwin_lld: false,
                     supports_real_ws_manifest: false,
                     supports_self_contained_linking: false,
+                    supports_msvc_lld: false,
                 },
                 vcpu_count: 4,
                 mem_size_mib: 2048,
@@ -1037,6 +1038,8 @@ mod tests {
             arch: None,
             ext_dirs: Vec::new(),
             framework_dirs: Vec::new(),
+            msvc_version: None,
+            sdk_lib_dirs: Vec::new(),
         };
         let linux_meta_bytes = serde_json::to_vec(&linux_meta).unwrap();
         let mut entries = vec![TreeEntry {
@@ -1120,6 +1123,8 @@ mod tests {
             arch: Some("arm64".to_string()),
             ext_dirs: Vec::new(),
             framework_dirs: Vec::new(),
+            msvc_version: None,
+            sdk_lib_dirs: Vec::new(),
         };
         let darwin_meta_bytes = serde_json::to_vec(&darwin_meta).unwrap();
         let darwin_digest = cas

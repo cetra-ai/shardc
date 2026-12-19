@@ -4756,6 +4756,7 @@ impl CoordinatorState {
                     cgu_sharding_supported: bool,
                     supports_sysroot_lld_linking: bool,
                     supports_darwin_lld_linking: bool,
+                    supports_msvc_lld_linking: bool,
                     bitcode_sharding_supported: bool,
                     llvm_targets: Vec<String>,
                     parallel_frontend_supported: bool,
@@ -4780,6 +4781,7 @@ impl CoordinatorState {
                             cgu_sharding_supported: tc.cgu_sharding_supported,
                             supports_sysroot_lld_linking: tc.supports_sysroot_lld_linking,
                             supports_darwin_lld_linking: tc.supports_darwin_lld_linking,
+                            supports_msvc_lld_linking: tc.supports_msvc_lld_linking,
                             bitcode_sharding_supported: tc.bitcode_sharding_supported,
                             llvm_targets,
                             parallel_frontend_supported: tc.parallel_frontend_supported,
@@ -4800,6 +4802,7 @@ impl CoordinatorState {
                             cgu_sharding_supported: self.cgu_sharding_supported,
                             supports_sysroot_lld_linking: self.supports_sysroot_lld_linking,
                             supports_darwin_lld_linking: self.supports_darwin_lld_linking,
+                            supports_msvc_lld_linking: self.supports_msvc_lld_linking,
                             bitcode_sharding_supported: self.bitcode_sharding_supported,
                             llvm_targets: self.llvm_targets.clone(),
                             parallel_frontend_supported: self.parallel_frontend_supported,
@@ -7544,6 +7547,8 @@ fn toolchain_matches_spec(
         && (parsed_link_mode != crate::proto::LinkMode::ClientVirtualSysroot
             || if crate::worker::toolchain::is_darwin_target(target_triple) {
                 tc.supports_darwin_lld_linking
+            } else if crate::worker::toolchain::is_windows_msvc_target(target_triple) {
+                tc.supports_msvc_lld_linking
             } else {
                 tc.supports_sysroot_lld_linking
             })
@@ -7943,10 +7948,14 @@ fn worker_eligible_for_auto_install(
                 return false;
             }
             let is_darwin = crate::worker::toolchain::is_darwin_target(&req.target_triple);
+            let is_windows_msvc =
+                crate::worker::toolchain::is_windows_msvc_target(&req.target_triple);
             if !w.toolchains.is_empty()
                 && !w.toolchains.iter().any(|tc| {
                     if is_darwin {
                         tc.supports_darwin_lld_linking
+                    } else if is_windows_msvc {
+                        tc.supports_msvc_lld_linking
                     } else {
                         tc.supports_sysroot_lld_linking
                     }
@@ -8041,10 +8050,14 @@ fn worker_eligible_for_auto_install_spec(
                 return false;
             }
             let is_darwin = crate::worker::toolchain::is_darwin_target(&spec.target_triple);
+            let is_windows_msvc =
+                crate::worker::toolchain::is_windows_msvc_target(&spec.target_triple);
             if !w.toolchains.is_empty()
                 && !w.toolchains.iter().any(|tc| {
                     if is_darwin {
                         tc.supports_darwin_lld_linking
+                    } else if is_windows_msvc {
+                        tc.supports_msvc_lld_linking
                     } else {
                         tc.supports_sysroot_lld_linking
                     }
@@ -8587,6 +8600,7 @@ mod tests {
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
         }
@@ -9636,6 +9650,7 @@ mod tests {
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
         };
@@ -9653,6 +9668,7 @@ mod tests {
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
         };
@@ -10273,6 +10289,7 @@ mod tests {
             parallel_frontend_supported: true,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
         };
@@ -11179,6 +11196,7 @@ mod tests {
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
         };
@@ -11443,6 +11461,7 @@ mod tests {
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
         };
@@ -12169,6 +12188,7 @@ mod tests {
             parallel_frontend_supported: false,
             cranelift_supported,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
         };
@@ -13430,6 +13450,7 @@ mod tests {
             cgu_sharding_supported: false,
             supports_sysroot_lld_linking: true,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             bitcode_sharding_supported: false,
             llvm_targets: Vec::new(),
             parallel_frontend_supported: false,
@@ -13439,6 +13460,7 @@ mod tests {
         };
         let darwin_capable_tc = ToolchainInfo {
             supports_darwin_lld_linking: true,
+            supports_msvc_lld_linking: false,
             ..gnu_only_tc.clone()
         };
 
@@ -13873,6 +13895,7 @@ mod tests {
             cgu_sharding_supported: false,
             supports_sysroot_lld_linking: true,
             supports_darwin_lld_linking: true,
+            supports_msvc_lld_linking: false,
             bitcode_sharding_supported: true,
             llvm_targets: vec!["x86_64".to_string(), "aarch64".to_string()],
             parallel_frontend_supported: false,
@@ -14072,6 +14095,7 @@ mod tests {
             parallel_frontend_supported: true,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
         };
@@ -14268,6 +14292,7 @@ mod tests {
             parallel_frontend_supported: true,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
         };
@@ -15144,6 +15169,7 @@ mod tests {
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
         };
@@ -16427,6 +16453,7 @@ mod tests {
             parallel_frontend_supported: true,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported,
             rustdoc_supported: false,
         };
@@ -16674,6 +16701,7 @@ mod tests {
             parallel_frontend_supported: true,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported,
         };
@@ -16944,6 +16972,7 @@ mod tests {
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
         };
@@ -18981,6 +19010,7 @@ mod tests {
             parallel_frontend_supported: false,
             cranelift_supported: false,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
         };
@@ -19224,6 +19254,7 @@ mod tests {
             cgu_sharding_supported: false,
             supports_sysroot_lld_linking: false,
             supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
             bitcode_sharding_supported: true,
             llvm_targets: vec!["x86_64".to_string()],
             parallel_frontend_supported: false,
@@ -19337,5 +19368,152 @@ mod tests {
                 .is_none(),
             "windows-msvc rlib shard0 must return None when no worker supports llvm-ar"
         );
+    }
+
+    #[test]
+    fn windows_msvc_virtual_sysroot_worker_routing_requires_msvc_lld() {
+        let gnu_only_tc = ToolchainInfo {
+            rustc_release: "1.99.0-nightly".to_string(),
+            commit_hash: "abcdef1234567890".to_string(),
+            commit_date: "2026-11-03".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "21.1".to_string(),
+            target_triples: vec![
+                "x86_64-unknown-linux-gnu".to_string(),
+                "x86_64-pc-windows-msvc".to_string(),
+            ],
+            cgu_sharding_supported: false,
+            supports_sysroot_lld_linking: true,
+            supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
+            bitcode_sharding_supported: false,
+            llvm_targets: Vec::new(),
+            parallel_frontend_supported: false,
+            cranelift_supported: false,
+            clippy_supported: false,
+            rustdoc_supported: false,
+        };
+        let msvc_capable_tc = ToolchainInfo {
+            supports_msvc_lld_linking: true,
+            ..gnu_only_tc.clone()
+        };
+
+        // 1. ClientVirtualSysroot targeting Windows MSVC requires supports_msvc_lld_linking.
+        assert!(!toolchain_matches_spec(
+            &gnu_only_tc,
+            "1.99.0-nightly",
+            "abcdef1234567890",
+            "x86_64-pc-windows-msvc",
+            "21.1",
+            "x86_64-pc-windows-msvc",
+            crate::proto::LinkMode::ClientVirtualSysroot,
+            false,
+            false,
+            false,
+            None,
+            false,
+            false,
+        ));
+        assert!(toolchain_matches_spec(
+            &msvc_capable_tc,
+            "1.99.0-nightly",
+            "abcdef1234567890",
+            "x86_64-pc-windows-msvc",
+            "21.1",
+            "x86_64-pc-windows-msvc",
+            crate::proto::LinkMode::ClientVirtualSysroot,
+            false,
+            false,
+            false,
+            None,
+            false,
+            false,
+        ));
+
+        // LinkMode::None does not require supports_msvc_lld_linking.
+        assert!(toolchain_matches_spec(
+            &gnu_only_tc,
+            "1.99.0-nightly",
+            "abcdef1234567890",
+            "x86_64-pc-windows-msvc",
+            "21.1",
+            "x86_64-pc-windows-msvc",
+            crate::proto::LinkMode::None,
+            false,
+            false,
+            false,
+            None,
+            false,
+            false,
+        ));
+
+        // 2. CanonicalToolchainKey preserves supports_msvc_lld_linking in multi-tenant GetClusterStatus
+        //    and worker_eligible_for_auto_install checks supports_msvc_lld_linking for Windows MSVC.
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                require_sandboxed_workers: Some(false),
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+        let worker_token = AuthPrincipal::Worker {
+            token_id: "tok_w".to_string(),
+            allowed_pools: vec![crate::config::DEFAULT_TENANT_POOL.to_string()],
+            worker_id_prefix: None,
+        };
+
+        let register = |id: &str, tc: ToolchainInfo| {
+            let sid = state.alloc_session_id();
+            let (tx, rx) = mpsc::channel(8);
+            let (sd_tx, sd_rx) = oneshot::channel();
+            state
+                .register_worker_for_principal(
+                    &worker_token,
+                    sid,
+                    WorkerRegister {
+                        worker_id: id.to_string(),
+                        cpu_cores: 4,
+                        max_concurrent_jobs: 4,
+                        toolchains: vec![tc],
+                        glibc_version: None,
+                        auto_install_toolchains: false,
+                        speed_score: 1.0,
+                        rtt_ms: 0.0,
+                        supports_tree_bundles: true,
+                        supports_native_linking: false,
+                        cas_advertise_url: String::new(),
+                        supports_conditional_overlapped_upload: false,
+                        tenant_pool: crate::config::DEFAULT_TENANT_POOL.to_string(),
+                        ..Default::default()
+                    },
+                    tx,
+                    sd_tx,
+                )
+                .unwrap();
+            (rx, sd_rx)
+        };
+        let _r1 = register("w-gnu-only", gnu_only_tc);
+        let _r2 = register("w-msvc-lld", msvc_capable_tc);
+
+        let tenant = AuthPrincipal::Tenant {
+            token_id: "tok_t1".to_string(),
+            tenant_id: "acme".to_string(),
+            allowed_pools: vec![crate::config::DEFAULT_TENANT_POOL.to_string()],
+            quotas: Default::default(),
+            suspended: false,
+        };
+        let status = state.cluster_status_for_principal(&tenant, None).unwrap();
+        assert_eq!(status.workers.len(), 2);
+        let msvc_flags: Vec<bool> = status
+            .workers
+            .iter()
+            .flat_map(|w| w.toolchains.iter().map(|tc| tc.supports_msvc_lld_linking))
+            .collect();
+        assert!(msvc_flags.contains(&true));
+        assert!(msvc_flags.contains(&false));
     }
 }

@@ -2015,6 +2015,7 @@ async fn m13d_prewarmer_darwin_target_demand_queue_e2e() {
         parallel_frontend_supported: false,
         cranelift_supported: false,
         supports_darwin_lld_linking: true,
+        supports_msvc_lld_linking: false,
         clippy_supported: false,
         rustdoc_supported: false,
     };

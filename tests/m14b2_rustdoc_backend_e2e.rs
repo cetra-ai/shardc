@@ -752,6 +752,7 @@ fn sample_rustdoc_test_toolchain(commit_hash: &str, rustdoc_supported: bool) -> 
         parallel_frontend_supported: false,
         cranelift_supported: false,
         supports_darwin_lld_linking: false,
+        supports_msvc_lld_linking: false,
         clippy_supported: false,
         rustdoc_supported,
     }

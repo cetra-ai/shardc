@@ -7140,6 +7140,8 @@ exec "$SHARDC_LLD_BIN" "$@"
             arch: None,
             ext_dirs: Vec::new(),
             framework_dirs: Vec::new(),
+            msvc_version: None,
+            sdk_lib_dirs: Vec::new(),
         };
         let meta_bytes = serde_json::to_vec(&meta).unwrap();
         let mut entries = vec![crate::tree_bundle::TreeEntry {
@@ -8214,6 +8216,8 @@ rust-lld: error: unable to find library -l\"quoted\n\
             arch: None,
             ext_dirs: Vec::new(),
             framework_dirs: Vec::new(),
+            msvc_version: None,
+            sdk_lib_dirs: Vec::new(),
         };
         std::fs::write(
             sysroot_dir.join(crate::client::sysroot::SYSROOT_METADATA_REL_PATH),
@@ -9326,6 +9330,8 @@ fn main() {
             arch: None,
             ext_dirs: Vec::new(),
             framework_dirs: Vec::new(),
+            msvc_version: None,
+            sdk_lib_dirs: Vec::new(),
         };
         let meta_digest = mgr
             .cas
@@ -10270,6 +10276,8 @@ rust-lld: error: framework not found for -framework ../Evil\n\
             arch: Some("arm64".to_string()),
             ext_dirs: Vec::new(),
             framework_dirs: Vec::new(),
+            msvc_version: None,
+            sdk_lib_dirs: Vec::new(),
         };
         let meta_digest = mgr
             .cas
@@ -10724,6 +10732,8 @@ rust-lld: error: framework not found for -framework ../Evil\n\
             arch: Some("arm64".to_string()),
             ext_dirs: Vec::new(),
             framework_dirs: Vec::new(),
+            msvc_version: None,
+            sdk_lib_dirs: Vec::new(),
         })
         .unwrap();
         let meta_digest = mgr
@@ -10931,6 +10941,8 @@ rust-lld: error: framework not found for -framework ../Evil\n\
                 arch: None,
                 ext_dirs: Vec::new(),
                 framework_dirs: Vec::new(),
+                msvc_version: None,
+                sdk_lib_dirs: Vec::new(),
             };
             std::fs::write(
                 sysroot_dir.join("metadata.json"),
@@ -11472,6 +11484,8 @@ done
             arch: Some("arm64".to_string()),
             ext_dirs: Vec::new(),
             framework_dirs: Vec::new(),
+            msvc_version: None,
+            sdk_lib_dirs: Vec::new(),
         };
         let meta_bytes = serde_json::to_vec(&darwin_meta).unwrap();
 
