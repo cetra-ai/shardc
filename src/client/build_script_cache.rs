@@ -4014,6 +4014,36 @@ fn write_and_flush_stdio(stdout_bytes: &[u8], stderr_bytes: &[u8]) -> anyhow::Re
 }
 
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn maybe_log_build_script_disqualification(
+    meta: &BuildScriptStubMetadata,
+    code: &str,
+    detail: &str,
+) {
+    tracing::debug!(
+        crate_name = %meta.crate_name,
+        crate_version = %meta.crate_version,
+        code,
+        detail,
+        "build-script disqualified"
+    );
+    if let Some(log_path) = std::env::var_os("SHARDC_BUILD_SCRIPT_DEBUG_LOG")
+        .filter(|v| !v.is_empty())
+        && let Ok(mut f) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_path)
+    {
+        let line = serde_json::json!({
+            "crate": meta.crate_name,
+            "version": meta.crate_version,
+            "code": code,
+            "detail": detail,
+        });
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[allow(clippy::too_many_arguments)]
 async fn capture_and_publish_build_script_run(
     backend: &dyn BuildScriptCacheBackend,
@@ -4055,6 +4085,7 @@ async fn capture_and_publish_build_script_run(
                 .await;
         }
         Ok(CaptureBuildScriptOutcome::Disqualified(code)) => {
+            maybe_log_build_script_disqualification(meta, code, &format!("capture({proto_tier:?})"));
             backend
                 .record_event(BuildScriptTelemetryEvent::Disqualified {
                     reason: code.to_string(),
@@ -4520,9 +4551,11 @@ pub async fn run_build_script_trampoline_with_backend(
 
     match &run.outcome {
         ObservedOutcome::Disqualified(reason) => {
+            let code = observer_disqualification_code(reason);
+            maybe_log_build_script_disqualification(meta, code, &format!("{reason:?}"));
             backend
                 .record_event(BuildScriptTelemetryEvent::Disqualified {
-                    reason: observer_disqualification_code(reason).to_string(),
+                    reason: code.to_string(),
                 })
                 .await;
         }
