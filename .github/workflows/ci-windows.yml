@@ -47,6 +47,10 @@ jobs:
           platform::tests
           client::ipc::tests
           client::daemon::local_slot_broker_tests
+          client::sysroot::windows_msvc_tests
+          client::dag::tests
+          client::classify::tests
+          client::cargo_cmd::tests::prewarm_target_for_cargo_on_host
           config::tests
           cli::tests
           toolchain::tests

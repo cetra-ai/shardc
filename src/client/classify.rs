@@ -2,7 +2,9 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use crate::client::dag::{NativeLibKind, NativeLibSpec, is_standard_os_runtime_lib_for_target};
-use crate::coordinator::validate::{DarwinLinkArgValidator, is_allowed_link_arg_token};
+use crate::coordinator::validate::{
+    DarwinLinkArgValidator, MsvcLinkArgValidator, is_allowed_link_arg_token,
+};
 use crate::proto::CANONICAL_PREFIX;
 
 const MAX_RESPONSE_FILE_DEPTH: usize = 16;
@@ -648,9 +650,15 @@ enum RemoteLinkCodegenAction {
     Disqualify,
 }
 
+pub(crate) enum TargetLinkArgValidator<'a> {
+    Default,
+    Darwin(&'a mut DarwinLinkArgValidator),
+    WindowsMsvc(&'a mut MsvcLinkArgValidator),
+}
+
 fn classify_remote_link_codegen_val(
     val: &str,
-    mut darwin_link_arg_validator: Option<&mut DarwinLinkArgValidator>,
+    mut link_arg_validator: TargetLinkArgValidator<'_>,
     is_self_contained_wasm: bool,
 ) -> RemoteLinkCodegenAction {
     let (raw_key, opt_val) = match val.split_once('=') {
@@ -689,22 +697,36 @@ fn classify_remote_link_codegen_val(
             let Some(v) = opt_val else {
                 return RemoteLinkCodegenAction::Disqualify;
             };
-            if let Some(validator) = darwin_link_arg_validator.as_deref_mut() {
-                if v.is_empty() {
-                    RemoteLinkCodegenAction::Disqualify
-                } else if validator.is_idle() && is_strippable_fuse_ld_token(v) {
-                    RemoteLinkCodegenAction::StripWhole
-                } else if validator.push_token(v).is_ok() {
-                    RemoteLinkCodegenAction::Keep
-                } else {
-                    RemoteLinkCodegenAction::Disqualify
+            match link_arg_validator {
+                TargetLinkArgValidator::Darwin(validator) => {
+                    if v.is_empty() {
+                        RemoteLinkCodegenAction::Disqualify
+                    } else if validator.is_idle() && is_strippable_fuse_ld_token(v) {
+                        RemoteLinkCodegenAction::StripWhole
+                    } else if validator.push_token(v).is_ok() {
+                        RemoteLinkCodegenAction::Keep
+                    } else {
+                        RemoteLinkCodegenAction::Disqualify
+                    }
                 }
-            } else if is_strippable_fuse_ld_token(v) {
-                RemoteLinkCodegenAction::StripWhole
-            } else if check_link_arg_token(v) {
-                RemoteLinkCodegenAction::Keep
-            } else {
-                RemoteLinkCodegenAction::Disqualify
+                TargetLinkArgValidator::WindowsMsvc(validator) => {
+                    if v.is_empty() {
+                        RemoteLinkCodegenAction::Disqualify
+                    } else if validator.push_token(v).is_ok() {
+                        RemoteLinkCodegenAction::Keep
+                    } else {
+                        RemoteLinkCodegenAction::Disqualify
+                    }
+                }
+                TargetLinkArgValidator::Default => {
+                    if is_strippable_fuse_ld_token(v) {
+                        RemoteLinkCodegenAction::StripWhole
+                    } else if check_link_arg_token(v) {
+                        RemoteLinkCodegenAction::Keep
+                    } else {
+                        RemoteLinkCodegenAction::Disqualify
+                    }
+                }
             }
         }
         "link-args" => {
@@ -716,26 +738,35 @@ fn classify_remote_link_codegen_val(
             };
             let mut total = 0usize;
             let mut kept = Vec::new();
+            let is_target_validated = !matches!(link_arg_validator, TargetLinkArgValidator::Default);
             for tok in v.split_ascii_whitespace() {
                 total += 1;
-                if let Some(validator) = darwin_link_arg_validator.as_deref_mut() {
-                    if validator.is_idle() && is_strippable_fuse_ld_token(tok) {
-                        continue;
+                match &mut link_arg_validator {
+                    TargetLinkArgValidator::Darwin(validator) => {
+                        if validator.is_idle() && is_strippable_fuse_ld_token(tok) {
+                            continue;
+                        }
+                        if validator.push_token(tok).is_err() {
+                            return RemoteLinkCodegenAction::Disqualify;
+                        }
                     }
-                    if validator.push_token(tok).is_err() {
-                        return RemoteLinkCodegenAction::Disqualify;
+                    TargetLinkArgValidator::WindowsMsvc(validator) => {
+                        if validator.push_token(tok).is_err() {
+                            return RemoteLinkCodegenAction::Disqualify;
+                        }
                     }
-                } else {
-                    if is_strippable_fuse_ld_token(tok) {
-                        continue;
-                    }
-                    if !check_link_arg_token(tok) {
-                        return RemoteLinkCodegenAction::Disqualify;
+                    TargetLinkArgValidator::Default => {
+                        if is_strippable_fuse_ld_token(tok) {
+                            continue;
+                        }
+                        if !check_link_arg_token(tok) {
+                            return RemoteLinkCodegenAction::Disqualify;
+                        }
                     }
                 }
                 kept.push(tok);
             }
-            if darwin_link_arg_validator.is_some() && total == 0 {
+            if is_target_validated && total == 0 {
                 return RemoteLinkCodegenAction::Disqualify;
             }
             if kept.len() == total {
@@ -759,10 +790,10 @@ pub(crate) fn apply_remote_link_codegen_action(
     remote_link_disqualified: &mut bool,
     remote_link_strip_indices: &mut Vec<usize>,
     remote_link_value_replacements: &mut Vec<(usize, String)>,
-    darwin_link_arg_validator: Option<&mut DarwinLinkArgValidator>,
+    link_arg_validator: TargetLinkArgValidator<'_>,
     is_self_contained_wasm: bool,
 ) {
-    match classify_remote_link_codegen_val(val, darwin_link_arg_validator, is_self_contained_wasm) {
+    match classify_remote_link_codegen_val(val, link_arg_validator, is_self_contained_wasm) {
         RemoteLinkCodegenAction::Keep => {}
         RemoteLinkCodegenAction::StripWhole => {
             remote_link_strip_indices.push(base_idx);
@@ -1266,6 +1297,7 @@ pub fn classify_driver_args_for_host(
         .or(default_target_triple)
         .unwrap_or("");
     let is_darwin = crate::toolchain::is_darwin_target(effective_target);
+    let is_windows_msvc = crate::toolchain::is_windows_msvc_target(effective_target);
     let is_self_contained_wasm =
         crate::toolchain::is_self_contained_wasm_target(effective_target);
     let derived_target_root = explicit_out_dir
@@ -1319,6 +1351,7 @@ pub fn classify_driver_args_for_host(
     let mut remote_link_static_libs: Vec<(String, bool)> = Vec::new();
     let mut remote_link_disqualified = false;
     let mut darwin_link_arg_validator = DarwinLinkArgValidator::default();
+    let mut msvc_link_arg_validator = MsvcLinkArgValidator::default();
     let mut remote_link_strip_indices: Vec<usize> = Vec::new();
     let mut remote_link_value_replacements: Vec<(usize, String)> = Vec::new();
     let mut linker_only_indices: Vec<usize> = Vec::new();
@@ -1566,7 +1599,13 @@ pub fn classify_driver_args_for_host(
                 &mut remote_link_disqualified,
                 &mut remote_link_strip_indices,
                 &mut remote_link_value_replacements,
-                is_darwin.then_some(&mut darwin_link_arg_validator),
+                if is_darwin {
+                    TargetLinkArgValidator::Darwin(&mut darwin_link_arg_validator)
+                } else if is_windows_msvc {
+                    TargetLinkArgValidator::WindowsMsvc(&mut msvc_link_arg_validator)
+                } else {
+                    TargetLinkArgValidator::Default
+                },
                 is_self_contained_wasm,
             );
             if is_linker_only_codegen_val(val) {
@@ -1611,7 +1650,13 @@ pub fn classify_driver_args_for_host(
                 &mut remote_link_disqualified,
                 &mut remote_link_strip_indices,
                 &mut remote_link_value_replacements,
-                is_darwin.then_some(&mut darwin_link_arg_validator),
+                if is_darwin {
+                    TargetLinkArgValidator::Darwin(&mut darwin_link_arg_validator)
+                } else if is_windows_msvc {
+                    TargetLinkArgValidator::WindowsMsvc(&mut msvc_link_arg_validator)
+                } else {
+                    TargetLinkArgValidator::Default
+                },
                 is_self_contained_wasm,
             );
             if is_linker_only_codegen_val(val) {
@@ -1652,7 +1697,13 @@ pub fn classify_driver_args_for_host(
                 &mut remote_link_disqualified,
                 &mut remote_link_strip_indices,
                 &mut remote_link_value_replacements,
-                is_darwin.then_some(&mut darwin_link_arg_validator),
+                if is_darwin {
+                    TargetLinkArgValidator::Darwin(&mut darwin_link_arg_validator)
+                } else if is_windows_msvc {
+                    TargetLinkArgValidator::WindowsMsvc(&mut msvc_link_arg_validator)
+                } else {
+                    TargetLinkArgValidator::Default
+                },
                 is_self_contained_wasm,
             );
             if is_linker_only_codegen_val(val) {
@@ -2089,7 +2140,9 @@ pub fn classify_driver_args_for_host(
         i += 1;
     }
 
-    if is_darwin && darwin_link_arg_validator.finish().is_err() {
+    if (is_darwin && darwin_link_arg_validator.finish().is_err())
+        || (is_windows_msvc && msvc_link_arg_validator.finish().is_err())
+    {
         remote_link_disqualified = true;
     }
 
@@ -3947,7 +4000,7 @@ mod tests {
                 assert!(remote.requires_external_native_linking);
                 assert_eq!(
                     remote.external_native_search_dirs,
-                    vec![PathBuf::from("/opt/ext/lib")]
+                    vec![lexical_normalize(&cwd.join("/opt/ext/lib"))]
                 );
                 assert_eq!(
                     remote.cli_native_libs,
@@ -6424,6 +6477,90 @@ mod tests {
                 assert!(!remote.requires_external_native_linking);
             }
             other => panic!("expected RemoteLinkable with resolved .lib, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn classify_windows_msvc_link_args_uses_msvc_validator_and_standard_win32_libs() {
+        let dir = TempDir::new().unwrap();
+        let cwd = dir.path();
+
+        // 1. Valid MSVC link-arg flags and standard Win32 runtime libs stay RemoteLinkable
+        //    without setting requires_external_native_linking.
+        let ok_args = s(&[
+            "--crate-name",
+            "win_app",
+            "--crate-type",
+            "bin",
+            "--emit=dep-info,link",
+            "--target",
+            "x86_64-pc-windows-msvc",
+            "-C",
+            "link-arg=/STACK:8388608",
+            "-C",
+            "link-args=/SUBSYSTEM:CONSOLE /NXCOMPAT",
+            "-l",
+            "kernel32",
+            "-l",
+            "dylib=ws2_32",
+            "src/main.rs",
+        ]);
+        match classify_rustc_args(&ok_args, cwd, Some(cwd), None, None, &[]) {
+            Classification::RemoteLinkable { remote, .. } => {
+                assert!(!remote.requires_external_native_linking);
+                assert!(remote.normalized_args.contains(&"link-arg=/STACK:8388608".to_string()));
+                assert!(remote.normalized_args.contains(&"link-args=/SUBSYSTEM:CONSOLE /NXCOMPAT".to_string()));
+            }
+            other => panic!("expected RemoteLinkable for valid MSVC link-args, got {other:?}"),
+        }
+
+        // 2. Disallowed MSVC link-arg tokens disqualify remote linking -> ShardableLocalLink.
+        for bad_flag in [
+            "link-arg=/LIBPATH:C:\\foo",
+            "link-arg=@rsp",
+            "link-arg=/DELAYLOAD:foo.dll",
+            "link-arg=-fuse-ld=lld",
+            "link-args=",
+            "link-args=-fuse-ld=lld",
+        ] {
+            let bad_args = s(&[
+                "--crate-name",
+                "win_app",
+                "--crate-type",
+                "bin",
+                "--emit=dep-info,link",
+                "--target",
+                "x86_64-pc-windows-msvc",
+                "-C",
+                bad_flag,
+                "src/main.rs",
+            ]);
+            match classify_rustc_args(&bad_args, cwd, Some(cwd), None, None, &[]) {
+                Classification::ShardableLocalLink(_) => {}
+                other => panic!(
+                    "expected ShardableLocalLink (disqualified remote link) for {bad_flag:?}, got {other:?}"
+                ),
+            }
+        }
+
+        // 3. Non-standard external library `-l custom_ext` marks requires_external_native_linking.
+        let ext_args = s(&[
+            "--crate-name",
+            "win_ext",
+            "--crate-type",
+            "bin",
+            "--emit=dep-info,link",
+            "--target",
+            "x86_64-pc-windows-msvc",
+            "-l",
+            "custom_ext",
+            "src/main.rs",
+        ]);
+        match classify_rustc_args(&ext_args, cwd, Some(cwd), None, None, &[]) {
+            Classification::RemoteLinkable { remote, .. } => {
+                assert!(remote.requires_external_native_linking);
+            }
+            other => panic!("expected RemoteLinkable with requires_external_native_linking, got {other:?}"),
         }
     }
 }

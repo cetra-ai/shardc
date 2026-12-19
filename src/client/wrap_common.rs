@@ -624,6 +624,14 @@ pub(crate) fn build_crate_span_wire(
         } else {
             "remote_macho_link"
         }
+    } else if link_mode == "client_virtual_sysroot"
+        && crate::toolchain::is_windows_msvc_target(target_triple)
+    {
+        if trace.debuginfo_enabled() {
+            "remote_pe_link_pdb"
+        } else {
+            "remote_pe_link"
+        }
     } else if trace.is_clippy() {
         "remote_clippy"
     } else if shadow_proc_macro_count > 0 {

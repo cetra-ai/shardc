@@ -1394,6 +1394,9 @@ fn prewarm_target_for_cargo_on_host(
         "macos" if effective == "aarch64-apple-darwin" && host == "aarch64-apple-darwin" => {
             Some(effective)
         }
+        "windows" if effective == "x86_64-pc-windows-msvc" && host == "x86_64-pc-windows-msvc" => {
+            Some(effective)
+        }
         _ => None,
     }
 }
@@ -2807,6 +2810,82 @@ mod tests {
                 &vec_args(&["build"]),
                 &empty_env,
                 Some("x86_64-apple-darwin"),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn prewarm_target_for_cargo_on_host_supports_windows_msvc() {
+        let empty_env = HashMap::new();
+        let win_msvc = "x86_64-pc-windows-msvc";
+        assert_eq!(
+            prewarm_target_for_cargo_on_host(
+                "windows",
+                true,
+                &vec_args(&["build", "--release"]),
+                &empty_env,
+                Some(win_msvc),
+            ),
+            Some(win_msvc.to_string())
+        );
+        assert_eq!(
+            prewarm_target_for_cargo_on_host(
+                "windows",
+                true,
+                &vec_args(&["check"]),
+                &empty_env,
+                Some(win_msvc),
+            ),
+            Some(win_msvc.to_string())
+        );
+        assert_eq!(
+            prewarm_target_for_cargo_on_host(
+                "windows",
+                true,
+                &vec_args(&["--version"]),
+                &empty_env,
+                Some(win_msvc),
+            ),
+            None
+        );
+        assert_eq!(
+            prewarm_target_for_cargo_on_host(
+                "windows",
+                false,
+                &vec_args(&["build", "--release"]),
+                &empty_env,
+                Some(win_msvc),
+            ),
+            None
+        );
+        assert_eq!(
+            prewarm_target_for_cargo_on_host(
+                "windows",
+                true,
+                &vec_args(&["build", "--target", "x86_64-unknown-linux-gnu"]),
+                &empty_env,
+                Some(win_msvc),
+            ),
+            None
+        );
+        assert_eq!(
+            prewarm_target_for_cargo_on_host(
+                "windows",
+                true,
+                &vec_args(&["build"]),
+                &empty_env,
+                Some("aarch64-pc-windows-msvc"),
+            ),
+            None
+        );
+        assert_eq!(
+            prewarm_target_for_cargo_on_host(
+                "linux",
+                true,
+                &vec_args(&["build"]),
+                &empty_env,
+                Some(win_msvc),
             ),
             None
         );
