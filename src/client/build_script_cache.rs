@@ -17,6 +17,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::Context;
+use prost::Message;
 use walkdir::WalkDir;
 
 use crate::client::classify::{DirectExtern, SearchDir, lexical_normalize, take_eq_or_next};
@@ -39,6 +40,8 @@ pub const MAX_BUILD_SCRIPT_WATCHED_ENV_VARS: usize = 64;
 pub const MAX_BUILD_SCRIPT_EMPTY_DIRS: usize = 4_096;
 pub const MAX_BUILD_SCRIPT_REWRITE_REL_PATHS: usize = 4_096;
 pub const MAX_BUILD_SCRIPT_RESULT_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_BUILD_SCRIPT_VARIANT_COMPRESSED_BYTES: usize = 512 * 1024;
+pub const MAX_BUILD_SCRIPT_VARIANT_UNCOMPRESSED_BYTES: usize = 2 * 1024 * 1024;
 pub const MIN_MRTB0001_BYTES: u64 = 12;
 
 const BUILD_SCRIPT_COMPILE_DIGEST_DOMAIN: &str = "shardc-build-script-compile-v1";
@@ -46,25 +49,92 @@ const TIER1_MANIFEST_KEY_DOMAIN: &str = "shardc-build-script-t1-manifest-v1";
 const TIER1_CONCRETE_KEY_DOMAIN: &str = "shardc-build-script-result-v1";
 const DEP_PLACEHOLDER_PREFIX: &[u8] = b"/__shardc__/dep/";
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct LocalBuildScriptManifestVariant {
-    pub watched_env_vars: Vec<String>,
-    /// Populated ONLY when `watched_env_vars.is_empty()` (0-env Tier 1 fast path);
-    /// empty string when `!watched_env_vars.is_empty()` so distinct env values deduplicate
-    /// to a single manifest slot!
-    pub concrete_key: String,
+/// Encodes `variant` as prost bytes and zstd-compresses at level 3 (matching
+/// `cas::ZSTD_LEVEL_DEFAULT` / `window_log_max(22)`), enforcing
+/// `<= MAX_BUILD_SCRIPT_VARIANT_UNCOMPRESSED_BYTES` and `<= MAX_BUILD_SCRIPT_VARIANT_COMPRESSED_BYTES`.
+pub fn encode_manifest_variant_zstd(
+    variant: &crate::proto::BuildScriptManifestVariant,
+) -> anyhow::Result<Vec<u8>> {
+    let raw = variant.encode_to_vec();
+    anyhow::ensure!(
+        raw.len() <= MAX_BUILD_SCRIPT_VARIANT_UNCOMPRESSED_BYTES,
+        "BuildScriptManifestVariant encoded size {} exceeds MAX_BUILD_SCRIPT_VARIANT_UNCOMPRESSED_BYTES ({})",
+        raw.len(),
+        MAX_BUILD_SCRIPT_VARIANT_UNCOMPRESSED_BYTES
+    );
+    let compressed = zstd::encode_all(raw.as_slice(), crate::cas::ZSTD_LEVEL_DEFAULT)
+        .context("failed to zstd-compress BuildScriptManifestVariant")?;
+    anyhow::ensure!(
+        !compressed.is_empty() && compressed.len() <= MAX_BUILD_SCRIPT_VARIANT_COMPRESSED_BYTES,
+        "BuildScriptManifestVariant compressed size {} must be in 1..={MAX_BUILD_SCRIPT_VARIANT_COMPRESSED_BYTES}",
+        compressed.len()
+    );
+    Ok(compressed)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct LocalBuildScriptResult {
-    pub exit_code: i32,
-    pub canonical_stdout: Vec<u8>,
-    pub canonical_stderr: Vec<u8>,
-    pub out_dir_tree_digest: String,
-    pub out_dir_tree_size_bytes: u64,
-    pub out_dir_uncompressed_bytes: u64,
-    pub empty_dirs: Vec<String>,
-    pub rewrite_rel_paths: Vec<String>,
+/// Bounded streaming zstd decode (`window_log_max(22)`, `.take(MAX_BUILD_SCRIPT_VARIANT_UNCOMPRESSED_BYTES + 1)`)
+/// and prost decode of `BuildScriptManifestVariant`. Rejects empty or `> 512 KiB` compressed input.
+pub fn decode_manifest_variant_zstd(
+    variant_zstd: &[u8],
+) -> anyhow::Result<crate::proto::BuildScriptManifestVariant> {
+    anyhow::ensure!(
+        !variant_zstd.is_empty() && variant_zstd.len() <= MAX_BUILD_SCRIPT_VARIANT_COMPRESSED_BYTES,
+        "variant_zstd size {} must be in 1..={MAX_BUILD_SCRIPT_VARIANT_COMPRESSED_BYTES}",
+        variant_zstd.len()
+    );
+    let mut decoder = zstd::stream::read::Decoder::new(variant_zstd)
+        .context("failed to initialize zstd decoder for manifest variant")?;
+    decoder
+        .window_log_max(22)
+        .context("failed to set zstd window_log_max(22) for manifest variant")?;
+    let mut raw = Vec::new();
+    (&mut decoder)
+        .take((MAX_BUILD_SCRIPT_VARIANT_UNCOMPRESSED_BYTES + 1) as u64)
+        .read_to_end(&mut raw)
+        .context("failed to zstd-decompress BuildScriptManifestVariant")?;
+    anyhow::ensure!(
+        raw.len() <= MAX_BUILD_SCRIPT_VARIANT_UNCOMPRESSED_BYTES,
+        "decompressed BuildScriptManifestVariant exceeds MAX_BUILD_SCRIPT_VARIANT_UNCOMPRESSED_BYTES ({MAX_BUILD_SCRIPT_VARIANT_UNCOMPRESSED_BYTES})"
+    );
+    crate::proto::BuildScriptManifestVariant::decode(raw.as_slice())
+        .context("failed to decode BuildScriptManifestVariant proto")
+}
+
+/// Typed capture result preserving stable snake_case reason codes for telemetry.
+#[derive(Debug)]
+pub enum CaptureTier1Outcome {
+    Captured {
+        result: crate::proto::BuildScriptResult,
+        zstd_tree_bytes: Vec<u8>,
+        watched_env_vars: Vec<String>,
+    },
+    Disqualified(&'static str),
+}
+
+/// Maps M1a `DisqualificationReason` to a static snake_case telemetry code (zero paths/secrets).
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub fn observer_disqualification_code(
+    reason: &crate::client::build_script_observer::DisqualificationReason,
+) -> &'static str {
+    use crate::client::build_script_observer::DisqualificationReason;
+    match reason {
+        DisqualificationReason::ObserverUnavailable(_) => "observer_unavailable",
+        DisqualificationReason::NonZeroExit(_) => "non_zero_exit",
+        DisqualificationReason::SideEffectOutsideOutDir(_) => "side_effect_outside_out_dir",
+        DisqualificationReason::NetworkAccess(_) => "network_access",
+        DisqualificationReason::ExternalSocketAccess(_) => "external_socket_access",
+        DisqualificationReason::UnsupportedSandboxOrAsyncIo(_) => {
+            "unsupported_sandbox_or_async_io"
+        }
+        DisqualificationReason::UnsupportedCompatSyscall(_) => "unsupported_compat_syscall",
+        DisqualificationReason::ExternalSpecialFile(_) => "external_special_file",
+        DisqualificationReason::VcsOrNestedCargo(_) => "vcs_or_nested_cargo",
+        DisqualificationReason::UnboundedExternalScan(_) => "unbounded_external_scan",
+        DisqualificationReason::BackgroundProcessLeaked => "background_process_leaked",
+        DisqualificationReason::LdSoPreloadExists => "ld_so_preload_exists",
+        DisqualificationReason::ExternalDependencyInTier1Only(_) => "external_dep_tier1_only",
+        DisqualificationReason::TraceeMemoryReadFailed(_) => "tracee_memory_read_failed",
+    }
 }
 
 /// Abstract backend so Phase 3 unit-tests cleanly without coupling to `daemon.rs`
@@ -1752,9 +1822,9 @@ fn validate_rerun_if_changed_path(
 }
 
 /// Captures, canonicalizes, leak-scans, and zstd-packs a Tier 1 `OUT_DIR` + stdio run.
-/// Returns `Ok(None)` (fail-closed, do not cache) on `cargo::error=`, cap overflow,
-/// native artifacts in `OUT_DIR`, escaping symlinks, residual UTF-8/stdio path leaks,
-/// non-UTF-8 raw byte path leaks, or `<private_dir>` leaks.
+/// Returns `Ok(CaptureTier1Outcome::Disqualified(code))` (fail-closed, do not cache) on
+/// `cargo::error=`, cap overflow, native artifacts in `OUT_DIR`, escaping symlinks,
+/// residual UTF-8/stdio path leaks, non-UTF-8 raw byte path leaks, or `<private_dir>` leaks.
 #[allow(clippy::too_many_arguments)]
 pub fn capture_tier1_build_script_result(
     out_dir: &Path,
@@ -1765,9 +1835,9 @@ pub fn capture_tier1_build_script_result(
     stderr: &[u8],
     env: &HashMap<String, String>,
     meta: &BuildScriptStubMetadata,
-) -> anyhow::Result<Option<(LocalBuildScriptResult, Vec<u8>, Vec<String>)>> {
+) -> anyhow::Result<CaptureTier1Outcome> {
     if stdout.len() > MAX_BUILD_SCRIPT_STDOUT_BYTES || stderr.len() > MAX_BUILD_SCRIPT_STDERR_BYTES {
-        return Ok(None);
+        return Ok(CaptureTier1Outcome::Disqualified("stdio_too_large"));
     }
 
     let manifest_lex = lexical_normalize(manifest_dir);
@@ -1779,17 +1849,21 @@ pub fn capture_tier1_build_script_result(
     for raw_line in stdout.split(|&b| b == b'\n') {
         let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
         if line.starts_with(b"cargo::error=") {
-            return Ok(None);
+            return Ok(CaptureTier1Outcome::Disqualified("cargo_error_directive"));
         }
         if let Some(rest) = line
             .strip_prefix(b"cargo::rerun-if-env-changed=")
             .or_else(|| line.strip_prefix(b"cargo:rerun-if-env-changed="))
         {
             let Ok(var) = std::str::from_utf8(rest) else {
-                return Ok(None);
+                return Ok(CaptureTier1Outcome::Disqualified(
+                    "invalid_rerun_if_env_changed",
+                ));
             };
-            if var.is_empty() || var.contains('=') || var.contains('\0') {
-                return Ok(None);
+            if var.is_empty() || var.len() > 256 || var.contains('=') || var.contains('\0') {
+                return Ok(CaptureTier1Outcome::Disqualified(
+                    "invalid_rerun_if_env_changed",
+                ));
             }
             if !is_covered_by_tier1_manifest_key(var, meta, env) {
                 watched_env_set.insert(var.to_string());
@@ -1799,7 +1873,9 @@ pub fn capture_tier1_build_script_result(
             .or_else(|| line.strip_prefix(b"cargo:rerun-if-changed="))
         {
             let Ok(path_str) = std::str::from_utf8(rest) else {
-                return Ok(None);
+                return Ok(CaptureTier1Outcome::Disqualified(
+                    "invalid_rerun_if_changed",
+                ));
             };
             if !validate_rerun_if_changed_path(
                 path_str,
@@ -1809,13 +1885,17 @@ pub fn capture_tier1_build_script_result(
                 &out_lex,
                 out_canon.as_deref(),
             ) {
-                return Ok(None);
+                return Ok(CaptureTier1Outcome::Disqualified(
+                    "invalid_rerun_if_changed",
+                ));
             }
         }
     }
 
     if watched_env_set.len() > MAX_BUILD_SCRIPT_WATCHED_ENV_VARS {
-        return Ok(None);
+        return Ok(CaptureTier1Outcome::Disqualified(
+            "too_many_watched_env_vars",
+        ));
     }
     let watched_env_vars: Vec<String> = watched_env_set.into_iter().collect();
 
@@ -1858,15 +1938,18 @@ pub fn capture_tier1_build_script_result(
     let canonical_stderr = rewrite_prefixes_with_attached_flags(stderr, &rule_refs);
     if canonical_stdout.len() > MAX_BUILD_SCRIPT_STDOUT_BYTES
         || canonical_stderr.len() > MAX_BUILD_SCRIPT_STDERR_BYTES
-        || contains_any_needle(&canonical_stdout, &needles)
+    {
+        return Ok(CaptureTier1Outcome::Disqualified("stdio_too_large"));
+    }
+    if contains_any_needle(&canonical_stdout, &needles)
         || contains_any_needle(&canonical_stderr, &needles)
     {
-        return Ok(None);
+        return Ok(CaptureTier1Outcome::Disqualified("stdio_path_leak"));
     }
 
     let out_meta = fs::symlink_metadata(out_dir)?;
     if !out_meta.file_type().is_dir() {
-        return Ok(None);
+        return Ok(CaptureTier1Outcome::Disqualified("out_dir_not_dir"));
     }
 
     let mut entries: Vec<TreeEntry> = Vec::new();
@@ -1887,10 +1970,10 @@ pub fn capture_tier1_build_script_result(
             .strip_prefix(out_dir)
             .context("WalkDir entry outside out_dir")?;
         let Some(rel_path) = path_to_forward_slash_string(rel) else {
-            return Ok(None);
+            return Ok(CaptureTier1Outcome::Disqualified("invalid_out_dir_path"));
         };
         if validate_bundle_rel_path(&rel_path).is_err() {
-            return Ok(None);
+            return Ok(CaptureTier1Outcome::Disqualified("invalid_out_dir_path"));
         }
 
         let ft = entry.file_type();
@@ -1898,7 +1981,7 @@ pub fn capture_tier1_build_script_result(
             if fs::read_dir(entry.path())?.next().is_none() {
                 empty_dirs.push(rel_path);
                 if empty_dirs.len() > MAX_BUILD_SCRIPT_EMPTY_DIRS {
-                    return Ok(None);
+                    return Ok(CaptureTier1Outcome::Disqualified("too_many_empty_dirs"));
                 }
             }
             continue;
@@ -1907,30 +1990,34 @@ pub fn capture_tier1_build_script_result(
         if ft.is_symlink() {
             let raw_target = fs::read_link(entry.path())?;
             if raw_target.is_absolute() {
-                return Ok(None);
+                return Ok(CaptureTier1Outcome::Disqualified("out_dir_symlink_escape"));
             }
             let Some(target) = normalize_relative_symlink_target(Path::new(&rel_path), &raw_target)
             else {
-                return Ok(None);
+                return Ok(CaptureTier1Outcome::Disqualified("out_dir_symlink_escape"));
             };
             entries.push(TreeEntry {
                 rel_path,
                 kind: TreeEntryKind::Symlink { target },
             });
             if entries.len() > MAX_TREE_BUNDLE_ENTRIES as usize {
-                return Ok(None);
+                return Ok(CaptureTier1Outcome::Disqualified(
+                    "too_many_out_dir_entries",
+                ));
             }
             continue;
         }
 
         if !ft.is_file() {
             // Reject FIFOs, sockets, device nodes.
-            return Ok(None);
+            return Ok(CaptureTier1Outcome::Disqualified("out_dir_special_file"));
         }
 
         let file_name = entry.file_name().to_str().unwrap_or("");
         if is_disallowed_tier1_native_artifact(entry.path(), file_name) {
-            return Ok(None);
+            return Ok(CaptureTier1Outcome::Disqualified(
+                "native_artifact_in_tier1",
+            ));
         }
 
         let mut opts = fs::OpenOptions::new();
@@ -1940,43 +2027,43 @@ pub fn capture_tier1_build_script_result(
         let file = opts.open(entry.path())?;
         let file_meta = file.metadata()?;
         if !file_meta.is_file() {
-            return Ok(None);
+            return Ok(CaptureTier1Outcome::Disqualified("out_dir_special_file"));
         }
         let is_executable = metadata_is_unix_executable(&file_meta);
 
         let remaining = MAX_BUILD_SCRIPT_OUT_DIR_BYTES.saturating_sub(total_uncompressed);
         if file_meta.len() > remaining {
-            return Ok(None);
+            return Ok(CaptureTier1Outcome::Disqualified("out_dir_too_large"));
         }
         let mut raw_bytes = Vec::with_capacity((file_meta.len() as usize).min(1024 * 1024));
         file.take(remaining.saturating_add(1))
             .read_to_end(&mut raw_bytes)?;
         if raw_bytes.len() as u64 > remaining {
-            return Ok(None);
+            return Ok(CaptureTier1Outcome::Disqualified("out_dir_too_large"));
         }
 
         let final_data = if std::str::from_utf8(&raw_bytes).is_ok() {
             let rewritten = rewrite_prefixes_with_attached_flags(&raw_bytes, &rule_refs);
             if contains_any_needle(&rewritten, &needles) {
-                return Ok(None);
+                return Ok(CaptureTier1Outcome::Disqualified("out_dir_path_leak"));
             }
             if rewritten != raw_bytes {
                 rewrite_rel_paths.push(rel_path.clone());
                 if rewrite_rel_paths.len() > MAX_BUILD_SCRIPT_REWRITE_REL_PATHS {
-                    return Ok(None);
+                    return Ok(CaptureTier1Outcome::Disqualified("too_many_rewrite_paths"));
                 }
             }
             rewritten
         } else {
             if contains_any_needle_streaming(io::Cursor::new(&raw_bytes), &needles)? {
-                return Ok(None);
+                return Ok(CaptureTier1Outcome::Disqualified("out_dir_path_leak"));
             }
             raw_bytes
         };
 
         total_uncompressed = match total_uncompressed.checked_add(final_data.len() as u64) {
             Some(v) if v <= MAX_BUILD_SCRIPT_OUT_DIR_BYTES => v,
-            _ => return Ok(None),
+            _ => return Ok(CaptureTier1Outcome::Disqualified("out_dir_too_large")),
         };
 
         entries.push(TreeEntry {
@@ -1987,7 +2074,9 @@ pub fn capture_tier1_build_script_result(
             },
         });
         if entries.len() > MAX_TREE_BUNDLE_ENTRIES as usize {
-            return Ok(None);
+            return Ok(CaptureTier1Outcome::Disqualified(
+                "too_many_out_dir_entries",
+            ));
         }
     }
 
@@ -1997,17 +2086,17 @@ pub fn capture_tier1_build_script_result(
     let uncompressed = encode_tree_bundle(&mut entries)?;
     let uncompressed_len = uncompressed.len() as u64;
     if uncompressed_len < MIN_MRTB0001_BYTES || uncompressed_len > MAX_BUILD_SCRIPT_OUT_DIR_BYTES {
-        return Ok(None);
+        return Ok(CaptureTier1Outcome::Disqualified("out_dir_too_large"));
     }
 
-    let zstd_bytes = zstd::encode_all(&uncompressed[..], 3)?;
+    let zstd_bytes = zstd::encode_all(&uncompressed[..], crate::cas::ZSTD_LEVEL_DEFAULT)?;
     let zstd_len = zstd_bytes.len() as u64;
     if zstd_len == 0 || zstd_len > MAX_BUILD_SCRIPT_OUT_DIR_BYTES {
-        return Ok(None);
+        return Ok(CaptureTier1Outcome::Disqualified("out_dir_too_large"));
     }
     let out_dir_tree_digest = blake3::hash(&zstd_bytes).to_hex().to_string();
 
-    let result = LocalBuildScriptResult {
+    let result = crate::proto::BuildScriptResult {
         exit_code: 0,
         canonical_stdout,
         canonical_stderr,
@@ -2016,14 +2105,18 @@ pub fn capture_tier1_build_script_result(
         out_dir_uncompressed_bytes: uncompressed_len,
         empty_dirs,
         rewrite_rel_paths,
+        tier: crate::proto::BuildScriptTier::Tier1Portable as i32,
     };
 
-    let serialized_result = serde_json::to_vec(&result)?;
-    if serialized_result.len() > MAX_BUILD_SCRIPT_RESULT_BYTES {
-        return Ok(None);
+    if result.encoded_len() > MAX_BUILD_SCRIPT_RESULT_BYTES {
+        return Ok(CaptureTier1Outcome::Disqualified("result_proto_too_large"));
     }
 
-    Ok(Some((result, zstd_bytes, watched_env_vars)))
+    Ok(CaptureTier1Outcome::Captured {
+        result,
+        zstd_tree_bytes: zstd_bytes,
+        watched_env_vars,
+    })
 }
 
 fn validate_dep_placeholders_in_bytes(
@@ -2099,7 +2192,7 @@ fn clear_out_dir_children(out_dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Atomically validates & replays a cached `LocalBuildScriptResult` + zstd-at-rest blob:
+/// Atomically validates & replays a cached `proto::BuildScriptResult` + zstd-at-rest blob:
 /// 1. Bounded zstd-decompress (`<= out_dir_uncompressed_bytes <= MAX_BUILD_SCRIPT_OUT_DIR_BYTES`)
 ///    and `decode_tree_bundle`,
 /// 2. Validate every `empty_dirs` & `rewrite_rel_paths` entry (`validate_bundle_rel_path`),
@@ -2110,7 +2203,7 @@ fn clear_out_dir_children(out_dir: &Path) -> anyhow::Result<()> {
 ///    call `unpack_entries_to_writable_dir`, create `empty_dirs`, rewrite `rewrite_rel_paths`
 ///    (opening with `O_NOFOLLOW`), and return rewritten `(stdout, stderr)`.
 pub fn replay_build_script_result_atomic(
-    result: &LocalBuildScriptResult,
+    result: &crate::proto::BuildScriptResult,
     zstd_tree_blob: &[u8],
     out_dir: &Path,
     manifest_dir: &Path,
@@ -2122,6 +2215,12 @@ pub fn replay_build_script_result_atomic(
         result.exit_code
     );
     anyhow::ensure!(
+        result.tier == crate::proto::BuildScriptTier::Tier1Portable as i32
+            || result.tier == crate::proto::BuildScriptTier::Tier2Observed as i32,
+        "cannot replay build script result with unsupported tier {}",
+        result.tier
+    );
+    anyhow::ensure!(
         result.canonical_stdout.len() <= MAX_BUILD_SCRIPT_STDOUT_BYTES,
         "cached canonical_stdout exceeds cap"
     );
@@ -2129,6 +2228,13 @@ pub fn replay_build_script_result_atomic(
         result.canonical_stderr.len() <= MAX_BUILD_SCRIPT_STDERR_BYTES,
         "cached canonical_stderr exceeds cap"
     );
+    for raw_line in result.canonical_stdout.split(|&b| b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        anyhow::ensure!(
+            !line.starts_with(b"cargo::error="),
+            "cannot replay build script result containing cargo::error= directive"
+        );
+    }
     anyhow::ensure!(
         result.out_dir_uncompressed_bytes >= MIN_MRTB0001_BYTES
             && result.out_dir_uncompressed_bytes <= MAX_BUILD_SCRIPT_OUT_DIR_BYTES,
@@ -2409,10 +2515,14 @@ pub async fn run_build_script_trampoline_with_backend(
         }
     };
     for variant_bytes in variants {
-        let Ok(variant) = serde_json::from_slice::<LocalBuildScriptManifestVariant>(&variant_bytes)
-        else {
+        let Ok(variant) = decode_manifest_variant_zstd(&variant_bytes) else {
             continue;
         };
+        if variant.tier != crate::proto::BuildScriptTier::Tier1Portable as i32
+            || !variant.observed_external_deps.is_empty()
+        {
+            continue;
+        }
         if variant.watched_env_vars.len() > MAX_BUILD_SCRIPT_WATCHED_ENV_VARS {
             continue;
         }
@@ -2429,7 +2539,7 @@ pub async fn run_build_script_trampoline_with_backend(
         let Ok(Some(res_bytes)) = backend.get_result(&concrete_key).await else {
             continue;
         };
-        let Ok(res) = serde_json::from_slice::<LocalBuildScriptResult>(&res_bytes) else {
+        let Ok(res) = crate::proto::BuildScriptResult::decode(res_bytes.as_slice()) else {
             continue;
         };
         match backend.get_cas_blob(&res.out_dir_tree_digest).await {
@@ -2524,7 +2634,11 @@ pub async fn run_build_script_trampoline_with_backend(
             } if external_deps.is_empty()
         )
     {
-        if let Ok(Some((result, zstd_bytes, watched_env_vars))) = capture_tier1_build_script_result(
+        if let Ok(CaptureTier1Outcome::Captured {
+            result,
+            zstd_tree_bytes,
+            watched_env_vars,
+        }) = capture_tier1_build_script_result(
             out_dir,
             manifest_dir,
             &run.private_tmp_dir,
@@ -2542,27 +2656,30 @@ pub async fn run_build_script_trampoline_with_backend(
                 self_exe,
                 data_dir,
             );
-            if backend
-                .put_cas_blob(&result.out_dir_tree_digest, zstd_bytes)
-                .await
-                .unwrap_or(false)
-                && let Ok(result_json) = serde_json::to_vec(&result)
+            let result_bytes = result.encode_to_vec();
+            if result_bytes.len() <= MAX_BUILD_SCRIPT_RESULT_BYTES
                 && backend
-                    .put_result(&concrete_key, result_json)
+                    .put_cas_blob(&result.out_dir_tree_digest, zstd_tree_bytes)
+                    .await
+                    .unwrap_or(false)
+                && backend
+                    .put_result(&concrete_key, result_bytes)
                     .await
                     .unwrap_or(false)
             {
-                let variant = LocalBuildScriptManifestVariant {
+                let variant = crate::proto::BuildScriptManifestVariant {
+                    tier: crate::proto::BuildScriptTier::Tier1Portable as i32,
                     concrete_key: if watched_env_vars.is_empty() {
                         concrete_key
                     } else {
                         String::new()
                     },
                     watched_env_vars,
+                    observed_external_deps: Vec::new(),
                 };
-                if let Ok(variant_json) = serde_json::to_vec(&variant) {
+                if let Ok(variant_zstd) = encode_manifest_variant_zstd(&variant) {
                     let _ = backend
-                        .put_manifest(&tier1_manifest_key, variant_json)
+                        .put_manifest(&tier1_manifest_key, variant_zstd)
                         .await;
                 }
             }
@@ -3532,7 +3649,10 @@ mod tests {
             cargo:rerun-if-env-changed=CUSTOM_VAR\n\
             cargo::rerun-if-env-changed=RUSTC_WRAPPER\n";
 
-        let (_, _, watched) = capture_tier1_build_script_result(
+        let CaptureTier1Outcome::Captured {
+            watched_env_vars: watched,
+            ..
+        } = capture_tier1_build_script_result(
             &out_dir,
             &manifest_dir,
             &priv_dir,
@@ -3543,7 +3663,9 @@ mod tests {
             &meta,
         )
         .unwrap()
-        .expect("capture should succeed");
+        else {
+            panic!("capture should succeed");
+        };
 
         assert_eq!(
             watched,
@@ -3578,7 +3700,7 @@ mod tests {
         // 70 duplicate lines collapsing to 1 unique env var must succeed,
         // while 65 distinct env vars must fail closed.
         let dup_stdout = "cargo::rerun-if-env-changed=CUSTOM_VAR\n".repeat(70);
-        assert!(
+        assert!(matches!(
             capture_tier1_build_script_result(
                 &out_dir,
                 &manifest_dir,
@@ -3589,13 +3711,13 @@ mod tests {
                 &env,
                 &meta,
             )
-            .unwrap()
-            .is_some()
-        );
+            .unwrap(),
+            CaptureTier1Outcome::Captured { .. }
+        ));
         let too_many_stdout: String = (0..65)
             .map(|i| format!("cargo::rerun-if-env-changed=VAR_{i}\n"))
             .collect();
-        assert!(
+        assert!(matches!(
             capture_tier1_build_script_result(
                 &out_dir,
                 &manifest_dir,
@@ -3606,9 +3728,9 @@ mod tests {
                 &env,
                 &meta,
             )
-            .unwrap()
-            .is_none()
-        );
+            .unwrap(),
+            CaptureTier1Outcome::Disqualified("too_many_watched_env_vars")
+        ));
     }
 
     #[cfg(unix)]
@@ -3633,7 +3755,7 @@ mod tests {
         );
 
         // 1. cargo::error= rejected
-        assert!(
+        assert!(matches!(
             capture_tier1_build_script_result(
                 &out_dir,
                 &manifest_dir,
@@ -3644,13 +3766,13 @@ mod tests {
                 &env,
                 &meta,
             )
-            .unwrap()
-            .is_none()
-        );
+            .unwrap(),
+            CaptureTier1Outcome::Disqualified("cargo_error_directive")
+        ));
 
         // 2. Native artifacts (.a, .so.1.2, ELF binary) rejected
         fs::write(out_dir.join("libfoo.a"), b"!<arch>\n").unwrap();
-        assert!(
+        assert!(matches!(
             capture_tier1_build_script_result(
                 &out_dir,
                 &manifest_dir,
@@ -3661,13 +3783,13 @@ mod tests {
                 &env,
                 &meta,
             )
-            .unwrap()
-            .is_none()
-        );
+            .unwrap(),
+            CaptureTier1Outcome::Disqualified("native_artifact_in_tier1")
+        ));
         fs::remove_file(out_dir.join("libfoo.a")).unwrap();
 
         fs::write(out_dir.join("tool"), b"\x7fELF\x02\x01\x01\x00").unwrap();
-        assert!(
+        assert!(matches!(
             capture_tier1_build_script_result(
                 &out_dir,
                 &manifest_dir,
@@ -3678,9 +3800,9 @@ mod tests {
                 &env,
                 &meta,
             )
-            .unwrap()
-            .is_none()
-        );
+            .unwrap(),
+            CaptureTier1Outcome::Disqualified("native_artifact_in_tier1")
+        ));
         fs::remove_file(out_dir.join("tool")).unwrap();
 
         // 3. Residual unrewritten UTF-8 leak (no left boundary) rejected
@@ -3689,7 +3811,7 @@ mod tests {
             format!("const S: &str = \"prefix{}\";\n", out_dir.display()),
         )
         .unwrap();
-        assert!(
+        assert!(matches!(
             capture_tier1_build_script_result(
                 &out_dir,
                 &manifest_dir,
@@ -3700,13 +3822,13 @@ mod tests {
                 &env,
                 &meta,
             )
-            .unwrap()
-            .is_none()
-        );
+            .unwrap(),
+            CaptureTier1Outcome::Disqualified("out_dir_path_leak")
+        ));
         fs::remove_file(out_dir.join("leak.rs")).unwrap();
 
         // 4. <private_dir> leak in stderr rejected
-        assert!(
+        assert!(matches!(
             capture_tier1_build_script_result(
                 &out_dir,
                 &manifest_dir,
@@ -3717,16 +3839,16 @@ mod tests {
                 &env,
                 &meta,
             )
-            .unwrap()
-            .is_none()
-        );
+            .unwrap(),
+            CaptureTier1Outcome::Disqualified("stdio_path_leak")
+        ));
 
         // 5. Non-UTF-8 .bin path leak (crossing 64 KiB boundary) rejected
         let mut non_utf8 = vec![0xffu8; 64 * 1024 - 5];
         non_utf8.extend_from_slice(out_dir.to_string_lossy().as_bytes());
         non_utf8.push(0xfe);
         fs::write(out_dir.join("data.bin"), &non_utf8).unwrap();
-        assert!(
+        assert!(matches!(
             capture_tier1_build_script_result(
                 &out_dir,
                 &manifest_dir,
@@ -3737,9 +3859,9 @@ mod tests {
                 &env,
                 &meta,
             )
-            .unwrap()
-            .is_none()
-        );
+            .unwrap(),
+            CaptureTier1Outcome::Disqualified("out_dir_path_leak")
+        ));
         fs::remove_file(out_dir.join("data.bin")).unwrap();
 
         // 6. Clean capture with -I<OUT_DIR>/include + symlinked manifest root rerun-if-changed
@@ -3766,7 +3888,11 @@ mod tests {
             manifest_dir.display(),
             out_dir.display()
         );
-        let (result, zstd_blob, _) = capture_tier1_build_script_result(
+        let CaptureTier1Outcome::Captured {
+            result,
+            zstd_tree_bytes: zstd_blob,
+            ..
+        } = capture_tier1_build_script_result(
             &out_dir,
             &linked_manifest_dir,
             &priv_dir,
@@ -3777,7 +3903,9 @@ mod tests {
             &meta,
         )
         .unwrap()
-        .expect("clean capture should succeed");
+        else {
+            panic!("clean capture should succeed");
+        };
 
         assert!(!zstd_blob.is_empty());
         assert_eq!(result.empty_dirs, vec!["empty_sub".to_string()]);
@@ -3792,7 +3920,7 @@ mod tests {
         {
             std::os::unix::fs::symlink("/nonexistent/target", manifest_dir.join("dangling"))
                 .unwrap();
-            assert!(
+            assert!(matches!(
                 capture_tier1_build_script_result(
                     &out_dir,
                     &linked_manifest_dir,
@@ -3803,9 +3931,9 @@ mod tests {
                     &env,
                     &meta,
                 )
-                .unwrap()
-                .is_none()
-            );
+                .unwrap(),
+                CaptureTier1Outcome::Disqualified("invalid_rerun_if_changed")
+            ));
 
             // Missing path under an escaping symlink ancestor (`sub_link/missing` where `sub_link -> outside`)
             // and `sub_link/../secret.txt` (`sub_link -> outside/nested`) must also fail closed.
@@ -3817,18 +3945,20 @@ mod tests {
             for rel in ["sub_link/missing.txt", "sub_link/../secret.txt"] {
                 let stdout = format!("cargo::rerun-if-changed={rel}\n");
                 assert!(
-                    capture_tier1_build_script_result(
-                        &out_dir,
-                        &linked_manifest_dir,
-                        &priv_dir,
-                        None,
-                        stdout.as_bytes(),
-                        b"",
-                        &env,
-                        &meta,
-                    )
-                    .unwrap()
-                    .is_none(),
+                    matches!(
+                        capture_tier1_build_script_result(
+                            &out_dir,
+                            &linked_manifest_dir,
+                            &priv_dir,
+                            None,
+                            stdout.as_bytes(),
+                            b"",
+                            &env,
+                            &meta,
+                        )
+                        .unwrap(),
+                        CaptureTier1Outcome::Disqualified("invalid_rerun_if_changed")
+                    ),
                     "expected {rel} to fail closed"
                 );
             }
@@ -3865,7 +3995,11 @@ mod tests {
                 .into_owned(),
         );
         let stdout1 = format!("cargo::rustc-env=OUT_GEN={}/gen.rs\n", src_out.display());
-        let (result, zstd_blob, _) = capture_tier1_build_script_result(
+        let CaptureTier1Outcome::Captured {
+            result,
+            zstd_tree_bytes: zstd_blob,
+            ..
+        } = capture_tier1_build_script_result(
             &src_out,
             &src_manifest,
             &priv_dir,
@@ -3876,7 +4010,9 @@ mod tests {
             &meta,
         )
         .unwrap()
-        .unwrap();
+        else {
+            panic!("capture should succeed");
+        };
 
         // Replay target pre-populated with sentinel file in a read-only subdir.
         let dst_manifest = tmp.path().join("src2/crate");
@@ -4011,7 +4147,11 @@ mod tests {
 
         let meta = sample_stub_meta("demo", &"77".repeat(32));
         let env: HashMap<String, String> = HashMap::new();
-        let (result, zstd_blob, watched) = capture_tier1_build_script_result(
+        let CaptureTier1Outcome::Captured {
+            result,
+            zstd_tree_bytes: zstd_blob,
+            watched_env_vars: watched,
+        } = capture_tier1_build_script_result(
             &src_out,
             &manifest_dir,
             &priv_dir,
@@ -4022,7 +4162,9 @@ mod tests {
             &meta,
         )
         .unwrap()
-        .unwrap();
+        else {
+            panic!("capture should succeed");
+        };
 
         let t1_key = compute_tier1_manifest_key(&meta, &env, &[]).unwrap();
         let self_exe = tmp.path().join("shardc");
@@ -4039,16 +4181,18 @@ mod tests {
             .results
             .lock()
             .unwrap()
-            .insert(concrete_key.clone(), serde_json::to_vec(&result).unwrap());
-        let variant = LocalBuildScriptManifestVariant {
+            .insert(concrete_key.clone(), result.encode_to_vec());
+        let variant = crate::proto::BuildScriptManifestVariant {
+            tier: crate::proto::BuildScriptTier::Tier1Portable as i32,
             watched_env_vars: watched,
+            observed_external_deps: Vec::new(),
             concrete_key: concrete_key.clone(),
         };
         backend
             .manifests
             .lock()
             .unwrap()
-            .insert(t1_key.clone(), vec![serde_json::to_vec(&variant).unwrap()]);
+            .insert(t1_key.clone(), vec![encode_manifest_variant_zstd(&variant).unwrap()]);
 
         let obs_cfg = crate::client::build_script_observer::ObserverConfig {
             manifest_dir: manifest_dir.clone(),
@@ -4842,7 +4986,11 @@ fn main() {
 
         let meta = sample_stub_meta("demo", &"77".repeat(32));
         let empty_env: HashMap<String, String> = HashMap::new();
-        let (result, zstd_blob, watched) = capture_tier1_build_script_result(
+        let CaptureTier1Outcome::Captured {
+            result,
+            zstd_tree_bytes: zstd_blob,
+            watched_env_vars: watched,
+        } = capture_tier1_build_script_result(
             &src_out,
             &manifest_dir,
             &priv_dir,
@@ -4853,7 +5001,9 @@ fn main() {
             &meta,
         )
         .unwrap()
-        .unwrap();
+        else {
+            panic!("capture should succeed");
+        };
         assert_eq!(watched, vec!["CUSTOM_WATCH".to_string()]);
 
         let t1_key = compute_tier1_manifest_key(&meta, &empty_env, &[]).unwrap();
@@ -4873,16 +5023,18 @@ fn main() {
             .results
             .lock()
             .unwrap()
-            .insert(none_concrete_key, serde_json::to_vec(&result).unwrap());
-        let variant = LocalBuildScriptManifestVariant {
+            .insert(none_concrete_key, result.encode_to_vec());
+        let variant = crate::proto::BuildScriptManifestVariant {
+            tier: crate::proto::BuildScriptTier::Tier1Portable as i32,
             watched_env_vars: watched,
+            observed_external_deps: Vec::new(),
             concrete_key: String::new(),
         };
         backend
             .manifests
             .lock()
             .unwrap()
-            .insert(t1_key, vec![serde_json::to_vec(&variant).unwrap()]);
+            .insert(t1_key, vec![encode_manifest_variant_zstd(&variant).unwrap()]);
 
         let obs_cfg_ok = crate::client::build_script_observer::ObserverConfig {
             manifest_dir: manifest_dir.clone(),
@@ -4977,5 +5129,143 @@ fn main() {
         assert_eq!(*backend.put_cas_calls.lock().unwrap(), 1);
         assert_eq!(*backend.put_result_calls.lock().unwrap(), 1);
         assert_eq!(*backend.put_manifest_calls.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn proto_zstd_manifest_variant_and_large_stdout_result_roundtrip() {
+        // 1. encode_manifest_variant_zstd / decode_manifest_variant_zstd roundtrip & bounds.
+        let variant = crate::proto::BuildScriptManifestVariant {
+            tier: crate::proto::BuildScriptTier::Tier1Portable as i32,
+            watched_env_vars: vec!["FOO_BAR".to_string()],
+            observed_external_deps: Vec::new(),
+            concrete_key: String::new(),
+        };
+        let encoded = encode_manifest_variant_zstd(&variant).unwrap();
+        assert!(!encoded.is_empty());
+        assert!(encoded.len() <= MAX_BUILD_SCRIPT_VARIANT_COMPRESSED_BYTES);
+        let decoded = decode_manifest_variant_zstd(&encoded).unwrap();
+        assert_eq!(decoded, variant);
+
+        assert!(decode_manifest_variant_zstd(&[]).is_err());
+        let oversize_compressed = vec![0u8; MAX_BUILD_SCRIPT_VARIANT_COMPRESSED_BYTES + 1];
+        assert!(decode_manifest_variant_zstd(&oversize_compressed).is_err());
+
+        // Decompression bomb > MAX_BUILD_SCRIPT_VARIANT_UNCOMPRESSED_BYTES (2 MiB) is rejected.
+        let bomb_raw = vec![b'A'; MAX_BUILD_SCRIPT_VARIANT_UNCOMPRESSED_BYTES + 4096];
+        let bomb_zstd = zstd::encode_all(bomb_raw.as_slice(), 19).unwrap();
+        assert!(bomb_zstd.len() <= MAX_BUILD_SCRIPT_VARIANT_COMPRESSED_BYTES);
+        assert!(decode_manifest_variant_zstd(&bomb_zstd).is_err());
+
+        // 2. 900 KiB canonical_stdout fits cleanly under MAX_BUILD_SCRIPT_RESULT_BYTES (2 MiB)
+        //    without JSON Vec<u8> bloat (~3.5x).
+        let tmp = TempDir::new().unwrap();
+        let out_dir = tmp.path().join("out");
+        let manifest_dir = tmp.path().join("crate");
+        let priv_dir = tmp.path().join("priv");
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(&manifest_dir).unwrap();
+        fs::create_dir_all(&priv_dir).unwrap();
+        let meta = sample_stub_meta("large_stdout", &"88".repeat(32));
+        let env = HashMap::new();
+
+        let big_stdout = format!("cargo::rustc-cfg=big=\"{}\"\n", "x".repeat(900 * 1024));
+        assert!(big_stdout.len() > 900 * 1024);
+        assert!(big_stdout.len() <= MAX_BUILD_SCRIPT_STDOUT_BYTES);
+
+        let CaptureTier1Outcome::Captured {
+            result,
+            zstd_tree_bytes,
+            watched_env_vars,
+        } = capture_tier1_build_script_result(
+            &out_dir,
+            &manifest_dir,
+            &priv_dir,
+            None,
+            big_stdout.as_bytes(),
+            b"",
+            &env,
+            &meta,
+        )
+        .unwrap()
+        else {
+            panic!("900 KiB stdout capture should succeed");
+        };
+        assert!(watched_env_vars.is_empty());
+        assert_eq!(
+            result.tier,
+            crate::proto::BuildScriptTier::Tier1Portable as i32
+        );
+        let result_bytes = result.encode_to_vec();
+        assert!(
+            result_bytes.len() < 1_000_000,
+            "prost BuildScriptResult should be ~900 KiB, got {}",
+            result_bytes.len()
+        );
+        assert!(result_bytes.len() <= MAX_BUILD_SCRIPT_RESULT_BYTES);
+        let decoded_res = crate::proto::BuildScriptResult::decode(result_bytes.as_slice()).unwrap();
+        assert_eq!(decoded_res, result);
+
+        // Replay validates tier and cargo::error= before clearing out_dir.
+        let mut bad_tier = result.clone();
+        bad_tier.tier = crate::proto::BuildScriptTier::Unspecified as i32;
+        assert!(
+            replay_build_script_result_atomic(
+                &bad_tier,
+                &zstd_tree_bytes,
+                &out_dir,
+                &manifest_dir,
+                &env
+            )
+            .is_err()
+        );
+        let mut bad_err = result.clone();
+        bad_err.canonical_stdout = b"ok\r\ncargo::error=boom\r\n".to_vec();
+        assert!(
+            replay_build_script_result_atomic(
+                &bad_err,
+                &zstd_tree_bytes,
+                &out_dir,
+                &manifest_dir,
+                &env
+            )
+            .is_err()
+        );
+
+        let (replayed_stdout, _) =
+            replay_build_script_result_atomic(&result, &zstd_tree_bytes, &out_dir, &manifest_dir, &env)
+                .unwrap();
+        assert_eq!(replayed_stdout, big_stdout.as_bytes());
+
+        // 3. Invalid >256-char rerun-if-env-changed returns typed code.
+        let long_env = format!("cargo::rerun-if-env-changed={}\n", "A".repeat(257));
+        assert!(matches!(
+            capture_tier1_build_script_result(
+                &out_dir,
+                &manifest_dir,
+                &priv_dir,
+                None,
+                long_env.as_bytes(),
+                b"",
+                &env,
+                &meta,
+            )
+            .unwrap(),
+            CaptureTier1Outcome::Disqualified("invalid_rerun_if_env_changed")
+        ));
+
+        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            use crate::client::build_script_observer::DisqualificationReason;
+            assert_eq!(
+                observer_disqualification_code(&DisqualificationReason::BackgroundProcessLeaked),
+                "background_process_leaked"
+            );
+            assert_eq!(
+                observer_disqualification_code(
+                    &DisqualificationReason::ExternalDependencyInTier1Only("x".to_string())
+                ),
+                "external_dep_tier1_only"
+            );
+        }
     }
 }

@@ -487,6 +487,70 @@ impl LocalActionCache {
         Ok(total)
     }
 
+    /// Reconciles `remote_cache_epoch` for `(coordinator_url, tenant_scope)` inside
+    /// a single SQLite transaction WITHOUT clobbering `max_cached_binary_bytes` when
+    /// the epoch matches:
+    /// - If `remote_cache_epoch.is_empty()`: returns `Ok(false)` (no-op).
+    /// - If `local_ac_meta.cache_epoch == remote_cache_epoch`: returns `Ok(false)`
+    ///   (no-op; `max_cached_binary_bytes` untouched!).
+    /// - Otherwise (missing, empty, or different): deletes matching `(coordinator_url,
+    ///   tenant_scope)` rows from `local_ac_entries`, `local_bs_manifests`, and
+    ///   `local_bs_results`, upserts `local_ac_meta` with `(remote_cache_epoch,
+    ///   max_cached_binary_bytes = 0)`, and returns `Ok(true)`.
+    pub fn reconcile_build_script_epoch(
+        &self,
+        coordinator_url: &str,
+        tenant_scope: &str,
+        remote_cache_epoch: &str,
+    ) -> anyhow::Result<bool> {
+        if remote_cache_epoch.is_empty() {
+            return Ok(false);
+        }
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("local action cache mutex poisoned");
+        let tx = inner.conn.transaction()?;
+        let current_epoch: Option<String> = tx
+            .query_row(
+                "SELECT cache_epoch FROM local_ac_meta
+                 WHERE coordinator_url = ?1 AND tenant_scope = ?2",
+                params![coordinator_url, tenant_scope],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if current_epoch.as_deref() == Some(remote_cache_epoch) {
+            return Ok(false);
+        }
+
+        tx.execute(
+            "DELETE FROM local_ac_entries
+             WHERE coordinator_url = ?1 AND tenant_scope = ?2",
+            params![coordinator_url, tenant_scope],
+        )?;
+        tx.execute(
+            "DELETE FROM local_bs_manifests
+             WHERE coordinator_url = ?1 AND tenant_scope = ?2",
+            params![coordinator_url, tenant_scope],
+        )?;
+        tx.execute(
+            "DELETE FROM local_bs_results
+             WHERE coordinator_url = ?1 AND tenant_scope = ?2",
+            params![coordinator_url, tenant_scope],
+        )?;
+        tx.execute(
+            "INSERT INTO local_ac_meta (
+                 coordinator_url, tenant_scope, cache_epoch, max_cached_binary_bytes
+             ) VALUES (?1, ?2, ?3, 0)
+             ON CONFLICT(coordinator_url, tenant_scope) DO UPDATE SET
+                 cache_epoch = excluded.cache_epoch,
+                 max_cached_binary_bytes = excluded.max_cached_binary_bytes",
+            params![coordinator_url, tenant_scope, remote_cache_epoch],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// Looks up the first matching entry in priority order `(primary_key, secondary_key, bitcode_key)`.
     /// Does NOT mutate LRU on lookup (caller calls `touch_hit` after all 6 gates pass!).
     pub fn get(
@@ -956,17 +1020,7 @@ impl LocalActionCache {
         }
     }
 
-    /// Atomically merges one `variant_blob` (rejecting empty or `> MAX_LOCAL_BS_VARIANT_BYTES`;
-    /// no-op returning `Ok(())` when `max_entries == 0 || max_bytes == 0`; dedup exact bytes,
-    /// newest at index 0, capped at `MAX_LOCAL_BS_MANIFEST_VARIANTS` and `MAX_LOCAL_BS_MANIFEST_ROW_BYTES`)
-    /// inside a single transaction and runs LRU eviction.
-    pub fn merge_build_script_manifest_variant(
-        &self,
-        coordinator_url: &str,
-        tenant_scope: &str,
-        manifest_key: &str,
-        variant_blob: Vec<u8>,
-    ) -> anyhow::Result<()> {
+    fn validate_bs_variant_blob(variant_blob: &[u8]) -> anyhow::Result<()> {
         if variant_blob.is_empty() {
             anyhow::bail!("build-script manifest variant_blob must not be empty");
         }
@@ -977,17 +1031,18 @@ impl LocalActionCache {
                 MAX_LOCAL_BS_VARIANT_BYTES
             );
         }
-        if self.max_entries == 0 || self.max_bytes == 0 {
-            return Ok(());
-        }
+        Ok(())
+    }
 
-        let mut inner = self
-            .inner
-            .lock()
-            .expect("local action cache mutex poisoned");
-        let ts = inner.next_ts_ns();
-        let tx = inner.conn.transaction()?;
-
+    fn merge_build_script_manifest_variant_in_tx(
+        &self,
+        tx: &Transaction<'_>,
+        ts: i64,
+        coordinator_url: &str,
+        tenant_scope: &str,
+        manifest_key: &str,
+        variant_blob: Vec<u8>,
+    ) -> anyhow::Result<()> {
         let existing_raw: Option<Vec<u8>> = tx
             .query_row(
                 "SELECT variants_bin
@@ -1041,9 +1096,90 @@ impl LocalActionCache {
                 ts,
             ],
         )?;
-        self.evict_table_lru_in_tx(&tx, "local_bs_manifests", "manifest_key")?;
+        self.evict_table_lru_in_tx(tx, "local_bs_manifests", "manifest_key")?;
+        Ok(())
+    }
+
+    /// Atomically merges one `variant_blob` (rejecting empty or `> MAX_LOCAL_BS_VARIANT_BYTES`;
+    /// no-op returning `Ok(())` when `max_entries == 0 || max_bytes == 0`; dedup exact bytes,
+    /// newest at index 0, capped at `MAX_LOCAL_BS_MANIFEST_VARIANTS` and `MAX_LOCAL_BS_MANIFEST_ROW_BYTES`)
+    /// inside a single transaction and runs LRU eviction.
+    pub fn merge_build_script_manifest_variant(
+        &self,
+        coordinator_url: &str,
+        tenant_scope: &str,
+        manifest_key: &str,
+        variant_blob: Vec<u8>,
+    ) -> anyhow::Result<()> {
+        Self::validate_bs_variant_blob(&variant_blob)?;
+        if self.max_entries == 0 || self.max_bytes == 0 {
+            return Ok(());
+        }
+
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("local action cache mutex poisoned");
+        let ts = inner.next_ts_ns();
+        let tx = inner.conn.transaction()?;
+        self.merge_build_script_manifest_variant_in_tx(
+            &tx,
+            ts,
+            coordinator_url,
+            tenant_scope,
+            manifest_key,
+            variant_blob,
+        )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Atomically merges `variant_blob` iff `local_ac_meta.cache_epoch == expected_epoch`
+    /// (preventing stale writes racing a concurrent `PurgeTenantCache` epoch rotation).
+    /// Validates `variant_blob.len() in 1..=MAX_LOCAL_BS_VARIANT_BYTES` first (returning `Err`
+    /// on invalid size), then returns `Ok(false)` if `max_entries == 0 || max_bytes == 0
+    /// || expected_epoch.is_empty()` or if `local_ac_meta.cache_epoch != Some(expected_epoch)`.
+    pub fn merge_build_script_manifest_variant_if_epoch_matches(
+        &self,
+        coordinator_url: &str,
+        tenant_scope: &str,
+        expected_epoch: &str,
+        manifest_key: &str,
+        variant_blob: Vec<u8>,
+    ) -> anyhow::Result<bool> {
+        Self::validate_bs_variant_blob(&variant_blob)?;
+        if self.max_entries == 0 || self.max_bytes == 0 || expected_epoch.is_empty() {
+            return Ok(false);
+        }
+
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("local action cache mutex poisoned");
+        let ts = inner.next_ts_ns();
+        let tx = inner.conn.transaction()?;
+        let current_epoch: Option<String> = tx
+            .query_row(
+                "SELECT cache_epoch FROM local_ac_meta
+                 WHERE coordinator_url = ?1 AND tenant_scope = ?2",
+                params![coordinator_url, tenant_scope],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if current_epoch.as_deref() != Some(expected_epoch) {
+            return Ok(false);
+        }
+
+        self.merge_build_script_manifest_variant_in_tx(
+            &tx,
+            ts,
+            coordinator_url,
+            tenant_scope,
+            manifest_key,
+            variant_blob,
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Returns stored `result_bin` for `(coordinator_url, tenant_scope, concrete_key)`,
@@ -1081,15 +1217,7 @@ impl LocalActionCache {
         Ok(Some(result_bin))
     }
 
-    /// Stores `result_bytes` (no-op when `max_entries == 0 || max_bytes == 0`; rejects
-    /// `> MAX_LOCAL_BS_RESULT_BYTES`) and runs LRU eviction.
-    pub fn put_build_script_result(
-        &self,
-        coordinator_url: &str,
-        tenant_scope: &str,
-        concrete_key: &str,
-        result_bytes: &[u8],
-    ) -> anyhow::Result<()> {
+    fn validate_bs_result_bytes(result_bytes: &[u8]) -> anyhow::Result<()> {
         if result_bytes.len() > MAX_LOCAL_BS_RESULT_BYTES {
             anyhow::bail!(
                 "build-script result_bytes ({} bytes) exceeds MAX_LOCAL_BS_RESULT_BYTES ({})",
@@ -1097,16 +1225,18 @@ impl LocalActionCache {
                 MAX_LOCAL_BS_RESULT_BYTES
             );
         }
-        if self.max_entries == 0 || self.max_bytes == 0 {
-            return Ok(());
-        }
+        Ok(())
+    }
 
-        let mut inner = self
-            .inner
-            .lock()
-            .expect("local action cache mutex poisoned");
-        let ts = inner.next_ts_ns();
-        let tx = inner.conn.transaction()?;
+    fn put_build_script_result_in_tx(
+        &self,
+        tx: &Transaction<'_>,
+        ts: i64,
+        coordinator_url: &str,
+        tenant_scope: &str,
+        concrete_key: &str,
+        result_bytes: &[u8],
+    ) -> anyhow::Result<()> {
         let entry_bytes = i64::try_from(result_bytes.len()).unwrap_or(i64::MAX);
         tx.execute(
             "INSERT INTO local_bs_results (
@@ -1126,9 +1256,87 @@ impl LocalActionCache {
                 ts,
             ],
         )?;
-        self.evict_table_lru_in_tx(&tx, "local_bs_results", "concrete_key")?;
+        self.evict_table_lru_in_tx(tx, "local_bs_results", "concrete_key")?;
+        Ok(())
+    }
+
+    /// Stores `result_bytes` (no-op when `max_entries == 0 || max_bytes == 0`; rejects
+    /// `> MAX_LOCAL_BS_RESULT_BYTES`) and runs LRU eviction.
+    pub fn put_build_script_result(
+        &self,
+        coordinator_url: &str,
+        tenant_scope: &str,
+        concrete_key: &str,
+        result_bytes: &[u8],
+    ) -> anyhow::Result<()> {
+        Self::validate_bs_result_bytes(result_bytes)?;
+        if self.max_entries == 0 || self.max_bytes == 0 {
+            return Ok(());
+        }
+
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("local action cache mutex poisoned");
+        let ts = inner.next_ts_ns();
+        let tx = inner.conn.transaction()?;
+        self.put_build_script_result_in_tx(
+            &tx,
+            ts,
+            coordinator_url,
+            tenant_scope,
+            concrete_key,
+            result_bytes,
+        )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Stores `result_bytes` iff `local_ac_meta.cache_epoch == expected_epoch`.
+    /// Validates `result_bytes.len() <= MAX_LOCAL_BS_RESULT_BYTES` first (returning `Err`
+    /// on oversize), then returns `Ok(false)` if `max_entries == 0 || max_bytes == 0
+    /// || expected_epoch.is_empty()` or if `local_ac_meta.cache_epoch != Some(expected_epoch)`.
+    pub fn put_build_script_result_if_epoch_matches(
+        &self,
+        coordinator_url: &str,
+        tenant_scope: &str,
+        expected_epoch: &str,
+        concrete_key: &str,
+        result_bytes: &[u8],
+    ) -> anyhow::Result<bool> {
+        Self::validate_bs_result_bytes(result_bytes)?;
+        if self.max_entries == 0 || self.max_bytes == 0 || expected_epoch.is_empty() {
+            return Ok(false);
+        }
+
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("local action cache mutex poisoned");
+        let ts = inner.next_ts_ns();
+        let tx = inner.conn.transaction()?;
+        let current_epoch: Option<String> = tx
+            .query_row(
+                "SELECT cache_epoch FROM local_ac_meta
+                 WHERE coordinator_url = ?1 AND tenant_scope = ?2",
+                params![coordinator_url, tenant_scope],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if current_epoch.as_deref() != Some(expected_epoch) {
+            return Ok(false);
+        }
+
+        self.put_build_script_result_in_tx(
+            &tx,
+            ts,
+            coordinator_url,
+            tenant_scope,
+            concrete_key,
+            result_bytes,
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Deletes a stale `local_bs_results` row (used when CAS blob is evicted/missing).
@@ -2230,5 +2438,227 @@ mod tests {
         assert!(reopened_ts >= future_ts);
         let next_ts = reopened.inner.lock().unwrap().next_ts_ns();
         assert!(next_ts > future_ts);
+    }
+
+    #[test]
+    fn reconcile_build_script_epoch_preserves_binary_cap_on_match_and_purges_on_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("bs_epoch_reconcile.db");
+        let cache = LocalActionCache::open(&db_path, 100, 10 * 1024 * 1024).unwrap();
+
+        let coord = "http://coord.example:50051";
+        let scope = "tenant-a";
+        let ws = "git:/repo";
+
+        cache.set_scope_meta(coord, scope, "e1", 123_456).unwrap();
+
+        let (dep_out, dep_digest) = make_output("libfoo.d", b"libfoo.rlib: src/lib.rs\n", false);
+        let mut blobs = HashMap::new();
+        blobs.insert(dep_digest, b"libfoo.rlib: src/lib.rs\n".to_vec());
+        let ok_res = make_action_result(0, vec![dep_out]);
+        assert!(
+            cache
+                .put_if_epoch_matches(coord, scope, ws, "e1", "ak-1", &ok_res, &blobs)
+                .unwrap()
+        );
+        assert!(
+            cache
+                .merge_build_script_manifest_variant_if_epoch_matches(
+                    coord,
+                    scope,
+                    "e1",
+                    "mk-1",
+                    b"v-e1".to_vec(),
+                )
+                .unwrap()
+        );
+        assert!(
+            cache
+                .put_build_script_result_if_epoch_matches(coord, scope, "e1", "ck-1", b"r-e1")
+                .unwrap()
+        );
+
+        // Seed LOCAL_ONLY row to ensure connected epoch mismatch spares it.
+        cache
+            .merge_build_script_manifest_variant(
+                LOCAL_ONLY_BUILD_SCRIPT_COORDINATOR,
+                LOCAL_ONLY_BUILD_SCRIPT_TENANT,
+                "mk-local",
+                b"v-local".to_vec(),
+            )
+            .unwrap();
+        cache
+            .put_build_script_result(
+                LOCAL_ONLY_BUILD_SCRIPT_COORDINATOR,
+                LOCAL_ONLY_BUILD_SCRIPT_TENANT,
+                "ck-local",
+                b"r-local",
+            )
+            .unwrap();
+
+        // Empty remote epoch is a no-op.
+        assert!(!cache.reconcile_build_script_epoch(coord, scope, "").unwrap());
+
+        // Matching epoch is a no-op and preserves max_cached_binary_bytes and all rows.
+        assert!(!cache.reconcile_build_script_epoch(coord, scope, "e1").unwrap());
+        assert_eq!(
+            cache.get_scope_meta(coord, scope).unwrap(),
+            Some(ScopeMeta {
+                cache_epoch: "e1".to_string(),
+                max_cached_binary_bytes: 123_456,
+            })
+        );
+        assert!(cache.get(coord, scope, "ak-1", None, None).unwrap().is_some());
+        assert_eq!(
+            cache.get_build_script_manifest(coord, scope, "mk-1").unwrap(),
+            vec![b"v-e1".to_vec()]
+        );
+        assert_eq!(
+            cache
+                .get_build_script_result(coord, scope, "ck-1")
+                .unwrap()
+                .as_deref(),
+            Some(b"r-e1".as_slice())
+        );
+
+        // Mismatching epoch purges connected tables, resets max_cached_binary_bytes to 0,
+        // updates cache_epoch to e2, and leaves LOCAL_ONLY untouched.
+        assert!(cache.reconcile_build_script_epoch(coord, scope, "e2").unwrap());
+        assert_eq!(
+            cache.get_scope_meta(coord, scope).unwrap(),
+            Some(ScopeMeta {
+                cache_epoch: "e2".to_string(),
+                max_cached_binary_bytes: 0,
+            })
+        );
+        assert!(cache.get(coord, scope, "ak-1", None, None).unwrap().is_none());
+        assert!(
+            cache
+                .get_build_script_manifest(coord, scope, "mk-1")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            cache.get_build_script_result(coord, scope, "ck-1").unwrap(),
+            None
+        );
+        assert_eq!(
+            cache
+                .get_build_script_manifest(
+                    LOCAL_ONLY_BUILD_SCRIPT_COORDINATOR,
+                    LOCAL_ONLY_BUILD_SCRIPT_TENANT,
+                    "mk-local",
+                )
+                .unwrap(),
+            vec![b"v-local".to_vec()]
+        );
+        assert_eq!(
+            cache
+                .get_build_script_result(
+                    LOCAL_ONLY_BUILD_SCRIPT_COORDINATOR,
+                    LOCAL_ONLY_BUILD_SCRIPT_TENANT,
+                    "ck-local",
+                )
+                .unwrap()
+                .as_deref(),
+            Some(b"r-local".as_slice())
+        );
+
+        // Epoch-guarded writes reject empty or stale epoch ("", "e1") and accept "e2".
+        assert!(
+            !cache
+                .merge_build_script_manifest_variant_if_epoch_matches(
+                    coord,
+                    scope,
+                    "",
+                    "mk-2",
+                    b"v-e2".to_vec(),
+                )
+                .unwrap()
+        );
+        assert!(
+            !cache
+                .merge_build_script_manifest_variant_if_epoch_matches(
+                    coord,
+                    scope,
+                    "e1",
+                    "mk-2",
+                    b"v-e2".to_vec(),
+                )
+                .unwrap()
+        );
+        assert!(
+            !cache
+                .put_build_script_result_if_epoch_matches(coord, scope, "", "ck-2", b"r-e2")
+                .unwrap()
+        );
+        assert!(
+            !cache
+                .put_build_script_result_if_epoch_matches(coord, scope, "e1", "ck-2", b"r-e2")
+                .unwrap()
+        );
+
+        assert!(
+            cache
+                .merge_build_script_manifest_variant_if_epoch_matches(
+                    coord,
+                    scope,
+                    "e2",
+                    "mk-2",
+                    b"v-e2".to_vec(),
+                )
+                .unwrap()
+        );
+        assert!(
+            cache
+                .put_build_script_result_if_epoch_matches(coord, scope, "e2", "ck-2", b"r-e2")
+                .unwrap()
+        );
+        assert_eq!(
+            cache.get_build_script_manifest(coord, scope, "mk-2").unwrap(),
+            vec![b"v-e2".to_vec()]
+        );
+        assert_eq!(
+            cache
+                .get_build_script_result(coord, scope, "ck-2")
+                .unwrap()
+                .as_deref(),
+            Some(b"r-e2".as_slice())
+        );
+
+        // Invalid/oversize inputs return Err BEFORE epoch/cap checks.
+        assert!(
+            cache
+                .merge_build_script_manifest_variant_if_epoch_matches(
+                    coord,
+                    scope,
+                    "wrong-epoch",
+                    "mk-bad",
+                    vec![],
+                )
+                .is_err()
+        );
+        assert!(
+            cache
+                .merge_build_script_manifest_variant_if_epoch_matches(
+                    coord,
+                    scope,
+                    "wrong-epoch",
+                    "mk-bad",
+                    vec![b'x'; MAX_LOCAL_BS_VARIANT_BYTES + 1],
+                )
+                .is_err()
+        );
+        assert!(
+            cache
+                .put_build_script_result_if_epoch_matches(
+                    coord,
+                    scope,
+                    "wrong-epoch",
+                    "ck-bad",
+                    &vec![b'y'; MAX_LOCAL_BS_RESULT_BYTES + 1],
+                )
+                .is_err()
+        );
     }
 }
