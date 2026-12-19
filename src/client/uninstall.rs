@@ -6,6 +6,22 @@ use std::time::Duration;
 
 use anyhow::Context;
 use tempfile::NamedTempFile;
+#[cfg(windows)]
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SHARING_VIOLATION,
+    ERROR_SUCCESS, LPARAM, WPARAM,
+};
+#[cfg(windows)]
+use windows_sys::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+};
+#[cfg(windows)]
+use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, DETACHED_PROCESS};
+#[cfg(windows)]
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
+};
 
 use crate::client::daemon::{DaemonClient, DaemonGetInfoError};
 use crate::client::daemon_cli::{StopDaemonOutcome, stop_daemon_at_socket};
@@ -42,6 +58,7 @@ struct UninstallEnv {
     config_dir: Option<PathBuf>,
     daemon_socket_path: Option<PathBuf>,
     current_exe: Option<PathBuf>,
+    clean_windows_registry_path: bool,
 }
 
 impl UninstallEnv {
@@ -53,6 +70,7 @@ impl UninstallEnv {
         let shim_dir = Config::default_shim_dir();
         let home_dir = std::env::var_os("HOME")
             .filter(|s| !s.is_empty())
+            .or_else(|| std::env::var_os("USERPROFILE").filter(|s| !s.is_empty()))
             .map(PathBuf::from)
             .or_else(dirs::home_dir);
         let zdotdir = std::env::var_os("ZDOTDIR")
@@ -72,6 +90,7 @@ impl UninstallEnv {
             config_dir,
             daemon_socket_path,
             current_exe,
+            clean_windows_registry_path: true,
         }
     }
 }
@@ -311,11 +330,17 @@ fn is_verified_shardc_shim(
     meta: &std::fs::Metadata,
     current_exe: Option<&Path>,
 ) -> bool {
+    let is_shardc_name = |p: &Path| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| crate::platform::strip_exe_suffix(n).eq_ignore_ascii_case("shardc"))
+    };
+
     if meta.file_type().is_symlink() {
         let Ok(link_target) = std::fs::read_link(shim_cargo) else {
             return false;
         };
-        if link_target.file_name().and_then(|n| n.to_str()) == Some("shardc") {
+        if is_shardc_name(&link_target) {
             return true;
         }
         let resolved = if link_target.is_absolute() {
@@ -326,20 +351,15 @@ fn is_verified_shardc_shim(
                 .map(|p| p.join(&link_target))
                 .unwrap_or(link_target)
         };
-        let canonical_resolved = std::fs::canonicalize(&resolved).ok();
-        if canonical_resolved
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-            == Some("shardc")
-        {
+        let canonical_resolved = crate::platform::canonicalize_clean(&resolved).ok();
+        if canonical_resolved.as_deref().is_some_and(is_shardc_name) {
             return true;
         }
         if let Some(exe) = current_exe {
             if resolved == exe {
                 return true;
             }
-            let canonical_exe = std::fs::canonicalize(exe).ok();
+            let canonical_exe = crate::platform::canonicalize_clean(exe).ok();
             if let Some(ref cr) = canonical_resolved
                 && (cr == exe || canonical_exe.as_ref().is_some_and(|ce| cr == ce))
             {
@@ -349,16 +369,20 @@ fn is_verified_shardc_shim(
         return false;
     }
 
-    if meta.file_type().is_file() && meta.len() < MAX_SHIM_WRAPPER_SCRIPT_BYTES {
-        let Ok(content) = std::fs::read_to_string(shim_cargo) else {
-            return false;
-        };
-        return content.starts_with("#!/bin/sh")
-            && content.contains("exec ")
-            && content.contains("shardc");
+    if meta.file_type().is_file()
+        && meta.len() < MAX_SHIM_WRAPPER_SCRIPT_BYTES
+        && let Ok(content) = std::fs::read_to_string(shim_cargo)
+        && content.starts_with("#!/bin/sh")
+        && content.contains("exec ")
+        && content.contains("shardc")
+    {
+        return true;
     }
 
-    false
+    meta.file_type().is_file()
+        && (current_exe
+            .is_some_and(|exe| crate::platform::files_match_by_identity_or_hash(shim_cargo, exe))
+            || crate::platform::is_likely_shardc_binary(shim_cargo))
 }
 
 fn remove_shim_and_empty_dirs(
@@ -367,7 +391,8 @@ fn remove_shim_and_empty_dirs(
     dry_run: bool,
     removed_paths: &mut Vec<String>,
 ) -> anyhow::Result<()> {
-    let shim_cargo = shim_dir.join("cargo");
+    let cargo_name = crate::platform::exe_name("cargo");
+    let shim_cargo = shim_dir.join(&cargo_name);
     let mut removed_verified_shim = false;
 
     match std::fs::symlink_metadata(&shim_cargo) {
@@ -393,6 +418,10 @@ fn remove_shim_and_empty_dirs(
         }
     }
 
+    if !dry_run {
+        crate::platform::cleanup_stale_old_files(shim_dir, &cargo_name);
+    }
+
     let should_prune_shim_dir = removed_verified_shim
         || shim_dir.parent().and_then(|p| p.file_name()) == Some(OsStr::new(".shardc"));
     if should_prune_shim_dir
@@ -400,7 +429,7 @@ fn remove_shim_and_empty_dirs(
         && dir_would_be_empty(
             shim_dir,
             if dry_run && removed_verified_shim {
-                Some(OsStr::new("cargo"))
+                Some(OsStr::new(&cargo_name))
             } else {
                 None
             },
@@ -431,6 +460,223 @@ fn remove_shim_and_empty_dirs(
     }
 
     Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn normalize_windows_path_entry(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let without_verbatim = if trimmed
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\UNC\"))
+    {
+        format!(r"\\{}", &trimmed[8..])
+    } else if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        trimmed.to_string()
+    };
+
+    let mut norm = without_verbatim.replace('/', "\\");
+    while norm.ends_with('\\')
+        && !(norm.len() == 3
+            && norm.as_bytes()[0].is_ascii_alphabetic()
+            && norm.as_bytes()[1] == b':'
+            && norm.as_bytes()[2] == b'\\')
+    {
+        norm.pop();
+    }
+    norm.to_ascii_lowercase()
+}
+
+#[cfg(any(windows, test))]
+fn remove_dirs_from_windows_path(current_path: &str, dirs_to_remove: &[PathBuf]) -> (String, bool) {
+    let targets: HashSet<String> = dirs_to_remove
+        .iter()
+        .filter_map(|p| p.to_str())
+        .map(normalize_windows_path_entry)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if targets.is_empty() {
+        return (current_path.to_string(), false);
+    }
+
+    let mut kept = Vec::new();
+    let mut changed = false;
+    for entry in current_path.split(';') {
+        let norm = normalize_windows_path_entry(entry);
+        if !norm.is_empty() && targets.contains(&norm) {
+            changed = true;
+        } else {
+            kept.push(entry);
+        }
+    }
+
+    if !changed {
+        (current_path.to_string(), false)
+    } else {
+        (kept.join(";"), true)
+    }
+}
+
+#[cfg(windows)]
+fn clean_windows_user_path(dirs_to_remove: &[PathBuf], dry_run: bool) -> anyhow::Result<bool> {
+    if dirs_to_remove.is_empty() {
+        return Ok(false);
+    }
+
+    struct RegKeyGuard(HKEY);
+    impl Drop for RegKeyGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is an open HKEY returned by `RegOpenKeyExW`.
+                unsafe {
+                    RegCloseKey(self.0);
+                }
+            }
+        }
+    }
+
+    fn to_wide_z(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    let subkey = to_wide_z("Environment");
+    let sam = if dry_run { KEY_READ } else { KEY_READ | KEY_WRITE };
+    let mut hkey: HKEY = std::ptr::null_mut();
+    // SAFETY: `subkey` is null-terminated UTF-16; `hkey` receives the opened registry handle.
+    let open_status = unsafe {
+        RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, sam, &mut hkey)
+    };
+    if open_status == ERROR_FILE_NOT_FOUND {
+        return Ok(false);
+    }
+    if open_status != ERROR_SUCCESS {
+        return Err(std::io::Error::from_raw_os_error(open_status as i32))
+            .context("failed to open HKCU\\Environment registry key");
+    }
+    let _key_guard = RegKeyGuard(hkey);
+
+    let value_name = to_wide_z("Path");
+    let mut reg_type: REG_VALUE_TYPE = 0;
+    let mut byte_len: u32 = 0;
+    // SAFETY: `hkey` is valid; `lpdata` is null to query required buffer size and value type.
+    let size_status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            value_name.as_ptr(),
+            std::ptr::null(),
+            &mut reg_type,
+            std::ptr::null_mut(),
+            &mut byte_len,
+        )
+    };
+    if size_status == ERROR_FILE_NOT_FOUND {
+        return Ok(false);
+    }
+    if size_status != ERROR_SUCCESS {
+        return Err(std::io::Error::from_raw_os_error(size_status as i32))
+            .context("failed to query HKCU\\Environment\\Path size");
+    }
+    if byte_len == 0 || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ) {
+        return Ok(false);
+    }
+
+    let mut buf: Vec<u16> = Vec::new();
+    let mut read_bytes: u32 = 0;
+    let mut succeeded = false;
+    for _ in 0..3 {
+        let u16_len = (byte_len as usize).div_ceil(2);
+        buf.resize(u16_len, 0);
+        let mut buf_bytes = u32::try_from(buf.len() * 2)
+            .context("HKCU\\Environment\\Path exceeds u32 byte length")?;
+        // SAFETY: `buf` is aligned for `u16` and sized to `buf_bytes` bytes.
+        let query_status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                value_name.as_ptr(),
+                std::ptr::null(),
+                &mut reg_type,
+                buf.as_mut_ptr().cast::<u8>(),
+                &mut buf_bytes,
+            )
+        };
+        if query_status == ERROR_SUCCESS {
+            read_bytes = buf_bytes;
+            succeeded = true;
+            break;
+        }
+        if query_status == ERROR_MORE_DATA {
+            byte_len = buf_bytes;
+            continue;
+        }
+        if query_status == ERROR_FILE_NOT_FOUND {
+            return Ok(false);
+        }
+        return Err(std::io::Error::from_raw_os_error(query_status as i32))
+            .context("failed to read HKCU\\Environment\\Path");
+    }
+    if !succeeded {
+        anyhow::bail!("HKCU\\Environment\\Path changed concurrently during read");
+    }
+    if read_bytes == 0 || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ) {
+        return Ok(false);
+    }
+
+    let valid_u16s = (read_bytes as usize) / 2;
+    let slice = &buf[..valid_u16s.min(buf.len())];
+    let trimmed_len = slice
+        .iter()
+        .rposition(|&c| c != 0)
+        .map_or(0, |idx| idx + 1);
+    let current = String::from_utf16(&slice[..trimmed_len])
+        .context("HKCU\\Environment\\Path contains invalid UTF-16")?;
+
+    let (new_path, changed) = remove_dirs_from_windows_path(&current, dirs_to_remove);
+    if !changed {
+        return Ok(false);
+    }
+    if dry_run {
+        return Ok(true);
+    }
+
+    let encoded = to_wide_z(&new_path);
+    let cb_data = u32::try_from(encoded.len() * 2)
+        .context("updated HKCU\\Environment\\Path exceeds u32 byte length")?;
+    // SAFETY: `hkey` is open with `KEY_WRITE`; `encoded` is null-terminated UTF-16 of `cb_data` bytes.
+    let set_status = unsafe {
+        RegSetValueExW(
+            hkey,
+            value_name.as_ptr(),
+            0,
+            reg_type,
+            encoded.as_ptr().cast::<u8>(),
+            cb_data,
+        )
+    };
+    if set_status != ERROR_SUCCESS {
+        return Err(std::io::Error::from_raw_os_error(set_status as i32))
+            .context("failed to update HKCU\\Environment\\Path");
+    }
+
+    let env_wide = to_wide_z("Environment");
+    let mut result: usize = 0;
+    // SAFETY: Best-effort broadcast of WM_SETTINGCHANGE with null-terminated "Environment" LPARAM.
+    unsafe {
+        let _ = SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            0 as WPARAM,
+            env_wide.as_ptr() as LPARAM,
+            SMTO_ABORTIFHUNG,
+            1000,
+            &mut result,
+        );
+    }
+
+    Ok(true)
 }
 
 fn is_shardc_named_dir(path: &Path) -> bool {
@@ -466,6 +712,9 @@ async fn run_uninstall_with_env(
     opts: &UninstallOptions,
     env: UninstallEnv,
 ) -> anyhow::Result<UninstallJsonOutput> {
+    #[cfg(not(windows))]
+    let _ = env.clean_windows_registry_path;
+
     let mut removed_paths = Vec::new();
     let mut cleaned_rc_files = Vec::new();
     let mut package_manager_note = None;
@@ -537,6 +786,31 @@ async fn run_uninstall_with_env(
         }
     }
 
+    #[cfg(windows)]
+    if env.clean_windows_registry_path {
+        let mut dirs_to_remove = Vec::new();
+        if let Some(ref shim_dir) = env.shim_dir {
+            dirs_to_remove.push(shim_dir.clone());
+        }
+        if let (Some(home), Some(exe)) = (&env.home_dir, &env.current_exe) {
+            let bin_dir = home.join(".shardc").join("bin");
+            let canon_bin =
+                crate::platform::canonicalize_clean(&bin_dir).unwrap_or_else(|_| bin_dir.clone());
+            let canon_exe =
+                crate::platform::canonicalize_clean(exe).unwrap_or_else(|_| exe.clone());
+            if let Some(exe_parent) = canon_exe.parent()
+                && exe_parent
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&canon_bin.to_string_lossy())
+            {
+                dirs_to_remove.push(bin_dir);
+            }
+        }
+        if clean_windows_user_path(&dirs_to_remove, opts.dry_run)? {
+            cleaned_rc_files.push("HKCU\\Environment\\Path".to_string());
+        }
+    }
+
     // 4. Remove cache/data dir if named "shardc".
     if remove_shardc_dir_if_safe(&env.data_dir, opts.dry_run)? {
         removed_paths.push(env.data_dir.display().to_string());
@@ -553,19 +827,91 @@ async fn run_uninstall_with_env(
 
     // 6. Remove shardc binary itself unless managed by Nix/Homebrew.
     if let Some(ref exe) = env.current_exe {
-        let canonical_exe = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.clone());
+        let canonical_exe =
+            crate::platform::canonicalize_clean(exe).unwrap_or_else(|_| exe.clone());
         if let Some(pm) = detect_external_package_manager(&canonical_exe) {
             package_manager_note = Some(format_package_manager_note(pm));
         } else {
             match std::fs::symlink_metadata(&canonical_exe) {
                 Ok(_) => {
                     if !opts.dry_run {
-                        std::fs::remove_file(&canonical_exe).with_context(|| {
-                            format!(
-                                "failed to remove shardc binary at {}",
-                                canonical_exe.display()
-                            )
-                        })?;
+                        if let (Some(parent), Some(exe_name)) = (
+                            canonical_exe.parent(),
+                            canonical_exe.file_name().and_then(|n| n.to_str()),
+                        ) {
+                            crate::platform::cleanup_stale_old_files(parent, exe_name);
+                        }
+                        #[cfg(unix)]
+                        {
+                            std::fs::remove_file(&canonical_exe).with_context(|| {
+                                format!(
+                                    "failed to remove shardc binary at {}",
+                                    canonical_exe.display()
+                                )
+                            })?;
+                        }
+                        #[cfg(windows)]
+                        {
+                            match std::fs::remove_file(&canonical_exe) {
+                                Ok(()) => {}
+                                Err(err)
+                                    if err.kind() == ErrorKind::PermissionDenied
+                                        || matches!(
+                                            err.raw_os_error(),
+                                            Some(code)
+                                                if code == ERROR_ACCESS_DENIED as i32
+                                                    || code == ERROR_SHARING_VIOLATION as i32
+                                        ) =>
+                                {
+                                    let old_path = crate::platform::append_os_suffix(
+                                        &canonical_exe,
+                                        &format!(".old.{}", std::process::id()),
+                                    );
+                                    std::fs::rename(&canonical_exe, &old_path).with_context(
+                                        || {
+                                            format!(
+                                                "failed to stage running shardc binary {} for deferred deletion at {}",
+                                                canonical_exe.display(),
+                                                old_path.display()
+                                            )
+                                        },
+                                    )?;
+                                    let comspec = std::env::var_os("ComSpec")
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or_else(|| std::ffi::OsString::from("cmd.exe"));
+                                    let mut cmd = std::process::Command::new(comspec);
+                                    cmd.args(["/D", "/V:OFF", "/C"]);
+                                    std::os::windows::process::CommandExt::raw_arg(
+                                        &mut cmd,
+                                        r#"ping 127.0.0.1 -n 3 >NUL & del /F /Q "%SHARDC_DELETE_TARGET%""#,
+                                    );
+                                    cmd.env("SHARDC_DELETE_TARGET", &old_path);
+                                    std::os::windows::process::CommandExt::creation_flags(
+                                        &mut cmd,
+                                        CREATE_NO_WINDOW | DETACHED_PROCESS,
+                                    );
+                                    cmd.stdin(std::process::Stdio::null())
+                                        .stdout(std::process::Stdio::null())
+                                        .stderr(std::process::Stdio::null());
+                                    if let Err(spawn_err) = cmd.spawn()
+                                        && !opts.json
+                                    {
+                                        eprintln!(
+                                            "warning: failed to schedule deferred deletion of {}: {spawn_err}",
+                                            old_path.display()
+                                        );
+                                    }
+                                }
+                                Err(err) => {
+                                    return Err(err).with_context(|| {
+                                        format!(
+                                            "failed to remove shardc binary at {}",
+                                            canonical_exe.display()
+                                        )
+                                    });
+                                }
+                            }
+                        }
                     }
                     removed_paths.push(canonical_exe.display().to_string());
                 }
@@ -825,6 +1171,7 @@ alias ll='ls -la'
             config_dir: Some(config_dir.clone()),
             daemon_socket_path: None,
             current_exe: Some(fake_bin.clone()),
+            clean_windows_registry_path: false,
         };
 
         // 1. Dry run: reports everything it would remove/clean without modifying any file.
@@ -943,6 +1290,7 @@ alias ll='ls -la'
                 config_dir: None,
                 daemon_socket_path: None,
                 current_exe: None,
+                clean_windows_registry_path: false,
             },
         )
         .await
@@ -972,7 +1320,7 @@ alias ll='ls -la'
         let tmp = tempfile::tempdir().unwrap();
         let custom_shim_dir = tmp.path().join("custom-bin");
         std::fs::create_dir_all(&custom_shim_dir).unwrap();
-        let real_cargo = custom_shim_dir.join("cargo");
+        let real_cargo = custom_shim_dir.join(crate::platform::exe_name("cargo"));
         std::fs::write(&real_cargo, b"\x7fELF-not-a-shardc-shim").unwrap();
 
         let out = run_uninstall_with_env(
@@ -991,6 +1339,7 @@ alias ll='ls -la'
                 config_dir: None,
                 daemon_socket_path: None,
                 current_exe: None,
+                clean_windows_registry_path: false,
             },
         )
         .await
@@ -1030,6 +1379,7 @@ alias ll='ls -la'
                 config_dir: Some(custom_dir.clone()),
                 daemon_socket_path: None,
                 current_exe: None,
+                clean_windows_registry_path: false,
             },
         )
         .await
@@ -1039,6 +1389,7 @@ alias ll='ls -la'
         assert!(sentinel.exists());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn externally_managed_binaries_are_preserved_with_note() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1063,6 +1414,7 @@ alias ll='ls -la'
                 config_dir: None,
                 daemon_socket_path: None,
                 current_exe: Some(brew_bin.clone()),
+                clean_windows_registry_path: false,
             },
         )
         .await
@@ -1101,6 +1453,7 @@ alias ll='ls -la'
                 config_dir: None,
                 daemon_socket_path: None,
                 current_exe: Some(nix_bin.clone()),
+                clean_windows_registry_path: false,
             },
         )
         .await
@@ -1112,5 +1465,114 @@ alias ll='ls -la'
             nix_out.package_manager_note.as_deref(),
             Some("Binary is managed by Nix; remove it via your Nix flake/channel instead.")
         );
+    }
+
+    #[test]
+    fn remove_dirs_from_windows_path_strips_case_insensitively_and_preserves_order() {
+        let dirs = vec![
+            PathBuf::from(r"\\?\C:\Users\Jane\.shardc\shims\"),
+            PathBuf::from(r"C:/Users/Jane/.shardc/bin"),
+            PathBuf::from(r"\\?\UNC\fileserver\tools\shardc/"),
+        ];
+
+        let current = concat!(
+            r"C:\Windows\System32;",
+            r#""c:\users\jane\.shardc\SHIMS/";"#,
+            r"D:\Rust\cargo\bin;",
+            r"\\?\c:\Users\Jane\.shardc\bin;",
+            r"\\FILESERVER\TOOLS\SHARDC\;",
+            r"C:\;"
+        );
+        let (updated, changed) = remove_dirs_from_windows_path(current, &dirs);
+        assert!(changed);
+        assert_eq!(updated, r"C:\Windows\System32;D:\Rust\cargo\bin;C:\;");
+
+        // Idempotent when none of the target directories are present.
+        let (again, changed_again) = remove_dirs_from_windows_path(&updated, &dirs);
+        assert!(!changed_again);
+        assert_eq!(again, updated);
+
+        // Drive root target `C:\` must match only `C:\`, not `C:\Windows`.
+        let root_dirs = vec![PathBuf::from(r"C:\")];
+        let (root_out, root_changed) =
+            remove_dirs_from_windows_path(r"C:\Windows;c:/;D:\bin", &root_dirs);
+        assert!(root_changed);
+        assert_eq!(root_out, r"C:\Windows;D:\bin");
+    }
+
+    #[tokio::test]
+    async fn is_verified_shardc_shim_matches_regular_file_hardlink_and_marker_and_rejects_unrelated_binary()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join(".shardc").join("bin");
+        let shim_dir = tmp.path().join(".shardc").join("shims");
+        let scratch_dir = tmp.path().join("scratch");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        std::fs::create_dir_all(&scratch_dir).unwrap();
+
+        let fake_exe = bin_dir.join(crate::platform::exe_name("shardc"));
+        let payload = b"MZ\x00\x00SHARDC_CARGO_SHIM_ACTIVE\x00SHARDC_EXEC_STUB_V1\x00v2";
+        std::fs::write(&fake_exe, payload).unwrap();
+
+        // 1. Hardlink to current_exe verifies via identity or hash.
+        let hardlink_shim = scratch_dir.join("cargo-hardlink");
+        std::fs::hard_link(&fake_exe, &hardlink_shim).unwrap();
+        let hl_meta = std::fs::symlink_metadata(&hardlink_shim).unwrap();
+        assert!(is_verified_shardc_shim(&hardlink_shim, &hl_meta, Some(&fake_exe)));
+
+        // 2. Different-version binary containing both static markers verifies even when current_exe differs.
+        let older_copy = scratch_dir.join("cargo-older");
+        std::fs::write(
+            &older_copy,
+            b"MZ\x00\x00SHARDC_CARGO_SHIM_ACTIVE\x00SHARDC_EXEC_STUB_V1\x00v1",
+        )
+        .unwrap();
+        let older_meta = std::fs::symlink_metadata(&older_copy).unwrap();
+        assert!(is_verified_shardc_shim(&older_copy, &older_meta, Some(&fake_exe)));
+        assert!(is_verified_shardc_shim(&older_copy, &older_meta, None));
+
+        // 3. Unrelated binary (real cargo) is rejected.
+        let unrelated = scratch_dir.join("cargo-real");
+        std::fs::write(&unrelated, b"MZ\x00\x00cargo-not-shardc").unwrap();
+        let unrelated_meta = std::fs::symlink_metadata(&unrelated).unwrap();
+        assert!(!is_verified_shardc_shim(&unrelated, &unrelated_meta, Some(&fake_exe)));
+
+        // 4. End-to-end uninstall removes hardlink cargo shim + stale .old file + empty .shardc dirs.
+        let cargo_name = crate::platform::exe_name("cargo");
+        let shim_cargo = shim_dir.join(&cargo_name);
+        std::fs::hard_link(&fake_exe, &shim_cargo).unwrap();
+        let stale_old = shim_dir.join(format!("{cargo_name}.old.99999"));
+        std::fs::write(&stale_old, b"old").unwrap();
+
+        let out = run_uninstall_with_env(
+            &UninstallOptions {
+                purge: false,
+                yes: true,
+                dry_run: false,
+                json: false,
+            },
+            UninstallEnv {
+                home_dir: Some(tmp.path().to_path_buf()),
+                zdotdir: None,
+                xdg_config_home: None,
+                shim_dir: Some(shim_dir.clone()),
+                data_dir: tmp.path().join("nonexistent").join("shardc"),
+                config_dir: None,
+                daemon_socket_path: None,
+                current_exe: Some(fake_exe.clone()),
+                clean_windows_registry_path: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(out.removed_paths.contains(&shim_cargo.display().to_string()));
+        assert!(out.removed_paths.contains(&shim_dir.display().to_string()));
+        assert!(out.removed_paths.contains(&fake_exe.display().to_string()));
+        assert!(!shim_cargo.exists());
+        assert!(!stale_old.exists());
+        assert!(!shim_dir.exists());
+        assert!(!fake_exe.exists());
     }
 }

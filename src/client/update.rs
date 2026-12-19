@@ -6,6 +6,10 @@ use anyhow::Context;
 use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
 
+#[cfg(not(unix))]
+use crate::client::cargo_cmd::{
+    ensure_canonical_shardc_bin, ensure_cargo_shim_symlink, ensure_rustdoc_wrapper_symlink,
+};
 use crate::client::daemon_cli::{StopDaemonOutcome, stop_daemon_at_socket};
 use crate::config::Config;
 
@@ -43,6 +47,7 @@ struct UpdateEnv<'a> {
     target_exe: PathBuf,
     cli_config_path: Option<&'a Path>,
     stop_daemon: bool,
+    refresh_shims: bool,
 }
 
 /// Maps the compile-time OS and architecture to the release tarball target triple.
@@ -55,6 +60,7 @@ fn resolve_target_triple_for(os: &str, arch: &str) -> anyhow::Result<&'static st
         ("linux", "x86_64") => Ok("x86_64-unknown-linux-gnu"),
         ("linux", "aarch64") => Ok("aarch64-unknown-linux-gnu"),
         ("macos", "aarch64") => Ok("aarch64-apple-darwin"),
+        ("windows", "x86_64") => Ok("x86_64-pc-windows-msvc"),
         _ => anyhow::bail!(
             "self-update is not supported on {os}/{arch}; build from source or check https://shardc.dev/install.sh"
         ),
@@ -226,23 +232,32 @@ fn encode_hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-/// Verifies `tarball_gz` against `expected_sha256_hex` and extracts the `shardc` regular file entry.
-pub fn verify_and_extract_tarball(
-    tarball_gz: &[u8],
+fn verify_archive_sha256(
+    archive_bytes: &[u8],
     expected_sha256_hex: &str,
     archive_name: &str,
-) -> anyhow::Result<Vec<u8>> {
+) -> anyhow::Result<()> {
     let expected = expected_sha256_hex.trim().to_ascii_lowercase();
     if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
         anyhow::bail!("invalid expected SHA-256 digest for {archive_name}");
     }
-    let actual_bytes = Sha256::digest(tarball_gz);
+    let actual_bytes = Sha256::digest(archive_bytes);
     let actual = encode_hex_lower(&actual_bytes);
     if actual != expected {
         anyhow::bail!(
             "SHA-256 verification failed for {archive_name}: expected {expected}, got {actual}"
         );
     }
+    Ok(())
+}
+
+/// Verifies `tarball_gz` against `expected_sha256_hex` and extracts the `shardc` regular file entry.
+pub fn verify_and_extract_tarball(
+    tarball_gz: &[u8],
+    expected_sha256_hex: &str,
+    archive_name: &str,
+) -> anyhow::Result<Vec<u8>> {
+    verify_archive_sha256(tarball_gz, expected_sha256_hex, archive_name)?;
 
     let gz = GzDecoder::new(std::io::Cursor::new(tarball_gz));
     let bounded_gz = gz.take(MAX_TAR_DECOMPRESSED_BYTES + 1);
@@ -328,6 +343,93 @@ pub fn verify_and_extract_tarball(
     })
 }
 
+/// Verifies `zip_bytes` against `expected_sha256_hex` and extracts the exact lowercase
+/// `"shardc.exe"` regular file entry.
+pub fn verify_and_extract_zip(
+    zip_bytes: &[u8],
+    expected_sha256_hex: &str,
+    archive_name: &str,
+) -> anyhow::Result<Vec<u8>> {
+    verify_archive_sha256(zip_bytes, expected_sha256_hex, archive_name)?;
+
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes))
+        .with_context(|| format!("failed to read zip archive {archive_name}"))?;
+    if archive.has_duplicate_names() {
+        anyhow::bail!("duplicate entry in {archive_name}");
+    }
+    let mut extracted: Option<Vec<u8>> = None;
+
+    for idx in 0..archive.len() {
+        let mut entry = archive
+            .by_index(idx)
+            .with_context(|| format!("corrupt zip entry in {archive_name}"))?;
+        let name = entry
+            .name()
+            .with_context(|| format!("invalid entry name in {archive_name}"))?
+            .into_owned();
+
+        let has_drive_prefix = name.len() >= 2
+            && name.as_bytes()[0].is_ascii_alphabetic()
+            && name.as_bytes()[1] == b':';
+        if name.contains('\0')
+            || name.contains('\\')
+            || name.starts_with('/')
+            || has_drive_prefix
+            || name.split('/').any(|seg| seg == "..")
+        {
+            anyhow::bail!("unsafe path in {archive_name}: {name:?}");
+        }
+        if entry
+            .unix_mode()
+            .is_some_and(|m| (m & 0o170000) == 0o120000)
+        {
+            anyhow::bail!(
+                "refusing symlink entry {name:?} in release archive {archive_name}"
+            );
+        }
+
+        if name.eq_ignore_ascii_case("shardc.exe") {
+            if name != "shardc.exe" {
+                anyhow::bail!(
+                    "archive entry {name:?} in {archive_name} must be exact lowercase 'shardc.exe'"
+                );
+            }
+            if entry.is_dir() {
+                anyhow::bail!(
+                    "archive entry 'shardc.exe' in {archive_name} is not a regular file"
+                );
+            }
+            if extracted.is_some() {
+                anyhow::bail!("duplicate 'shardc.exe' entry in {archive_name}");
+            }
+            let size = entry.size();
+            if size > MAX_BINARY_BYTES {
+                anyhow::bail!(
+                    "extracted 'shardc.exe' binary ({size} bytes) exceeds maximum allowed size"
+                );
+            }
+            let mut buf = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+            let mut limited = (&mut entry).take(MAX_BINARY_BYTES + 1);
+            limited
+                .read_to_end(&mut buf)
+                .with_context(|| format!("failed to read 'shardc.exe' from {archive_name}"))?;
+            if buf.len() as u64 > MAX_BINARY_BYTES {
+                anyhow::bail!(
+                    "extracted 'shardc.exe' binary exceeds maximum allowed size ({MAX_BINARY_BYTES} bytes)"
+                );
+            }
+            if buf.is_empty() {
+                anyhow::bail!("extracted 'shardc.exe' binary in {archive_name} is empty");
+            }
+            extracted = Some(buf);
+        }
+    }
+
+    extracted.ok_or_else(|| {
+        anyhow::anyhow!("release archive {archive_name} did not contain a 'shardc.exe' binary")
+    })
+}
+
 fn build_http_client(https_only: bool) -> anyhow::Result<reqwest::Client> {
     reqwest::Client::builder()
         .timeout(REQUEST_TIMEOUT)
@@ -377,7 +479,11 @@ fn install_staged_binary(binary_bytes: &[u8], target_exe: &Path) -> anyhow::Resu
         )
     })?;
 
-    let mut staged = match tempfile::NamedTempFile::new_in(target_dir) {
+    let mut staged = match tempfile::Builder::new()
+        .prefix(".shardc-update-")
+        .suffix(if cfg!(windows) { ".exe" } else { "" })
+        .tempfile_in(target_dir)
+    {
         Ok(f) => f,
         Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
             anyhow::bail!(
@@ -435,21 +541,103 @@ fn install_staged_binary(binary_bytes: &[u8], target_exe: &Path) -> anyhow::Resu
         );
     }
 
-    if let Err(err) = temp_path.persist(target_exe) {
-        if err.error.kind() == std::io::ErrorKind::PermissionDenied {
-            anyhow::bail!(
-                "directory {} is not writable (cannot replace {}): {}",
-                target_dir.display(),
-                target_exe.display(),
-                err.error
-            );
+    #[cfg(unix)]
+    {
+        if let Err(err) = temp_path.persist(target_exe) {
+            if err.error.kind() == std::io::ErrorKind::PermissionDenied {
+                anyhow::bail!(
+                    "directory {} is not writable (cannot replace {}): {}",
+                    target_dir.display(),
+                    target_exe.display(),
+                    err.error
+                );
+            }
+            return Err(anyhow::Error::new(err.error).context(format!(
+                "failed to replace {} atomically",
+                target_exe.display()
+            )));
         }
-        return Err(anyhow::Error::new(err.error).context(format!(
-            "failed to replace {} atomically",
-            target_exe.display()
-        )));
+    }
+    #[cfg(not(unix))]
+    {
+        let kept_path = temp_path
+            .keep()
+            .map_err(|e| anyhow::Error::new(e.error).context("failed to keep staged binary"))?;
+        if let Some(base_name) = target_exe.file_name().and_then(|n| n.to_str()) {
+            crate::platform::cleanup_stale_old_files(target_dir, base_name);
+        }
+        if let Err(err) = crate::platform::replace_file_with_old_fallback(&kept_path, target_exe) {
+            let _ = std::fs::remove_file(&kept_path);
+            if err.kind() == std::io::ErrorKind::PermissionDenied {
+                anyhow::bail!(
+                    "directory {} is not writable (cannot replace {}): {err}",
+                    target_dir.display(),
+                    target_exe.display()
+                );
+            }
+            return Err(anyhow::Error::new(err).context(format!(
+                "failed to replace {} atomically",
+                target_exe.display()
+            )));
+        }
     }
     Ok(())
+}
+
+fn refresh_windows_shims_after_update(
+    cli_config_path: Option<&Path>,
+    target_exe: &Path,
+    json: bool,
+) {
+    #[cfg(unix)]
+    {
+        let _ = (cli_config_path, target_exe, json);
+    }
+    #[cfg(not(unix))]
+    {
+        if let Some(shim_dir) = Config::default_shim_dir() {
+            let shim_cargo = shim_dir.join(crate::platform::exe_name("cargo"));
+            if shim_cargo.exists()
+                && crate::platform::is_likely_shardc_binary(&shim_cargo)
+                && !crate::platform::files_match_by_identity_or_hash(&shim_cargo, target_exe)
+                && let Err(err) = ensure_cargo_shim_symlink(&shim_dir, target_exe)
+                && !json
+            {
+                eprintln!(
+                    "warning: failed to refresh cargo shim at {}: {err:#}",
+                    shim_cargo.display()
+                );
+            }
+        }
+
+        let bin_dir = Config::load(cli_config_path)
+            .unwrap_or_default()
+            .client_bin_dir();
+        let rustdoc_shim = bin_dir.join(crate::platform::exe_name("shardc-rustdoc"));
+        if rustdoc_shim.exists()
+            && !crate::platform::files_match_by_identity_or_hash(&rustdoc_shim, target_exe)
+            && let Err(err) = ensure_rustdoc_wrapper_symlink(&bin_dir, target_exe)
+            && !json
+        {
+            eprintln!(
+                "warning: failed to refresh rustdoc wrapper at {}: {err:#}",
+                rustdoc_shim.display()
+            );
+        }
+
+        let bin_exe = bin_dir.join(crate::platform::exe_name("shardc"));
+        if bin_exe.exists()
+            && crate::platform::canonicalize_clean(&bin_exe).ok()
+                != crate::platform::canonicalize_clean(target_exe).ok()
+            && let Err(err) = ensure_canonical_shardc_bin(&bin_dir, target_exe)
+            && !json
+        {
+            eprintln!(
+                "warning: failed to refresh canonical shardc binary at {}: {err:#}",
+                bin_exe.display()
+            );
+        }
+    }
 }
 
 async fn run_update_with_env(
@@ -528,7 +716,12 @@ async fn run_update_with_env(
         ),
     };
 
-    let archive_name = format!("shardc-{tag}-{}.tar.gz", env.target_triple);
+    let is_zip = env.target_triple.contains("-windows-");
+    let archive_name = if is_zip {
+        format!("shardc-{tag}-{}.zip", env.target_triple)
+    } else {
+        format!("shardc-{tag}-{}.tar.gz", env.target_triple)
+    };
     let sums_url = format!("{base_url}/SHA256SUMS");
     let archive_url = format!("{base_url}/{archive_name}");
 
@@ -559,8 +752,15 @@ async fn run_update_with_env(
         .await
         .with_context(|| format!("failed to read {archive_url}"))?;
 
-    let binary_bytes = verify_and_extract_tarball(&archive_bytes, &expected_sha256, &archive_name)?;
+    let binary_bytes = if is_zip {
+        verify_and_extract_zip(&archive_bytes, &expected_sha256, &archive_name)?
+    } else {
+        verify_and_extract_tarball(&archive_bytes, &expected_sha256, &archive_name)?
+    };
     install_staged_binary(&binary_bytes, &env.target_exe)?;
+    if env.refresh_shims {
+        refresh_windows_shims_after_update(env.cli_config_path, &env.target_exe, opts.json);
+    }
 
     let daemon_stopped = if env.stop_daemon {
         let socket_path = Config::load(env.cli_config_path)
@@ -643,9 +843,38 @@ pub async fn run_update(
     opts: UpdateOptions,
 ) -> anyhow::Result<()> {
     let target_triple = resolve_target_triple()?;
-    let current_exe = std::env::current_exe()
+    let raw_exe = std::env::current_exe()
         .context("failed to determine current shardc executable path")?;
-    let target_exe = std::fs::canonicalize(&current_exe).unwrap_or(current_exe);
+    let target_exe = {
+        let base = crate::platform::canonicalize_clean(&raw_exe).unwrap_or(raw_exe);
+        #[cfg(windows)]
+        {
+            if !crate::client::cargo_cmd::is_shardc_binary_basename(&base) {
+                if let Some(cand) = base
+                    .parent()
+                    .and_then(Path::parent)
+                    .map(|r| r.join("bin").join("shardc.exe"))
+                    && crate::platform::files_match_by_identity_or_hash(&cand, &base)
+                {
+                    crate::platform::canonicalize_clean(&cand).unwrap_or(cand)
+                } else if !opts.check {
+                    let bin_dir = Config::load(cli_config_path)
+                        .unwrap_or_default()
+                        .client_bin_dir();
+                    crate::client::cargo_cmd::resolve_canonical_shardc_exe_from(&base, &bin_dir)
+                        .unwrap_or(base)
+                } else {
+                    base
+                }
+            } else {
+                base
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            base
+        }
+    };
 
     let raw_repo = std::env::var("SHARDC_REPO").ok();
     let repo = match raw_repo.as_deref() {
@@ -665,6 +894,7 @@ pub async fn run_update(
             target_exe,
             cli_config_path,
             stop_daemon: true,
+            refresh_shims: true,
         },
     )
     .await?;
@@ -677,7 +907,9 @@ mod tests {
     use super::*;
     use flate2::Compression;
     use flate2::write::GzEncoder;
+    #[cfg(unix)]
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    #[cfg(unix)]
     use tokio::net::TcpListener;
 
     fn build_tar_gz_bytes(entries: &[(&str, tar::EntryType, &[u8], Option<&str>)]) -> Vec<u8> {
@@ -846,6 +1078,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     async fn spawn_release_http_server(
         archive_name: String,
         archive_bytes: Vec<u8>,
@@ -911,6 +1144,7 @@ mod tests {
         (origin, base_url, handle)
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn update_against_local_http_server_replaces_binary_atomically() {
         let target_triple = resolve_target_triple().expect("supported test host");
@@ -951,6 +1185,7 @@ mod tests {
                     target_exe: target_exe.clone(),
                     cli_config_path: None,
                     stop_daemon: false,
+                    refresh_shims: false,
                 },
             )
             .await
@@ -974,6 +1209,7 @@ mod tests {
                 target_exe: target_exe.clone(),
                 cli_config_path: None,
                 stop_daemon: false,
+                refresh_shims: false,
             },
         )
         .await
@@ -1008,6 +1244,7 @@ mod tests {
                 target_exe: target_exe.clone(),
                 cli_config_path: None,
                 stop_daemon: false,
+                refresh_shims: false,
             },
         )
         .await
@@ -1046,6 +1283,7 @@ mod tests {
                 target_exe: target_exe.clone(),
                 cli_config_path: None,
                 stop_daemon: false,
+                refresh_shims: false,
             },
         )
         .await
@@ -1071,6 +1309,7 @@ mod tests {
                 target_exe,
                 cli_config_path: None,
                 stop_daemon: false,
+                refresh_shims: false,
             },
         )
         .await
@@ -1078,5 +1317,113 @@ mod tests {
         assert_eq!(up_to_date_out.status, "up_to_date");
 
         server.abort();
+    }
+
+    fn build_zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let cursor = std::io::Cursor::new(Vec::new());
+        let mut writer = zip::ZipWriter::new(cursor);
+        let opts = zip::write::SimpleFileOptions::default();
+        for (name, body) in entries {
+            writer.start_file(*name, opts).expect("start zip entry");
+            writer.write_all(body).expect("write zip entry");
+        }
+        writer.finish().expect("finish zip").into_inner()
+    }
+
+    #[test]
+    fn resolve_target_triple_supports_windows_x86_64() {
+        assert_eq!(
+            resolve_target_triple_for("windows", "x86_64").unwrap(),
+            "x86_64-pc-windows-msvc"
+        );
+        assert_eq!(
+            resolve_target_triple_for("linux", "x86_64").unwrap(),
+            "x86_64-unknown-linux-gnu"
+        );
+        assert_eq!(
+            resolve_target_triple_for("linux", "aarch64").unwrap(),
+            "aarch64-unknown-linux-gnu"
+        );
+        assert_eq!(
+            resolve_target_triple_for("macos", "aarch64").unwrap(),
+            "aarch64-apple-darwin"
+        );
+        assert!(resolve_target_triple_for("windows", "aarch64").is_err());
+    }
+
+    #[test]
+    fn verify_and_extract_zip_happy_path_and_rejects_tampered_traversal_backslash_duplicate_and_missing() {
+        let payload = b"MZ-fake-shardc-exe-0.3.7";
+        let archive_name = "shardc-v0.3.7-x86_64-pc-windows-msvc.zip";
+
+        // Valid zip with exact lowercase "shardc.exe" (plus unrelated file) extracts payload
+        let valid_zip = build_zip_bytes(&[("README.txt", b"hello"), ("shardc.exe", payload)]);
+        let digest = encode_hex_lower(&Sha256::digest(&valid_zip));
+        let extracted = verify_and_extract_zip(&valid_zip, &digest, archive_name)
+            .expect("valid zip should extract");
+        assert_eq!(extracted, payload);
+
+        // Tampered SHA-256 must fail
+        let bad_digest = if digest.starts_with('a') {
+            format!("b{}", &digest[1..])
+        } else {
+            format!("a{}", &digest[1..])
+        };
+        assert!(verify_and_extract_zip(&valid_zip, &bad_digest, archive_name).is_err());
+
+        // Unsafe paths and wrong-case / dot-prefixed / missing / duplicate entries must fail
+        for bad_entries in [
+            vec![("../shardc.exe", payload.as_slice())],
+            vec![("foo/../shardc.exe", payload.as_slice())],
+            vec![("foo\\shardc.exe", payload.as_slice())],
+            vec![(".\\shardc.exe", payload.as_slice())],
+            vec![("/shardc.exe", payload.as_slice())],
+            vec![("C:shardc.exe", payload.as_slice())],
+            vec![("C:/shardc.exe", payload.as_slice())],
+            vec![("shardc\0.exe", payload.as_slice())],
+            vec![("./shardc.exe", payload.as_slice())],
+            vec![("SHARDC.EXE", payload.as_slice())],
+            vec![("shardc.exe", payload.as_slice()), ("SHARDC.EXE", payload.as_slice())],
+            vec![("shardc.exe", b"".as_slice())],
+            vec![("other.exe", payload.as_slice())],
+        ] {
+            let bad_zip = build_zip_bytes(&bad_entries);
+            let bad_zip_digest = encode_hex_lower(&Sha256::digest(&bad_zip));
+            assert!(
+                verify_and_extract_zip(&bad_zip, &bad_zip_digest, archive_name).is_err(),
+                "expected failure for zip entries: {:?}",
+                bad_entries.iter().map(|(n, _)| *n).collect::<Vec<_>>()
+            );
+        }
+
+        // Exact duplicate "shardc.exe" entries (crafted by patching central/local header names) must fail
+        let mut dup_zip = build_zip_bytes(&[("shardc.exe", payload), ("shardc2exe", payload)]);
+        let needle = b"shardc2exe";
+        for idx in 0..=dup_zip.len().saturating_sub(needle.len()) {
+            if &dup_zip[idx..idx + needle.len()] == needle {
+                dup_zip[idx..idx + needle.len()].copy_from_slice(b"shardc.exe");
+            }
+        }
+        let dup_digest = encode_hex_lower(&Sha256::digest(&dup_zip));
+        let dup_err = verify_and_extract_zip(&dup_zip, &dup_digest, archive_name).unwrap_err();
+        assert!(dup_err.to_string().contains("duplicate"));
+
+        // Unix symlink entry must be rejected
+        let mut sym_writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        sym_writer
+            .add_symlink("shardc.exe", "other", zip::write::SimpleFileOptions::default())
+            .expect("add symlink");
+        let sym_zip = sym_writer.finish().expect("finish sym zip").into_inner();
+        let sym_digest = encode_hex_lower(&Sha256::digest(&sym_zip));
+        assert!(verify_and_extract_zip(&sym_zip, &sym_digest, archive_name).is_err());
+
+        // Directory entry named shardc.exe must be rejected
+        let mut dir_writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        dir_writer
+            .add_directory("shardc.exe", zip::write::SimpleFileOptions::default())
+            .expect("add dir");
+        let dir_zip = dir_writer.finish().expect("finish dir zip").into_inner();
+        let dir_digest = encode_hex_lower(&Sha256::digest(&dir_zip));
+        assert!(verify_and_extract_zip(&dir_zip, &dir_digest, archive_name).is_err());
     }
 }
