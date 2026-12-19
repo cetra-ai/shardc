@@ -21,6 +21,7 @@ pub const DEFAULT_MAX_CACHED_BINARY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const DEFAULT_MAX_CACHED_BINARIES_PER_TARGET: u64 = 3;
 pub const DEFAULT_MAX_CACHED_C_OBJECT_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_C_OBJECT_STDIO_BYTES: usize = 64 * 1024;
+pub const DEFAULT_MAX_CACHED_BUILD_SCRIPT_BYTES: u64 = 256 * 1024 * 1024;
 pub const DEFAULT_COLD_SHARD_MIN_WORKSPACE_SOURCE_BYTES: u64 = 64 * 1024;
 pub const DEFAULT_COLD_SHARD_MIN_REGISTRY_SOURCE_BYTES: u64 = 512 * 1024;
 pub const MAX_PARALLEL_FRONTEND_THREADS: u32 = 8;
@@ -282,6 +283,8 @@ pub struct CoordinatorConfig {
     pub parallel_frontend_threads: u32,
     pub max_cached_c_object_bytes: u64,
     pub allow_client_c_cache_writes: bool,
+    pub max_cached_build_script_bytes: u64,
+    pub allow_client_build_script_cache_writes: bool,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
     pub auth_token_file: Option<PathBuf>,
@@ -350,6 +353,8 @@ impl Default for CoordinatorConfig {
             parallel_frontend_threads: 0,
             max_cached_c_object_bytes: DEFAULT_MAX_CACHED_C_OBJECT_BYTES,
             allow_client_c_cache_writes: true,
+            max_cached_build_script_bytes: DEFAULT_MAX_CACHED_BUILD_SCRIPT_BYTES,
+            allow_client_build_script_cache_writes: true,
             tls_cert: None,
             tls_key: None,
             auth_token_file: None,
@@ -732,6 +737,18 @@ impl Config {
         if let Some(val) = env("SHARDC_COORDINATOR_ALLOW_CLIENT_C_CACHE_WRITES") {
             config.coordinator.allow_client_c_cache_writes = parse_env_bool(
                 "SHARDC_COORDINATOR_ALLOW_CLIENT_C_CACHE_WRITES",
+                &val,
+            )?;
+        }
+        if let Some(val) = env("SHARDC_COORDINATOR_MAX_CACHED_BUILD_SCRIPT_BYTES") {
+            config.coordinator.max_cached_build_script_bytes = parse_env_int(
+                "SHARDC_COORDINATOR_MAX_CACHED_BUILD_SCRIPT_BYTES",
+                &val,
+            )?;
+        }
+        if let Some(val) = env("SHARDC_COORDINATOR_ALLOW_CLIENT_BUILD_SCRIPT_CACHE_WRITES") {
+            config.coordinator.allow_client_build_script_cache_writes = parse_env_bool(
+                "SHARDC_COORDINATOR_ALLOW_CLIENT_BUILD_SCRIPT_CACHE_WRITES",
                 &val,
             )?;
         }
@@ -6216,5 +6233,83 @@ async_c_cache_puts = false
 
         // And Config::load_without_file() compiles and returns a valid Config.
         let _ = Config::load_without_file();
+    }
+
+    #[test]
+    fn coordinator_build_script_cache_config_defaults_toml_and_env_overrides() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert_eq!(
+            default_cfg.coordinator.max_cached_build_script_bytes,
+            DEFAULT_MAX_CACHED_BUILD_SCRIPT_BYTES
+        );
+        assert_eq!(DEFAULT_MAX_CACHED_BUILD_SCRIPT_BYTES, 256 * 1024 * 1024);
+        assert!(
+            default_cfg
+                .coordinator
+                .allow_client_build_script_cache_writes
+        );
+
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        write!(
+            tmp,
+            r#"
+[coordinator]
+max_cached_build_script_bytes = 67108864
+allow_client_build_script_cache_writes = false
+"#
+        )
+        .unwrap();
+        let toml_cfg = Config::load_with_env(Some(tmp.path()), &|_| None).unwrap();
+        assert_eq!(
+            toml_cfg.coordinator.max_cached_build_script_bytes,
+            67_108_864
+        );
+        assert!(!toml_cfg.coordinator.allow_client_build_script_cache_writes);
+
+        let env_disabled = Config::load_with_env(Some(tmp.path()), &|k| match k {
+            "SHARDC_COORDINATOR_MAX_CACHED_BUILD_SCRIPT_BYTES" => Some("0".to_string()),
+            "SHARDC_COORDINATOR_ALLOW_CLIENT_BUILD_SCRIPT_CACHE_WRITES" => Some("true".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(env_disabled.coordinator.max_cached_build_script_bytes, 0);
+        assert!(
+            env_disabled
+                .coordinator
+                .allow_client_build_script_cache_writes
+        );
+
+        let env_writes_false = Config::load_with_env(None, &|k| match k {
+            "SHARDC_COORDINATOR_MAX_CACHED_BUILD_SCRIPT_BYTES" => Some("134217728".to_string()),
+            "SHARDC_COORDINATOR_ALLOW_CLIENT_BUILD_SCRIPT_CACHE_WRITES" => Some("false".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            env_writes_false.coordinator.max_cached_build_script_bytes,
+            134_217_728
+        );
+        assert!(
+            !env_writes_false
+                .coordinator
+                .allow_client_build_script_cache_writes
+        );
+
+        assert!(
+            Config::load_with_env(None, &|k| match k {
+                "SHARDC_COORDINATOR_ALLOW_CLIENT_BUILD_SCRIPT_CACHE_WRITES" => {
+                    Some("invalid".to_string())
+                }
+                _ => None,
+            })
+            .is_err()
+        );
+        assert!(
+            Config::load_with_env(None, &|k| match k {
+                "SHARDC_COORDINATOR_MAX_CACHED_BUILD_SCRIPT_BYTES" => Some("-1".to_string()),
+                _ => None,
+            })
+            .is_err()
+        );
     }
 }

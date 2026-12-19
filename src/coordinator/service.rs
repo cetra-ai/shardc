@@ -38,6 +38,7 @@ use crate::coordinator::auth::{
     AuthPrincipal, AuthRole, CreateTokenParams, LiveTrialStatus, TenantQuotas, TokenRecord,
     TokenStore, TokenStoreError, TrialLimitViolation, now_unix_secs,
 };
+use crate::coordinator::build_script_service::BuildScriptCacheServiceImpl;
 use crate::coordinator::prewarm::extract_prewarm_spec_from_request;
 use crate::coordinator::singleflight::{
     CFlightCompleted, CFlightTerminal, CFollowerGuard, CJoinOrStart, CSingleflightKey,
@@ -53,6 +54,7 @@ use crate::coordinator::state::{
 };
 use crate::coordinator::usage::UsageCounters;
 use crate::proto::admin_service_server::{AdminService, AdminServiceServer};
+use crate::proto::build_script_cache_service_server::BuildScriptCacheServiceServer;
 use crate::proto::build_telemetry_service_server::{
     BuildTelemetryService, BuildTelemetryServiceServer,
 };
@@ -181,7 +183,7 @@ struct PrewarmServiceImpl {
     state: Arc<CoordinatorState>,
 }
 
-fn require_roles(principal: &AuthPrincipal, allowed: &[AuthRole], rpc: &str) -> Result<(), Status> {
+pub(super) fn require_roles(principal: &AuthPrincipal, allowed: &[AuthRole], rpc: &str) -> Result<(), Status> {
     if allowed.contains(&principal.role()) {
         Ok(())
     } else {
@@ -192,7 +194,7 @@ fn require_roles(principal: &AuthPrincipal, allowed: &[AuthRole], rpc: &str) -> 
     }
 }
 
-fn require_not_suspended(principal: &AuthPrincipal) -> Result<(), Status> {
+pub(super) fn require_not_suspended(principal: &AuthPrincipal) -> Result<(), Status> {
     if principal.is_suspended() {
         Err(Status::permission_denied("tenant account suspended"))
     } else {
@@ -200,7 +202,7 @@ fn require_not_suspended(principal: &AuthPrincipal) -> Result<(), Status> {
     }
 }
 
-fn require_min_client_version(
+pub(super) fn require_min_client_version(
     state: &CoordinatorState,
     principal: &AuthPrincipal,
     metadata: &tonic::metadata::MetadataMap,
@@ -245,7 +247,7 @@ fn trial_violation_to_status(v: TrialLimitViolation) -> Status {
     }
 }
 
-fn require_trial_within_limits(
+pub(super) fn require_trial_within_limits(
     state: &CoordinatorState,
     principal: &AuthPrincipal,
 ) -> Result<(), Status> {
@@ -281,7 +283,7 @@ fn parse_proto_token_role(raw: i32) -> Result<AuthRole, Status> {
     AuthRole::from_proto(proto_role).map_err(|e| Status::invalid_argument(e.to_string()))
 }
 
-fn principal_namespace(principal: &AuthPrincipal) -> &str {
+pub(super) fn principal_namespace(principal: &AuthPrincipal) -> &str {
     match principal {
         AuthPrincipal::Legacy => LEGACY_NAMESPACE,
         AuthPrincipal::Tenant { tenant_id, .. } => tenant_id.as_str(),
@@ -290,11 +292,11 @@ fn principal_namespace(principal: &AuthPrincipal) -> &str {
     }
 }
 
-fn principal_max_pin_bytes(principal: &AuthPrincipal) -> Option<u64> {
+pub(super) fn principal_max_pin_bytes(principal: &AuthPrincipal) -> Option<u64> {
     principal.quotas().map(|q| q.max_session_pin_bytes)
 }
 
-fn register_principal_cas_quota(state: &CoordinatorState, principal: &AuthPrincipal) {
+pub(super) fn register_principal_cas_quota(state: &CoordinatorState, principal: &AuthPrincipal) {
     if let AuthPrincipal::Tenant {
         tenant_id, quotas, ..
     } = principal
@@ -303,7 +305,7 @@ fn register_principal_cas_quota(state: &CoordinatorState, principal: &AuthPrinci
     }
 }
 
-async fn post_record_visibility_quota_check(
+pub(super) async fn post_record_visibility_quota_check(
     state: &Arc<CoordinatorState>,
     namespace: &str,
     skip_digests: Vec<String>,
@@ -332,7 +334,7 @@ async fn post_record_visibility_quota_check(
     }
 }
 
-fn is_digest_visible_to(state: &CoordinatorState, namespace: &str, digest: &str) -> bool {
+pub(super) fn is_digest_visible_to(state: &CoordinatorState, namespace: &str, digest: &str) -> bool {
     match &state.cas_visibility {
         Some(vis) => vis.is_visible(namespace, digest),
         None => !state.is_multi_tenant(),
@@ -361,7 +363,7 @@ fn existing_action_outputs_present_in_cas(
     true
 }
 
-fn record_visibility_blob_status(
+pub(super) fn record_visibility_blob_status(
     state: &CoordinatorState,
     namespace: &str,
     digest: &str,
@@ -486,7 +488,7 @@ fn non_system_tenant_opt(ns: &str) -> Option<String> {
     (!ns.is_empty() && ns != PUBLIC_NAMESPACE && ns != LEGACY_NAMESPACE).then(|| ns.to_string())
 }
 
-fn cas_err_to_status(err: CasError) -> Status {
+pub(super) fn cas_err_to_status(err: CasError) -> Status {
     match err {
         CasError::InvalidDigest(msg) | CasError::Codec(msg) => Status::invalid_argument(msg),
         CasError::ChunkTooLarge { actual, max } => {
@@ -500,7 +502,7 @@ fn cas_err_to_status(err: CasError) -> Status {
     }
 }
 
-fn cas_err_to_status_recorded(
+pub(super) fn cas_err_to_status_recorded(
     admin_events: &AdminEventRingBuffer,
     context: &str,
     err: CasError,
@@ -11085,6 +11087,15 @@ where
         })
             .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES),
+        transport.auth_interceptor.clone(),
+    );
+
+    let build_script_svc = tonic::service::interceptor::InterceptedService::new(
+        BuildScriptCacheServiceServer::new(BuildScriptCacheServiceImpl {
+            state: Arc::clone(&state),
+        })
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES),
         transport.auth_interceptor,
     );
 
@@ -11116,6 +11127,7 @@ where
         .add_service(usage_svc)
         .add_service(build_telemetry_svc)
         .add_service(prewarm_svc)
+        .add_service(build_script_svc)
         .serve_with_incoming_shutdown(incoming, shutdown_signal)
         .await;
 
