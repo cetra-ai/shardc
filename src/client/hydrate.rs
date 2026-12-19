@@ -21,7 +21,8 @@ use crate::client::daemon::{
 use crate::client::shadow::ShadowFileLock;
 use crate::config::Config;
 use crate::stub::{
-    MAX_EXEC_STUB_BYTES, StubArtifactKind, StubMetadata, read_exec_stub_file, read_stub_file,
+    MAX_EXEC_STUB_BYTES, MAX_PE_EXEC_STUB_BYTES, StubArtifactKind, StubMetadata,
+    read_exec_stub_file, read_stub_file,
 };
 
 /// Distinguishes the local compiler/driver invocation being prepared for hydration.
@@ -4143,6 +4144,17 @@ async fn discover_stubs_recursively(root: PathBuf) -> Vec<HydrateTarget> {
                 continue;
             };
             let file_len = meta.len();
+            let is_unix_exec_stub_candidate = file_len > 0
+                && file_len <= MAX_EXEC_STUB_BYTES as u64
+                && crate::platform::metadata_is_unix_executable(&meta);
+            let is_pe_exec_stub_candidate = file_len
+                >= (64 + crate::stub::PE_EXEC_STUB_FOOTER_LEN) as u64
+                && file_len <= MAX_PE_EXEC_STUB_BYTES as u64
+                && entry
+                    .path()
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
             if file_len == crate::stub::STUB_FILE_LEN as u64 {
                 if let Ok(Some(stub)) = read_stub_file(entry.path()) {
                     targets.push(HydrateTarget {
@@ -4150,9 +4162,7 @@ async fn discover_stubs_recursively(root: PathBuf) -> Vec<HydrateTarget> {
                         stub,
                     });
                 }
-            } else if file_len > 0
-                && file_len as usize <= MAX_EXEC_STUB_BYTES
-                && crate::platform::metadata_is_unix_executable(&meta)
+            } else if (is_unix_exec_stub_candidate || is_pe_exec_stub_candidate)
                 && let Ok(Some(exec_meta)) = read_exec_stub_file(entry.path())
             {
                 targets.push(HydrateTarget {
@@ -7381,5 +7391,70 @@ pub fn extra_marker_for_svh_diff(_input: TokenStream) -> TokenStream {
         let _ = shutdown_tx.send(());
         let _ = daemon_task.await;
         server_task.abort();
+    }
+}
+
+#[cfg(test)]
+mod pe_stub_discovery_tests {
+    use super::*;
+    use crate::stub::{ExecStubMetadata, write_pe_exec_stub_atomic};
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn discover_stubs_recursively_finds_pe_exec_stub_exe_and_ignores_regular_exe() {
+        let dir = TempDir::new().unwrap();
+        let mut dummy_trampoline = vec![0x90u8; 2048];
+        dummy_trampoline[0..2].copy_from_slice(b"MZ");
+
+        let real_bytes = b"MZ-real-windows-test-binary";
+        let digest = blake3::hash(real_bytes).to_hex().to_string();
+        let meta = ExecStubMetadata {
+            digest: digest.clone(),
+            size_bytes: real_bytes.len() as u64,
+            coordinator_url: "https://coord.example.com:9876".to_string(),
+        };
+
+        let pe_stub_path = dir.path().join("deps/my_test-1234.exe");
+        write_pe_exec_stub_atomic(
+            &pe_stub_path,
+            &dummy_trampoline,
+            &meta,
+            Some("x86_64-pc-windows-msvc"),
+        )
+        .unwrap();
+
+        let upper_pe_stub_path = dir.path().join("MY_BIN.EXE");
+        write_pe_exec_stub_atomic(&upper_pe_stub_path, &dummy_trampoline, &meta, None).unwrap();
+
+        let regular_exe_path = dir.path().join("deps/regular.exe");
+        let mut regular_pe = vec![0u8; 2048];
+        regular_pe[0..2].copy_from_slice(b"MZ");
+        std::fs::write(&regular_exe_path, &regular_pe).unwrap();
+
+        // A file with PE stub bytes but non-.exe extension should not be discovered as a PE stub.
+        let non_exe_path = dir.path().join("deps/not_an_exe.bin");
+        write_pe_exec_stub_atomic(&non_exe_path, &dummy_trampoline, &meta, None).unwrap();
+
+        let targets = discover_stubs_recursively(dir.path().to_path_buf()).await;
+        let expected_stub = StubMetadata {
+            digest,
+            size_bytes: real_bytes.len() as u64,
+            is_executable: true,
+            artifact_kind: StubArtifactKind::Other,
+            linked_glibc: None,
+        };
+        assert_eq!(
+            targets,
+            vec![
+                HydrateTarget {
+                    path: lexical_normalize(&upper_pe_stub_path),
+                    stub: expected_stub.clone(),
+                },
+                HydrateTarget {
+                    path: lexical_normalize(&pe_stub_path),
+                    stub: expected_stub,
+                },
+            ]
+        );
     }
 }

@@ -1,5 +1,5 @@
 use std::fs::{self, FileTimes};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use tempfile::NamedTempFile;
@@ -92,6 +92,45 @@ pub const EXEC_STUB_HEADER: &str = "# SHARDC_EXEC_STUB_V1";
 pub const MAX_EXEC_STUB_BYTES: usize = 512;
 pub const MAX_EXEC_STUB_SHEBANG_PATH_BYTES: usize = 120;
 
+pub const PE_EXEC_STUB_MAGIC: &[u8; 16] = b"SHARDC_PE_STUBV1";
+pub const PE_EXEC_STUB_FOOTER_LEN: usize = 20; // u32 LE payload_len + 16-byte magic
+pub const MAX_PE_EXEC_STUB_TRAILER_BYTES: usize = 4096;
+pub const MAX_PE_EXEC_STUB_BYTES: usize = 256 * 1024;
+pub const PE_EXEC_STUB_INTERNAL_SUBCOMMAND: &str = "__internal-exec-stub";
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+pub const EMBEDDED_PE_TRAMPOLINE: Option<&[u8]> =
+    Some(include_bytes!(concat!(env!("OUT_DIR"), "/pe_trampoline.exe")));
+
+#[cfg(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
+pub const EMBEDDED_PE_TRAMPOLINE: Option<&[u8]> = None;
+
+#[derive(Debug, Clone, Copy)]
+pub enum ExecStubTarget<'a> {
+    UnixShebang {
+        shebang: &'a Path,
+        coordinator_url: &'a str,
+    },
+    WindowsPe {
+        trampoline: &'a [u8],
+        coordinator_url: &'a str,
+        target_hint: Option<&'a str>,
+    },
+}
+
+impl<'a> ExecStubTarget<'a> {
+    pub fn coordinator_url(&self) -> &'a str {
+        match self {
+            Self::UnixShebang {
+                coordinator_url, ..
+            }
+            | Self::WindowsPe {
+                coordinator_url, ..
+            } => coordinator_url,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecStubMetadata {
     pub digest: String,
@@ -102,7 +141,8 @@ pub struct ExecStubMetadata {
 /// Returns `true` for linked executable outputs eligible for `SHARDC_EXEC_STUB_V1`:
 /// `is_executable` is `true`, `!is_stub_eligible_output(rel_path)`, `!rel_path.contains(".dSYM/")`,
 /// filename does not contain `".so."` (versioned shared library), and extension is not one of
-/// `rlib | rmeta | so | dylib | dll | d | pdb | a | o | dwo | bc | wasm`.
+/// `rlib | rmeta | so | dylib | dll | lib | exp | d | pdb | a | o | dwo | bc | wasm`
+/// (case-insensitive).
 pub fn is_exec_stub_eligible_output(rel_path: &str, is_executable: bool) -> bool {
     if !is_executable || is_stub_eligible_output(rel_path) || rel_path.contains(".dSYM/") {
         return false;
@@ -114,14 +154,16 @@ pub fn is_exec_stub_eligible_output(rel_path: &str, is_executable: bool) -> bool
     if file_name.contains(".so.") {
         return false;
     }
-    if matches!(
-        path.extension().and_then(|e| e.to_str()),
-        Some(
+    if let Some(ext) = path.extension().and_then(|e| e.to_str())
+        && matches!(
+            ext.to_ascii_lowercase().as_str(),
             "rlib"
                 | "rmeta"
                 | "so"
                 | "dylib"
                 | "dll"
+                | "lib"
+                | "exp"
                 | "d"
                 | "pdb"
                 | "a"
@@ -130,13 +172,13 @@ pub fn is_exec_stub_eligible_output(rel_path: &str, is_executable: bool) -> bool
                 | "bc"
                 | "wasm"
         )
-    ) {
+    {
         return false;
     }
     true
 }
 
-fn is_valid_exec_stub_coordinator_url(coordinator_url: &str) -> bool {
+pub fn is_valid_exec_stub_coordinator_url(coordinator_url: &str) -> bool {
     !coordinator_url.is_empty()
         && !coordinator_url
             .chars()
@@ -217,22 +259,284 @@ pub fn parse_exec_stub_bytes(bytes: &[u8]) -> Option<ExecStubMetadata> {
     })
 }
 
-/// Reads `path` (non-following via `symlink_metadata`, regular file `1..=MAX_EXEC_STUB_BYTES`)
-/// and returns `Ok(Some(meta))` iff it is a valid `SHARDC_EXEC_STUB_V1` stub.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PeExecStubTrailer {
+    version: u32,
+    digest: String,
+    size_bytes: u64,
+    coordinator_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target_hint: Option<String>,
+    checksum: String,
+}
+
+/// Computes the 32-char lowercase hex BLAKE3 checksum over canonical `SHARDC_PE_STUB_V1` fields:
+/// `format!("SHARDC_PE_STUB_V1\ndigest={digest}\nsize={size_bytes}\ncoordinator={coordinator_url}\ntarget={}\n", target_hint.unwrap_or(""))`
+/// (first 16 bytes of BLAKE3 hash = 32 hex chars).
+pub fn compute_pe_exec_stub_checksum(
+    digest: &str,
+    size_bytes: u64,
+    coordinator_url: &str,
+    target_hint: Option<&str>,
+) -> String {
+    let payload = format!(
+        "SHARDC_PE_STUB_V1\ndigest={digest}\nsize={size_bytes}\ncoordinator={coordinator_url}\ntarget={}\n",
+        target_hint.unwrap_or("")
+    );
+    let hash = blake3::hash(payload.as_bytes());
+    hash.to_hex().as_str()[..32].to_string()
+}
+
+/// Encodes a `SHARDC_PE_STUB_V1` Windows PE thin-binary stub from `trampoline` and `meta`:
+/// `[trampoline][trailer_json][payload_len:u32 LE][PE_EXEC_STUB_MAGIC]`.
+pub fn encode_pe_exec_stub_bytes(
+    trampoline: &[u8],
+    meta: &ExecStubMetadata,
+    target_hint: Option<&str>,
+) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(
+        trampoline.len() >= 64 && trampoline.starts_with(b"MZ"),
+        "invalid PE trampoline: expected >= 64 bytes starting with MZ (got {} bytes)",
+        trampoline.len()
+    );
+    anyhow::ensure!(
+        !trampoline.ends_with(PE_EXEC_STUB_MAGIC),
+        "PE trampoline already ends with SHARDC_PE_STUB_V1 magic"
+    );
+    CasStore::validate_digest(&meta.digest)?;
+    anyhow::ensure!(
+        is_valid_exec_stub_coordinator_url(&meta.coordinator_url),
+        "invalid SHARDC_PE_STUB_V1 coordinator URL: {:?}",
+        meta.coordinator_url
+    );
+    if let Some(hint) = target_hint {
+        anyhow::ensure!(
+            crate::toolchain::validate_toolchain_spec(hint),
+            "invalid SHARDC_PE_STUB_V1 target hint: {:?}",
+            hint
+        );
+    }
+
+    let checksum = compute_pe_exec_stub_checksum(
+        &meta.digest,
+        meta.size_bytes,
+        &meta.coordinator_url,
+        target_hint,
+    );
+    let trailer = PeExecStubTrailer {
+        version: 1,
+        digest: meta.digest.clone(),
+        size_bytes: meta.size_bytes,
+        coordinator_url: meta.coordinator_url.clone(),
+        target_hint: target_hint.map(str::to_string),
+        checksum,
+    };
+    let trailer_json = serde_json::to_vec(&trailer)?;
+    anyhow::ensure!(
+        !trailer_json.is_empty() && trailer_json.len() <= MAX_PE_EXEC_STUB_TRAILER_BYTES,
+        "SHARDC_PE_STUB_V1 trailer JSON length {} out of bounds (1..={})",
+        trailer_json.len(),
+        MAX_PE_EXEC_STUB_TRAILER_BYTES
+    );
+    let total_len = trampoline.len() + trailer_json.len() + PE_EXEC_STUB_FOOTER_LEN;
+    anyhow::ensure!(
+        total_len <= MAX_PE_EXEC_STUB_BYTES,
+        "rendered SHARDC_PE_STUB_V1 exceeds {} bytes ({} bytes)",
+        MAX_PE_EXEC_STUB_BYTES,
+        total_len
+    );
+
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(trampoline);
+    out.extend_from_slice(&trailer_json);
+    out.extend_from_slice(&(trailer_json.len() as u32).to_le_bytes());
+    out.extend_from_slice(PE_EXEC_STUB_MAGIC);
+    Ok(out)
+}
+
+/// Returns `true` when `bytes` has a PE `MZ` header and ends with the `SHARDC_PE_STUBV1` magic footer.
+pub fn has_pe_exec_stub_magic_bytes(bytes: &[u8]) -> bool {
+    bytes.len() >= 64 + PE_EXEC_STUB_FOOTER_LEN
+        && bytes.starts_with(b"MZ")
+        && bytes.ends_with(PE_EXEC_STUB_MAGIC)
+}
+
+fn parse_pe_exec_stub_trailer_json(json_bytes: &[u8]) -> Option<ExecStubMetadata> {
+    let trailer: PeExecStubTrailer = serde_json::from_slice(json_bytes).ok()?;
+    if trailer.version != 1 {
+        return None;
+    }
+    CasStore::validate_digest(&trailer.digest).ok()?;
+    if !is_valid_exec_stub_coordinator_url(&trailer.coordinator_url) {
+        return None;
+    }
+    if let Some(ref hint) = trailer.target_hint
+        && !crate::toolchain::validate_toolchain_spec(hint)
+    {
+        return None;
+    }
+    if trailer.checksum.len() != 32
+        || !trailer
+            .checksum
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    let expected_checksum = compute_pe_exec_stub_checksum(
+        &trailer.digest,
+        trailer.size_bytes,
+        &trailer.coordinator_url,
+        trailer.target_hint.as_deref(),
+    );
+    if trailer.checksum != expected_checksum {
+        return None;
+    }
+    Some(ExecStubMetadata {
+        digest: trailer.digest,
+        size_bytes: trailer.size_bytes,
+        coordinator_url: trailer.coordinator_url,
+    })
+}
+
+/// Strictly parses and verifies a `SHARDC_PE_STUB_V1` stub byte slice.
+pub fn parse_pe_exec_stub_bytes(bytes: &[u8]) -> Option<ExecStubMetadata> {
+    if bytes.len() > MAX_PE_EXEC_STUB_BYTES || !has_pe_exec_stub_magic_bytes(bytes) {
+        return None;
+    }
+    let len_start = bytes.len() - PE_EXEC_STUB_FOOTER_LEN;
+    let payload_len =
+        u32::from_le_bytes(bytes[len_start..len_start + 4].try_into().ok()?) as usize;
+    if payload_len == 0 || payload_len > MAX_PE_EXEC_STUB_TRAILER_BYTES {
+        return None;
+    }
+    if bytes.len() < 64 + PE_EXEC_STUB_FOOTER_LEN + payload_len {
+        return None;
+    }
+    let end = len_start;
+    let start = end - payload_len;
+    parse_pe_exec_stub_trailer_json(&bytes[start..end])
+}
+
+/// Atomically writes a `SHARDC_PE_STUB_V1` PE stub file at `dest`.
+pub fn write_pe_exec_stub_atomic(
+    dest: &Path,
+    trampoline: &[u8],
+    meta: &ExecStubMetadata,
+    target_hint: Option<&str>,
+) -> anyhow::Result<()> {
+    let encoded = encode_pe_exec_stub_bytes(trampoline, meta, target_hint)?;
+    let parent = normalized_parent(dest);
+    fs::create_dir_all(parent)?;
+
+    let mut tmp = NamedTempFile::new_in(parent)?;
+    tmp.write_all(&encoded)?;
+    tmp.as_file_mut().flush()?;
+    crate::platform::set_file_unix_mode(tmp.as_file(), 0o755)?;
+    tmp.persist(dest).map_err(|e| e.error)?;
+    Ok(())
+}
+
+/// Fast O(1) tail-probe checking whether `path` (regular file, non-following) starts with `MZ`
+/// and ends with `SHARDC_PE_STUBV1`. Intentionally imposes NO upper file size cap so oversized
+/// tampered stubs are still detected fail-closed.
+pub fn has_pe_exec_stub_magic_file(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() || meta.len() < (64 + PE_EXEC_STUB_FOOTER_LEN) as u64 {
+        return false;
+    }
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let Ok(open_meta) = file.metadata() else {
+        return false;
+    };
+    if open_meta.len() < (64 + PE_EXEC_STUB_FOOTER_LEN) as u64 {
+        return false;
+    }
+    let mut head = [0u8; 2];
+    if file.read_exact(&mut head).is_err() || &head != b"MZ" {
+        return false;
+    }
+    if file
+        .seek(SeekFrom::End(-(PE_EXEC_STUB_FOOTER_LEN as i64)))
+        .is_err()
+    {
+        return false;
+    }
+    let mut footer = [0u8; PE_EXEC_STUB_FOOTER_LEN];
+    if file.read_exact(&mut footer).is_err() {
+        return false;
+    }
+    &footer[4..] == PE_EXEC_STUB_MAGIC
+}
+
+fn read_pe_exec_stub_from_open_file(
+    file: &mut fs::File,
+    file_len: u64,
+) -> anyhow::Result<Option<ExecStubMetadata>> {
+    if file_len < (64 + PE_EXEC_STUB_FOOTER_LEN) as u64 || file_len > MAX_PE_EXEC_STUB_BYTES as u64
+    {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let mut head = [0u8; 2];
+    if file.read_exact(&mut head).is_err() || &head != b"MZ" {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::End(-(PE_EXEC_STUB_FOOTER_LEN as i64)))?;
+    let mut footer = [0u8; PE_EXEC_STUB_FOOTER_LEN];
+    if file.read_exact(&mut footer).is_err() || &footer[4..] != PE_EXEC_STUB_MAGIC {
+        return Ok(None);
+    }
+    let payload_len =
+        u32::from_le_bytes(footer[0..4].try_into().expect("4-byte slice")) as usize;
+    if payload_len == 0
+        || payload_len > MAX_PE_EXEC_STUB_TRAILER_BYTES
+        || file_len < (64 + PE_EXEC_STUB_FOOTER_LEN + payload_len) as u64
+    {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::End(
+        -((PE_EXEC_STUB_FOOTER_LEN + payload_len) as i64),
+    ))?;
+    let mut trailer_bytes = vec![0u8; payload_len];
+    file.read_exact(&mut trailer_bytes)?;
+    Ok(parse_pe_exec_stub_trailer_json(&trailer_bytes))
+}
+
+/// Reads `path` (non-following via `symlink_metadata`, regular file `1..=MAX_PE_EXEC_STUB_BYTES`)
+/// and returns `Ok(Some(meta))` iff it is a valid `SHARDC_EXEC_STUB_V1` or `SHARDC_PE_STUB_V1` stub.
 pub fn read_exec_stub_file(path: &Path) -> anyhow::Result<Option<ExecStubMetadata>> {
     let meta = fs::symlink_metadata(path)?;
-    if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > MAX_EXEC_STUB_BYTES as u64 {
+    if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > MAX_PE_EXEC_STUB_BYTES as u64
+    {
         return Ok(None);
     }
 
-    let file = fs::File::open(path)?;
-    let mut buf = Vec::with_capacity(MAX_EXEC_STUB_BYTES + 1);
-    file.take((MAX_EXEC_STUB_BYTES + 1) as u64)
-        .read_to_end(&mut buf)?;
-    if buf.is_empty() || buf.len() > MAX_EXEC_STUB_BYTES {
+    let mut file = fs::File::open(path)?;
+    let open_len = file.metadata()?.len();
+    if open_len == 0 || open_len > MAX_PE_EXEC_STUB_BYTES as u64 {
         return Ok(None);
     }
-    Ok(parse_exec_stub_bytes(&buf))
+    if open_len <= MAX_EXEC_STUB_BYTES as u64 {
+        let mut buf = Vec::with_capacity(MAX_EXEC_STUB_BYTES + 1);
+        (&file)
+            .take((MAX_EXEC_STUB_BYTES + 1) as u64)
+            .read_to_end(&mut buf)?;
+        if buf.is_empty() {
+            return Ok(None);
+        }
+        if buf.len() <= MAX_EXEC_STUB_BYTES {
+            return Ok(parse_exec_stub_bytes(&buf).or_else(|| parse_pe_exec_stub_bytes(&buf)));
+        }
+        let current_len = file.metadata()?.len();
+        return read_pe_exec_stub_from_open_file(&mut file, current_len);
+    }
+    read_pe_exec_stub_from_open_file(&mut file, open_len)
 }
 
 /// Validates that `shebang_path` is absolute, UTF-8, `<= MAX_EXEC_STUB_SHEBANG_PATH_BYTES`,
@@ -479,40 +783,86 @@ fn read_matching_stub_mtime(
         );
     }
     let file_len = stub_meta.len();
-    if file_len == 0 || file_len > MAX_EXEC_STUB_BYTES as u64 {
+    if file_len == 0 || file_len > MAX_PE_EXEC_STUB_BYTES as u64 {
         return Ok(None);
     }
 
-    let file = fs::File::open(stub_path)?;
-    let orig_mtime = file.metadata()?.modified()?;
-    let mut buf = Vec::with_capacity(MAX_EXEC_STUB_BYTES + 1);
-    file.take((MAX_EXEC_STUB_BYTES + 1) as u64)
-        .read_to_end(&mut buf)?;
-    if buf.len() == STUB_FILE_LEN {
-        if let Ok(on_disk) = decode_stub(&buf) {
-            if on_disk.digest != expected_digest {
-                anyhow::bail!(
-                    "on-disk stub digest mismatch at {}: expected {}, found {}",
-                    stub_path.display(),
-                    expected_digest,
-                    on_disk.digest
-                );
-            }
-            return Ok(Some(orig_mtime));
-        }
+    let mut file = fs::File::open(stub_path)?;
+    let open_meta = file.metadata()?;
+    let orig_mtime = open_meta.modified()?;
+    let open_len = open_meta.len();
+    if open_len == 0 || open_len > MAX_PE_EXEC_STUB_BYTES as u64 {
+        return Ok(None);
     }
-    if buf.len() <= MAX_EXEC_STUB_BYTES {
-        if let Some(exec_meta) = parse_exec_stub_bytes(&buf) {
-            if exec_meta.digest != expected_digest {
+
+    if open_len <= MAX_EXEC_STUB_BYTES as u64 {
+        let mut buf = Vec::with_capacity(MAX_EXEC_STUB_BYTES + 1);
+        (&file)
+            .take((MAX_EXEC_STUB_BYTES + 1) as u64)
+            .read_to_end(&mut buf)?;
+        if buf.len() == STUB_FILE_LEN {
+            if let Ok(on_disk) = decode_stub(&buf) {
+                if on_disk.digest != expected_digest {
+                    anyhow::bail!(
+                        "on-disk stub digest mismatch at {}: expected {}, found {}",
+                        stub_path.display(),
+                        expected_digest,
+                        on_disk.digest
+                    );
+                }
+                return Ok(Some(orig_mtime));
+            }
+        }
+        if buf.len() <= MAX_EXEC_STUB_BYTES {
+            if let Some(exec_meta) = parse_exec_stub_bytes(&buf) {
+                if exec_meta.digest != expected_digest {
+                    anyhow::bail!(
+                        "on-disk exec stub digest mismatch at {}: expected {}, found {}",
+                        stub_path.display(),
+                        expected_digest,
+                        exec_meta.digest
+                    );
+                }
+                return Ok(Some(orig_mtime));
+            }
+            if let Some(pe_meta) = parse_pe_exec_stub_bytes(&buf) {
+                if pe_meta.digest != expected_digest {
+                    anyhow::bail!(
+                        "on-disk PE exec stub digest mismatch at {}: expected {}, found {}",
+                        stub_path.display(),
+                        expected_digest,
+                        pe_meta.digest
+                    );
+                }
+                return Ok(Some(orig_mtime));
+            }
+            return Ok(None);
+        }
+        let current_len = file.metadata()?.len();
+        if let Some(pe_meta) = read_pe_exec_stub_from_open_file(&mut file, current_len)? {
+            if pe_meta.digest != expected_digest {
                 anyhow::bail!(
-                    "on-disk exec stub digest mismatch at {}: expected {}, found {}",
+                    "on-disk PE exec stub digest mismatch at {}: expected {}, found {}",
                     stub_path.display(),
                     expected_digest,
-                    exec_meta.digest
+                    pe_meta.digest
                 );
             }
             return Ok(Some(orig_mtime));
         }
+        return Ok(None);
+    }
+
+    if let Some(pe_meta) = read_pe_exec_stub_from_open_file(&mut file, open_len)? {
+        if pe_meta.digest != expected_digest {
+            anyhow::bail!(
+                "on-disk PE exec stub digest mismatch at {}: expected {}, found {}",
+                stub_path.display(),
+                expected_digest,
+                pe_meta.digest
+            );
+        }
+        return Ok(Some(orig_mtime));
     }
     Ok(None)
 }
@@ -1242,5 +1592,199 @@ mod tests {
             "deps/fuel_core_wasm_executor-abc.wasm",
             true
         ));
+    }
+
+    #[test]
+    fn pe_exec_stub_roundtrip_tamper_rejection_tail_probe_and_hydrate_mtime() {
+        let dir = TempDir::new().unwrap();
+        let mut dummy_trampoline = vec![0x90u8; 2048];
+        dummy_trampoline[0..2].copy_from_slice(b"MZ");
+
+        let real_bin = b"MZ\x90\x00real-windows-pe-executable-bytes".to_vec();
+        let digest = sample_digest(&real_bin);
+        let meta = ExecStubMetadata {
+            digest: digest.clone(),
+            size_bytes: real_bin.len() as u64,
+            coordinator_url: "https://coord.example.com:9876".to_string(),
+        };
+
+        // 1. Roundtrip encode/parse (without and with target_hint).
+        let encoded =
+            encode_pe_exec_stub_bytes(&dummy_trampoline, &meta, Some("x86_64-pc-windows-msvc"))
+                .unwrap();
+        assert!(has_pe_exec_stub_magic_bytes(&encoded));
+        assert_eq!(parse_pe_exec_stub_bytes(&encoded), Some(meta.clone()));
+
+        // ExecStubTarget::coordinator_url() helper.
+        let target = ExecStubTarget::WindowsPe {
+            trampoline: &dummy_trampoline,
+            coordinator_url: &meta.coordinator_url,
+            target_hint: Some("x86_64-pc-windows-msvc"),
+        };
+        assert_eq!(target.coordinator_url(), "https://coord.example.com:9876");
+
+        // 2. Write atomically and verify tail-probing + read_exec_stub_file (> MAX_EXEC_STUB_BYTES).
+        let stub_path = dir.path().join("deps/my_test-abc123.exe");
+        write_pe_exec_stub_atomic(&stub_path, &dummy_trampoline, &meta, None).unwrap();
+        assert!(fs::symlink_metadata(&stub_path).unwrap().len() as usize > MAX_EXEC_STUB_BYTES);
+        assert!(has_pe_exec_stub_magic_file(&stub_path));
+        assert_eq!(read_exec_stub_file(&stub_path).unwrap(), Some(meta.clone()));
+        assert_eq!(read_stub_file(&stub_path).unwrap(), None);
+
+        // Also verify small PE stub (<= MAX_EXEC_STUB_BYTES) works via in-memory branch.
+        let mut small_trampoline = vec![0u8; 64];
+        small_trampoline[0..2].copy_from_slice(b"MZ");
+        let small_stub_path = dir.path().join("deps/small_test.exe");
+        write_pe_exec_stub_atomic(&small_stub_path, &small_trampoline, &meta, None).unwrap();
+        assert!(
+            fs::symlink_metadata(&small_stub_path).unwrap().len() as usize <= MAX_EXEC_STUB_BYTES
+        );
+        assert!(has_pe_exec_stub_magic_file(&small_stub_path));
+        assert_eq!(
+            read_exec_stub_file(&small_stub_path).unwrap(),
+            Some(meta.clone())
+        );
+
+        // 3. Regular non-stub PE MZ binary returns Ok(None) and has_pe_exec_stub_magic_file == false.
+        let regular_exe = dir.path().join("deps/regular.exe");
+        fs::write(&regular_exe, &real_bin).unwrap();
+        assert!(!has_pe_exec_stub_magic_file(&regular_exe));
+        assert_eq!(read_exec_stub_file(&regular_exe).unwrap(), None);
+
+        // 4. Tamper rejections:
+        let raw_stub = fs::read(&stub_path).unwrap();
+        let footer_pos = raw_stub.len() - PE_EXEC_STUB_FOOTER_LEN;
+        let payload_len =
+            u32::from_le_bytes(raw_stub[footer_pos..footer_pos + 4].try_into().unwrap()) as usize;
+        let trailer_start = footer_pos - payload_len;
+        let trailer_str = std::str::from_utf8(&raw_stub[trailer_start..footer_pos]).unwrap();
+
+        let rebuild_with_trailer = |tramp: &[u8], json: &[u8]| {
+            let mut out = tramp.to_vec();
+            out.extend_from_slice(json);
+            out.extend_from_slice(&(json.len() as u32).to_le_bytes());
+            out.extend_from_slice(PE_EXEC_STUB_MAGIC);
+            out
+        };
+
+        // 4a. Tampered checksum rejected.
+        let mut parsed_val: serde_json::Value = serde_json::from_str(trailer_str).unwrap();
+        parsed_val["checksum"] = serde_json::json!("0".repeat(32));
+        let bad_checksum =
+            rebuild_with_trailer(&dummy_trampoline, serde_json::to_vec(&parsed_val).unwrap().as_slice());
+        assert_eq!(parse_pe_exec_stub_bytes(&bad_checksum), None);
+
+        // 4b. Tampered digest rejected.
+        let mut parsed_val: serde_json::Value = serde_json::from_str(trailer_str).unwrap();
+        let alt_digest = sample_digest(b"different");
+        parsed_val["digest"] = serde_json::json!(alt_digest);
+        let bad_digest =
+            rebuild_with_trailer(&dummy_trampoline, serde_json::to_vec(&parsed_val).unwrap().as_slice());
+        assert_eq!(parse_pe_exec_stub_bytes(&bad_digest), None);
+
+        // 4c. Tampered version rejected (even if checksum matches!).
+        let mut parsed_val: serde_json::Value = serde_json::from_str(trailer_str).unwrap();
+        parsed_val["version"] = serde_json::json!(2);
+        let bad_version =
+            rebuild_with_trailer(&dummy_trampoline, serde_json::to_vec(&parsed_val).unwrap().as_slice());
+        assert_eq!(parse_pe_exec_stub_bytes(&bad_version), None);
+
+        // 4d. Tampered URL rejected (including invalid URL with whitespace and recomputed checksum).
+        let mut parsed_val: serde_json::Value = serde_json::from_str(trailer_str).unwrap();
+        parsed_val["coordinator_url"] = serde_json::json!("https://evil.example.com:9876");
+        let bad_url =
+            rebuild_with_trailer(&dummy_trampoline, serde_json::to_vec(&parsed_val).unwrap().as_slice());
+        assert_eq!(parse_pe_exec_stub_bytes(&bad_url), None);
+
+        let bad_ws_url = "https://coord.example.com/with space";
+        let ws_checksum = compute_pe_exec_stub_checksum(&meta.digest, meta.size_bytes, bad_ws_url, None);
+        let ws_json = serde_json::json!({
+            "version": 1,
+            "digest": meta.digest,
+            "size_bytes": meta.size_bytes,
+            "coordinator_url": bad_ws_url,
+            "checksum": ws_checksum,
+        });
+        let bad_ws_stub = rebuild_with_trailer(
+            &dummy_trampoline,
+            serde_json::to_vec(&ws_json).unwrap().as_slice(),
+        );
+        assert_eq!(parse_pe_exec_stub_bytes(&bad_ws_stub), None);
+
+        // 4e. Unknown JSON field rejected (#[serde(deny_unknown_fields)]).
+        let mut parsed_val: serde_json::Value = serde_json::from_str(trailer_str).unwrap();
+        parsed_val
+            .as_object_mut()
+            .unwrap()
+            .insert("exe_path".to_string(), serde_json::json!("C:\\evil.exe"));
+        let unknown_field_stub =
+            rebuild_with_trailer(&dummy_trampoline, serde_json::to_vec(&parsed_val).unwrap().as_slice());
+        assert_eq!(parse_pe_exec_stub_bytes(&unknown_field_stub), None);
+
+        // 4f. Oversized padding rejected by parse & read_exec_stub_file, while has_pe_exec_stub_magic_file detects it!
+        let mut oversized_tramp = vec![0x90u8; MAX_PE_EXEC_STUB_BYTES];
+        oversized_tramp[0..2].copy_from_slice(b"MZ");
+        let oversized_stub = rebuild_with_trailer(&oversized_tramp, trailer_str.as_bytes());
+        assert!(oversized_stub.len() > MAX_PE_EXEC_STUB_BYTES);
+        assert!(has_pe_exec_stub_magic_bytes(&oversized_stub));
+        assert_eq!(parse_pe_exec_stub_bytes(&oversized_stub), None);
+        let oversized_path = dir.path().join("deps/oversized.exe");
+        fs::write(&oversized_path, &oversized_stub).unwrap();
+        assert!(has_pe_exec_stub_magic_file(&oversized_path));
+        assert_eq!(read_exec_stub_file(&oversized_path).unwrap(), None);
+
+        // 5. hydrate_stub_from_file hydrates a PE stub on disk and preserves mtime.
+        let backdated = SystemTime::now() - Duration::from_secs(180);
+        {
+            let f = fs::OpenOptions::new().write(true).open(&stub_path).unwrap();
+            f.set_times(FileTimes::new().set_modified(backdated)).unwrap();
+        }
+        let exact_mtime = fs::metadata(&stub_path).unwrap().modified().unwrap();
+        let staged_cas = dir.path().join("cas-pe-blob");
+        fs::write(&staged_cas, &real_bin).unwrap();
+        let generic_meta = StubMetadata {
+            digest: digest.clone(),
+            size_bytes: real_bin.len() as u64,
+            is_executable: true,
+            artifact_kind: StubArtifactKind::Other,
+            linked_glibc: None,
+        };
+        assert!(hydrate_stub_from_file(&stub_path, &generic_meta, &staged_cas, &digest, false).unwrap());
+        assert_eq!(fs::read(&stub_path).unwrap(), real_bin);
+        assert_eq!(fs::metadata(&stub_path).unwrap().modified().unwrap(), exact_mtime);
+        assert!(!has_pe_exec_stub_magic_file(&stub_path));
+        assert_eq!(read_exec_stub_file(&stub_path).unwrap(), None);
+        // Second call is idempotent Ok(false).
+        assert!(!hydrate_stub_from_file(&stub_path, &generic_meta, &staged_cas, &digest, false).unwrap());
+
+        // 6. Eligibility checks: reject .LIB/.EXP/.DLL/.PDB case-insensitively, accept .exe.
+        assert!(is_exec_stub_eligible_output("deps/my_test-1234.exe", true));
+        assert!(is_exec_stub_eligible_output("MY_BIN.EXE", true));
+        assert!(!is_exec_stub_eligible_output("deps/foo.LIB", true));
+        assert!(!is_exec_stub_eligible_output("deps/foo.lib", true));
+        assert!(!is_exec_stub_eligible_output("deps/foo.EXP", true));
+        assert!(!is_exec_stub_eligible_output("deps/foo.exp", true));
+        assert!(!is_exec_stub_eligible_output("deps/foo.DLL", true));
+        assert!(!is_exec_stub_eligible_output("deps/foo.PDB", true));
+    }
+
+    #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+    #[test]
+    fn embedded_pe_trampoline_is_valid_pe_and_roundtrips() {
+        let trampoline = EMBEDDED_PE_TRAMPOLINE
+            .expect("EMBEDDED_PE_TRAMPOLINE must be Some on x86_64-pc-windows-msvc");
+        assert!(trampoline.len() >= 64);
+        assert!(trampoline.starts_with(b"MZ"));
+        assert!(!trampoline.ends_with(PE_EXEC_STUB_MAGIC));
+
+        let real_bin = b"MZ-real-binary-payload";
+        let meta = ExecStubMetadata {
+            digest: sample_digest(real_bin),
+            size_bytes: real_bin.len() as u64,
+            coordinator_url: "https://coord.example.com:9876".to_string(),
+        };
+        let encoded =
+            encode_pe_exec_stub_bytes(trampoline, &meta, Some("x86_64-pc-windows-msvc")).unwrap();
+        assert_eq!(parse_pe_exec_stub_bytes(&encoded), Some(meta));
     }
 }
