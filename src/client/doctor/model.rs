@@ -338,13 +338,90 @@ pub fn probe_dir_writable_and_free_bytes(path: &Path) -> DirProbeResult {
         }
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_ADD_FILE, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, GetDiskFreeSpaceExW, OPEN_EXISTING,
+        };
+
+        let mut wide: Vec<u16> = target_dir.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return DirProbeResult {
+                checked_path: target_dir,
+                writable: false,
+                free_bytes: None,
+                error: Some("directory path contains interior NUL byte".to_string()),
+            };
+        }
+        wide.push(0);
+
+        // SAFETY: `wide` is a NUL-terminated UTF-16 path; `CreateFileW` opens an existing
+        // directory handle with `FILE_ADD_FILE` access (read-only probe, creates zero files).
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_ADD_FILE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null_mut(),
+            )
+        };
+        let (writable, mut err_msg) = if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+            // SAFETY: `handle` is a valid Win32 handle returned by `CreateFileW`.
+            unsafe {
+                CloseHandle(handle);
+            }
+            (true, None)
+        } else {
+            (
+                false,
+                Some(format!(
+                    "directory is not writable: {}",
+                    std::io::Error::last_os_error()
+                )),
+            )
+        };
+
+        let mut free_bytes_avail: u64 = 0;
+        // SAFETY: `wide` is a NUL-terminated UTF-16 path and `free_bytes_avail` is stack-allocated.
+        let free_bytes = if unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free_bytes_avail,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        } != 0
+        {
+            Some(free_bytes_avail)
+        } else {
+            let space_err = std::io::Error::last_os_error();
+            if err_msg.is_none() {
+                err_msg = Some(format!("GetDiskFreeSpaceExW failed: {space_err}"));
+            }
+            None
+        };
+
+        DirProbeResult {
+            checked_path: target_dir,
+            writable,
+            free_bytes,
+            error: err_msg,
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
     {
         DirProbeResult {
             checked_path: target_dir,
             writable: false,
             free_bytes: None,
-            error: Some("directory probe is only implemented on unix".to_string()),
+            error: Some("directory probe is only implemented on unix and windows".to_string()),
         }
     }
 }
@@ -462,6 +539,19 @@ mod tests {
         let file_res = probe_dir_writable_and_free_bytes(&file_path);
         assert!(!file_res.writable);
         assert!(file_res.error.is_some());
+    }
+
+    #[test]
+    fn probe_dir_writable_and_free_bytes_reports_writable_tempdir_and_free_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let res = probe_dir_writable_and_free_bytes(tmp.path());
+        assert_eq!(res.checked_path, tmp.path());
+        assert!(res.writable, "expected writable tempdir: {res:?}");
+        assert!(
+            res.free_bytes.is_some_and(|b| b > 0),
+            "expected positive free_bytes: {res:?}"
+        );
+        assert!(res.error.is_none(), "expected no error: {res:?}");
     }
 
     #[test]
