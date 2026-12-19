@@ -1307,6 +1307,14 @@ pub struct CollectedEnvResult {
     /// NOT hard-denied, NOT already allowlisted/from_build_script/explicitly forwarded,
     /// and blocked specifically by `is_secret_env(key)`.
     pub blocked_secret_keys: Vec<String>,
+    /// Sorted, deduplicated keys from direct `.rs` `env!`/`option_env!` scanning or
+    /// `options.learned_keys` that are present in `client_env`, not forwarded (not
+    /// allowlisted, on-demand test env, build-script env, explicitly forwarded, or
+    /// clippy env), and will not be sent remotely (either hard-denied, blocked by
+    /// `!is_auto_forward_allowed_env`, or skipped because `options.auto_discovery == false`).
+    /// Used to defer early `JobPipelinedMetadata` emission so `EnvDepMismatch` can
+    /// trigger a clean local fallback before releasing `.rmeta` to Cargo.
+    pub blocked_unforwardable_env_keys: Vec<String>,
     /// True when the crate's `.rs` files directly reference `env!`/`option_env!` for
     /// `CARGO_MANIFEST_DIR`, `CARGO_MANIFEST_PATH`, or `OUT_DIR`, OR when
     /// `direct_extern_crates` includes `rust_embed` / `rust_embed_impl`.
@@ -1446,6 +1454,19 @@ pub fn collect_normalized_env_with_clippy_options(
             .iter()
             .any(|c| matches!(*c, "rust_embed" | "rust_embed_impl"));
 
+    let mut direct_or_learned_keys: HashSet<String> =
+        rs_scan.discovered_keys.iter().cloned().collect();
+    direct_or_learned_keys.extend(options.learned_keys.iter().cloned());
+    let matches_direct_or_learned = |k: &str| -> bool {
+        if cfg!(windows) {
+            direct_or_learned_keys
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(k))
+        } else {
+            direct_or_learned_keys.contains(k)
+        }
+    };
+
     let mut auto_discovered_keys: HashSet<String> = HashSet::new();
     let mut config_relative_keys: HashSet<String> = HashSet::new();
     if options.auto_discovery {
@@ -1465,10 +1486,16 @@ pub fn collect_normalized_env_with_clippy_options(
 
     let mut collected: BTreeMap<String, String> = BTreeMap::new();
     let mut blocked_secret_keys: BTreeSet<String> = BTreeSet::new();
+    let mut blocked_unforwardable_env_keys: BTreeSet<String> = BTreeSet::new();
 
     for (key, val) in client_env {
-        if is_hard_denied_env(key)
-            || is_clippy_env_key(key)
+        if is_hard_denied_env(key) {
+            if matches_direct_or_learned(key) {
+                blocked_unforwardable_env_keys.insert(key.clone());
+            }
+            continue;
+        }
+        if is_clippy_env_key(key)
             || (options.strip_rustc_bootstrap && key.eq_ignore_ascii_case("RUSTC_BOOTSTRAP"))
         {
             continue;
@@ -1482,6 +1509,11 @@ pub fn collect_normalized_env_with_clippy_options(
         let discovered = options.auto_discovery && auto_discovered_keys.contains(key);
 
         if !allowlisted && !on_demand && !from_build_script && !forwarded {
+            if matches_direct_or_learned(key)
+                && (!discovered || !is_auto_forward_allowed_env(key))
+            {
+                blocked_unforwardable_env_keys.insert(key.clone());
+            }
             if !discovered {
                 continue;
             }
@@ -1537,6 +1569,7 @@ pub fn collect_normalized_env_with_clippy_options(
             .map(|(key, value)| EnvVar { key, value })
             .collect(),
         blocked_secret_keys: blocked_secret_keys.into_iter().collect(),
+        blocked_unforwardable_env_keys: blocked_unforwardable_env_keys.into_iter().collect(),
         uses_canonical_path_env_macro,
         env_scan_truncated: rs_scan.truncated,
     }
@@ -3672,5 +3705,135 @@ pub fn dummy() {}
             map.get("CARGO_PKG_NAME").map(String::as_str),
             Some("win_macro")
         );
+    }
+
+    #[test]
+    fn collect_normalized_env_tracks_blocked_unforwardable_rs_and_learned_keys() {
+        let tmp = TempDir::new().unwrap();
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let lib_rs = src_dir.join("lib.rs");
+
+        // 1. Crate with env!("CARGO") and CARGO=/usr/bin/cargo in client_env:
+        // CARGO is NOT in env_vars, IS in blocked_unforwardable_env_keys.
+        fs::write(&lib_rs, r#"pub const C: &str = env!("CARGO");"#).unwrap();
+        let mut client_env = HashMap::new();
+        client_env.insert("CARGO".to_string(), "/usr/bin/cargo".to_string());
+        let res = collect_normalized_env_with_options(
+            &client_env,
+            Some(tmp.path()),
+            None,
+            &[],
+            &EnvDiscoveryOptions {
+                input_rs: Some(&lib_rs),
+                auto_discovery: true,
+                ..Default::default()
+            },
+        );
+        assert!(!res.env_vars.iter().any(|e| e.key == "CARGO"));
+        assert_eq!(res.blocked_unforwardable_env_keys, vec!["CARGO"]);
+
+        // 2. Crate with env!("CARGO") explicitly added to forward_env:
+        // CARGO IS in env_vars, NOT in blocked_unforwardable_env_keys.
+        let forward_cargo = vec!["CARGO".to_string()];
+        let res_fwd = collect_normalized_env_with_options(
+            &client_env,
+            Some(tmp.path()),
+            None,
+            &forward_cargo,
+            &EnvDiscoveryOptions {
+                input_rs: Some(&lib_rs),
+                auto_discovery: true,
+                ..Default::default()
+            },
+        );
+        assert!(res_fwd.env_vars.iter().any(|e| e.key == "CARGO"));
+        assert!(res_fwd.blocked_unforwardable_env_keys.is_empty());
+
+        // 3. Crate with learned_keys = ["CARGO"] (no direct .rs match) and CARGO in client_env:
+        // CARGO IS in blocked_unforwardable_env_keys.
+        fs::write(&lib_rs, "pub fn f() {}").unwrap();
+        let learned = vec!["CARGO".to_string()];
+        let res_learned = collect_normalized_env_with_options(
+            &client_env,
+            Some(tmp.path()),
+            None,
+            &[],
+            &EnvDiscoveryOptions {
+                input_rs: Some(&lib_rs),
+                learned_keys: &learned,
+                auto_discovery: true,
+                ..Default::default()
+            },
+        );
+        assert!(!res_learned.env_vars.iter().any(|e| e.key == "CARGO"));
+        assert_eq!(res_learned.blocked_unforwardable_env_keys, vec!["CARGO"]);
+
+        // 4. Crate with env!("MY_SECRET_TOKEN") and MY_SECRET_TOKEN=xyz in client_env:
+        // present in both blocked_secret_keys and blocked_unforwardable_env_keys.
+        fs::write(&lib_rs, r#"pub const S: &str = env!("MY_SECRET_TOKEN");"#).unwrap();
+        let mut secret_env = HashMap::new();
+        secret_env.insert("MY_SECRET_TOKEN".to_string(), "xyz".to_string());
+        let res_secret = collect_normalized_env_with_options(
+            &secret_env,
+            Some(tmp.path()),
+            None,
+            &[],
+            &EnvDiscoveryOptions {
+                input_rs: Some(&lib_rs),
+                auto_discovery: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(res_secret.blocked_secret_keys, vec!["MY_SECRET_TOKEN"]);
+        assert_eq!(
+            res_secret.blocked_unforwardable_env_keys,
+            vec!["MY_SECRET_TOKEN"]
+        );
+
+        // 5. Crate with env!("CARGO") when CARGO is NOT in client_env:
+        // NOT in blocked_unforwardable_env_keys.
+        fs::write(&lib_rs, r#"pub const C: &str = env!("CARGO");"#).unwrap();
+        let empty_env = HashMap::new();
+        let res_absent = collect_normalized_env_with_options(
+            &empty_env,
+            Some(tmp.path()),
+            None,
+            &[],
+            &EnvDiscoveryOptions {
+                input_rs: Some(&lib_rs),
+                auto_discovery: true,
+                ..Default::default()
+            },
+        );
+        assert!(res_absent.blocked_unforwardable_env_keys.is_empty());
+
+        // 6. Crate with auto_discovery: false, learned_keys = ["MY_BUILD_VAR"],
+        // and MY_BUILD_VAR=1 in client_env (not in forward_env):
+        // MY_BUILD_VAR is NOT in env_vars, IS in blocked_unforwardable_env_keys,
+        // and blocked_secret_keys remains empty.
+        fs::write(&lib_rs, r#"pub const S: &str = env!("MY_SECRET_TOKEN");"#).unwrap();
+        let mut no_auto_env = HashMap::new();
+        no_auto_env.insert("MY_BUILD_VAR".to_string(), "1".to_string());
+        no_auto_env.insert("MY_SECRET_TOKEN".to_string(), "xyz".to_string());
+        let learned_build = vec!["MY_BUILD_VAR".to_string()];
+        let res_no_auto = collect_normalized_env_with_options(
+            &no_auto_env,
+            Some(tmp.path()),
+            None,
+            &[],
+            &EnvDiscoveryOptions {
+                input_rs: Some(&lib_rs),
+                learned_keys: &learned_build,
+                auto_discovery: false,
+                ..Default::default()
+            },
+        );
+        assert!(!res_no_auto.env_vars.iter().any(|e| e.key == "MY_BUILD_VAR"));
+        assert_eq!(
+            res_no_auto.blocked_unforwardable_env_keys,
+            vec!["MY_BUILD_VAR"]
+        );
+        assert!(res_no_auto.blocked_secret_keys.is_empty());
     }
 }

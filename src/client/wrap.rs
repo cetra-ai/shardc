@@ -2579,6 +2579,7 @@ async fn run_wrap_traced(
     let mut normalized_env = env_result.env_vars;
     let mut uses_canonical_path_env_macro = env_result.uses_canonical_path_env_macro;
     let mut env_scan_truncated = env_result.env_scan_truncated;
+    let mut has_blocked_unforwardable_env = !env_result.blocked_unforwardable_env_keys.is_empty();
 
     let crate_time_key: Option<String> = classified.crate_name.as_deref().map(|name| {
         crate_time_key(
@@ -2829,6 +2830,7 @@ async fn run_wrap_traced(
                 normalized_env = updated.env_vars;
                 uses_canonical_path_env_macro = updated.uses_canonical_path_env_macro;
                 env_scan_truncated = updated.env_scan_truncated;
+                has_blocked_unforwardable_env = !updated.blocked_unforwardable_env_keys.is_empty();
                 current_env_ws_rel = ws_rel.clone();
             }
 
@@ -2972,9 +2974,10 @@ async fn run_wrap_traced(
             let attempt_outcome = 'reactive: loop {
                 let reject_manifest_path_env_dep = !preserve_manifest_env_paths
                     && (is_test_crate || daemon_can_mount_real_manifest);
-                let defer_pipelined_metadata = (!preserve_manifest_env_paths
-                    || (out_dir_env.is_some() && !preserve_out_dir_env_path))
-                    && (uses_canonical_path_env_macro || env_scan_truncated);
+                let defer_pipelined_metadata = has_blocked_unforwardable_env
+                    || ((!preserve_manifest_env_paths
+                        || (out_dir_env.is_some() && !preserve_out_dir_env_path))
+                        && (uses_canonical_path_env_macro || env_scan_truncated));
                 let (stream_tx, mut stream_rx) =
                     tokio::sync::mpsc::channel::<ExecuteRemoteStreamEvent>(8);
                 let mut stream_closed = false;
@@ -3581,6 +3584,24 @@ async fn run_wrap_traced(
                         {
                             keys.push("OUT_DIR".to_string());
                         }
+                        if !pipelined_learned_hints.env_dep_mismatch_keys.is_empty() {
+                            let _ = record_learned_env_and_warn_secrets(
+                                dc,
+                                &learned_env_key,
+                                &pipelined_learned_hints.env_dep_mismatch_keys,
+                                &learned_keys,
+                                client_env,
+                            )
+                            .await;
+                            for k in &pipelined_learned_hints.env_dep_mismatch_keys {
+                                if crate::client::env::get_env_for_platform(client_env, k)
+                                    .is_some()
+                                    && !crate::client::env::is_auto_forward_allowed_env(k)
+                                {
+                                    keys.push(k.clone());
+                                }
+                            }
+                        }
                         keys.sort();
                         keys.dedup();
                         if !keys.is_empty() {
@@ -3641,6 +3662,8 @@ async fn run_wrap_traced(
                             normalized_env = updated.env_vars;
                             uses_canonical_path_env_macro = updated.uses_canonical_path_env_macro;
                             env_scan_truncated = updated.env_scan_truncated;
+                            has_blocked_unforwardable_env =
+                                !updated.blocked_unforwardable_env_keys.is_empty();
                             req.normalized_env = normalized_env.clone();
                             let remap_args = portable_canonical_remap_args(
                                 manifest_dir,
@@ -3739,6 +3762,8 @@ async fn run_wrap_traced(
                             normalized_env = updated.env_vars;
                             uses_canonical_path_env_macro = updated.uses_canonical_path_env_macro;
                             env_scan_truncated = updated.env_scan_truncated;
+                            has_blocked_unforwardable_env =
+                                !updated.blocked_unforwardable_env_keys.is_empty();
                             req.normalized_env = normalized_env.clone();
                             let remap_args = portable_canonical_remap_args(
                                 manifest_dir,
@@ -3840,6 +3865,8 @@ async fn run_wrap_traced(
                             normalized_env = updated.env_vars;
                             uses_canonical_path_env_macro = updated.uses_canonical_path_env_macro;
                             env_scan_truncated = updated.env_scan_truncated;
+                            has_blocked_unforwardable_env =
+                                !updated.blocked_unforwardable_env_keys.is_empty();
                             req.normalized_env = normalized_env.clone();
                             let remap_args = portable_canonical_remap_args(
                                 manifest_dir,
@@ -3961,6 +3988,8 @@ async fn run_wrap_traced(
                                     uses_canonical_path_env_macro =
                                         updated.uses_canonical_path_env_macro;
                                     env_scan_truncated = updated.env_scan_truncated;
+                                    has_blocked_unforwardable_env =
+                                        !updated.blocked_unforwardable_env_keys.is_empty();
                                     req.normalized_env = normalized_env.clone();
                                     env_retry_count += 1;
                                     continue 'reactive;
@@ -6220,7 +6249,7 @@ pub(crate) async fn record_learned_env_and_warn_secrets(
 ) -> Vec<String> {
     let mut learnable = Vec::new();
     for k in missing_env_keys {
-        if !client_env.contains_key(k) {
+        if crate::client::env::get_env_for_platform(client_env, k).is_none() {
             continue;
         }
         if is_auto_forward_allowed_env(k) {
@@ -16957,6 +16986,7 @@ mod tests {
                         manifest_env_key: Some("CARGO_MANIFEST_DIR"),
                         canonical_src_path_leak: true,
                         canonical_out_path_leak: true,
+                        env_dep_mismatch_keys: Vec::new(),
                     }
                 );
                 assert_eq!(
@@ -17046,10 +17076,189 @@ mod tests {
                         manifest_env_key: Some("CARGO_MANIFEST_DIR"),
                         canonical_src_path_leak: true,
                         canonical_out_path_leak: false,
+                        env_dep_mismatch_keys: Vec::new(),
                     }
                 );
             }
             _ => panic!("expected Completed for output_blobs .d when pipelined_emitted is Some"),
+        }
+    }
+
+    #[test]
+    fn try_finalize_remote_keeps_svh_consistent_rlib_on_env_dep_mismatch_when_pipelined_emitted() {
+        let tmp = TempDir::new().unwrap();
+        let src_root = tmp.path().join("src");
+        let emit_root = tmp.path().join("emit");
+        fs::create_dir_all(&src_root).unwrap();
+        fs::create_dir_all(&emit_root).unwrap();
+
+        let dag_store = DagStore::new(tmp.path().join("dag"));
+        let rmeta_bytes = b"pipelined-rmeta-svh";
+        let rlib_bytes = b"remote-rlib-matching-svh";
+        let dep_bytes =
+            b"/__shardc__/emit/libutil.rlib: /__shardc__/src/lib.rs\n# env-dep:CARGO=/__shardc__/bin/shardc-cargo-locate\n";
+
+        let rmeta_digest = blake3::hash(rmeta_bytes).to_hex().to_string();
+        let rlib_digest = blake3::hash(rlib_bytes).to_hex().to_string();
+        let dep_digest = blake3::hash(dep_bytes).to_hex().to_string();
+
+        let rmeta_emit_path = emit_root.join("libutil.rmeta");
+        fs::write(&rmeta_emit_path, rmeta_bytes).unwrap();
+        let pipelined_emitted = EmittedPipelinedMetadata {
+            rel_path: PathBuf::from("libutil.rmeta"),
+            digest: rmeta_digest.clone(),
+            rewritten_artifact_path: rmeta_emit_path.display().to_string(),
+        };
+
+        let mut output_blobs = HashMap::new();
+        output_blobs.insert(rmeta_digest.clone(), rmeta_bytes.to_vec());
+        output_blobs.insert(rlib_digest.clone(), rlib_bytes.to_vec());
+        output_blobs.insert(dep_digest.clone(), dep_bytes.to_vec());
+
+        let mapping = PathMapping {
+            src_root: src_root.clone(),
+            out_dir_root: None,
+            emit_root: emit_root.clone(),
+            dep_dirs: Vec::new(),
+            native_dirs: Vec::new(),
+            canonical_manifest_dir: None,
+            canonical_ws_root: None,
+            ws_manifest_host_path: None,
+            clippy_conf_root: None,
+            synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
+        };
+        let mut client_env = HashMap::new();
+        client_env.insert("CARGO".to_string(), "/usr/bin/cargo".to_string());
+
+        let make_remote_res = || {
+            Ok(RemoteDaemonOutcome::Completed {
+                result: ActionResult {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    outputs: vec![
+                        OutputFile {
+                            rel_path: "libutil.rmeta".to_string(),
+                            digest: rmeta_digest.clone(),
+                            size_bytes: rmeta_bytes.len() as u64,
+                            is_executable: false,
+                        },
+                        OutputFile {
+                            rel_path: "libutil.rlib".to_string(),
+                            digest: rlib_digest.clone(),
+                            size_bytes: rlib_bytes.len() as u64,
+                            is_executable: false,
+                        },
+                        OutputFile {
+                            rel_path: "util.d".to_string(),
+                            digest: dep_digest.clone(),
+                            size_bytes: dep_bytes.len() as u64,
+                            is_executable: false,
+                        },
+                    ],
+                    linked_glibc: None,
+                    orig_compile_ms: 0,
+                    orig_worker_speed_score: 0.0,
+                    embeds_canonical_src_path: false,
+                    embeds_canonical_out_path: false,
+                },
+                output_blobs: output_blobs.clone(),
+                staged_output_files: HashMap::new(),
+                cas_pinned_digests: HashSet::new(),
+                uds_claim_guard: None,
+                from_action_cache: false,
+                was_sharded: false,
+                cas_retained: false,
+                stats: Default::default(),
+            })
+        };
+
+        // 1. With pipelined_emitted = Some(...), keep SVH-consistent remote .rlib and truthful .d.
+        let outcome = try_finalize_remote(
+            make_remote_res(),
+            &mapping,
+            Some(&src_root),
+            &src_root,
+            &client_env,
+            &dag_store,
+            &[],
+            &[],
+            Some(&pipelined_emitted),
+            false,
+            false,
+            None,
+            false,
+            false,
+            true,
+            true,
+            true,
+            None,
+            None,
+            false,
+            &HashMap::new(),
+            None,
+            None,
+        );
+        match outcome {
+            FinalizeRemoteOutcome::Completed {
+                output,
+                pipelined_learned_hints,
+            } => {
+                assert_eq!(output.exit_code, 0);
+                assert_eq!(
+                    pipelined_learned_hints.env_dep_mismatch_keys,
+                    vec!["CARGO".to_string()]
+                );
+                assert_eq!(
+                    fs::read(emit_root.join("libutil.rlib")).unwrap(),
+                    rlib_bytes
+                );
+                let rewritten_d = fs::read_to_string(emit_root.join("util.d")).unwrap();
+                assert!(
+                    rewritten_d.contains("# env-dep:CARGO=/__shardc__/bin/shardc-cargo-locate\n"),
+                    "unexpected .d contents: {rewritten_d}"
+                );
+            }
+            _ => panic!("expected Completed when pipelined_emitted is Some"),
+        }
+
+        // 2. With pipelined_emitted = None, EnvDepMismatch falls back cleanly.
+        let fallback_outcome = try_finalize_remote(
+            make_remote_res(),
+            &mapping,
+            Some(&src_root),
+            &src_root,
+            &client_env,
+            &dag_store,
+            &[],
+            &[],
+            None,
+            false,
+            false,
+            None,
+            false,
+            false,
+            true,
+            true,
+            true,
+            None,
+            None,
+            false,
+            &HashMap::new(),
+            None,
+            None,
+        );
+        match fallback_outcome {
+            FinalizeRemoteOutcome::Fallback {
+                reason,
+                missing_env_keys,
+                ..
+            } => {
+                assert_eq!(reason.as_deref(), Some("materialize_env_dep_mismatch"));
+                assert_eq!(missing_env_keys, vec!["CARGO".to_string()]);
+            }
+            _ => panic!("expected Fallback when pipelined_emitted is None"),
         }
     }
 
