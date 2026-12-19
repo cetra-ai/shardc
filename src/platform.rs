@@ -305,7 +305,9 @@ pub fn file_identity_from_path(path: &Path) -> io::Result<FileIdentity> {
 
 #[cfg(any(windows, test))]
 fn strip_windows_verbatim_str(s: &str) -> Option<String> {
-    if s.len() >= 8 && s[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+    if let Some(prefix) = s.get(..8)
+        && prefix.eq_ignore_ascii_case(r"\\?\UNC\")
+    {
         return Some(format!(r"\\{}", &s[8..]));
     }
     s.strip_prefix(r"\\?\").map(str::to_string)
@@ -455,6 +457,8 @@ mod tests {
             Some(r"\\server\share\file.rs")
         );
         assert_eq!(strip_windows_verbatim_str(r"C:\src\main.rs"), None);
+        assert_eq!(strip_windows_verbatim_str(r"\\?\D:\é").as_deref(), Some(r"D:\é"));
+        assert_eq!(strip_windows_verbatim_str(r"C:\äää"), None);
 
         #[cfg(windows)]
         {

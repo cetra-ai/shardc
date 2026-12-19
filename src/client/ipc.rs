@@ -349,9 +349,10 @@ impl IpcListener {
                 .connect()
                 .await
             {
-                drop(self.next_server.take());
-                self.next_server =
+                let replacement =
                     create_pipe_server(&self.pipe_name, &self.sddl_wide, false).ok();
+                drop(self.next_server.take());
+                self.next_server = replacement;
                 return Err(e);
             }
             let connected = self.next_server.take().expect("pipe instance present");
