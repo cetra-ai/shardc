@@ -1013,6 +1013,9 @@ struct TempClientSection {
     allow_insecure_http_token: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     auth_token_file: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    daemon_socket: Option<PathBuf>,
+    cache_build_scripts: bool,
     upload_build_telemetry: bool,
 }
 
@@ -1055,12 +1058,16 @@ pub(crate) fn prepare_temp_client_toml(
         absolutize_non_empty(client_cfg.auth_token_file.as_deref(), cwd)
     };
 
+    let daemon_socket = absolutize_non_empty(client_cfg.daemon_socket.as_deref(), cwd);
+
     let toml_cfg = TempConfigToml {
         client: TempClientSection {
             coordinator_url: client_cfg.coordinator_url.clone(),
             tls_ca_cert,
             allow_insecure_http_token: client_cfg.allow_insecure_http_token,
             auth_token_file,
+            daemon_socket,
+            cache_build_scripts: client_cfg.cache_build_scripts,
             upload_build_telemetry: false,
         },
     };
@@ -2014,6 +2021,58 @@ mod tests {
         );
         assert!(!dir2.join("auth.token").exists());
         assert!(!parsed2.client.upload_build_telemetry);
+    }
+
+    #[test]
+    fn prepare_temp_client_toml_propagates_cache_build_scripts_and_absolutizes_daemon_socket() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("project");
+
+        // 1) cache_build_scripts = true and relative daemon_socket absolutized against cwd
+        let cfg_enabled = ClientConfig {
+            coordinator_url: "https://coord.example:9443".to_string(),
+            daemon_socket: Some(PathBuf::from("run/shardc.sock")),
+            cache_build_scripts: true,
+            ..Default::default()
+        };
+        let dir1 = tmp.path().join("enabled");
+        std::fs::create_dir_all(&dir1).unwrap();
+        let toml1 = prepare_temp_client_toml(&cfg_enabled, &dir1, &cwd).unwrap();
+        let loaded1 = crate::config::Config::load_with_env(Some(&toml1), &|_| None).unwrap();
+        assert!(loaded1.client.cache_build_scripts);
+        assert_eq!(
+            loaded1.client.daemon_socket,
+            Some(cwd.join("run/shardc.sock"))
+        );
+
+        // 2) cache_build_scripts = false and already-absolute daemon_socket preserved
+        let abs_sock = tmp.path().join("custom.sock");
+        let cfg_disabled = ClientConfig {
+            coordinator_url: "https://coord.example:9443".to_string(),
+            daemon_socket: Some(abs_sock.clone()),
+            cache_build_scripts: false,
+            ..Default::default()
+        };
+        let dir2 = tmp.path().join("disabled");
+        std::fs::create_dir_all(&dir2).unwrap();
+        let toml2 = prepare_temp_client_toml(&cfg_disabled, &dir2, &cwd).unwrap();
+        let loaded2 = crate::config::Config::load_with_env(Some(&toml2), &|_| None).unwrap();
+        assert!(!loaded2.client.cache_build_scripts);
+        assert_eq!(loaded2.client.daemon_socket, Some(abs_sock));
+
+        // 3) Empty daemon_socket omitted and loads as None
+        let cfg_empty_sock = ClientConfig {
+            coordinator_url: "https://coord.example:9443".to_string(),
+            daemon_socket: Some(PathBuf::new()),
+            cache_build_scripts: false,
+            ..Default::default()
+        };
+        let dir3 = tmp.path().join("empty_sock");
+        std::fs::create_dir_all(&dir3).unwrap();
+        let toml3 = prepare_temp_client_toml(&cfg_empty_sock, &dir3, &cwd).unwrap();
+        let loaded3 = crate::config::Config::load_with_env(Some(&toml3), &|_| None).unwrap();
+        assert!(!loaded3.client.cache_build_scripts);
+        assert_eq!(loaded3.client.daemon_socket, None);
     }
 
     #[test]
