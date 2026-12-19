@@ -29,7 +29,6 @@ RUN apt-get update \
         gcc \
         libc6-dev \
         binutils \
-        lld \
         pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
@@ -38,10 +37,13 @@ RUN install -d -m 0755 /etc/apt/keyrings \
     && chmod 0644 /etc/apt/keyrings/llvm-snapshot.asc \
     && echo "deb [signed-by=/etc/apt/keyrings/llvm-snapshot.asc] https://apt.llvm.org/bookworm/ llvm-toolchain-bookworm-${LLVM_VERSION} main" > /etc/apt/sources.list.d/llvm.list \
     && apt-get update \
-    && apt-get install -y --no-install-recommends clang-${LLVM_VERSION} llvm-${LLVM_VERSION} \
+    && apt-get install -y --no-install-recommends clang-${LLVM_VERSION} lld-${LLVM_VERSION} llvm-${LLVM_VERSION} \
     && rm -rf /var/lib/apt/lists/* \
     && ln -sf /usr/bin/clang-${LLVM_VERSION} /usr/bin/clang \
     && ln -sf /usr/bin/clang++-${LLVM_VERSION} /usr/bin/clang++ \
+    && ln -sf /usr/bin/ld.lld-${LLVM_VERSION} /usr/bin/ld.lld \
+    && ln -sf /usr/bin/ld64.lld-${LLVM_VERSION} /usr/bin/ld64.lld \
+    && ln -sf /usr/bin/lld-link-${LLVM_VERSION} /usr/bin/lld-link \
     && ln -sf /usr/bin/dsymutil-${LLVM_VERSION} /usr/bin/dsymutil \
     && ln -sf /usr/bin/llvm-ar-${LLVM_VERSION} /usr/bin/llvm-ar
 
@@ -72,6 +74,7 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
     && rustup target list --installed \
     && /usr/bin/cc --version \
     && clang --version \
+    && lld-link --version \
     && dsymutil --version \
     && llvm-ar --version
 

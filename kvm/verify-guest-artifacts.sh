@@ -305,6 +305,7 @@ PY
             /usr/bin/clang
             /usr/bin/ld.lld
             /usr/bin/ld64.lld
+            /usr/bin/lld-link
             /usr/bin/dsymutil
             /usr/bin/llvm-ar
         )
