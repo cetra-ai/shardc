@@ -117,6 +117,7 @@ const VERIFY_AND_PIN_AWAIT_TIMEOUT: Duration = Duration::from_secs(3);
 const VERIFY_AND_PIN_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const CLIENT_CAS_PIN_GRACE: Duration = Duration::ZERO;
 const MAX_LOCAL_CAS_BLOB_BYTES: u64 = 256 * 1024 * 1024;
+const FIND_MISSING_BLOBS_CHUNK_SIZE: usize = 4_096;
 
 pub(crate) fn parse_trial_limit_notice(status: &tonic::Status) -> Option<String> {
     if status.code() != Code::ResourceExhausted {
@@ -588,10 +589,33 @@ pub enum DaemonRequest {
     HydrateStubs {
         coordinator_url: String,
         targets: Vec<HydrateTarget>,
+        #[serde(default)]
+        build_id: Option<String>,
     },
     EnsureCasBlobs {
         coordinator_url: String,
         blobs: Vec<CasBlobRequest>,
+        #[serde(default)]
+        build_id: Option<String>,
+    },
+    FindMissingCasBlobs {
+        coordinator_url: String,
+        digests: Vec<String>,
+    },
+    IsTargetStubSweepNeeded {
+        coordinator_url: String,
+        target_root: PathBuf,
+        cas_epoch: String,
+        cas_eviction_seq: u64,
+    },
+    MarkTargetStubsSwept {
+        coordinator_url: String,
+        target_root: PathBuf,
+        cas_epoch: String,
+        cas_eviction_seq: u64,
+    },
+    TakeBuildMissingStubs {
+        build_id: String,
     },
     RecordCrateTime {
         key: String,
@@ -1131,6 +1155,15 @@ pub enum DaemonResponse {
     BuildScriptPublished {
         local_stored: bool,
         remote_stored: bool,
+    },
+    MissingCasBlobs {
+        missing_digests: Vec<String>,
+    },
+    TargetStubSweepNeeded {
+        needed: bool,
+    },
+    BuildMissingStubs {
+        missing_stubs_count: u32,
     },
     Ack,
     Info(DaemonInfo),
@@ -3579,6 +3612,8 @@ struct DaemonState {
     client_cas_dir: Option<PathBuf>,
     overlays_dir: PathBuf,
     in_flight_downloads: InFlightDownloadMap,
+    missing_stubs_builds: std::sync::Mutex<HashMap<String, (Instant, u32)>>,
+    swept_target_epochs: std::sync::Mutex<HashMap<(String, PathBuf), (String, u64)>>,
 }
 
 type ShadowNegativeCache = std::sync::Mutex<HashMap<(String, String, String), (String, Instant)>>;
@@ -3978,6 +4013,90 @@ impl DaemonState {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         guard.retain(|_, b| b.last_activity_at.elapsed() < max_age);
+        drop(guard);
+        let mut missing_guard = self
+            .missing_stubs_builds
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        missing_guard.retain(|_, (started, _)| started.elapsed() < max_age);
+    }
+
+    fn record_build_missing_stubs(&self, build_id: Option<&str>, count: usize) {
+        let Some(build_id) = build_id.filter(|s| !s.is_empty()) else {
+            return;
+        };
+        if count == 0 {
+            return;
+        }
+        let add = u32::try_from(count).unwrap_or(u32::MAX);
+        let mut map = self
+            .missing_stubs_builds
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let entry = map
+            .entry(build_id.to_string())
+            .or_insert_with(|| (Instant::now(), 0));
+        entry.0 = Instant::now();
+        entry.1 = entry.1.saturating_add(add);
+    }
+
+    fn take_build_missing_stubs(&self, build_id: &str) -> u32 {
+        if build_id.is_empty() {
+            return 0;
+        }
+        let mut map = self
+            .missing_stubs_builds
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        map.remove(build_id).map(|(_, count)| count).unwrap_or(0)
+    }
+
+    fn is_target_stub_sweep_needed(
+        &self,
+        coordinator_url: &str,
+        target_root: &Path,
+        cas_epoch: &str,
+        cas_eviction_seq: u64,
+    ) -> bool {
+        if cas_epoch.is_empty() {
+            return true;
+        }
+        let key = (
+            coordinator_url.to_string(),
+            lexical_normalize(target_root),
+        );
+        let map = self
+            .swept_target_epochs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        match map.get(&key) {
+            Some((prev_epoch, prev_seq)) => {
+                prev_epoch != cas_epoch || *prev_seq != cas_eviction_seq
+            }
+            None => true,
+        }
+    }
+
+    fn mark_target_stubs_swept(
+        &self,
+        coordinator_url: &str,
+        target_root: &Path,
+        cas_epoch: &str,
+        cas_eviction_seq: u64,
+    ) {
+        let key = (
+            coordinator_url.to_string(),
+            lexical_normalize(target_root),
+        );
+        let mut map = self
+            .swept_target_epochs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if cas_epoch.is_empty() {
+            map.remove(&key);
+        } else {
+            map.insert(key, (cas_epoch.to_string(), cas_eviction_seq));
+        }
     }
 
     fn is_verify_and_pin_unsupported(&self, coordinator_url: &str, channel_gen: u64) -> bool {
@@ -4030,6 +4149,13 @@ impl DaemonState {
                 &tenant_scope,
                 digests,
             );
+        }
+        {
+            let mut guard = self
+                .swept_target_epochs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            guard.retain(|(url, _), _| url != coordinator_url);
         }
     }
 
@@ -5762,6 +5888,8 @@ pub async fn run_daemon_with_shutdown(
         client_cas_dir,
         overlays_dir,
         in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+        swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
     });
 
     let tick_interval = idle_timeout
@@ -6400,6 +6528,7 @@ async fn handle_connection_with_guard(
                     missing_stubs,
                     stats,
                 } => {
+                    state.record_build_missing_stubs(build_id.as_deref(), missing_stubs.len());
                     let resp = DaemonResponse::ExecuteRemoteResult {
                         outcome: RemoteDaemonOutcomeWire::MissingStubs {
                             missing_stubs,
@@ -6481,6 +6610,7 @@ async fn handle_connection_with_guard(
         DaemonRequest::HydrateStubs {
             coordinator_url,
             targets,
+            build_id,
         } => {
             if targets.is_empty() {
                 write_json_frame(
@@ -6586,6 +6716,12 @@ async fn handle_connection_with_guard(
                 res = hydrate_fut => {
                     match res {
                         Ok(outcome) => {
+                            if let HydrateOutcome::MissingBlobs { ref missing_digests } = outcome {
+                                state.record_build_missing_stubs(
+                                    build_id.as_deref(),
+                                    missing_digests.len(),
+                                );
+                            }
                             write_json_frame(
                                 &mut write_half,
                                 &DaemonResponse::HydrateStubsResult { outcome },
@@ -6612,6 +6748,7 @@ async fn handle_connection_with_guard(
         DaemonRequest::EnsureCasBlobs {
             coordinator_url,
             blobs,
+            build_id,
         } => {
             let mut seen_sizes: HashMap<String, u64> = HashMap::with_capacity(blobs.len());
             let mut unique_reqs: Vec<CasBlobRequest> = Vec::with_capacity(blobs.len());
@@ -6805,6 +6942,12 @@ async fn handle_connection_with_guard(
                 res = ensure_fut => {
                     match res {
                         Ok((pinned, missing_digests, pin_guards)) => {
+                            if !missing_digests.is_empty() {
+                                state.record_build_missing_stubs(
+                                    build_id.as_deref(),
+                                    missing_digests.len(),
+                                );
+                            }
                             write_json_frame(
                                 &mut write_half,
                                 &DaemonResponse::EnsureCasBlobsResult {
@@ -7429,6 +7572,7 @@ async fn handle_connection_with_guard(
                     .unwrap_or_else(|p| p.into_inner());
                 reg.remove(&build_id);
             }
+            state.take_build_missing_stubs(&build_id);
             let finalized = {
                 let mut guard = state.build_telemetry.lock().await;
                 guard.finish_build(&build_id, exit_code, wall_ms, state.local_speed_score)
@@ -7912,6 +8056,160 @@ async fn handle_connection_with_guard(
                 }
             }
             write_json_frame(&mut write_half, &DaemonResponse::Ack).await?;
+        }
+
+        DaemonRequest::FindMissingCasBlobs {
+            coordinator_url,
+            digests,
+        } => {
+            let mut seen = HashSet::with_capacity(digests.len());
+            let mut unique_digests = Vec::with_capacity(digests.len());
+            for d in digests {
+                if !d.is_empty() && seen.insert(d.clone()) {
+                    unique_digests.push(d);
+                }
+            }
+            if unique_digests.is_empty() {
+                write_json_frame(
+                    &mut write_half,
+                    &DaemonResponse::MissingCasBlobs {
+                        missing_digests: Vec::new(),
+                    },
+                )
+                .await?;
+                return Ok(());
+            }
+
+            let mut found = None;
+            for rpc_attempt in 0..2 {
+                let (channel_gen, channel) =
+                    match state.get_or_connect_channel(&coordinator_url).await {
+                        Ok(ch) => ch,
+                        Err(err) => {
+                            write_json_frame(
+                                &mut write_half,
+                                &DaemonResponse::Error {
+                                    message: format!("FindMissingCasBlobs failed: {err:#}"),
+                                },
+                            )
+                            .await?;
+                            return Ok(());
+                        }
+                    };
+                let mut cas_client = CasServiceClient::new(channel)
+                    .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+                    .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+                let session_id = state
+                    .ensure_session_lease(&coordinator_url, channel_gen, &cas_client)
+                    .await;
+
+                let mut attempt_missing_set = HashSet::new();
+                let mut attempt_missing_digests = Vec::new();
+                let mut retry_transport = false;
+                for chunk in unique_digests.chunks(FIND_MISSING_BLOBS_CHUNK_SIZE) {
+                    match cas_client
+                        .find_missing_blobs(FindMissingBlobsRequest {
+                            digests: chunk.to_vec(),
+                            crates_io_hints: Vec::new(),
+                            session_id: session_id.clone(),
+                        })
+                        .await
+                    {
+                        Ok(resp) => {
+                            for d in resp.into_inner().missing_digests {
+                                if !d.is_empty() && attempt_missing_set.insert(d.clone()) {
+                                    attempt_missing_digests.push(d);
+                                }
+                            }
+                        }
+                        Err(status) => {
+                            if is_transport_status(&status) {
+                                state.evict_channel(&coordinator_url, channel_gen).await;
+                                if rpc_attempt == 0 {
+                                    retry_transport = true;
+                                    break;
+                                }
+                            }
+                            write_json_frame(
+                                &mut write_half,
+                                &DaemonResponse::Error {
+                                    message: format!("FindMissingCasBlobs failed: {status}"),
+                                },
+                            )
+                            .await?;
+                            return Ok(());
+                        }
+                    }
+                }
+                if retry_transport {
+                    continue;
+                }
+                found = Some((attempt_missing_set, attempt_missing_digests));
+                break;
+            }
+
+            let (missing_set, missing_digests) =
+                found.expect("FindMissingCasBlobs loop exits via break or return");
+            if !missing_digests.is_empty() {
+                state.invalidate_stale_digests(&coordinator_url, &missing_digests);
+            }
+            let present_digests: Vec<String> = unique_digests
+                .into_iter()
+                .filter(|d| !missing_set.contains(d))
+                .collect();
+            if !present_digests.is_empty() {
+                state.mark_remote_digests_known(&coordinator_url, present_digests);
+            }
+            write_json_frame(
+                &mut write_half,
+                &DaemonResponse::MissingCasBlobs { missing_digests },
+            )
+            .await?;
+        }
+
+        DaemonRequest::IsTargetStubSweepNeeded {
+            coordinator_url,
+            target_root,
+            cas_epoch,
+            cas_eviction_seq,
+        } => {
+            let needed = state.is_target_stub_sweep_needed(
+                &coordinator_url,
+                &target_root,
+                &cas_epoch,
+                cas_eviction_seq,
+            );
+            write_json_frame(
+                &mut write_half,
+                &DaemonResponse::TargetStubSweepNeeded { needed },
+            )
+            .await?;
+        }
+
+        DaemonRequest::MarkTargetStubsSwept {
+            coordinator_url,
+            target_root,
+            cas_epoch,
+            cas_eviction_seq,
+        } => {
+            state.mark_target_stubs_swept(
+                &coordinator_url,
+                &target_root,
+                &cas_epoch,
+                cas_eviction_seq,
+            );
+            write_json_frame(&mut write_half, &DaemonResponse::Ack).await?;
+        }
+
+        DaemonRequest::TakeBuildMissingStubs { build_id } => {
+            let missing_stubs_count = state.take_build_missing_stubs(&build_id);
+            write_json_frame(
+                &mut write_half,
+                &DaemonResponse::BuildMissingStubs {
+                    missing_stubs_count,
+                },
+            )
+            .await?;
         }
 
         DaemonRequest::GetInfo => {
@@ -12622,6 +12920,7 @@ async fn run_execute_shards_uds(
                         let stub_digests: Vec<String> =
                             missing_stubs.iter().map(|(digest, _)| digest.clone()).collect();
                         state.invalidate_stale_digests(coordinator_url, &stub_digests);
+                        state.record_build_missing_stubs(build_id, missing_stubs.len());
                         write_json_frame(
                             write_half,
                             &DaemonResponse::ExecuteShardsMissingStubs { missing_stubs },
@@ -16676,6 +16975,9 @@ impl DaemonClient {
             &DaemonRequest::HydrateStubs {
                 coordinator_url: coordinator_url.to_string(),
                 targets: targets.to_vec(),
+                build_id: std::env::var("SHARDC_BUILD_ID")
+                    .ok()
+                    .filter(|s| !s.is_empty()),
             },
         )
         .await?;
@@ -16704,6 +17006,9 @@ impl DaemonClient {
             &DaemonRequest::EnsureCasBlobs {
                 coordinator_url: coordinator_url.to_string(),
                 blobs,
+                build_id: std::env::var("SHARDC_BUILD_ID")
+                    .ok()
+                    .filter(|s| !s.is_empty()),
             },
         )
         .await?;
@@ -16729,7 +17034,90 @@ impl DaemonClient {
         }
     }
 
-    async fn send_local_bs_request(&self, req: &DaemonRequest) -> anyhow::Result<DaemonResponse> {
+    pub async fn find_missing_cas_blobs(
+        &self,
+        coordinator_url: &str,
+        digests: Vec<String>,
+    ) -> anyhow::Result<Vec<String>> {
+        if digests.is_empty() {
+            return Ok(Vec::new());
+        }
+        match self
+            .send_request(&DaemonRequest::FindMissingCasBlobs {
+                coordinator_url: coordinator_url.to_string(),
+                digests,
+            })
+            .await?
+        {
+            DaemonResponse::MissingCasBlobs { missing_digests } => Ok(missing_digests),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn is_target_stub_sweep_needed(
+        &self,
+        coordinator_url: &str,
+        target_root: &Path,
+        cas_epoch: &str,
+        cas_eviction_seq: u64,
+    ) -> anyhow::Result<bool> {
+        match self
+            .send_request(&DaemonRequest::IsTargetStubSweepNeeded {
+                coordinator_url: coordinator_url.to_string(),
+                target_root: target_root.to_path_buf(),
+                cas_epoch: cas_epoch.to_string(),
+                cas_eviction_seq,
+            })
+            .await?
+        {
+            DaemonResponse::TargetStubSweepNeeded { needed } => Ok(needed),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn mark_target_stubs_swept(
+        &self,
+        coordinator_url: &str,
+        target_root: &Path,
+        cas_epoch: &str,
+        cas_eviction_seq: u64,
+    ) -> anyhow::Result<()> {
+        match self
+            .send_request(&DaemonRequest::MarkTargetStubsSwept {
+                coordinator_url: coordinator_url.to_string(),
+                target_root: target_root.to_path_buf(),
+                cas_epoch: cas_epoch.to_string(),
+                cas_eviction_seq,
+            })
+            .await?
+        {
+            DaemonResponse::Ack => Ok(()),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn take_build_missing_stubs(&self, build_id: &str) -> anyhow::Result<u32> {
+        if build_id.is_empty() {
+            return Ok(0);
+        }
+        match self
+            .send_request(&DaemonRequest::TakeBuildMissingStubs {
+                build_id: build_id.to_string(),
+            })
+            .await?
+        {
+            DaemonResponse::BuildMissingStubs {
+                missing_stubs_count,
+            } => Ok(missing_stubs_count),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    async fn send_request(&self, req: &DaemonRequest) -> anyhow::Result<DaemonResponse> {
         let mut stream = IpcStream::connect(&self.socket_path)
             .await
             .with_context(|| {
@@ -16740,6 +17128,10 @@ impl DaemonClient {
             })?;
         write_json_frame(&mut stream, req).await?;
         read_json_frame(&mut stream).await
+    }
+
+    async fn send_local_bs_request(&self, req: &DaemonRequest) -> anyhow::Result<DaemonResponse> {
+        self.send_request(req).await
     }
 
     fn decode_local_bs_stored(resp: DaemonResponse) -> anyhow::Result<bool> {
@@ -19088,6 +19480,8 @@ esac
             client_cas_dir: None,
             overlays_dir: PathBuf::from("/tmp/shardc-test-overlays"),
             in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+            swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
         };
 
         let (c1, slots1) = state.try_claim_local_slot().expect("first claim");
@@ -19221,6 +19615,8 @@ esac
             client_cas_dir: None,
             overlays_dir: PathBuf::from("/tmp/shardc-test-overlays"),
             in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+            swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
         });
 
         // 1. Speculative permit blocks while a normal permit is held and wakes immediately on release.
@@ -19428,6 +19824,8 @@ esac
             client_cas_dir: None,
             overlays_dir: PathBuf::from("/tmp/shardc-test-overlays"),
             in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+            swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
         };
 
         // 1. Unit behavior: mark, check, forget, clear, and bounding.
@@ -20554,6 +20952,8 @@ esac
             client_cas_dir: None,
             overlays_dir: PathBuf::from("/tmp/shardc-test-overlays"),
             in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+            swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -41991,6 +42391,8 @@ esac
             client_cas_dir: Some(cas_dir.clone()),
             overlays_dir: overlays_dir.clone(),
             in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+            swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
         });
 
         let uds_listener = UnixListener::bind(&sock_path).unwrap();
@@ -42283,6 +42685,8 @@ esac
                 client_cas_dir: cdir,
                 overlays_dir: sub_dir.join("overlays"),
                 in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
+                missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+                swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
             })
         };
 
@@ -42689,6 +43093,8 @@ esac
                 client_cas_dir: Some(cas_dir),
                 overlays_dir: sub_dir.join("overlays"),
                 in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
+                missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+                swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
             });
             let uds_listener = UnixListener::bind(&sock_path).unwrap();
             let srv = Arc::clone(&state);
@@ -43302,6 +43708,8 @@ esac
                 client_cas_dir: Some(cas_dir),
                 overlays_dir: sub_dir.join("overlays"),
                 in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
+                missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+                swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
             });
             let uds_listener = UnixListener::bind(&sock_path).unwrap();
             let srv = Arc::clone(&state);
@@ -43551,6 +43959,440 @@ esac
         task_a.abort();
         task_b.abort();
         coord_task.abort();
+    }
+
+    #[derive(Clone)]
+    struct SweepMockCas {
+        present_digests: Arc<std::sync::Mutex<HashSet<String>>>,
+        recorded_requests: Arc<std::sync::Mutex<Vec<FindMissingBlobsRequest>>>,
+        queued_statuses: Arc<std::sync::Mutex<VecDeque<tonic::Status>>>,
+    }
+
+    impl SweepMockCas {
+        fn new(present: impl IntoIterator<Item = String>) -> Self {
+            Self {
+                present_digests: Arc::new(std::sync::Mutex::new(present.into_iter().collect())),
+                recorded_requests: Arc::new(std::sync::Mutex::new(Vec::new())),
+                queued_statuses: Arc::new(std::sync::Mutex::new(VecDeque::new())),
+            }
+        }
+    }
+
+    #[tonic::async_trait]
+    impl crate::proto::cas_service_server::CasService for SweepMockCas {
+        async fn find_missing_blobs(
+            &self,
+            request: tonic::Request<FindMissingBlobsRequest>,
+        ) -> Result<tonic::Response<crate::proto::FindMissingBlobsResponse>, tonic::Status>
+        {
+            if let Some(status) = self.queued_statuses.lock().unwrap().pop_front() {
+                return Err(status);
+            }
+            let inner = request.into_inner();
+            self.recorded_requests.lock().unwrap().push(inner.clone());
+            let present = self.present_digests.lock().unwrap();
+            let missing_digests = inner
+                .digests
+                .into_iter()
+                .filter(|d| !present.contains(d))
+                .collect();
+            Ok(tonic::Response::new(
+                crate::proto::FindMissingBlobsResponse { missing_digests },
+            ))
+        }
+
+        async fn upload_blob(
+            &self,
+            _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+        ) -> Result<tonic::Response<crate::proto::UploadBlobResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        type UploadBlobLiveStream =
+            ReceiverStream<Result<crate::proto::UploadBlobLiveAck, tonic::Status>>;
+
+        async fn upload_blob_live(
+            &self,
+            _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+        ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        type DownloadBlobStream = ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+        async fn download_blob(
+            &self,
+            _request: tonic::Request<DownloadBlobRequest>,
+        ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn batch_upload_blobs(
+            &self,
+            _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+        ) -> Result<tonic::Response<crate::proto::BatchUploadBlobsResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        type BatchDownloadBlobsStream =
+            ReceiverStream<Result<crate::proto::BatchDownloadBlobEvent, tonic::Status>>;
+
+        async fn batch_download_blobs(
+            &self,
+            _request: tonic::Request<BatchDownloadBlobsRequest>,
+        ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn renew_session_lease(
+            &self,
+            _request: tonic::Request<RenewSessionLeaseRequest>,
+        ) -> Result<tonic::Response<crate::proto::RenewSessionLeaseResponse>, tonic::Status>
+        {
+            Ok(tonic::Response::new(
+                crate::proto::RenewSessionLeaseResponse {
+                    ttl_secs: 300,
+                    lease_created: true,
+                },
+            ))
+        }
+
+        async fn release_session_lease(
+            &self,
+            _request: tonic::Request<ReleaseSessionLeaseRequest>,
+        ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status>
+        {
+            Ok(tonic::Response::new(
+                crate::proto::ReleaseSessionLeaseResponse {},
+            ))
+        }
+
+        async fn get_presigned_download_urls(
+            &self,
+            _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+        ) -> Result<tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn request_presigned_upload_urls(
+            &self,
+            _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+        ) -> Result<tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn confirm_presigned_uploads(
+            &self,
+            _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+        ) -> Result<tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+    }
+
+    async fn spawn_sweep_test_daemon(
+        dir: &Path,
+    ) -> (
+        Arc<DaemonState>,
+        DaemonClient,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::net::UnixListener;
+
+        let state = make_daemon_state_for_test(dir);
+        let sock_path = dir.join("daemon.sock");
+        let uds_listener = UnixListener::bind(&sock_path).unwrap();
+        let srv = Arc::clone(&state);
+        let uds_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = uds_listener.accept().await else {
+                    break;
+                };
+                let s = Arc::clone(&srv);
+                tokio::spawn(async move {
+                    let _ = handle_connection_with_guard(s, stream, None).await;
+                });
+            }
+        });
+        (state, DaemonClient::for_socket(&sock_path), uds_task)
+    }
+
+    async fn spawn_sweep_mock_cas(
+        cas: SweepMockCas,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use crate::proto::cas_service_server::CasServiceServer;
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(cas))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+        (coord_url, task)
+    }
+
+    #[tokio::test]
+    async fn find_missing_cas_blobs_bypasses_known_remote_digests_and_invalidates_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = SweepMockCas::new(["present-new".to_string()]);
+        let (coord_url, cas_task) = spawn_sweep_mock_cas(cas.clone()).await;
+        let (state, client, uds_task) = spawn_sweep_test_daemon(dir.path()).await;
+
+        state.mark_remote_digests_known(&coord_url, std::iter::once("stale-missing".to_string()));
+        state.mark_target_stubs_swept(&coord_url, dir.path(), "ep-1", 0);
+        assert!(state.is_remote_digest_known(&coord_url, "stale-missing"));
+        assert!(!state.is_target_stub_sweep_needed(&coord_url, dir.path(), "ep-1", 0));
+
+        assert!(
+            client
+                .find_missing_cas_blobs(&coord_url, Vec::new())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(cas.recorded_requests.lock().unwrap().is_empty());
+
+        let missing = client
+            .find_missing_cas_blobs(
+                &coord_url,
+                vec![
+                    "stale-missing".to_string(),
+                    "present-new".to_string(),
+                    String::new(),
+                    "stale-missing".to_string(),
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing, vec!["stale-missing".to_string()]);
+
+        let reqs = cas.recorded_requests.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(
+            reqs[0].digests,
+            vec!["stale-missing".to_string(), "present-new".to_string()]
+        );
+        assert!(!reqs[0].session_id.is_empty());
+
+        assert!(!state.is_remote_digest_known(&coord_url, "stale-missing"));
+        assert!(state.is_remote_digest_known(&coord_url, "present-new"));
+        assert!(state.is_target_stub_sweep_needed(&coord_url, dir.path(), "ep-1", 0));
+
+        uds_task.abort();
+        cas_task.abort();
+    }
+
+    #[tokio::test]
+    async fn find_missing_cas_blobs_chunks_large_digest_lists() {
+        let dir = tempfile::tempdir().unwrap();
+        let total = FIND_MISSING_BLOBS_CHUNK_SIZE + 5;
+        let miss_a = "d-00001".to_string();
+        let miss_b = format!("d-{:05}", FIND_MISSING_BLOBS_CHUNK_SIZE + 2);
+        let mut all_digests = Vec::with_capacity(total);
+        let mut present = Vec::with_capacity(total);
+        for i in 0..total {
+            let d = format!("d-{i:05}");
+            if d != miss_a && d != miss_b {
+                present.push(d.clone());
+            }
+            all_digests.push(d);
+        }
+
+        let cas = SweepMockCas::new(present);
+        let (coord_url, cas_task) = spawn_sweep_mock_cas(cas.clone()).await;
+        let (_state, client, uds_task) = spawn_sweep_test_daemon(dir.path()).await;
+
+        let missing = client
+            .find_missing_cas_blobs(&coord_url, all_digests)
+            .await
+            .unwrap();
+        assert_eq!(missing, vec![miss_a, miss_b]);
+
+        let reqs = cas.recorded_requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].digests.len(), FIND_MISSING_BLOBS_CHUNK_SIZE);
+        assert_eq!(reqs[1].digests.len(), 5);
+
+        uds_task.abort();
+        cas_task.abort();
+    }
+
+    #[tokio::test]
+    async fn find_missing_cas_blobs_retries_once_on_transport_error_and_errors_when_unreachable() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = SweepMockCas::new(["d-ok".to_string()]);
+        cas.queued_statuses
+            .lock()
+            .unwrap()
+            .push_back(tonic::Status::unavailable("simulated transport drop"));
+        let (coord_url, cas_task) = spawn_sweep_mock_cas(cas.clone()).await;
+        let (state, client, uds_task) = spawn_sweep_test_daemon(dir.path()).await;
+
+        let (initial_gen, _) = state.get_or_connect_channel(&coord_url).await.unwrap();
+        let missing = client
+            .find_missing_cas_blobs(&coord_url, vec!["d-miss".to_string(), "d-ok".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(missing, vec!["d-miss".to_string()]);
+        assert_eq!(cas.recorded_requests.lock().unwrap().len(), 1);
+        let (after_gen, _) = state.get_or_connect_channel(&coord_url).await.unwrap();
+        assert!(after_gen > initial_gen);
+
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_url = format!("http://{}", dead_listener.local_addr().unwrap());
+        drop(dead_listener);
+        let err = client
+            .find_missing_cas_blobs(&dead_url, vec!["d-miss".to_string()])
+            .await;
+        assert!(err.is_err());
+
+        uds_task.abort();
+        cas_task.abort();
+    }
+
+    #[tokio::test]
+    async fn target_stub_sweep_watermark_skips_matching_epoch_seq_and_invalidates_on_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, client, uds_task) = spawn_sweep_test_daemon(dir.path()).await;
+        let coord_a = "http://coord-a:50051";
+        let coord_b = "http://coord-b:50051";
+        let target_a = dir.path().join("target").join("shardc");
+        let target_a_unnorm = dir.path().join("target").join(".").join("shardc");
+
+        assert!(
+            client
+                .is_target_stub_sweep_needed(coord_a, &target_a, "ep-1", 0)
+                .await
+                .unwrap()
+        );
+
+        client
+            .mark_target_stubs_swept(coord_a, &target_a, "ep-1", 0)
+            .await
+            .unwrap();
+        assert!(
+            !client
+                .is_target_stub_sweep_needed(coord_a, &target_a, "ep-1", 0)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !client
+                .is_target_stub_sweep_needed(coord_a, &target_a_unnorm, "ep-1", 0)
+                .await
+                .unwrap()
+        );
+        assert!(
+            client
+                .is_target_stub_sweep_needed(coord_a, &target_a, "ep-1", 1)
+                .await
+                .unwrap()
+        );
+        assert!(
+            client
+                .is_target_stub_sweep_needed(coord_a, &target_a, "ep-2", 0)
+                .await
+                .unwrap()
+        );
+        assert!(
+            client
+                .is_target_stub_sweep_needed(coord_a, &target_a, "", 0)
+                .await
+                .unwrap()
+        );
+
+        client
+            .mark_target_stubs_swept(coord_b, &target_a, "ep-1", 0)
+            .await
+            .unwrap();
+        state.invalidate_stale_digests(coord_a, &["d1".to_string()]);
+        assert!(
+            client
+                .is_target_stub_sweep_needed(coord_a, &target_a, "ep-1", 0)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !client
+                .is_target_stub_sweep_needed(coord_b, &target_a, "ep-1", 0)
+                .await
+                .unwrap()
+        );
+
+        client
+            .mark_target_stubs_swept(coord_b, &target_a, "", 0)
+            .await
+            .unwrap();
+        assert!(
+            client
+                .is_target_stub_sweep_needed(coord_b, &target_a, "ep-1", 0)
+                .await
+                .unwrap()
+        );
+
+        uds_task.abort();
+    }
+
+    #[tokio::test]
+    async fn build_missing_stubs_record_take_and_reap() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, client, uds_task) = spawn_sweep_test_daemon(dir.path()).await;
+
+        state.record_build_missing_stubs(None, 2);
+        state.record_build_missing_stubs(Some(""), 2);
+        state.record_build_missing_stubs(Some("b1"), 0);
+        assert_eq!(client.take_build_missing_stubs("").await.unwrap(), 0);
+        assert_eq!(client.take_build_missing_stubs("b1").await.unwrap(), 0);
+
+        state.record_build_missing_stubs(Some("b1"), 2);
+        state.record_build_missing_stubs(Some("b1"), 3);
+        assert_eq!(client.take_build_missing_stubs("b1").await.unwrap(), 5);
+        assert_eq!(client.take_build_missing_stubs("b1").await.unwrap(), 0);
+
+        state.record_build_missing_stubs(Some("b2"), 4);
+        client
+            .finish_build("b2".to_string(), 1, 10)
+            .await
+            .unwrap();
+        assert_eq!(client.take_build_missing_stubs("b2").await.unwrap(), 0);
+
+        state.record_build_missing_stubs(Some("b3"), 1);
+        state.reap_stale_registered_builds(Duration::from_secs(60));
+        assert!(state.missing_stubs_builds.lock().unwrap().contains_key("b3"));
+        state.reap_stale_registered_builds(Duration::ZERO);
+        assert_eq!(client.take_build_missing_stubs("b3").await.unwrap(), 0);
+
+        uds_task.abort();
+    }
+
+    #[test]
+    fn hydrate_stubs_and_ensure_cas_blobs_legacy_wire_compat() {
+        let hydrate_json = r#"{"HydrateStubs":{"coordinator_url":"http://127.0.0.1:50051","targets":[]}}"#;
+        let hydrate_req: DaemonRequest = serde_json::from_str(hydrate_json).unwrap();
+        assert!(matches!(
+            hydrate_req,
+            DaemonRequest::HydrateStubs {
+                build_id: None,
+                ..
+            }
+        ));
+
+        let ensure_json = r#"{"EnsureCasBlobs":{"coordinator_url":"http://127.0.0.1:50051","blobs":[]}}"#;
+        let ensure_req: DaemonRequest = serde_json::from_str(ensure_json).unwrap();
+        assert!(matches!(
+            ensure_req,
+            DaemonRequest::EnsureCasBlobs {
+                build_id: None,
+                ..
+            }
+        ));
     }
 }
 
