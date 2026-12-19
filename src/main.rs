@@ -32,10 +32,18 @@ fn init_tracing(default_level: &str) {
 
 fn run() -> anyhow::Result<i32> {
     let raw_os_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    let invoked_exec_stub = raw_os_args
-        .first()
-        .and_then(|a| Path::new(a).file_name())
-        .is_some_and(|name| name == shardc::client::cargo_cmd::EXEC_STUB_BIN_NAME);
+    let invoked_exec_stub = raw_os_args.first().is_some_and(|a| {
+        let lossy = a.to_string_lossy();
+        lossy
+            .trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|s| !s.is_empty())
+            .is_some_and(|name| {
+                shardc::platform::strip_exe_suffix(name)
+                    .eq_ignore_ascii_case(shardc::client::cargo_cmd::EXEC_STUB_BIN_NAME)
+            })
+    });
     if invoked_exec_stub {
         return shardc::client::exec_stub::run_exec_stub_cli(&raw_os_args);
     }
@@ -47,6 +55,16 @@ fn run() -> anyhow::Result<i32> {
         Ok(inv) => inv,
         Err(e) => e.exit(),
     };
+
+    #[cfg(windows)]
+    if !matches!(
+        invocation,
+        Invocation::Wrapper { .. } | Invocation::Rustdoc { .. } | Invocation::CcWrapper { .. }
+    ) && let Ok(exe) = std::env::current_exe()
+        && let (Some(dir), Some(name)) = (exe.parent(), exe.file_name().and_then(|n| n.to_str()))
+    {
+        shardc::platform::cleanup_stale_old_files(dir, name);
+    }
 
     #[cfg(unix)]
     if let Invocation::LldDriver { args } = invocation {

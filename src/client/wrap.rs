@@ -545,9 +545,11 @@ fn should_stub_linked_binary(
     thin_target_hydrate_crates: &[String],
 ) -> bool {
     use crate::config::ThinBinariesMode;
-    if !thin_target_enabled
+    if cfg!(windows)
+        || !thin_target_enabled
         || no_cache
         || mode == ThinBinariesMode::Off
+        || target_triple.contains("-windows-")
         || crate::toolchain::is_self_contained_wasm_target(target_triple)
     {
         return false;
@@ -4529,9 +4531,16 @@ fn probe_local_cargo_status(
         let current_exe = std::env::current_exe().ok();
         let points_to_shardc = first_cargo
             .as_deref()
-            .and_then(|p| std::fs::canonicalize(p).ok())
-            .zip(current_exe.as_deref().and_then(|p| std::fs::canonicalize(p).ok()))
-            .is_some_and(|(a, b)| a == b);
+            .zip(current_exe.as_deref())
+            .is_some_and(|(fc, ce)| {
+                let canon_match = crate::platform::canonicalize_clean(fc)
+                    .ok()
+                    .zip(crate::platform::canonicalize_clean(ce).ok())
+                    .is_some_and(|(a, b)| a == b);
+                canon_match
+                    || (cfg!(not(unix))
+                        && crate::platform::files_match_by_identity_or_hash(fc, ce))
+            });
         if points_to_shardc {
             (true, "shim active".to_string())
         } else {
@@ -5861,6 +5870,8 @@ async fn run_speculative_local(
     cmd.args(&staged_args).current_dir(cwd);
     #[cfg(unix)]
     cmd.process_group(0);
+    #[cfg(not(unix))]
+    cmd.kill_on_drop(true);
     if !inherit_os_env {
         cmd.env_clear().envs(client_env);
     }
@@ -14580,16 +14591,20 @@ mod tests {
             ));
         }
 
-        // Tests mode stubs ONLY RemoteLinkKind::Test.
-        assert!(should_stub_linked_binary(
-            true,
-            ThinBinariesMode::Tests,
-            RemoteLinkKind::Test,
-            linux,
-            false,
-            Some("it_test"),
-            &hydrate,
-        ));
+        // Tests mode stubs ONLY RemoteLinkKind::Test (disabled on Windows hosts).
+        let tests_expect = cfg!(not(windows));
+        assert_eq!(
+            should_stub_linked_binary(
+                true,
+                ThinBinariesMode::Tests,
+                RemoteLinkKind::Test,
+                linux,
+                false,
+                Some("it_test"),
+                &hydrate,
+            ),
+            tests_expect
+        );
         for kind in [
             RemoteLinkKind::None,
             RemoteLinkKind::Bin,
@@ -14610,23 +14625,47 @@ mod tests {
             );
         }
 
-        // All mode stubs Test + Bin, strictly excluding Cdylib, ProcMacro, and None.
-        assert!(should_stub_linked_binary(
-            true,
-            ThinBinariesMode::All,
-            RemoteLinkKind::Test,
-            linux,
-            false,
-            Some("it_test"),
-            &hydrate,
-        ));
-        assert!(should_stub_linked_binary(
+        // All mode stubs Test + Bin on non-Windows, strictly excluding Cdylib, ProcMacro, None, and Windows targets.
+        assert_eq!(
+            should_stub_linked_binary(
+                true,
+                ThinBinariesMode::All,
+                RemoteLinkKind::Test,
+                linux,
+                false,
+                Some("it_test"),
+                &hydrate,
+            ),
+            tests_expect
+        );
+        assert_eq!(
+            should_stub_linked_binary(
+                true,
+                ThinBinariesMode::All,
+                RemoteLinkKind::Bin,
+                linux,
+                false,
+                Some("app_bin"),
+                &hydrate,
+            ),
+            tests_expect
+        );
+        assert!(!should_stub_linked_binary(
             true,
             ThinBinariesMode::All,
             RemoteLinkKind::Bin,
-            linux,
+            "x86_64-pc-windows-msvc",
             false,
             Some("app_bin"),
+            &hydrate,
+        ));
+        assert!(!should_stub_linked_binary(
+            true,
+            ThinBinariesMode::All,
+            RemoteLinkKind::Test,
+            "x86_64-pc-windows-msvc",
+            false,
+            Some("it_test"),
             &hydrate,
         ));
         assert!(!should_stub_linked_binary(

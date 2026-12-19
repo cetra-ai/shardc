@@ -224,7 +224,8 @@ fn is_executable_file(p: &Path) -> bool {
 }
 
 fn is_competing_wrapper_name(name: &str) -> bool {
-    matches!(name, "kache" | "kache.exe" | "sccache" | "sccache.exe")
+    let stem = crate::platform::strip_exe_suffix(name);
+    stem.eq_ignore_ascii_case("kache") || stem.eq_ignore_ascii_case("sccache")
 }
 
 fn path_in_kache_shim_dir(path: &Path) -> bool {
@@ -294,7 +295,10 @@ pub(crate) fn is_competing_wrapper_command(value: &str) -> bool {
 
 fn is_self_or_shim(candidate: &Path, self_exe: &Path, self_exe_canon: &Path) -> bool {
     candidate == self_exe
-        || std::fs::canonicalize(candidate).ok().as_deref() == Some(self_exe_canon)
+        || crate::platform::canonicalize_clean(candidate).ok().as_deref() == Some(self_exe_canon)
+        || (cfg!(not(unix))
+            && (crate::platform::files_match_by_identity_or_hash(candidate, self_exe)
+                || crate::platform::is_likely_shardc_binary(candidate)))
 }
 
 fn try_cargo_in_dir(
@@ -310,7 +314,7 @@ fn try_cargo_in_dir(
     } else {
         dir.to_path_buf()
     };
-    let cand = lexical_normalize(&base.join("cargo"));
+    let cand = lexical_normalize(&base.join(crate::platform::exe_name("cargo")));
     if is_executable_file(&cand)
         && !is_self_or_shim(&cand, self_exe, self_exe_canon)
         && !is_competing_wrapper_path(&cand)
@@ -333,7 +337,7 @@ pub fn resolve_real_cargo_with_env(
     home_env: Option<&OsStr>,
 ) -> anyhow::Result<PathBuf> {
     let self_exe_canon =
-        std::fs::canonicalize(self_exe).unwrap_or_else(|_| lexical_normalize(self_exe));
+        crate::platform::canonicalize_clean(self_exe).unwrap_or_else(|_| lexical_normalize(self_exe));
     if let Some(pv) = path_env.filter(|s| !s.is_empty()) {
         for dir in std::env::split_paths(pv) {
             if let Some(cand) = try_cargo_in_dir(&dir, cwd, self_exe, &self_exe_canon) {
@@ -364,7 +368,9 @@ pub fn resolve_real_cargo(cwd: &Path) -> anyhow::Result<PathBuf> {
     let self_exe = std::env::current_exe().context("failed to locate current executable")?;
     let path_env = std::env::var_os("PATH");
     let cargo_home_env = std::env::var_os("CARGO_HOME");
-    let home_env = std::env::var_os("HOME");
+    let home_env = std::env::var_os("HOME")
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|s| !s.is_empty()));
     resolve_real_cargo_with_env(
         cwd,
         &self_exe,
@@ -383,9 +389,10 @@ pub fn ensure_cargo_shim_symlink(shim_dir: &Path, target_exe: &Path) -> anyhow::
             shim_dir.display()
         )
     })?;
-    let canon_target =
-        std::fs::canonicalize(target_exe).unwrap_or_else(|_| lexical_normalize(target_exe));
-    install_wrapper_symlink(shim_dir, &canon_target, "cargo")
+    let canon_target = crate::platform::canonicalize_clean(target_exe)
+        .unwrap_or_else(|_| lexical_normalize(target_exe));
+    let cargo_name = crate::platform::exe_name("cargo");
+    install_wrapper_symlink(shim_dir, &canon_target, &cargo_name)
 }
 
 /// Synchronously replaces the current process (Unix `CommandExt::exec`) with the real `cargo`,
@@ -971,7 +978,7 @@ pub async fn resolve_cargo_thin_target_dir(
     }
 }
 
-fn install_wrapper_symlink(
+pub(crate) fn install_wrapper_symlink(
     bin_dir: &Path,
     target_exe: &Path,
     name: &str,
@@ -981,12 +988,21 @@ fn install_wrapper_symlink(
     if std::fs::read_link(&link_path).ok().as_deref() == Some(target_exe) {
         return Ok(link_path);
     }
+    #[cfg(not(unix))]
+    {
+        crate::platform::cleanup_stale_old_files(bin_dir, name);
+        if crate::platform::files_match_by_identity_or_hash(&link_path, target_exe) {
+            return Ok(link_path);
+        }
+    }
 
-    let tmp_path = bin_dir.join(format!(
-        ".{name}.tmp.{}.{}",
-        std::process::id(),
-        uuid::Uuid::new_v4()
-    ));
+    let stem = crate::platform::strip_exe_suffix(name);
+    let tmp_name = if stem.len() < name.len() {
+        format!(".{stem}.tmp.{}.{}.exe", std::process::id(), uuid::Uuid::new_v4())
+    } else {
+        format!(".{name}.tmp.{}.{}", std::process::id(), uuid::Uuid::new_v4())
+    };
+    let tmp_path = bin_dir.join(tmp_name);
     #[cfg(unix)]
     std::os::unix::fs::symlink(target_exe, &tmp_path).with_context(|| {
         format!(
@@ -1015,7 +1031,7 @@ fn install_wrapper_symlink(
             });
         }
     }
-    if let Err(err) = std::fs::rename(&tmp_path, &link_path) {
+    if let Err(err) = crate::platform::replace_file_with_old_fallback(&tmp_path, &link_path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err).with_context(|| {
             format!(
@@ -1028,6 +1044,84 @@ fn install_wrapper_symlink(
     Ok(link_path)
 }
 
+/// Returns true iff `path`'s basename (after stripping `.exe` case-insensitively) is `"shardc"`.
+pub fn is_shardc_binary_basename(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| crate::platform::strip_exe_suffix(n).eq_ignore_ascii_case("shardc"))
+}
+
+/// Ensures `<bin_dir>/<shardc[.exe]>` points to (or is hardlinked/copied from) `target_exe`,
+/// creating `bin_dir` if needed. Short-circuits if `<bin_dir>/<name>` already canonicalizes to
+/// `canon_target` (preventing self-looping symlinks on Unix). Reused by
+/// `resolve_canonical_shardc_exe_from` and Phase 4 `update.rs`.
+pub fn ensure_canonical_shardc_bin(bin_dir: &Path, target_exe: &Path) -> anyhow::Result<PathBuf> {
+    std::fs::create_dir_all(bin_dir).with_context(|| {
+        format!("failed to create client bin directory {}", bin_dir.display())
+    })?;
+    let canon_target = crate::platform::canonicalize_clean(target_exe)
+        .unwrap_or_else(|_| lexical_normalize(target_exe));
+    let name = crate::platform::exe_name("shardc");
+    let dest = bin_dir.join(&name);
+    if crate::platform::canonicalize_clean(&dest).ok().as_deref() == Some(canon_target.as_path()) {
+        return Ok(dest);
+    }
+    install_wrapper_symlink(bin_dir, &canon_target, &name)
+}
+
+/// Windows-resolution algorithm (always compiled so Linux unit tests exercise every branch):
+/// Computes `canon_current = canonicalize_clean(current_exe).unwrap_or_else(|_| lexical_normalize(current_exe))` upfront.
+/// 1. If `is_shardc_binary_basename(&canon_current)`, returns `Ok(canon_current)`.
+/// 2. Checks sibling `../bin/shardc.exe` relative to `canon_current` (`parent().and_then(Path::parent)`)
+///    and returns `canonicalize_clean(&cand).unwrap_or_else(|_| lexical_normalize(&cand))` if `files_match_by_identity_or_hash(&cand, &canon_current)`.
+/// 3. Otherwise creates `bin_dir` if needed and installs `<bin_dir>/shardc[.exe]` via `ensure_canonical_shardc_bin(bin_dir, &canon_current)`.
+pub fn resolve_canonical_shardc_exe_windows_from(
+    current_exe: &Path,
+    bin_dir: &Path,
+) -> anyhow::Result<PathBuf> {
+    let canon_current = crate::platform::canonicalize_clean(current_exe)
+        .unwrap_or_else(|_| lexical_normalize(current_exe));
+    if is_shardc_binary_basename(&canon_current) {
+        return Ok(canon_current);
+    }
+    if let Some(root) = canon_current.parent().and_then(Path::parent) {
+        let cand = root.join("bin").join("shardc.exe");
+        if crate::platform::files_match_by_identity_or_hash(&cand, &canon_current) {
+            return Ok(
+                crate::platform::canonicalize_clean(&cand)
+                    .unwrap_or_else(|_| lexical_normalize(&cand)),
+            );
+        }
+    }
+    ensure_canonical_shardc_bin(bin_dir, &canon_current)
+}
+
+/// Platform-dispatched canonical non-shim resolution from an explicit `current_exe` (used by
+/// `doctor/fix.rs`, `update.rs`, `daemon.rs`, `cargo_cmd.rs`, `mcp.rs`, `onboard.rs`):
+/// - Unix: `canonicalize_clean(current_exe).unwrap_or_else(|_| lexical_normalize(current_exe))`
+/// - Windows: `resolve_canonical_shardc_exe_windows_from(current_exe, bin_dir)`
+pub fn resolve_canonical_shardc_exe_from(
+    current_exe: &Path,
+    bin_dir: &Path,
+) -> anyhow::Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        resolve_canonical_shardc_exe_windows_from(current_exe, bin_dir)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = bin_dir;
+        Ok(crate::platform::canonicalize_clean(current_exe)
+            .unwrap_or_else(|_| lexical_normalize(current_exe)))
+    }
+}
+
+/// Convenience wrapper calling `resolve_canonical_shardc_exe_from(&std::env::current_exe()?, bin_dir)`.
+pub fn resolve_canonical_shardc_exe(bin_dir: &Path) -> anyhow::Result<PathBuf> {
+    let current_exe = std::env::current_exe().context("failed to locate current executable")?;
+    resolve_canonical_shardc_exe_from(&current_exe, bin_dir)
+}
+
 /// Atomically creates or updates `<bin_dir>/shardc-rustdoc` pointing to `self_exe`
 /// (creating `bin_dir` if needed; using a unique temporary symlink in `bin_dir` +
 /// `fs::rename` so concurrent `shardc cargo` processes never race with `EEXIST`).
@@ -1038,7 +1132,8 @@ pub fn ensure_rustdoc_wrapper_symlink(bin_dir: &Path, self_exe: &Path) -> anyhow
             bin_dir.display()
         )
     })?;
-    install_wrapper_symlink(bin_dir, self_exe, "shardc-rustdoc")
+    let name = crate::platform::exe_name("shardc-rustdoc");
+    install_wrapper_symlink(bin_dir, self_exe, &name)
 }
 
 pub const EXEC_STUB_BIN_NAME: &str = "shardc-exec-stub";
@@ -1052,7 +1147,8 @@ pub fn ensure_exec_stub_symlink(bin_dir: &Path, self_exe: &Path) -> anyhow::Resu
             bin_dir.display()
         )
     })?;
-    install_wrapper_symlink(bin_dir, self_exe, EXEC_STUB_BIN_NAME)
+    let name = crate::platform::exe_name(EXEC_STUB_BIN_NAME);
+    install_wrapper_symlink(bin_dir, self_exe, &name)
 }
 
 pub(crate) const CC_WRAP_SUBDIR: &str = "cc-wrap";
@@ -1193,19 +1289,31 @@ pub fn is_rustdoc_wrapper_path(candidate: &Path, wrapper_symlink: &Path, self_ex
     if candidate.as_os_str().is_empty() {
         return false;
     }
-    if candidate.file_name().and_then(|n| n.to_str()) == Some("shardc-rustdoc") {
+    if candidate
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| {
+            crate::platform::strip_exe_suffix(n).eq_ignore_ascii_case("shardc-rustdoc")
+        })
+    {
         return true;
     }
     if candidate == wrapper_symlink || candidate == self_exe {
         return true;
     }
-    if let Ok(canon_candidate) = std::fs::canonicalize(candidate) {
-        if let Ok(canon_self) = std::fs::canonicalize(self_exe)
+    if cfg!(not(unix))
+        && (crate::platform::files_match_by_identity_or_hash(candidate, self_exe)
+            || crate::platform::files_match_by_identity_or_hash(candidate, wrapper_symlink))
+    {
+        return true;
+    }
+    if let Ok(canon_candidate) = crate::platform::canonicalize_clean(candidate) {
+        if let Ok(canon_self) = crate::platform::canonicalize_clean(self_exe)
             && canon_candidate == canon_self
         {
             return true;
         }
-        if let Ok(canon_wrapper) = std::fs::canonicalize(wrapper_symlink)
+        if let Ok(canon_wrapper) = crate::platform::canonicalize_clean(wrapper_symlink)
             && canon_candidate == canon_wrapper
         {
             return true;
@@ -1386,7 +1494,8 @@ async fn resolve_workspace_key(cwd: &Path, cargo_args: &[String]) -> String {
         } else {
             raw.to_path_buf()
         };
-        let canonical = std::fs::canonicalize(&abs).unwrap_or_else(|_| lexical_normalize(&abs));
+        let canonical =
+            crate::platform::canonicalize_clean(&abs).unwrap_or_else(|_| lexical_normalize(&abs));
         return format!("git:{}", canonical.display());
     }
 
@@ -1394,15 +1503,15 @@ async fn resolve_workspace_key(cwd: &Path, cargo_args: &[String]) -> String {
     while let Some(dir) = cur {
         let lock_path = dir.join("Cargo.lock");
         if lock_path.is_file() {
-            let canonical =
-                std::fs::canonicalize(&lock_path).unwrap_or_else(|_| lexical_normalize(&lock_path));
+            let canonical = crate::platform::canonicalize_clean(&lock_path)
+                .unwrap_or_else(|_| lexical_normalize(&lock_path));
             return format!("lock:{}", canonical.display());
         }
         cur = dir.parent();
     }
 
-    let canonical =
-        std::fs::canonicalize(&anchor_dir).unwrap_or_else(|_| lexical_normalize(&anchor_dir));
+    let canonical = crate::platform::canonicalize_clean(&anchor_dir)
+        .unwrap_or_else(|_| lexical_normalize(&anchor_dir));
     format!("dir:{}", canonical.display())
 }
 
@@ -1556,8 +1665,7 @@ pub async fn run_cargo(
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
 
-    let raw_exe = std::env::current_exe().context("failed to locate current executable")?;
-    let exe = std::fs::canonicalize(&raw_exe).unwrap_or(raw_exe);
+    let exe = resolve_canonical_shardc_exe(&config.client_bin_dir())?;
     cmd.env("RUSTC_WRAPPER", &exe);
     cmd.env("RUSTC_WORKSPACE_WRAPPER", "");
     cmd.env("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", "");
@@ -1763,8 +1871,9 @@ pub async fn run_cargo(
 
     let is_non_project = is_non_project_cargo_invocation(cargo_args);
     let effective_no_cache = cli_no_cache || config.client.no_cache;
-    let cc_wrapper_eligible = ((config.client.cache_c_compiles && !effective_no_cache)
-        || config.client.remote_c_compiles)
+    let cc_wrapper_eligible = !cfg!(windows)
+        && ((config.client.cache_c_compiles && !effective_no_cache)
+            || config.client.remote_c_compiles)
         && !config.client.disable
         && !config.client.coordinator_url.trim().is_empty()
         && !is_non_project;
@@ -3989,5 +4098,59 @@ mod tests {
         std::fs::create_dir_all(&bare_dir).unwrap();
         let k_dir = resolve_workspace_key(&bare_dir, &["build".to_string()]).await;
         assert!(k_dir.starts_with("dir:"), "unexpected key: {k_dir}");
+    }
+
+    #[test]
+    fn resolve_canonical_shardc_exe_windows_from_handles_direct_sibling_and_bin_dir_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let fallback_bin = dir.path().join("client/bin");
+
+        // 1. Direct shardc.exe invocation returns canonical path without touching fallback_bin.
+        let direct_dir = dir.path().join("direct/bin");
+        std::fs::create_dir_all(&direct_dir).unwrap();
+        let direct_exe = direct_dir.join("SHARDC.EXE");
+        std::fs::write(&direct_exe, b"shardc-bin-v1").unwrap();
+        let res_direct =
+            resolve_canonical_shardc_exe_windows_from(&direct_exe, &fallback_bin).unwrap();
+        assert_eq!(
+            res_direct,
+            crate::platform::canonicalize_clean(&direct_exe).unwrap()
+        );
+        assert!(!fallback_bin.exists());
+
+        // 2. Shim invocation with matching sibling ../bin/shardc.exe returns sibling path.
+        let root_with_sibling = dir.path().join("portable");
+        std::fs::create_dir_all(root_with_sibling.join("shims")).unwrap();
+        std::fs::create_dir_all(root_with_sibling.join("bin")).unwrap();
+        let shim_cargo = root_with_sibling.join("shims/cargo.exe");
+        let sibling_shardc = root_with_sibling.join("bin/shardc.exe");
+        std::fs::write(&shim_cargo, b"shardc-bin-v2").unwrap();
+        std::fs::copy(&shim_cargo, &sibling_shardc).unwrap();
+        let res_sibling =
+            resolve_canonical_shardc_exe_windows_from(&shim_cargo, &fallback_bin).unwrap();
+        assert_eq!(
+            res_sibling,
+            crate::platform::canonicalize_clean(&sibling_shardc).unwrap()
+        );
+        assert!(!fallback_bin.exists());
+
+        // 3. Shim invocation without matching sibling installs into fallback_bin/shardc[.exe].
+        let orphan_shims = dir.path().join("orphan/shims");
+        std::fs::create_dir_all(&orphan_shims).unwrap();
+        let orphan_cargo = orphan_shims.join("cargo.exe");
+        std::fs::write(&orphan_cargo, b"shardc-bin-v3").unwrap();
+        let res_installed =
+            resolve_canonical_shardc_exe_windows_from(&orphan_cargo, &fallback_bin).unwrap();
+        let expected_dest = fallback_bin.join(crate::platform::exe_name("shardc"));
+        assert_eq!(res_installed, expected_dest);
+        assert!(crate::platform::files_match_by_identity_or_hash(
+            &expected_dest,
+            &orphan_cargo
+        ));
+
+        // Re-running is idempotent and short-circuits cleanly.
+        let res_installed_again =
+            resolve_canonical_shardc_exe_windows_from(&orphan_cargo, &fallback_bin).unwrap();
+        assert_eq!(res_installed_again, expected_dest);
     }
 }

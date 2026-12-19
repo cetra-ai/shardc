@@ -1045,7 +1045,7 @@ impl std::error::Error for DaemonGetInfoError {}
 pub fn compute_current_exe_fingerprint() -> (Option<PathBuf>, Option<String>) {
     let exe_path = std::env::current_exe()
         .ok()
-        .map(|p| std::fs::canonicalize(&p).unwrap_or(p));
+        .map(|p| crate::platform::canonicalize_clean(&p).unwrap_or(p));
     let exe_blake3 = exe_path
         .as_ref()
         .and_then(|path| hash_file_streaming(path).ok().map(|(hex, _)| hex));
@@ -14056,9 +14056,14 @@ impl DaemonClient {
             .filter(|s| !s.is_empty());
 
         let fallback_lock_dir = config.resolved_data_dir().join("client").join("locks");
+        let client_bin_dir = config.client_bin_dir();
         Self::connect_or_spawn_with_lock_dir(socket_path, fallback_lock_dir, move |sock| async move {
-            let exe = std::env::current_exe().context("failed to locate current executable")?;
-            let exe = crate::platform::canonicalize_clean(&exe).unwrap_or(exe);
+            let raw_exe = std::env::current_exe().context("failed to locate current executable")?;
+            let exe = crate::client::cargo_cmd::resolve_canonical_shardc_exe_from(
+                &raw_exe,
+                &client_bin_dir,
+            )
+            .unwrap_or_else(|_| crate::platform::canonicalize_clean(&raw_exe).unwrap_or(raw_exe));
             let mut cmd = tokio::process::Command::new(exe);
             cmd.arg("--no-config")
                 .arg("daemon")

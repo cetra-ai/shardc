@@ -703,52 +703,59 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "help",
 ];
 
+fn extract_argv_basename(arg: &str) -> Option<&str> {
+    arg.trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+}
+
 pub fn parse_invocation(
     raw_args: &[String],
     wrapper_mode_env: bool,
 ) -> Result<Invocation, clap::Error> {
     let argv0_name = raw_args
         .first()
-        .and_then(|a| Path::new(a).file_name())
-        .and_then(|n| n.to_str());
-    if argv0_name == Some("shardc-rustdoc") {
+        .and_then(|a| extract_argv_basename(a))
+        .map(|n| crate::platform::strip_exe_suffix(n).to_ascii_lowercase());
+    if argv0_name.as_deref() == Some("shardc-rustdoc") {
         return Ok(Invocation::Rustdoc {
             args: raw_args[1..].to_vec(),
         });
     }
-    if argv0_name == Some("shardc-lld-driver") {
+    if argv0_name.as_deref() == Some("shardc-lld-driver") {
         return Ok(Invocation::LldDriver {
             args: raw_args[1..].to_vec(),
         });
     }
-    if argv0_name == Some(crate::doctest::DOCTEST_CAPTURE_BIN_NAME) {
+    if argv0_name.as_deref() == Some(crate::doctest::DOCTEST_CAPTURE_BIN_NAME) {
         return Ok(Invocation::DoctestCapture {
             args: raw_args[1..].to_vec(),
         });
     }
-    if argv0_name == Some(CARGO_LOCATE_BIN_NAME) {
+    if argv0_name.as_deref() == Some(CARGO_LOCATE_BIN_NAME) {
         return Ok(Invocation::CargoLocate {
             args: raw_args[1..].to_vec(),
         });
     }
-    if argv0_name == Some(GUEST_INIT_BIN_NAME) {
+    if argv0_name.as_deref() == Some(GUEST_INIT_BIN_NAME) {
         return Ok(Invocation::GuestInit {
             args: raw_args[1..].to_vec(),
         });
     }
-    if matches!(argv0_name, Some("shardc-cc" | "cc")) {
+    if matches!(argv0_name.as_deref(), Some("shardc-cc" | "cc")) {
         return Ok(Invocation::CcWrapper {
             is_cxx: false,
             args: raw_args[1..].to_vec(),
         });
     }
-    if matches!(argv0_name, Some("shardc-cxx" | "c++")) {
+    if matches!(argv0_name.as_deref(), Some("shardc-cxx" | "c++")) {
         return Ok(Invocation::CcWrapper {
             is_cxx: true,
             args: raw_args[1..].to_vec(),
         });
     }
-    if argv0_name == Some("cargo") {
+    if argv0_name.as_deref() == Some("cargo") {
         return Ok(Invocation::CargoShim {
             args: raw_args[1..].to_vec(),
         });
@@ -781,10 +788,9 @@ pub fn parse_invocation(
         let arg1 = &raw_args[1];
         if !arg1.starts_with('-') && !KNOWN_SUBCOMMANDS.contains(&arg1.as_str()) {
             let p = Path::new(arg1);
-            let is_known_driver = matches!(
-                p.file_name().and_then(|n| n.to_str()),
-                Some("rustc" | "clippy-driver" | "miri")
-            );
+            let is_known_driver = extract_argv_basename(arg1)
+                .map(|n| crate::platform::strip_exe_suffix(n).to_ascii_lowercase())
+                .is_some_and(|n| matches!(n.as_str(), "rustc" | "clippy-driver" | "miri"));
             if is_known_driver || crate::platform::is_executable_file(p) {
                 return Ok(Invocation::Wrapper {
                     rustc_path: p.to_path_buf(),
@@ -3441,5 +3447,54 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn parse_invocation_handles_windows_exe_argv0_and_driver_names() {
+        let inv_cargo = parse_invocation(
+            &args(&[r"C:\Users\u\.shardc\shims\CARGO.EXE", "build", "--release"]),
+            false,
+        )
+        .unwrap();
+        match inv_cargo {
+            Invocation::CargoShim { args } => {
+                assert_eq!(args, vec!["build", "--release"]);
+            }
+            other => panic!("expected CargoShim, got {other:?}"),
+        }
+
+        let inv_rustc = parse_invocation(
+            &args(&["shardc.exe", r"C:\rust\bin\rustc.exe", "--version"]),
+            false,
+        )
+        .unwrap();
+        match inv_rustc {
+            Invocation::Wrapper { rustc_path, args } => {
+                assert_eq!(rustc_path, PathBuf::from(r"C:\rust\bin\rustc.exe"));
+                assert_eq!(args, vec!["--version"]);
+            }
+            other => panic!("expected Wrapper, got {other:?}"),
+        }
+
+        let inv_rustdoc =
+            parse_invocation(&args(&[r"C:\shardc\bin\shardc-rustdoc.exe", "--version"]), false)
+                .unwrap();
+        match inv_rustdoc {
+            Invocation::Rustdoc { args } => {
+                assert_eq!(args, vec!["--version"]);
+            }
+            other => panic!("expected Rustdoc, got {other:?}"),
+        }
+
+        let inv_cc =
+            parse_invocation(&args(&[r"C:\shardc\bin\cc-wrap\shardc-cc.exe", "-c", "a.c"]), false)
+                .unwrap();
+        match inv_cc {
+            Invocation::CcWrapper { is_cxx, args } => {
+                assert!(!is_cxx);
+                assert_eq!(args, vec!["-c", "a.c"]);
+            }
+            other => panic!("expected CcWrapper, got {other:?}"),
+        }
     }
 }

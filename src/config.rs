@@ -93,13 +93,26 @@ pub const DEFAULT_VM_FREE_RAM_WATERMARK_FRACTION: f64 = 0.20;
 pub const DEFAULT_VM_MAX_LIFETIME_SECS: u64 = 86_400;
 pub const DEFAULT_VM_MAX_JOBS: u64 = 5_000;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThinBinariesMode {
     Off,
-    #[default]
     Tests,
     All,
+}
+
+#[allow(clippy::derivable_impls)] // Default is Off on Windows and Tests elsewhere.
+impl Default for ThinBinariesMode {
+    fn default() -> Self {
+        #[cfg(windows)]
+        {
+            Self::Off
+        }
+        #[cfg(not(windows))]
+        {
+            Self::Tests
+        }
+    }
 }
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
@@ -207,7 +220,7 @@ impl Default for ClientConfig {
             local_ac_max_bytes: 256 * 1024 * 1024,
             local_cas_max_bytes: DEFAULT_CLIENT_LOCAL_CAS_MAX_BYTES,
             local_overlay_hydration: true,
-            thin_binaries: ThinBinariesMode::Tests,
+            thin_binaries: ThinBinariesMode::default(),
         }
     }
 }
@@ -1604,7 +1617,7 @@ impl Config {
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
                 .or_else(dirs::cache_dir)
-                .unwrap_or_else(|| PathBuf::from("/tmp"))
+                .unwrap_or_else(std::env::temp_dir)
                 .join("shardc")
         })
     }
@@ -1809,13 +1822,15 @@ impl Config {
         Self::resolved_config_dir_with_env(&|k| std::env::var(k).ok()).map(|d| d.join("token"))
     }
 
-    /// Returns `$SHARDC_SHIM_DIR` (when non-empty), else `$HOME/.shardc/shims` (when `$HOME` is non-empty).
+    /// Returns `$SHARDC_SHIM_DIR` (when non-empty), else `$HOME/.shardc/shims` (when `$HOME` is non-empty),
+    /// else `$USERPROFILE/.shardc/shims` (when `$USERPROFILE` is non-empty).
     pub fn resolved_shim_dir_with_env(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
         if let Some(dir) = env("SHARDC_SHIM_DIR").filter(|s| !s.is_empty()) {
             return Some(PathBuf::from(dir));
         }
         env("HOME")
             .filter(|s| !s.is_empty())
+            .or_else(|| env("USERPROFILE").filter(|s| !s.is_empty()))
             .map(|h| PathBuf::from(h).join(".shardc").join("shims"))
     }
 
@@ -1882,8 +1897,8 @@ impl Config {
     /// - If `lexical_normalize(actual_socket) == lexical_normalize(default_daemon_socket_for_transport(transport))`:
     ///   returns `&transport.fingerprint()[..16]` (shared across all worktrees of this account/transport).
     /// - Otherwise (explicit custom socket):
-    ///   returns the first 16 hex chars of BLAKE3 over `lexical_normalize(actual_socket)` raw Unix OS bytes
-    ///   (`std::os::unix::ffi::OsStrExt::as_bytes()`, strict 1:1 daemon <-> CasStore isolation).
+    ///   returns the first 16 hex chars of BLAKE3 over `lexical_normalize(actual_socket)` raw OS bytes
+    ///   (`OsStr::as_encoded_bytes()`, strict 1:1 daemon <-> CasStore isolation).
     pub fn resolved_client_cas_key(
         actual_socket: &Path,
         transport: &crate::transport::CoordinatorClientTransport,
@@ -4613,6 +4628,34 @@ async_c_cache_puts = false
     }
 
     #[test]
+    fn resolved_shim_dir_falls_back_to_userprofile_when_home_unset() {
+        let from_userprofile = Config::resolved_shim_dir_with_env(&|k| match k {
+            "USERPROFILE" => Some(r"C:\Users\alice".to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            from_userprofile,
+            Some(PathBuf::from(r"C:\Users\alice").join(".shardc").join("shims"))
+        );
+
+        let empty_home_uses_userprofile = Config::resolved_shim_dir_with_env(&|k| match k {
+            "HOME" => Some(String::new()),
+            "USERPROFILE" => Some(r"C:\Users\alice".to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            empty_home_uses_userprofile,
+            Some(PathBuf::from(r"C:\Users\alice").join(".shardc").join("shims"))
+        );
+
+        let empty_both = Config::resolved_shim_dir_with_env(&|k| match k {
+            "HOME" | "USERPROFILE" => Some(String::new()),
+            _ => None,
+        });
+        assert_eq!(empty_both, None);
+    }
+
+    #[test]
     fn cpu_slots_and_cgroup_config_defaults_env_and_validation() {
         let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
         assert_eq!(
@@ -6107,6 +6150,9 @@ async_c_cache_puts = false
     #[test]
     fn client_thin_binaries_mode_defaults_toml_and_env_overrides() {
         let default_cfg = Config::default();
+        #[cfg(windows)]
+        assert_eq!(default_cfg.client.thin_binaries, ThinBinariesMode::Off);
+        #[cfg(not(windows))]
         assert_eq!(default_cfg.client.thin_binaries, ThinBinariesMode::Tests);
 
         let dir = tempfile::tempdir().unwrap();

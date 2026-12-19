@@ -617,7 +617,7 @@ async fn execute_mcp_cargo(
         return cargo_failure_result(&resolved_cwd, cargo_args.args, reason);
     }
 
-    let exe = match std::env::current_exe() {
+    let raw_exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(e) => {
             return cargo_failure_result(
@@ -627,6 +627,11 @@ async fn execute_mcp_cargo(
             );
         }
     };
+    let bin_dir = crate::config::Config::load(ctx.config_path.as_deref())
+        .unwrap_or_default()
+        .client_bin_dir();
+    let exe = crate::client::cargo_cmd::resolve_canonical_shardc_exe_from(&raw_exe, &bin_dir)
+        .unwrap_or_else(|_| crate::platform::canonicalize_clean(&raw_exe).unwrap_or(raw_exe));
 
     let mut cmd = tokio::process::Command::new(&exe);
     let mut recorded_command: Vec<String> = vec![exe.to_string_lossy().into_owned()];

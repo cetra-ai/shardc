@@ -13,8 +13,8 @@ use std::os::windows::io::AsRawHandle;
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER,
-    ERROR_NOT_SAME_DEVICE, ERROR_TOO_MANY_LINKS, GetLastError, HANDLE, HLOCAL, LocalFree,
-    STILL_ACTIVE,
+    ERROR_NOT_SAME_DEVICE, ERROR_SHARING_VIOLATION, ERROR_TOO_MANY_LINKS, GetLastError, HANDLE,
+    HLOCAL, LocalFree, STILL_ACTIVE,
 };
 #[cfg(windows)]
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
@@ -335,6 +335,232 @@ pub fn canonicalize_clean(path: &Path) -> io::Result<PathBuf> {
     std::fs::canonicalize(path).map(strip_verbatim_prefix)
 }
 
+/// Strips a trailing `.exe` suffix ASCII case-insensitively (e.g. `"Cargo.EXE"` -> `"Cargo"`).
+/// Uses byte slicing so non-ASCII UTF-8 strings never panic on char boundaries.
+pub fn strip_exe_suffix(name: &str) -> &str {
+    let bytes = name.as_bytes();
+    if bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".exe") {
+        &name[..bytes.len() - 4]
+    } else {
+        name
+    }
+}
+
+/// Returns `<stem>.exe` on Windows and `<stem>` on Unix.
+pub fn exe_name(stem: &str) -> String {
+    if cfg!(windows) {
+        format!("{stem}.exe")
+    } else {
+        stem.to_string()
+    }
+}
+
+fn blake3_file(file: &mut File) -> io::Result<blake3::Hash> {
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match io::Read::read(file, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(hasher.finalize())
+}
+
+/// Returns true iff `a` and `b` are existing regular files with either the same non-zero OS file
+/// identity `(dev, ino)` (`ino != 0`, so FAT32/exFAT/network shares returning `0` fall through)
+/// or identical length and streaming BLAKE3 digest.
+pub fn files_match_by_identity_or_hash(a: &Path, b: &Path) -> bool {
+    let Ok(mut fa) = File::open(a) else {
+        return false;
+    };
+    let Ok(mut fb) = File::open(b) else {
+        return false;
+    };
+    let Ok(meta_a) = fa.metadata() else {
+        return false;
+    };
+    let Ok(meta_b) = fb.metadata() else {
+        return false;
+    };
+    if !meta_a.is_file() || !meta_b.is_file() {
+        return false;
+    }
+    if let (Ok(id_a), Ok(id_b)) = (file_identity_from_file(&fa), file_identity_from_file(&fb))
+        && id_a.ino != 0
+        && id_a.dev == id_b.dev
+        && id_a.ino == id_b.ino
+    {
+        return true;
+    }
+    if meta_a.len() != meta_b.len() {
+        return false;
+    }
+    matches!((blake3_file(&mut fa), blake3_file(&mut fb)), (Ok(ha), Ok(hb)) if ha == hb)
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let first = needle[0];
+    let mut start = 0;
+    while start + needle.len() <= haystack.len() {
+        let Some(rel) = haystack[start..].iter().position(|&b| b == first) else {
+            return false;
+        };
+        let pos = start + rel;
+        if haystack.len() - pos < needle.len() {
+            return false;
+        }
+        if &haystack[pos..pos + needle.len()] == needle {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+/// Bounded streaming check (max 256 MiB, 64 KiB chunks with 64-byte overlap) returning true iff
+/// `path` is a regular file containing BOTH static shardc markers `b"SHARDC_CARGO_SHIM_ACTIVE"`
+/// and `b"SHARDC_EXEC_STUB_V1"`. Used on Windows to distinguish a stale older `shardc.exe` shim
+/// copy from a real `cargo.exe` without ever executing the candidate binary.
+pub fn is_likely_shardc_binary(path: &Path) -> bool {
+    const MAX_BYTES: u64 = 256 * 1024 * 1024;
+    const CHUNK_SIZE: usize = 64 * 1024;
+    const OVERLAP: usize = 64;
+    const MARKER_CARGO_SHIM: &[u8] = b"SHARDC_CARGO_SHIM_ACTIVE";
+    const MARKER_EXEC_STUB: &[u8] = b"SHARDC_EXEC_STUB_V1";
+
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+
+    let mut buf = vec![0u8; OVERLAP + CHUNK_SIZE];
+    let mut carry = 0usize;
+    let mut total_read = 0u64;
+    let mut found_cargo_shim = false;
+    let mut found_exec_stub = false;
+
+    while total_read < MAX_BYTES {
+        let to_read = (MAX_BYTES - total_read).min(CHUNK_SIZE as u64) as usize;
+        let n = match io::Read::read(&mut file, &mut buf[carry..carry + to_read]) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        };
+        total_read += n as u64;
+        let valid = carry + n;
+        let window = &buf[..valid];
+        if !found_cargo_shim && contains_bytes(window, MARKER_CARGO_SHIM) {
+            found_cargo_shim = true;
+        }
+        if !found_exec_stub && contains_bytes(window, MARKER_EXEC_STUB) {
+            found_exec_stub = true;
+        }
+        if found_cargo_shim && found_exec_stub {
+            return true;
+        }
+        carry = valid.min(OVERLAP);
+        buf.copy_within(valid - carry..valid, 0);
+    }
+
+    found_cargo_shim && found_exec_stub
+}
+
+/// Best-effort removes unlocked regular files (`entry.file_type().is_ok_and(|ft| ft.is_file())`)
+/// in `dir` whose filename matches exact `<base_name>.old` OR prefix `<base_name>.old.` (with the
+/// trailing dot, ASCII case-insensitively on byte slices, so `shardc.exe.older` is never touched).
+pub fn cleanup_stale_old_files(dir: &Path, base_name: &str) {
+    if base_name.is_empty() {
+        return;
+    }
+    let old_exact = format!("{base_name}.old");
+    let old_prefix = format!("{base_name}.old.");
+    let exact_bytes = old_exact.as_bytes();
+    let prefix_bytes = old_prefix.as_bytes();
+
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_bytes = name.as_encoded_bytes();
+        let matches = name_bytes.eq_ignore_ascii_case(exact_bytes)
+            || (name_bytes.len() >= prefix_bytes.len()
+                && name_bytes[..prefix_bytes.len()].eq_ignore_ascii_case(prefix_bytes));
+        if matches {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Builds `<path><suffix>` by appending directly to `OsString` (NEVER `with_extension`, which would
+/// drop `.exe` from `shardc.exe` or corrupt versioned names like `rustc-1.85`!).
+pub fn append_os_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+#[cfg(windows)]
+fn is_windows_replace_lock_error(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::PermissionDenied
+        || matches!(
+            err.raw_os_error(),
+            Some(code)
+                if code == ERROR_SHARING_VIOLATION as i32
+                    || code == ERROR_ACCESS_DENIED as i32
+        )
+}
+
+/// Atomically moves `src` to `dest`. On Windows, if `dest` exists and `fs::rename` fails with
+/// `PermissionDenied` or `ERROR_SHARING_VIOLATION` (32) / `ERROR_ACCESS_DENIED` (5), renames
+/// `dest` to `<dest>.old` (or `<dest>.old.<pid>` via `append_os_suffix` if `.old` is locked),
+/// retries `fs::rename(src, dest)`, and rolls back `<dest>.old` -> `dest` if the second rename fails.
+pub fn replace_file_with_old_fallback(src: &Path, dest: &Path) -> io::Result<()> {
+    match std::fs::rename(src, dest) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(err) if dest.exists() && is_windows_replace_lock_error(&err) => {
+            let old_primary = append_os_suffix(dest, ".old");
+            let old_path = match std::fs::rename(dest, &old_primary) {
+                Ok(()) => old_primary,
+                Err(_) => {
+                    let old_pid = append_os_suffix(dest, &format!(".old.{}", std::process::id()));
+                    std::fs::rename(dest, &old_pid)?;
+                    old_pid
+                }
+            };
+            match std::fs::rename(src, dest) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&old_path);
+                    Ok(())
+                }
+                Err(err2) => {
+                    let _ = std::fs::rename(&old_path, dest);
+                    Err(err2)
+                }
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// Returns current user SID string on Windows (`S-1-5-21-...`, via `OpenProcessToken` +
 /// `GetTokenInformation(TokenUser)` + `ConvertSidToStringSidW` + `LocalFree`) or `None`.
 #[cfg(windows)]
@@ -387,6 +613,7 @@ pub fn current_user_sid_string() -> Option<String> {
             (words * std::mem::size_of::<u64>()) as u32,
             &mut ret_len,
         ) == 0
+            || (ret_len as usize) < std::mem::size_of::<TOKEN_USER>()
         {
             return None;
         }
@@ -557,5 +784,122 @@ mod tests {
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
             "unexpected characters in user tag: {tag}"
         );
+    }
+
+    #[test]
+    fn strip_exe_suffix_handles_case_and_non_ascii() {
+        assert_eq!(strip_exe_suffix("cargo.exe"), "cargo");
+        assert_eq!(strip_exe_suffix("Cargo.EXE"), "Cargo");
+        assert_eq!(strip_exe_suffix("shardc-rustdoc.ExE"), "shardc-rustdoc");
+        assert_eq!(strip_exe_suffix("cargo"), "cargo");
+        assert_eq!(strip_exe_suffix(".exe"), "");
+        assert_eq!(strip_exe_suffix("ééa"), "ééa");
+        assert_eq!(strip_exe_suffix("é.EXE"), "é");
+        assert_eq!(strip_exe_suffix("éé.exe"), "éé");
+        assert_eq!(strip_exe_suffix("🦀"), "🦀");
+    }
+
+    #[test]
+    fn append_os_suffix_preserves_exe_extension() {
+        assert_eq!(
+            append_os_suffix(Path::new("shardc.exe"), ".old"),
+            PathBuf::from("shardc.exe.old")
+        );
+        assert_eq!(
+            append_os_suffix(Path::new("rustc-1.85"), ".old.42"),
+            PathBuf::from("rustc-1.85.old.42")
+        );
+    }
+
+    #[test]
+    fn files_match_by_identity_or_hash_matches_hardlink_copy_and_rejects_diff() {
+        let dir = tempdir().unwrap();
+        let a = dir.path().join("a.bin");
+        let hl = dir.path().join("hl.bin");
+        let cp = dir.path().join("cp.bin");
+        let diff = dir.path().join("diff.bin");
+        let empty_dir = dir.path().join("subdir");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+
+        std::fs::write(&a, b"shardc-binary-payload-v1").unwrap();
+        std::fs::hard_link(&a, &hl).unwrap();
+        std::fs::copy(&a, &cp).unwrap();
+        std::fs::write(&diff, b"shardc-binary-payload-v2").unwrap();
+
+        assert!(files_match_by_identity_or_hash(&a, &hl));
+        assert!(files_match_by_identity_or_hash(&a, &cp));
+        assert!(!files_match_by_identity_or_hash(&a, &diff));
+        assert!(!files_match_by_identity_or_hash(&a, &dir.path().join("missing")));
+        assert!(!files_match_by_identity_or_hash(&a, &empty_dir));
+    }
+
+    #[test]
+    fn is_likely_shardc_binary_requires_both_markers() {
+        let dir = tempdir().unwrap();
+        let both = dir.path().join("both.bin");
+        let only_one = dir.path().join("only_one.bin");
+        let split_boundary = dir.path().join("split.bin");
+        let missing = dir.path().join("missing.bin");
+
+        let mut both_bytes = vec![0u8; 4096];
+        both_bytes.extend_from_slice(b"SHARDC_CARGO_SHIM_ACTIVE");
+        both_bytes.extend_from_slice(&[0u8; 128]);
+        both_bytes.extend_from_slice(b"SHARDC_EXEC_STUB_V1");
+        std::fs::write(&both, &both_bytes).unwrap();
+        assert!(is_likely_shardc_binary(&both));
+
+        std::fs::write(&only_one, b"prefix SHARDC_CARGO_SHIM_ACTIVE suffix").unwrap();
+        assert!(!is_likely_shardc_binary(&only_one));
+
+        // Put the second marker straddling the 64 KiB chunk boundary to verify overlap handling.
+        let mut boundary_bytes = vec![b'x'; 64 * 1024 - 8];
+        boundary_bytes.extend_from_slice(b"SHARDC_EXEC_STUB_V1");
+        boundary_bytes.extend_from_slice(b" padding SHARDC_CARGO_SHIM_ACTIVE");
+        std::fs::write(&split_boundary, &boundary_bytes).unwrap();
+        assert!(is_likely_shardc_binary(&split_boundary));
+
+        assert!(!is_likely_shardc_binary(&missing));
+        assert!(!is_likely_shardc_binary(dir.path()));
+    }
+
+    #[test]
+    fn cleanup_stale_old_files_removes_only_matching_old_entries() {
+        let dir = tempdir().unwrap();
+        let exact = dir.path().join("shardc.exe.old");
+        let pid_old = dir.path().join("shardc.exe.old.12345");
+        let upper_old = dir.path().join("SHARDC.EXE.OLD.99");
+        let older = dir.path().join("shardc.exe.older");
+        let unrelated = dir.path().join("other.old");
+        let active = dir.path().join("shardc.exe");
+        let old_dir = dir.path().join("shardc.exe.old.dir");
+
+        for f in [&exact, &pid_old, &upper_old, &older, &unrelated, &active] {
+            std::fs::write(f, b"data").unwrap();
+        }
+        std::fs::create_dir_all(&old_dir).unwrap();
+
+        cleanup_stale_old_files(dir.path(), "shardc.exe");
+
+        assert!(!exact.exists());
+        assert!(!pid_old.exists());
+        assert!(!upper_old.exists());
+        assert!(older.exists(), "shardc.exe.older must be preserved");
+        assert!(unrelated.exists(), "other.old must be preserved");
+        assert!(active.exists(), "shardc.exe must be preserved");
+        assert!(old_dir.exists(), "directories must not be removed");
+    }
+
+    #[test]
+    fn replace_file_with_old_fallback_replaces_existing_file() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("new.bin");
+        let dest = dir.path().join("dest.bin");
+        std::fs::write(&src, b"new-content").unwrap();
+        std::fs::write(&dest, b"old-content").unwrap();
+
+        replace_file_with_old_fallback(&src, &dest).unwrap();
+
+        assert!(!src.exists());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new-content");
     }
 }

@@ -3878,11 +3878,13 @@ fn resolve_real_rustdoc_with_env(
     path_env: Option<&OsStr>,
     self_exe: &Path,
 ) -> PathBuf {
-    let wrapper_symlink = config.client_bin_dir().join("shardc-rustdoc");
+    let wrapper_symlink = config
+        .client_bin_dir()
+        .join(crate::platform::exe_name("shardc-rustdoc"));
 
     if let Some(raw_val) = real_rustdoc_env.filter(|s| !s.is_empty()) {
         let raw_str = raw_val.to_string_lossy();
-        let candidate = if raw_str.contains('/') {
+        let candidate = if raw_str.contains('/') || raw_str.contains('\\') {
             lexical_normalize(&cwd.join(Path::new(raw_val)))
         } else {
             PathBuf::from(raw_val)
@@ -3903,7 +3905,7 @@ fn resolve_real_rustdoc_with_env(
             } else {
                 dir
             };
-            let candidate = lexical_normalize(&base.join("rustdoc"));
+            let candidate = lexical_normalize(&base.join(crate::platform::exe_name("rustdoc")));
             if is_executable_file(&candidate)
                 && !is_rustdoc_wrapper_path(&candidate, &wrapper_symlink, self_exe)
                 && !crate::client::cargo_cmd::is_competing_wrapper_path(&candidate)
@@ -3913,7 +3915,7 @@ fn resolve_real_rustdoc_with_env(
         }
     }
 
-    PathBuf::from("rustdoc")
+    PathBuf::from(crate::platform::exe_name("rustdoc"))
 }
 
 pub(crate) fn resolve_real_rustdoc(config: &Config, cwd: &Path) -> PathBuf {
