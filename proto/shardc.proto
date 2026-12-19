@@ -1408,3 +1408,144 @@ service PrewarmService {
   rpc ReportPrewarmResult(ReportPrewarmResultRequest) returns (ReportPrewarmResultResponse);
   rpc GetPrewarmStats(GetPrewarmStatsRequest) returns (GetPrewarmStatsResponse);
 }
+
+// --- Build Script Cache Service (Client / Prewarmer -> Coordinator) ---
+
+enum BuildScriptTier {
+  BUILD_SCRIPT_TIER_UNSPECIFIED = 0;
+  BUILD_SCRIPT_TIER_TIER1_PORTABLE = 1;
+  BUILD_SCRIPT_TIER_TIER2_OBSERVED = 2;
+}
+
+message BuildScriptPathSpec {
+  oneof kind {
+    string absolute_path = 1;
+    BuildScriptDepRootPath dep_root = 2;
+  }
+}
+
+message BuildScriptDepRootPath {
+  string env_key = 1;   // e.g. "DEP_OPENSSL_INCLUDE"
+  string rel_path = 2;  // "" means the DEP_* root itself; otherwise validated rel path
+}
+
+message BuildScriptExternalDep {
+  oneof kind {
+    BuildScriptFileExists file_exists = 1;
+    BuildScriptPathSpec dir_exists = 2;
+    BuildScriptPathMissing path_missing = 3;
+    BuildScriptSymlinkTarget symlink_target = 4;
+    BuildScriptPathExecutable path_executable = 5;
+    BuildScriptDirListing dir_listing = 6;
+  }
+}
+
+message BuildScriptFileExists {
+  BuildScriptPathSpec path_spec = 1;
+  bytes blake3_digest = 2; // raw 32-byte BLAKE3 digest
+}
+
+message BuildScriptPathMissing {
+  BuildScriptPathSpec path_spec = 1;
+  bool follow_symlinks = 2;
+}
+
+message BuildScriptSymlinkTarget {
+  BuildScriptPathSpec path_spec = 1;
+  string target = 2;
+}
+
+message BuildScriptPathExecutable {
+  string name = 1;
+  optional string resolved_path = 2; // absent when which(name) == None
+  optional bytes blake3_digest = 3;  // raw 32-byte BLAKE3 digest iff resolved_path is set
+}
+
+message BuildScriptDirListing {
+  BuildScriptPathSpec path_spec = 1;
+  bytes sorted_names_blake3 = 2; // raw 32-byte BLAKE3 digest
+}
+
+message BuildScriptManifestVariant {
+  BuildScriptTier tier = 1;
+  repeated string watched_env_vars = 2;
+  repeated BuildScriptExternalDep observed_external_deps = 3;
+  // Populated (valid 64-hex BLAKE3) ONLY for 0-dep/0-env Tier1Portable variants
+  // (eligible for the 1-RTT inline fast path). MUST be empty for any variant with
+  // non-empty `watched_env_vars`, non-empty `observed_external_deps`, or
+  // `Tier2Observed` (because `concrete_key` hashes runtime env/file values and
+  // embedding it would break exact-byte variant deduplication!).
+  string concrete_key = 4;
+}
+
+/// Stored inside `build_script_manifests` SQLite rows (each variant kept zstd-compressed).
+message BuildScriptManifestRow {
+  repeated bytes variants_zstd = 1; // newest/highest-priority first (or ordered for LRU)
+}
+
+message BuildScriptResult {
+  int32 exit_code = 1;
+  bytes canonical_stdout = 2;
+  bytes canonical_stderr = 3;
+  string out_dir_tree_digest = 4;        // 64-hex BLAKE3 of zstd(MRTB0001) in CAS
+  uint64 out_dir_tree_size_bytes = 5;    // exact CAS blob size (> 0, <= max_cached_build_script_bytes)
+  uint64 out_dir_uncompressed_bytes = 6; // uncompressed MRTB0001 size (>= 12, <= max_cached_build_script_bytes)
+  repeated string empty_dirs = 7;
+  repeated string rewrite_rel_paths = 8;
+  BuildScriptTier tier = 9;
+}
+
+message GetBuildScriptManifestRequest {
+  string tier1_manifest_key = 1; // optional (empty when user LD_LIBRARY_PATH disables Tier 1)
+  string tier2_manifest_key = 2; // optional (empty when Tier 2 disabled)
+  string session_id = 3;
+}
+
+message GetBuildScriptManifestResponse {
+  string cache_epoch = 1;
+  repeated bytes tier1_variants_zstd = 2; // merged tenant + public, zstd(BuildScriptManifestVariant)
+  repeated bytes tier2_variants_zstd = 3; // merged tenant + public, zstd(BuildScriptManifestVariant)
+  optional string inline_fast_path_concrete_key = 4;
+  optional BuildScriptResult inline_fast_path_result = 5;
+  optional InlineBlob inline_tree_blob = 6; // is_zstd == false (raw zstd-at-rest CAS bytes)
+}
+
+message PutBuildScriptManifestRequest {
+  string manifest_key = 1;
+  bytes variant_zstd = 2; // zstd-compressed encoded BuildScriptManifestVariant
+}
+
+message PutBuildScriptManifestResponse {
+  bool stored = 1;
+}
+
+message GetBuildScriptResultRequest {
+  string concrete_key = 1;
+  string session_id = 2;
+}
+
+message GetBuildScriptResultResponse {
+  // Named `hit` (mirroring `GetCObjectResultResponse.hit`) rather than design doc's
+  // prose alias `found`; M2b client code uses `hit`.
+  bool hit = 1;
+  optional BuildScriptResult result = 2;
+  optional InlineBlob inline_tree_blob = 3; // is_zstd == false (raw zstd-at-rest CAS bytes)
+}
+
+message PutBuildScriptResultRequest {
+  string concrete_key = 1;
+  BuildScriptResult result = 2;
+  optional InlineBlob inline_tree_blob = 3; // is_zstd == false (raw zstd-at-rest CAS bytes)
+  string session_id = 4;
+}
+
+message PutBuildScriptResultResponse {
+  bool stored = 1;
+}
+
+service BuildScriptCacheService {
+  rpc GetBuildScriptManifest(GetBuildScriptManifestRequest) returns (GetBuildScriptManifestResponse);
+  rpc PutBuildScriptManifest(PutBuildScriptManifestRequest) returns (PutBuildScriptManifestResponse);
+  rpc GetBuildScriptResult(GetBuildScriptResultRequest) returns (GetBuildScriptResultResponse);
+  rpc PutBuildScriptResult(PutBuildScriptResultRequest) returns (PutBuildScriptResultResponse);
+}
