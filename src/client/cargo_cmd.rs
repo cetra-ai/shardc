@@ -478,6 +478,35 @@ pub fn compute_cargo_build_jobs(
     }
 }
 
+/// Resolves the effective `max_cargo_jobs` ceiling: honors an explicit user
+/// override (`Some(n)`, clamped to `>= 1`), or defaults to `local_cores * 8`
+/// clamped to `16..=128` so high-core remote bursts do not fork-bomb local
+/// `build.rs` scripts (`NUM_JOBS`) on thin clients.
+pub fn effective_max_cargo_jobs(configured: Option<u32>, local_cores: u32) -> u32 {
+    match configured {
+        Some(n) => n.max(1),
+        None => local_cores.saturating_mul(8).clamp(16, 128),
+    }
+}
+
+/// Returns `Some(local_cores.max(1))` when `shardc` amplified `CARGO_BUILD_JOBS`
+/// above `local_cores` and the user did not already set `CMAKE_BUILD_PARALLEL_LEVEL`,
+/// preventing CMake-based `build.rs` scripts from inheriting the amplified job count.
+pub fn default_cmake_build_parallel_level(
+    amplified_jobs: u32,
+    local_cores: u32,
+    client_env: &HashMap<String, String>,
+) -> Option<u32> {
+    if amplified_jobs > local_cores
+        && crate::client::env::get_env_for_platform(client_env, "CMAKE_BUILD_PARALLEL_LEVEL")
+            .is_none()
+    {
+        Some(local_cores.max(1))
+    } else {
+        None
+    }
+}
+
 /// Extracts the effective `--target` triple from `cargo` CLI arguments before `--`,
 /// returning the last non-empty `--target <triple>` or `--target=<triple>` value.
 pub fn extract_cargo_target(args: &[String]) -> Option<String> {
@@ -2004,14 +2033,20 @@ pub async fn run_cargo(
                 .unwrap_or(u32::MAX);
 
                 let thin_client = thin_target_enabled && !config.client.thin_target_local_overflow;
+                let max_jobs = effective_max_cargo_jobs(config.client.max_cargo_jobs, local_cores);
                 if let Some(jobs) = compute_cargo_build_jobs(
                     cluster_cores,
                     local_cores,
-                    config.client.max_cargo_jobs,
+                    max_jobs,
                     config.client.colocated_worker,
                     thin_client,
                 ) {
                     cmd.env("CARGO_BUILD_JOBS", jobs.to_string());
+                    if let Some(cmake_jobs) =
+                        default_cmake_build_parallel_level(jobs, local_cores, &client_env)
+                    {
+                        cmd.env("CMAKE_BUILD_PARALLEL_LEVEL", cmake_jobs.to_string());
+                    }
                 }
             }
         }
@@ -2174,6 +2209,30 @@ mod tests {
         assert_eq!(compute_cargo_build_jobs(64, 16, 40, true, true), Some(40));
         assert_eq!(compute_cargo_build_jobs(0, 16, 64, false, true), None);
         assert_eq!(compute_cargo_build_jobs(0, 16, 64, true, true), None);
+    }
+
+    #[test]
+    fn effective_max_cargo_jobs_scales_with_local_cores_and_honors_explicit_override() {
+        assert_eq!(effective_max_cargo_jobs(None, 1), 16);
+        assert_eq!(effective_max_cargo_jobs(None, 2), 16);
+        assert_eq!(effective_max_cargo_jobs(None, 4), 32);
+        assert_eq!(effective_max_cargo_jobs(None, 8), 64);
+        assert_eq!(effective_max_cargo_jobs(None, 16), 128);
+        assert_eq!(effective_max_cargo_jobs(None, 64), 128);
+        assert_eq!(effective_max_cargo_jobs(Some(512), 4), 512);
+        assert_eq!(effective_max_cargo_jobs(Some(0), 8), 1);
+    }
+
+    #[test]
+    fn default_cmake_build_parallel_level_bounds_amplified_jobs_and_respects_user_env() {
+        let empty = HashMap::new();
+        assert_eq!(default_cmake_build_parallel_level(64, 8, &empty), Some(8));
+        assert_eq!(default_cmake_build_parallel_level(8, 8, &empty), None);
+        assert_eq!(default_cmake_build_parallel_level(4, 8, &empty), None);
+
+        let mut with_cmake = HashMap::new();
+        with_cmake.insert("CMAKE_BUILD_PARALLEL_LEVEL".to_string(), "2".to_string());
+        assert_eq!(default_cmake_build_parallel_level(64, 8, &with_cmake), None);
     }
 
     #[test]

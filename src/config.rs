@@ -123,7 +123,7 @@ pub struct ClientConfig {
     pub disable: bool,
     pub colocated_worker: bool,
     pub max_source_bytes: u64,
-    pub max_cargo_jobs: u32,
+    pub max_cargo_jobs: Option<u32>,
     pub max_local_jobs: Option<u32>,
     pub speculative_hedge_delay_ms: u64,
     pub daemon_idle_timeout_secs: u64,
@@ -177,7 +177,7 @@ impl Default for ClientConfig {
             disable: false,
             colocated_worker: false,
             max_source_bytes: DEFAULT_CLIENT_MAX_SOURCE_BYTES,
-            max_cargo_jobs: 512,
+            max_cargo_jobs: None,
             max_local_jobs: None,
             speculative_hedge_delay_ms: 0,
             daemon_idle_timeout_secs: 600,
@@ -786,7 +786,7 @@ impl Config {
             config.client.max_local_jobs = Some(parse_env_int("SHARDC_MAX_LOCAL_JOBS", &val)?);
         }
         if let Some(val) = env("SHARDC_MAX_CARGO_JOBS") {
-            config.client.max_cargo_jobs = parse_env_int("SHARDC_MAX_CARGO_JOBS", &val)?;
+            config.client.max_cargo_jobs = Some(parse_env_int("SHARDC_MAX_CARGO_JOBS", &val)?);
         }
         if let Some(val) = env("SHARDC_HEDGE_DELAY_MS") {
             config.client.speculative_hedge_delay_ms =
@@ -2317,7 +2317,7 @@ mod tests {
     fn config_defaults_and_role_partitioning() {
         let mut cfg = Config::default();
         assert_eq!(cfg.client.coordinator_url, "http://127.0.0.1:9876");
-        assert_eq!(cfg.client.max_cargo_jobs, 512);
+        assert_eq!(cfg.client.max_cargo_jobs, None);
         assert_eq!(cfg.client.speculative_hedge_delay_ms, 0);
         assert_eq!(cfg.worker.coordinator_url, "http://127.0.0.1:9876");
         assert_eq!(cfg.coordinator.listen_addr, "0.0.0.0:9876");
@@ -2441,7 +2441,7 @@ queue_wait_ms = 5000
         assert!(cfg.worker.auto_install_toolchains);
         assert_eq!(cfg.worker.worker_id.as_deref(), Some("env-worker-01"));
         assert_eq!(cfg.client.max_local_jobs, Some(8));
-        assert_eq!(cfg.client.max_cargo_jobs, 32);
+        assert_eq!(cfg.client.max_cargo_jobs, Some(32));
         assert_eq!(cfg.client.speculative_hedge_delay_ms, 500);
         assert_eq!(cfg.worker_work_dir(), PathBuf::from("/env/work"));
 
@@ -2623,7 +2623,7 @@ max_cargo_jobs = 24
         })
         .unwrap();
         assert_eq!(cfg.client.coordinator_url, "http://xdg-config:7777");
-        assert_eq!(cfg.client.max_cargo_jobs, 24);
+        assert_eq!(cfg.client.max_cargo_jobs, Some(24));
         assert!(cfg.data_dir.is_none());
 
         // resolved_data_dir_with_env returns <XDG_CACHE_HOME>/shardc when data_dir is None.
