@@ -132,7 +132,11 @@ fn exit_code_from_status(status: std::process::ExitStatus) -> i32 {
     crate::platform::exit_code_from_status(&status)
 }
 
-fn is_wrapper_compiler_path(
+/// Returns `true` iff `candidate` points to `shardc`'s own C/C++ wrapper shim
+/// (`shardc-cc`, `shardc-cxx`, `self_exe`, `<client_bin_dir>/cc-wrap/{cc,c++,cl,clang-cl}`,
+/// or Windows binary identity match). Intentionally EXCLUDES competing wrappers
+/// (`sccache`, `kache`, `ccache`) so Tier 2 normalization never conflates them with unset `CC`.
+pub(crate) fn is_shardc_cc_wrapper_path(
     candidate: &Path,
     client_bin_dir: &Path,
     self_exe: &Path,
@@ -142,9 +146,6 @@ fn is_wrapper_compiler_path(
         .and_then(|n| n.to_str())
         .map(|n| crate::platform::strip_exe_suffix(n).to_ascii_lowercase());
     if matches!(base_lower.as_deref(), Some("shardc-cc" | "shardc-cxx")) {
-        return true;
-    }
-    if crate::client::cargo_cmd::is_competing_wrapper_path(candidate) {
         return true;
     }
     let legacy_cc_link = client_bin_dir.join("shardc-cc");
@@ -208,6 +209,15 @@ fn is_wrapper_compiler_path(
         return true;
     }
     false
+}
+
+fn is_wrapper_compiler_path(
+    candidate: &Path,
+    client_bin_dir: &Path,
+    self_exe: &Path,
+) -> bool {
+    is_shardc_cc_wrapper_path(candidate, client_bin_dir, self_exe)
+        || crate::client::cargo_cmd::is_competing_wrapper_path(candidate)
 }
 
 /// Resolves the real C or C++ compiler binary on `PATH`, skipping our own

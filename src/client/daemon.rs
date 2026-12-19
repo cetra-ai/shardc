@@ -536,6 +536,7 @@ pub enum DaemonRequest {
         cwd: PathBuf,
         client_env: HashMap<String, String>,
     },
+    GetHostGlibc,
     ProbeNativeTargetCpu {
         rustc_path: PathBuf,
         cwd: PathBuf,
@@ -938,6 +939,9 @@ pub enum DaemonResponse {
     LocalPermitReleased,
     ProbeResult {
         toolchain: Option<CachedToolchainProbe>,
+        glibc: Option<(u32, u32)>,
+    },
+    HostGlibc {
         glibc: Option<(u32, u32)>,
     },
     NativeTargetCpuResult {
@@ -6075,6 +6079,20 @@ async fn handle_connection_with_guard(
                 &DaemonResponse::ProbeResult { toolchain, glibc },
             )
             .await?;
+        }
+
+        DaemonRequest::GetHostGlibc => {
+            let glibc_state = state.clone();
+            let glibc = tokio::task::spawn_blocking(move || {
+                glibc_state
+                    .probe_cache
+                    .cached_glibc()
+                    .map(|g| (g.major, g.minor))
+            })
+            .await
+            .ok()
+            .flatten();
+            write_json_frame(&mut write_half, &DaemonResponse::HostGlibc { glibc }).await?;
         }
 
         DaemonRequest::ProbeNativeTargetCpu {
@@ -16286,6 +16304,23 @@ impl DaemonClient {
                 toolchain,
                 glibc.map(|(major, minor)| GlibcVersion { major, minor }),
             )),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn get_host_glibc(&self) -> anyhow::Result<Option<(u32, u32)>> {
+        let mut stream = IpcStream::connect(&self.socket_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to connect to daemon socket {}",
+                    self.socket_path.display()
+                )
+            })?;
+        write_json_frame(&mut stream, &DaemonRequest::GetHostGlibc).await?;
+        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            DaemonResponse::HostGlibc { glibc } => Ok(glibc),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
         }
@@ -42455,6 +42490,39 @@ esac
         );
 
         none_task.abort();
+    }
+
+    #[tokio::test]
+    async fn local_build_script_get_host_glibc_roundtrip() {
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+        let expected_glibc = state
+            .probe_cache
+            .cached_glibc()
+            .map(|g| (g.major, g.minor));
+
+        let sock_path = dir.path().join("glibc-daemon.sock");
+        let uds_listener = UnixListener::bind(&sock_path).unwrap();
+        let state_srv = Arc::clone(&state);
+        let uds_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = uds_listener.accept().await else {
+                    break;
+                };
+                let s = Arc::clone(&state_srv);
+                tokio::spawn(async move {
+                    let _ = handle_connection_with_guard(s, stream, None).await;
+                });
+            }
+        });
+
+        let client = DaemonClient::for_socket(&sock_path);
+        let got = client.get_host_glibc().await.unwrap();
+        assert_eq!(got, expected_glibc);
+
+        uds_task.abort();
     }
 
     #[tokio::test]

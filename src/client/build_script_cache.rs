@@ -1,13 +1,8 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
-use std::ffi::OsStr;
-#[cfg(unix)]
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
-use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 #[cfg(all(unix, test))]
@@ -46,6 +41,7 @@ pub const MIN_MRTB0001_BYTES: u64 = 12;
 
 const BUILD_SCRIPT_COMPILE_DIGEST_DOMAIN: &str = "shardc-build-script-compile-v1";
 const TIER1_MANIFEST_KEY_DOMAIN: &str = "shardc-build-script-t1-manifest-v1";
+pub const TIER2_MANIFEST_KEY_DOMAIN: &str = "shardc-build-script-t2-manifest-v1";
 const TIER1_CONCRETE_KEY_DOMAIN: &str = "shardc-build-script-result-v1";
 const DEP_PLACEHOLDER_PREFIX: &[u8] = b"/__shardc__/dep/";
 
@@ -178,6 +174,10 @@ pub trait BuildScriptCacheBackend: Send + Sync {
     ) -> anyhow::Result<(bool, bool)>;
 
     async fn record_event(&self, event: crate::client::daemon::BuildScriptTelemetryEvent);
+
+    async fn hash_files(&self, paths: &[PathBuf]) -> anyhow::Result<Vec<Option<String>>>;
+
+    async fn get_host_glibc(&self) -> anyhow::Result<Option<(u32, u32)>>;
 }
 
 /// Parsed eligible `build_script_*` `rustc` invocation at link time.
@@ -314,16 +314,22 @@ pub fn parse_relocatable_dep_root(env_key: &str, value: &str) -> Option<(String,
     None
 }
 
-fn has_only_cargo_injected_ld_library_path(
+/// Splits `LD_LIBRARY_PATH` into user-supplied segments (everything NOT matching
+/// `cargo_host_target_lib_dirs` or `<rustc_sysroot>/lib[/rustlib/<host>/lib]`,
+/// preserving empty `""` and relative segments in order; unset or `""` returns empty `Vec`,
+/// whereas `":"` returns `vec!["", ""]`).
+/// - Empty return => safe for Tier 1 (`tier1_manifest_key` allowed).
+/// - Non-empty return => Tier 1 bypassed; hashed verbatim into `tier2_manifest_key`.
+pub fn extract_user_ld_library_path(
     meta: &BuildScriptStubMetadata,
     env: &HashMap<String, String>,
     cargo_host_target_lib_dirs: &[PathBuf],
-) -> bool {
+) -> Vec<String> {
     let Some(raw) = env.get("LD_LIBRARY_PATH") else {
-        return true;
+        return Vec::new();
     };
     if raw.is_empty() {
-        return true;
+        return Vec::new();
     }
 
     let mut allowed: HashSet<PathBuf> = HashSet::new();
@@ -352,14 +358,18 @@ fn has_only_cargo_injected_ld_library_path(
         add_candidate(&sysroot_path.join("lib"));
     }
 
-    for seg in raw.split(':') {
+    let sep = if cfg!(windows) { ';' } else { ':' };
+    let mut user_segments = Vec::new();
+    for seg in raw.split(sep) {
         // Any empty segment in POSIX LD_LIBRARY_PATH means CWD `.`.
         if seg.is_empty() {
-            return false;
+            user_segments.push(String::new());
+            continue;
         }
         let seg_path = Path::new(seg);
         if !seg_path.is_absolute() {
-            return false;
+            user_segments.push(seg.to_string());
+            continue;
         }
         let seg_lex = lexical_normalize(seg_path);
         if allowed.contains(&seg_lex) {
@@ -371,10 +381,18 @@ fn has_only_cargo_injected_ld_library_path(
         {
             continue;
         }
-        return false;
+        user_segments.push(seg.to_string());
     }
 
-    true
+    user_segments
+}
+
+fn has_only_cargo_injected_ld_library_path(
+    meta: &BuildScriptStubMetadata,
+    env: &HashMap<String, String>,
+    cargo_host_target_lib_dirs: &[PathBuf],
+) -> bool {
+    extract_user_ld_library_path(meta, env, cargo_host_target_lib_dirs).is_empty()
 }
 
 fn normalize_codegen_flag_for_rustflags(val: &str, out: &mut Vec<(String, String)>) -> bool {
@@ -1384,34 +1402,19 @@ pub fn analyze_eligible_build_script_compile(
     })
 }
 
-/// Computes `tier1_manifest_key` (`"shardc-build-script-t1-manifest-v1"`), returning `None`
-/// if user-supplied `LD_LIBRARY_PATH` is non-empty or `CARGO_ENCODED_RUSTFLAGS` fails
-/// normalization (e.g., `-C target-cpu=native` or unrecognized host-path flag).
-pub fn compute_tier1_manifest_key(
+fn hash_tier1_manifest_inputs(
+    hasher: &mut blake3::Hasher,
     meta: &BuildScriptStubMetadata,
     env: &HashMap<String, String>,
-    cargo_host_target_lib_dirs: &[PathBuf],
-) -> Option<String> {
-    if !has_only_cargo_injected_ld_library_path(meta, env, cargo_host_target_lib_dirs) {
-        return None;
-    }
-
-    let rustflags = env
-        .get("CARGO_ENCODED_RUSTFLAGS")
-        .map(String::as_str)
-        .unwrap_or("");
-    let normalized_rustflags = normalize_encoded_rustflags(rustflags)?;
-
-    let mut hasher = blake3::Hasher::new();
-    hash_str(&mut hasher, TIER1_MANIFEST_KEY_DOMAIN);
-
+    normalized_rustflags: &[(String, String)],
+) {
     // 1. build_script_compile_digest
-    hash_str(&mut hasher, &meta.build_script_compile_digest);
+    hash_str(hasher, &meta.build_script_compile_digest);
 
     // 2. Toolchain identity
-    hash_str(&mut hasher, &meta.rustc_release);
-    hash_str(&mut hasher, &meta.rustc_commit_hash);
-    hash_str(&mut hasher, &meta.host_triple);
+    hash_str(hasher, &meta.rustc_release);
+    hash_str(hasher, &meta.rustc_commit_hash);
+    hash_str(hasher, &meta.host_triple);
 
     // 3. Scalar Cargo vars
     const SCALAR_CARGO_VARS: &[&str] = &[
@@ -1426,8 +1429,8 @@ pub fn compute_tier1_manifest_key(
         "RUSTC_BOOTSTRAP",
     ];
     for key in SCALAR_CARGO_VARS {
-        hash_str(&mut hasher, key);
-        hash_opt_str(&mut hasher, env.get(*key).map(String::as_str));
+        hash_str(hasher, key);
+        hash_opt_str(hasher, env.get(*key).map(String::as_str));
     }
 
     // 4. Sorted CARGO_FEATURE_* and CARGO_CFG_*
@@ -1446,41 +1449,41 @@ pub fn compute_tier1_manifest_key(
 
     hasher.update(&(features.len() as u64).to_le_bytes());
     for (k, v) in &features {
-        hash_str(&mut hasher, k);
-        hash_str(&mut hasher, v);
+        hash_str(hasher, k);
+        hash_str(hasher, v);
     }
 
     hasher.update(&(cfgs.len() as u64).to_le_bytes());
     for (k, v) in &cfgs {
-        hash_str(&mut hasher, k);
-        hash_str(&mut hasher, v);
+        hash_str(hasher, k);
+        hash_str(hasher, v);
     }
 
     // 5. Normalized CARGO_ENCODED_RUSTFLAGS
     hasher.update(&(normalized_rustflags.len() as u64).to_le_bytes());
-    for (flag, val) in &normalized_rustflags {
-        hash_str(&mut hasher, flag);
-        hash_str(&mut hasher, val);
+    for (flag, val) in normalized_rustflags {
+        hash_str(hasher, flag);
+        hash_str(hasher, val);
     }
 
     // 6. Sorted ALL DEP_*
     hasher.update(&(deps.len() as u64).to_le_bytes());
     for (k, v) in &deps {
-        hash_str(&mut hasher, k);
+        hash_str(hasher, k);
         if let Some((crate_id, tail)) = parse_relocatable_dep_root(k, v) {
             hasher.update(&[1]);
-            hash_str(&mut hasher, &crate_id);
-            hash_str(&mut hasher, &tail);
+            hash_str(hasher, &crate_id);
+            hash_str(hasher, &tail);
         } else {
             hasher.update(&[0]);
-            hash_str(&mut hasher, v);
+            hash_str(hasher, v);
         }
     }
 
     // 7. Determinism & crate-scoped vars
     for key in ["DOCS_RS", "SOURCE_DATE_EPOCH", "ZERO_AR_DATE"] {
-        hash_str(&mut hasher, key);
-        hash_opt_str(&mut hasher, env.get(key).map(String::as_str));
+        hash_str(hasher, key);
+        hash_opt_str(hasher, env.get(key).map(String::as_str));
     }
 
     let crate_prefix = (!meta.crate_name.is_empty())
@@ -1501,11 +1504,513 @@ pub fn compute_tier1_manifest_key(
 
     hasher.update(&(crate_scoped.len() as u64).to_le_bytes());
     for (k, v) in &crate_scoped {
+        hash_str(hasher, k);
+        hash_str(hasher, v);
+    }
+}
+
+/// Computes `tier1_manifest_key` (`"shardc-build-script-t1-manifest-v1"`), returning `None`
+/// if user-supplied `LD_LIBRARY_PATH` is non-empty or `CARGO_ENCODED_RUSTFLAGS` fails
+/// normalization (e.g., `-C target-cpu=native` or unrecognized host-path flag).
+pub fn compute_tier1_manifest_key(
+    meta: &BuildScriptStubMetadata,
+    env: &HashMap<String, String>,
+    cargo_host_target_lib_dirs: &[PathBuf],
+) -> Option<String> {
+    if !has_only_cargo_injected_ld_library_path(meta, env, cargo_host_target_lib_dirs) {
+        return None;
+    }
+
+    let rustflags = env
+        .get("CARGO_ENCODED_RUSTFLAGS")
+        .map(String::as_str)
+        .unwrap_or("");
+    let normalized_rustflags = normalize_encoded_rustflags(rustflags)?;
+
+    let mut hasher = blake3::Hasher::new();
+    hash_str(&mut hasher, TIER1_MANIFEST_KEY_DOMAIN);
+    hash_tier1_manifest_inputs(&mut hasher, meta, env, &normalized_rustflags);
+
+    Some(hasher.finalize().to_hex().to_string())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostToolchainFingerprint {
+    pub os: String,
+    pub arch: String,
+    pub glibc: Option<(u32, u32)>,
+    pub cc_identity: Option<crate::client::cc_wrap::CompilerIdentity>,
+    pub cxx_identity: Option<crate::client::cc_wrap::CompilerIdentity>,
+    /// Effective `ar` binary `(canonical_path, blake3_hex)` from daemon `FileHashCache`.
+    pub ar_fingerprint: Option<(String, String)>,
+}
+
+fn resolve_tool_candidate(
+    raw_val: &str,
+    path_env: Option<&str>,
+    cwd: &Path,
+    client_bin_dir: &Path,
+    self_exe: &Path,
+) -> Option<PathBuf> {
+    let token = raw_val.split_whitespace().next()?;
+    if token.chars().any(std::path::is_separator) {
+        let p = lexical_normalize(&cwd.join(token));
+        if !crate::client::cc_wrap::is_shardc_cc_wrapper_path(&p, client_bin_dir, self_exe)
+            && crate::platform::is_executable_file(&p)
+        {
+            return Some(p);
+        }
+        return None;
+    }
+
+    if crate::client::cc_wrap::is_shardc_cc_wrapper_path(
+        Path::new(token),
+        client_bin_dir,
+        self_exe,
+    ) {
+        return None;
+    }
+
+    let path_val = path_env.filter(|s| !s.is_empty())?;
+    for dir in std::env::split_paths(path_val) {
+        let base = if dir.as_os_str().is_empty() {
+            cwd.to_path_buf()
+        } else if dir.is_relative() {
+            cwd.join(&dir)
+        } else {
+            dir
+        };
+        let cand = lexical_normalize(&base.join(token));
+        if !crate::client::cc_wrap::is_shardc_cc_wrapper_path(&cand, client_bin_dir, self_exe)
+            && crate::platform::is_executable_file(&cand)
+        {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_toolchain_bin(
+    base_name: &str,
+    effective_target: &str,
+    is_host_target: bool,
+    env: &HashMap<String, String>,
+    path_env: Option<&str>,
+    cwd: &Path,
+    client_bin_dir: &Path,
+    self_exe: &Path,
+) -> Option<PathBuf> {
+    let mut keys: Vec<String> = Vec::with_capacity(5);
+    if !effective_target.is_empty() {
+        keys.push(format!("{base_name}_{}", effective_target.replace('-', "_")));
+        keys.push(format!("{base_name}_{effective_target}"));
+    }
+    keys.push(format!("TARGET_{base_name}"));
+    if is_host_target {
+        keys.push(format!("HOST_{base_name}"));
+    }
+    keys.push(base_name.to_string());
+
+    for key in keys {
+        if let Some(raw_val) = env.get(&key).filter(|s| !s.trim().is_empty())
+            && let Some(resolved) =
+                resolve_tool_candidate(raw_val, path_env, cwd, client_bin_dir, self_exe)
+        {
+            return Some(resolved);
+        }
+    }
+    None
+}
+
+/// Probes host OS/arch, daemon-cached glibc, effective C/C++ `CompilerIdentity`
+/// (reusing `cc_wrap::probe_compiler_identity` with disk cache), and effective `ar`
+/// binary fingerprint (via `backend.hash_files`).
+/// Missing or unprobable tools yield `None` (with `tracing::debug!`) so non-C Tier 2
+/// crates (e.g. Wayland XML / pkg-config) still cache cleanly.
+pub async fn probe_host_toolchain_fingerprint(
+    config: &crate::config::Config,
+    meta: &BuildScriptStubMetadata,
+    env: &HashMap<String, String>,
+    cwd: &Path,
+    backend: &dyn BuildScriptCacheBackend,
+    client_bin_dir: &Path,
+    self_exe: &Path,
+) -> HostToolchainFingerprint {
+    let os = std::env::consts::OS.to_string();
+    let arch = std::env::consts::ARCH.to_string();
+    let glibc = match backend.get_host_glibc().await {
+        Ok(g) => g,
+        Err(err) => {
+            tracing::debug!(
+                error = %err,
+                "failed to fetch host glibc from daemon for Tier 2 fingerprint"
+            );
+            None
+        }
+    };
+
+    let host = env
+        .get("HOST")
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&meta.host_triple);
+    let target = env
+        .get("TARGET")
+        .map(String::as_str)
+        .filter(|s| !s.is_empty());
+    let effective_target = target.unwrap_or(host);
+    let is_host_target = target.is_none() || target == Some(host);
+    let path_env = env.get("PATH").map(String::as_str);
+
+    let cc_path = resolve_toolchain_bin(
+        "CC",
+        effective_target,
+        is_host_target,
+        env,
+        path_env,
+        cwd,
+        client_bin_dir,
+        self_exe,
+    )
+    .or_else(|| {
+        crate::client::cc_wrap::resolve_real_compiler(
+            false,
+            cwd,
+            client_bin_dir,
+            self_exe,
+            path_env.map(OsStr::new),
+        )
+        .ok()
+    });
+
+    let cxx_path = resolve_toolchain_bin(
+        "CXX",
+        effective_target,
+        is_host_target,
+        env,
+        path_env,
+        cwd,
+        client_bin_dir,
+        self_exe,
+    )
+    .or_else(|| {
+        crate::client::cc_wrap::resolve_real_compiler(
+            true,
+            cwd,
+            client_bin_dir,
+            self_exe,
+            path_env.map(OsStr::new),
+        )
+        .ok()
+    });
+
+    let ar_path = resolve_toolchain_bin(
+        "AR",
+        effective_target,
+        is_host_target,
+        env,
+        path_env,
+        cwd,
+        client_bin_dir,
+        self_exe,
+    )
+    .or_else(|| resolve_tool_candidate("ar", path_env, cwd, client_bin_dir, self_exe));
+
+    // Probe C and C++ sequentially because `probe_compiler_identity` persists
+    // `cc_probe_cache.json` via a shared temp filename.
+    let cc_identity = match cc_path {
+        Some(ref p) => {
+            match crate::client::cc_wrap::probe_compiler_identity(config, p, "c", cwd).await {
+                Ok(id) => Some(id),
+                Err(err) => {
+                    tracing::debug!(
+                        error = %err,
+                        compiler = %p.display(),
+                        "failed to probe C compiler identity for Tier 2 fingerprint"
+                    );
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+
+    let cxx_identity = match cxx_path {
+        Some(ref p) => {
+            match crate::client::cc_wrap::probe_compiler_identity(config, p, "c++", cwd).await {
+                Ok(id) => Some(id),
+                Err(err) => {
+                    tracing::debug!(
+                        error = %err,
+                        compiler = %p.display(),
+                        "failed to probe C++ compiler identity for Tier 2 fingerprint"
+                    );
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+
+    let ar_fingerprint = if let Some(ar_path) = ar_path {
+        let canon_ar = canonicalize_clean(&ar_path).unwrap_or(ar_path);
+        match backend.hash_files(std::slice::from_ref(&canon_ar)).await {
+            Ok(hashes) => hashes
+                .into_iter()
+                .next()
+                .flatten()
+                .map(|hex| (canon_ar.to_string_lossy().into_owned(), hex)),
+            Err(err) => {
+                tracing::debug!(
+                    error = %err,
+                    path = %canon_ar.display(),
+                    "failed to hash ar binary for Tier 2 fingerprint"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    HostToolchainFingerprint {
+        os,
+        arch,
+        glibc,
+        cc_identity,
+        cxx_identity,
+        ar_fingerprint,
+    }
+}
+
+fn push_triple_suffixes(out: &mut Vec<String>, triple: &str) {
+    if triple.is_empty() {
+        return;
+    }
+    if !out.iter().any(|s| s == triple) {
+        out.push(triple.to_string());
+    }
+    let underscored = triple.replace('-', "_");
+    if !out.iter().any(|s| s == &underscored) {
+        out.push(underscored);
+    }
+}
+
+fn tier2_triple_suffixes_from_opts(
+    host_triple_meta: &str,
+    host_env: Option<&str>,
+    target_env: Option<&str>,
+) -> Vec<String> {
+    let mut suffixes = Vec::new();
+    let host = host_env
+        .filter(|s| !s.is_empty())
+        .unwrap_or(host_triple_meta);
+    push_triple_suffixes(&mut suffixes, host);
+    if let Some(target) = target_env.filter(|s| !s.is_empty()) {
+        push_triple_suffixes(&mut suffixes, target);
+    }
+    suffixes
+}
+
+fn tier2_triple_suffixes(
+    meta: &BuildScriptStubMetadata,
+    env: &HashMap<String, String>,
+) -> Vec<String> {
+    tier2_triple_suffixes_from_opts(
+        &meta.host_triple,
+        env.get("HOST").map(String::as_str),
+        env.get("TARGET").map(String::as_str),
+    )
+}
+
+fn is_tier2_native_env_key_with_suffixes(key: &str, suffixes: &[String]) -> bool {
+    if matches!(
+        key,
+        "CC" | "CXX"
+            | "AR"
+            | "LD"
+            | "RANLIB"
+            | "HOST_CC"
+            | "HOST_CXX"
+            | "HOST_AR"
+            | "HOST_CFLAGS"
+            | "HOST_CXXFLAGS"
+            | "TARGET_CC"
+            | "TARGET_CXX"
+            | "TARGET_AR"
+            | "TARGET_CFLAGS"
+            | "TARGET_CXXFLAGS"
+            | "CFLAGS"
+            | "CXXFLAGS"
+            | "CPPFLAGS"
+            | "LDFLAGS"
+            | "CRATE_CC_NO_DEFAULTS"
+            | "RUSTC_LINKER"
+            | "CROSS_COMPILE"
+    ) {
+        return true;
+    }
+
+    for prefix in [
+        "CC_",
+        "CXX_",
+        "AR_",
+        "CFLAGS_",
+        "CXXFLAGS_",
+        "CPPFLAGS_",
+        "LDFLAGS_",
+    ] {
+        if let Some(rest) = key.strip_prefix(prefix)
+            && suffixes.iter().any(|s| s == rest)
+        {
+            return true;
+        }
+    }
+
+    (key.starts_with("CMAKE_") && key != "CMAKE_BUILD_PARALLEL_LEVEL")
+        || key.starts_with("PKG_CONFIG")
+        || key.starts_with("BINDGEN_")
+        || key.starts_with("LIBCLANG_")
+        || key.starts_with("PROTOC")
+        || key.starts_with("VCPKG_")
+}
+
+fn is_tier2_native_env_key(
+    key: &str,
+    meta: &BuildScriptStubMetadata,
+    env: &HashMap<String, String>,
+) -> bool {
+    let suffixes = tier2_triple_suffixes(meta, env);
+    is_tier2_native_env_key_with_suffixes(key, &suffixes)
+}
+
+fn is_tier2_compiler_path_env_key(key: &str, suffixes: &[String]) -> bool {
+    matches!(
+        key,
+        "CC" | "CXX" | "HOST_CC" | "HOST_CXX" | "TARGET_CC" | "TARGET_CXX"
+    ) || key
+        .strip_prefix("CC_")
+        .is_some_and(|rest| suffixes.iter().any(|s| s == rest))
+        || key
+            .strip_prefix("CXX_")
+            .is_some_and(|rest| suffixes.iter().any(|s| s == rest))
+}
+
+fn hash_compiler_identity(
+    hasher: &mut blake3::Hasher,
+    id: Option<&crate::client::cc_wrap::CompilerIdentity>,
+) {
+    match id {
+        Some(c) => {
+            hasher.update(&[1]);
+            hash_str(hasher, &c.version_banner);
+            hash_str(hasher, &c.target_triple);
+            hash_str(hasher, &c.default_defines_digest);
+            hasher.update(&[u8::from(c.supports_debug_prefix_map)]);
+            hasher.update(&[u8::from(c.supports_macro_prefix_map)]);
+        }
+        None => {
+            hasher.update(&[0]);
+        }
+    }
+}
+
+/// Computes `tier2_manifest_key` (`"shardc-build-script-t2-manifest-v1"`), extending
+/// all Tier 1 key inputs with `HostToolchainFingerprint`, `user_ld_library_path`, and
+/// the exact set of sanitized native toolchain env vars (OMITTING any compiler-path var
+/// whose value matches `cc_wrap::is_shardc_cc_wrapper_path`, and excluding Cargo-injected
+/// `LD_LIBRARY_PATH` & `CMAKE_BUILD_PARALLEL_LEVEL`).
+/// Returns `None` if `CARGO_ENCODED_RUSTFLAGS` fails normalization.
+pub fn compute_tier2_manifest_key(
+    meta: &BuildScriptStubMetadata,
+    env: &HashMap<String, String>,
+    cargo_host_target_lib_dirs: &[PathBuf],
+    fingerprint: &HostToolchainFingerprint,
+    client_bin_dir: &Path,
+    self_exe: &Path,
+) -> Option<String> {
+    let rustflags = env
+        .get("CARGO_ENCODED_RUSTFLAGS")
+        .map(String::as_str)
+        .unwrap_or("");
+    let normalized_rustflags = normalize_encoded_rustflags(rustflags)?;
+
+    let mut hasher = blake3::Hasher::new();
+    hash_str(&mut hasher, TIER2_MANIFEST_KEY_DOMAIN);
+    hash_tier1_manifest_inputs(&mut hasher, meta, env, &normalized_rustflags);
+
+    // HostToolchainFingerprint
+    hash_str(&mut hasher, &fingerprint.os);
+    hash_str(&mut hasher, &fingerprint.arch);
+    match fingerprint.glibc {
+        Some((major, minor)) => {
+            hasher.update(&[1]);
+            hasher.update(&major.to_le_bytes());
+            hasher.update(&minor.to_le_bytes());
+        }
+        None => {
+            hasher.update(&[0]);
+        }
+    }
+    hash_compiler_identity(&mut hasher, fingerprint.cc_identity.as_ref());
+    hash_compiler_identity(&mut hasher, fingerprint.cxx_identity.as_ref());
+    match &fingerprint.ar_fingerprint {
+        Some((path, hex)) => {
+            hasher.update(&[1]);
+            hash_str(&mut hasher, path);
+            hash_str(&mut hasher, hex);
+        }
+        None => {
+            hasher.update(&[0]);
+        }
+    }
+
+    // User-supplied LD_LIBRARY_PATH segments
+    let user_ld_library_path = extract_user_ld_library_path(meta, env, cargo_host_target_lib_dirs);
+    hasher.update(&(user_ld_library_path.len() as u64).to_le_bytes());
+    for seg in &user_ld_library_path {
+        hash_str(&mut hasher, seg);
+    }
+
+    // Sanitized native toolchain env vars (omitting shardc cc-wrap shims completely)
+    let suffixes = tier2_triple_suffixes(meta, env);
+    let mut native_env: BTreeMap<&str, &str> = BTreeMap::new();
+    for (k, v) in env {
+        if !is_tier2_native_env_key_with_suffixes(k, &suffixes) {
+            continue;
+        }
+        if is_tier2_compiler_path_env_key(k, &suffixes)
+            && crate::client::cc_wrap::is_shardc_cc_wrapper_path(
+                Path::new(v),
+                client_bin_dir,
+                self_exe,
+            )
+        {
+            continue;
+        }
+        native_env.insert(k.as_str(), v.as_str());
+    }
+    hasher.update(&(native_env.len() as u64).to_le_bytes());
+    for (k, v) in &native_env {
         hash_str(&mut hasher, k);
         hash_str(&mut hasher, v);
     }
 
     Some(hasher.finalize().to_hex().to_string())
+}
+
+/// Exact predicate of env var keys semantically covered by `tier2_manifest_key`:
+/// `is_covered_by_tier1_manifest_key(key, meta, env) || key == "LD_LIBRARY_PATH"
+/// || is_tier2_native_env_key(key, meta, env)`.
+pub fn is_covered_by_tier2_manifest_key(
+    key: &str,
+    meta: &BuildScriptStubMetadata,
+    env: &HashMap<String, String>,
+) -> bool {
+    is_covered_by_tier1_manifest_key(key, meta, env)
+        || key == "LD_LIBRARY_PATH"
+        || is_tier2_native_env_key(key, meta, env)
 }
 
 fn is_covered_by_tier1_manifest_key(
@@ -1607,12 +2112,218 @@ fn normalize_watched_env_value<'a>(
         return None;
     }
     // Normalize explicit cc-wrap shim paths in any watched env var to unset (`None`).
-    let cc_wrap_dir = lexical_normalize(&data_dir.join("client").join("bin").join("cc-wrap"));
-    let val_path = Path::new(val);
-    if val_path.is_absolute() && lexical_normalize(val_path).starts_with(&cc_wrap_dir) {
+    let client_bin_dir = data_dir.join("client").join("bin");
+    if crate::client::cc_wrap::is_shardc_cc_wrapper_path(Path::new(val), &client_bin_dir, self_exe)
+    {
         return None;
     }
     Some(val)
+}
+
+fn path_spec_sort_key(
+    spec: Option<&crate::proto::BuildScriptPathSpec>,
+) -> (u8, &str, &str) {
+    match spec.and_then(|s| s.kind.as_ref()) {
+        None => (0, "", ""),
+        Some(crate::proto::build_script_path_spec::Kind::AbsolutePath(p)) => (1, p.as_str(), ""),
+        Some(crate::proto::build_script_path_spec::Kind::DepRoot(dr)) => {
+            (2, dr.env_key.as_str(), dr.rel_path.as_str())
+        }
+    }
+}
+
+type ExternalDepSortKey<'a> = (
+    u8,
+    (u8, &'a str, &'a str),
+    &'a [u8],
+    bool,
+    &'a str,
+    Option<&'a str>,
+    Option<&'a [u8]>,
+);
+
+fn external_dep_sort_key(dep: &crate::proto::BuildScriptExternalDep) -> ExternalDepSortKey<'_> {
+    use crate::proto::build_script_external_dep::Kind;
+    match dep.kind.as_ref() {
+        None => (0, (0, "", ""), &[][..], false, "", None, None),
+        Some(Kind::FileExists(fe)) => (
+            1,
+            path_spec_sort_key(fe.path_spec.as_ref()),
+            fe.blake3_digest.as_slice(),
+            false,
+            "",
+            None,
+            None,
+        ),
+        Some(Kind::DirExists(spec)) => {
+            (2, path_spec_sort_key(Some(spec)), &[][..], false, "", None, None)
+        }
+        Some(Kind::PathMissing(pm)) => (
+            3,
+            path_spec_sort_key(pm.path_spec.as_ref()),
+            &[][..],
+            pm.follow_symlinks,
+            "",
+            None,
+            None,
+        ),
+        Some(Kind::SymlinkTarget(st)) => (
+            4,
+            path_spec_sort_key(st.path_spec.as_ref()),
+            &[][..],
+            false,
+            st.target.as_str(),
+            None,
+            None,
+        ),
+        Some(Kind::PathExecutable(pe)) => (
+            5,
+            (0, "", ""),
+            &[][..],
+            false,
+            pe.name.as_str(),
+            pe.resolved_path.as_deref(),
+            pe.blake3_digest.as_deref(),
+        ),
+        Some(Kind::DirListing(dl)) => (
+            6,
+            path_spec_sort_key(dl.path_spec.as_ref()),
+            dl.sorted_names_blake3.as_slice(),
+            false,
+            "",
+            None,
+            None,
+        ),
+    }
+}
+
+/// Canonically sorts and deduplicates `observed_external_deps` in total deterministic
+/// order across all 6 `BuildScriptExternalDep::Kind` variants and both
+/// `BuildScriptPathSpec::Kind` variants so identical observations always produce
+/// bit-identical `variant_zstd` bytes and `concrete_key` hashes.
+pub fn canonical_sort_external_deps(deps: &mut Vec<crate::proto::BuildScriptExternalDep>) {
+    deps.sort_by(|a, b| external_dep_sort_key(a).cmp(&external_dep_sort_key(b)));
+    deps.dedup();
+}
+
+fn hash_bytes(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+    hasher.update(&(bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+fn hash_opt_bytes(hasher: &mut blake3::Hasher, opt: Option<&[u8]>) {
+    match opt {
+        Some(bytes) => {
+            hasher.update(&[1]);
+            hash_bytes(hasher, bytes);
+        }
+        None => {
+            hasher.update(&[0]);
+        }
+    }
+}
+
+fn hash_path_spec(
+    hasher: &mut blake3::Hasher,
+    spec: Option<&crate::proto::BuildScriptPathSpec>,
+) {
+    match spec.and_then(|s| s.kind.as_ref()) {
+        None => {
+            hasher.update(&[0]);
+        }
+        Some(crate::proto::build_script_path_spec::Kind::AbsolutePath(p)) => {
+            hasher.update(&[1]);
+            hash_str(hasher, p);
+        }
+        Some(crate::proto::build_script_path_spec::Kind::DepRoot(dr)) => {
+            hasher.update(&[2]);
+            hash_str(hasher, &dr.env_key);
+            hash_str(hasher, &dr.rel_path);
+        }
+    }
+}
+
+fn hash_external_dep(hasher: &mut blake3::Hasher, dep: &crate::proto::BuildScriptExternalDep) {
+    use crate::proto::build_script_external_dep::Kind;
+    match dep.kind.as_ref() {
+        None => {
+            hasher.update(&[0]);
+        }
+        Some(Kind::FileExists(fe)) => {
+            hasher.update(&[1]);
+            hash_path_spec(hasher, fe.path_spec.as_ref());
+            hash_bytes(hasher, &fe.blake3_digest);
+        }
+        Some(Kind::DirExists(spec)) => {
+            hasher.update(&[2]);
+            hash_path_spec(hasher, Some(spec));
+        }
+        Some(Kind::PathMissing(pm)) => {
+            hasher.update(&[3]);
+            hash_path_spec(hasher, pm.path_spec.as_ref());
+            hasher.update(&[u8::from(pm.follow_symlinks)]);
+        }
+        Some(Kind::SymlinkTarget(st)) => {
+            hasher.update(&[4]);
+            hash_path_spec(hasher, st.path_spec.as_ref());
+            hash_str(hasher, &st.target);
+        }
+        Some(Kind::PathExecutable(pe)) => {
+            hasher.update(&[5]);
+            hash_str(hasher, &pe.name);
+            hash_opt_str(hasher, pe.resolved_path.as_deref());
+            hash_opt_bytes(hasher, pe.blake3_digest.as_deref());
+        }
+        Some(Kind::DirListing(dl)) => {
+            hasher.update(&[6]);
+            hash_path_spec(hasher, dl.path_spec.as_ref());
+            hash_bytes(hasher, &dl.sorted_names_blake3);
+        }
+    }
+}
+
+/// Generalized Level-2 `concrete_key` (`"shardc-build-script-result-v1"`):
+/// hashes `manifest_key`, canonically sorted/deduplicated `observed_external_deps`
+/// (length-prefixed; when empty, writes `0u64` — 100% bit-identical to M1b's
+/// `compute_tier1_concrete_key`!), and normalized `watched_env_vars`.
+pub fn compute_concrete_key(
+    manifest_key: &str,
+    observed_external_deps: &[crate::proto::BuildScriptExternalDep],
+    watched_env_vars: &[String],
+    env: &HashMap<String, String>,
+    self_exe: &Path,
+    data_dir: &Path,
+) -> String {
+    let mut sorted_deps_owned: Vec<crate::proto::BuildScriptExternalDep>;
+    let sorted_deps: &[crate::proto::BuildScriptExternalDep] = if observed_external_deps.is_empty()
+    {
+        &[]
+    } else {
+        sorted_deps_owned = observed_external_deps.to_vec();
+        canonical_sort_external_deps(&mut sorted_deps_owned);
+        &sorted_deps_owned
+    };
+
+    let mut sorted_keys: BTreeSet<&str> = BTreeSet::new();
+    for k in watched_env_vars {
+        sorted_keys.insert(k.as_str());
+    }
+
+    let mut hasher = blake3::Hasher::new();
+    hash_str(&mut hasher, TIER1_CONCRETE_KEY_DOMAIN);
+    hash_str(&mut hasher, manifest_key);
+    hasher.update(&(sorted_deps.len() as u64).to_le_bytes());
+    for dep in sorted_deps {
+        hash_external_dep(&mut hasher, dep);
+    }
+    hasher.update(&(sorted_keys.len() as u64).to_le_bytes());
+    for key in sorted_keys {
+        hash_str(&mut hasher, key);
+        let norm_val = normalize_watched_env_value(key, env, self_exe, data_dir);
+        hash_opt_str(&mut hasher, norm_val);
+    }
+
+    hasher.finalize().to_hex().to_string()
 }
 
 /// Computes Level-2 `concrete_key` (`"shardc-build-script-result-v1"`) for Tier 1
@@ -1624,23 +2335,14 @@ pub fn compute_tier1_concrete_key(
     self_exe: &Path,
     data_dir: &Path,
 ) -> String {
-    let mut sorted_keys: BTreeSet<&str> = BTreeSet::new();
-    for k in watched_env_vars {
-        sorted_keys.insert(k.as_str());
-    }
-
-    let mut hasher = blake3::Hasher::new();
-    hash_str(&mut hasher, TIER1_CONCRETE_KEY_DOMAIN);
-    hash_str(&mut hasher, tier1_manifest_key);
-    hasher.update(&0u64.to_le_bytes()); // 0 observed external deps for Tier 1
-    hasher.update(&(sorted_keys.len() as u64).to_le_bytes());
-    for key in sorted_keys {
-        hash_str(&mut hasher, key);
-        let norm_val = normalize_watched_env_value(key, env, self_exe, data_dir);
-        hash_opt_str(&mut hasher, norm_val);
-    }
-
-    hasher.finalize().to_hex().to_string()
+    compute_concrete_key(
+        tier1_manifest_key,
+        &[],
+        watched_env_vars,
+        env,
+        self_exe,
+        data_dir,
+    )
 }
 
 fn push_unique_path_needle(needles: &mut Vec<Vec<u8>>, seen: &mut HashSet<Vec<u8>>, path: &Path) {
@@ -3120,6 +3822,14 @@ impl BuildScriptCacheBackend for DaemonBuildScriptBackend<'_> {
     async fn record_event(&self, event: crate::client::daemon::BuildScriptTelemetryEvent) {
         let _ = self.dc.record_build_script_event(event).await;
     }
+
+    async fn hash_files(&self, paths: &[PathBuf]) -> anyhow::Result<Vec<Option<String>>> {
+        self.dc.hash_files(paths).await
+    }
+
+    async fn get_host_glibc(&self) -> anyhow::Result<Option<(u32, u32)>> {
+        self.dc.get_host_glibc().await
+    }
 }
 
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -3136,8 +3846,7 @@ fn env_flag_enabled(name: &str) -> bool {
     )
 }
 
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
-fn has_non_utf8_critical_env(
+pub fn has_non_utf8_critical_env(
     raw_env: &[(OsString, OsString)],
     meta: &BuildScriptStubMetadata,
 ) -> bool {
@@ -3145,13 +3854,13 @@ fn has_non_utf8_critical_env(
         .then(|| format!("{}_", meta.crate_name.replace('-', "_").to_ascii_uppercase()));
     let links_prefix = raw_env
         .iter()
-        .find(|(k, _)| k.as_bytes() == b"CARGO_MANIFEST_LINKS")
+        .find(|(k, _)| k.as_encoded_bytes() == b"CARGO_MANIFEST_LINKS")
         .and_then(|(_, v)| v.to_str())
         .filter(|s| !s.is_empty())
         .map(|s| format!("{}_", s.replace('-', "_").to_ascii_uppercase()));
 
     raw_env.iter().any(|(k, v)| {
-        let kb = k.as_bytes();
+        let kb = k.as_encoded_bytes();
         let is_critical_key = matches!(
             kb,
             b"TARGET"
@@ -3180,6 +3889,61 @@ fn has_non_utf8_critical_env(
                 .as_deref()
                 .is_some_and(|p| kb.starts_with(p.as_bytes()));
         is_critical_key && (k.to_str().is_none() || v.to_str().is_none())
+    })
+}
+
+/// Returns `true` if `raw_env` contains any non-UTF-8 env key or value matching the
+/// Tier 2 native toolchain env set, `LD_LIBRARY_PATH`, or `PATH` (disabling Tier 2
+/// cleanly without affecting Tier 1).
+pub fn has_non_utf8_tier2_env(
+    raw_env: &[(OsString, OsString)],
+    meta: &BuildScriptStubMetadata,
+) -> bool {
+    const NON_UTF8_KEY_PREFIXES: &[&[u8]] = &[
+        b"CC",
+        b"CXX",
+        b"AR",
+        b"LD",
+        b"RANLIB",
+        b"HOST_",
+        b"TARGET_",
+        b"CFLAGS",
+        b"CXXFLAGS",
+        b"CPPFLAGS",
+        b"LDFLAGS",
+        b"CRATE_CC_NO_DEFAULTS",
+        b"CMAKE_",
+        b"PKG_CONFIG",
+        b"BINDGEN_",
+        b"LIBCLANG_",
+        b"PROTOC",
+        b"RUSTC_LINKER",
+        b"CROSS_COMPILE",
+        b"VCPKG_",
+        b"LD_LIBRARY_PATH",
+        b"PATH",
+    ];
+    let host_env = raw_env
+        .iter()
+        .find(|(k, _)| k.as_encoded_bytes() == b"HOST")
+        .and_then(|(_, v)| v.to_str());
+    let target_env = raw_env
+        .iter()
+        .find(|(k, _)| k.as_encoded_bytes() == b"TARGET")
+        .and_then(|(_, v)| v.to_str());
+    let suffixes = tier2_triple_suffixes_from_opts(&meta.host_triple, host_env, target_env);
+
+    raw_env.iter().any(|(k, v)| match k.to_str() {
+        Some(ks) => {
+            (ks == "LD_LIBRARY_PATH"
+                || ks == "PATH"
+                || is_tier2_native_env_key_with_suffixes(ks, &suffixes))
+                && v.to_str().is_none()
+        }
+        None => {
+            let kb = k.as_encoded_bytes();
+            NON_UTF8_KEY_PREFIXES.iter().any(|p| kb.starts_with(p))
+        }
     })
 }
 
@@ -4423,6 +5187,19 @@ mod tests {
             async fn record_event(&self, event: BuildScriptTelemetryEvent) {
                 self.events.lock().unwrap().push(event);
             }
+            async fn hash_files(&self, paths: &[PathBuf]) -> anyhow::Result<Vec<Option<String>>> {
+                Ok(paths
+                    .iter()
+                    .map(|p| {
+                        fs::read(p)
+                            .ok()
+                            .map(|b| blake3::hash(&b).to_hex().to_string())
+                    })
+                    .collect())
+            }
+            async fn get_host_glibc(&self) -> anyhow::Result<Option<(u32, u32)>> {
+                Ok(None)
+            }
         }
 
         let tmp = TempDir::new().unwrap();
@@ -4616,6 +5393,19 @@ mod tests {
             }
             async fn record_event(&self, event: BuildScriptTelemetryEvent) {
                 self.events.lock().unwrap().push(event);
+            }
+            async fn hash_files(&self, paths: &[PathBuf]) -> anyhow::Result<Vec<Option<String>>> {
+                Ok(paths
+                    .iter()
+                    .map(|p| {
+                        fs::read(p)
+                            .ok()
+                            .map(|b| blake3::hash(&b).to_hex().to_string())
+                    })
+                    .collect())
+            }
+            async fn get_host_glibc(&self) -> anyhow::Result<Option<(u32, u32)>> {
+                Ok(None)
             }
         }
 
@@ -5501,6 +6291,19 @@ fn main() {
             async fn record_event(&self, event: BuildScriptTelemetryEvent) {
                 self.events.lock().unwrap().push(event);
             }
+            async fn hash_files(&self, paths: &[PathBuf]) -> anyhow::Result<Vec<Option<String>>> {
+                Ok(paths
+                    .iter()
+                    .map(|p| {
+                        fs::read(p)
+                            .ok()
+                            .map(|b| blake3::hash(&b).to_hex().to_string())
+                    })
+                    .collect())
+            }
+            async fn get_host_glibc(&self) -> anyhow::Result<Option<(u32, u32)>> {
+                Ok(None)
+            }
         }
 
         let tmp = TempDir::new().unwrap();
@@ -5832,5 +6635,340 @@ fn main() {
                 "external_dep_tier1_only"
             );
         }
+    }
+
+    #[test]
+    fn tier2_manifest_key_normalizes_shardc_shims_preserves_competing_wrappers_and_keys_user_ld_library_path()
+    {
+        let tmp = TempDir::new().unwrap();
+        let data_dir = tmp.path().join("data");
+        let bin_dir = data_dir.join("client").join("bin");
+        let cc_wrap_dir = bin_dir.join("cc-wrap");
+        let deps_dir = tmp.path().join("target/debug/deps");
+        let profile_dir = tmp.path().join("target/debug");
+        let sysroot = tmp.path().join("sysroot");
+        let sysroot_rustlib = sysroot.join("lib/rustlib/x86_64-unknown-linux-gnu/lib");
+        let sysroot_lib = sysroot.join("lib");
+        for d in [&cc_wrap_dir, &deps_dir, &profile_dir, &sysroot_rustlib, &sysroot_lib] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let self_exe = tmp.path().join("shardc");
+        fs::write(&self_exe, b"binary").unwrap();
+        let wrap_cc = cc_wrap_dir.join("cc");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&self_exe, &wrap_cc).unwrap();
+        #[cfg(not(unix))]
+        fs::write(&wrap_cc, b"binary").unwrap();
+
+        let mut meta = sample_stub_meta("demo", &"aa".repeat(32));
+        meta.host_target_profile_dir = profile_dir.to_string_lossy().into_owned();
+        meta.rustc_sysroot = Some(sysroot.to_string_lossy().into_owned());
+        let cargo_lib_dirs = vec![deps_dir.clone(), profile_dir.clone()];
+
+        let fp = HostToolchainFingerprint {
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            glibc: Some((2, 39)),
+            cc_identity: Some(crate::client::cc_wrap::CompilerIdentity {
+                version_banner: "gcc 13.2.0".to_string(),
+                target_triple: "x86_64-linux-gnu".to_string(),
+                default_defines_digest: "11".repeat(32),
+                supports_debug_prefix_map: true,
+                supports_macro_prefix_map: true,
+            }),
+            cxx_identity: None,
+            ar_fingerprint: Some(("/usr/bin/ar".to_string(), "22".repeat(32))),
+        };
+
+        let mut base_env = HashMap::new();
+        base_env.insert("CARGO_PKG_NAME".to_string(), "demo".to_string());
+        base_env.insert("TARGET".to_string(), "x86_64-unknown-linux-gnu".to_string());
+
+        let base_key = compute_tier2_manifest_key(
+            &meta,
+            &base_env,
+            &cargo_lib_dirs,
+            &fp,
+            &bin_dir,
+            &self_exe,
+        )
+        .unwrap();
+
+        // HOST_CC=<bin_dir>/cc-wrap/cc produces the EXACT same tier2_manifest_key as unset HOST_CC.
+        let mut env_with_shim = base_env.clone();
+        env_with_shim.insert("HOST_CC".to_string(), wrap_cc.to_string_lossy().into_owned());
+        assert_eq!(
+            compute_tier2_manifest_key(
+                &meta,
+                &env_with_shim,
+                &cargo_lib_dirs,
+                &fp,
+                &bin_dir,
+                &self_exe,
+            )
+            .as_deref(),
+            Some(base_key.as_str())
+        );
+
+        // CC=/usr/bin/sccache produces a DIFFERENT tier2_manifest_key from unset CC.
+        let mut env_with_sccache = base_env.clone();
+        env_with_sccache.insert("CC".to_string(), "/usr/bin/sccache".to_string());
+        let sccache_key = compute_tier2_manifest_key(
+            &meta,
+            &env_with_sccache,
+            &cargo_lib_dirs,
+            &fp,
+            &bin_dir,
+            &self_exe,
+        )
+        .unwrap();
+        assert_ne!(sccache_key, base_key);
+
+        // CMAKE_BUILD_PARALLEL_LEVEL=16 is ignored in tier2_manifest_key.
+        let mut env_cmake_par = base_env.clone();
+        env_cmake_par.insert("CMAKE_BUILD_PARALLEL_LEVEL".to_string(), "16".to_string());
+        assert_eq!(
+            compute_tier2_manifest_key(
+                &meta,
+                &env_cmake_par,
+                &cargo_lib_dirs,
+                &fp,
+                &bin_dir,
+                &self_exe,
+            )
+            .as_deref(),
+            Some(base_key.as_str())
+        );
+
+        // CXXSTDLIB is NOT covered; LD_LIBRARY_PATH and native toolchain vars ARE covered.
+        assert!(!is_covered_by_tier2_manifest_key("CXXSTDLIB", &meta, &base_env));
+        assert!(is_covered_by_tier2_manifest_key(
+            "LD_LIBRARY_PATH",
+            &meta,
+            &base_env
+        ));
+        assert!(is_covered_by_tier2_manifest_key(
+            "CC_x86_64_unknown_linux_gnu",
+            &meta,
+            &base_env
+        ));
+        assert!(is_covered_by_tier2_manifest_key(
+            "PKG_CONFIG_PATH",
+            &meta,
+            &base_env
+        ));
+
+        // extract_user_ld_library_path edge cases:
+        assert!(extract_user_ld_library_path(&meta, &base_env, &cargo_lib_dirs).is_empty());
+
+        let mut env_ld_empty = base_env.clone();
+        env_ld_empty.insert("LD_LIBRARY_PATH".to_string(), String::new());
+        assert!(extract_user_ld_library_path(&meta, &env_ld_empty, &cargo_lib_dirs).is_empty());
+
+        let sep = if cfg!(windows) { ';' } else { ':' };
+        let mut env_ld_sep = base_env.clone();
+        env_ld_sep.insert("LD_LIBRARY_PATH".to_string(), sep.to_string());
+        assert_eq!(
+            extract_user_ld_library_path(&meta, &env_ld_sep, &cargo_lib_dirs),
+            vec![String::new(), String::new()]
+        );
+
+        let mut env_ld_cargo = base_env.clone();
+        env_ld_cargo.insert(
+            "LD_LIBRARY_PATH".to_string(),
+            format!(
+                "{}{sep}{}{sep}{}{sep}{}",
+                deps_dir.display(),
+                profile_dir.display(),
+                sysroot_rustlib.display(),
+                sysroot_lib.display()
+            ),
+        );
+        assert!(extract_user_ld_library_path(&meta, &env_ld_cargo, &cargo_lib_dirs).is_empty());
+
+        let mut env_ld_mixed = base_env.clone();
+        env_ld_mixed.insert(
+            "LD_LIBRARY_PATH".to_string(),
+            format!(
+                "rel/lib{sep}{}{sep}/opt/custom/lib",
+                deps_dir.display()
+            ),
+        );
+        assert_eq!(
+            extract_user_ld_library_path(&meta, &env_ld_mixed, &cargo_lib_dirs),
+            vec!["rel/lib".to_string(), "/opt/custom/lib".to_string()]
+        );
+        let ld_key = compute_tier2_manifest_key(
+            &meta,
+            &env_ld_mixed,
+            &cargo_lib_dirs,
+            &fp,
+            &bin_dir,
+            &self_exe,
+        )
+        .unwrap();
+        assert_ne!(ld_key, base_key);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let non_utf8 = OsString::from_vec(vec![0xff]);
+            for key in ["CFLAGS", "CMAKE_FOO", "PATH"] {
+                let raw = vec![(OsString::from(key), non_utf8.clone())];
+                assert!(
+                    has_non_utf8_tier2_env(&raw, &meta),
+                    "expected has_non_utf8_tier2_env true for {key}"
+                );
+                assert!(
+                    !has_non_utf8_critical_env(&raw, &meta),
+                    "expected has_non_utf8_critical_env false for {key}"
+                );
+            }
+            assert!(!has_non_utf8_tier2_env(
+                &[(OsString::from("CMAKE_BUILD_PARALLEL_LEVEL"), non_utf8)],
+                &meta,
+            ));
+        }
+    }
+
+    #[test]
+    fn compute_concrete_key_bit_identical_to_tier1_when_deps_empty_and_sensitive_to_all_6_dep_kinds()
+    {
+        use crate::proto::{
+            BuildScriptDepRootPath, BuildScriptDirListing, BuildScriptExternalDep,
+            BuildScriptFileExists, BuildScriptPathExecutable, BuildScriptPathMissing,
+            BuildScriptPathSpec, BuildScriptSymlinkTarget, build_script_external_dep::Kind,
+            build_script_path_spec::Kind as PathSpecKind,
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let data_dir = tmp.path().join("data");
+        let self_exe = tmp.path().join("shardc");
+        let cc_wrap_cc = data_dir.join("client").join("bin").join("cc-wrap").join("cc");
+        let t1_key = "ab".repeat(32);
+
+        let mut env = HashMap::new();
+        env.insert("CUSTOM_WATCH".to_string(), "val".to_string());
+        env.insert("RUSTC_WRAPPER".to_string(), self_exe.to_string_lossy().into_owned());
+        env.insert("CC".to_string(), cc_wrap_cc.to_string_lossy().into_owned());
+        let watched = vec![
+            "CUSTOM_WATCH".to_string(),
+            "RUSTC_WRAPPER".to_string(),
+            "CC".to_string(),
+        ];
+
+        assert_eq!(
+            compute_concrete_key(&t1_key, &[], &watched, &env, &self_exe, &data_dir),
+            compute_tier1_concrete_key(&t1_key, &watched, &env, &self_exe, &data_dir)
+        );
+        // cc-wrap/cc in watched CC normalizes identically to unset CC.
+        let mut env_unset_cc = env.clone();
+        env_unset_cc.remove("CC");
+        assert_eq!(
+            compute_concrete_key(&t1_key, &[], &watched, &env, &self_exe, &data_dir),
+            compute_concrete_key(&t1_key, &[], &watched, &env_unset_cc, &self_exe, &data_dir)
+        );
+
+        let abs_spec = |p: &str| BuildScriptPathSpec {
+            kind: Some(PathSpecKind::AbsolutePath(p.to_string())),
+        };
+        let dep_spec = |env_key: &str, rel_path: &str| BuildScriptPathSpec {
+            kind: Some(PathSpecKind::DepRoot(BuildScriptDepRootPath {
+                env_key: env_key.to_string(),
+                rel_path: rel_path.to_string(),
+            })),
+        };
+
+        let dep_file = BuildScriptExternalDep {
+            kind: Some(Kind::FileExists(BuildScriptFileExists {
+                path_spec: Some(abs_spec("/usr/include/foo.h")),
+                blake3_digest: vec![0x11; 32],
+            })),
+        };
+        let dep_dir = BuildScriptExternalDep {
+            kind: Some(Kind::DirExists(dep_spec("DEP_FOO_INCLUDE", ""))),
+        };
+        let dep_missing = BuildScriptExternalDep {
+            kind: Some(Kind::PathMissing(BuildScriptPathMissing {
+                path_spec: Some(abs_spec("/usr/include/missing.h")),
+                follow_symlinks: true,
+            })),
+        };
+        let dep_symlink = BuildScriptExternalDep {
+            kind: Some(Kind::SymlinkTarget(BuildScriptSymlinkTarget {
+                path_spec: Some(abs_spec("/usr/lib/libfoo.so")),
+                target: "libfoo.so.1".to_string(),
+            })),
+        };
+        let dep_exec = BuildScriptExternalDep {
+            kind: Some(Kind::PathExecutable(BuildScriptPathExecutable {
+                name: "pkg-config".to_string(),
+                resolved_path: Some("/usr/bin/pkg-config".to_string()),
+                blake3_digest: Some(vec![0x22; 32]),
+            })),
+        };
+        let dep_listing = BuildScriptExternalDep {
+            kind: Some(Kind::DirListing(BuildScriptDirListing {
+                path_spec: Some(abs_spec("/usr/share/wayland-protocols")),
+                sorted_names_blake3: vec![0x33; 32],
+            })),
+        };
+
+        let all_six = vec![
+            dep_file.clone(),
+            dep_dir.clone(),
+            dep_missing.clone(),
+            dep_symlink.clone(),
+            dep_exec.clone(),
+            dep_listing.clone(),
+        ];
+        // Order-independence and deduplication via canonical_sort_external_deps.
+        let mut shuffled_with_dups = vec![
+            dep_listing.clone(),
+            dep_exec.clone(),
+            dep_symlink.clone(),
+            dep_file.clone(),
+            dep_missing.clone(),
+            dep_dir.clone(),
+            dep_file.clone(),
+        ];
+        assert_eq!(
+            compute_concrete_key(&t1_key, &all_six, &watched, &env, &self_exe, &data_dir),
+            compute_concrete_key(
+                &t1_key,
+                &shuffled_with_dups,
+                &watched,
+                &env,
+                &self_exe,
+                &data_dir
+            )
+        );
+        let mut canonical_a = all_six.clone();
+        canonical_sort_external_deps(&mut canonical_a);
+        canonical_sort_external_deps(&mut shuffled_with_dups);
+        assert_eq!(canonical_a, shuffled_with_dups);
+        assert_eq!(canonical_a.len(), 6);
+
+        // Every single variant produces a distinct key when passed alone, and empty differs too.
+        let mut keys = HashSet::new();
+        keys.insert(compute_concrete_key(
+            &t1_key,
+            &[],
+            &watched,
+            &env,
+            &self_exe,
+            &data_dir,
+        ));
+        for dep in &all_six {
+            keys.insert(compute_concrete_key(
+                &t1_key,
+                std::slice::from_ref(dep),
+                &watched,
+                &env,
+                &self_exe,
+                &data_dir,
+            ));
+        }
+        assert_eq!(keys.len(), 7);
     }
 }
