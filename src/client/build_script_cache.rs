@@ -178,6 +178,14 @@ pub trait BuildScriptCacheBackend: Send + Sync {
 
     async fn record_event(&self, event: crate::client::daemon::BuildScriptTelemetryEvent);
 
+    async fn record_event_with_meta(
+        &self,
+        event: crate::client::daemon::BuildScriptTelemetryEvent,
+        _meta: Option<crate::client::daemon::BuildScriptEventMeta>,
+    ) {
+        self.record_event(event).await;
+    }
+
     async fn hash_files(&self, paths: &[PathBuf]) -> anyhow::Result<Vec<Option<String>>>;
 
     async fn get_host_glibc(&self) -> anyhow::Result<Option<(u32, u32)>>;
@@ -4044,6 +4052,20 @@ fn maybe_log_build_script_disqualification(
 }
 
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn build_script_event_meta(
+    meta: &BuildScriptStubMetadata,
+    tier: crate::proto::BuildScriptTier,
+    started_at: std::time::Instant,
+) -> crate::client::daemon::BuildScriptEventMeta {
+    crate::client::daemon::BuildScriptEventMeta {
+        crate_name: meta.crate_name.clone(),
+        crate_version: meta.crate_version.clone(),
+        tier: tier as i32,
+        duration_ms: u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX),
+    }
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[allow(clippy::too_many_arguments)]
 async fn capture_and_publish_build_script_run(
     backend: &dyn BuildScriptCacheBackend,
@@ -4060,6 +4082,7 @@ async fn capture_and_publish_build_script_run(
     self_exe: &Path,
     data_dir: &Path,
     allow_native_artifacts: bool,
+    started_at: std::time::Instant,
 ) {
     use crate::client::daemon::BuildScriptTelemetryEvent;
 
@@ -4079,17 +4102,23 @@ async fn capture_and_publish_build_script_run(
         Err(err) => {
             tracing::debug!(error = %err, "build-script capture failed");
             backend
-                .record_event(BuildScriptTelemetryEvent::Disqualified {
-                    reason: "capture_io_error".to_string(),
-                })
+                .record_event_with_meta(
+                    BuildScriptTelemetryEvent::Disqualified {
+                        reason: "capture_io_error".to_string(),
+                    },
+                    Some(build_script_event_meta(meta, proto_tier, started_at)),
+                )
                 .await;
         }
         Ok(CaptureBuildScriptOutcome::Disqualified(code)) => {
             maybe_log_build_script_disqualification(meta, code, &format!("capture({proto_tier:?})"));
             backend
-                .record_event(BuildScriptTelemetryEvent::Disqualified {
-                    reason: code.to_string(),
-                })
+                .record_event_with_meta(
+                    BuildScriptTelemetryEvent::Disqualified {
+                        reason: code.to_string(),
+                    },
+                    Some(build_script_event_meta(meta, proto_tier, started_at)),
+                )
                 .await;
         }
         Ok(CaptureBuildScriptOutcome::Captured {
@@ -4099,17 +4128,23 @@ async fn capture_and_publish_build_script_run(
         }) => {
             if has_non_utf8_watched_env(&watched_env_vars, raw_env) {
                 backend
-                    .record_event(BuildScriptTelemetryEvent::Disqualified {
-                        reason: "non_utf8_watched_env".to_string(),
-                    })
+                    .record_event_with_meta(
+                        BuildScriptTelemetryEvent::Disqualified {
+                            reason: "non_utf8_watched_env".to_string(),
+                        },
+                        Some(build_script_event_meta(meta, proto_tier, started_at)),
+                    )
                     .await;
                 return;
             }
             if result.encoded_len() > MAX_BUILD_SCRIPT_RESULT_BYTES {
                 backend
-                    .record_event(BuildScriptTelemetryEvent::Disqualified {
-                        reason: "result_proto_too_large".to_string(),
-                    })
+                    .record_event_with_meta(
+                        BuildScriptTelemetryEvent::Disqualified {
+                            reason: "result_proto_too_large".to_string(),
+                        },
+                        Some(build_script_event_meta(meta, proto_tier, started_at)),
+                    )
                     .await;
                 return;
             }
@@ -4139,14 +4174,16 @@ async fn capture_and_publish_build_script_run(
                 Err(err) => {
                     tracing::debug!(error = %err, "build-script variant encode failed");
                     backend
-                        .record_event(BuildScriptTelemetryEvent::Disqualified {
-                            reason: "variant_encode_error".to_string(),
-                        })
+                        .record_event_with_meta(
+                            BuildScriptTelemetryEvent::Disqualified {
+                                reason: "variant_encode_error".to_string(),
+                            },
+                            Some(build_script_event_meta(meta, proto_tier, started_at)),
+                        )
                         .await;
                 }
                 Ok(variant_zstd) => {
-                    backend.record_event(BuildScriptTelemetryEvent::Miss).await;
-                    match backend
+                    let published = match backend
                         .publish(
                             cache_epoch,
                             manifest_key,
@@ -4157,16 +4194,29 @@ async fn capture_and_publish_build_script_run(
                         )
                         .await
                     {
-                        Ok((local_stored, remote_stored)) => {
-                            if local_stored || remote_stored {
-                                backend
-                                    .record_event(BuildScriptTelemetryEvent::Published)
-                                    .await;
-                            }
-                        }
+                        Ok((local_stored, remote_stored)) => local_stored || remote_stored,
                         Err(err) => {
                             tracing::debug!(error = %err, "build-script publish failed");
+                            false
                         }
+                    };
+                    if published {
+                        backend
+                            .record_event_with_meta(BuildScriptTelemetryEvent::Miss, None)
+                            .await;
+                        backend
+                            .record_event_with_meta(
+                                BuildScriptTelemetryEvent::Published,
+                                Some(build_script_event_meta(meta, proto_tier, started_at)),
+                            )
+                            .await;
+                    } else {
+                        backend
+                            .record_event_with_meta(
+                                BuildScriptTelemetryEvent::Miss,
+                                Some(build_script_event_meta(meta, proto_tier, started_at)),
+                            )
+                            .await;
                     }
                 }
             }
@@ -4204,16 +4254,13 @@ pub async fn run_build_script_trampoline_with_backend(
     };
     use crate::client::daemon::{BuildScriptHitSource, BuildScriptTelemetryEvent};
 
+    let started_at = std::time::Instant::now();
+
     // 1. Pre-lookup bypass checks (strictly before lookup_manifest; do NOT check
     //    out_dir_is_empty before lookup so cache hits replay atomically into a
     //    pre-populated OUT_DIR).
     if has_non_utf8_critical_env(raw_env, meta) {
-        backend
-            .record_event(BuildScriptTelemetryEvent::Bypass {
-                reason: "non_utf8_critical_env".to_string(),
-            })
-            .await;
-        return run_direct_passthrough_async(
+        let res = run_direct_passthrough_async(
             real_binary_path,
             invoked_path,
             user_args,
@@ -4221,6 +4268,19 @@ pub async fn run_build_script_trampoline_with_backend(
             raw_env,
         )
         .await;
+        backend
+            .record_event_with_meta(
+                BuildScriptTelemetryEvent::Bypass {
+                    reason: "non_utf8_critical_env".to_string(),
+                },
+                Some(build_script_event_meta(
+                    meta,
+                    crate::proto::BuildScriptTier::Unspecified,
+                    started_at,
+                )),
+            )
+            .await;
+        return res;
     }
 
     let tier1_key = compute_tier1_manifest_key(meta, env, cargo_host_target_lib_dirs);
@@ -4240,12 +4300,7 @@ pub async fn run_build_script_trampoline_with_backend(
     };
 
     if tier1_key.is_none() && tier2_key.is_none() {
-        backend
-            .record_event(BuildScriptTelemetryEvent::Bypass {
-                reason: "manifest_keys_unavailable".to_string(),
-            })
-            .await;
-        return run_direct_passthrough_async(
+        let res = run_direct_passthrough_async(
             real_binary_path,
             invoked_path,
             user_args,
@@ -4253,6 +4308,19 @@ pub async fn run_build_script_trampoline_with_backend(
             raw_env,
         )
         .await;
+        backend
+            .record_event_with_meta(
+                BuildScriptTelemetryEvent::Bypass {
+                    reason: "manifest_keys_unavailable".to_string(),
+                },
+                Some(build_script_event_meta(
+                    meta,
+                    crate::proto::BuildScriptTier::Unspecified,
+                    started_at,
+                )),
+            )
+            .await;
+        return res;
     }
 
     // 2. 1-RTT Dual-Manifest Lookup (Tier 1 first, then Tier 2)
@@ -4300,9 +4368,16 @@ pub async fn run_build_script_trampoline_with_backend(
                     Ok((rewritten_stdout, rewritten_stderr)) => {
                         write_and_flush_stdio(&rewritten_stdout, &rewritten_stderr)?;
                         backend
-                            .record_event(BuildScriptTelemetryEvent::RemoteHit {
-                                inline_fast_path: true,
-                            })
+                            .record_event_with_meta(
+                                BuildScriptTelemetryEvent::RemoteHit {
+                                    inline_fast_path: true,
+                                },
+                                Some(build_script_event_meta(
+                                    meta,
+                                    crate::proto::BuildScriptTier::Tier1Portable,
+                                    started_at,
+                                )),
+                            )
                             .await;
                         return Ok(0);
                     }
@@ -4343,7 +4418,16 @@ pub async fn run_build_script_trampoline_with_backend(
                                         }
                                     }
                                 };
-                                backend.record_event(event).await;
+                                backend
+                                    .record_event_with_meta(
+                                        event,
+                                        Some(build_script_event_meta(
+                                            meta,
+                                            crate::proto::BuildScriptTier::Tier1Portable,
+                                            started_at,
+                                        )),
+                                    )
+                                    .await;
                                 return Ok(0);
                             }
                             Err(err) => {
@@ -4441,7 +4525,16 @@ pub async fn run_build_script_trampoline_with_backend(
                                     }
                                 }
                             };
-                            backend.record_event(event).await;
+                            backend
+                                .record_event_with_meta(
+                                    event,
+                                    Some(build_script_event_meta(
+                                        meta,
+                                        crate::proto::BuildScriptTier::Tier2Observed,
+                                        started_at,
+                                    )),
+                                )
+                                .await;
                             return Ok(0);
                         }
                         Err(err) => {
@@ -4465,12 +4558,7 @@ pub async fn run_build_script_trampoline_with_backend(
         .ok()
         .is_some_and(|mut rd| rd.next().is_none());
     if !out_dir_is_empty {
-        backend
-            .record_event(BuildScriptTelemetryEvent::Bypass {
-                reason: "non_empty_out_dir".to_string(),
-            })
-            .await;
-        return run_direct_passthrough_async(
+        let res = run_direct_passthrough_async(
             real_binary_path,
             invoked_path,
             user_args,
@@ -4478,14 +4566,22 @@ pub async fn run_build_script_trampoline_with_backend(
             raw_env,
         )
         .await;
+        backend
+            .record_event_with_meta(
+                BuildScriptTelemetryEvent::Bypass {
+                    reason: "non_empty_out_dir".to_string(),
+                },
+                Some(build_script_event_meta(
+                    meta,
+                    crate::proto::BuildScriptTier::Unspecified,
+                    started_at,
+                )),
+            )
+            .await;
+        return res;
     }
     if probe_observer_support() != ObserverSupportStatus::Supported {
-        backend
-            .record_event(BuildScriptTelemetryEvent::Bypass {
-                reason: "observer_unavailable".to_string(),
-            })
-            .await;
-        return run_direct_passthrough_async(
+        let res = run_direct_passthrough_async(
             real_binary_path,
             invoked_path,
             user_args,
@@ -4493,6 +4589,19 @@ pub async fn run_build_script_trampoline_with_backend(
             raw_env,
         )
         .await;
+        backend
+            .record_event_with_meta(
+                BuildScriptTelemetryEvent::Bypass {
+                    reason: "observer_unavailable".to_string(),
+                },
+                Some(build_script_event_meta(
+                    meta,
+                    crate::proto::BuildScriptTier::Unspecified,
+                    started_at,
+                )),
+            )
+            .await;
+        return res;
     }
 
     observer_cfg.allow_tier2 = tier2_key.is_some();
@@ -4512,12 +4621,7 @@ pub async fn run_build_script_trampoline_with_backend(
                 error = %err,
                 "build-script observer failed; falling back to direct passthrough"
             );
-            backend
-                .record_event(BuildScriptTelemetryEvent::Bypass {
-                    reason: "observer_spawn_error".to_string(),
-                })
-                .await;
-            return run_direct_passthrough_async(
+            let res = run_direct_passthrough_async(
                 real_binary_path,
                 invoked_path,
                 user_args,
@@ -4525,18 +4629,26 @@ pub async fn run_build_script_trampoline_with_backend(
                 raw_env,
             )
             .await;
+            backend
+                .record_event_with_meta(
+                    BuildScriptTelemetryEvent::Bypass {
+                        reason: "observer_spawn_error".to_string(),
+                    },
+                    Some(build_script_event_meta(
+                        meta,
+                        crate::proto::BuildScriptTier::Unspecified,
+                        started_at,
+                    )),
+                )
+                .await;
+            return res;
         }
         Err(err) => {
             tracing::debug!(
                 error = %err,
                 "build-script observer spawn_blocking failed; falling back to direct passthrough"
             );
-            backend
-                .record_event(BuildScriptTelemetryEvent::Bypass {
-                    reason: "observer_spawn_error".to_string(),
-                })
-                .await;
-            return run_direct_passthrough_async(
+            let res = run_direct_passthrough_async(
                 real_binary_path,
                 invoked_path,
                 user_args,
@@ -4544,6 +4656,19 @@ pub async fn run_build_script_trampoline_with_backend(
                 raw_env,
             )
             .await;
+            backend
+                .record_event_with_meta(
+                    BuildScriptTelemetryEvent::Bypass {
+                        reason: "observer_spawn_error".to_string(),
+                    },
+                    Some(build_script_event_meta(
+                        meta,
+                        crate::proto::BuildScriptTier::Unspecified,
+                        started_at,
+                    )),
+                )
+                .await;
+            return res;
         }
     };
 
@@ -4554,9 +4679,16 @@ pub async fn run_build_script_trampoline_with_backend(
             let code = observer_disqualification_code(reason);
             maybe_log_build_script_disqualification(meta, code, &format!("{reason:?}"));
             backend
-                .record_event(BuildScriptTelemetryEvent::Disqualified {
-                    reason: code.to_string(),
-                })
+                .record_event_with_meta(
+                    BuildScriptTelemetryEvent::Disqualified {
+                        reason: code.to_string(),
+                    },
+                    Some(build_script_event_meta(
+                        meta,
+                        crate::proto::BuildScriptTier::Unspecified,
+                        started_at,
+                    )),
+                )
                 .await;
         }
         ObservedOutcome::Qualified {
@@ -4564,10 +4696,17 @@ pub async fn run_build_script_trampoline_with_backend(
             external_deps,
         } => {
             if run.exit_code != 0 {
+                let proto_tier = match tier {
+                    ObservedTier::Tier1Portable => crate::proto::BuildScriptTier::Tier1Portable,
+                    ObservedTier::Tier2Observed => crate::proto::BuildScriptTier::Tier2Observed,
+                };
                 backend
-                    .record_event(BuildScriptTelemetryEvent::Disqualified {
-                        reason: "non_zero_exit".to_string(),
-                    })
+                    .record_event_with_meta(
+                        BuildScriptTelemetryEvent::Disqualified {
+                            reason: "non_zero_exit".to_string(),
+                        },
+                        Some(build_script_event_meta(meta, proto_tier, started_at)),
+                    )
                     .await;
             } else if *tier == ObservedTier::Tier1Portable
                 && external_deps.is_empty()
@@ -4589,6 +4728,7 @@ pub async fn run_build_script_trampoline_with_backend(
                     self_exe,
                     data_dir,
                     false,
+                    started_at,
                 )
                 .await;
             } else if let Some(t2_key) = tier2_key.as_deref() {
@@ -4611,30 +4751,52 @@ pub async fn run_build_script_trampoline_with_backend(
                             self_exe,
                             data_dir,
                             true,
+                            started_at,
                         )
                         .await;
                     }
                     Ok(None) => {
                         backend
-                            .record_event(BuildScriptTelemetryEvent::Disqualified {
-                                reason: "external_deps_finalize_failed".to_string(),
-                            })
+                            .record_event_with_meta(
+                                BuildScriptTelemetryEvent::Disqualified {
+                                    reason: "external_deps_finalize_failed".to_string(),
+                                },
+                                Some(build_script_event_meta(
+                                    meta,
+                                    crate::proto::BuildScriptTier::Tier2Observed,
+                                    started_at,
+                                )),
+                            )
                             .await;
                     }
                     Err(err) => {
                         tracing::debug!(error = %err, "finalize_observed_external_deps failed");
                         backend
-                            .record_event(BuildScriptTelemetryEvent::Disqualified {
-                                reason: "external_deps_finalize_failed".to_string(),
-                            })
+                            .record_event_with_meta(
+                                BuildScriptTelemetryEvent::Disqualified {
+                                    reason: "external_deps_finalize_failed".to_string(),
+                                },
+                                Some(build_script_event_meta(
+                                    meta,
+                                    crate::proto::BuildScriptTier::Tier2Observed,
+                                    started_at,
+                                )),
+                            )
                             .await;
                     }
                 }
             } else {
                 backend
-                    .record_event(BuildScriptTelemetryEvent::Disqualified {
-                        reason: "external_dep_tier1_only".to_string(),
-                    })
+                    .record_event_with_meta(
+                        BuildScriptTelemetryEvent::Disqualified {
+                            reason: "external_dep_tier1_only".to_string(),
+                        },
+                        Some(build_script_event_meta(
+                            meta,
+                            crate::proto::BuildScriptTier::Unspecified,
+                            started_at,
+                        )),
+                    )
                     .await;
             }
         }
@@ -4749,10 +4911,25 @@ async fn read_pinned_cas_blob_bounded(
 }
 
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
-struct DaemonBuildScriptBackend<'a> {
+pub struct DaemonBuildScriptBackend<'a> {
     dc: &'a crate::client::daemon::DaemonClient,
     coordinator_url: String,
     staging_dir: PathBuf,
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+impl<'a> DaemonBuildScriptBackend<'a> {
+    pub fn new(
+        dc: &'a crate::client::daemon::DaemonClient,
+        coordinator_url: String,
+        staging_dir: PathBuf,
+    ) -> Self {
+        Self {
+            dc,
+            coordinator_url,
+            staging_dir,
+        }
+    }
 }
 
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -4887,6 +5064,14 @@ impl BuildScriptCacheBackend for DaemonBuildScriptBackend<'_> {
 
     async fn record_event(&self, event: crate::client::daemon::BuildScriptTelemetryEvent) {
         let _ = self.dc.record_build_script_event(event).await;
+    }
+
+    async fn record_event_with_meta(
+        &self,
+        event: crate::client::daemon::BuildScriptTelemetryEvent,
+        meta: Option<crate::client::daemon::BuildScriptEventMeta>,
+    ) {
+        let _ = self.dc.record_build_script_event_with_meta(event, meta).await;
     }
 
     async fn hash_files(&self, paths: &[PathBuf]) -> anyhow::Result<Vec<Option<String>>> {
@@ -5242,11 +5427,11 @@ where
             allow_tier2: false,
         };
 
-        let backend = DaemonBuildScriptBackend {
-            dc: &dc,
-            coordinator_url: config.client.coordinator_url.clone(),
-            staging_dir: config.client_staging_dir(),
-        };
+        let backend = DaemonBuildScriptBackend::new(
+            &dc,
+            config.client.coordinator_url.clone(),
+            config.client_staging_dir(),
+        );
 
         rt.block_on(async {
             let host_fingerprint = if has_non_utf8_tier2_env(&raw_env, meta) {
@@ -10129,5 +10314,544 @@ fn main() {
                 reason: "native_artifact_path_leak".to_string(),
             }]
         );
+    }
+
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[tokio::test]
+    async fn trampoline_records_event_meta_for_hit_miss_published_bypass_and_disqualification() {
+        use crate::client::build_script_observer::{ObserverSupportStatus, probe_observer_support};
+        use crate::client::daemon::{
+            BuildScriptEventMeta, BuildScriptHitSource, BuildScriptTelemetryEvent,
+        };
+        use std::sync::Mutex;
+
+        assert_eq!(
+            probe_observer_support(),
+            ObserverSupportStatus::Supported,
+            "Linux SECCOMP_RET_USER_NOTIF observer must be supported"
+        );
+
+        struct MetaRecordingBackend {
+            manifests: Mutex<HashMap<String, Vec<Vec<u8>>>>,
+            results: Mutex<HashMap<String, crate::proto::BuildScriptResult>>,
+            cas: Mutex<HashMap<String, Vec<u8>>>,
+            store_on_publish: Mutex<bool>,
+            recorded: Mutex<Vec<(BuildScriptTelemetryEvent, Option<BuildScriptEventMeta>)>>,
+        }
+
+        impl MetaRecordingBackend {
+            fn new(store_on_publish: bool) -> Self {
+                Self {
+                    manifests: Mutex::new(HashMap::new()),
+                    results: Mutex::new(HashMap::new()),
+                    cas: Mutex::new(HashMap::new()),
+                    store_on_publish: Mutex::new(store_on_publish),
+                    recorded: Mutex::new(Vec::new()),
+                }
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl BuildScriptCacheBackend for MetaRecordingBackend {
+            async fn lookup_manifest(
+                &self,
+                tier1_manifest_key: Option<&str>,
+                tier2_manifest_key: Option<&str>,
+            ) -> anyhow::Result<ManifestLookupResult> {
+                let manifests = self.manifests.lock().unwrap();
+                Ok(ManifestLookupResult {
+                    tier1_variants_zstd: tier1_manifest_key
+                        .and_then(|k| manifests.get(k).cloned())
+                        .unwrap_or_default(),
+                    tier2_variants_zstd: tier2_manifest_key
+                        .and_then(|k| manifests.get(k).cloned())
+                        .unwrap_or_default(),
+                    cache_epoch: "epoch-meta".to_string(),
+                    inline_fast_path: None,
+                })
+            }
+            async fn fetch_result(
+                &self,
+                _cache_epoch: &str,
+                key: &str,
+            ) -> anyhow::Result<
+                Option<(
+                    crate::proto::BuildScriptResult,
+                    Vec<u8>,
+                    BuildScriptHitSource,
+                )>,
+            > {
+                let Some(res) = self.results.lock().unwrap().get(key).cloned() else {
+                    return Ok(None);
+                };
+                let Some(blob) = self.cas.lock().unwrap().get(&res.out_dir_tree_digest).cloned()
+                else {
+                    return Ok(None);
+                };
+                Ok(Some((res, blob, BuildScriptHitSource::Local)))
+            }
+            async fn publish(
+                &self,
+                _cache_epoch: &str,
+                manifest_key: &str,
+                variant_zstd: Vec<u8>,
+                concrete_key: &str,
+                result: crate::proto::BuildScriptResult,
+                zstd_tree_bytes: Vec<u8>,
+            ) -> anyhow::Result<(bool, bool)> {
+                if !*self.store_on_publish.lock().unwrap() {
+                    return Ok((false, false));
+                }
+                self.cas
+                    .lock()
+                    .unwrap()
+                    .insert(result.out_dir_tree_digest.clone(), zstd_tree_bytes);
+                self.results
+                    .lock()
+                    .unwrap()
+                    .insert(concrete_key.to_string(), result);
+                self.manifests
+                    .lock()
+                    .unwrap()
+                    .entry(manifest_key.to_string())
+                    .or_default()
+                    .push(variant_zstd);
+                Ok((true, false))
+            }
+            async fn record_event(&self, event: BuildScriptTelemetryEvent) {
+                self.recorded.lock().unwrap().push((event, None));
+            }
+            async fn record_event_with_meta(
+                &self,
+                event: BuildScriptTelemetryEvent,
+                meta: Option<BuildScriptEventMeta>,
+            ) {
+                self.recorded.lock().unwrap().push((event, meta));
+            }
+            async fn hash_files(&self, paths: &[PathBuf]) -> anyhow::Result<Vec<Option<String>>> {
+                Ok(paths
+                    .iter()
+                    .map(|p| {
+                        fs::read(p)
+                            .ok()
+                            .map(|b| blake3::hash(&b).to_hex().to_string())
+                    })
+                    .collect())
+            }
+            async fn get_host_glibc(&self) -> anyhow::Result<Option<(u32, u32)>> {
+                Ok(None)
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let manifest_dir = tmp.path().join("crate");
+        let priv_dir = tmp.path().join("priv");
+        let outside_dir = tmp.path().join("outside");
+        let out_pub = tmp.path().join("out_pub");
+        let out_hit = tmp.path().join("out_hit");
+        let out_unstored = tmp.path().join("out_unstored");
+        let out_bypass = tmp.path().join("out_bypass");
+        let out_disq = tmp.path().join("out_disq");
+        let out_nonzero = tmp.path().join("out_nonzero");
+        for d in [
+            &manifest_dir,
+            &priv_dir,
+            &outside_dir,
+            &out_pub,
+            &out_hit,
+            &out_unstored,
+            &out_bypass,
+            &out_disq,
+            &out_nonzero,
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(out_bypass.join("existing.txt"), b"preexisting").unwrap();
+
+        let probe_rs = tmp.path().join("meta_probe.rs");
+        let probe_exe = tmp.path().join("meta_probe");
+        fs::write(
+            &probe_rs,
+            r#"
+use std::{fs, path::PathBuf, thread, time::Duration};
+fn main() {
+    match std::env::var("PROBE_MODE").as_deref() {
+        Ok("sleep_ok") => {
+            thread::sleep(Duration::from_millis(20));
+            let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+            fs::write(out.join("gen.txt"), b"ok").unwrap();
+        }
+        Ok("sleep_bypass") => {
+            thread::sleep(Duration::from_millis(20));
+        }
+        Ok("dirty") => {
+            let outside = PathBuf::from(std::env::var_os("OUTSIDE_PATH").unwrap());
+            fs::write(outside, b"leak").unwrap();
+        }
+        Ok("fail_exit") => {
+            std::process::exit(7);
+        }
+        Ok("cargo_err") => {
+            println!("cargo::error=synthetic failure");
+        }
+        _ => panic!("unknown PROBE_MODE"),
+    }
+}
+"#,
+        )
+        .unwrap();
+        let rustc_out = std::process::Command::new("rustc")
+            .arg(&probe_rs)
+            .arg("-o")
+            .arg(&probe_exe)
+            .output()
+            .unwrap();
+        assert!(
+            rustc_out.status.success(),
+            "failed to compile meta_probe: {}",
+            String::from_utf8_lossy(&rustc_out.stderr)
+        );
+
+        let self_exe = tmp.path().join("shardc");
+        let data_dir = tmp.path().join("data");
+        let client_bin_dir = data_dir.join("client").join("bin");
+
+        let make_obs_cfg = |out_dir: &Path, real_bin: &Path| {
+            crate::client::build_script_observer::ObserverConfig {
+                manifest_dir: manifest_dir.clone(),
+                out_dir: out_dir.to_path_buf(),
+                private_tmp_parent: priv_dir.clone(),
+                real_binary_path: real_bin.to_path_buf(),
+                rustc_sysroot: None,
+                cargo_host_target_lib_dirs: Vec::new(),
+                relocatable_dep_roots: Vec::new(),
+                shardc_readonly_paths: Vec::new(),
+                shardc_rw_dirs: Vec::new(),
+                shardc_staging_dir: None,
+                daemon_socket_path: None,
+                daemon_socket_parent_dir: None,
+                outer_path_entries: Vec::new(),
+                allow_tier2: false,
+            }
+        };
+
+        let backend = MetaRecordingBackend::new(true);
+
+        // 1. Published miss (Tier 1)
+        let mut meta_pub = sample_stub_meta("alpha_pub", &"11".repeat(32));
+        meta_pub.crate_version = "1.2.3".to_string();
+        let mut env_pub = HashMap::new();
+        env_pub.insert("PROBE_MODE".to_string(), "sleep_ok".to_string());
+        let raw_pub = vec![
+            (OsString::from("PROBE_MODE"), OsString::from("sleep_ok")),
+            (OsString::from("OUT_DIR"), out_pub.as_os_str().to_os_string()),
+        ];
+        let code = run_build_script_trampoline_with_backend(
+            &backend,
+            &meta_pub,
+            &probe_exe,
+            &probe_exe,
+            &[],
+            &manifest_dir,
+            &out_pub,
+            &manifest_dir,
+            &env_pub,
+            &raw_pub,
+            &self_exe,
+            &data_dir,
+            &[],
+            make_obs_cfg(&out_pub, &probe_exe),
+            None,
+            &client_bin_dir,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 0);
+        {
+            let recorded = backend.recorded.lock().unwrap();
+            assert_eq!(recorded.len(), 2);
+            assert_eq!(recorded[0].0, BuildScriptTelemetryEvent::Miss);
+            assert_eq!(recorded[0].1, None);
+            assert_eq!(recorded[1].0, BuildScriptTelemetryEvent::Published);
+            let m = recorded[1].1.as_ref().expect("Published must carry meta");
+            assert_eq!(m.crate_name, "alpha_pub");
+            assert_eq!(m.crate_version, "1.2.3");
+            assert_eq!(m.tier, crate::proto::BuildScriptTier::Tier1Portable as i32);
+            assert!(m.duration_ms >= 15, "expected duration_ms >= 15, got {}", m.duration_ms);
+        }
+
+        // 2. Local hit (Tier 1)
+        backend.recorded.lock().unwrap().clear();
+        let raw_hit = vec![
+            (OsString::from("PROBE_MODE"), OsString::from("sleep_ok")),
+            (OsString::from("OUT_DIR"), out_hit.as_os_str().to_os_string()),
+        ];
+        let code = run_build_script_trampoline_with_backend(
+            &backend,
+            &meta_pub,
+            Path::new("/bin/false"),
+            Path::new("/bin/false"),
+            &[],
+            &manifest_dir,
+            &out_hit,
+            &manifest_dir,
+            &env_pub,
+            &raw_hit,
+            &self_exe,
+            &data_dir,
+            &[],
+            make_obs_cfg(&out_hit, Path::new("/bin/false")),
+            None,
+            &client_bin_dir,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 0);
+        {
+            let recorded = backend.recorded.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].0, BuildScriptTelemetryEvent::LocalHit);
+            let m = recorded[0].1.as_ref().expect("LocalHit must carry meta");
+            assert_eq!(m.crate_name, "alpha_pub");
+            assert_eq!(m.crate_version, "1.2.3");
+            assert_eq!(m.tier, crate::proto::BuildScriptTier::Tier1Portable as i32);
+        }
+
+        // 3. Unstored miss (publish returns (false, false) -> Miss WITH meta, no Published)
+        *backend.store_on_publish.lock().unwrap() = false;
+        backend.recorded.lock().unwrap().clear();
+        let mut meta_unstored = sample_stub_meta("unstored_crate", &"22".repeat(32));
+        meta_unstored.crate_version = "0.4.5".to_string();
+        let raw_unstored = vec![
+            (OsString::from("PROBE_MODE"), OsString::from("sleep_ok")),
+            (OsString::from("OUT_DIR"), out_unstored.as_os_str().to_os_string()),
+        ];
+        let code = run_build_script_trampoline_with_backend(
+            &backend,
+            &meta_unstored,
+            &probe_exe,
+            &probe_exe,
+            &[],
+            &manifest_dir,
+            &out_unstored,
+            &manifest_dir,
+            &env_pub,
+            &raw_unstored,
+            &self_exe,
+            &data_dir,
+            &[],
+            make_obs_cfg(&out_unstored, &probe_exe),
+            None,
+            &client_bin_dir,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 0);
+        {
+            let recorded = backend.recorded.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].0, BuildScriptTelemetryEvent::Miss);
+            let m = recorded[0].1.as_ref().expect("Unstored Miss must carry meta");
+            assert_eq!(m.crate_name, "unstored_crate");
+            assert_eq!(m.crate_version, "0.4.5");
+            assert_eq!(m.tier, crate::proto::BuildScriptTier::Tier1Portable as i32);
+        }
+
+        // 4. Bypass (non_empty_out_dir) measures duration AFTER passthrough
+        backend.recorded.lock().unwrap().clear();
+        let mut meta_bypass = sample_stub_meta("bypassed_crate", &"33".repeat(32));
+        meta_bypass.crate_version = "0.9.0".to_string();
+        let mut env_bypass = HashMap::new();
+        env_bypass.insert("PROBE_MODE".to_string(), "sleep_bypass".to_string());
+        let raw_bypass = vec![
+            (OsString::from("PROBE_MODE"), OsString::from("sleep_bypass")),
+            (OsString::from("OUT_DIR"), out_bypass.as_os_str().to_os_string()),
+        ];
+        let code = run_build_script_trampoline_with_backend(
+            &backend,
+            &meta_bypass,
+            &probe_exe,
+            &probe_exe,
+            &[],
+            &manifest_dir,
+            &out_bypass,
+            &manifest_dir,
+            &env_bypass,
+            &raw_bypass,
+            &self_exe,
+            &data_dir,
+            &[],
+            make_obs_cfg(&out_bypass, &probe_exe),
+            None,
+            &client_bin_dir,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 0);
+        {
+            let recorded = backend.recorded.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(
+                recorded[0].0,
+                BuildScriptTelemetryEvent::Bypass {
+                    reason: "non_empty_out_dir".to_string(),
+                }
+            );
+            let m = recorded[0].1.as_ref().expect("Bypass must carry meta");
+            assert_eq!(m.crate_name, "bypassed_crate");
+            assert_eq!(m.crate_version, "0.9.0");
+            assert_eq!(m.tier, crate::proto::BuildScriptTier::Unspecified as i32);
+            assert!(
+                m.duration_ms >= 15,
+                "expected passthrough bypass duration_ms >= 15, got {}",
+                m.duration_ms
+            );
+        }
+
+        // 5a. Observer disqualification (side_effect_outside_out_dir -> Unspecified)
+        backend.recorded.lock().unwrap().clear();
+        let mut meta_disq = sample_stub_meta("dirty_crate", &"44".repeat(32));
+        meta_disq.crate_version = "2.0.1".to_string();
+        let outside_file = outside_dir.join("leak.txt");
+        let mut env_disq = HashMap::new();
+        env_disq.insert("PROBE_MODE".to_string(), "dirty".to_string());
+        env_disq.insert(
+            "OUTSIDE_PATH".to_string(),
+            outside_file.to_string_lossy().into_owned(),
+        );
+        let raw_disq = vec![
+            (OsString::from("PROBE_MODE"), OsString::from("dirty")),
+            (OsString::from("OUTSIDE_PATH"), outside_file.as_os_str().to_os_string()),
+            (OsString::from("OUT_DIR"), out_disq.as_os_str().to_os_string()),
+        ];
+        let code = run_build_script_trampoline_with_backend(
+            &backend,
+            &meta_disq,
+            &probe_exe,
+            &probe_exe,
+            &[],
+            &manifest_dir,
+            &out_disq,
+            &manifest_dir,
+            &env_disq,
+            &raw_disq,
+            &self_exe,
+            &data_dir,
+            &[],
+            make_obs_cfg(&out_disq, &probe_exe),
+            None,
+            &client_bin_dir,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 0);
+        {
+            let recorded = backend.recorded.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(
+                recorded[0].0,
+                BuildScriptTelemetryEvent::Disqualified {
+                    reason: "side_effect_outside_out_dir".to_string(),
+                }
+            );
+            let m = recorded[0].1.as_ref().expect("Disqualified must carry meta");
+            assert_eq!(m.crate_name, "dirty_crate");
+            assert_eq!(m.crate_version, "2.0.1");
+            assert_eq!(m.tier, crate::proto::BuildScriptTier::Unspecified as i32);
+        }
+
+        // 5b. Non-zero exit disqualification (from observer -> Unspecified)
+        backend.recorded.lock().unwrap().clear();
+        let mut meta_nz = sample_stub_meta("failing_crate", &"55".repeat(32));
+        meta_nz.crate_version = "3.1.4".to_string();
+        let mut env_nz = HashMap::new();
+        env_nz.insert("PROBE_MODE".to_string(), "fail_exit".to_string());
+        let raw_nz = vec![
+            (OsString::from("PROBE_MODE"), OsString::from("fail_exit")),
+            (OsString::from("OUT_DIR"), out_nonzero.as_os_str().to_os_string()),
+        ];
+        let code = run_build_script_trampoline_with_backend(
+            &backend,
+            &meta_nz,
+            &probe_exe,
+            &probe_exe,
+            &[],
+            &manifest_dir,
+            &out_nonzero,
+            &manifest_dir,
+            &env_nz,
+            &raw_nz,
+            &self_exe,
+            &data_dir,
+            &[],
+            make_obs_cfg(&out_nonzero, &probe_exe),
+            None,
+            &client_bin_dir,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 7);
+        {
+            let recorded = backend.recorded.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(
+                recorded[0].0,
+                BuildScriptTelemetryEvent::Disqualified {
+                    reason: "non_zero_exit".to_string(),
+                }
+            );
+            let m = recorded[0].1.as_ref().expect("non_zero_exit must carry meta");
+            assert_eq!(m.crate_name, "failing_crate");
+            assert_eq!(m.crate_version, "3.1.4");
+            assert_eq!(m.tier, crate::proto::BuildScriptTier::Unspecified as i32);
+        }
+
+        // 5c. Capture-stage disqualification (cargo_error_directive preserves Tier 1)
+        let out_cargo_err = tmp.path().join("out_cargo_err");
+        fs::create_dir_all(&out_cargo_err).unwrap();
+        backend.recorded.lock().unwrap().clear();
+        let mut meta_cerr = sample_stub_meta("cerr_crate", &"66".repeat(32));
+        meta_cerr.crate_version = "4.0.0".to_string();
+        let mut env_cerr = HashMap::new();
+        env_cerr.insert("PROBE_MODE".to_string(), "cargo_err".to_string());
+        let raw_cerr = vec![
+            (OsString::from("PROBE_MODE"), OsString::from("cargo_err")),
+            (OsString::from("OUT_DIR"), out_cargo_err.as_os_str().to_os_string()),
+        ];
+        let code = run_build_script_trampoline_with_backend(
+            &backend,
+            &meta_cerr,
+            &probe_exe,
+            &probe_exe,
+            &[],
+            &manifest_dir,
+            &out_cargo_err,
+            &manifest_dir,
+            &env_cerr,
+            &raw_cerr,
+            &self_exe,
+            &data_dir,
+            &[],
+            make_obs_cfg(&out_cargo_err, &probe_exe),
+            None,
+            &client_bin_dir,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 0);
+        {
+            let recorded = backend.recorded.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(
+                recorded[0].0,
+                BuildScriptTelemetryEvent::Disqualified {
+                    reason: "cargo_error_directive".to_string(),
+                }
+            );
+            let m = recorded[0].1.as_ref().expect("cargo_error_directive must carry meta");
+            assert_eq!(m.crate_name, "cerr_crate");
+            assert_eq!(m.crate_version, "4.0.0");
+            assert_eq!(m.tier, crate::proto::BuildScriptTier::Tier1Portable as i32);
+        }
     }
 }
