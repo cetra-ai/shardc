@@ -1213,6 +1213,82 @@ enum LibSearchKind<'a> {
     All(&'a str),
 }
 
+fn is_hashed_rust_dylib_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let stem = if let Some(s) = lower.strip_suffix(".so") {
+        s.strip_prefix("lib")
+    } else if let Some(s) = lower.strip_suffix(".dylib") {
+        s.strip_prefix("lib")
+    } else if let Some(s) = lower.strip_suffix(".dll") {
+        Some(s)
+    } else {
+        None
+    };
+    let Some(stem) = stem else {
+        return false;
+    };
+    let Some((prefix, hash)) = stem.rsplit_once('-') else {
+        return false;
+    };
+    !prefix.is_empty()
+        && hash.len() == 16
+        && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_rust_crate_artifact_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".rlib") || lower.ends_with(".rmeta") {
+        return true;
+    }
+    if is_hashed_rust_dylib_name(&lower) {
+        return true;
+    }
+    // Unhashed Rust toolchain / compiler dylibs (e.g. libstd.so, librustc_driver.so,
+    // std.dll, rustc_driver.dll, libproc_macro.so).
+    let dylib_stem = if let Some(s) = lower.strip_suffix(".so") {
+        s.strip_prefix("lib")
+    } else if let Some(s) = lower.strip_suffix(".dylib") {
+        s.strip_prefix("lib")
+    } else if let Some(s) = lower.strip_suffix(".dll") {
+        Some(s.strip_prefix("lib").unwrap_or(s))
+    } else {
+        None
+    };
+    dylib_stem.is_some_and(|stem| {
+        stem == "std"
+            || stem.starts_with("std-")
+            || stem.starts_with("rustc_")
+            || stem == "test"
+            || stem.starts_with("test-")
+            || stem == "proc_macro"
+            || stem.starts_with("proc_macro-")
+    })
+}
+
+/// Returns `true` iff `dir` exists as a readable directory and its top-level entries
+/// contain no Rust crate artifacts (`.rlib`, `.rmeta`, hashed Rust dylibs/proc-macros,
+/// or Rust toolchain dylibs). Nonexistent or unreadable directories return `false`
+/// (fail-closed -> `local_only`).
+fn is_external_native_only_search_dir(dir: &Path) -> bool {
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in read_dir {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
+            // Non-UTF-8 entry name: fail closed.
+            return false;
+        };
+        if is_rust_crate_artifact_filename(name) {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn classify_rustc_args(
     args: &[String],
     cwd: &Path,
@@ -1864,17 +1940,24 @@ pub fn classify_driver_args_for_host(
                         local_only!("empty -L dir");
                     }
                     let dir_abs = lexical_normalize(&cwd.join(d));
-                    if !is_in_allowed_target_roots(&dir_abs) {
+                    if is_in_allowed_target_roots(&dir_abs) {
+                        let dep_idx = intern_search_dir(&mut dep_search_dirs, dir_abs.clone());
+                        let nat_idx = intern_search_dir(&mut native_search_dirs, dir_abs);
+                        normalized_args.push("-L".to_string());
+                        normalized_args.push(format!("dependency={CANONICAL_PREFIX}/deps/{dep_idx}"));
+                        linker_only_indices.push(normalized_args.len());
+                        normalized_args.push("-L".to_string());
+                        linker_only_indices.push(normalized_args.len());
+                        normalized_args.push(format!("native={CANONICAL_PREFIX}/native/{nat_idx}"));
+                    } else if is_external_native_only_search_dir(&dir_abs) {
+                        if !external_native_search_dirs.contains(&dir_abs) {
+                            external_native_search_dirs.push(dir_abs);
+                        }
+                        has_external_native_search_dir = true;
+                        // External native-only bare -L <dir> is stripped from normalized_args.
+                    } else {
                         local_only!("external -L dir");
                     }
-                    let dep_idx = intern_search_dir(&mut dep_search_dirs, dir_abs.clone());
-                    let nat_idx = intern_search_dir(&mut native_search_dirs, dir_abs);
-                    normalized_args.push("-L".to_string());
-                    normalized_args.push(format!("dependency={CANONICAL_PREFIX}/deps/{dep_idx}"));
-                    linker_only_indices.push(normalized_args.len());
-                    normalized_args.push("-L".to_string());
-                    linker_only_indices.push(normalized_args.len());
-                    normalized_args.push(format!("native={CANONICAL_PREFIX}/native/{nat_idx}"));
                 }
             }
             i += if two { 2 } else { 1 };
@@ -6561,6 +6644,122 @@ mod tests {
                 assert!(remote.requires_external_native_linking);
             }
             other => panic!("expected RemoteLinkable with requires_external_native_linking, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn external_bare_l_dir_with_only_native_libs_allows_remote_rlib_and_records_external_native_dir() {
+        let proj_dir = TempDir::new().unwrap();
+        let cwd = proj_dir.path();
+        let target_dir = cwd.join("target");
+        let ext_temp = TempDir::new().unwrap();
+        let ext_dir = ext_temp.path();
+        fs::write(ext_dir.join("libLLVMCore.a"), b"").unwrap();
+        fs::write(ext_dir.join("libLLVM-23.so"), b"").unwrap();
+        fs::write(ext_dir.join("LLVMPolly.so"), b"").unwrap();
+        fs::create_dir(ext_dir.join("cmake")).unwrap();
+
+        let ext_dir_str = ext_dir.to_str().unwrap();
+        let ext_dir_norm = lexical_normalize(ext_dir);
+
+        let lib_args = s(&[
+            "--crate-name",
+            "reth_jit",
+            "--crate-type",
+            "lib",
+            "-L",
+            ext_dir_str,
+            "src/lib.rs",
+        ]);
+        match classify_rustc_args(&lib_args, cwd, Some(cwd), None, Some(&target_dir), &[]) {
+            Classification::RemoteEligible(remote) => {
+                assert!(remote.external_native_search_dirs.contains(&ext_dir_norm));
+                assert!(!remote.requires_external_native_linking);
+                assert!(
+                    !remote
+                        .normalized_args
+                        .iter()
+                        .any(|a| a.contains(ext_dir_str))
+                );
+            }
+            other => panic!("expected RemoteEligible for lib with native-only -L dir, got {other:?}"),
+        }
+
+        let bin_args = s(&[
+            "--crate-name",
+            "reth",
+            "--crate-type",
+            "bin",
+            "-L",
+            ext_dir_str,
+            "src/main.rs",
+        ]);
+        match classify_rustc_args(&bin_args, cwd, Some(cwd), None, Some(&target_dir), &[]) {
+            Classification::RemoteLinkable { remote, .. } => {
+                assert!(remote.external_native_search_dirs.contains(&ext_dir_norm));
+                assert!(remote.requires_external_native_linking);
+                assert!(
+                    !remote
+                        .normalized_args
+                        .iter()
+                        .any(|a| a.contains(ext_dir_str))
+                );
+            }
+            other => panic!("expected RemoteLinkable for bin with native-only -L dir, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn external_bare_l_dir_with_rlib_rmeta_hashed_dylib_or_missing_stays_local_only() {
+        let proj_dir = TempDir::new().unwrap();
+        let cwd = proj_dir.path();
+        let target_dir = cwd.join("target");
+
+        // 1. Nonexistent directory.
+        let missing_dir = proj_dir.path().join("nonexistent_ext_dir");
+        let missing_args = s(&[
+            "--crate-name",
+            "my_lib",
+            "--crate-type",
+            "rlib",
+            "-L",
+            missing_dir.to_str().unwrap(),
+            "src/lib.rs",
+        ]);
+        match classify_rustc_args(&missing_args, cwd, Some(cwd), None, Some(&target_dir), &[]) {
+            Classification::LocalOnly { reason, .. } => {
+                assert_eq!(reason, "external -L dir");
+            }
+            other => panic!("expected LocalOnly for missing external -L dir, got {other:?}"),
+        }
+
+        // 2. Directories containing Rust crate artifacts or toolchain dylibs.
+        for artifact in [
+            "libfoo-0123456789abcdef.rlib",
+            "libfoo-0123456789abcdef.rmeta",
+            "libfoo_macro-0123456789abcdef.so",
+            "librustc_driver.so",
+        ] {
+            let ext_temp = TempDir::new().unwrap();
+            let ext_dir = ext_temp.path();
+            fs::write(ext_dir.join(artifact), b"").unwrap();
+            let args = s(&[
+                "--crate-name",
+                "my_lib",
+                "--crate-type",
+                "rlib",
+                "-L",
+                ext_dir.to_str().unwrap(),
+                "src/lib.rs",
+            ]);
+            match classify_rustc_args(&args, cwd, Some(cwd), None, Some(&target_dir), &[]) {
+                Classification::LocalOnly { reason, .. } => {
+                    assert_eq!(reason, "external -L dir", "unexpected reason for {artifact}");
+                }
+                other => {
+                    panic!("expected LocalOnly for external -L dir with {artifact}, got {other:?}")
+                }
+            }
         }
     }
 }
