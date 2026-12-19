@@ -45,7 +45,7 @@ fn write_nudge_state_best_effort(path: &Path, state: &UpdateNudgeState) {
     if tmp.write_all(&bytes).is_err() || tmp.flush().is_err() {
         return;
     }
-    let _ = tmp.persist(path);
+    let _ = tmp.into_temp_path().persist(path);
 }
 
 /// Evaluates whether a 1-line stderr update notice should be printed and, if so,

@@ -668,7 +668,7 @@ impl LocalInvocationOverlay {
                         .set_times(std::fs::FileTimes::new().set_modified(mtime))?;
                 }
                 tmp.as_file().set_permissions(meta.permissions())?;
-                tmp.persist(&d_path).map_err(|e| e.error)?;
+                tmp.into_temp_path().persist(&d_path).map_err(|e| e.error)?;
             }
         }
 
@@ -1802,6 +1802,7 @@ fn atomic_copy_preserving_mtime(src: &Path, dest: &Path) -> anyhow::Result<()> {
     let mut src_file = std::fs::File::open(src)?;
     let mut tmp = NamedTempFile::new_in(dest_parent)?;
     std::io::copy(&mut src_file, &mut tmp)?;
+    drop(src_file);
     tmp.as_file_mut().flush()?;
     #[cfg(unix)]
     tmp.as_file()
@@ -1810,7 +1811,12 @@ fn atomic_copy_preserving_mtime(src: &Path, dest: &Path) -> anyhow::Result<()> {
         tmp.as_file()
             .set_times(std::fs::FileTimes::new().set_modified(mt))?;
     }
-    tmp.persist(dest).map_err(|e| e.error)?;
+    tmp.into_temp_path().persist(dest).map_err(|e| {
+        anyhow::Error::new(e.error).context(format!(
+            "failed to persist copied artifact to {}",
+            dest.display()
+        ))
+    })?;
     Ok(())
 }
 
@@ -2492,8 +2498,12 @@ async fn rebuild_shadow_tainted_closure_for_parsed(
                 false,
             );
             let mut cmd = tokio::process::Command::new(&program);
-            cmd.args(&staged_args)
-                .current_dir(&node.record.cwd)
+            let _driver_args_guard = crate::client::wrap_common::apply_local_driver_args(
+                &mut cmd,
+                &program,
+                &staged_args,
+            )?;
+            cmd.current_dir(&node.record.cwd)
                 .env_clear()
                 .envs(&env_map)
                 .env_remove("SHARDC_AUTH_TOKEN")
@@ -2720,14 +2730,25 @@ fn compact_args_if_oversized(
     scratch_dir: &Path,
     rsp_filename: &str,
 ) -> anyhow::Result<Vec<String>> {
+    #[cfg(windows)]
+    const MAX_INLINE_ARG_BYTES: usize = 16 * 1024;
+    #[cfg(not(windows))]
     const MAX_INLINE_ARG_BYTES: usize = 64 * 1024;
     let start_idx = invocation_parse_start_idx(kind, &rewritten_args);
     let tail = &rewritten_args[start_idx..];
-    let total_bytes: usize = tail.iter().map(String::len).sum();
-    if total_bytes > MAX_INLINE_ARG_BYTES && !tail.iter().any(|s| s.contains('\n') || s.contains('\r'))
+    let total_bytes: usize = tail.iter().map(|s| s.len() + 3).sum();
+    if total_bytes <= MAX_INLINE_ARG_BYTES {
+        return Ok(rewritten_args);
+    }
+
+    if kind != LocalInvocationKind::ClippyDriver
+        && !tail
+            .iter()
+            .any(|s| s.is_empty() || s.starts_with('@') || s.contains('\n') || s.contains('\r'))
     {
         let rsp_path = scratch_dir.join(rsp_filename);
-        let mut contents = String::with_capacity(total_bytes + tail.len());
+        let raw_bytes: usize = tail.iter().map(|s| s.len() + 1).sum();
+        let mut contents = String::with_capacity(raw_bytes);
         for arg in tail {
             contents.push_str(arg);
             contents.push('\n');
@@ -2736,10 +2757,74 @@ fn compact_args_if_oversized(
         let mut compacted = Vec::with_capacity(start_idx + 1);
         compacted.extend(rewritten_args[..start_idx].iter().cloned());
         compacted.push(format!("@{}", rsp_path.display()));
-        Ok(compacted)
-    } else {
-        Ok(rewritten_args)
+        return Ok(compacted);
     }
+
+    // Chunked compaction: preserves `clippy-driver` raw-argv control flags (which
+    // `clippy-driver` inspects before `rustc_driver` expands `@rsp`), plus any
+    // nested `@rsp`, empty, or multiline arguments inline in exact order.
+    let is_clippy = kind == LocalInvocationKind::ClippyDriver;
+    let mut compacted = Vec::with_capacity(start_idx + 8);
+    compacted.extend(rewritten_args[..start_idx].iter().cloned());
+    let mut chunk: Vec<&str> = Vec::new();
+    let mut chunk_idx: usize = 0;
+
+    let flush_chunk = |chunk: &mut Vec<&str>,
+                       compacted: &mut Vec<String>,
+                       chunk_idx: &mut usize|
+     -> anyhow::Result<()> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        let chunk_est: usize = chunk.iter().map(|s| s.len() + 3).sum();
+        if chunk_est <= 256 {
+            for item in chunk.drain(..) {
+                compacted.push(item.to_string());
+            }
+            return Ok(());
+        }
+        let fname = if *chunk_idx == 0 {
+            rsp_filename.to_string()
+        } else {
+            format!("{}.{rsp_filename}", *chunk_idx)
+        };
+        *chunk_idx += 1;
+        let rsp_path = scratch_dir.join(fname);
+        let raw_bytes: usize = chunk.iter().map(|s| s.len() + 1).sum();
+        let mut contents = String::with_capacity(raw_bytes);
+        for item in chunk.drain(..) {
+            contents.push_str(item);
+            contents.push('\n');
+        }
+        std::fs::write(&rsp_path, contents)?;
+        compacted.push(format!("@{}", rsp_path.display()));
+        Ok(())
+    };
+
+    let mut i = start_idx;
+    while i < rewritten_args.len() {
+        let arg = rewritten_args[i].as_str();
+        if is_clippy {
+            let arity = crate::client::wrap_common::clippy_driver_inline_flag_arity(arg);
+            if arity > 0 {
+                flush_chunk(&mut chunk, &mut compacted, &mut chunk_idx)?;
+                let take = arity.min(rewritten_args.len() - i);
+                compacted.extend(rewritten_args[i..i + take].iter().cloned());
+                i += take;
+                continue;
+            }
+        }
+        if arg.is_empty() || arg.starts_with('@') || arg.contains('\n') || arg.contains('\r') {
+            flush_chunk(&mut chunk, &mut compacted, &mut chunk_idx)?;
+            compacted.push(rewritten_args[i].clone());
+            i += 1;
+            continue;
+        }
+        chunk.push(arg);
+        i += 1;
+    }
+    flush_chunk(&mut chunk, &mut compacted, &mut chunk_idx)?;
+    Ok(compacted)
 }
 
 fn rewrite_extern_value(
@@ -3066,8 +3151,12 @@ async fn rebuild_shadow_tainted_closure_isolated(
                 false,
             );
             let mut cmd = tokio::process::Command::new(&program);
-            cmd.args(&final_args)
-                .current_dir(&node.record.cwd)
+            let _driver_args_guard = crate::client::wrap_common::apply_local_driver_args(
+                &mut cmd,
+                &program,
+                &final_args,
+            )?;
+            cmd.current_dir(&node.record.cwd)
                 .env_clear()
                 .envs(&env_map)
                 .env_remove("SHARDC_AUTH_TOKEN")
@@ -3175,11 +3264,12 @@ async fn rebuild_shadow_tainted_closure_isolated(
                         let mut src_file = std::fs::File::open(&dest)?;
                         let mut tmp = NamedTempFile::new_in(alias_overlay_dir)?;
                         std::io::copy(&mut src_file, &mut tmp)?;
+                        drop(src_file);
                         tmp.as_file_mut().flush()?;
                         #[cfg(unix)]
                         tmp.as_file()
                             .set_permissions(std::fs::Permissions::from_mode(0o644))?;
-                        tmp.persist(&alias_dest).map_err(|e| e.error)?;
+                        tmp.into_temp_path().persist(&alias_dest).map_err(|e| e.error)?;
                     }
                 }
             }
@@ -4036,8 +4126,13 @@ pub(crate) async fn run_local_rustdoc_with_hydration(
         .as_ref()
         .map(|o| o.rewritten_args.as_slice())
         .unwrap_or(args);
-    let status = tokio::process::Command::new(&real_rustdoc)
-        .args(effective_args)
+    let mut rustdoc_cmd = tokio::process::Command::new(&real_rustdoc);
+    let _driver_args_guard = crate::client::wrap_common::apply_local_driver_args(
+        &mut rustdoc_cmd,
+        &real_rustdoc,
+        effective_args,
+    )?;
+    let status = rustdoc_cmd
         .current_dir(cwd)
         .env_remove("SHARDC_AUTH_TOKEN")
         .stdin(Stdio::inherit())
@@ -6944,7 +7039,8 @@ pub fn extra_marker_for_svh_diff(_input: TokenStream) -> TokenStream {
             ])
         );
 
-        // Oversized ClippyDriver invocation preserves shifted `args[0]` before `@outer_args.rsp`.
+        // Oversized ClippyDriver invocation preserves shifted `args[0]` and clippy-inspected
+        // flags (`--crate-name big_crate`) inline before `@outer_args.rsp`.
         let mut oversized_args = vec![
             "/usr/bin/rustc".to_string(),
             "--crate-name".to_string(),
@@ -6965,9 +7061,11 @@ pub fn extra_marker_for_svh_diff(_input: TokenStream) -> TokenStream {
             "outer_args.rsp",
         )
         .unwrap();
-        assert_eq!(compacted.len(), 2);
+        assert_eq!(compacted.len(), 4);
         assert_eq!(compacted[0], "/usr/bin/rustc");
-        assert!(compacted[1].starts_with('@'));
+        assert_eq!(compacted[1], "--crate-name");
+        assert_eq!(compacted[2], "big_crate");
+        assert!(compacted[3].starts_with('@'));
         let expanded_compacted = expand_response_files(&compacted, cwd).unwrap();
         assert_eq!(expanded_compacted[0], "/usr/bin/rustc");
         assert_eq!(expanded_compacted[3], "-L");
@@ -7455,6 +7553,84 @@ mod pe_stub_discovery_tests {
                     stub: expected_stub,
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn compact_args_if_oversized_keeps_clippy_control_flags_and_special_args_inline() {
+        let dir = TempDir::new().unwrap();
+        let big_flag1 = format!("-Ldependency={}", "a".repeat(70 * 1024));
+        let big_flag2 = format!("-Ldependency={}", "b".repeat(1024));
+
+        // 1. ClippyDriver keeps rustc argv[0], --cap-lints allow, @nested.rsp, and "" inline,
+        //    spilling separated bulky chunks into `clippy.rsp` and `1.clippy.rsp`.
+        let clippy_args = vec![
+            "rustc".to_string(),
+            "--cap-lints".to_string(),
+            "allow".to_string(),
+            big_flag1.clone(),
+            "@nested.rsp".to_string(),
+            "".to_string(),
+            big_flag2.clone(),
+            "src/lib.rs".to_string(),
+        ];
+        let compacted = compact_args_if_oversized(
+            LocalInvocationKind::ClippyDriver,
+            clippy_args,
+            dir.path(),
+            "clippy.rsp",
+        )
+        .unwrap();
+        assert_eq!(compacted.len(), 7);
+        assert_eq!(compacted[0], "rustc");
+        assert_eq!(compacted[1], "--cap-lints");
+        assert_eq!(compacted[2], "allow");
+        assert!(compacted[3].starts_with('@'));
+        assert!(compacted[3].ends_with("clippy.rsp"));
+        assert_eq!(compacted[4], "@nested.rsp");
+        assert_eq!(compacted[5], "");
+        assert!(compacted[6].starts_with('@'));
+        assert!(compacted[6].ends_with("1.clippy.rsp"));
+        assert_eq!(
+            std::fs::read_to_string(&compacted[3][1..]).unwrap(),
+            format!("{big_flag1}\n")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&compacted[6][1..]).unwrap(),
+            format!("{big_flag2}\nsrc/lib.rs\n")
+        );
+
+        // 2. Non-ClippyDriver (Rustc) also uses chunked compaction when @nested.rsp or multiline
+        //    args are present, keeping them inline in exact order.
+        let rustc_args = vec![
+            "--crate-name".to_string(),
+            "demo".to_string(),
+            big_flag1.clone(),
+            "@nested.rsp".to_string(),
+            "line1\nline2".to_string(),
+            big_flag2.clone(),
+        ];
+        let rustc_compacted = compact_args_if_oversized(
+            LocalInvocationKind::Rustc,
+            rustc_args,
+            dir.path(),
+            "rustc.rsp",
+        )
+        .unwrap();
+        assert_eq!(rustc_compacted.len(), 4);
+        assert!(rustc_compacted[0].starts_with('@'));
+        assert!(rustc_compacted[0].ends_with("rustc.rsp"));
+        assert_eq!(rustc_compacted[1], "@nested.rsp");
+        assert_eq!(rustc_compacted[2], "line1\nline2");
+        assert!(rustc_compacted[3].starts_with('@'));
+        assert!(rustc_compacted[3].ends_with("1.rustc.rsp"));
+        assert_eq!(
+            std::fs::read_to_string(&rustc_compacted[0][1..]).unwrap(),
+            format!("--crate-name\ndemo\n{big_flag1}\n")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&rustc_compacted[3][1..]).unwrap(),
+            format!("{big_flag2}\n")
         );
     }
 }

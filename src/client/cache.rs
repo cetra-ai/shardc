@@ -1400,7 +1400,7 @@ impl CrateTimeStore {
         let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
         tmp.write_all(&bytes)?;
         tmp.as_file().flush()?;
-        tmp.persist(&self.path).map_err(|e| e.error)?;
+        tmp.into_temp_path().persist(&self.path).map_err(|e| e.error)?;
 
         let mut inner = self.inner.lock().expect("crate_times inner mutex poisoned");
         inner.flushed_gen = inner.flushed_gen.max(snapshot_gen);
@@ -1624,7 +1624,7 @@ impl LearnedEnvStore {
         let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
         tmp.write_all(&bytes)?;
         tmp.as_file().flush()?;
-        tmp.persist(&self.path).map_err(|e| e.error)?;
+        tmp.into_temp_path().persist(&self.path).map_err(|e| e.error)?;
 
         let mut inner = self.inner.lock().expect("learned_env inner mutex poisoned");
         inner.flushed_gen = inner.flushed_gen.max(snapshot_gen);

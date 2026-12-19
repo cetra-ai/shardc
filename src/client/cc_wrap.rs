@@ -1338,9 +1338,10 @@ fn move_staged_object_to_dest(staged_path: &Path, dest: &Path) -> anyhow::Result
             let mut src = std::fs::File::open(staged_path)?;
             let mut tmp = tempfile::NamedTempFile::new_in(dest_parent)?;
             std::io::copy(&mut src, &mut tmp)?;
+            drop(src);
             tmp.as_file().flush()?;
             crate::platform::set_file_unix_mode(tmp.as_file(), 0o644)?;
-            tmp.persist(dest).map_err(|err| err.error)?;
+            tmp.into_temp_path().persist(dest).map_err(|err| err.error)?;
             let _ = std::fs::remove_file(staged_path);
             Ok(())
         }

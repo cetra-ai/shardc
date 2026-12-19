@@ -419,7 +419,7 @@ pub(crate) fn handle_pipelined_metadata(
         tmp.write_all(&delivery.data).ok()?;
         tmp.as_file().flush().ok()?;
         crate::platform::set_file_unix_mode(tmp.as_file(), 0o644).ok()?;
-        tmp.persist(&dest).ok()?;
+        tmp.into_temp_path().persist(&dest).ok()?;
     }
 
     if let Err(err) = dag_store.record(&delivery.digest, direct_dep_entries) {

@@ -5768,7 +5768,7 @@ fn promote_speculative_result(
                 tmp.write_all(&rewritten)?;
                 tmp.as_file().flush()?;
                 tmp.as_file().set_permissions(perms)?;
-                tmp.persist(&dest).map_err(|e| e.error)?;
+                tmp.into_temp_path().persist(&dest).map_err(|e| e.error)?;
             } else {
                 let kind = ArtifactKind::from_path(rel_path);
                 let hash_for_dag = matches!(kind, ArtifactKind::Rmeta | ArtifactKind::Rlib);
@@ -5961,7 +5961,17 @@ async fn run_speculative_local(
 
     let program = resolve_local_program(rustc_path, cwd, client_env, inherit_os_env);
     let mut cmd = tokio::process::Command::new(&program);
-    cmd.args(&staged_args).current_dir(cwd);
+    let _driver_args_guard =
+        match crate::client::wrap_common::apply_local_driver_args(&mut cmd, &program, &staged_args)
+        {
+            Ok(guard) => guard,
+            Err(err) => {
+                drop(staging_dir);
+                permit.release(false).await;
+                return Err(err);
+            }
+        };
+    cmd.current_dir(cwd);
     #[cfg(unix)]
     cmd.process_group(0);
     #[cfg(not(unix))]
@@ -6616,12 +6626,23 @@ async fn run_local_with_dag(
     let program = resolve_local_program(rustc_path, cwd, client_env, inherit_os_env);
 
     let mut cmd = tokio::process::Command::new(&program);
-    cmd.args(
-        staged_fallback
-            .as_ref()
-            .map_or(base_args, |s| s.staged_args.as_slice()),
-    )
-        .current_dir(cwd)
+    let effective_local_args = staged_fallback
+        .as_ref()
+        .map_or(base_args, |s| s.staged_args.as_slice());
+    let _driver_args_guard = match crate::client::wrap_common::apply_local_driver_args(
+        &mut cmd,
+        &program,
+        effective_local_args,
+    ) {
+        Ok(guard) => guard,
+        Err(err) => {
+            if let Some(p) = permit {
+                p.release(false).await;
+            }
+            return Err(err);
+        }
+    };
+    cmd.current_dir(cwd)
         .kill_on_drop(true);
     if !inherit_os_env {
         cmd.env_clear().envs(client_env);
@@ -6717,7 +6738,7 @@ async fn run_local_with_dag(
                     tmp.write_all(&rewritten)?;
                     tmp.as_file().flush()?;
                     tmp.as_file().set_permissions(perms)?;
-                    tmp.persist(&dest).map_err(|e| e.error)?;
+                    tmp.into_temp_path().persist(&dest).map_err(|e| e.error)?;
                 } else {
                     let kind = ArtifactKind::from_path(&dest);
                     let is_dag_artifact = matches!(
@@ -7904,8 +7925,9 @@ async fn try_client_assembler_sharding(
 
     let program = resolve_local_program(rustc_path, cwd, client_env, inherit_os_env);
     let mut cmd = tokio::process::Command::new(&program);
-    cmd.args(&local_args)
-        .current_dir(cwd)
+    let _driver_args_guard =
+        crate::client::wrap_common::apply_local_driver_args(&mut cmd, &program, &local_args)?;
+    cmd.current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

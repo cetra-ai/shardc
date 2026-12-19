@@ -167,6 +167,183 @@ pub(crate) fn resolve_driver_path(
     }
 }
 
+pub(crate) struct LocalDriverArgsGuard {
+    _rsp_files: Vec<tempfile::TempPath>,
+}
+
+const WINDOWS_LOCAL_DRIVER_RSP_THRESHOLD_BYTES: usize = 16 * 1024;
+const MIN_RSP_CHUNK_BYTES: usize = 256;
+
+fn is_clippy_driver_program(program: &Path) -> bool {
+    let raw = program.to_string_lossy();
+    let Some(name) = raw.rsplit(['/', '\\']).next().filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let stem = crate::platform::strip_exe_suffix(name).to_ascii_lowercase();
+    stem == "clippy-driver" || stem.starts_with("clippy-driver-")
+}
+
+/// Returns how many argv tokens starting at `arg` must stay inline (outside `@rsp`)
+/// when invoking `clippy-driver`, because `clippy-driver` inspects raw `orig_args`
+/// before `rustc_driver` expands `@response-file`s:
+/// - `2` for two-argument value flags (`--cap-lints`, `--force-warn`, `--sysroot`,
+///   `--crate-name`, `--print`, `--explain`) when passed without `=`;
+/// - `1` for `--flag=val` forms of those flags and standalone flags (`--rustc`,
+///   `--no-deps`, `--version`, `-V`, `-vV`, `--help`, `-h`);
+/// - `0` for all other arguments (safe to spill into `@rsp`).
+pub(crate) fn clippy_driver_inline_flag_arity(arg: &str) -> usize {
+    if matches!(
+        arg,
+        "--cap-lints" | "--force-warn" | "--sysroot" | "--crate-name" | "--print" | "--explain"
+    ) {
+        2
+    } else if matches!(
+        arg,
+        "--rustc" | "--no-deps" | "--version" | "-V" | "-vV" | "--help" | "-h"
+    ) || arg.starts_with("--cap-lints=")
+        || arg.starts_with("--force-warn=")
+        || arg.starts_with("--sysroot=")
+        || arg.starts_with("--crate-name=")
+        || arg.starts_with("--print=")
+        || arg.starts_with("--explain=")
+    {
+        1
+    } else {
+        0
+    }
+}
+
+fn prepare_local_driver_args_with_threshold(
+    program: &Path,
+    args: &[String],
+    threshold_bytes: usize,
+) -> anyhow::Result<(Vec<std::ffi::OsString>, LocalDriverArgsGuard)> {
+    let is_clippy = is_clippy_driver_program(program);
+    let start_idx = if is_clippy
+        && let Some(first) = args.first()
+        && !first.starts_with('-')
+        && !first.starts_with('@')
+        && !first.ends_with(".rs")
+    {
+        1
+    } else {
+        0
+    };
+
+    let estimated_bytes: usize = args.iter().map(|a| a.len() + 3).sum();
+    if estimated_bytes <= threshold_bytes || start_idx >= args.len() {
+        return Ok((
+            args.iter().map(std::ffi::OsString::from).collect(),
+            LocalDriverArgsGuard {
+                _rsp_files: Vec::new(),
+            },
+        ));
+    }
+
+    let mut out_args: Vec<std::ffi::OsString> = Vec::with_capacity(start_idx + 8);
+    out_args.extend(args[..start_idx].iter().map(std::ffi::OsString::from));
+    let mut rsp_files: Vec<tempfile::TempPath> = Vec::new();
+    let mut chunk: Vec<&str> = Vec::new();
+    let min_chunk_bytes = threshold_bytes.min(MIN_RSP_CHUNK_BYTES);
+
+    let flush_chunk = |chunk: &mut Vec<&str>,
+                       out_args: &mut Vec<std::ffi::OsString>,
+                       rsp_files: &mut Vec<tempfile::TempPath>|
+     -> anyhow::Result<()> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        let chunk_estimated: usize = chunk.iter().map(|s| s.len() + 3).sum();
+        if chunk_estimated <= min_chunk_bytes {
+            for item in chunk.drain(..) {
+                out_args.push(std::ffi::OsString::from(item));
+            }
+            return Ok(());
+        }
+        let mut contents = String::with_capacity(
+            chunk.iter().map(|s| s.len() + 1).sum::<usize>(),
+        );
+        for item in chunk.drain(..) {
+            contents.push_str(item);
+            contents.push('\n');
+        }
+        let mut tmp = tempfile::Builder::new()
+            .prefix("shardc-driver-")
+            .suffix(".rsp")
+            .tempfile()?;
+        tmp.write_all(contents.as_bytes())?;
+        tmp.flush()?;
+        // Close the file handle before spawning so Windows child processes can open it cleanly.
+        let rsp_path = tmp.into_temp_path();
+        let mut at_arg = std::ffi::OsString::from("@");
+        at_arg.push(&rsp_path);
+        out_args.push(at_arg);
+        rsp_files.push(rsp_path);
+        Ok(())
+    };
+
+    let mut i = start_idx;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if is_clippy {
+            let arity = clippy_driver_inline_flag_arity(arg);
+            if arity > 0 {
+                flush_chunk(&mut chunk, &mut out_args, &mut rsp_files)?;
+                let take = arity.min(args.len() - i);
+                for item in &args[i..i + take] {
+                    out_args.push(std::ffi::OsString::from(item));
+                }
+                i += take;
+                continue;
+            }
+        }
+        // `rustc`/`rustdoc` do not recursively expand `@file` inside a response file,
+        // and empty/multiline args cannot be represented verbatim as single lines.
+        if arg.is_empty()
+            || arg.starts_with('@')
+            || arg.contains('\n')
+            || arg.contains('\r')
+        {
+            flush_chunk(&mut chunk, &mut out_args, &mut rsp_files)?;
+            out_args.push(std::ffi::OsString::from(arg));
+            i += 1;
+            continue;
+        }
+        chunk.push(arg);
+        i += 1;
+    }
+    flush_chunk(&mut chunk, &mut out_args, &mut rsp_files)?;
+
+    Ok((out_args, LocalDriverArgsGuard { _rsp_files: rsp_files }))
+}
+
+/// Applies `args` to a local `rustc`/`clippy-driver`/`rustdoc` `Command`, spilling
+/// oversized argument lists into a temporary `@response-file` on Windows so Win32's
+/// 32,767-char `CreateProcessW` limit (`ERROR_FILENAME_EXCED_RANGE`, os error 206)
+/// is never hit on large dependency graphs.
+///
+/// The returned guard MUST be kept alive until the child process finishes.
+pub(crate) fn apply_local_driver_args(
+    cmd: &mut tokio::process::Command,
+    program: &Path,
+    args: &[String],
+) -> anyhow::Result<LocalDriverArgsGuard> {
+    if cfg!(windows) {
+        let (effective, guard) = prepare_local_driver_args_with_threshold(
+            program,
+            args,
+            WINDOWS_LOCAL_DRIVER_RSP_THRESHOLD_BYTES,
+        )?;
+        cmd.args(&effective);
+        Ok(guard)
+    } else {
+        cmd.args(args);
+        Ok(LocalDriverArgsGuard {
+            _rsp_files: Vec::new(),
+        })
+    }
+}
+
 pub(crate) fn resolve_local_program(
     rustc_path: &Path,
     cwd: &Path,
@@ -961,5 +1138,125 @@ esac
         assert_eq!(fb_span.compile_ms, 0);
         assert_eq!(fb_span.download_ms, 0);
         assert_eq!(fb_span.download_bytes, 0);
+    }
+}
+
+#[cfg(test)]
+mod driver_args_tests {
+    use super::*;
+
+    #[test]
+    fn prepare_local_driver_args_spills_oversized_and_preserves_clippy_and_nested_rsp() {
+        let rustc = Path::new("rustc.exe");
+        let short = vec!["--crate-name".to_string(), "demo".to_string()];
+        let (eff_short, guard_short) =
+            prepare_local_driver_args_with_threshold(rustc, &short, 1024).unwrap();
+        assert_eq!(
+            eff_short,
+            short
+                .iter()
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>()
+        );
+        assert!(guard_short._rsp_files.is_empty());
+
+        // 1. clippy-driver keeps argv[0] (`rustc.exe`), clippy-inspected flags (`--crate-name`,
+        //    `--cap-lints`, `--sysroot`, `--force-warn`, `--print`, `--rustc`), `@existing.rsp`,
+        //    and tiny trailing chunks inline while spilling bulky `-L`/`--extern` chunks.
+        let clippy = Path::new(r"C:\rustup\bin\clippy-driver.exe");
+        let big_dep = format!("dependency={}", "a".repeat(260));
+        let long_args = vec![
+            r"C:\rustup\bin\rustc.exe".to_string(),
+            "--crate-name".to_string(),
+            "big".to_string(),
+            "--cap-lints".to_string(),
+            "allow".to_string(),
+            "--sysroot=C:\\sys".to_string(),
+            "--force-warn".to_string(),
+            "clippy::all".to_string(),
+            "--print=cfg".to_string(),
+            "--rustc".to_string(),
+            "-L".to_string(),
+            big_dep.clone(),
+            "@existing.rsp".to_string(),
+            "src/main.rs".to_string(),
+        ];
+        let (eff_long, guard_long) =
+            prepare_local_driver_args_with_threshold(clippy, &long_args, 64).unwrap();
+        let eff_strs: Vec<String> = eff_long
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(eff_strs[0], r"C:\rustup\bin\rustc.exe");
+        assert_eq!(eff_strs[1], "--crate-name");
+        assert_eq!(eff_strs[2], "big");
+        assert_eq!(eff_strs[3], "--cap-lints");
+        assert_eq!(eff_strs[4], "allow");
+        assert_eq!(eff_strs[5], "--sysroot=C:\\sys");
+        assert_eq!(eff_strs[6], "--force-warn");
+        assert_eq!(eff_strs[7], "clippy::all");
+        assert_eq!(eff_strs[8], "--print=cfg");
+        assert_eq!(eff_strs[9], "--rustc");
+        assert!(eff_strs[10].starts_with('@'));
+        assert_eq!(eff_strs[11], "@existing.rsp");
+        // Tiny trailing chunk ("src/main.rs") stays inline below `min_chunk_bytes` (64).
+        assert_eq!(eff_strs[12], "src/main.rs");
+        assert_eq!(eff_strs.len(), 13);
+        assert_eq!(guard_long._rsp_files.len(), 1);
+
+        let rsp1_path = PathBuf::from(&eff_strs[10][1..]);
+        let rsp1 = std::fs::read_to_string(&rsp1_path).unwrap();
+        assert_eq!(rsp1, format!("-L\n{big_dep}\n"));
+        drop(guard_long);
+        assert!(!rsp1_path.exists());
+
+        // 2. Empty and multiline args stay inline in exact order between spilled chunks,
+        //    and `rustc` does NOT skip `args[0]` even when `args[0]` is a non-flag path.
+        let big_ext1 = format!("foo={}", "x".repeat(120));
+        let big_ext2 = format!("bar={}", "y".repeat(120));
+        let edge_args = vec![
+            "src/lib.rs".to_string(),
+            "--extern".to_string(),
+            big_ext1.clone(),
+            "".to_string(),
+            "line1\nline2".to_string(),
+            "cr\rval".to_string(),
+            "--extern".to_string(),
+            big_ext2.clone(),
+        ];
+        let (eff_edge, guard_edge) =
+            prepare_local_driver_args_with_threshold(rustc, &edge_args, 64).unwrap();
+        let edge_strs: Vec<String> = eff_edge
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(edge_strs.len(), 5);
+        assert!(edge_strs[0].starts_with('@'));
+        assert_eq!(edge_strs[1], "");
+        assert_eq!(edge_strs[2], "line1\nline2");
+        assert_eq!(edge_strs[3], "cr\rval");
+        assert!(edge_strs[4].starts_with('@'));
+        assert_eq!(guard_edge._rsp_files.len(), 2);
+        let er1 = std::fs::read_to_string(&edge_strs[0][1..]).unwrap();
+        let er2 = std::fs::read_to_string(&edge_strs[4][1..]).unwrap();
+        assert_eq!(er1, format!("src/lib.rs\n--extern\n{big_ext1}\n"));
+        assert_eq!(er2, format!("--extern\n{big_ext2}\n"));
+        drop(guard_edge);
+
+        // 3. clippy-driver does NOT skip args[0] when args[0] starts with `-`/`@` or ends with `.rs`.
+        for first in ["-L", "@foo.rsp", "src/lib.rs"] {
+            let args_vec = vec![first.to_string(), big_ext1.clone()];
+            let (eff, _g) =
+                prepare_local_driver_args_with_threshold(clippy, &args_vec, 64).unwrap();
+            let first_out = eff[0].to_string_lossy();
+            if first == "@foo.rsp" {
+                assert_eq!(first_out, "@foo.rsp");
+            } else {
+                assert!(
+                    first_out.starts_with('@'),
+                    "expected {first} to be spilled into @rsp, got {first_out}"
+                );
+            }
+        }
     }
 }

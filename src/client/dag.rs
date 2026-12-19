@@ -545,7 +545,7 @@ impl DagStore {
         let mut tmp = NamedTempFile::new_in(parent)?;
         tmp.write_all(&json_bytes)?;
         tmp.as_file_mut().flush()?;
-        tmp.persist(final_path).map_err(|e| e.error)?;
+        tmp.into_temp_path().persist(final_path).map_err(|e| e.error)?;
         Ok(())
     }
 
@@ -565,7 +565,7 @@ impl DagStore {
         }
         tmp.write_all(&json_bytes)?;
         tmp.as_file_mut().flush()?;
-        tmp.persist(final_path).map_err(|e| e.error)?;
+        tmp.into_temp_path().persist(final_path).map_err(|e| e.error)?;
         Ok(())
     }
 

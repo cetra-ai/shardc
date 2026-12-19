@@ -235,10 +235,19 @@ fn rewrite_prefixes_with_win_sep(
     replacements: &[(&[u8], &[u8])],
     mode: WinSepTailMode,
 ) -> Vec<u8> {
+    rewrite_prefixes_with_win_sep_tracked(input, replacements, mode).0
+}
+
+fn rewrite_prefixes_with_win_sep_tracked(
+    input: &[u8],
+    replacements: &[(&[u8], &[u8])],
+    mode: WinSepTailMode,
+) -> (Vec<u8>, bool) {
     let mut sorted: Vec<(&[u8], &[u8])> = replacements.to_vec();
     sorted.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
 
     let mut out = Vec::with_capacity(input.len());
+    let mut matched_win_replacement = false;
     let mut i = 0;
     while i < input.len() {
         let before_ok =
@@ -259,6 +268,7 @@ fn rewrite_prefixes_with_win_sep(
         }
         if let Some((plen, replacement, after)) = matched {
             if is_windows_path_replacement(replacement) {
+                matched_win_replacement = true;
                 out.extend_from_slice(replacement);
                 let mut j = after;
                 if replacement.ends_with(b"\\") && input.get(j) == Some(&b'/') {
@@ -323,7 +333,7 @@ fn rewrite_prefixes_with_win_sep(
             i += 1;
         }
     }
-    out
+    (out, matched_win_replacement)
 }
 
 fn split_line_and_ending(line: &[u8]) -> (&[u8], &[u8]) {
@@ -503,22 +513,64 @@ fn verify_and_rewrite_env_dep_rest(
             observed_remote: remote_val,
         });
     }
-    let rewritten_remote_val = remote_val.map(|v| {
-        let rewritten =
-            rewrite_prefixes_with_win_sep(v.as_bytes(), unescaped_rules, WinSepTailMode::EnvValue);
-        String::from_utf8_lossy(&rewritten).into_owned()
-    });
+    let (rewritten_remote_val, rewrote_win_path) = match remote_val {
+        Some(v) => {
+            let (rewritten, matched_win) = rewrite_prefixes_with_win_sep_tracked(
+                v.as_bytes(),
+                unescaped_rules,
+                WinSepTailMode::EnvValue,
+            );
+            (Some(String::from_utf8_lossy(&rewritten).into_owned()), matched_win)
+        }
+        None => (None, false),
+    };
 
     let expected_local = crate::client::env::get_env_for_platform(client_env, key);
-    if expected_local.map(String::as_str) != rewritten_remote_val.as_deref() {
-        return Err(EnvDepMismatch {
-            key: key.to_string(),
-            expected_local: expected_local.cloned(),
-            observed_remote: rewritten_remote_val,
-        });
-    }
+    let matched_val = match (
+        expected_local.map(String::as_str),
+        rewritten_remote_val.as_deref(),
+    ) {
+        (Some(exp), Some(rew)) if exp == rew => Some(rew.to_string()),
+        (Some(exp), Some(rew)) if rewrote_win_path => {
+            // Cargo 1.100+ on Windows emits mixed `/` and `\` in `OUT_DIR` (e.g.
+            // `target\shardc\debug\build\pkg/hash\out`), and build scripts often
+            // format `format!("{OUT_DIR}/gen.rs")`. Compare separator-normalized
+            // values (mirroring `env::strip_root_to_unix_rel`, which trims trailing
+            // separators only when matching root dirs) and preserve the exact
+            // `client_env` spelling in the rewritten `.d` file so Cargo's own
+            // `# env-dep:` fingerprint matches byte-for-byte.
+            let exp_norm = exp.replace('\\', "/");
+            let rew_norm = rew.replace('\\', "/");
+            let same = if exp_norm == rew_norm {
+                true
+            } else if key.eq_ignore_ascii_case("OUT_DIR")
+                || key.eq_ignore_ascii_case("CARGO_MANIFEST_DIR")
+            {
+                exp_norm.trim_end_matches('/') == rew_norm.trim_end_matches('/')
+            } else {
+                false
+            };
+            if same {
+                Some(exp.to_string())
+            } else {
+                return Err(EnvDepMismatch {
+                    key: key.to_string(),
+                    expected_local: expected_local.cloned(),
+                    observed_remote: rewritten_remote_val,
+                });
+            }
+        }
+        (None, None) => None,
+        _ => {
+            return Err(EnvDepMismatch {
+                key: key.to_string(),
+                expected_local: expected_local.cloned(),
+                observed_remote: rewritten_remote_val,
+            });
+        }
+    };
 
-    Ok((key.to_string(), rewritten_remote_val))
+    Ok((key.to_string(), matched_val))
 }
 
 /// Verifies normalized `# env-dep:...` lines (already stripped of trailing `\r`/`\n`)
@@ -2045,6 +2097,139 @@ mod tests {
         assert_eq!(
             String::from_utf8(unix_dep_out).unwrap(),
             "/client/my\\ proj/target/debug/deps/libfoo.rlib: /client/my\\ proj/sub\\ dir/lib.rs\n"
+        );
+    }
+
+    #[test]
+    fn verify_env_dep_accepts_cargo_1100_windows_mixed_separators_and_preserves_client_spelling() {
+        let mut win_mapping = sample_mapping();
+        win_mapping.src_root = PathBuf::from(r"C:\Users\dev\ws\tricky");
+        // `lexical_normalize` on Windows converts `/` in Cargo 1.100+'s build-dir
+        // layout (`tricky-win32/b8dfbcf6daaceb9e\out`) into backslashes.
+        win_mapping.out_dir_root = Some(PathBuf::from(
+            r"C:\Users\dev\ws\target\shardc\debug\build\tricky-win32\b8dfbcf6daaceb9e\out",
+        ));
+        win_mapping.emit_root = PathBuf::from(r"C:\Users\dev\ws\target\shardc\debug\deps");
+
+        let mut env = HashMap::new();
+        env.insert(
+            "OUT_DIR".to_string(),
+            r"C:\Users\dev\ws\target\shardc\debug\build\tricky-win32/b8dfbcf6daaceb9e\out"
+                .to_string(),
+        );
+        env.insert(
+            "GEN_FILE".to_string(),
+            r"C:\Users\dev\ws\target\shardc\debug\build\tricky-win32/b8dfbcf6daaceb9e\out/gen.rs"
+                .to_string(),
+        );
+        env.insert("LITERAL_SLASH".to_string(), r"foo\bar".to_string());
+
+        let dep_in = concat!(
+            "# env-dep:OUT_DIR=/__shardc__/out\n",
+            "# env-dep:GEN_FILE=/__shardc__/out/gen.rs\n",
+        );
+        let dep_out =
+            rewrite_dep_info_and_verify_env(dep_in.as_bytes(), &win_mapping, &env).unwrap();
+        let dep_out_str = String::from_utf8(dep_out).unwrap();
+        // Exact client_env spelling (with `/` preserved) must be written so Cargo's
+        // own `# env-dep:` fingerprint stays clean on incremental rebuilds.
+        assert_eq!(
+            dep_out_str,
+            concat!(
+                r"# env-dep:OUT_DIR=C:\\Users\\dev\\ws\\target\\shardc\\debug\\build\\tricky-win32/b8dfbcf6daaceb9e\\out",
+                "\n",
+                r"# env-dep:GEN_FILE=C:\\Users\\dev\\ws\\target\\shardc\\debug\\build\\tricky-win32/b8dfbcf6daaceb9e\\out/gen.rs",
+                "\n",
+            )
+        );
+
+        // Actual content mismatch under `/__shardc__/out` must still fail.
+        let bad_path = b"# env-dep:GEN_FILE=/__shardc__/out/other.rs\n";
+        assert!(rewrite_dep_info_and_verify_env(bad_path, &win_mapping, &env).is_err());
+
+        // Non-root subpath trailing-slash mismatch must still fail.
+        let bad_subpath_slash = b"# env-dep:GEN_FILE=/__shardc__/out/gen.rs/\n";
+        assert!(rewrite_dep_info_and_verify_env(bad_subpath_slash, &win_mapping, &env).is_err());
+
+        // Non-rewritten literal env values must NOT relax `/` vs `\`.
+        let bad_literal = b"# env-dep:LITERAL_SLASH=foo/bar\n";
+        assert!(rewrite_dep_info_and_verify_env(bad_literal, &win_mapping, &env).is_err());
+
+        // Root OUT_DIR with trailing `\` or `/` matches `/__shardc__/out` and preserves spelling.
+        let mut trailing_env = HashMap::new();
+        trailing_env.insert(
+            "OUT_DIR".to_string(),
+            r"C:\Users\dev\ws\target\shardc\debug\build\tricky-win32/b8dfbcf6daaceb9e\out\"
+                .to_string(),
+        );
+        let trailing_out = rewrite_dep_info_and_verify_env(
+            b"# env-dep:OUT_DIR=/__shardc__/out\n",
+            &win_mapping,
+            &trailing_env,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(trailing_out).unwrap(),
+            r"# env-dep:OUT_DIR=C:\\Users\\dev\\ws\\target\\shardc\\debug\\build\\tricky-win32/b8dfbcf6daaceb9e\\out\\"
+                .to_string()
+                + "\n"
+        );
+
+        // `verify_env_dep_lines` accepts mixed separators via the same path.
+        verify_env_dep_lines(
+            &[
+                "# env-dep:OUT_DIR=/__shardc__/out".to_string(),
+                "# env-dep:GEN_FILE=/__shardc__/out/gen.rs".to_string(),
+            ],
+            &win_mapping,
+            &env,
+        )
+        .unwrap();
+
+        // Embedded Windows replacement after a non-Windows prefix (e.g. `prefix;/__shardc__/out/...`)
+        // still detects Windows replacement cleanly.
+        let mut embedded_env = HashMap::new();
+        embedded_env.insert(
+            "EMBED".to_string(),
+            r"foo;C:\Users\dev\ws\target\shardc\debug\build\tricky-win32/b8dfbcf6daaceb9e\out/a.txt"
+                .to_string(),
+        );
+        verify_env_dep_lines(
+            &["# env-dep:EMBED=foo;/__shardc__/out/a.txt".to_string()],
+            &win_mapping,
+            &embedded_env,
+        )
+        .unwrap();
+
+        // UNC Windows root works identically.
+        let mut unc_mapping = sample_mapping();
+        unc_mapping.out_dir_root = Some(PathBuf::from(r"\\server\share\build\pkg\out"));
+        let mut unc_env = HashMap::new();
+        unc_env.insert(
+            "OUT_DIR".to_string(),
+            r"\\server\share\build/pkg\out".to_string(),
+        );
+        verify_env_dep_lines(
+            &["# env-dep:OUT_DIR=/__shardc__/out".to_string()],
+            &unc_mapping,
+            &unc_env,
+        )
+        .unwrap();
+
+        // Unix PathMapping must NOT relax `/` vs `\` even if a value starts with `C:\`.
+        let unix_mapping = sample_mapping(); // src_root = "/client/my proj"
+        let mut unix_env = HashMap::new();
+        unix_env.insert(
+            "MIXED".to_string(),
+            r"C:\lit:/client/my proj/sub\file".to_string(),
+        );
+        assert!(
+            verify_env_dep_lines(
+                &[r"# env-dep:MIXED=C:\lit:/__shardc__/src/sub/file".to_string()],
+                &unix_mapping,
+                &unix_env,
+            )
+            .is_err()
         );
     }
 }

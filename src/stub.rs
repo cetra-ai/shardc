@@ -434,7 +434,7 @@ pub fn write_pe_exec_stub_atomic(
     tmp.write_all(&encoded)?;
     tmp.as_file_mut().flush()?;
     crate::platform::set_file_unix_mode(tmp.as_file(), 0o755)?;
-    tmp.persist(dest).map_err(|e| e.error)?;
+    tmp.into_temp_path().persist(dest).map_err(|e| e.error)?;
     Ok(())
 }
 
@@ -595,7 +595,7 @@ pub fn write_exec_stub_atomic(
     tmp.write_all(rendered.as_bytes())?;
     tmp.as_file_mut().flush()?;
     crate::platform::set_file_unix_mode(tmp.as_file(), 0o755)?;
-    tmp.persist(dest).map_err(|e| e.error)?;
+    tmp.into_temp_path().persist(dest).map_err(|e| e.error)?;
     Ok(())
 }
 
@@ -767,7 +767,7 @@ pub fn write_stub_atomic(dest: &Path, meta: &StubMetadata) -> anyhow::Result<()>
     tmp.as_file_mut().flush()?;
     let mode = if meta.is_executable { 0o755 } else { 0o644 };
     crate::platform::set_file_unix_mode(tmp.as_file(), mode)?;
-    tmp.persist(dest).map_err(|e| e.error)?;
+    tmp.into_temp_path().persist(dest).map_err(|e| e.error)?;
     Ok(())
 }
 

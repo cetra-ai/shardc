@@ -180,7 +180,7 @@ fn rewrite_file_atomically(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
         .with_context(|| format!("failed to sync updated {}", path.display()))?;
     std::fs::set_permissions(tmp.path(), perms)
         .with_context(|| format!("failed to preserve permissions on {}", path.display()))?;
-    tmp.persist(path).map_err(|e| {
+    tmp.into_temp_path().persist(path).map_err(|e| {
         anyhow::Error::new(e.error)
             .context(format!("failed to replace {} atomically", path.display()))
     })?;
