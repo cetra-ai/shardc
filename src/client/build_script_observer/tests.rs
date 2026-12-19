@@ -28,9 +28,11 @@ const O_PATH: i32 = {o_path};
 const O_CLOEXEC: i32 = {o_cloexec};
 const O_RDONLY: i32 = {o_rdonly};
 const O_WRONLY: i32 = {o_wronly};
+const O_RDWR: i32 = {o_rdwr};
 const O_APPEND: i32 = {o_append};
 const O_DIRECTORY: i32 = {o_directory};
 const O_TMPFILE: i32 = {o_tmpfile};
+const ENXIO: i32 = {enxio};
 const AT_FDCWD: i32 = {at_fdcwd};
 const AT_SYMLINK_NOFOLLOW: i32 = {at_symlink_nofollow};
 const RESOLVE_BENEATH: u64 = {resolve_beneath};
@@ -54,9 +56,11 @@ const SIGCHLD: usize = {sigchld};
         o_cloexec = libc::O_CLOEXEC,
         o_rdonly = libc::O_RDONLY,
         o_wronly = libc::O_WRONLY,
+        o_rdwr = libc::O_RDWR,
         o_append = libc::O_APPEND,
         o_directory = libc::O_DIRECTORY,
         o_tmpfile = libc::O_TMPFILE,
+        enxio = libc::ENXIO,
         at_fdcwd = libc::AT_FDCWD,
         at_symlink_nofollow = libc::AT_SYMLINK_NOFOLLOW,
         resolve_beneath = libc::RESOLVE_BENEATH,
@@ -457,6 +461,18 @@ fn main() {
             if fd >= 0 {
                 unsafe { close(fd); }
             }
+        }
+        "open_dev_tty_rw" => {
+            for flags in [O_RDWR, O_WRONLY, O_RDONLY] {
+                let fd = unsafe { open(c"/dev/tty".as_ptr(), flags) };
+                assert_eq!(fd, -1, "expected open(/dev/tty, {flags}) to fail with ENXIO");
+                assert_eq!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(ENXIO),
+                    "expected ENXIO for open(/dev/tty, {flags})"
+                );
+            }
+            assert!(fs::metadata("/dev/tty").is_ok(), "expected /dev/tty metadata probe to succeed");
         }
         other => panic!("unknown probe mode: {other}"),
     }
@@ -1311,4 +1327,25 @@ fn openat2_sendmsg_sendmmsg_and_rdonly_tmpfile_disqualified() {
         "expected SideEffectOutsideOutDir for open(O_RDONLY | O_TMPFILE) outside OUT_DIR, got {:?}",
         run_tmpfile.outcome
     );
+}
+
+#[test]
+fn observer_returns_enxio_on_dev_tty_open_and_stays_qualified() {
+    assert_supported();
+    let tc = toolchain();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cfg = base_config(tmp.path(), &tc.probe_bin);
+
+    let run = run_probe(&cfg, "open_dev_tty_rw", &[], Vec::new());
+    assert_eq!(run.exit_code, 0);
+    match run.outcome {
+        ObservedOutcome::Qualified { tier, external_deps } => {
+            assert_eq!(tier, ObservedTier::Tier1Portable);
+            assert!(
+                external_deps.is_empty(),
+                "expected empty external_deps for /dev/tty opens + metadata probe, got {external_deps:?}"
+            );
+        }
+        other => panic!("expected Tier1Portable for /dev/tty open_dev_tty_rw, got {other:?}"),
+    }
 }

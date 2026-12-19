@@ -18,10 +18,13 @@ use super::bpf::X32_SYSCALL_BIT;
 use super::bpf::{
     AUDIT_ARCH_NATIVE, OpenHow, RawUserMmsghdr, RawUserMsghdr, SYS_FCHMODAT2_NR, SYS_RENAMEAT_NR,
     build_observer_bpf_insns, install_user_notif_filter_on_current_thread,
-    is_immediate_bypass_syscall, notif_continue, notif_id_valid, notif_recv,
+    is_immediate_bypass_syscall, notif_continue, notif_id_valid, notif_recv, notif_reply_errno,
     verify_kernel_notif_sizes,
 };
-use super::classify::{AccessKind, FdTargetKind, ObserverState, SocketEndpoint, classify_proc_fd_target};
+use super::classify::{
+    AccessKind, FdTargetKind, ObserverState, SocketEndpoint, SyscallReply, TtyPathContext,
+    classify_proc_fd_target,
+};
 use super::types::{
     DisqualificationReason, ENV_IN_BUILD_SCRIPT_OBSERVER, MAX_TRACEE_PATH_BYTES, ObservedCommand,
     ObservedRun, ObserverConfig, ObserverSupportStatus,
@@ -304,10 +307,19 @@ pub(crate) fn run_observed(
                             match recv_retry(pfd.fd) {
                                 Ok(Some(notif)) => {
                                     notifications_handled += 1;
-                                    if notif.pid != spawner_tid && !state.is_disqualified() {
-                                        handle_notification(pfd.fd, &notif, &mut state);
+                                    let reply = if notif.pid != spawner_tid && !state.is_disqualified() {
+                                        handle_notification(pfd.fd, &notif, &mut state)
+                                    } else {
+                                        SyscallReply::Continue
+                                    };
+                                    match reply {
+                                        SyscallReply::Continue => {
+                                            let _ = notif_continue(pfd.fd, notif.id);
+                                        }
+                                        SyscallReply::ReplyErrno(errno) => {
+                                            let _ = notif_reply_errno(pfd.fd, notif.id, errno);
+                                        }
                                     }
-                                    let _ = notif_continue(pfd.fd, notif.id);
                                 }
                                 Ok(None) => {}
                                 Err(err) => {
@@ -1439,35 +1451,37 @@ fn dispatch_single_path(
     path_ptr: u64,
     null_means_empty: bool,
     kind: AccessKind,
-    is_tty_readonly_open: bool,
+    tty_ctx: TtyPathContext,
     restricted_openat2_resolve: bool,
-) {
+) -> SyscallReply {
     let tgid = read_tracee_tgid(tid).unwrap_or(tid);
     let resolved = read_tracee_path_with_base(tid, base_kind, path_ptr, null_means_empty);
 
     if !validate_notif_or_discard(listener_fd, notif_id, state) {
-        return;
+        return SyscallReply::Continue;
     }
 
     match resolved {
-        Ok(ResolvedTraceePath::NullEfaultNoOp | ResolvedTraceePath::NonFilesystemPseudo) => {}
-        Ok(ResolvedTraceePath::Path { base_dir, raw_path }) => {
-            state.observe_path_op(
-                tgid,
-                tid,
-                &base_dir,
-                &raw_path,
-                kind,
-                is_tty_readonly_open,
-                restricted_openat2_resolve,
-            );
+        Ok(ResolvedTraceePath::NullEfaultNoOp | ResolvedTraceePath::NonFilesystemPseudo) => {
+            SyscallReply::Continue
         }
+        Ok(ResolvedTraceePath::Path { base_dir, raw_path }) => state.observe_path_op_with_tty_ctx(
+            tgid,
+            tid,
+            &base_dir,
+            &raw_path,
+            kind,
+            tty_ctx,
+            restricted_openat2_resolve,
+        ),
         Err(msg) => {
             state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(msg));
+            SyscallReply::Continue
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_at_path_maybe_empty(
     listener_fd: RawFd,
     notif_id: u64,
@@ -1479,8 +1493,8 @@ fn dispatch_at_path_maybe_empty(
     allow_empty_path: bool,
     restricted_resolve: bool,
     kind_if_nonempty: AccessKind,
-    is_tty_readonly_open: bool,
-) {
+    tty_ctx: TtyPathContext,
+) -> SyscallReply {
     let tgid = read_tracee_tgid(tid).unwrap_or(tid);
     let raw_bytes_res = if null_means_empty && path_ptr == 0 {
         Ok(Vec::new())
@@ -1488,7 +1502,7 @@ fn dispatch_at_path_maybe_empty(
         // Linux unconditionally returns -EFAULT on getname(NULL) without touching the
         // filesystem (e.g., Rust std's `statx(0, NULL, 0, STATX_ALL, NULL)` weak probe).
         let _ = validate_notif_or_discard(listener_fd, notif_id, state);
-        return;
+        return SyscallReply::Continue;
     } else {
         read_tracee_cstr(tid, path_ptr, MAX_TRACEE_PATH_BYTES)
             .ok_or_else(|| format!("failed reading tracee path string at 0x{path_ptr:x}"))
@@ -1549,27 +1563,28 @@ fn dispatch_at_path_maybe_empty(
     });
 
     if !validate_notif_or_discard(listener_fd, notif_id, state) {
-        return;
+        return SyscallReply::Continue;
     }
 
     match prep_res {
-        Ok(Prep::Pseudo | Prep::EmptyNoOp) => {}
+        Ok(Prep::Pseudo | Prep::EmptyNoOp) => SyscallReply::Continue,
         Ok(Prep::Ready {
             base_dir,
             raw_path,
             kind,
-        }) => {
-            state.observe_path_op(
-                tgid,
-                tid,
-                &base_dir,
-                &raw_path,
-                kind,
-                is_tty_readonly_open,
-                restricted_resolve,
-            );
+        }) => state.observe_path_op_with_tty_ctx(
+            tgid,
+            tid,
+            &base_dir,
+            &raw_path,
+            kind,
+            tty_ctx,
+            restricted_resolve,
+        ),
+        Err(msg) => {
+            state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(msg));
+            SyscallReply::Continue
         }
-        Err(msg) => state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(msg)),
     }
 }
 
@@ -1702,15 +1717,21 @@ fn dispatch_socket_addr(
     state.observe_socket_op(tgid, tid, op_name, is_bind, &base_dir, endpoint);
 }
 
-fn open_flags_to_access(flags: libc::c_int, no_symlinks: bool) -> (AccessKind, bool) {
+fn open_flags_to_access(flags: libc::c_int, no_symlinks: bool) -> (AccessKind, TtyPathContext) {
     let is_mutation = (flags & LINUX_O_ACCMODE) != libc::O_RDONLY
         || (flags & (libc::O_CREAT | libc::O_TRUNC | libc::O_APPEND)) != 0
         || (flags & libc::O_TMPFILE) == libc::O_TMPFILE;
     let follow_symlinks = (flags & libc::O_NOFOLLOW) == 0 && !no_symlinks;
     if is_mutation {
-        (AccessKind::Mutation { follow_symlinks }, false)
+        (
+            AccessKind::Mutation { follow_symlinks },
+            TtyPathContext::OpenWriteOrCreate,
+        )
     } else {
-        (AccessKind::ReadOrStat { follow_symlinks }, true)
+        (
+            AccessKind::ReadOrStat { follow_symlinks },
+            TtyPathContext::OpenReadOnly,
+        )
     }
 }
 
@@ -1718,13 +1739,13 @@ fn handle_notification(
     listener_fd: RawFd,
     notif: &libc::seccomp_notif,
     state: &mut ObserverState,
-) {
+) -> SyscallReply {
     if notif.data.arch != AUDIT_ARCH_NATIVE {
         state.disqualify(DisqualificationReason::UnsupportedCompatSyscall(format!(
             "non-native seccomp arch 0x{:08x}",
             notif.data.arch
         )));
-        return;
+        return SyscallReply::Continue;
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -1733,7 +1754,7 @@ fn handle_notification(
             "x32 syscall nr 0x{:x}",
             notif.data.nr as u32
         )));
-        return;
+        return SyscallReply::Continue;
     }
 
     let nr_i32 = notif.data.nr;
@@ -1745,7 +1766,7 @@ fn handle_notification(
         state.disqualify(DisqualificationReason::UnsupportedSandboxOrAsyncIo(format!(
             "disallowed sandbox/async-io syscall nr {nr_i32}"
         )));
-        return;
+        return SyscallReply::Continue;
     }
 
     match nr {
@@ -1753,7 +1774,7 @@ fn handle_notification(
         libc::SYS_socket => {
             let tgid = read_tracee_tgid(tid).unwrap_or(tid);
             if !validate_notif_or_discard(listener_fd, notif.id, state) {
-                return;
+                return SyscallReply::Continue;
             }
             state.observe_socket_op(
                 tgid,
@@ -1763,37 +1784,47 @@ fn handle_notification(
                 Path::new("/"),
                 SocketEndpoint::OtherDomain(args[0] as i32),
             );
+            SyscallReply::Continue
         }
-        libc::SYS_connect => dispatch_socket_addr(
-            listener_fd,
-            notif.id,
-            tid,
-            state,
-            "connect",
-            false,
-            args[1],
-            args[2] as u32,
-        ),
-        libc::SYS_bind => dispatch_socket_addr(
-            listener_fd,
-            notif.id,
-            tid,
-            state,
-            "bind",
-            true,
-            args[1],
-            args[2] as u32,
-        ),
-        libc::SYS_sendto => dispatch_socket_addr(
-            listener_fd,
-            notif.id,
-            tid,
-            state,
-            "sendto",
-            false,
-            args[4],
-            args[5] as u32,
-        ),
+        libc::SYS_connect => {
+            dispatch_socket_addr(
+                listener_fd,
+                notif.id,
+                tid,
+                state,
+                "connect",
+                false,
+                args[1],
+                args[2] as u32,
+            );
+            SyscallReply::Continue
+        }
+        libc::SYS_bind => {
+            dispatch_socket_addr(
+                listener_fd,
+                notif.id,
+                tid,
+                state,
+                "bind",
+                true,
+                args[1],
+                args[2] as u32,
+            );
+            SyscallReply::Continue
+        }
+        libc::SYS_sendto => {
+            dispatch_socket_addr(
+                listener_fd,
+                notif.id,
+                tid,
+                state,
+                "sendto",
+                false,
+                args[4],
+                args[5] as u32,
+            );
+            SyscallReply::Continue
+        }
         libc::SYS_sendmsg => {
             let tgid = read_tracee_tgid(tid).unwrap_or(tid);
             let hdr_bytes = read_tracee_bytes(tid, args[1], std::mem::size_of::<RawUserMsghdr>());
@@ -1809,21 +1840,22 @@ fn handle_notification(
             };
 
             if !validate_notif_or_discard(listener_fd, notif.id, state) {
-                return;
+                return SyscallReply::Continue;
             }
             let Some(endpoint) = endpoint else {
                 state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(
                     "failed reading RawUserMsghdr/sockaddr in sendmsg".to_string(),
                 ));
-                return;
+                return SyscallReply::Continue;
             };
             let Some(base_dir) = cwd else {
                 state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(format!(
                     "failed reading /proc/{tid}/cwd for sendmsg"
                 )));
-                return;
+                return SyscallReply::Continue;
             };
             state.observe_socket_op(tgid, tid, "sendmsg", false, &base_dir, endpoint);
+            SyscallReply::Continue
         }
         libc::SYS_sendmmsg => {
             let tgid = read_tracee_tgid(tid).unwrap_or(tid);
@@ -1834,7 +1866,7 @@ fn handle_notification(
                         "sendmmsg vlen {vlen} > {MAX_SENDMMSG_VLEN}"
                     )));
                 }
-                return;
+                return SyscallReply::Continue;
             }
             if vlen == 0 {
                 if validate_notif_or_discard(listener_fd, notif.id, state) {
@@ -1847,7 +1879,7 @@ fn handle_notification(
                         SocketEndpoint::UnnamedUnix,
                     );
                 }
-                return;
+                return SyscallReply::Continue;
             }
 
             let entry_size = std::mem::size_of::<RawUserMmsghdr>();
@@ -1884,19 +1916,19 @@ fn handle_notification(
             };
 
             if !validate_notif_or_discard(listener_fd, notif.id, state) {
-                return;
+                return SyscallReply::Continue;
             }
             let Some(endpoints) = endpoints else {
                 state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(
                     "failed reading mmsghdr array in sendmmsg".to_string(),
                 ));
-                return;
+                return SyscallReply::Continue;
             };
             let Some(base_dir) = cwd else {
                 state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(format!(
                     "failed reading /proc/{tid}/cwd for sendmmsg"
                 )));
-                return;
+                return SyscallReply::Continue;
             };
             for ep in endpoints {
                 state.observe_socket_op(tgid, tid, "sendmmsg", false, &base_dir, ep);
@@ -1904,13 +1936,14 @@ fn handle_notification(
                     break;
                 }
             }
+            SyscallReply::Continue
         }
 
         // Open / openat / openat2 / creat
         libc::SYS_openat => {
             let dirfd = args[0] as i32;
             let flags = args[2] as libc::c_int;
-            let (kind, is_tty_ro) = open_flags_to_access(flags, false);
+            let (kind, tty_ctx) = open_flags_to_access(flags, false);
             dispatch_at_path_maybe_empty(
                 listener_fd,
                 notif.id,
@@ -1922,8 +1955,8 @@ fn handle_notification(
                 false,
                 false,
                 kind,
-                is_tty_ro,
-            );
+                tty_ctx,
+            )
         }
         libc::SYS_openat2 => {
             let dirfd = args[0] as i32;
@@ -1934,7 +1967,7 @@ fn handle_notification(
                         "invalid openat2 size {how_size}"
                     )));
                 }
-                return;
+                return SyscallReply::Continue;
             }
             let how_bytes = read_tracee_bytes(tid, args[2], std::mem::size_of::<OpenHow>());
             let Some(bytes) = how_bytes else {
@@ -1943,7 +1976,7 @@ fn handle_notification(
                         "failed reading OpenHow in openat2".to_string(),
                     ));
                 }
-                return;
+                return SyscallReply::Continue;
             };
             // SAFETY: `bytes` has exact size_of::<OpenHow>() bytes.
             let how: OpenHow =
@@ -1952,7 +1985,7 @@ fn handle_notification(
             let restricted_resolve =
                 (how.resolve & (libc::RESOLVE_IN_ROOT | libc::RESOLVE_BENEATH)) != 0;
             let no_symlinks = (how.resolve & libc::RESOLVE_NO_SYMLINKS) != 0;
-            let (kind, is_tty_ro) = open_flags_to_access(flags, no_symlinks);
+            let (kind, tty_ctx) = open_flags_to_access(flags, no_symlinks);
             dispatch_at_path_maybe_empty(
                 listener_fd,
                 notif.id,
@@ -1964,8 +1997,8 @@ fn handle_notification(
                 false,
                 restricted_resolve,
                 kind,
-                is_tty_ro,
-            );
+                tty_ctx,
+            )
         }
 
         // Stat / access / readlink / chdir / getdents
@@ -1987,8 +2020,8 @@ fn handle_notification(
                 AccessKind::ReadOrStat {
                     follow_symlinks: follow,
                 },
-                true,
-            );
+                TtyPathContext::MetadataProbe,
+            )
         }
         libc::SYS_statx => {
             let dirfd = args[0] as i32;
@@ -2008,26 +2041,24 @@ fn handle_notification(
                 AccessKind::ReadOrStat {
                     follow_symlinks: follow,
                 },
-                true,
-            );
+                TtyPathContext::MetadataProbe,
+            )
         }
-        libc::SYS_faccessat => {
-            dispatch_at_path_maybe_empty(
-                listener_fd,
-                notif.id,
-                tid,
-                state,
-                args[0] as i32,
-                args[1],
-                false,
-                false,
-                false,
-                AccessKind::ReadOrStat {
-                    follow_symlinks: true,
-                },
-                true,
-            );
-        }
+        libc::SYS_faccessat => dispatch_at_path_maybe_empty(
+            listener_fd,
+            notif.id,
+            tid,
+            state,
+            args[0] as i32,
+            args[1],
+            false,
+            false,
+            false,
+            AccessKind::ReadOrStat {
+                follow_symlinks: true,
+            },
+            TtyPathContext::MetadataProbe,
+        ),
         libc::SYS_faccessat2 => {
             let flags = args[3] as libc::c_int;
             let follow = (flags & libc::AT_SYMLINK_NOFOLLOW) == 0;
@@ -2044,26 +2075,24 @@ fn handle_notification(
                 AccessKind::ReadOrStat {
                     follow_symlinks: follow,
                 },
-                true,
-            );
+                TtyPathContext::MetadataProbe,
+            )
         }
-        libc::SYS_readlinkat => {
-            dispatch_at_path_maybe_empty(
-                listener_fd,
-                notif.id,
-                tid,
-                state,
-                args[0] as i32,
-                args[1],
-                false,
-                true,
-                false,
-                AccessKind::ReadOrStat {
-                    follow_symlinks: false,
-                },
-                false,
-            );
-        }
+        libc::SYS_readlinkat => dispatch_at_path_maybe_empty(
+            listener_fd,
+            notif.id,
+            tid,
+            state,
+            args[0] as i32,
+            args[1],
+            false,
+            true,
+            false,
+            AccessKind::ReadOrStat {
+                follow_symlinks: false,
+            },
+            TtyPathContext::Other,
+        ),
         libc::SYS_chdir => dispatch_single_path(
             listener_fd,
             notif.id,
@@ -2075,67 +2104,69 @@ fn handle_notification(
             AccessKind::ReadOrStat {
                 follow_symlinks: true,
             },
-            false,
+            TtyPathContext::Other,
             false,
         ),
-        libc::SYS_getdents64 => dispatch_fd_only(
-            listener_fd,
-            notif.id,
-            tid,
-            state,
-            args[0] as i32,
-            AccessKind::DirListing,
-        ),
-
-        // Single-path & fd mutations
-        libc::SYS_unlinkat | libc::SYS_mkdirat | libc::SYS_mknodat => {
-            dispatch_at_path_maybe_empty(
+        libc::SYS_getdents64 => {
+            dispatch_fd_only(
                 listener_fd,
                 notif.id,
                 tid,
                 state,
                 args[0] as i32,
-                args[1],
-                false,
-                false,
-                false,
-                AccessKind::Mutation {
-                    follow_symlinks: false,
-                },
-                false,
+                AccessKind::DirListing,
             );
+            SyscallReply::Continue
         }
-        libc::SYS_symlinkat => {
-            dispatch_at_path_maybe_empty(
-                listener_fd,
-                notif.id,
-                tid,
-                state,
-                args[1] as i32,
-                args[2],
-                false,
-                false,
-                false,
-                AccessKind::Mutation {
-                    follow_symlinks: false,
-                },
-                false,
-            );
-        }
-        libc::SYS_fchmod
-        | libc::SYS_fchown
-        | libc::SYS_ftruncate
-        | libc::SYS_fsetxattr
-        | libc::SYS_fremovexattr => dispatch_fd_only(
+
+        // Single-path & fd mutations
+        libc::SYS_unlinkat | libc::SYS_mkdirat | libc::SYS_mknodat => dispatch_at_path_maybe_empty(
             listener_fd,
             notif.id,
             tid,
             state,
             args[0] as i32,
+            args[1],
+            false,
+            false,
+            false,
             AccessKind::Mutation {
                 follow_symlinks: false,
             },
+            TtyPathContext::Other,
         ),
+        libc::SYS_symlinkat => dispatch_at_path_maybe_empty(
+            listener_fd,
+            notif.id,
+            tid,
+            state,
+            args[1] as i32,
+            args[2],
+            false,
+            false,
+            false,
+            AccessKind::Mutation {
+                follow_symlinks: false,
+            },
+            TtyPathContext::Other,
+        ),
+        libc::SYS_fchmod
+        | libc::SYS_fchown
+        | libc::SYS_ftruncate
+        | libc::SYS_fsetxattr
+        | libc::SYS_fremovexattr => {
+            dispatch_fd_only(
+                listener_fd,
+                notif.id,
+                tid,
+                state,
+                args[0] as i32,
+                AccessKind::Mutation {
+                    follow_symlinks: false,
+                },
+            );
+            SyscallReply::Continue
+        }
         libc::SYS_fchmodat => dispatch_at_path_maybe_empty(
             listener_fd,
             notif.id,
@@ -2149,7 +2180,7 @@ fn handle_notification(
             AccessKind::Mutation {
                 follow_symlinks: true,
             },
-            false,
+            TtyPathContext::Other,
         ),
         nr if nr == SYS_FCHMODAT2_NR => {
             let flags = args[3] as libc::c_int;
@@ -2168,8 +2199,8 @@ fn handle_notification(
                 AccessKind::Mutation {
                     follow_symlinks: follow,
                 },
-                false,
-            );
+                TtyPathContext::Other,
+            )
         }
         libc::SYS_fchownat => {
             let flags = args[4] as libc::c_int;
@@ -2188,8 +2219,8 @@ fn handle_notification(
                 AccessKind::Mutation {
                     follow_symlinks: follow,
                 },
-                false,
-            );
+                TtyPathContext::Other,
+            )
         }
         libc::SYS_utimensat => {
             let dirfd = args[0] as i32;
@@ -2205,6 +2236,7 @@ fn handle_notification(
                         follow_symlinks: false,
                     },
                 );
+                SyscallReply::Continue
             } else {
                 let follow = (flags & libc::AT_SYMLINK_NOFOLLOW) == 0;
                 dispatch_at_path_maybe_empty(
@@ -2220,8 +2252,8 @@ fn handle_notification(
                     AccessKind::Mutation {
                         follow_symlinks: follow,
                     },
-                    false,
-                );
+                    TtyPathContext::Other,
+                )
             }
         }
         libc::SYS_truncate | libc::SYS_setxattr | libc::SYS_removexattr => dispatch_single_path(
@@ -2235,7 +2267,7 @@ fn handle_notification(
             AccessKind::Mutation {
                 follow_symlinks: true,
             },
-            false,
+            TtyPathContext::Other,
             false,
         ),
         libc::SYS_lsetxattr | libc::SYS_lremovexattr => dispatch_single_path(
@@ -2249,7 +2281,7 @@ fn handle_notification(
             AccessKind::Mutation {
                 follow_symlinks: false,
             },
-            false,
+            TtyPathContext::Other,
             false,
         ),
 
@@ -2328,11 +2360,11 @@ fn handle_notification(
             );
 
             if !validate_notif_or_discard(listener_fd, notif.id, state) {
-                return;
+                return SyscallReply::Continue;
             }
 
             let (old_base, old_raw, effective_old_follow) = match old_resolved {
-                Ok((ResolvedTraceePath::NullEfaultNoOp, _)) => return,
+                Ok((ResolvedTraceePath::NullEfaultNoOp, _)) => return SyscallReply::Continue,
                 Ok((ResolvedTraceePath::Path { base_dir, raw_path }, follow)) => {
                     (base_dir, raw_path, follow)
                 }
@@ -2340,25 +2372,25 @@ fn handle_notification(
                     state.disqualify(DisqualificationReason::SideEffectOutsideOutDir(
                         "linkat on non-filesystem fd".to_string(),
                     ));
-                    return;
+                    return SyscallReply::Continue;
                 }
                 Err(msg) => {
                     state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(msg));
-                    return;
+                    return SyscallReply::Continue;
                 }
             };
             let (new_base, new_raw) = match new_res {
-                Ok(ResolvedTraceePath::NullEfaultNoOp) => return,
+                Ok(ResolvedTraceePath::NullEfaultNoOp) => return SyscallReply::Continue,
                 Ok(ResolvedTraceePath::Path { base_dir, raw_path }) => (base_dir, raw_path),
                 Ok(ResolvedTraceePath::NonFilesystemPseudo) => {
                     state.disqualify(DisqualificationReason::SideEffectOutsideOutDir(
                         "linkat target on non-filesystem fd".to_string(),
                     ));
-                    return;
+                    return SyscallReply::Continue;
                 }
                 Err(msg) => {
                     state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(msg));
-                    return;
+                    return SyscallReply::Continue;
                 }
             };
             state.observe_dual_path_mutation(
@@ -2371,6 +2403,7 @@ fn handle_notification(
                 &new_raw,
                 false,
             );
+            SyscallReply::Continue
         }
         nr if nr == SYS_RENAMEAT_NR || nr == libc::SYS_renameat2 => {
             dispatch_dual_path(
@@ -2393,6 +2426,7 @@ fn handle_notification(
                 args[3],
                 true,
             );
+            SyscallReply::Continue
         }
 
         // Exec
@@ -2403,7 +2437,7 @@ fn handle_notification(
             let child_path_env = read_tracee_path_env(tid, args[2]);
 
             if !validate_notif_or_discard(listener_fd, notif.id, state) {
-                return;
+                return SyscallReply::Continue;
             }
             match path_res {
                 Ok(ResolvedTraceePath::NullEfaultNoOp) => {}
@@ -2424,6 +2458,7 @@ fn handle_notification(
                 }
                 Err(msg) => state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(msg)),
             }
+            SyscallReply::Continue
         }
         libc::SYS_execveat => {
             let dirfd = args[0] as i32;
@@ -2444,7 +2479,7 @@ fn handle_notification(
             let child_path_env = read_tracee_path_env(tid, args[3]);
 
             if !validate_notif_or_discard(listener_fd, notif.id, state) {
-                return;
+                return SyscallReply::Continue;
             }
             match path_res {
                 Ok(ResolvedTraceePath::NullEfaultNoOp) => {}
@@ -2465,13 +2500,14 @@ fn handle_notification(
                 }
                 Err(msg) => state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(msg)),
             }
+            SyscallReply::Continue
         }
 
         // x86_64 legacy syscalls
         #[cfg(target_arch = "x86_64")]
         libc::SYS_open => {
             let flags = args[1] as libc::c_int;
-            let (kind, is_tty_ro) = open_flags_to_access(flags, false);
+            let (kind, tty_ctx) = open_flags_to_access(flags, false);
             dispatch_single_path(
                 listener_fd,
                 notif.id,
@@ -2481,9 +2517,9 @@ fn handle_notification(
                 args[0],
                 false,
                 kind,
-                is_tty_ro,
+                tty_ctx,
                 false,
-            );
+            )
         }
         #[cfg(target_arch = "x86_64")]
         libc::SYS_creat => dispatch_single_path(
@@ -2497,7 +2533,7 @@ fn handle_notification(
             AccessKind::Mutation {
                 follow_symlinks: true,
             },
-            false,
+            TtyPathContext::OpenWriteOrCreate,
             false,
         ),
         #[cfg(target_arch = "x86_64")]
@@ -2512,7 +2548,7 @@ fn handle_notification(
             AccessKind::ReadOrStat {
                 follow_symlinks: true,
             },
-            true,
+            TtyPathContext::MetadataProbe,
             false,
         ),
         #[cfg(target_arch = "x86_64")]
@@ -2527,7 +2563,7 @@ fn handle_notification(
             AccessKind::ReadOrStat {
                 follow_symlinks: false,
             },
-            true,
+            TtyPathContext::MetadataProbe,
             false,
         ),
         #[cfg(target_arch = "x86_64")]
@@ -2542,18 +2578,21 @@ fn handle_notification(
             AccessKind::ReadOrStat {
                 follow_symlinks: false,
             },
-            false,
+            TtyPathContext::Other,
             false,
         ),
         #[cfg(target_arch = "x86_64")]
-        libc::SYS_getdents => dispatch_fd_only(
-            listener_fd,
-            notif.id,
-            tid,
-            state,
-            args[0] as i32,
-            AccessKind::DirListing,
-        ),
+        libc::SYS_getdents => {
+            dispatch_fd_only(
+                listener_fd,
+                notif.id,
+                tid,
+                state,
+                args[0] as i32,
+                AccessKind::DirListing,
+            );
+            SyscallReply::Continue
+        }
         #[cfg(target_arch = "x86_64")]
         libc::SYS_unlink
         | libc::SYS_mkdir
@@ -2570,7 +2609,7 @@ fn handle_notification(
             AccessKind::Mutation {
                 follow_symlinks: false,
             },
-            false,
+            TtyPathContext::Other,
             false,
         ),
         #[cfg(target_arch = "x86_64")]
@@ -2585,7 +2624,7 @@ fn handle_notification(
             AccessKind::Mutation {
                 follow_symlinks: false,
             },
-            false,
+            TtyPathContext::Other,
             false,
         ),
         #[cfg(target_arch = "x86_64")]
@@ -2601,9 +2640,9 @@ fn handle_notification(
                 AccessKind::Mutation {
                     follow_symlinks: true,
                 },
+                TtyPathContext::Other,
                 false,
-                false,
-            );
+            )
         }
         #[cfg(target_arch = "x86_64")]
         libc::SYS_futimesat => {
@@ -2619,6 +2658,7 @@ fn handle_notification(
                         follow_symlinks: false,
                     },
                 );
+                SyscallReply::Continue
             } else {
                 dispatch_at_path_maybe_empty(
                     listener_fd,
@@ -2633,41 +2673,48 @@ fn handle_notification(
                     AccessKind::Mutation {
                         follow_symlinks: true,
                     },
-                    false,
-                );
+                    TtyPathContext::Other,
+                )
             }
         }
         #[cfg(target_arch = "x86_64")]
-        libc::SYS_link => dispatch_dual_path(
-            listener_fd,
-            notif.id,
-            tid,
-            state,
-            PathBaseKind::Cwd,
-            args[0],
-            false,
-            PathBaseKind::Cwd,
-            args[1],
-            false,
-        ),
+        libc::SYS_link => {
+            dispatch_dual_path(
+                listener_fd,
+                notif.id,
+                tid,
+                state,
+                PathBaseKind::Cwd,
+                args[0],
+                false,
+                PathBaseKind::Cwd,
+                args[1],
+                false,
+            );
+            SyscallReply::Continue
+        }
         #[cfg(target_arch = "x86_64")]
-        libc::SYS_rename => dispatch_dual_path(
-            listener_fd,
-            notif.id,
-            tid,
-            state,
-            PathBaseKind::Cwd,
-            args[0],
-            false,
-            PathBaseKind::Cwd,
-            args[1],
-            true,
-        ),
+        libc::SYS_rename => {
+            dispatch_dual_path(
+                listener_fd,
+                notif.id,
+                tid,
+                state,
+                PathBaseKind::Cwd,
+                args[0],
+                false,
+                PathBaseKind::Cwd,
+                args[1],
+                true,
+            );
+            SyscallReply::Continue
+        }
 
         _ => {
             state.disqualify(DisqualificationReason::UnsupportedSandboxOrAsyncIo(format!(
                 "unexpected trapped syscall nr {nr_i32}"
             )));
+            SyscallReply::Continue
         }
     }
 }

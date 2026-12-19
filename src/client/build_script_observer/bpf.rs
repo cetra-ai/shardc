@@ -477,6 +477,28 @@ pub(crate) fn notif_continue(listener_fd: RawFd, notif_id: u64) -> std::io::Resu
     Ok(())
 }
 
+/// Replies to `notif_id` with synthetic kernel errno `-errno` (`flags = 0`, `val = 0`)
+/// so the tracee receives `-1` with `errno` without executing the intercepted syscall.
+pub(crate) fn notif_reply_errno(
+    listener_fd: RawFd,
+    notif_id: u64,
+    errno: libc::c_int,
+) -> std::io::Result<()> {
+    debug_assert!(errno > 0);
+    let mut resp = libc::seccomp_notif_resp {
+        id: notif_id,
+        val: 0,
+        error: -errno,
+        flags: 0,
+    };
+    // SAFETY: `listener_fd` is a seccomp user-notif fd and `resp` is a valid `seccomp_notif_resp`.
+    let rc = unsafe { libc::ioctl(listener_fd, libc::SECCOMP_IOCTL_NOTIF_SEND, &mut resp) };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Checks `SECCOMP_IOCTL_NOTIF_ID_VALID` for `notif_id` (returns `Ok(true)` if valid,
 /// `Ok(false)` on `ENOENT`).
 pub(crate) fn notif_id_valid(listener_fd: RawFd, notif_id: u64) -> std::io::Result<bool> {

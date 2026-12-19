@@ -26,6 +26,24 @@ const STANDARD_SYSTEM_LIB_DIRS: &[&str] = &[
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SyscallReply {
+    Continue,
+    ReplyErrno(libc::c_int),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TtyPathContext {
+    /// Non-open, non-stat/access syscalls (unlink, chmod, chown, truncate, utimensat, exec, getdents, etc.).
+    Other,
+    /// Read-only metadata probes (`stat`, `lstat`, `newfstatat`, `statx`, `access`, `faccessat`, `faccessat2`).
+    MetadataProbe,
+    /// `open`/`openat`/`openat2` with `O_RDONLY` (no create/trunc/append/tmpfile).
+    OpenReadOnly,
+    /// `open`/`openat`/`openat2`/`creat` with write, read-write, create, trunc, append, or tmpfile flags.
+    OpenWriteOrCreate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AccessKind {
     ReadOrStat { follow_symlinks: bool },
     DirListing,
@@ -387,6 +405,34 @@ impl ObserverState {
         self.rustc_tgids.contains(&tgid)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn observe_path_op_with_tty_ctx(
+        &mut self,
+        tgid: u32,
+        tid: u32,
+        base_dir: &Path,
+        raw_path: &Path,
+        kind: AccessKind,
+        tty_ctx: TtyPathContext,
+        restricted_openat2_resolve: bool,
+    ) -> SyscallReply {
+        if self.is_disqualified() {
+            return SyscallReply::Continue;
+        }
+        self.notifications_handled += 1;
+        self.observe_path_op_inner(
+            tgid,
+            tid,
+            base_dir,
+            raw_path,
+            kind,
+            tty_ctx,
+            restricted_openat2_resolve,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn observe_path_op(
         &mut self,
         tgid: u32,
@@ -396,21 +442,21 @@ impl ObserverState {
         kind: AccessKind,
         is_tty_readonly_open: bool,
         restricted_openat2_resolve: bool,
-    ) {
-        if self.is_disqualified() {
-            return;
-        }
-        self.notifications_handled += 1;
-        self.observe_path_op_inner(
+    ) -> SyscallReply {
+        let tty_ctx = if is_tty_readonly_open {
+            TtyPathContext::OpenReadOnly
+        } else {
+            TtyPathContext::Other
+        };
+        self.observe_path_op_with_tty_ctx(
             tgid,
             tid,
             base_dir,
             raw_path,
             kind,
-            is_tty_readonly_open,
+            tty_ctx,
             restricted_openat2_resolve,
-            true,
-        );
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -421,12 +467,12 @@ impl ObserverState {
         base_dir: &Path,
         raw_path: &Path,
         kind: AccessKind,
-        is_tty_readonly_open: bool,
+        tty_ctx: TtyPathContext,
         restricted_openat2_resolve: bool,
         allow_outer_path_probe: bool,
-    ) {
+    ) -> SyscallReply {
         if self.is_disqualified() || raw_path.as_os_str().is_empty() {
-            return;
+            return SyscallReply::Continue;
         }
 
         let joined = join_raw(base_dir, raw_path);
@@ -438,7 +484,7 @@ impl ObserverState {
                 "accessed .git path: {}",
                 joined.display()
             )));
-            return;
+            return SyscallReply::Continue;
         }
 
         let follow_symlinks = match kind {
@@ -468,7 +514,7 @@ impl ObserverState {
                         raw_path.display()
                     ),
                 ));
-                return;
+                return SyscallReply::Continue;
             }
         }
 
@@ -478,7 +524,7 @@ impl ObserverState {
                 staged_symlinks,
                 missing_intermediate,
             } => (path, staged_symlinks, missing_intermediate),
-            ResolveOutcome::NonFilesystemPseudo => return,
+            ResolveOutcome::NonFilesystemPseudo => return SyscallReply::Continue,
             ResolveOutcome::ProcLinkReadError(msg) => {
                 if matches!(kind, AccessKind::Mutation { .. }) {
                     self.disqualify(DisqualificationReason::SideEffectOutsideOutDir(msg));
@@ -495,7 +541,7 @@ impl ObserverState {
                         allow_outer_path_probe,
                     );
                 }
-                return;
+                return SyscallReply::Continue;
             }
             ResolveOutcome::SymlinkLoop => {
                 if matches!(kind, AccessKind::Mutation { .. }) {
@@ -509,7 +555,7 @@ impl ObserverState {
                         joined.display()
                     )));
                 }
-                return;
+                return SyscallReply::Continue;
             }
         };
 
@@ -519,19 +565,43 @@ impl ObserverState {
                 "accessed .git path: {}",
                 resolved_path.display()
             )));
-            return;
+            return SyscallReply::Continue;
+        }
+
+        // `/dev/tty` interception (strictly after Rule B & path resolution, before Rule C).
+        if resolved_path == Path::new("/dev/tty")
+            && !missing_intermediate
+            && staged_symlinks.is_empty()
+        {
+            match tty_ctx {
+                TtyPathContext::OpenReadOnly if matches!(kind, AccessKind::ReadOrStat { .. }) => {
+                    if self.is_rustc_process(tgid) {
+                        return SyscallReply::Continue;
+                    }
+                    return SyscallReply::ReplyErrno(libc::ENXIO);
+                }
+                TtyPathContext::OpenWriteOrCreate => {
+                    return SyscallReply::ReplyErrno(libc::ENXIO);
+                }
+                TtyPathContext::MetadataProbe if matches!(kind, AccessKind::ReadOrStat { .. }) => {
+                    return SyscallReply::Continue;
+                }
+                TtyPathContext::Other
+                | TtyPathContext::OpenReadOnly
+                | TtyPathContext::MetadataProbe => {}
+            }
         }
 
         // Rule C: Mutations.
         if matches!(kind, AccessKind::Mutation { .. }) {
             if self.is_allowed_single_mutation(&resolved_path, tgid, tid) {
-                return;
+                return SyscallReply::Continue;
             }
             self.disqualify(DisqualificationReason::SideEffectOutsideOutDir(format!(
                 "mutation outside allowed roots: {}",
                 resolved_path.display()
             )));
-            return;
+            return SyscallReply::Continue;
         }
 
         // Query final metadata at `resolved_path`.
@@ -548,10 +618,10 @@ impl ObserverState {
             if meta_opt.is_some() {
                 self.disqualify(DisqualificationReason::LdSoPreloadExists);
             }
-            return;
+            return SyscallReply::Continue;
         }
         if resolved_path == Path::new("/etc/malloc.conf") && meta_opt.is_none() {
-            return;
+            return SyscallReply::Continue;
         }
 
         let is_rustc = self.is_rustc_process(tgid);
@@ -575,20 +645,19 @@ impl ObserverState {
             kind,
             meta_opt.as_ref(),
             is_rustc,
-            is_tty_readonly_open,
         ) {
             if self.is_disqualified() {
-                return;
+                return SyscallReply::Continue;
             }
             if meta_opt.is_none()
                 && let Some((name, indices)) = outer_matches
             {
                 self.record_outer_path_probe(tgid, &name, &indices, PathProbeOutcome::ExemptMissing);
             }
-            return;
+            return SyscallReply::Continue;
         }
         if self.is_disqualified() {
-            return;
+            return SyscallReply::Continue;
         }
 
         // Rule G: External special files.
@@ -599,7 +668,7 @@ impl ObserverState {
                     "accessed external special file: {}",
                     resolved_path.display()
                 )));
-                return;
+                return SyscallReply::Continue;
             }
         }
 
@@ -608,7 +677,7 @@ impl ObserverState {
             self.disqualify(DisqualificationReason::ExternalDependencyInTier1Only(
                 resolved_path.display().to_string(),
             ));
-            return;
+            return SyscallReply::Continue;
         }
 
         let mut committed_obs = Vec::with_capacity(staged_symlinks.len() + 1);
@@ -677,7 +746,7 @@ impl ObserverState {
         for obs in &committed_obs {
             self.insert_external_obs(obs.clone());
             if self.is_disqualified() {
-                return;
+                return SyscallReply::Continue;
             }
         }
 
@@ -715,6 +784,8 @@ impl ObserverState {
                 self.direct_external_obs.insert(obs);
             }
         }
+
+        SyscallReply::Continue
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -867,7 +938,16 @@ impl ObserverState {
             _ => None,
         };
 
-        self.observe_path_op_inner(tgid, tid, base_dir, raw_path, AccessKind::Exec, false, false, true);
+        let _ = self.observe_path_op_inner(
+            tgid,
+            tid,
+            base_dir,
+            raw_path,
+            AccessKind::Exec,
+            TtyPathContext::Other,
+            false,
+            true,
+        );
         if self.is_disqualified() {
             return;
         }
@@ -927,13 +1007,13 @@ impl ObserverState {
                 }
                 _ => None,
             };
-            self.observe_path_op_inner(
+            let _ = self.observe_path_op_inner(
                 tgid,
                 tid,
                 interp_base,
                 &interp_raw,
                 AccessKind::Exec,
-                false,
+                TtyPathContext::Other,
                 false,
                 false,
             );
@@ -1307,14 +1387,13 @@ impl ObserverState {
 
     #[allow(clippy::too_many_arguments)]
     fn is_exempt_by_rule_f(
-        &mut self,
+        &self,
         tgid: u32,
         tid: u32,
         resolved_path: &Path,
         kind: AccessKind,
         meta_opt: Option<&fs::Metadata>,
         is_rustc: bool,
-        is_tty_readonly_open: bool,
     ) -> bool {
         // 1. Inside exempted roots (all access kinds including DirListing).
         if self.manifest_dir.contains(resolved_path)
@@ -1426,16 +1505,6 @@ impl ObserverState {
             || is_exempt_cgroup_cpu_file(resolved_path)
             || is_exempt_proc_metadata(resolved_path, tgid, tid)
         {
-            return true;
-        }
-
-        if resolved_path == Path::new("/dev/tty") {
-            if is_tty_readonly_open && is_rustc {
-                return true;
-            }
-            self.disqualify(DisqualificationReason::ExternalSpecialFile(
-                "accessed /dev/tty outside read-only $RUSTC probe".to_string(),
-            ));
             return true;
         }
 
@@ -2527,7 +2596,7 @@ mod tests {
         state.observe_exec(42, 42, Path::new("/"), &non_exec_fake, Some(Path::new("/")), None);
         assert!(state.is_rustc_process(42));
 
-        state.observe_path_op(
+        let reply_rustc = state.observe_path_op(
             42,
             42,
             Path::new("/"),
@@ -2538,12 +2607,13 @@ mod tests {
             true,
             false,
         );
+        assert_eq!(reply_rustc, SyscallReply::Continue);
         assert!(!state.is_disqualified());
 
         // Exec'ing a non-sysroot binary named `rustc` resets `is_rustc_process(42)` to false.
         state.observe_exec(42, 42, Path::new("/"), &fake_rustc, Some(Path::new("/")), None);
         assert!(!state.is_rustc_process(42));
-        state.observe_path_op(
+        let reply_fake_rustc = state.observe_path_op(
             42,
             42,
             Path::new("/"),
@@ -2554,15 +2624,20 @@ mod tests {
             true,
             false,
         );
+        assert_eq!(reply_fake_rustc, SyscallReply::ReplyErrno(libc::ENXIO));
+        assert!(!state.is_disqualified());
         assert!(matches!(
             state.finish(0).0,
-            ObservedOutcome::Disqualified(DisqualificationReason::ExternalSpecialFile(_))
+            ObservedOutcome::Qualified {
+                tier: ObservedTier::Tier2Observed,
+                ..
+            }
         ));
 
-        // Sysroot rustc with O_WRONLY /dev/tty (`is_tty_readonly_open = false` / Mutation) -> disqualified!
-        let mut state_wr = ObserverState::new(&cfg, priv_tmp);
+        // Non-open mutation (`TtyPathContext::Other`, e.g., `chmod`/`unlink` on `/dev/tty`) -> disqualified!
+        let mut state_wr = ObserverState::new(&cfg, priv_tmp.clone());
         state_wr.observe_exec(43, 43, Path::new("/"), &sysroot_rustc, Some(Path::new("/")), None);
-        state_wr.observe_path_op(
+        let reply_wr = state_wr.observe_path_op(
             43,
             43,
             Path::new("/"),
@@ -2573,9 +2648,268 @@ mod tests {
             false,
             false,
         );
+        assert_eq!(reply_wr, SyscallReply::Continue);
         assert!(matches!(
             state_wr.finish(0).0,
             ObservedOutcome::Disqualified(DisqualificationReason::SideEffectOutsideOutDir(_))
+        ));
+
+        // Fresh ObserverState sub-cases verifying Tier1Portable (empty external_deps):
+        // 1. $RUSTC OpenReadOnly -> SyscallReply::Continue.
+        let mut s_rustc_ro = ObserverState::new(&cfg, priv_tmp.clone());
+        s_rustc_ro.note_process_is_rustc(100, true);
+        assert_eq!(
+            s_rustc_ro.observe_path_op_with_tty_ctx(
+                100,
+                100,
+                Path::new("/"),
+                Path::new("/dev/tty"),
+                AccessKind::ReadOrStat {
+                    follow_symlinks: true,
+                },
+                TtyPathContext::OpenReadOnly,
+                false,
+            ),
+            SyscallReply::Continue
+        );
+        assert!(matches!(
+            s_rustc_ro.finish(0).0,
+            ObservedOutcome::Qualified {
+                tier: ObservedTier::Tier1Portable,
+                ref external_deps,
+            } if external_deps.is_empty()
+        ));
+
+        // 2. Non-$RUSTC OpenReadOnly -> SyscallReply::ReplyErrno(libc::ENXIO).
+        let mut s_non_rustc_ro = ObserverState::new(&cfg, priv_tmp.clone());
+        assert_eq!(
+            s_non_rustc_ro.observe_path_op_with_tty_ctx(
+                101,
+                101,
+                Path::new("/"),
+                Path::new("/dev/tty"),
+                AccessKind::ReadOrStat {
+                    follow_symlinks: true,
+                },
+                TtyPathContext::OpenReadOnly,
+                false,
+            ),
+            SyscallReply::ReplyErrno(libc::ENXIO)
+        );
+        assert!(matches!(
+            s_non_rustc_ro.finish(0).0,
+            ObservedOutcome::Qualified {
+                tier: ObservedTier::Tier1Portable,
+                ref external_deps,
+            } if external_deps.is_empty()
+        ));
+
+        // 3. Non-$RUSTC OpenWriteOrCreate and $RUSTC OpenWriteOrCreate -> SyscallReply::ReplyErrno(libc::ENXIO).
+        let mut s_non_rustc_rw = ObserverState::new(&cfg, priv_tmp.clone());
+        assert_eq!(
+            s_non_rustc_rw.observe_path_op_with_tty_ctx(
+                102,
+                102,
+                Path::new("/"),
+                Path::new("/dev/tty"),
+                AccessKind::Mutation {
+                    follow_symlinks: true,
+                },
+                TtyPathContext::OpenWriteOrCreate,
+                false,
+            ),
+            SyscallReply::ReplyErrno(libc::ENXIO)
+        );
+        assert!(matches!(
+            s_non_rustc_rw.finish(0).0,
+            ObservedOutcome::Qualified {
+                tier: ObservedTier::Tier1Portable,
+                ref external_deps,
+            } if external_deps.is_empty()
+        ));
+
+        let mut s_rustc_rw = ObserverState::new(&cfg, priv_tmp.clone());
+        s_rustc_rw.note_process_is_rustc(103, true);
+        assert_eq!(
+            s_rustc_rw.observe_path_op_with_tty_ctx(
+                103,
+                103,
+                Path::new("/"),
+                Path::new("/dev/tty"),
+                AccessKind::Mutation {
+                    follow_symlinks: true,
+                },
+                TtyPathContext::OpenWriteOrCreate,
+                false,
+            ),
+            SyscallReply::ReplyErrno(libc::ENXIO)
+        );
+        assert!(matches!(
+            s_rustc_rw.finish(0).0,
+            ObservedOutcome::Qualified {
+                tier: ObservedTier::Tier1Portable,
+                ref external_deps,
+            } if external_deps.is_empty()
+        ));
+
+        // 4. Non-$RUSTC MetadataProbe -> SyscallReply::Continue.
+        let mut s_meta = ObserverState::new(&cfg, priv_tmp.clone());
+        assert_eq!(
+            s_meta.observe_path_op_with_tty_ctx(
+                104,
+                104,
+                Path::new("/"),
+                Path::new("/dev/tty"),
+                AccessKind::ReadOrStat {
+                    follow_symlinks: true,
+                },
+                TtyPathContext::MetadataProbe,
+                false,
+            ),
+            SyscallReply::Continue
+        );
+        assert!(matches!(
+            s_meta.finish(0).0,
+            ObservedOutcome::Qualified {
+                tier: ObservedTier::Tier1Portable,
+                ref external_deps,
+            } if external_deps.is_empty()
+        ));
+
+        // Fail-closed sub-cases on fresh ObserverState instances (`allow_tier2: true`):
+        // 5. Non-open mutation (TtyPathContext::Other) -> SyscallReply::Continue + Disqualified(SideEffectOutsideOutDir).
+        let mut s_other_mut = ObserverState::new(&cfg, priv_tmp.clone());
+        assert_eq!(
+            s_other_mut.observe_path_op_with_tty_ctx(
+                105,
+                105,
+                Path::new("/"),
+                Path::new("/dev/tty"),
+                AccessKind::Mutation {
+                    follow_symlinks: true,
+                },
+                TtyPathContext::Other,
+                false,
+            ),
+            SyscallReply::Continue
+        );
+        assert!(matches!(
+            s_other_mut.finish(0).0,
+            ObservedOutcome::Disqualified(DisqualificationReason::SideEffectOutsideOutDir(_))
+        ));
+
+        // 6. External symlink `/ext/link -> /dev/tty` (`!staged_symlinks.is_empty()`):
+        let ext_dir = td.path().join("ext_tty_sym");
+        fs::create_dir_all(&ext_dir).unwrap();
+        let ext_tty_link = ext_dir.join("link");
+        symlink("/dev/tty", &ext_tty_link).unwrap();
+
+        let mut s_sym_ro = ObserverState::new(&cfg, priv_tmp.clone());
+        assert_eq!(
+            s_sym_ro.observe_path_op_with_tty_ctx(
+                106,
+                106,
+                Path::new("/"),
+                &ext_tty_link,
+                AccessKind::ReadOrStat {
+                    follow_symlinks: true,
+                },
+                TtyPathContext::OpenReadOnly,
+                false,
+            ),
+            SyscallReply::Continue
+        );
+        assert!(matches!(
+            s_sym_ro.finish(0).0,
+            ObservedOutcome::Disqualified(DisqualificationReason::ExternalSpecialFile(_))
+        ));
+
+        let mut s_sym_rw = ObserverState::new(&cfg, priv_tmp.clone());
+        assert_eq!(
+            s_sym_rw.observe_path_op_with_tty_ctx(
+                107,
+                107,
+                Path::new("/"),
+                &ext_tty_link,
+                AccessKind::Mutation {
+                    follow_symlinks: true,
+                },
+                TtyPathContext::OpenWriteOrCreate,
+                false,
+            ),
+            SyscallReply::Continue
+        );
+        assert!(matches!(
+            s_sym_rw.finish(0).0,
+            ObservedOutcome::Disqualified(DisqualificationReason::SideEffectOutsideOutDir(_))
+        ));
+
+        // 7. `/dev/tty/` (`missing_intermediate == true`):
+        let mut s_slash_rw = ObserverState::new(&cfg, priv_tmp.clone());
+        assert_eq!(
+            s_slash_rw.observe_path_op_with_tty_ctx(
+                108,
+                108,
+                Path::new("/"),
+                Path::new("/dev/tty/"),
+                AccessKind::Mutation {
+                    follow_symlinks: true,
+                },
+                TtyPathContext::OpenWriteOrCreate,
+                false,
+            ),
+            SyscallReply::Continue
+        );
+        assert!(matches!(
+            s_slash_rw.finish(0).0,
+            ObservedOutcome::Disqualified(DisqualificationReason::SideEffectOutsideOutDir(_))
+        ));
+
+        let mut s_slash_ro = ObserverState::new(&cfg, priv_tmp.clone());
+        assert_eq!(
+            s_slash_ro.observe_path_op_with_tty_ctx(
+                109,
+                109,
+                Path::new("/"),
+                Path::new("/dev/tty/"),
+                AccessKind::ReadOrStat {
+                    follow_symlinks: true,
+                },
+                TtyPathContext::OpenReadOnly,
+                false,
+            ),
+            SyscallReply::Continue
+        );
+        assert!(matches!(
+            s_slash_ro.finish(0).0,
+            ObservedOutcome::Qualified {
+                tier: ObservedTier::Tier2Observed,
+                ref external_deps,
+            } if external_deps.contains(&RawExternalObs::PathMissing {
+                spec: ObservedPathSpec::Absolute(PathBuf::from("/dev/tty")),
+                follow_symlinks: true,
+            })
+        ));
+
+        // 8. `openat2` with `RESOLVE_IN_ROOT` (`restricted_openat2_resolve = true`) on `/dev/tty`:
+        let mut s_openat2_tty = ObserverState::new(&cfg, priv_tmp);
+        assert_eq!(
+            s_openat2_tty.observe_path_op_with_tty_ctx(
+                110,
+                110,
+                Path::new("/"),
+                Path::new("/dev/tty"),
+                AccessKind::ReadOrStat {
+                    follow_symlinks: true,
+                },
+                TtyPathContext::OpenReadOnly,
+                true,
+            ),
+            SyscallReply::Continue
+        );
+        assert!(matches!(
+            s_openat2_tty.finish(0).0,
+            ObservedOutcome::Disqualified(DisqualificationReason::UnsupportedSandboxOrAsyncIo(_))
         ));
     }
 
