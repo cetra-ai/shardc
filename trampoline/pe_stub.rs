@@ -87,11 +87,17 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 #[unsafe(no_mangle)]
 pub static _fltused: i32 = 0;
 
-/// Stub unwind handler referenced by prebuilt `libcore` `.pdata`/`.xdata` metadata on MSVC;
-/// never invoked at runtime under `-C panic=abort`.
+/// Stub SEH handler referenced by prebuilt `libcore` `.pdata`/`.xdata` metadata on MSVC.
+/// Returns `1` (`ExceptionContinueSearch`) so any hardware/OS exception inside a `libcore` frame
+/// continues standard Windows SEH termination instead of resuming at the faulting instruction.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __CxxFrameHandler3() -> i32 {
-    0
+pub unsafe extern "C" fn __CxxFrameHandler3(
+    _exception_record: *mut c_void,
+    _establisher_frame: *mut c_void,
+    _context_record: *mut c_void,
+    _dispatcher_context: *mut c_void,
+) -> i32 {
+    1
 }
 
 #[unsafe(no_mangle)]
@@ -251,23 +257,37 @@ fn fold_ascii_and_slash(ch: u16) -> u16 {
     }
 }
 
-fn strip_verbatim_prefix(p: &[u16]) -> &[u16] {
-    if p.len() >= 4
-        && p[0] == b'\\' as u16
-        && p[1] == b'\\' as u16
+fn normalize_win_prefix(p: &[u16]) -> (bool, &[u16]) {
+    if p.len() >= 8
+        && is_sep(p[0])
+        && is_sep(p[1])
         && p[2] == b'?' as u16
-        && p[3] == b'\\' as u16
+        && is_sep(p[3])
+        && fold_ascii_and_slash(p[4]) == b'u' as u16
+        && fold_ascii_and_slash(p[5]) == b'n' as u16
+        && fold_ascii_and_slash(p[6]) == b'c' as u16
+        && is_sep(p[7])
     {
-        &p[4..]
-    } else {
-        p
+        return (true, &p[8..]);
     }
+    if p.len() >= 4
+        && is_sep(p[0])
+        && is_sep(p[1])
+        && (p[2] == b'?' as u16 || p[2] == b'.' as u16)
+        && is_sep(p[3])
+    {
+        return (false, &p[4..]);
+    }
+    if p.len() >= 2 && is_sep(p[0]) && is_sep(p[1]) {
+        return (true, &p[2..]);
+    }
+    (false, p)
 }
 
 fn paths_equal_ascii_ci(a: &[u16], b: &[u16]) -> bool {
-    let a = strip_verbatim_prefix(a);
-    let b = strip_verbatim_prefix(b);
-    if a.len() != b.len() {
+    let (a_unc, a) = normalize_win_prefix(a);
+    let (b_unc, b) = normalize_win_prefix(b);
+    if a_unc != b_unc || a.len() != b.len() {
         return false;
     }
     let mut i = 0;
@@ -440,10 +460,6 @@ unsafe fn extract_rest_args<'a>(cmd_ptr: *const u16) -> &'a [u16] {
         return &[];
     }
     let mut idx = 0usize;
-    let first = unsafe { *cmd_ptr };
-    if first == 0 {
-        return &[];
-    }
     let mut in_quotes = false;
     loop {
         let ch = unsafe { core::ptr::read_volatile(cmd_ptr.add(idx)) };
