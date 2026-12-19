@@ -1,13 +1,2725 @@
-use super::types::{ObservedCommand, ObservedRun, ObserverConfig, ObserverSupportStatus};
+#![cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
+use std::ffi::{CString, OsStr};
+use std::fs::{self, DirBuilder, File};
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, FileExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::Context;
+
+#[cfg(target_arch = "x86_64")]
+use super::bpf::X32_SYSCALL_BIT;
+use super::bpf::{
+    AUDIT_ARCH_NATIVE, OpenHow, RawUserMmsghdr, RawUserMsghdr, SYS_FCHMODAT2_NR, SYS_RENAMEAT_NR,
+    build_observer_bpf_insns, install_user_notif_filter_on_current_thread,
+    is_immediate_bypass_syscall, notif_continue, notif_id_valid, notif_recv,
+    verify_kernel_notif_sizes,
+};
+use super::classify::{AccessKind, FdTargetKind, ObserverState, SocketEndpoint, classify_proc_fd_target};
+use super::types::{
+    DisqualificationReason, ENV_IN_BUILD_SCRIPT_OBSERVER, MAX_TRACEE_PATH_BYTES, ObservedCommand,
+    ObservedRun, ObserverConfig, ObserverSupportStatus,
+};
+
+const LINUX_O_ACCMODE: libc::c_int = 0o3;
+const MAX_SENDMMSG_VLEN: u32 = 1024;
+const MAX_ENVP_SCAN_ENTRIES: usize = 1024;
+const GRACE_WINDOW_MS: u64 = 50;
+
+static PROBE_RESULT: OnceLock<ObserverSupportStatus> = OnceLock::new();
+
+/// Runs the cached startup self-probe (once per process via `OnceLock`),
+/// exercising the real spawner-thread bootstrap + real BPF filter + `/proc/<tid>/mem`
+/// read + `SECCOMP_USER_NOTIF_FLAG_CONTINUE`.
 pub(crate) fn probe_observer_support() -> ObserverSupportStatus {
-    ObserverSupportStatus::Unavailable("not yet wired".to_string())
+    PROBE_RESULT.get_or_init(run_startup_self_probe).clone()
 }
 
+/// Executes `cmd` under the `SECCOMP_RET_USER_NOTIF` observer.
+/// Returns `Err(...)` if `probe_observer_support()` is not `Supported` or if spawning
+/// the child fails. Always cleans up the per-run private `TMPDIR` before returning.
 pub(crate) fn run_observed(
     config: &ObserverConfig,
     cmd: &ObservedCommand,
 ) -> anyhow::Result<ObservedRun> {
-    let _ = (config, cmd);
-    Err(anyhow::anyhow!("observer supervisor not yet wired"))
+    match probe_observer_support() {
+        ObserverSupportStatus::Supported => {}
+        ObserverSupportStatus::UnsupportedPlatform => {
+            anyhow::bail!("build-script observer is not supported on this platform");
+        }
+        ObserverSupportStatus::Unavailable(reason) => {
+            anyhow::bail!("build-script observer unavailable: {reason}");
+        }
+    }
+
+    let tmp_guard = TempDirGuard::create(&config.private_tmp_parent)?;
+    let private_tmp_dir = tmp_guard.path.clone();
+
+    let bpf_insns = build_observer_bpf_insns().context("build observer cBPF program")?;
+    let exec_data = PreparedExecData::from_command(cmd, &private_tmp_dir)?;
+
+    // SAFETY: PR_SET_CHILD_SUBREAPER takes integer arguments only.
+    let subreaper_rc = unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
+    if subreaper_rc != 0 {
+        return Err(io::Error::last_os_error()).context("prctl(PR_SET_CHILD_SUBREAPER) failed");
+    }
+
+    let (mut stdout_r, mut stdout_w) = create_cloexec_pipe(true, true)?;
+    let (mut stderr_r, mut stderr_w) = create_cloexec_pipe(true, true)?;
+    let (mut wake_pipe_r, mut wake_pipe_w) = create_cloexec_pipe(false, true)?;
+    // Set O_NONBLOCK on wake_pipe_w as well (matching pipe2(O_CLOEXEC | O_NONBLOCK)).
+    set_nonblocking(wake_pipe_w.as_ref().expect("wake_pipe_w open").as_raw_fd())?;
+
+    let mut state = ObserverState::new(config, private_tmp_dir.clone());
+    let private_tmp_dir_canonical = state.private_tmp_dir_canonical().map(Path::to_path_buf);
+
+    let bootstrap = std::sync::Arc::new(BootstrapSync::new());
+    let bootstrap_child = std::sync::Arc::clone(&bootstrap);
+
+    let stdout_r_raw = stdout_r.as_ref().expect("stdout_r").as_raw_fd();
+    let stdout_w_raw = stdout_w.as_ref().expect("stdout_w").as_raw_fd();
+    let stderr_r_raw = stderr_r.as_ref().expect("stderr_r").as_raw_fd();
+    let stderr_w_raw = stderr_w.as_ref().expect("stderr_w").as_raw_fd();
+    let wake_pipe_r_raw = wake_pipe_r.as_ref().expect("wake_pipe_r").as_raw_fd();
+    let wake_pipe_w_raw = wake_pipe_w.as_ref().expect("wake_pipe_w").as_raw_fd();
+
+    let mut t_spawn = Some(
+        thread::Builder::new()
+            .name("shardc-seccomp-spawn".to_string())
+            .spawn(move || {
+                spawner_thread_exec(
+                    bootstrap_child,
+                    bpf_insns,
+                    exec_data,
+                    stdout_r_raw,
+                    stdout_w_raw,
+                    stderr_r_raw,
+                    stderr_w_raw,
+                    wake_pipe_r_raw,
+                    wake_pipe_w_raw,
+                );
+            })
+            .context("spawn seccomp spawner thread")?,
+    );
+
+    let (listener_raw, spawner_tid) = match bootstrap.wait_listener_ready() {
+        Ok(pair) => pair,
+        Err(err) => {
+            if let Some(h) = t_spawn.take() {
+                let _ = h.join();
+            }
+            return Err(err).context("install SECCOMP_RET_USER_NOTIF filter on spawner thread");
+        }
+    };
+
+    // SAFETY: `listener_raw` is a newly created seccomp user-notif fd owned by `T_main`.
+    let mut listener_fd: Option<OwnedFd> = Some(unsafe { OwnedFd::from_raw_fd(listener_raw) });
+    bootstrap.mark_poll_active();
+
+    let mut child_pid: Option<libc::pid_t> = None;
+    let mut pidfd: Option<OwnedFd> = None;
+    let mut direct_child_exited = false;
+    let mut exit_code: i32 = 1;
+    let mut grace_deadline: Option<Instant> = None;
+    let mut stdout_buf = Vec::new();
+    let mut stderr_buf = Vec::new();
+    let mut notifications_handled: u64 = 0;
+
+    #[derive(Clone, Copy)]
+    enum PollTag {
+        Listener,
+        WakePipe,
+        Pidfd,
+        Stdout,
+        Stderr,
+    }
+
+    let loop_res: anyhow::Result<()> = (|| {
+        loop {
+            if direct_child_exited
+                && listener_fd.is_none()
+                && stdout_r.is_none()
+                && stderr_r.is_none()
+            {
+                break;
+            }
+
+            if direct_child_exited
+                && listener_fd.is_some()
+                && grace_deadline.is_some_and(|dl| Instant::now() >= dl)
+            {
+                if let Some(fd) = stdout_r.as_ref() {
+                    let _ = drain_nonblocking(fd.as_raw_fd(), &mut stdout_buf);
+                }
+                if let Some(fd) = stderr_r.as_ref() {
+                    let _ = drain_nonblocking(fd.as_raw_fd(), &mut stderr_buf);
+                }
+                state.disqualify(DisqualificationReason::BackgroundProcessLeaked);
+                break;
+            }
+
+            let mut pollfds: Vec<libc::pollfd> = Vec::with_capacity(5);
+            let mut tags: Vec<PollTag> = Vec::with_capacity(5);
+
+            if let Some(ref fd) = listener_fd {
+                pollfds.push(libc::pollfd {
+                    fd: fd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+                tags.push(PollTag::Listener);
+            }
+            if let Some(ref fd) = wake_pipe_r {
+                pollfds.push(libc::pollfd {
+                    fd: fd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+                tags.push(PollTag::WakePipe);
+            }
+            if let Some(ref fd) = pidfd
+                && !direct_child_exited
+            {
+                pollfds.push(libc::pollfd {
+                    fd: fd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+                tags.push(PollTag::Pidfd);
+            }
+            if let Some(ref fd) = stdout_r {
+                pollfds.push(libc::pollfd {
+                    fd: fd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+                tags.push(PollTag::Stdout);
+            }
+            if let Some(ref fd) = stderr_r {
+                pollfds.push(libc::pollfd {
+                    fd: fd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+                tags.push(PollTag::Stderr);
+            }
+
+            let timeout_ms: libc::c_int = if direct_child_exited {
+                if grace_deadline.is_none() {
+                    if t_spawn.as_ref().is_none_or(|h| h.is_finished()) {
+                        let dl = Instant::now() + Duration::from_millis(GRACE_WINDOW_MS);
+                        grace_deadline = Some(dl);
+                        GRACE_WINDOW_MS as libc::c_int
+                    } else {
+                        5
+                    }
+                } else {
+                    let dl = grace_deadline.expect("checked Some");
+                    dl.saturating_duration_since(Instant::now())
+                        .as_millis()
+                        .min(u128::from(GRACE_WINDOW_MS)) as libc::c_int
+                }
+            } else if pidfd.is_none() && child_pid.is_some() {
+                10
+            } else {
+                -1
+            };
+
+            // SAFETY: `pollfds` is valid for `pollfds.len()` elements.
+            let poll_rc = unsafe {
+                libc::poll(
+                    pollfds.as_mut_ptr(),
+                    pollfds.len() as libc::nfds_t,
+                    timeout_ms,
+                )
+            };
+            if poll_rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err).context("poll() failed in observer supervisor");
+            }
+
+            let mut check_waitpid = pidfd.is_none() && child_pid.is_some() && !direct_child_exited;
+
+            for (pfd, tag) in pollfds.iter().zip(tags.iter().copied()) {
+                let revents = pfd.revents;
+                match tag {
+                    PollTag::Stdout => {
+                        if (revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL))
+                            != 0
+                            && drain_nonblocking(pfd.fd, &mut stdout_buf)?
+                        {
+                            stdout_r = None;
+                        }
+                    }
+                    PollTag::Stderr => {
+                        if (revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL))
+                            != 0
+                            && drain_nonblocking(pfd.fd, &mut stderr_buf)?
+                        {
+                            stderr_r = None;
+                        }
+                    }
+                    PollTag::WakePipe => {
+                        if (revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                            drain_wake_pipe(pfd.fd);
+                            wake_pipe_r = None;
+                            wake_pipe_w = None;
+
+                            let fork_res = bootstrap.take_fork_result().ok_or_else(|| {
+                                anyhow::anyhow!("spawner thread exited without reporting fork result")
+                            })?;
+                            match fork_res {
+                                Ok(pid) => {
+                                    child_pid = Some(pid);
+                                    stdout_w = None;
+                                    stderr_w = None;
+                                    // SAFETY: Linux pidfd_open(pid, 0) creates an O_CLOEXEC pidfd.
+                                    let raw_pidfd =
+                                        unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+                                    if raw_pidfd >= 0 {
+                                        // SAFETY: `raw_pidfd` is a newly opened pidfd.
+                                        pidfd = Some(unsafe {
+                                            OwnedFd::from_raw_fd(raw_pidfd as RawFd)
+                                        });
+                                    } else {
+                                        check_waitpid = true;
+                                    }
+                                }
+                                Err(err) => {
+                                    return Err(err).context("fork() in spawner thread failed");
+                                }
+                            }
+                        }
+                    }
+                    PollTag::Listener => {
+                        if (revents & libc::POLLIN) != 0 {
+                            match recv_retry(pfd.fd) {
+                                Ok(Some(notif)) => {
+                                    notifications_handled += 1;
+                                    if notif.pid != spawner_tid && !state.is_disqualified() {
+                                        handle_notification(pfd.fd, &notif, &mut state);
+                                    }
+                                    let _ = notif_continue(pfd.fd, notif.id);
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    return Err(err).context("SECCOMP_IOCTL_NOTIF_RECV failed");
+                                }
+                            }
+                        }
+                        if (revents & libc::POLLHUP) != 0 && (revents & libc::POLLIN) == 0 {
+                            listener_fd = None;
+                        } else if (revents & (libc::POLLERR | libc::POLLNVAL)) != 0
+                            && (revents & libc::POLLIN) == 0
+                        {
+                            listener_fd = None;
+                        }
+                    }
+                    PollTag::Pidfd => {
+                        if (revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                            check_waitpid = true;
+                        }
+                    }
+                }
+            }
+
+            if check_waitpid
+                && let Some(pid) = child_pid
+                && !direct_child_exited
+            {
+                let mut status: libc::c_int = 0;
+                // SAFETY: Reaping ONLY our direct `child_pid` with WNOHANG.
+                let wrc = loop {
+                    let r = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+                    if r < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break r;
+                };
+                if wrc == pid {
+                    direct_child_exited = true;
+                    pidfd = None;
+                    exit_code = decode_wait_status(status);
+                } else if wrc < 0 {
+                    return Err(io::Error::last_os_error()).context("waitpid(child_pid) failed");
+                }
+            }
+
+            if direct_child_exited
+                && grace_deadline.is_none()
+                && t_spawn.as_ref().is_none_or(|h| h.is_finished())
+            {
+                grace_deadline = Some(Instant::now() + Duration::from_millis(GRACE_WINDOW_MS));
+            }
+        }
+        Ok(())
+    })();
+
+    // Close supervisor-held descriptors cleanly before joining/reaping.
+    drop(listener_fd);
+    drop(pidfd);
+    drop(stdout_r);
+    drop(stderr_r);
+    drop(stdout_w);
+    drop(stderr_w);
+    drop(wake_pipe_r);
+    drop(wake_pipe_w);
+
+    if let Err(err) = loop_res {
+        if let Some(pid) = child_pid
+            && !direct_child_exited
+        {
+            let _ = reap_pid_blocking(pid);
+        }
+        if let Some(h) = t_spawn.take() {
+            let _ = h.join();
+        }
+        return Err(err);
+    }
+
+    if let Some(h) = t_spawn.take() {
+        let _ = h.join();
+    }
+
+    let (outcome, mut stats) = state.finish(exit_code);
+    stats.notifications_handled = notifications_handled;
+
+    drop(tmp_guard);
+
+    Ok(ObservedRun {
+        exit_code,
+        stdout: stdout_buf,
+        stderr: stderr_buf,
+        private_tmp_dir,
+        private_tmp_dir_canonical,
+        outcome,
+        stats,
+    })
+}
+
+fn run_startup_self_probe() -> ObserverSupportStatus {
+    match run_startup_self_probe_inner() {
+        Ok(()) => ObserverSupportStatus::Supported,
+        Err(reason) => {
+            tracing::debug!("build-script observer self-probe unavailable: {reason}");
+            ObserverSupportStatus::Unavailable(reason)
+        }
+    }
+}
+
+fn run_startup_self_probe_inner() -> Result<(), String> {
+    verify_kernel_notif_sizes().map_err(|e| format!("{e:#}"))?;
+    let bpf_insns = build_observer_bpf_insns().map_err(|e| format!("{e:#}"))?;
+
+    let (mut wake_pipe_r, mut wake_pipe_w) =
+        create_cloexec_pipe(false, false).map_err(|e| format!("probe pipe2 failed: {e}"))?;
+    set_nonblocking(wake_pipe_r.as_ref().expect("wake_r").as_raw_fd())
+        .map_err(|e| format!("probe set_nonblocking failed: {e}"))?;
+    set_nonblocking(wake_pipe_w.as_ref().expect("wake_w").as_raw_fd())
+        .map_err(|e| format!("probe set_nonblocking failed: {e}"))?;
+
+    let bootstrap = std::sync::Arc::new(BootstrapSync::new());
+    let bootstrap_child = std::sync::Arc::clone(&bootstrap);
+    let wake_r_raw = wake_pipe_r.as_ref().expect("wake_r").as_raw_fd();
+    let wake_w_raw = wake_pipe_w.as_ref().expect("wake_w").as_raw_fd();
+
+    let mut t_spawn = Some(
+        thread::Builder::new()
+            .name("shardc-seccomp-probe".to_string())
+            .spawn(move || {
+                spawner_thread_probe(bootstrap_child, bpf_insns, wake_r_raw, wake_w_raw);
+            })
+            .map_err(|e| format!("spawn probe thread failed: {e}"))?,
+    );
+
+    let (listener_raw, spawner_tid) = match bootstrap.wait_listener_ready() {
+        Ok(pair) => pair,
+        Err(e) => {
+            if let Some(h) = t_spawn.take() {
+                let _ = h.join();
+            }
+            return Err(format!("probe seccomp filter install failed: {e}"));
+        }
+    };
+
+    // SAFETY: `listener_raw` is owned by the probe supervisor.
+    let mut listener_fd: Option<OwnedFd> = Some(unsafe { OwnedFd::from_raw_fd(listener_raw) });
+    bootstrap.mark_poll_active();
+
+    let mut child_pid: Option<libc::pid_t> = None;
+    let mut pidfd: Option<OwnedFd> = None;
+    let mut child_exited = false;
+    let mut exit_code = 1;
+    let mut saw_dev_null_stat = false;
+    let mut probe_error: Option<String> = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+
+    while !(child_exited && listener_fd.is_none()) {
+        if Instant::now() >= deadline {
+            probe_error = Some("startup self-probe timed out".to_string());
+            break;
+        }
+
+        let mut pollfds: Vec<libc::pollfd> = Vec::with_capacity(3);
+        let mut tags: Vec<u8> = Vec::with_capacity(3);
+        if let Some(ref fd) = listener_fd {
+            pollfds.push(libc::pollfd {
+                fd: fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            tags.push(0);
+        }
+        if let Some(ref fd) = wake_pipe_r {
+            pollfds.push(libc::pollfd {
+                fd: fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            tags.push(1);
+        }
+        if let Some(ref fd) = pidfd
+            && !child_exited
+        {
+            pollfds.push(libc::pollfd {
+                fd: fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            tags.push(2);
+        }
+
+        let rem_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .min(100) as libc::c_int;
+
+        // SAFETY: `pollfds` is valid for `pollfds.len()`.
+        let rc = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, rem_ms) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            probe_error = Some(format!("probe poll() failed: {err}"));
+            break;
+        }
+
+        let mut check_waitpid = pidfd.is_none() && child_pid.is_some() && !child_exited;
+        for (pfd, tag) in pollfds.iter().zip(tags.iter().copied()) {
+            let revents = pfd.revents;
+            match tag {
+                0 => {
+                    if (revents & libc::POLLIN) != 0 {
+                        match recv_retry(pfd.fd) {
+                            Ok(Some(notif)) => {
+                                if notif.pid != spawner_tid
+                                    && notif.data.arch == AUDIT_ARCH_NATIVE
+                                    && notif.data.nr == libc::SYS_newfstatat as i32
+                                {
+                                    let cstr_res = read_tracee_cstr(
+                                        notif.pid,
+                                        notif.data.args[1],
+                                        MAX_TRACEE_PATH_BYTES,
+                                    );
+                                    match notif_id_valid(pfd.fd, notif.id) {
+                                        Ok(true) => {
+                                            if cstr_res.as_deref() == Some(b"/dev/null") {
+                                                saw_dev_null_stat = true;
+                                            } else if cstr_res.is_none() && probe_error.is_none() {
+                                                probe_error = Some(
+                                                    "probe /proc/<tid>/mem read failed"
+                                                        .to_string(),
+                                                );
+                                            }
+                                        }
+                                        Ok(false) => {}
+                                        Err(e) => {
+                                            if probe_error.is_none() {
+                                                probe_error = Some(format!(
+                                                    "probe SECCOMP_IOCTL_NOTIF_ID_VALID failed: {e}"
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Err(e) = notif_continue(pfd.fd, notif.id)
+                                    && e.raw_os_error() != Some(libc::ENOENT)
+                                    && probe_error.is_none()
+                                {
+                                    probe_error = Some(format!("probe notif_continue failed: {e}"));
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                probe_error = Some(format!("probe notif_recv failed: {e}"));
+                            }
+                        }
+                    }
+                    if (revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
+                        && (revents & libc::POLLIN) == 0
+                    {
+                        listener_fd = None;
+                    }
+                }
+                1 => {
+                    if (revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                        drain_wake_pipe(pfd.fd);
+                        wake_pipe_r = None;
+                        wake_pipe_w = None;
+                        match bootstrap.take_fork_result() {
+                            Some(Ok(pid)) => {
+                                child_pid = Some(pid);
+                                // SAFETY: Linux pidfd_open syscall.
+                                let raw_pidfd =
+                                    unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+                                if raw_pidfd >= 0 {
+                                    // SAFETY: `raw_pidfd` is a newly opened pidfd.
+                                    pidfd = Some(unsafe {
+                                        OwnedFd::from_raw_fd(raw_pidfd as RawFd)
+                                    });
+                                } else {
+                                    check_waitpid = true;
+                                }
+                            }
+                            Some(Err(e)) => {
+                                probe_error = Some(format!("probe fork failed: {e}"));
+                            }
+                            None => {
+                                probe_error = Some("probe spawner exited without fork result".to_string());
+                            }
+                        }
+                    }
+                }
+                2 => {
+                    if (revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                        check_waitpid = true;
+                    }
+                }
+                _ => {}
+            }
+            if probe_error.is_some() {
+                break;
+            }
+        }
+
+        if probe_error.is_some() {
+            break;
+        }
+
+        if check_waitpid
+            && let Some(pid) = child_pid
+            && !child_exited
+        {
+            let mut status: libc::c_int = 0;
+            // SAFETY: Reaping only our probe child.
+            let wrc = loop {
+                let r = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+                if r < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break r;
+            };
+            if wrc == pid {
+                child_exited = true;
+                pidfd = None;
+                exit_code = decode_wait_status(status);
+            } else if wrc < 0 {
+                probe_error = Some(format!("probe waitpid failed: {}", io::Error::last_os_error()));
+                break;
+            }
+        }
+    }
+
+    // Dropping listener_fd aborts any stalled pending notif with ENOSYS so the child can exit.
+    drop(listener_fd);
+    drop(pidfd);
+    drop(wake_pipe_r);
+    drop(wake_pipe_w);
+
+    if let Some(pid) = child_pid
+        && !child_exited
+    {
+        let _ = reap_pid_blocking(pid);
+    }
+    if let Some(h) = t_spawn.take() {
+        let _ = h.join();
+    }
+
+    if let Some(err) = probe_error {
+        return Err(err);
+    }
+    if exit_code != 0 {
+        return Err(format!("probe child exited with status {exit_code}"));
+    }
+    if !saw_dev_null_stat {
+        return Err("probe did not observe SYS_newfstatat(\"/dev/null\")".to_string());
+    }
+    Ok(())
+}
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn create(parent: &Path) -> anyhow::Result<Self> {
+        fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "create private_tmp_parent directory {}",
+                parent.display()
+            )
+        })?;
+        let dir_path = parent.join(uuid::Uuid::new_v4().to_string());
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&dir_path)
+            .with_context(|| format!("create private TMPDIR {}", dir_path.display()))?;
+        fs::set_permissions(&dir_path, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("chmod 0o700 {}", dir_path.display()))?;
+        Ok(Self { path: dir_path })
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if self.path.exists() {
+            make_dirs_writable_recursive(&self.path);
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+fn make_dirs_writable_recursive(dir: &Path) {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return;
+    }
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Ok(m) = fs::symlink_metadata(&path)
+                && !m.file_type().is_symlink()
+                && m.is_dir()
+            {
+                make_dirs_writable_recursive(&path);
+            }
+        }
+    }
+}
+
+struct PreparedExecData {
+    program: CString,
+    argv: Vec<CString>,
+    envp: Vec<CString>,
+    cwd: CString,
+}
+
+impl PreparedExecData {
+    fn from_command(cmd: &ObservedCommand, private_tmp_dir: &Path) -> anyhow::Result<Self> {
+        let program = CString::new(cmd.program.as_os_str().as_bytes())
+            .context("command program contains interior NUL")?;
+
+        let mut argv = Vec::with_capacity(cmd.args.len() + 1);
+        argv.push(program.clone());
+        for arg in &cmd.args {
+            argv.push(
+                CString::new(arg.as_bytes()).context("command arg contains interior NUL")?,
+            );
+        }
+
+        let mut envp = Vec::with_capacity(cmd.env.len() + 2);
+        for (k, v) in &cmd.env {
+            if k == OsStr::new("TMPDIR") || k == OsStr::new(ENV_IN_BUILD_SCRIPT_OBSERVER) {
+                continue;
+            }
+            let mut bytes = Vec::with_capacity(k.len() + 1 + v.len());
+            bytes.extend_from_slice(k.as_bytes());
+            bytes.push(b'=');
+            bytes.extend_from_slice(v.as_bytes());
+            envp.push(CString::new(bytes).context("env entry contains interior NUL")?);
+        }
+
+        let mut tmp_bytes = Vec::from(b"TMPDIR=".as_slice());
+        tmp_bytes.extend_from_slice(private_tmp_dir.as_os_str().as_bytes());
+        envp.push(CString::new(tmp_bytes).context("private TMPDIR contains interior NUL")?);
+
+        let marker = format!("{ENV_IN_BUILD_SCRIPT_OBSERVER}=1");
+        envp.push(CString::new(marker).expect("static env marker has no NUL"));
+
+        let cwd = CString::new(cmd.current_dir.as_os_str().as_bytes())
+            .context("current_dir contains interior NUL")?;
+
+        Ok(Self {
+            program,
+            argv,
+            envp,
+            cwd,
+        })
+    }
+}
+
+struct BootstrapInner {
+    listener_result: Option<io::Result<(RawFd, u32)>>,
+    poll_active: bool,
+    fork_result: Option<io::Result<libc::pid_t>>,
+}
+
+struct BootstrapSync {
+    state: Mutex<BootstrapInner>,
+    cv: Condvar,
+}
+
+impl BootstrapSync {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(BootstrapInner {
+                listener_result: None,
+                poll_active: false,
+                fork_result: None,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn publish_listener(&self, res: io::Result<(RawFd, u32)>) {
+        let mut g = self.state.lock().expect("bootstrap mutex");
+        g.listener_result = Some(res);
+        self.cv.notify_all();
+    }
+
+    fn wait_listener_ready(&self) -> io::Result<(RawFd, u32)> {
+        let mut g = self.state.lock().expect("bootstrap mutex");
+        while g.listener_result.is_none() {
+            g = self.cv.wait(g).expect("bootstrap mutex");
+        }
+        g.listener_result.take().expect("checked Some")
+    }
+
+    fn mark_poll_active(&self) {
+        let mut g = self.state.lock().expect("bootstrap mutex");
+        g.poll_active = true;
+        self.cv.notify_all();
+    }
+
+    fn wait_poll_active(&self) {
+        let mut g = self.state.lock().expect("bootstrap mutex");
+        while !g.poll_active {
+            g = self.cv.wait(g).expect("bootstrap mutex");
+        }
+    }
+
+    fn publish_fork_result(&self, res: io::Result<libc::pid_t>) {
+        let mut g = self.state.lock().expect("bootstrap mutex");
+        g.fork_result = Some(res);
+    }
+
+    fn take_fork_result(&self) -> Option<io::Result<libc::pid_t>> {
+        let mut g = self.state.lock().expect("bootstrap mutex");
+        g.fork_result.take()
+    }
+}
+
+struct SpawnerDropGuard {
+    bootstrap: std::sync::Arc<BootstrapSync>,
+    listener_published: bool,
+    fork_published: bool,
+    wake_pipe_w: RawFd,
+}
+
+impl Drop for SpawnerDropGuard {
+    fn drop(&mut self) {
+        if !self.listener_published {
+            self.bootstrap.publish_listener(Err(io::Error::other(
+                "spawner thread panicked before installing seccomp filter",
+            )));
+        }
+        if !self.fork_published {
+            self.bootstrap.publish_fork_result(Err(io::Error::other(
+                "spawner thread panicked before reporting fork result",
+            )));
+            signal_wake_pipe(self.wake_pipe_w);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawner_thread_exec(
+    bootstrap: std::sync::Arc<BootstrapSync>,
+    bpf_insns: Vec<libc::sock_filter>,
+    exec_data: PreparedExecData,
+    stdout_r: RawFd,
+    stdout_w: RawFd,
+    stderr_r: RawFd,
+    stderr_w: RawFd,
+    wake_pipe_r: RawFd,
+    wake_pipe_w: RawFd,
+) {
+    let mut guard = SpawnerDropGuard {
+        bootstrap: std::sync::Arc::clone(&bootstrap),
+        listener_published: false,
+        fork_published: false,
+        wake_pipe_w,
+    };
+
+    // Build pointer arrays BEFORE installing seccomp or calling fork() (no allocations in child).
+    let mut argv_ptrs: Vec<*const libc::c_char> =
+        exec_data.argv.iter().map(|s| s.as_ptr()).collect();
+    argv_ptrs.push(std::ptr::null());
+    let mut envp_ptrs: Vec<*const libc::c_char> =
+        exec_data.envp.iter().map(|s| s.as_ptr()).collect();
+    envp_ptrs.push(std::ptr::null());
+
+    // SAFETY: Dedicated spawner thread; installs filter on current thread only (no TSYNC).
+    let listener_fd = match unsafe { install_user_notif_filter_on_current_thread(&bpf_insns) } {
+        Ok(fd) => fd,
+        Err(err) => {
+            guard.listener_published = true;
+            guard.fork_published = true;
+            bootstrap.publish_listener(Err(err));
+            return;
+        }
+    };
+
+    // SAFETY: SYS_gettid returns the current kernel thread ID.
+    let spawner_tid = unsafe { libc::syscall(libc::SYS_gettid) } as u32;
+    guard.listener_published = true;
+    bootstrap.publish_listener(Ok((listener_fd, spawner_tid)));
+    bootstrap.wait_poll_active();
+
+    // SAFETY: Forking after pointer arrays are pre-built; child uses only async-signal-safe calls.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        let err = io::Error::last_os_error();
+        guard.fork_published = true;
+        bootstrap.publish_fork_result(Err(err));
+        signal_wake_pipe(wake_pipe_w);
+        return;
+    }
+
+    if pid == 0 {
+        // SAFETY: Async-signal-safe operations in child before execve.
+        unsafe {
+            libc::close(listener_fd);
+            libc::close(stdout_r);
+            libc::close(stderr_r);
+            libc::close(wake_pipe_r);
+            libc::close(wake_pipe_w);
+
+            if dup2_retry(stdout_w, libc::STDOUT_FILENO) < 0 {
+                libc::_exit(127);
+            }
+            if dup2_retry(stderr_w, libc::STDERR_FILENO) < 0 {
+                libc::_exit(127);
+            }
+
+            // `stdout_w` and `stderr_w` were guarded >= 3 via F_DUPFD_CLOEXEC.
+            libc::close(stdout_w);
+            libc::close(stderr_w);
+
+            if libc::chdir(exec_data.cwd.as_ptr()) != 0 {
+                libc::_exit(127);
+            }
+
+            libc::execve(
+                exec_data.program.as_ptr(),
+                argv_ptrs.as_ptr(),
+                envp_ptrs.as_ptr(),
+            );
+            libc::_exit(127);
+        }
+    }
+
+    guard.fork_published = true;
+    bootstrap.publish_fork_result(Ok(pid));
+    signal_wake_pipe(wake_pipe_w);
+}
+
+fn spawner_thread_probe(
+    bootstrap: std::sync::Arc<BootstrapSync>,
+    bpf_insns: Vec<libc::sock_filter>,
+    wake_pipe_r: RawFd,
+    wake_pipe_w: RawFd,
+) {
+    let mut guard = SpawnerDropGuard {
+        bootstrap: std::sync::Arc::clone(&bootstrap),
+        listener_published: false,
+        fork_published: false,
+        wake_pipe_w,
+    };
+
+    // SAFETY: Dedicated probe spawner thread.
+    let listener_fd = match unsafe { install_user_notif_filter_on_current_thread(&bpf_insns) } {
+        Ok(fd) => fd,
+        Err(err) => {
+            guard.listener_published = true;
+            guard.fork_published = true;
+            bootstrap.publish_listener(Err(err));
+            return;
+        }
+    };
+
+    // SAFETY: SYS_gettid returns the current kernel thread ID.
+    let spawner_tid = unsafe { libc::syscall(libc::SYS_gettid) } as u32;
+    guard.listener_published = true;
+    bootstrap.publish_listener(Ok((listener_fd, spawner_tid)));
+    bootstrap.wait_poll_active();
+
+    // SAFETY: Forking probe child; child invokes raw SYS_newfstatat("/dev/null") and _exit(0).
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        let err = io::Error::last_os_error();
+        guard.fork_published = true;
+        bootstrap.publish_fork_result(Err(err));
+        signal_wake_pipe(wake_pipe_w);
+        return;
+    }
+
+    if pid == 0 {
+        // SAFETY: Async-signal-safe syscalls only.
+        unsafe {
+            libc::close(listener_fd);
+            libc::close(wake_pipe_r);
+            libc::close(wake_pipe_w);
+
+            let mut stat_buf = [0u8; 256];
+            libc::syscall(
+                libc::SYS_newfstatat,
+                libc::AT_FDCWD,
+                c"/dev/null".as_ptr(),
+                stat_buf.as_mut_ptr(),
+                0,
+            );
+            libc::_exit(0);
+        }
+    }
+
+    guard.fork_published = true;
+    bootstrap.publish_fork_result(Ok(pid));
+    signal_wake_pipe(wake_pipe_w);
+}
+
+unsafe fn dup2_retry(oldfd: RawFd, newfd: RawFd) -> libc::c_int {
+    loop {
+        // SAFETY: Caller guarantees valid `oldfd` and target `newfd`.
+        let rc = unsafe { libc::dup2(oldfd, newfd) };
+        if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return rc;
+    }
+}
+
+fn create_cloexec_pipe(
+    guard_write_ge_3: bool,
+    nonblock_read: bool,
+) -> anyhow::Result<(Option<OwnedFd>, Option<OwnedFd>)> {
+    let mut fds = [-1 as RawFd; 2];
+    // SAFETY: `fds` points to a 2-element array of RawFd.
+    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error()).context("pipe2(O_CLOEXEC) failed");
+    }
+    // SAFETY: Both descriptors are newly created by `pipe2`.
+    let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    // SAFETY: Both descriptors are newly created by `pipe2`.
+    let mut write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+    if guard_write_ge_3 {
+        write_fd = ensure_fd_ge_3(write_fd).context("F_DUPFD_CLOEXEC on pipe write end")?;
+    }
+    if nonblock_read {
+        set_nonblocking(read_fd.as_raw_fd())?;
+    }
+    Ok((Some(read_fd), Some(write_fd)))
+}
+
+fn ensure_fd_ge_3(fd: OwnedFd) -> io::Result<OwnedFd> {
+    if fd.as_raw_fd() <= 2 {
+        // SAFETY: `fd` is open; duplicate to >= 3 with FD_CLOEXEC set.
+        let dup_raw = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+        if dup_raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `dup_raw` is a newly allocated FD; old `fd` closes on reassignment.
+        Ok(unsafe { OwnedFd::from_raw_fd(dup_raw) })
+    } else {
+        Ok(fd)
+    }
+}
+
+fn set_nonblocking(fd: RawFd) -> anyhow::Result<()> {
+    // SAFETY: Valid open file descriptor.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error()).context("fcntl(F_GETFL) failed");
+    }
+    // SAFETY: Valid open file descriptor.
+    let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error()).context("fcntl(F_SETFL, O_NONBLOCK) failed");
+    }
+    Ok(())
+}
+
+fn signal_wake_pipe(fd: RawFd) {
+    let byte = [1u8; 1];
+    // SAFETY: Writing 1 byte to non-blocking wake pipe.
+    let _ = unsafe { libc::write(fd, byte.as_ptr().cast::<libc::c_void>(), 1) };
+}
+
+fn drain_wake_pipe(fd: RawFd) {
+    let mut buf = [0u8; 16];
+    loop {
+        // SAFETY: Reading from non-blocking wake pipe.
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) };
+        if n <= 0 {
+            break;
+        }
+    }
+}
+
+fn drain_nonblocking(fd: RawFd, out: &mut Vec<u8>) -> anyhow::Result<bool> {
+    let mut buf = [0u8; 8192];
+    loop {
+        // SAFETY: `fd` is a valid non-blocking pipe read fd.
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) };
+        if n > 0 {
+            out.extend_from_slice(&buf[..n as usize]);
+        } else if n == 0 {
+            return Ok(true);
+        } else {
+            let err = io::Error::last_os_error();
+            match err.kind() {
+                io::ErrorKind::Interrupted => continue,
+                io::ErrorKind::WouldBlock => return Ok(false),
+                _ => return Err(err).context("read() on observed child pipe failed"),
+            }
+        }
+    }
+}
+
+fn recv_retry(listener_fd: RawFd) -> io::Result<Option<libc::seccomp_notif>> {
+    loop {
+        match notif_recv(listener_fd) {
+            Ok(notif) => return Ok(Some(notif)),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) if err.raw_os_error() == Some(libc::ENOENT) => return Ok(None),
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn decode_wait_status(status: libc::c_int) -> i32 {
+    if libc::WIFEXITED(status) {
+        libc::WEXITSTATUS(status)
+    } else if libc::WIFSIGNALED(status) {
+        128 + libc::WTERMSIG(status)
+    } else {
+        1
+    }
+}
+
+fn reap_pid_blocking(pid: libc::pid_t) -> io::Result<i32> {
+    let mut status: libc::c_int = 0;
+    loop {
+        // SAFETY: Reaping only our direct `pid`.
+        let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        return Ok(decode_wait_status(status));
+    }
+}
+
+fn pread_retry(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    loop {
+        match file.read_at(buf, offset) {
+            Ok(n) => return Ok(n),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn pread_exact_file(file: &File, buf: &mut [u8], offset: u64) -> Option<()> {
+    let mut done = 0usize;
+    while done < buf.len() {
+        let cur_off = offset.checked_add(done as u64)?;
+        let _ = i64::try_from(cur_off).ok()?;
+        let n = pread_retry(file, &mut buf[done..], cur_off).ok()?;
+        if n == 0 {
+            return None;
+        }
+        done += n;
+    }
+    Some(())
+}
+
+fn read_tracee_tgid(tid: u32) -> Option<u32> {
+    let status = fs::read_to_string(format!("/proc/{tid}/status")).ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Tgid:") {
+            return rest.trim().parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+fn read_tracee_cwd(tid: u32) -> Option<PathBuf> {
+    fs::read_link(format!("/proc/{tid}/cwd")).ok()
+}
+
+fn read_tracee_dirfd(tid: u32, dirfd: i32) -> Option<FdTargetKind> {
+    if dirfd == libc::AT_FDCWD {
+        read_tracee_cwd(tid).map(FdTargetKind::FilesystemPath)
+    } else if dirfd < 0 {
+        None
+    } else {
+        fs::read_link(format!("/proc/{tid}/fd/{dirfd}"))
+            .ok()
+            .map(|p| classify_proc_fd_target(&p))
+    }
+}
+
+fn read_tracee_cstr_from_file(mem_file: &File, ptr: u64, max_len: usize) -> Option<Vec<u8>> {
+    if ptr == 0 {
+        return None;
+    }
+    let _ = i64::try_from(ptr).ok()?;
+
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    let mut chunk = [0u8; 256];
+
+    while offset < max_len {
+        let chunk_len = (max_len - offset).min(chunk.len());
+        let cur_addr = ptr.checked_add(offset as u64)?;
+        let _ = i64::try_from(cur_addr).ok()?;
+        let n = pread_retry(mem_file, &mut chunk[..chunk_len], cur_addr).ok()?;
+        if n == 0 {
+            return None;
+        }
+        if let Some(nul_pos) = chunk[..n].iter().position(|&b| b == 0) {
+            out.extend_from_slice(&chunk[..nul_pos]);
+            return Some(out);
+        }
+        out.extend_from_slice(&chunk[..n]);
+        offset += n;
+    }
+    None
+}
+
+fn read_tracee_cstr(tid: u32, ptr: u64, max_len: usize) -> Option<Vec<u8>> {
+    if ptr == 0 {
+        return None;
+    }
+    let _ = i64::try_from(ptr).ok()?;
+    let mem_file = File::open(format!("/proc/{tid}/mem")).ok()?;
+    read_tracee_cstr_from_file(&mem_file, ptr, max_len)
+}
+
+fn read_tracee_bytes(tid: u32, ptr: u64, len: usize) -> Option<Vec<u8>> {
+    if ptr == 0 {
+        return None;
+    }
+    let _ = i64::try_from(ptr).ok()?;
+    if len > 0 {
+        let end = ptr.checked_add(len as u64)?;
+        let _ = i64::try_from(end).ok()?;
+    }
+    let mem_file = File::open(format!("/proc/{tid}/mem")).ok()?;
+    let mut buf = vec![0u8; len];
+    if len > 0 {
+        pread_exact_file(&mem_file, &mut buf, ptr)?;
+    }
+    Some(buf)
+}
+
+fn read_sockaddr_endpoint(tid: u32, addr_ptr: u64, addrlen: u32) -> Option<SocketEndpoint> {
+    if addr_ptr == 0 || addrlen < 2 {
+        return Some(SocketEndpoint::UnnamedUnix);
+    }
+    let read_len = (addrlen as usize).min(110);
+    let buf = read_tracee_bytes(tid, addr_ptr, read_len)?;
+    let family = u16::from_ne_bytes([buf[0], buf[1]]);
+    if libc::c_int::from(family) == libc::AF_UNIX {
+        let sun_path = &buf[2..];
+        if sun_path.is_empty() {
+            Some(SocketEndpoint::UnnamedUnix)
+        } else if sun_path[0] == 0 {
+            Some(SocketEndpoint::AbstractUnix(sun_path[1..].to_vec()))
+        } else {
+            let end = sun_path
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(sun_path.len());
+            Some(SocketEndpoint::UnixPath(PathBuf::from(OsStr::from_bytes(
+                &sun_path[..end],
+            ))))
+        }
+    } else {
+        Some(SocketEndpoint::OtherDomain(i32::from(family)))
+    }
+}
+
+fn read_tracee_path_env(tid: u32, envp_ptr: u64) -> Option<String> {
+    if envp_ptr == 0 {
+        return None;
+    }
+    let _ = i64::try_from(envp_ptr).ok()?;
+    let mem_file = File::open(format!("/proc/{tid}/mem")).ok()?;
+    let mut ptr_buf = [0u8; 8];
+    let mut prefix = [0u8; 5];
+
+    for idx in 0..MAX_ENVP_SCAN_ENTRIES {
+        let entry_addr = envp_ptr.checked_add((idx * 8) as u64)?;
+        let _ = i64::try_from(entry_addr).ok()?;
+        pread_exact_file(&mem_file, &mut ptr_buf, entry_addr)?;
+        let str_ptr = u64::from_ne_bytes(ptr_buf);
+        if str_ptr == 0 {
+            return None;
+        }
+        let _ = i64::try_from(str_ptr).ok()?;
+        // Tolerant non-exact pread of up to 5 bytes so short entries like "A=1\0" near
+        // page boundaries never fail.
+        let n = pread_retry(&mem_file, &mut prefix, str_ptr).ok()?;
+        if n < 5 || &prefix != b"PATH=" {
+            continue;
+        }
+        let val_ptr = str_ptr.checked_add(5)?;
+        let val_bytes = read_tracee_cstr_from_file(&mem_file, val_ptr, MAX_TRACEE_PATH_BYTES)?;
+        return String::from_utf8(val_bytes).ok();
+    }
+    None
+}
+
+fn validate_notif_or_discard(
+    listener_fd: RawFd,
+    notif_id: u64,
+    state: &mut ObserverState,
+) -> bool {
+    match notif_id_valid(listener_fd, notif_id) {
+        Ok(true) => true,
+        Ok(false) => false,
+        Err(err) => {
+            state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(format!(
+                "SECCOMP_IOCTL_NOTIF_ID_VALID failed: {err}"
+            )));
+            false
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PathBaseKind {
+    Cwd,
+    At {
+        dirfd: i32,
+        allow_empty_path: bool,
+        restricted_resolve: bool,
+    },
+}
+
+enum ResolvedTraceePath {
+    NonFilesystemPseudo,
+    Path { base_dir: PathBuf, raw_path: PathBuf },
+}
+
+fn read_tracee_path_with_base(
+    tid: u32,
+    base_kind: PathBaseKind,
+    path_ptr: u64,
+    null_means_empty: bool,
+) -> Result<ResolvedTraceePath, String> {
+    let raw_bytes = if null_means_empty && path_ptr == 0 {
+        Vec::new()
+    } else {
+        read_tracee_cstr(tid, path_ptr, MAX_TRACEE_PATH_BYTES)
+            .ok_or_else(|| format!("failed reading tracee path string at 0x{path_ptr:x}"))?
+    };
+
+    if raw_bytes.is_empty() {
+        return match base_kind {
+            PathBaseKind::At {
+                dirfd,
+                allow_empty_path: true,
+                ..
+            } => match read_tracee_dirfd(tid, dirfd) {
+                Some(FdTargetKind::NonFilesystemPseudo) => {
+                    Ok(ResolvedTraceePath::NonFilesystemPseudo)
+                }
+                Some(FdTargetKind::FilesystemPath(p)) => Ok(ResolvedTraceePath::Path {
+                    base_dir: PathBuf::from("/"),
+                    raw_path: p,
+                }),
+                None => Err(format!("failed reading /proc/{tid}/fd/{dirfd} for AT_EMPTY_PATH")),
+            },
+            _ => Ok(ResolvedTraceePath::Path {
+                base_dir: PathBuf::from("/"),
+                raw_path: PathBuf::new(),
+            }),
+        };
+    }
+
+    let raw_path = PathBuf::from(OsStr::from_bytes(&raw_bytes));
+    let is_abs = raw_bytes.starts_with(b"/");
+    let base_dir = match base_kind {
+        PathBaseKind::Cwd => {
+            if is_abs {
+                PathBuf::from("/")
+            } else {
+                read_tracee_cwd(tid)
+                    .ok_or_else(|| format!("failed reading /proc/{tid}/cwd"))?
+            }
+        }
+        PathBaseKind::At {
+            dirfd,
+            restricted_resolve,
+            ..
+        } => {
+            if is_abs && !restricted_resolve {
+                PathBuf::from("/")
+            } else {
+                match read_tracee_dirfd(tid, dirfd) {
+                    Some(FdTargetKind::NonFilesystemPseudo) => {
+                        return Ok(ResolvedTraceePath::NonFilesystemPseudo);
+                    }
+                    Some(FdTargetKind::FilesystemPath(p)) => p,
+                    None => {
+                        return Err(format!("failed reading /proc/{tid}/fd/{dirfd}"));
+                    }
+                }
+            }
+        }
+    };
+
+    Ok(ResolvedTraceePath::Path { base_dir, raw_path })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_single_path(
+    listener_fd: RawFd,
+    notif_id: u64,
+    tid: u32,
+    state: &mut ObserverState,
+    base_kind: PathBaseKind,
+    path_ptr: u64,
+    null_means_empty: bool,
+    kind: AccessKind,
+    is_tty_readonly_open: bool,
+    restricted_openat2_resolve: bool,
+) {
+    let tgid = read_tracee_tgid(tid).unwrap_or(tid);
+    let resolved = read_tracee_path_with_base(tid, base_kind, path_ptr, null_means_empty);
+
+    if !validate_notif_or_discard(listener_fd, notif_id, state) {
+        return;
+    }
+
+    match resolved {
+        Ok(ResolvedTraceePath::NonFilesystemPseudo) => {}
+        Ok(ResolvedTraceePath::Path { base_dir, raw_path }) => {
+            state.observe_path_op(
+                tgid,
+                tid,
+                &base_dir,
+                &raw_path,
+                kind,
+                is_tty_readonly_open,
+                restricted_openat2_resolve,
+            );
+        }
+        Err(msg) => {
+            state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(msg));
+        }
+    }
+}
+
+fn dispatch_at_path_maybe_empty(
+    listener_fd: RawFd,
+    notif_id: u64,
+    tid: u32,
+    state: &mut ObserverState,
+    dirfd: i32,
+    path_ptr: u64,
+    null_means_empty: bool,
+    allow_empty_path: bool,
+    restricted_resolve: bool,
+    kind_if_nonempty: AccessKind,
+    is_tty_readonly_open: bool,
+) {
+    let tgid = read_tracee_tgid(tid).unwrap_or(tid);
+    let raw_bytes_res = if null_means_empty && path_ptr == 0 {
+        Ok(Vec::new())
+    } else {
+        read_tracee_cstr(tid, path_ptr, MAX_TRACEE_PATH_BYTES)
+            .ok_or_else(|| format!("failed reading tracee path string at 0x{path_ptr:x}"))
+    };
+
+    enum Prep {
+        Pseudo,
+        EmptyNoOp,
+        Ready {
+            base_dir: PathBuf,
+            raw_path: PathBuf,
+            kind: AccessKind,
+        },
+    }
+
+    let prep_res: Result<Prep, String> = raw_bytes_res.and_then(|bytes| {
+        if bytes.is_empty() {
+            if allow_empty_path {
+                match read_tracee_dirfd(tid, dirfd) {
+                    Some(FdTargetKind::NonFilesystemPseudo) => Ok(Prep::Pseudo),
+                    Some(FdTargetKind::FilesystemPath(p)) => {
+                        let kind = match kind_if_nonempty {
+                            AccessKind::ReadOrStat { .. } => AccessKind::ReadOrStat {
+                                follow_symlinks: false,
+                            },
+                            AccessKind::Mutation { .. } => AccessKind::Mutation {
+                                follow_symlinks: false,
+                            },
+                            other => other,
+                        };
+                        Ok(Prep::Ready {
+                            base_dir: PathBuf::from("/"),
+                            raw_path: p,
+                            kind,
+                        })
+                    }
+                    None => Err(format!("failed reading /proc/{tid}/fd/{dirfd} for AT_EMPTY_PATH")),
+                }
+            } else {
+                Ok(Prep::EmptyNoOp)
+            }
+        } else {
+            let base_dir = if bytes.starts_with(b"/") && !restricted_resolve {
+                PathBuf::from("/")
+            } else {
+                match read_tracee_dirfd(tid, dirfd) {
+                    Some(FdTargetKind::NonFilesystemPseudo) => return Ok(Prep::Pseudo),
+                    Some(FdTargetKind::FilesystemPath(p)) => p,
+                    None => return Err(format!("failed reading /proc/{tid}/fd/{dirfd}")),
+                }
+            };
+            Ok(Prep::Ready {
+                base_dir,
+                raw_path: PathBuf::from(OsStr::from_bytes(&bytes)),
+                kind: kind_if_nonempty,
+            })
+        }
+    });
+
+    if !validate_notif_or_discard(listener_fd, notif_id, state) {
+        return;
+    }
+
+    match prep_res {
+        Ok(Prep::Pseudo | Prep::EmptyNoOp) => {}
+        Ok(Prep::Ready {
+            base_dir,
+            raw_path,
+            kind,
+        }) => {
+            state.observe_path_op(
+                tgid,
+                tid,
+                &base_dir,
+                &raw_path,
+                kind,
+                is_tty_readonly_open,
+                restricted_resolve,
+            );
+        }
+        Err(msg) => state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(msg)),
+    }
+}
+
+fn dispatch_fd_only(
+    listener_fd: RawFd,
+    notif_id: u64,
+    tid: u32,
+    state: &mut ObserverState,
+    fd: i32,
+    kind: AccessKind,
+) {
+    let tgid = read_tracee_tgid(tid).unwrap_or(tid);
+    let target = read_tracee_dirfd(tid, fd);
+
+    if !validate_notif_or_discard(listener_fd, notif_id, state) {
+        return;
+    }
+
+    match target {
+        Some(FdTargetKind::NonFilesystemPseudo) => {}
+        Some(FdTargetKind::FilesystemPath(p)) => {
+            state.observe_path_op(tgid, tid, Path::new("/"), &p, kind, false, false);
+        }
+        None => {
+            state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(format!(
+                "failed reading /proc/{tid}/fd/{fd}"
+            )));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_dual_path(
+    listener_fd: RawFd,
+    notif_id: u64,
+    tid: u32,
+    state: &mut ObserverState,
+    old_base_kind: PathBaseKind,
+    old_ptr: u64,
+    old_follow_symlinks: bool,
+    new_base_kind: PathBaseKind,
+    new_ptr: u64,
+    is_rename: bool,
+) {
+    let tgid = read_tracee_tgid(tid).unwrap_or(tid);
+    let old_res = read_tracee_path_with_base(tid, old_base_kind, old_ptr, false);
+    let new_res = read_tracee_path_with_base(tid, new_base_kind, new_ptr, false);
+
+    if !validate_notif_or_discard(listener_fd, notif_id, state) {
+        return;
+    }
+
+    let (old_base, old_raw) = match old_res {
+        Ok(ResolvedTraceePath::Path { base_dir, raw_path }) => (base_dir, raw_path),
+        Ok(ResolvedTraceePath::NonFilesystemPseudo) => {
+            state.disqualify(DisqualificationReason::SideEffectOutsideOutDir(
+                "dual-path mutation on non-filesystem fd".to_string(),
+            ));
+            return;
+        }
+        Err(msg) => {
+            state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(msg));
+            return;
+        }
+    };
+
+    let (new_base, new_raw) = match new_res {
+        Ok(ResolvedTraceePath::Path { base_dir, raw_path }) => (base_dir, raw_path),
+        Ok(ResolvedTraceePath::NonFilesystemPseudo) => {
+            state.disqualify(DisqualificationReason::SideEffectOutsideOutDir(
+                "dual-path mutation on non-filesystem fd".to_string(),
+            ));
+            return;
+        }
+        Err(msg) => {
+            state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(msg));
+            return;
+        }
+    };
+
+    state.observe_dual_path_mutation(
+        tgid,
+        tid,
+        &old_base,
+        &old_raw,
+        old_follow_symlinks,
+        &new_base,
+        &new_raw,
+        is_rename,
+    );
+}
+
+fn dispatch_socket_addr(
+    listener_fd: RawFd,
+    notif_id: u64,
+    tid: u32,
+    state: &mut ObserverState,
+    op_name: &'static str,
+    is_bind: bool,
+    addr_ptr: u64,
+    addrlen: u32,
+) {
+    let tgid = read_tracee_tgid(tid).unwrap_or(tid);
+    let endpoint = read_sockaddr_endpoint(tid, addr_ptr, addrlen);
+    let cwd = match endpoint {
+        Some(SocketEndpoint::UnixPath(ref p)) if !p.is_absolute() => read_tracee_cwd(tid),
+        _ => Some(PathBuf::from("/")),
+    };
+
+    if !validate_notif_or_discard(listener_fd, notif_id, state) {
+        return;
+    }
+
+    let Some(endpoint) = endpoint else {
+        state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(format!(
+            "failed reading sockaddr for {op_name}"
+        )));
+        return;
+    };
+    let Some(base_dir) = cwd else {
+        state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(format!(
+            "failed reading /proc/{tid}/cwd for {op_name}"
+        )));
+        return;
+    };
+    state.observe_socket_op(tgid, tid, op_name, is_bind, &base_dir, endpoint);
+}
+
+fn open_flags_to_access(flags: libc::c_int, no_symlinks: bool) -> (AccessKind, bool) {
+    let is_mutation = (flags & LINUX_O_ACCMODE) != libc::O_RDONLY
+        || (flags & (libc::O_CREAT | libc::O_TRUNC | libc::O_APPEND)) != 0
+        || (flags & libc::O_TMPFILE) == libc::O_TMPFILE;
+    let follow_symlinks = (flags & libc::O_NOFOLLOW) == 0 && !no_symlinks;
+    if is_mutation {
+        (AccessKind::Mutation { follow_symlinks }, false)
+    } else {
+        (AccessKind::ReadOrStat { follow_symlinks }, true)
+    }
+}
+
+fn handle_notification(
+    listener_fd: RawFd,
+    notif: &libc::seccomp_notif,
+    state: &mut ObserverState,
+) {
+    if notif.data.arch != AUDIT_ARCH_NATIVE {
+        state.disqualify(DisqualificationReason::UnsupportedCompatSyscall(format!(
+            "non-native seccomp arch 0x{:08x}",
+            notif.data.arch
+        )));
+        return;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    if (notif.data.nr as u32) >= X32_SYSCALL_BIT {
+        state.disqualify(DisqualificationReason::UnsupportedCompatSyscall(format!(
+            "x32 syscall nr 0x{:x}",
+            notif.data.nr as u32
+        )));
+        return;
+    }
+
+    let nr_i32 = notif.data.nr;
+    let nr = libc::c_long::from(nr_i32);
+    let tid = notif.pid;
+    let args = &notif.data.args;
+
+    if is_immediate_bypass_syscall(nr_i32) || nr == libc::SYS_clone {
+        state.disqualify(DisqualificationReason::UnsupportedSandboxOrAsyncIo(format!(
+            "disallowed sandbox/async-io syscall nr {nr_i32}"
+        )));
+        return;
+    }
+
+    match nr {
+        // Sockets
+        libc::SYS_socket => {
+            let tgid = read_tracee_tgid(tid).unwrap_or(tid);
+            if !validate_notif_or_discard(listener_fd, notif.id, state) {
+                return;
+            }
+            state.observe_socket_op(
+                tgid,
+                tid,
+                "socket",
+                false,
+                Path::new("/"),
+                SocketEndpoint::OtherDomain(args[0] as i32),
+            );
+        }
+        libc::SYS_connect => dispatch_socket_addr(
+            listener_fd,
+            notif.id,
+            tid,
+            state,
+            "connect",
+            false,
+            args[1],
+            args[2] as u32,
+        ),
+        libc::SYS_bind => dispatch_socket_addr(
+            listener_fd,
+            notif.id,
+            tid,
+            state,
+            "bind",
+            true,
+            args[1],
+            args[2] as u32,
+        ),
+        libc::SYS_sendto => dispatch_socket_addr(
+            listener_fd,
+            notif.id,
+            tid,
+            state,
+            "sendto",
+            false,
+            args[4],
+            args[5] as u32,
+        ),
+        libc::SYS_sendmsg => {
+            let tgid = read_tracee_tgid(tid).unwrap_or(tid);
+            let hdr_bytes = read_tracee_bytes(tid, args[1], std::mem::size_of::<RawUserMsghdr>());
+            let endpoint = hdr_bytes.as_ref().and_then(|b| {
+                // SAFETY: `b` has exact size_of::<RawUserMsghdr>() bytes.
+                let hdr: RawUserMsghdr =
+                    unsafe { std::ptr::read_unaligned(b.as_ptr().cast::<RawUserMsghdr>()) };
+                read_sockaddr_endpoint(tid, hdr.msg_name, hdr.msg_namelen)
+            });
+            let cwd = match endpoint {
+                Some(SocketEndpoint::UnixPath(ref p)) if !p.is_absolute() => read_tracee_cwd(tid),
+                _ => Some(PathBuf::from("/")),
+            };
+
+            if !validate_notif_or_discard(listener_fd, notif.id, state) {
+                return;
+            }
+            let Some(endpoint) = endpoint else {
+                state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(
+                    "failed reading RawUserMsghdr/sockaddr in sendmsg".to_string(),
+                ));
+                return;
+            };
+            let Some(base_dir) = cwd else {
+                state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(format!(
+                    "failed reading /proc/{tid}/cwd for sendmsg"
+                )));
+                return;
+            };
+            state.observe_socket_op(tgid, tid, "sendmsg", false, &base_dir, endpoint);
+        }
+        libc::SYS_sendmmsg => {
+            let tgid = read_tracee_tgid(tid).unwrap_or(tid);
+            let vlen = args[2] as u32;
+            if vlen > MAX_SENDMMSG_VLEN {
+                if validate_notif_or_discard(listener_fd, notif.id, state) {
+                    state.disqualify(DisqualificationReason::UnboundedExternalScan(format!(
+                        "sendmmsg vlen {vlen} > {MAX_SENDMMSG_VLEN}"
+                    )));
+                }
+                return;
+            }
+            if vlen == 0 {
+                if validate_notif_or_discard(listener_fd, notif.id, state) {
+                    state.observe_socket_op(
+                        tgid,
+                        tid,
+                        "sendmmsg",
+                        false,
+                        Path::new("/"),
+                        SocketEndpoint::UnnamedUnix,
+                    );
+                }
+                return;
+            }
+
+            let entry_size = std::mem::size_of::<RawUserMmsghdr>();
+            let raw_vec = read_tracee_bytes(tid, args[1], (vlen as usize) * entry_size);
+            let mut endpoints: Option<Vec<SocketEndpoint>> = raw_vec.as_ref().map(|_| Vec::new());
+            let mut need_cwd = false;
+            if let Some(bytes) = raw_vec.as_ref() {
+                let mut parsed = Vec::with_capacity(vlen as usize);
+                let mut ok = true;
+                for chunk in bytes.chunks_exact(entry_size) {
+                    // SAFETY: `chunk` has exact size_of::<RawUserMmsghdr>() bytes.
+                    let mmsg: RawUserMmsghdr =
+                        unsafe { std::ptr::read_unaligned(chunk.as_ptr().cast::<RawUserMmsghdr>()) };
+                    match read_sockaddr_endpoint(tid, mmsg.msg_hdr.msg_name, mmsg.msg_hdr.msg_namelen)
+                    {
+                        Some(ep) => {
+                            if matches!(ep, SocketEndpoint::UnixPath(ref p) if !p.is_absolute()) {
+                                need_cwd = true;
+                            }
+                            parsed.push(ep);
+                        }
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                endpoints = if ok { Some(parsed) } else { None };
+            }
+            let cwd = if need_cwd {
+                read_tracee_cwd(tid)
+            } else {
+                Some(PathBuf::from("/"))
+            };
+
+            if !validate_notif_or_discard(listener_fd, notif.id, state) {
+                return;
+            }
+            let Some(endpoints) = endpoints else {
+                state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(
+                    "failed reading mmsghdr array in sendmmsg".to_string(),
+                ));
+                return;
+            };
+            let Some(base_dir) = cwd else {
+                state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(format!(
+                    "failed reading /proc/{tid}/cwd for sendmmsg"
+                )));
+                return;
+            };
+            for ep in endpoints {
+                state.observe_socket_op(tgid, tid, "sendmmsg", false, &base_dir, ep);
+                if state.is_disqualified() {
+                    break;
+                }
+            }
+        }
+
+        // Open / openat / openat2 / creat
+        libc::SYS_openat => {
+            let dirfd = args[0] as i32;
+            let flags = args[2] as libc::c_int;
+            let (kind, is_tty_ro) = open_flags_to_access(flags, false);
+            dispatch_at_path_maybe_empty(
+                listener_fd,
+                notif.id,
+                tid,
+                state,
+                dirfd,
+                args[1],
+                false,
+                false,
+                false,
+                kind,
+                is_tty_ro,
+            );
+        }
+        libc::SYS_openat2 => {
+            let dirfd = args[0] as i32;
+            let how_size = args[3] as usize;
+            if how_size < std::mem::size_of::<OpenHow>() || how_size > 4096 {
+                if validate_notif_or_discard(listener_fd, notif.id, state) {
+                    state.disqualify(DisqualificationReason::UnsupportedSandboxOrAsyncIo(format!(
+                        "invalid openat2 size {how_size}"
+                    )));
+                }
+                return;
+            }
+            let how_bytes = read_tracee_bytes(tid, args[2], std::mem::size_of::<OpenHow>());
+            let Some(bytes) = how_bytes else {
+                if validate_notif_or_discard(listener_fd, notif.id, state) {
+                    state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(
+                        "failed reading OpenHow in openat2".to_string(),
+                    ));
+                }
+                return;
+            };
+            // SAFETY: `bytes` has exact size_of::<OpenHow>() bytes.
+            let how: OpenHow =
+                unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast::<OpenHow>()) };
+            let flags = how.flags as libc::c_int;
+            let restricted_resolve =
+                (how.resolve & (libc::RESOLVE_IN_ROOT | libc::RESOLVE_BENEATH)) != 0;
+            let no_symlinks = (how.resolve & libc::RESOLVE_NO_SYMLINKS) != 0;
+            let (kind, is_tty_ro) = open_flags_to_access(flags, no_symlinks);
+            dispatch_at_path_maybe_empty(
+                listener_fd,
+                notif.id,
+                tid,
+                state,
+                dirfd,
+                args[1],
+                false,
+                false,
+                restricted_resolve,
+                kind,
+                is_tty_ro,
+            );
+        }
+
+        // Stat / access / readlink / chdir / getdents
+        libc::SYS_newfstatat => {
+            let dirfd = args[0] as i32;
+            let flags = args[3] as libc::c_int;
+            let follow = (flags & libc::AT_SYMLINK_NOFOLLOW) == 0;
+            let allow_empty = (flags & libc::AT_EMPTY_PATH) != 0;
+            dispatch_at_path_maybe_empty(
+                listener_fd,
+                notif.id,
+                tid,
+                state,
+                dirfd,
+                args[1],
+                false,
+                allow_empty,
+                false,
+                AccessKind::ReadOrStat {
+                    follow_symlinks: follow,
+                },
+                true,
+            );
+        }
+        libc::SYS_statx => {
+            let dirfd = args[0] as i32;
+            let flags = args[2] as libc::c_int;
+            let follow = (flags & libc::AT_SYMLINK_NOFOLLOW) == 0;
+            let allow_empty = (flags & libc::AT_EMPTY_PATH) != 0;
+            dispatch_at_path_maybe_empty(
+                listener_fd,
+                notif.id,
+                tid,
+                state,
+                dirfd,
+                args[1],
+                allow_empty,
+                allow_empty,
+                false,
+                AccessKind::ReadOrStat {
+                    follow_symlinks: follow,
+                },
+                true,
+            );
+        }
+        libc::SYS_faccessat => {
+            dispatch_at_path_maybe_empty(
+                listener_fd,
+                notif.id,
+                tid,
+                state,
+                args[0] as i32,
+                args[1],
+                false,
+                false,
+                false,
+                AccessKind::ReadOrStat {
+                    follow_symlinks: true,
+                },
+                true,
+            );
+        }
+        libc::SYS_faccessat2 => {
+            let flags = args[3] as libc::c_int;
+            let follow = (flags & libc::AT_SYMLINK_NOFOLLOW) == 0;
+            dispatch_at_path_maybe_empty(
+                listener_fd,
+                notif.id,
+                tid,
+                state,
+                args[0] as i32,
+                args[1],
+                false,
+                false,
+                false,
+                AccessKind::ReadOrStat {
+                    follow_symlinks: follow,
+                },
+                true,
+            );
+        }
+        libc::SYS_readlinkat => {
+            dispatch_at_path_maybe_empty(
+                listener_fd,
+                notif.id,
+                tid,
+                state,
+                args[0] as i32,
+                args[1],
+                false,
+                true,
+                false,
+                AccessKind::ReadOrStat {
+                    follow_symlinks: false,
+                },
+                false,
+            );
+        }
+        libc::SYS_chdir => dispatch_single_path(
+            listener_fd,
+            notif.id,
+            tid,
+            state,
+            PathBaseKind::Cwd,
+            args[0],
+            false,
+            AccessKind::ReadOrStat {
+                follow_symlinks: true,
+            },
+            false,
+            false,
+        ),
+        libc::SYS_getdents64 => dispatch_fd_only(
+            listener_fd,
+            notif.id,
+            tid,
+            state,
+            args[0] as i32,
+            AccessKind::DirListing,
+        ),
+
+        // Single-path & fd mutations
+        libc::SYS_unlinkat | libc::SYS_mkdirat | libc::SYS_mknodat => {
+            dispatch_at_path_maybe_empty(
+                listener_fd,
+                notif.id,
+                tid,
+                state,
+                args[0] as i32,
+                args[1],
+                false,
+                false,
+                false,
+                AccessKind::Mutation {
+                    follow_symlinks: false,
+                },
+                false,
+            );
+        }
+        libc::SYS_symlinkat => {
+            dispatch_at_path_maybe_empty(
+                listener_fd,
+                notif.id,
+                tid,
+                state,
+                args[1] as i32,
+                args[2],
+                false,
+                false,
+                false,
+                AccessKind::Mutation {
+                    follow_symlinks: false,
+                },
+                false,
+            );
+        }
+        libc::SYS_fchmod
+        | libc::SYS_fchown
+        | libc::SYS_ftruncate
+        | libc::SYS_fsetxattr
+        | libc::SYS_fremovexattr => dispatch_fd_only(
+            listener_fd,
+            notif.id,
+            tid,
+            state,
+            args[0] as i32,
+            AccessKind::Mutation {
+                follow_symlinks: false,
+            },
+        ),
+        libc::SYS_fchmodat => dispatch_at_path_maybe_empty(
+            listener_fd,
+            notif.id,
+            tid,
+            state,
+            args[0] as i32,
+            args[1],
+            false,
+            false,
+            false,
+            AccessKind::Mutation {
+                follow_symlinks: true,
+            },
+            false,
+        ),
+        nr if nr == SYS_FCHMODAT2_NR => {
+            let flags = args[3] as libc::c_int;
+            let follow = (flags & libc::AT_SYMLINK_NOFOLLOW) == 0;
+            let allow_empty = (flags & libc::AT_EMPTY_PATH) != 0;
+            dispatch_at_path_maybe_empty(
+                listener_fd,
+                notif.id,
+                tid,
+                state,
+                args[0] as i32,
+                args[1],
+                false,
+                allow_empty,
+                false,
+                AccessKind::Mutation {
+                    follow_symlinks: follow,
+                },
+                false,
+            );
+        }
+        libc::SYS_fchownat => {
+            let flags = args[4] as libc::c_int;
+            let follow = (flags & libc::AT_SYMLINK_NOFOLLOW) == 0;
+            let allow_empty = (flags & libc::AT_EMPTY_PATH) != 0;
+            dispatch_at_path_maybe_empty(
+                listener_fd,
+                notif.id,
+                tid,
+                state,
+                args[0] as i32,
+                args[1],
+                false,
+                allow_empty,
+                false,
+                AccessKind::Mutation {
+                    follow_symlinks: follow,
+                },
+                false,
+            );
+        }
+        libc::SYS_utimensat => {
+            let dirfd = args[0] as i32;
+            let flags = args[3] as libc::c_int;
+            if args[1] == 0 {
+                dispatch_fd_only(
+                    listener_fd,
+                    notif.id,
+                    tid,
+                    state,
+                    dirfd,
+                    AccessKind::Mutation {
+                        follow_symlinks: false,
+                    },
+                );
+            } else {
+                let follow = (flags & libc::AT_SYMLINK_NOFOLLOW) == 0;
+                dispatch_at_path_maybe_empty(
+                    listener_fd,
+                    notif.id,
+                    tid,
+                    state,
+                    dirfd,
+                    args[1],
+                    false,
+                    false,
+                    false,
+                    AccessKind::Mutation {
+                        follow_symlinks: follow,
+                    },
+                    false,
+                );
+            }
+        }
+        libc::SYS_truncate | libc::SYS_setxattr | libc::SYS_removexattr => dispatch_single_path(
+            listener_fd,
+            notif.id,
+            tid,
+            state,
+            PathBaseKind::Cwd,
+            args[0],
+            false,
+            AccessKind::Mutation {
+                follow_symlinks: true,
+            },
+            false,
+            false,
+        ),
+        libc::SYS_lsetxattr | libc::SYS_lremovexattr => dispatch_single_path(
+            listener_fd,
+            notif.id,
+            tid,
+            state,
+            PathBaseKind::Cwd,
+            args[0],
+            false,
+            AccessKind::Mutation {
+                follow_symlinks: false,
+            },
+            false,
+            false,
+        ),
+
+        // Dual-path mutations
+        libc::SYS_linkat => {
+            let olddirfd = args[0] as i32;
+            let old_ptr = args[1];
+            let newdirfd = args[2] as i32;
+            let new_ptr = args[3];
+            let flags = args[4] as libc::c_int;
+            let allow_empty = (flags & libc::AT_EMPTY_PATH) != 0;
+            let old_follow = (flags & libc::AT_SYMLINK_FOLLOW) != 0;
+
+            let tgid = read_tracee_tgid(tid).unwrap_or(tid);
+            let old_bytes = read_tracee_cstr(tid, old_ptr, MAX_TRACEE_PATH_BYTES);
+            let old_resolved = old_bytes.ok_or_else(|| {
+                format!("failed reading oldpath in linkat at 0x{old_ptr:x}")
+            }).and_then(|bytes| {
+                if bytes.is_empty() && allow_empty {
+                    match read_tracee_dirfd(tid, olddirfd) {
+                        Some(FdTargetKind::NonFilesystemPseudo) => {
+                            Ok((ResolvedTraceePath::NonFilesystemPseudo, false))
+                        }
+                        Some(FdTargetKind::FilesystemPath(p)) => Ok((
+                            ResolvedTraceePath::Path {
+                                base_dir: PathBuf::from("/"),
+                                raw_path: p,
+                            },
+                            false,
+                        )),
+                        None => Err(format!(
+                            "failed reading /proc/{tid}/fd/{olddirfd} in linkat AT_EMPTY_PATH"
+                        )),
+                    }
+                } else {
+                    let base_dir = if bytes.starts_with(b"/") {
+                        PathBuf::from("/")
+                    } else {
+                        match read_tracee_dirfd(tid, olddirfd) {
+                            Some(FdTargetKind::NonFilesystemPseudo) => {
+                                return Ok((ResolvedTraceePath::NonFilesystemPseudo, old_follow));
+                            }
+                            Some(FdTargetKind::FilesystemPath(p)) => p,
+                            None => {
+                                return Err(format!("failed reading /proc/{tid}/fd/{olddirfd}"));
+                            }
+                        }
+                    };
+                    Ok((
+                        ResolvedTraceePath::Path {
+                            base_dir,
+                            raw_path: PathBuf::from(OsStr::from_bytes(&bytes)),
+                        },
+                        old_follow,
+                    ))
+                }
+            });
+            let new_res = read_tracee_path_with_base(
+                tid,
+                PathBaseKind::At {
+                    dirfd: newdirfd,
+                    allow_empty_path: false,
+                    restricted_resolve: false,
+                },
+                new_ptr,
+                false,
+            );
+
+            if !validate_notif_or_discard(listener_fd, notif.id, state) {
+                return;
+            }
+
+            let (old_base, old_raw, effective_old_follow) = match old_resolved {
+                Ok((ResolvedTraceePath::Path { base_dir, raw_path }, follow)) => {
+                    (base_dir, raw_path, follow)
+                }
+                Ok((ResolvedTraceePath::NonFilesystemPseudo, _)) => {
+                    state.disqualify(DisqualificationReason::SideEffectOutsideOutDir(
+                        "linkat on non-filesystem fd".to_string(),
+                    ));
+                    return;
+                }
+                Err(msg) => {
+                    state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(msg));
+                    return;
+                }
+            };
+            let (new_base, new_raw) = match new_res {
+                Ok(ResolvedTraceePath::Path { base_dir, raw_path }) => (base_dir, raw_path),
+                Ok(ResolvedTraceePath::NonFilesystemPseudo) => {
+                    state.disqualify(DisqualificationReason::SideEffectOutsideOutDir(
+                        "linkat target on non-filesystem fd".to_string(),
+                    ));
+                    return;
+                }
+                Err(msg) => {
+                    state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(msg));
+                    return;
+                }
+            };
+            state.observe_dual_path_mutation(
+                tgid,
+                tid,
+                &old_base,
+                &old_raw,
+                effective_old_follow,
+                &new_base,
+                &new_raw,
+                false,
+            );
+        }
+        nr if nr == SYS_RENAMEAT_NR || nr == libc::SYS_renameat2 => {
+            dispatch_dual_path(
+                listener_fd,
+                notif.id,
+                tid,
+                state,
+                PathBaseKind::At {
+                    dirfd: args[0] as i32,
+                    allow_empty_path: false,
+                    restricted_resolve: false,
+                },
+                args[1],
+                false,
+                PathBaseKind::At {
+                    dirfd: args[2] as i32,
+                    allow_empty_path: false,
+                    restricted_resolve: false,
+                },
+                args[3],
+                true,
+            );
+        }
+
+        // Exec
+        libc::SYS_execve => {
+            let tgid = read_tracee_tgid(tid).unwrap_or(tid);
+            let path_res = read_tracee_path_with_base(tid, PathBaseKind::Cwd, args[0], false);
+            let child_path_env = read_tracee_path_env(tid, args[2]);
+
+            if !validate_notif_or_discard(listener_fd, notif.id, state) {
+                return;
+            }
+            match path_res {
+                Ok(ResolvedTraceePath::Path { base_dir, raw_path }) => {
+                    state.observe_exec(
+                        tgid,
+                        tid,
+                        &base_dir,
+                        &raw_path,
+                        child_path_env.as_deref(),
+                    );
+                }
+                Ok(ResolvedTraceePath::NonFilesystemPseudo) => {
+                    state.disqualify(DisqualificationReason::UnsupportedSandboxOrAsyncIo(
+                        "execve on non-filesystem fd".to_string(),
+                    ));
+                }
+                Err(msg) => state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(msg)),
+            }
+        }
+        libc::SYS_execveat => {
+            let dirfd = args[0] as i32;
+            let flags = args[4] as libc::c_int;
+            let allow_empty = (flags & libc::AT_EMPTY_PATH) != 0;
+            let tgid = read_tracee_tgid(tid).unwrap_or(tid);
+            let path_res = read_tracee_path_with_base(
+                tid,
+                PathBaseKind::At {
+                    dirfd,
+                    allow_empty_path: allow_empty,
+                    restricted_resolve: false,
+                },
+                args[1],
+                false,
+            );
+            let child_path_env = read_tracee_path_env(tid, args[3]);
+
+            if !validate_notif_or_discard(listener_fd, notif.id, state) {
+                return;
+            }
+            match path_res {
+                Ok(ResolvedTraceePath::Path { base_dir, raw_path }) => {
+                    state.observe_exec(
+                        tgid,
+                        tid,
+                        &base_dir,
+                        &raw_path,
+                        child_path_env.as_deref(),
+                    );
+                }
+                Ok(ResolvedTraceePath::NonFilesystemPseudo) => {
+                    state.disqualify(DisqualificationReason::UnsupportedSandboxOrAsyncIo(
+                        "execveat on non-filesystem fd".to_string(),
+                    ));
+                }
+                Err(msg) => state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(msg)),
+            }
+        }
+
+        // x86_64 legacy syscalls
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_open => {
+            let flags = args[1] as libc::c_int;
+            let (kind, is_tty_ro) = open_flags_to_access(flags, false);
+            dispatch_single_path(
+                listener_fd,
+                notif.id,
+                tid,
+                state,
+                PathBaseKind::Cwd,
+                args[0],
+                false,
+                kind,
+                is_tty_ro,
+                false,
+            );
+        }
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_creat => dispatch_single_path(
+            listener_fd,
+            notif.id,
+            tid,
+            state,
+            PathBaseKind::Cwd,
+            args[0],
+            false,
+            AccessKind::Mutation {
+                follow_symlinks: true,
+            },
+            false,
+            false,
+        ),
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_stat | libc::SYS_access => dispatch_single_path(
+            listener_fd,
+            notif.id,
+            tid,
+            state,
+            PathBaseKind::Cwd,
+            args[0],
+            false,
+            AccessKind::ReadOrStat {
+                follow_symlinks: true,
+            },
+            true,
+            false,
+        ),
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_lstat => dispatch_single_path(
+            listener_fd,
+            notif.id,
+            tid,
+            state,
+            PathBaseKind::Cwd,
+            args[0],
+            false,
+            AccessKind::ReadOrStat {
+                follow_symlinks: false,
+            },
+            true,
+            false,
+        ),
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_readlink => dispatch_single_path(
+            listener_fd,
+            notif.id,
+            tid,
+            state,
+            PathBaseKind::Cwd,
+            args[0],
+            false,
+            AccessKind::ReadOrStat {
+                follow_symlinks: false,
+            },
+            false,
+            false,
+        ),
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_getdents => dispatch_fd_only(
+            listener_fd,
+            notif.id,
+            tid,
+            state,
+            args[0] as i32,
+            AccessKind::DirListing,
+        ),
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_unlink
+        | libc::SYS_mkdir
+        | libc::SYS_rmdir
+        | libc::SYS_mknod
+        | libc::SYS_lchown => dispatch_single_path(
+            listener_fd,
+            notif.id,
+            tid,
+            state,
+            PathBaseKind::Cwd,
+            args[0],
+            false,
+            AccessKind::Mutation {
+                follow_symlinks: false,
+            },
+            false,
+            false,
+        ),
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_symlink => dispatch_single_path(
+            listener_fd,
+            notif.id,
+            tid,
+            state,
+            PathBaseKind::Cwd,
+            args[1],
+            false,
+            AccessKind::Mutation {
+                follow_symlinks: false,
+            },
+            false,
+            false,
+        ),
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_chmod | libc::SYS_chown | libc::SYS_utime | libc::SYS_utimes => {
+            dispatch_single_path(
+                listener_fd,
+                notif.id,
+                tid,
+                state,
+                PathBaseKind::Cwd,
+                args[0],
+                false,
+                AccessKind::Mutation {
+                    follow_symlinks: true,
+                },
+                false,
+                false,
+            );
+        }
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_futimesat => {
+            let dirfd = args[0] as i32;
+            if args[1] == 0 {
+                dispatch_fd_only(
+                    listener_fd,
+                    notif.id,
+                    tid,
+                    state,
+                    dirfd,
+                    AccessKind::Mutation {
+                        follow_symlinks: false,
+                    },
+                );
+            } else {
+                dispatch_at_path_maybe_empty(
+                    listener_fd,
+                    notif.id,
+                    tid,
+                    state,
+                    dirfd,
+                    args[1],
+                    false,
+                    false,
+                    false,
+                    AccessKind::Mutation {
+                        follow_symlinks: true,
+                    },
+                    false,
+                );
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_link => dispatch_dual_path(
+            listener_fd,
+            notif.id,
+            tid,
+            state,
+            PathBaseKind::Cwd,
+            args[0],
+            false,
+            PathBaseKind::Cwd,
+            args[1],
+            false,
+        ),
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_rename => dispatch_dual_path(
+            listener_fd,
+            notif.id,
+            tid,
+            state,
+            PathBaseKind::Cwd,
+            args[0],
+            false,
+            PathBaseKind::Cwd,
+            args[1],
+            true,
+        ),
+
+        _ => {
+            state.disqualify(DisqualificationReason::UnsupportedSandboxOrAsyncIo(format!(
+                "unexpected trapped syscall nr {nr_i32}"
+            )));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    fn test_config(base: &Path) -> ObserverConfig {
+        let manifest_dir = base.join("manifest");
+        let out_dir = base.join("out");
+        let private_tmp_parent = base.join("tmp");
+        fs::create_dir_all(&manifest_dir).expect("create manifest");
+        fs::create_dir_all(&out_dir).expect("create out");
+        ObserverConfig {
+            manifest_dir,
+            out_dir,
+            private_tmp_parent,
+            real_binary_path: PathBuf::from("/bin/sh"),
+            rustc_sysroot: None,
+            cargo_host_target_lib_dirs: Vec::new(),
+            relocatable_dep_roots: Vec::new(),
+            shardc_readonly_paths: Vec::new(),
+            shardc_rw_dirs: Vec::new(),
+            shardc_staging_dir: None,
+            daemon_socket_path: None,
+            daemon_socket_parent_dir: None,
+            outer_path_entries: Vec::new(),
+            allow_tier2: true,
+        }
+    }
+
+    #[test]
+    fn startup_self_probe_succeeds_on_supported_linux() {
+        assert_eq!(probe_observer_support(), ObserverSupportStatus::Supported);
+    }
+
+    #[test]
+    fn run_observed_simple_child_captures_stdout_stderr_and_cleans_private_tmp() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg = test_config(tmp.path());
+        let cmd = ObservedCommand {
+            program: PathBuf::from("/bin/sh"),
+            args: vec![
+                OsString::from("-c"),
+                OsString::from(
+                    "printf 'out:%s:%s' \"$SHARDC_IN_BUILD_SCRIPT_OBSERVER\" \"$TMPDIR\"; \
+                     printf 'err:ok' >&2; \
+                     test -d \"$TMPDIR\" && touch \"$TMPDIR/probe_file\"",
+                ),
+            ],
+            current_dir: cfg.manifest_dir.clone(),
+            env: vec![(OsString::from("TMPDIR"), OsString::from("/should_not_use"))],
+        };
+
+        let run = run_observed(&cfg, &cmd).expect("run_observed");
+        assert_eq!(run.exit_code, 0);
+        assert!(!run.private_tmp_dir.exists(), "private_tmp_dir must be cleaned up");
+        assert!(run.private_tmp_dir.starts_with(&cfg.private_tmp_parent));
+
+        let expected_stdout = format!("out:1:{}", run.private_tmp_dir.display());
+        assert_eq!(String::from_utf8_lossy(&run.stdout), expected_stdout);
+        assert_eq!(run.stderr, b"err:ok");
+        assert!(run.stats.notifications_handled > 0);
+    }
+
+    #[test]
+    fn run_observed_large_stdout_does_not_deadlock_pipe() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg = test_config(tmp.path());
+        let script = concat!(
+            "s='0123456789abcdef'; ",
+            "s=\"$s$s$s$s$s$s$s$s\"; ",
+            "s=\"$s$s$s$s$s$s$s$s\"; ",
+            "s=\"$s$s$s$s\"; ",
+            "i=0; ",
+            "while [ \"$i\" -lt 70 ]; do ",
+            "printf '%s\\n' \"$s\"; ",
+            "printf '%s\\n' \"$s\" >&2; ",
+            "i=$((i + 1)); ",
+            "done"
+        );
+        let cmd = ObservedCommand {
+            program: PathBuf::from("/bin/sh"),
+            args: vec![OsString::from("-c"), OsString::from(script)],
+            current_dir: cfg.manifest_dir.clone(),
+            env: Vec::new(),
+        };
+
+        let run = run_observed(&cfg, &cmd).expect("run_observed large pipe");
+        assert_eq!(run.exit_code, 0);
+        assert!(!run.private_tmp_dir.exists());
+        assert_eq!(run.stdout.len(), 70 * 4097);
+        assert_eq!(run.stderr.len(), 70 * 4097);
+    }
 }
