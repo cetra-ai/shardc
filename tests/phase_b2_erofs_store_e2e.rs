@@ -256,6 +256,7 @@ fn make_synthetic_toolchain(
         cgu_plugin_path: None,
         lld_bin: None,
         darwin_lld_bin: None,
+        msvc_lld_bin: None,
         llvm_lib_path: None,
         rustup_toolchain_name: Some(rustup_name.to_string()),
     }

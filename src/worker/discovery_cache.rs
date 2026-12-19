@@ -12,7 +12,7 @@ use crate::worker::toolchain::{
     is_executable_tool_file,
 };
 
-pub const DISCOVERY_CACHE_SCHEMA_VERSION: u32 = 3;
+pub const DISCOVERY_CACHE_SCHEMA_VERSION: u32 = 4;
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -70,6 +70,7 @@ struct CachedToolchainInfo {
     parallel_frontend_supported: bool,
     cranelift_supported: bool,
     supports_darwin_lld_linking: bool,
+    supports_msvc_lld_linking: bool,
     clippy_supported: bool,
     rustdoc_supported: bool,
 }
@@ -90,6 +91,7 @@ impl From<&ToolchainInfo> for CachedToolchainInfo {
             parallel_frontend_supported: info.parallel_frontend_supported,
             cranelift_supported: info.cranelift_supported,
             supports_darwin_lld_linking: info.supports_darwin_lld_linking,
+            supports_msvc_lld_linking: info.supports_msvc_lld_linking,
             clippy_supported: info.clippy_supported,
             rustdoc_supported: info.rustdoc_supported,
         }
@@ -112,7 +114,7 @@ impl From<CachedToolchainInfo> for ToolchainInfo {
             parallel_frontend_supported: info.parallel_frontend_supported,
             cranelift_supported: info.cranelift_supported,
             supports_darwin_lld_linking: info.supports_darwin_lld_linking,
-            supports_msvc_lld_linking: false,
+            supports_msvc_lld_linking: info.supports_msvc_lld_linking,
             clippy_supported: info.clippy_supported,
             rustdoc_supported: info.rustdoc_supported,
         }
@@ -127,6 +129,7 @@ struct CachedToolchainEntry {
     rustdoc_bin: Option<PathBuf>,
     lld_bin: Option<PathBuf>,
     darwin_lld_bin: Option<PathBuf>,
+    msvc_lld_bin: Option<PathBuf>,
     llvm_lib_path: Option<PathBuf>,
     rustup_toolchain_name: Option<String>,
     rustc_bin_fp: PathFingerprint,
@@ -371,6 +374,8 @@ fn snapshot_sysroot_fingerprints(
         PathBuf::from("/bin/ld.lld"),
         PathBuf::from("/usr/bin/ld64.lld"),
         PathBuf::from("/bin/ld64.lld"),
+        PathBuf::from("/usr/bin/lld-link"),
+        PathBuf::from("/bin/lld-link"),
     ];
     let lld_candidates = lld_paths.iter().map(|p| path_fingerprint(p)).collect();
 
@@ -676,6 +681,7 @@ fn try_load_valid_cache(
             cgu_plugin_path: None,
             lld_bin: entry.lld_bin,
             darwin_lld_bin: entry.darwin_lld_bin,
+            msvc_lld_bin: entry.msvc_lld_bin,
             llvm_lib_path: entry.llvm_lib_path,
             rustup_toolchain_name: entry.rustup_toolchain_name,
         });
@@ -777,6 +783,7 @@ fn build_cache_file(
             rustdoc_bin: tc.rustdoc_bin.clone(),
             lld_bin: tc.lld_bin.clone(),
             darwin_lld_bin: tc.darwin_lld_bin.clone(),
+            msvc_lld_bin: tc.msvc_lld_bin.clone(),
             llvm_lib_path: tc.llvm_lib_path.clone(),
             rustup_toolchain_name: tc.rustup_toolchain_name.clone(),
             rustc_bin_fp,
@@ -1110,6 +1117,7 @@ mod tests {
                 cgu_plugin_path: None,
                 lld_bin: Some(self.lld_bin.clone()),
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: Some(self.llvm_lib_path.clone()),
                 rustup_toolchain_name: Some("stable-x86_64".to_string()),
             }
@@ -1874,5 +1882,75 @@ mod tests {
             invalidated.cache_miss_reason
         );
         assert_eq!(counters.tc.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn schema_v4_roundtrip_persists_msvc_lld_capability_and_bin() {
+        let fix = FakeEnvFixture::new();
+        let env = fix.env_map();
+        let counters = ProbeCounters::new();
+
+        let mut tc = fix.sample_toolchain();
+        let msvc_lld = PathBuf::from("/usr/bin/lld-link");
+        tc.info.supports_msvc_lld_linking = true;
+        tc.msvc_lld_bin = Some(msvc_lld.clone());
+        let cl = fix.sample_clang();
+        let dsym = fix.dsymutil_bin.clone();
+        let ar = fix.llvm_ar_bin.clone();
+        let probes = DiscoveryProbes {
+            rustc_toolchains: &|| {
+                counters.tc.fetch_add(1, Ordering::SeqCst);
+                vec![tc.clone()]
+            },
+            clang: &|_| {
+                counters.clang.fetch_add(1, Ordering::SeqCst);
+                Some(cl.clone())
+            },
+            dsymutil: &|_| {
+                counters.dsymutil.fetch_add(1, Ordering::SeqCst);
+                Some(dsym.clone())
+            },
+            llvm_ar: &|_| {
+                counters.llvm_ar.fetch_add(1, Ordering::SeqCst);
+                Some(ar.clone())
+            },
+        };
+
+        let first = discover_worker_capabilities_with_probes(
+            Some(&fix.cache_path),
+            Some(&fix.clang_bin),
+            Some(&fix.dsymutil_bin),
+            Some(&fix.llvm_ar_bin),
+            false,
+            true,
+            &|k| env.get(k).cloned(),
+            Some(&fix.shardc_exe),
+            &probes,
+        )
+        .unwrap();
+        assert!(!first.cache_hit);
+        assert!(first.toolchains[0].info.supports_msvc_lld_linking);
+        assert_eq!(first.toolchains[0].msvc_lld_bin, Some(msvc_lld.clone()));
+
+        let raw_json = std::fs::read_to_string(&fix.cache_path).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
+        assert_eq!(parsed["schema_version"], 4);
+
+        let hit = discover_worker_capabilities_with_probes(
+            Some(&fix.cache_path),
+            Some(&fix.clang_bin),
+            Some(&fix.dsymutil_bin),
+            Some(&fix.llvm_ar_bin),
+            false,
+            true,
+            &|k| env.get(k).cloned(),
+            Some(&fix.shardc_exe),
+            &probes,
+        )
+        .unwrap();
+        assert!(hit.cache_hit);
+        assert!(hit.toolchains[0].info.supports_msvc_lld_linking);
+        assert_eq!(hit.toolchains[0].msvc_lld_bin, Some(msvc_lld));
+        assert_eq!(counters.tc.load(Ordering::SeqCst), 1);
     }
 }

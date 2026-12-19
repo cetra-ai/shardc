@@ -460,6 +460,96 @@ fn verify_tool_version_within_5s(bin: &Path) -> bool {
     }
 }
 
+fn spawn_bounded_pipe_reader<R: std::io::Read + Send + 'static>(
+    mut reader: R,
+) -> std::thread::JoinHandle<Vec<u8>> {
+    const MAX_CAPTURE_BYTES: usize = 256 * 1024;
+    std::thread::spawn(move || {
+        let mut captured = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if captured.len() < MAX_CAPTURE_BYTES {
+                        let take = n.min(MAX_CAPTURE_BYTES - captured.len());
+                        captured.extend_from_slice(&buf[..take]);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        captured
+    })
+}
+
+/// Probes `bin` (`rust-lld -flavor link /help` or `lld-link /help`) within 5 seconds
+/// to verify `/vfsoverlay` support.
+pub fn verify_lld_link_supports_vfsoverlay_within_5s(bin: &Path) -> bool {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    if !is_executable_tool_file(bin) {
+        return false;
+    }
+
+    let args: &[&str] = if driver_basename_matches(bin, "rust-lld") {
+        &["-flavor", "link", "/help"]
+    } else {
+        &["/help"]
+    };
+
+    let Ok(mut child) = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    else {
+        return false;
+    };
+
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
+    };
+    let stdout_handle = spawn_bounded_pipe_reader(stdout);
+    let stderr_handle = spawn_bounded_pipe_reader(stderr);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return false;
+                }
+                let stdout_bytes = stdout_handle.join().unwrap_or_default();
+                let stderr_bytes = stderr_handle.join().unwrap_or_default();
+                let has_vfsoverlay = |bytes: &[u8]| {
+                    let lower = String::from_utf8_lossy(bytes).to_ascii_lowercase();
+                    lower.contains("/vfsoverlay") || lower.contains("-vfsoverlay")
+                };
+                return has_vfsoverlay(&stdout_bytes) || has_vfsoverlay(&stderr_bytes);
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
 fn discover_llvm_tool(configured: Option<&Path>, candidate_names: &[&str]) -> Option<PathBuf> {
     if let Some(path) = configured {
         if path.as_os_str().is_empty() {
@@ -536,6 +626,9 @@ pub struct ProbedLldBins {
     pub gnu_lld_bin: Option<PathBuf>,
     /// Darwin/Mach-O-capable lld (`rust-lld` or `/usr/bin/ld64.lld` / `/bin/ld64.lld`).
     pub darwin_lld_bin: Option<PathBuf>,
+    /// MSVC/PE-COFF-capable lld (`rust-lld` or `/usr/bin/lld-link` / `/bin/lld-link`)
+    /// verified to support `/vfsoverlay`.
+    pub msvc_lld_bin: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -547,6 +640,7 @@ pub struct DiscoveredToolchain {
     pub cgu_plugin_path: Option<PathBuf>,
     pub lld_bin: Option<PathBuf>,
     pub darwin_lld_bin: Option<PathBuf>,
+    pub msvc_lld_bin: Option<PathBuf>,
     pub llvm_lib_path: Option<PathBuf>,
     pub rustup_toolchain_name: Option<String>,
 }
@@ -558,23 +652,36 @@ impl DiscoveredToolchain {
     }
 }
 
-fn probe_lld_bins_with_system_candidates(
-    sysroot: &Path,
-    host_triple: &str,
-    gnu_system_candidates: &[&Path],
-    darwin_system_candidates: &[&Path],
-) -> ProbedLldBins {
-    let rust_lld = sysroot
+fn rust_lld_bin_path(sysroot: &Path, host_triple: &str) -> PathBuf {
+    sysroot
         .join("lib")
         .join("rustlib")
         .join(host_triple)
         .join("bin")
-        .join("rust-lld");
+        .join("rust-lld")
+}
+
+fn probe_msvc_lld_candidate(rust_lld: &Path, msvc_system_candidates: &[&Path]) -> Option<PathBuf> {
+    if rust_lld.is_file() && verify_lld_link_supports_vfsoverlay_within_5s(rust_lld) {
+        return Some(rust_lld.to_path_buf());
+    }
+    msvc_system_candidates
+        .iter()
+        .find(|candidate| {
+            candidate.is_file() && verify_lld_link_supports_vfsoverlay_within_5s(candidate)
+        })
+        .map(|candidate| candidate.to_path_buf())
+}
+
+fn probe_non_msvc_lld_bins_with_system_candidates(
+    sysroot: &Path,
+    host_triple: &str,
+    gnu_system_candidates: &[&Path],
+    darwin_system_candidates: &[&Path],
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let rust_lld = rust_lld_bin_path(sysroot, host_triple);
     if rust_lld.is_file() {
-        return ProbedLldBins {
-            gnu_lld_bin: Some(rust_lld.clone()),
-            darwin_lld_bin: Some(rust_lld),
-        };
+        return (Some(rust_lld.clone()), Some(rust_lld));
     }
 
     let gcc_ld_lld = sysroot
@@ -598,20 +705,63 @@ fn probe_lld_bins_with_system_candidates(
         .find(|candidate| candidate.is_file())
         .map(|candidate| candidate.to_path_buf());
 
+    (gnu_lld_bin, darwin_lld_bin)
+}
+
+fn probe_lld_bins_with_system_candidates(
+    sysroot: &Path,
+    host_triple: &str,
+    gnu_system_candidates: &[&Path],
+    darwin_system_candidates: &[&Path],
+    msvc_system_candidates: &[&Path],
+) -> ProbedLldBins {
+    let rust_lld = rust_lld_bin_path(sysroot, host_triple);
+    let msvc_lld_bin = probe_msvc_lld_candidate(&rust_lld, msvc_system_candidates);
+    let (gnu_lld_bin, darwin_lld_bin) = probe_non_msvc_lld_bins_with_system_candidates(
+        sysroot,
+        host_triple,
+        gnu_system_candidates,
+        darwin_system_candidates,
+    );
     ProbedLldBins {
         gnu_lld_bin,
         darwin_lld_bin,
+        msvc_lld_bin,
     }
 }
 
-/// Probes GNU/ELF-capable and Darwin/Mach-O-capable `lld` binaries for the given
-/// toolchain sysroot and host triple.
+/// Probes GNU/ELF-capable, Darwin/Mach-O-capable, and MSVC/PE-COFF-capable `lld` binaries
+/// for the given toolchain sysroot and host triple.
 pub fn probe_lld_bins_for_toolchain(sysroot: &Path, host_triple: &str) -> ProbedLldBins {
     probe_lld_bins_with_system_candidates(
         sysroot,
         host_triple,
         &[Path::new("/usr/bin/ld.lld"), Path::new("/bin/ld.lld")],
         &[Path::new("/usr/bin/ld64.lld"), Path::new("/bin/ld64.lld")],
+        &[Path::new("/usr/bin/lld-link"), Path::new("/bin/lld-link")],
+    )
+}
+
+/// Probes GNU/ELF-capable and Darwin/Mach-O-capable `lld` binaries without spawning any subprocesses.
+pub fn probe_non_msvc_lld_bins_for_toolchain(
+    sysroot: &Path,
+    host_triple: &str,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    probe_non_msvc_lld_bins_with_system_candidates(
+        sysroot,
+        host_triple,
+        &[Path::new("/usr/bin/ld.lld"), Path::new("/bin/ld.lld")],
+        &[Path::new("/usr/bin/ld64.lld"), Path::new("/bin/ld64.lld")],
+    )
+}
+
+/// Probes an MSVC/PE-COFF-capable `lld` binary (`rust-lld` or system `lld-link`) verified
+/// to support `/vfsoverlay`.
+pub fn probe_msvc_lld_for_toolchain(sysroot: &Path, host_triple: &str) -> Option<PathBuf> {
+    let rust_lld = rust_lld_bin_path(sysroot, host_triple);
+    probe_msvc_lld_candidate(
+        &rust_lld,
+        &[Path::new("/usr/bin/lld-link"), Path::new("/bin/lld-link")],
     )
 }
 
@@ -621,7 +771,7 @@ pub fn probe_lld_bins_for_toolchain(sysroot: &Path, host_triple: &str) -> Probed
 /// 2. `<sysroot>/lib/rustlib/<host_triple>/bin/gcc-ld/ld.lld`
 /// 3. `/usr/bin/ld.lld` or `/bin/ld.lld`
 pub fn probe_lld_for_toolchain(sysroot: &Path, host_triple: &str) -> Option<PathBuf> {
-    probe_lld_bins_for_toolchain(sysroot, host_triple).gnu_lld_bin
+    probe_non_msvc_lld_bins_for_toolchain(sysroot, host_triple).0
 }
 
 /// Returns `true` if `<sysroot>/lib/rustlib/<host_triple>/codegen-backends/` contains
@@ -798,6 +948,7 @@ pub fn probe_rustc_binary_in_dir(
     let probed_lld = probe_lld_bins_for_toolchain(&sysroot_path, &host_triple);
     let supports_sysroot_lld_linking = probed_lld.gnu_lld_bin.is_some();
     let supports_darwin_lld_linking = probed_lld.darwin_lld_bin.is_some();
+    let supports_msvc_lld_linking = probed_lld.msvc_lld_bin.is_some();
     #[cfg(unix)]
     let (bitcode_sharding_supported, llvm_lib_path, llvm_targets) = {
         let llvm_probe = if llvm_version_supports_bitcode_sharding(&llvm_version) {
@@ -840,7 +991,7 @@ pub fn probe_rustc_binary_in_dir(
             parallel_frontend_supported,
             cranelift_supported,
             supports_darwin_lld_linking,
-            supports_msvc_lld_linking: false,
+            supports_msvc_lld_linking,
             clippy_supported,
             rustdoc_supported,
         },
@@ -850,6 +1001,7 @@ pub fn probe_rustc_binary_in_dir(
         cgu_plugin_path: None,
         lld_bin: probed_lld.gnu_lld_bin,
         darwin_lld_bin: probed_lld.darwin_lld_bin,
+        msvc_lld_bin: probed_lld.msvc_lld_bin,
         llvm_lib_path,
         rustup_toolchain_name: None,
     }))
@@ -871,6 +1023,7 @@ fn merge_into_existing(existing: &mut DiscoveredToolchain, tc: DiscoveredToolcha
     existing.info.cgu_sharding_supported |= tc.info.cgu_sharding_supported;
     existing.info.supports_sysroot_lld_linking |= tc.info.supports_sysroot_lld_linking;
     existing.info.supports_darwin_lld_linking |= tc.info.supports_darwin_lld_linking;
+    existing.info.supports_msvc_lld_linking |= tc.info.supports_msvc_lld_linking;
     existing.info.bitcode_sharding_supported |= tc.info.bitcode_sharding_supported;
     existing.info.parallel_frontend_supported |= tc.info.parallel_frontend_supported;
     existing.info.cranelift_supported |= tc.info.cranelift_supported;
@@ -890,6 +1043,9 @@ fn merge_into_existing(existing: &mut DiscoveredToolchain, tc: DiscoveredToolcha
     }
     if existing.darwin_lld_bin.is_none() && tc.darwin_lld_bin.is_some() {
         existing.darwin_lld_bin = tc.darwin_lld_bin;
+    }
+    if existing.msvc_lld_bin.is_none() && tc.msvc_lld_bin.is_some() {
+        existing.msvc_lld_bin = tc.msvc_lld_bin;
     }
     if existing.llvm_lib_path.is_none() {
         existing.llvm_lib_path = tc.llvm_lib_path;
@@ -1892,6 +2048,7 @@ release: 1.88.0
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         }];
@@ -1911,6 +2068,7 @@ release: 1.88.0
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -1953,6 +2111,7 @@ release: 1.88.0
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         };
@@ -2085,6 +2244,7 @@ release: 1.88.0
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         }];
@@ -2101,6 +2261,7 @@ release: 1.88.0
                 cgu_plugin_path: Some(PathBuf::from("/cache/libshardc_codegen.so")),
                 lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: Some("nightly-2026-11-03".to_string()),
             },
@@ -2132,6 +2293,7 @@ release: 1.88.0
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -2214,6 +2376,7 @@ release: 1.88.0
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         }];
@@ -2229,6 +2392,7 @@ release: 1.88.0
                 cgu_plugin_path: None,
                 lld_bin: Some(rust_lld.clone()),
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -2249,16 +2413,17 @@ release: 1.88.0
         let sysroot = dir.path().join("sysroot");
         let host = "x86_64-unknown-linux-gnu";
 
-        // 1. Empty sysroot with empty system candidates yields None for both.
+        // 1. Empty sysroot with empty system candidates yields None for all.
         assert_eq!(
-            probe_lld_bins_with_system_candidates(&sysroot, host, &[], &[]),
+            probe_lld_bins_with_system_candidates(&sysroot, host, &[], &[], &[]),
             ProbedLldBins {
                 gnu_lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
             }
         );
 
-        // 2. gcc-ld/ld.lld satisfies GNU only, NEVER Darwin.
+        // 2. gcc-ld/ld.lld satisfies GNU only, NEVER Darwin or MSVC.
         let gcc_ld = sysroot
             .join("lib")
             .join("rustlib")
@@ -2269,10 +2434,11 @@ release: 1.88.0
         std::fs::create_dir_all(gcc_ld.parent().unwrap()).unwrap();
         std::fs::write(&gcc_ld, b"gnu-ld").unwrap();
         assert_eq!(
-            probe_lld_bins_with_system_candidates(&sysroot, host, &[], &[]),
+            probe_lld_bins_with_system_candidates(&sysroot, host, &[], &[], &[]),
             ProbedLldBins {
                 gnu_lld_bin: Some(gcc_ld.clone()),
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
             }
         );
 
@@ -2290,10 +2456,12 @@ release: 1.88.0
                 host,
                 &[sys_ld_lld.as_path()],
                 &[sys_ld64_lld.as_path()],
+                &[],
             ),
             ProbedLldBins {
                 gnu_lld_bin: Some(gcc_ld),
                 darwin_lld_bin: Some(sys_ld64_lld.clone()),
+                msvc_lld_bin: None,
             }
         );
         // If only gnu system candidate is given as darwin candidate? No, test that ld.lld alone
@@ -2305,10 +2473,12 @@ release: 1.88.0
                 host,
                 &[sys_ld_lld.as_path()],
                 &[],
+                &[],
             ),
             ProbedLldBins {
                 gnu_lld_bin: Some(sys_ld_lld),
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
             }
         );
 
@@ -2327,10 +2497,12 @@ release: 1.88.0
                 host,
                 &[],
                 &[sys_ld64_lld.as_path()],
+                &[],
             ),
             ProbedLldBins {
                 gnu_lld_bin: Some(rust_lld.clone()),
                 darwin_lld_bin: Some(rust_lld.clone()),
+                msvc_lld_bin: None,
             }
         );
 
@@ -2361,6 +2533,7 @@ release: 1.88.0
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         }];
@@ -2377,6 +2550,7 @@ release: 1.88.0
                 cgu_plugin_path: None,
                 lld_bin: Some(rust_lld.clone()),
                 darwin_lld_bin: Some(rust_lld.clone()),
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -2388,6 +2562,46 @@ release: 1.88.0
         merge_toolchain_into(
             &mut list,
             DiscoveredToolchain {
+                info: base_info.clone(),
+                rustc_bin: PathBuf::from("/opt/tc/bin/rustc"),
+                clippy_bin: None,
+                rustdoc_bin: None,
+                cgu_plugin_path: None,
+                lld_bin: None,
+                darwin_lld_bin: None,
+                msvc_lld_bin: None,
+                llvm_lib_path: None,
+                rustup_toolchain_name: None,
+            },
+        );
+        assert!(list[0].info.supports_darwin_lld_linking);
+        assert_eq!(list[0].darwin_lld_bin, Some(rust_lld));
+
+        // 6. merge_toolchain_into OR-merges supports_msvc_lld_linking and preserves msvc_lld_bin.
+        let msvc_lld = PathBuf::from("/usr/bin/lld-link");
+        let mut msvc_info = base_info.clone();
+        msvc_info.supports_msvc_lld_linking = true;
+        merge_toolchain_into(
+            &mut list,
+            DiscoveredToolchain {
+                info: msvc_info,
+                rustc_bin: PathBuf::from("/opt/tc/bin/rustc"),
+                clippy_bin: None,
+                rustdoc_bin: None,
+                cgu_plugin_path: None,
+                lld_bin: None,
+                darwin_lld_bin: None,
+                msvc_lld_bin: Some(msvc_lld.clone()),
+                llvm_lib_path: None,
+                rustup_toolchain_name: None,
+            },
+        );
+        assert!(list[0].info.supports_msvc_lld_linking);
+        assert_eq!(list[0].msvc_lld_bin, Some(msvc_lld.clone()));
+
+        merge_toolchain_into(
+            &mut list,
+            DiscoveredToolchain {
                 info: base_info,
                 rustc_bin: PathBuf::from("/opt/tc/bin/rustc"),
                 clippy_bin: None,
@@ -2395,12 +2609,13 @@ release: 1.88.0
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
         );
-        assert!(list[0].info.supports_darwin_lld_linking);
-        assert_eq!(list[0].darwin_lld_bin, Some(rust_lld));
+        assert!(list[0].info.supports_msvc_lld_linking);
+        assert_eq!(list[0].msvc_lld_bin, Some(msvc_lld));
     }
 
     #[test]
@@ -2431,6 +2646,7 @@ release: 1.88.0
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         }];
@@ -2448,6 +2664,7 @@ release: 1.88.0
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: Some(PathBuf::from("/opt/tc/lib/libLLVM.so.21")),
                 rustup_toolchain_name: None,
             },
@@ -2480,6 +2697,7 @@ release: 1.88.0
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -2563,6 +2781,7 @@ Available unstable options:
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         }];
@@ -2579,6 +2798,7 @@ Available unstable options:
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -2600,6 +2820,7 @@ Available unstable options:
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -2678,6 +2899,7 @@ Available unstable options:
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         }];
@@ -2694,6 +2916,7 @@ Available unstable options:
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -2715,6 +2938,7 @@ Available unstable options:
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -2917,6 +3141,7 @@ nightly-2026-11-03-x86_64-unknown-linux-gnu
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         }];
@@ -2933,6 +3158,7 @@ nightly-2026-11-03-x86_64-unknown-linux-gnu
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -2951,6 +3177,7 @@ nightly-2026-11-03-x86_64-unknown-linux-gnu
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -3293,6 +3520,7 @@ esac
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         }];
@@ -3309,6 +3537,7 @@ esac
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -3327,6 +3556,7 @@ esac
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -3440,5 +3670,101 @@ esac
         assert!(!driver_basename_matches(Path::new("rustc.dll"), "rustc"));
         assert!(!driver_basename_matches(Path::new("cargo.exe"), "rustc"));
         assert!(!driver_basename_matches(Path::new(""), "rustc"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_lld_link_supports_vfsoverlay_accepts_help_and_rejects_old_or_failing_bin() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let write_script = |path: &Path, body: &str, mode: u32| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+
+        // Missing path -> false.
+        assert!(!verify_lld_link_supports_vfsoverlay_within_5s(
+            &dir.path().join("missing-lld-link")
+        ));
+
+        // Non-executable file -> false.
+        let non_exec = dir.path().join("non-exec-lld-link");
+        write_script(&non_exec, "#!/bin/sh\necho '/vfsoverlay:<value>'\n", 0o644);
+        assert!(!verify_lld_link_supports_vfsoverlay_within_5s(&non_exec));
+
+        // Executable lld-link printing /vfsoverlay on /help -> true.
+        let good_lld_link = dir.path().join("bin").join("lld-link");
+        write_script(
+            &good_lld_link,
+            "#!/bin/sh\nif [ \"$1\" = \"/help\" ]; then\n  echo '  /vfsoverlay:<value>  Overlay the vfs'\n  exit 0\nfi\nexit 1\n",
+            0o755,
+        );
+        assert!(verify_lld_link_supports_vfsoverlay_within_5s(&good_lld_link));
+
+        // Executable rust-lld must be invoked with `-flavor link /help`; accepts stderr too.
+        let sysroot = dir.path().join("sysroot");
+        let host = "x86_64-unknown-linux-gnu";
+        let good_rust_lld = sysroot
+            .join("lib")
+            .join("rustlib")
+            .join(host)
+            .join("bin")
+            .join("rust-lld");
+        write_script(
+            &good_rust_lld,
+            "#!/bin/sh\nif [ \"$1\" = \"-flavor\" ] && [ \"$2\" = \"link\" ] && [ \"$3\" = \"/help\" ]; then\n  echo '  /VFSOVERLAY:<value>' >&2\n  exit 0\nfi\nexit 1\n",
+            0o755,
+        );
+        assert!(verify_lld_link_supports_vfsoverlay_within_5s(&good_rust_lld));
+
+        // Old lld-link without /vfsoverlay -> false.
+        let old_lld_link = dir.path().join("old-lld-link");
+        write_script(
+            &old_lld_link,
+            "#!/bin/sh\necho '  /nologo  Suppress banner'\nexit 0\n",
+            0o755,
+        );
+        assert!(!verify_lld_link_supports_vfsoverlay_within_5s(&old_lld_link));
+
+        // Failing lld-link (non-zero exit even if /vfsoverlay is printed) -> false.
+        let failing_lld_link = dir.path().join("failing-lld-link");
+        write_script(
+            &failing_lld_link,
+            "#!/bin/sh\necho '/vfsoverlay:<value>'\nexit 1\n",
+            0o755,
+        );
+        assert!(!verify_lld_link_supports_vfsoverlay_within_5s(
+            &failing_lld_link
+        ));
+
+        // Bundled rust-lld lacking /vfsoverlay falls back to system /usr/bin/lld-link candidate.
+        let old_sysroot = dir.path().join("old-sysroot");
+        let old_rust_lld = old_sysroot
+            .join("lib")
+            .join("rustlib")
+            .join(host)
+            .join("bin")
+            .join("rust-lld");
+        write_script(
+            &old_rust_lld,
+            "#!/bin/sh\necho 'no vfs overlay'\nexit 0\n",
+            0o755,
+        );
+        assert_eq!(
+            probe_lld_bins_with_system_candidates(
+                &old_sysroot,
+                host,
+                &[],
+                &[],
+                &[old_lld_link.as_path(), good_lld_link.as_path()],
+            ),
+            ProbedLldBins {
+                gnu_lld_bin: Some(old_rust_lld.clone()),
+                darwin_lld_bin: Some(old_rust_lld),
+                msvc_lld_bin: Some(good_lld_link),
+            }
+        );
     }
 }

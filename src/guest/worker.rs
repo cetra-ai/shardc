@@ -45,7 +45,7 @@ use crate::worker::sandbox::SandboxManager;
 use crate::worker::seccomp::SeccompMode;
 use crate::worker::toolchain::{
     detect_glibc_version, discover_darwin_dsymutil, discover_darwin_llvm_ar, is_darwin_target,
-    probe_lld_bins_for_toolchain,
+    is_windows_msvc_target, probe_msvc_lld_for_toolchain, probe_non_msvc_lld_bins_for_toolchain,
 };
 
 #[derive(Debug, Clone)]
@@ -1209,11 +1209,23 @@ async fn execute_rustc_job(
     };
 
     let sysroot_lld = if link_mode == LinkMode::ClientVirtualSysroot {
-        let probed = probe_lld_bins_for_toolchain(&sysroot, &req.host_triple);
-        let lld_bin = if is_darwin_target(&req.target_triple) {
-            probed.darwin_lld_bin
+        let lld_bin = if is_windows_msvc_target(&req.target_triple) {
+            let sysroot_c = sysroot.clone();
+            let host_triple_c = req.host_triple.clone();
+            tokio::task::spawn_blocking(move || {
+                probe_msvc_lld_for_toolchain(&sysroot_c, &host_triple_c)
+            })
+            .await
+            .ok()
+            .flatten()
         } else {
-            probed.gnu_lld_bin
+            let (gnu_lld_bin, darwin_lld_bin) =
+                probe_non_msvc_lld_bins_for_toolchain(&sysroot, &req.host_triple);
+            if is_darwin_target(&req.target_triple) {
+                darwin_lld_bin
+            } else {
+                gnu_lld_bin
+            }
         };
         match lld_bin {
             None => None,

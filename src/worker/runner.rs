@@ -2071,6 +2071,8 @@ fn aggregate_toolchain_infos(
                 allow_sysroot_lld && tc.info.supports_sysroot_lld_linking;
             aggregated[idx].supports_darwin_lld_linking |=
                 allow_sysroot_lld && tc.info.supports_darwin_lld_linking;
+            aggregated[idx].supports_msvc_lld_linking |=
+                allow_sysroot_lld && tc.info.supports_msvc_lld_linking;
             aggregated[idx].bitcode_sharding_supported |= tc.info.bitcode_sharding_supported;
             aggregated[idx].parallel_frontend_supported |= tc.info.parallel_frontend_supported;
             aggregated[idx].cranelift_supported |= tc.info.cranelift_supported;
@@ -2094,6 +2096,8 @@ fn aggregate_toolchain_infos(
                 allow_sysroot_lld && info.supports_sysroot_lld_linking;
             info.supports_darwin_lld_linking =
                 allow_sysroot_lld && info.supports_darwin_lld_linking;
+            info.supports_msvc_lld_linking =
+                allow_sysroot_lld && info.supports_msvc_lld_linking;
             info.rustdoc_supported = allow_rustdoc && info.rustdoc_supported;
             let mut dedup_targets = Vec::with_capacity(info.target_triples.len());
             for triple in info.target_triples {
@@ -2640,8 +2644,11 @@ fn apply_guest_capabilities_to_toolchain(
         sysroot_dir.is_some_and(|s| tc.lld_bin.as_ref().is_some_and(|p| p.starts_with(s)));
     let has_bundled_darwin_lld = sysroot_dir
         .is_some_and(|s| tc.darwin_lld_bin.as_ref().is_some_and(|p| p.starts_with(s)));
+    let has_bundled_msvc_lld = sysroot_dir
+        .is_some_and(|s| tc.msvc_lld_bin.as_ref().is_some_and(|p| p.starts_with(s)));
     tc.info.supports_sysroot_lld_linking = has_bundled_gnu_lld || caps.supports_gnu_lld;
     tc.info.supports_darwin_lld_linking = has_bundled_darwin_lld || caps.supports_darwin_lld;
+    tc.info.supports_msvc_lld_linking = has_bundled_msvc_lld || caps.supports_msvc_lld;
     tc.info.rustdoc_supported = false;
     tc.rustdoc_bin = None;
 }
@@ -3071,8 +3078,10 @@ async fn run_worker_inner(
         for tc in &mut discovered {
             tc.info.supports_sysroot_lld_linking = false;
             tc.info.supports_darwin_lld_linking = false;
+            tc.info.supports_msvc_lld_linking = false;
             tc.lld_bin = None;
             tc.darwin_lld_bin = None;
+            tc.msvc_lld_bin = None;
         }
     }
     if !allow_rustdoc {
@@ -4362,8 +4371,10 @@ async fn run_worker_inner(
                                             if !allow_sysroot_lld {
                                                 tc.info.supports_sysroot_lld_linking = false;
                                                 tc.info.supports_darwin_lld_linking = false;
+                                                tc.info.supports_msvc_lld_linking = false;
                                                 tc.lld_bin = None;
                                                 tc.darwin_lld_bin = None;
+                                                tc.msvc_lld_bin = None;
                                             }
                                             if !allow_rustdoc {
                                                 tc.info.rustdoc_supported = false;
@@ -7604,6 +7615,7 @@ fn find_matching_toolchain_inner(
     let require_clippy = crate::action_key::request_requires_clippy(req);
     let require_rustdoc = crate::action_key::request_requires_rustdoc(req);
     let require_darwin_lld = crate::worker::toolchain::is_darwin_target(&req.target_triple);
+    let require_msvc_lld = crate::worker::toolchain::is_windows_msvc_target(&req.target_triple);
     let matches = |tc: &&DiscoveredToolchain, require_host: bool| -> bool {
         tc.info.rustc_release == req.rustc_release
             && tc.info.commit_hash == req.rustc_commit_hash
@@ -7628,6 +7640,9 @@ fn find_matching_toolchain_inner(
                     tc.info.supports_darwin_lld_linking
                         && (is_microvm
                             || tc.darwin_lld_bin.as_ref().is_some_and(|p| p.is_file()))
+                } else if require_msvc_lld {
+                    tc.info.supports_msvc_lld_linking
+                        && (is_microvm || tc.msvc_lld_bin.as_ref().is_some_and(|p| p.is_file()))
                 } else {
                     tc.info.supports_sysroot_lld_linking
                         && (is_microvm || tc.lld_bin.as_ref().is_some_and(|p| p.is_file()))
@@ -7662,6 +7677,8 @@ fn find_matching_toolchain_inner(
                     cgu_plugin_path: tc.cgu_plugin_path.clone(),
                     lld_bin: if require_lld && require_darwin_lld {
                         tc.darwin_lld_bin.clone()
+                    } else if require_lld && require_msvc_lld {
+                        tc.msvc_lld_bin.clone()
                     } else {
                         tc.lld_bin.clone()
                     },
@@ -9503,6 +9520,7 @@ mod tests {
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -9517,6 +9535,7 @@ mod tests {
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -9619,6 +9638,7 @@ mod tests {
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         };
@@ -9922,6 +9942,7 @@ mod tests {
             cgu_plugin_path: supported.then(|| PathBuf::from("/tmp/libshardc_codegen.so")),
             lld_bin: supported.then(|| PathBuf::from("/tmp/rust-lld")),
             darwin_lld_bin: supported.then(|| PathBuf::from("/tmp/rust-lld")),
+            msvc_lld_bin: None,
             llvm_lib_path: supported.then(|| PathBuf::from("/tmp/libLLVM.so.22")),
             rustup_toolchain_name: None,
         };
@@ -10008,6 +10029,7 @@ mod tests {
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         };
@@ -10062,6 +10084,7 @@ mod tests {
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         };
@@ -10116,6 +10139,7 @@ mod tests {
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         };
@@ -10194,6 +10218,7 @@ mod tests {
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             }
@@ -10294,6 +10319,7 @@ mod tests {
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             }
@@ -10410,6 +10436,7 @@ mod tests {
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -10438,6 +10465,7 @@ mod tests {
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -10466,6 +10494,7 @@ mod tests {
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
@@ -10515,6 +10544,7 @@ mod tests {
             cgu_plugin_path: plugin,
             lld_bin: None,
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         };
@@ -11516,6 +11546,7 @@ mod tests {
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         };
@@ -11600,6 +11631,7 @@ mod tests {
             cgu_plugin_path: None,
             lld_bin: Some(real_lld.clone()),
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         }];
@@ -11697,6 +11729,7 @@ mod tests {
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         };
@@ -11892,6 +11925,7 @@ mod tests {
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         };
@@ -12910,6 +12944,7 @@ mod tests {
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: Some(llvm_lib.clone()),
             rustup_toolchain_name: None,
         };
@@ -13875,6 +13910,7 @@ mod tests {
             cgu_plugin_path: None,
             lld_bin: Some(lld_path.clone()),
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         };
@@ -13890,6 +13926,7 @@ mod tests {
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: Some(llvm_path.clone()),
             rustup_toolchain_name: None,
         };
@@ -13905,6 +13942,7 @@ mod tests {
             cgu_plugin_path: None,
             lld_bin: Some(lld_path.clone()),
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: Some(llvm_path.clone()),
             rustup_toolchain_name: None,
         };
@@ -16111,6 +16149,7 @@ mod tests {
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: name.map(ToString::to_string),
         };
@@ -16344,6 +16383,7 @@ mod tests {
                 cgu_plugin_path: None,
                 lld_bin: None,
                 darwin_lld_bin: None,
+                msvc_lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: Some(name.to_string()),
             }
@@ -16533,6 +16573,7 @@ mod tests {
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: None,
         };
@@ -16567,6 +16608,81 @@ mod tests {
         assert_eq!(
             find_matching_toolchain(&toolchains, &non_wasm_req, false),
             None
+        );
+    }
+
+    #[test]
+    fn find_matching_toolchain_selects_msvc_lld_bin_for_windows_msvc_virtual_sysroot() {
+        let dir = tempfile::tempdir().unwrap();
+        let gnu_lld = dir.path().join("ld.lld");
+        let msvc_lld = dir.path().join("lld-link");
+        std::fs::write(&gnu_lld, b"gnu").unwrap();
+        std::fs::write(&msvc_lld, b"msvc").unwrap();
+
+        let make_tc = |supports_msvc: bool, msvc_bin: Option<PathBuf>| DiscoveredToolchain {
+            info: ToolchainInfo {
+                rustc_release: "1.88.0".to_string(),
+                commit_hash: "6b00bc3880198600130e1cf62b8f8a93494488cc".to_string(),
+                commit_date: "2025-06-23".to_string(),
+                host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                llvm_version: "20.1.5".to_string(),
+                target_triples: vec![
+                    "x86_64-unknown-linux-gnu".to_string(),
+                    "x86_64-pc-windows-msvc".to_string(),
+                ],
+                cgu_sharding_supported: false,
+                supports_sysroot_lld_linking: true,
+                bitcode_sharding_supported: false,
+                llvm_targets: Vec::new(),
+                parallel_frontend_supported: false,
+                cranelift_supported: false,
+                supports_darwin_lld_linking: false,
+                supports_msvc_lld_linking: supports_msvc,
+                clippy_supported: false,
+                rustdoc_supported: false,
+            },
+            rustc_bin: PathBuf::from("/opt/x86_64/bin/rustc"),
+            clippy_bin: None,
+            rustdoc_bin: None,
+            cgu_plugin_path: None,
+            lld_bin: Some(gnu_lld.clone()),
+            darwin_lld_bin: None,
+            msvc_lld_bin: msvc_bin,
+            llvm_lib_path: None,
+            rustup_toolchain_name: None,
+        };
+
+        let msvc_req = ExecuteRequest {
+            rustc_release: "1.88.0".to_string(),
+            rustc_commit_hash: "6b00bc3880198600130e1cf62b8f8a93494488cc".to_string(),
+            host_triple: "x86_64-pc-windows-msvc".to_string(),
+            target_triple: "x86_64-pc-windows-msvc".to_string(),
+            llvm_version: "20.1.5".to_string(),
+            link_mode: LinkMode::ClientVirtualSysroot as i32,
+            ..Default::default()
+        };
+
+        // Toolchain with only GNU lld is rejected for x86_64-pc-windows-msvc.
+        assert_eq!(
+            find_matching_toolchain(&[make_tc(false, None)], &msvc_req, false),
+            None
+        );
+
+        // Toolchain with supports_msvc_lld_linking + existing msvc_lld_bin selects msvc_lld_bin.
+        let matched = find_matching_toolchain(
+            &[make_tc(true, Some(msvc_lld.clone()))],
+            &msvc_req,
+            false,
+        )
+        .expect("expected matching toolchain for windows-msvc virtual sysroot");
+        assert_eq!(matched.lld_bin, Some(msvc_lld));
+
+        // Missing on-disk msvc_lld_bin fails in linux-ns mode, but succeeds in microvm mode.
+        let missing = dir.path().join("missing-lld-link");
+        let tc_missing_file = vec![make_tc(true, Some(missing))];
+        assert_eq!(find_matching_toolchain(&tc_missing_file, &msvc_req, false), None);
+        assert!(
+            find_matching_toolchain_with_mode(&tc_missing_file, &msvc_req, false, true).is_some()
         );
     }
 }

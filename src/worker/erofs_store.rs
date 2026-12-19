@@ -941,6 +941,7 @@ mod tests {
             cgu_plugin_path: None,
             lld_bin: None,
             darwin_lld_bin: None,
+            msvc_lld_bin: None,
             llvm_lib_path: None,
             rustup_toolchain_name: rustup_name.map(ToString::to_string),
         }

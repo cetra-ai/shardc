@@ -637,6 +637,14 @@ mod linux_ops {
                 Path::new("/usr/bin/ld.lld").is_file() || Path::new("/bin/ld.lld").is_file();
             let supports_darwin_lld =
                 Path::new("/usr/bin/ld64.lld").is_file() || Path::new("/bin/ld64.lld").is_file();
+            let supports_msvc_lld = [Path::new("/usr/bin/lld-link"), Path::new("/bin/lld-link")]
+                .iter()
+                .any(|p| {
+                    p.is_file()
+                        && crate::worker::toolchain::verify_lld_link_supports_vfsoverlay_within_5s(
+                            p,
+                        )
+                });
 
             Ok(GuestCapabilities {
                 host_triple,
@@ -651,7 +659,7 @@ mod linux_ops {
                 supports_darwin_lld,
                 supports_real_ws_manifest: true,
                 supports_self_contained_linking: true,
-                supports_msvc_lld: false,
+                supports_msvc_lld,
             })
         }
 
