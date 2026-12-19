@@ -297,6 +297,11 @@ message ClusterStatus {
   // Coordinator-accepted client inline input caps (0/omitted on legacy coordinators -> 64 KiB / 512 KiB).
   uint64 max_inline_input_file_bytes = 15;
   uint64 max_inline_input_total_bytes = 16;
+  // Monotonic CAS eviction sequence number incremented whenever local CAS evicts >= 1
+  // non-S3-backed blob (0 on older coordinators or before any eviction).
+  uint64 cas_eviction_seq = 17;
+  // Per-instance Coordinator CAS epoch UUID (empty on older coordinators; rotates on restart/wipe).
+  string cas_epoch = 18;
 }
 
 message GetActionResultRequest {

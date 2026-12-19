@@ -19834,6 +19834,8 @@ esac
             latest_client_version: None,
             max_inline_input_file_bytes: 0,
             max_inline_input_total_bytes: 0,
+            cas_eviction_seq: 0,
+            cas_epoch: String::new(),
         };
 
         let snap = ClusterHostSnapshot::from_status(&linux_only);
@@ -20010,6 +20012,8 @@ esac
             latest_client_version: None,
             max_inline_input_file_bytes: 0,
             max_inline_input_total_bytes: 0,
+            cas_eviction_seq: 0,
+            cas_epoch: String::new(),
         };
         let snap = ClusterHostSnapshot::from_status(&status);
 
@@ -22576,6 +22580,8 @@ esac
                     latest_client_version: None,
                     max_inline_input_file_bytes: 0,
                     max_inline_input_total_bytes: 0,
+                    cas_eviction_seq: 0,
+                    cas_epoch: String::new(),
                 }))
             }
 
@@ -25256,6 +25262,8 @@ esac
                     latest_client_version: None,
                     max_inline_input_file_bytes: 0,
                     max_inline_input_total_bytes: 0,
+                    cas_eviction_seq: 0,
+                    cas_epoch: String::new(),
                 }))
             }
 
@@ -25712,6 +25720,8 @@ esac
             latest_client_version: None,
             max_inline_input_file_bytes: 0,
             max_inline_input_total_bytes: 0,
+            cas_eviction_seq: 0,
+            cas_epoch: String::new(),
         };
         assert_eq!(
             ClusterCapabilities::from_status(&empty),
@@ -25764,6 +25774,8 @@ esac
             latest_client_version: None,
             max_inline_input_file_bytes: 0,
             max_inline_input_total_bytes: 0,
+            cas_eviction_seq: 0,
+            cas_epoch: String::new(),
         };
         assert_eq!(
             ClusterCapabilities::from_status(&gated_status),
@@ -25887,6 +25899,8 @@ esac
             latest_client_version: None,
             max_inline_input_file_bytes: 0,
             max_inline_input_total_bytes: 0,
+            cas_eviction_seq: 0,
+            cas_epoch: String::new(),
         };
         assert_eq!(
             ClusterCapabilities::from_status(&mixed_status),
@@ -26154,6 +26168,8 @@ esac
             latest_client_version: None,
             max_inline_input_file_bytes: 0,
             max_inline_input_total_bytes: 0,
+            cas_eviction_seq: 0,
+            cas_epoch: String::new(),
         };
         let caps_none = ClusterCapabilities::from_status(&no_clippy_status);
         assert!(!caps_none.has_clippy_worker);
@@ -26290,6 +26306,8 @@ esac
             latest_client_version: None,
             max_inline_input_file_bytes: 0,
             max_inline_input_total_bytes: 0,
+            cas_eviction_seq: 0,
+            cas_epoch: String::new(),
         };
         let caps_none = ClusterCapabilities::from_status(&no_rustdoc_status);
         assert!(!caps_none.has_rustdoc_worker);
@@ -28056,6 +28074,8 @@ esac
                     latest_client_version: None,
                     max_inline_input_file_bytes: 0,
                     max_inline_input_total_bytes: 0,
+                    cas_eviction_seq: 0,
+                    cas_epoch: String::new(),
                 }))
             }
 
@@ -28348,6 +28368,8 @@ esac
                     latest_client_version: None,
                     max_inline_input_file_bytes: 0,
                     max_inline_input_total_bytes: 0,
+                    cas_eviction_seq: 0,
+                    cas_epoch: String::new(),
                 }))
             }
 
@@ -28659,6 +28681,8 @@ esac
                     latest_client_version: None,
                     max_inline_input_file_bytes: 0,
                     max_inline_input_total_bytes: 0,
+                    cas_eviction_seq: 0,
+                    cas_epoch: String::new(),
                 }))
             }
 
@@ -36209,6 +36233,8 @@ esac
                     latest_client_version: None,
                     max_inline_input_file_bytes: 0,
                     max_inline_input_total_bytes: 0,
+                    cas_eviction_seq: 0,
+                    cas_epoch: String::new(),
                 }))
             }
 

@@ -2307,6 +2307,8 @@ mod tests {
             latest_client_version: None,
             max_inline_input_file_bytes: 0,
             max_inline_input_total_bytes: 0,
+            cas_eviction_seq: 0,
+            cas_epoch: String::new(),
         };
 
         assert_eq!(
@@ -2551,6 +2553,8 @@ mod tests {
             latest_client_version: None,
             max_inline_input_file_bytes: 0,
             max_inline_input_total_bytes: 0,
+            cas_eviction_seq: 0,
+            cas_epoch: String::new(),
         };
 
         assert_eq!(
