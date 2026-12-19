@@ -1913,11 +1913,12 @@ fn canonicalize_msvc_flag_body(body: &str) -> Cow<'_, str> {
 }
 
 fn is_invalid_msvc_output_path(val: &str) -> bool {
+    let last_seg = val.rsplit(['/', '\\']).next().unwrap_or("");
     is_rejected_output_path(val)
         || val.ends_with('\\')
         || val.ends_with('/')
         || Path::new(val).file_name().is_none()
-        || Path::new(val).extension().is_none()
+        || Path::new(last_seg).extension().is_none_or(|e| e.is_empty())
 }
 
 pub(crate) fn classify_msvc_args(args: &[String]) -> MsvcClassification {
@@ -2013,7 +2014,9 @@ pub(crate) fn classify_msvc_args(args: &[String]) -> MsvcClassification {
                 i += 1;
                 continue;
             }
-            if body == "MP" || body.starts_with("MP") {
+            if let Some(rest) = body.strip_prefix("MP")
+                && rest.bytes().all(|b| b.is_ascii_digit())
+            {
                 i += 1;
                 continue;
             }
@@ -2271,59 +2274,58 @@ fn resolve_real_msvc_compiler(
         let mut discovered_from_vs = false;
         let mut maybe_overlay: Option<MsvcEnvOverlay> = None;
 
-        if compiler.is_none() || !has_include || !has_lib {
-            if let Ok(paths) =
+        if (compiler.is_none() || !has_include || !has_lib)
+            && let Ok(paths) =
                 crate::client::sysroot::windows_msvc::discover_windows_msvc_toolchain()
-            {
-                if compiler.is_none() {
-                    let candidate = paths.msvc_bin_x64.join("cl.exe");
-                    if candidate.is_file() {
-                        compiler = Some(candidate);
-                        discovered_from_vs = true;
+        {
+            if compiler.is_none() {
+                let candidate = paths.msvc_bin_x64.join("cl.exe");
+                if candidate.is_file() {
+                    compiler = Some(candidate);
+                    discovered_from_vs = true;
+                }
+            }
+            if compiler.is_some() && (discovered_from_vs || !has_include || !has_lib) {
+                let mut overlay = MsvcEnvOverlay::default();
+                if !has_include {
+                    let mut inc_dirs = Vec::with_capacity(1 + paths.sdk_include_dirs.len());
+                    inc_dirs.push(paths.msvc_include_dir.clone());
+                    inc_dirs.extend(paths.sdk_include_dirs.iter().cloned());
+                    if let Ok(joined) = std::env::join_paths(&inc_dirs) {
+                        overlay.include = Some(joined);
                     }
                 }
-                if compiler.is_some() && (discovered_from_vs || !has_include || !has_lib) {
-                    let mut overlay = MsvcEnvOverlay::default();
-                    if !has_include {
-                        let mut inc_dirs = Vec::with_capacity(1 + paths.sdk_include_dirs.len());
-                        inc_dirs.push(paths.msvc_include_dir.clone());
-                        inc_dirs.extend(paths.sdk_include_dirs.iter().cloned());
-                        if let Ok(joined) = std::env::join_paths(&inc_dirs) {
-                            overlay.include = Some(joined);
+                if !has_lib {
+                    let lib_dirs = [
+                        &paths.msvc_lib_x64,
+                        &paths.sdk_ucrt_lib_x64,
+                        &paths.sdk_um_lib_x64,
+                    ];
+                    if let Ok(joined) = std::env::join_paths(lib_dirs) {
+                        overlay.lib = Some(joined);
+                    }
+                }
+                if discovered_from_vs || overlay.include.is_some() || overlay.lib.is_some() {
+                    let new_path = match path_env.filter(|p| !p.is_empty()) {
+                        Some(existing) => {
+                            let mut dirs = vec![paths.msvc_bin_x64.clone()];
+                            dirs.extend(std::env::split_paths(existing));
+                            std::env::join_paths(&dirs).unwrap_or_else(|_| {
+                                let mut combined = paths.msvc_bin_x64.clone().into_os_string();
+                                combined.push(";");
+                                combined.push(existing);
+                                combined
+                            })
                         }
-                    }
-                    if !has_lib {
-                        let lib_dirs = [
-                            &paths.msvc_lib_x64,
-                            &paths.sdk_ucrt_lib_x64,
-                            &paths.sdk_um_lib_x64,
-                        ];
-                        if let Ok(joined) = std::env::join_paths(lib_dirs) {
-                            overlay.lib = Some(joined);
-                        }
-                    }
-                    if discovered_from_vs || overlay.include.is_some() || overlay.lib.is_some() {
-                        let new_path = match path_env.filter(|p| !p.is_empty()) {
-                            Some(existing) => {
-                                let mut dirs = vec![paths.msvc_bin_x64.clone()];
-                                dirs.extend(std::env::split_paths(existing));
-                                std::env::join_paths(&dirs).unwrap_or_else(|_| {
-                                    let mut combined = paths.msvc_bin_x64.clone().into_os_string();
-                                    combined.push(";");
-                                    combined.push(existing);
-                                    combined
-                                })
-                            }
-                            None => paths.msvc_bin_x64.clone().into_os_string(),
-                        };
-                        overlay.path = Some(new_path);
-                    }
-                    if overlay.include.is_some()
-                        || overlay.lib.is_some()
-                        || overlay.path.is_some()
-                    {
-                        maybe_overlay = Some(overlay);
-                    }
+                        None => paths.msvc_bin_x64.clone().into_os_string(),
+                    };
+                    overlay.path = Some(new_path);
+                }
+                if overlay.include.is_some()
+                    || overlay.lib.is_some()
+                    || overlay.path.is_some()
+                {
+                    maybe_overlay = Some(overlay);
                 }
             }
         }
@@ -2331,7 +2333,7 @@ fn resolve_real_msvc_compiler(
         let compiler = compiler.ok_or_else(|| {
             anyhow::anyhow!("failed to locate real MSVC cl.exe on PATH or via Visual Studio discovery")
         })?;
-        return Ok((compiler, maybe_overlay));
+        Ok((compiler, maybe_overlay))
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -2416,6 +2418,8 @@ async fn probe_msvc_compiler_identity(
         .arg(&temp_path)
         .current_dir(cwd)
         .env_remove("SHARDC_AUTH_TOKEN")
+        .env_remove("CL")
+        .env_remove("_CL_")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2531,6 +2535,13 @@ pub(crate) fn compute_msvc_cc_cache_key(
     h.finalize().to_hex().to_string()
 }
 
+fn has_non_empty_msvc_cl_env(env: &HashMap<String, String>) -> bool {
+    env.iter().any(|(k, v)| {
+        (k.eq_ignore_ascii_case("CL") || k.eq_ignore_ascii_case("_CL_"))
+            && !v.trim().is_empty()
+    })
+}
+
 async fn run_msvc_cc_wrapper(
     config: &Config,
     args: &[String],
@@ -2548,6 +2559,21 @@ async fn run_msvc_cc_wrapper(
         || (!allow_local_c_cache && !allow_remote_c)
         || config.client.coordinator_url.trim().is_empty()
     {
+        return exec_local_passthrough_with_overlay(
+            &real_compiler,
+            args,
+            cwd,
+            msvc_env_overlay.as_ref(),
+        )
+        .await;
+    }
+
+    let env: HashMap<String, String> = std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect();
+
+    if has_non_empty_msvc_cl_env(&env) {
+        tracing::debug!("CL/_CL_ environment variable set; passing through to local cl.exe");
         return exec_local_passthrough_with_overlay(
             &real_compiler,
             args,
@@ -2631,9 +2657,6 @@ async fn run_msvc_cc_wrapper(
         }
     };
 
-    let env: HashMap<String, String> = std::env::vars_os()
-        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-        .collect();
     let roots = build_normalization_roots(cwd, &env);
     let normalized_pp = normalize_msvc_preprocessed_lines(&raw_preprocessed, &roots);
     let cache_key = (allow_local_c_cache && !inv.debuginfo_enabled).then(|| {
@@ -2853,6 +2876,11 @@ async fn run_msvc_cc_wrapper(
     let _ = write_stdio(&out.stdout, &out.stderr);
     let code = exit_code_from_status(out.status);
 
+    let diag_bytes = if out.stderr.is_empty() {
+        &out.stdout
+    } else {
+        &out.stderr
+    };
     if code == 0 {
         maybe_record_c_telemetry_span(
             config,
@@ -2867,7 +2895,7 @@ async fn run_msvc_cc_wrapper(
             "local_fallback",
             c_fallback_reason.as_deref(),
             code,
-            &out.stderr,
+            diag_bytes,
         )
         .await;
     } else {
@@ -2884,7 +2912,7 @@ async fn run_msvc_cc_wrapper(
             "",
             None,
             code,
-            &out.stderr,
+            diag_bytes,
         )
         .await;
     }
@@ -3045,6 +3073,8 @@ mod msvc_tests {
             sargs(&["/c", "/clang:-foo", "/Foout.obj", "src.c"]),
             sargs(&["/c", "/Fo", "dir\\", "src.c"]),
             sargs(&["/c", "/Fo:out", "src.c"]),
+            sargs(&["/c", "/Fo:out.", "src.c"]),
+            sargs(&["/c", "/MPfoo", "/Foout.obj", "src.c"]),
             sargs(&["/c", "/Foout.obj", "startup.asm"]),
         ] {
             assert!(
@@ -3144,6 +3174,25 @@ mod msvc_tests {
         assert_eq!(k1a, k1b);
         assert_ne!(k1a, k_ver);
         assert_ne!(k1a, k_flag);
+    }
+
+    #[test]
+    fn has_non_empty_msvc_cl_env_detects_case_insensitive_cl_and_underscore_cl() {
+        let mut env = HashMap::new();
+        assert!(!has_non_empty_msvc_cl_env(&env));
+
+        env.insert("CL".to_string(), "   \t ".to_string());
+        env.insert("_CL_".to_string(), "".to_string());
+        assert!(!has_non_empty_msvc_cl_env(&env));
+
+        for key in ["CL", "cl", "_CL_", "_cl_"] {
+            let mut active = HashMap::new();
+            active.insert(key.to_string(), "/DFOO=1".to_string());
+            assert!(
+                has_non_empty_msvc_cl_env(&active),
+                "expected {key} to trigger local bypass"
+            );
+        }
     }
 }
 
