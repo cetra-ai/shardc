@@ -4066,6 +4066,13 @@ fn build_script_event_meta(
 }
 
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CapturePublishOutcome {
+    Done,
+    PromoteToTier2,
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[allow(clippy::too_many_arguments)]
 async fn capture_and_publish_build_script_run(
     backend: &dyn BuildScriptCacheBackend,
@@ -4083,7 +4090,8 @@ async fn capture_and_publish_build_script_run(
     data_dir: &Path,
     allow_native_artifacts: bool,
     started_at: std::time::Instant,
-) {
+    can_promote_to_tier2: bool,
+) -> CapturePublishOutcome {
     use crate::client::daemon::BuildScriptTelemetryEvent;
 
     match capture_build_script_result(
@@ -4111,6 +4119,9 @@ async fn capture_and_publish_build_script_run(
                 .await;
         }
         Ok(CaptureBuildScriptOutcome::Disqualified(code)) => {
+            if code == "native_artifact_in_tier1" && can_promote_to_tier2 {
+                return CapturePublishOutcome::PromoteToTier2;
+            }
             maybe_log_build_script_disqualification(meta, code, &format!("capture({proto_tier:?})"));
             backend
                 .record_event_with_meta(
@@ -4135,7 +4146,7 @@ async fn capture_and_publish_build_script_run(
                         Some(build_script_event_meta(meta, proto_tier, started_at)),
                     )
                     .await;
-                return;
+                return CapturePublishOutcome::Done;
             }
             if result.encoded_len() > MAX_BUILD_SCRIPT_RESULT_BYTES {
                 backend
@@ -4146,7 +4157,7 @@ async fn capture_and_publish_build_script_run(
                         Some(build_script_event_meta(meta, proto_tier, started_at)),
                     )
                     .await;
-                return;
+                return CapturePublishOutcome::Done;
             }
             let concrete_key = compute_concrete_key(
                 manifest_key,
@@ -4222,6 +4233,7 @@ async fn capture_and_publish_build_script_run(
             }
         }
     }
+    CapturePublishOutcome::Done
 }
 
 /// Executes the full dual-manifest Tier 1 + Tier 2 lookup (local or connected remote with
@@ -4712,8 +4724,8 @@ pub async fn run_build_script_trampoline_with_backend(
                 && external_deps.is_empty()
                 && let Some(t1_key) = tier1_key.as_deref()
             {
-                // Case A: Tier 1 publish
-                capture_and_publish_build_script_run(
+                // Case A: Tier 1 publish (promote zero-dep native artifacts to Tier 2 when keyed)
+                let outcome = capture_and_publish_build_script_run(
                     backend,
                     &lookup.cache_epoch,
                     t1_key,
@@ -4729,14 +4741,38 @@ pub async fn run_build_script_trampoline_with_backend(
                     data_dir,
                     false,
                     started_at,
+                    tier2_key.is_some(),
                 )
                 .await;
+                if outcome == CapturePublishOutcome::PromoteToTier2
+                    && let Some(t2_key) = tier2_key.as_deref()
+                {
+                    let _ = capture_and_publish_build_script_run(
+                        backend,
+                        &lookup.cache_epoch,
+                        t2_key,
+                        crate::proto::BuildScriptTier::Tier2Observed,
+                        Vec::new(),
+                        out_dir,
+                        manifest_dir,
+                        &run,
+                        env,
+                        raw_env,
+                        meta,
+                        self_exe,
+                        data_dir,
+                        true,
+                        started_at,
+                        false,
+                    )
+                    .await;
+                }
             } else if let Some(t2_key) = tier2_key.as_deref() {
                 // Case B: Tier 2 publish (covers both Tier2Observed and pure Tier1Portable
                 // runs when tier1_key is None due to user LD_LIBRARY_PATH).
                 match finalize_observed_external_deps(external_deps, backend).await {
                     Ok(Some(finalized_deps)) => {
-                        capture_and_publish_build_script_run(
+                        let _ = capture_and_publish_build_script_run(
                             backend,
                             &lookup.cache_epoch,
                             t2_key,
@@ -4752,6 +4788,7 @@ pub async fn run_build_script_trampoline_with_backend(
                             data_dir,
                             true,
                             started_at,
+                            false,
                         )
                         .await;
                     }
@@ -10853,5 +10890,372 @@ fn main() {
             assert_eq!(m.crate_version, "4.0.0");
             assert_eq!(m.tier, crate::proto::BuildScriptTier::Tier1Portable as i32);
         }
+    }
+
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[tokio::test]
+    async fn trampoline_promotes_zero_dep_native_artifact_from_tier1_to_tier2_when_fingerprint_available() {
+        use crate::client::daemon::{BuildScriptHitSource, BuildScriptTelemetryEvent};
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct PromoteMockBackend {
+            manifests: Mutex<HashMap<String, Vec<Vec<u8>>>>,
+            results: Mutex<HashMap<String, crate::proto::BuildScriptResult>>,
+            cas: Mutex<HashMap<String, Vec<u8>>>,
+            publish_calls: Mutex<usize>,
+            events: Mutex<Vec<BuildScriptTelemetryEvent>>,
+        }
+
+        #[async_trait::async_trait]
+        impl BuildScriptCacheBackend for PromoteMockBackend {
+            async fn lookup_manifest(
+                &self,
+                tier1_manifest_key: Option<&str>,
+                tier2_manifest_key: Option<&str>,
+            ) -> anyhow::Result<ManifestLookupResult> {
+                let manifests = self.manifests.lock().unwrap();
+                Ok(ManifestLookupResult {
+                    tier1_variants_zstd: tier1_manifest_key
+                        .and_then(|k| manifests.get(k).cloned())
+                        .unwrap_or_default(),
+                    tier2_variants_zstd: tier2_manifest_key
+                        .and_then(|k| manifests.get(k).cloned())
+                        .unwrap_or_default(),
+                    cache_epoch: "epoch-promote".to_string(),
+                    inline_fast_path: None,
+                })
+            }
+            async fn fetch_result(
+                &self,
+                _cache_epoch: &str,
+                key: &str,
+            ) -> anyhow::Result<
+                Option<(
+                    crate::proto::BuildScriptResult,
+                    Vec<u8>,
+                    BuildScriptHitSource,
+                )>,
+            > {
+                let Some(res) = self.results.lock().unwrap().get(key).cloned() else {
+                    return Ok(None);
+                };
+                let Some(blob) = self.cas.lock().unwrap().get(&res.out_dir_tree_digest).cloned()
+                else {
+                    return Ok(None);
+                };
+                Ok(Some((res, blob, BuildScriptHitSource::Local)))
+            }
+            async fn publish(
+                &self,
+                _cache_epoch: &str,
+                manifest_key: &str,
+                variant_zstd: Vec<u8>,
+                concrete_key: &str,
+                result: crate::proto::BuildScriptResult,
+                zstd_tree_bytes: Vec<u8>,
+            ) -> anyhow::Result<(bool, bool)> {
+                *self.publish_calls.lock().unwrap() += 1;
+                self.cas
+                    .lock()
+                    .unwrap()
+                    .insert(result.out_dir_tree_digest.clone(), zstd_tree_bytes);
+                self.results
+                    .lock()
+                    .unwrap()
+                    .insert(concrete_key.to_string(), result);
+                self.manifests
+                    .lock()
+                    .unwrap()
+                    .entry(manifest_key.to_string())
+                    .or_default()
+                    .push(variant_zstd);
+                Ok((true, false))
+            }
+            async fn record_event(&self, event: BuildScriptTelemetryEvent) {
+                self.events.lock().unwrap().push(event);
+            }
+            async fn hash_files(&self, paths: &[PathBuf]) -> anyhow::Result<Vec<Option<String>>> {
+                Ok(paths
+                    .iter()
+                    .map(|p| {
+                        fs::read(p)
+                            .ok()
+                            .map(|b| blake3::hash(&b).to_hex().to_string())
+                    })
+                    .collect())
+            }
+            async fn get_host_glibc(&self) -> anyhow::Result<Option<(u32, u32)>> {
+                Ok(None)
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let out_clean_1 = tmp.path().join("out_clean_1");
+        let out_clean_2 = tmp.path().join("out_clean_2");
+        let out_no_fp = tmp.path().join("out_no_fp");
+        let out_leak = tmp.path().join("out_leak");
+        let manifest_dir = tmp.path().join("crate");
+        let priv_dir = tmp.path().join("priv");
+        for d in [
+            &out_clean_1,
+            &out_clean_2,
+            &out_no_fp,
+            &out_leak,
+            &manifest_dir,
+            &priv_dir,
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        let probe_rs = tmp.path().join("pure_native_probe.rs");
+        let probe_exe = tmp.path().join("pure_native_probe");
+        fs::write(
+            &probe_rs,
+            r#"use std::{fs, path::PathBuf};
+fn main() {
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    if std::env::var_os("LEAK_OUT_DIR").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        fs::write(
+            out.join("libleak.a"),
+            format!("!<arch>\ntruncated-header-{}\n", out.display()),
+        )
+        .unwrap();
+    } else {
+        fs::write(out.join("libpure.a"), b"!<arch>\n").unwrap();
+    }
+    println!("cargo::rustc-link-lib=static=pure");
+}
+"#,
+        )
+        .unwrap();
+        let rustc_out = std::process::Command::new("rustc")
+            .arg(&probe_rs)
+            .arg("-o")
+            .arg(&probe_exe)
+            .output()
+            .unwrap();
+        assert!(
+            rustc_out.status.success(),
+            "rustc pure_native_probe failed: {}",
+            String::from_utf8_lossy(&rustc_out.stderr)
+        );
+
+        let self_exe = tmp.path().join("shardc");
+        let data_dir = tmp.path().join("data");
+        let client_bin_dir = data_dir.join("client").join("bin");
+        let fp = HostToolchainFingerprint {
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            glibc: Some((2, 39)),
+            cc_identity: None,
+            cxx_identity: None,
+            ar_fingerprint: None,
+        };
+
+        let make_obs_cfg = |out_dir: &Path, real_bin: &Path| {
+            crate::client::build_script_observer::ObserverConfig {
+                manifest_dir: manifest_dir.clone(),
+                out_dir: out_dir.to_path_buf(),
+                private_tmp_parent: priv_dir.clone(),
+                real_binary_path: real_bin.to_path_buf(),
+                rustc_sysroot: None,
+                cargo_host_target_lib_dirs: Vec::new(),
+                relocatable_dep_roots: Vec::new(),
+                shardc_readonly_paths: Vec::new(),
+                shardc_rw_dirs: Vec::new(),
+                shardc_staging_dir: None,
+                daemon_socket_path: None,
+                daemon_socket_parent_dir: None,
+                outer_path_entries: Vec::new(),
+                allow_tier2: false,
+            }
+        };
+
+        // 1. Clean zero-dep native artifact with host_fingerprint = Some(...) promotes to Tier 2
+        //    and hits Tier 2 on Run 2 without re-executing.
+        let meta_clean = sample_stub_meta("demo_pure_native", &"91".repeat(32));
+        let env_clean = HashMap::new();
+        let expected_t1_key = compute_tier1_manifest_key(&meta_clean, &env_clean, &[]).unwrap();
+        let expected_t2_key = compute_tier2_manifest_key(
+            &meta_clean,
+            &env_clean,
+            &[],
+            &fp,
+            &client_bin_dir,
+            &self_exe,
+        )
+        .unwrap();
+        assert_ne!(expected_t1_key, expected_t2_key);
+
+        let raw_env_clean_1 = vec![(
+            OsString::from("OUT_DIR"),
+            out_clean_1.as_os_str().to_os_string(),
+        )];
+        let backend = PromoteMockBackend::default();
+        let code1 = run_build_script_trampoline_with_backend(
+            &backend,
+            &meta_clean,
+            &probe_exe,
+            &probe_exe,
+            &[],
+            &manifest_dir,
+            &out_clean_1,
+            &manifest_dir,
+            &env_clean,
+            &raw_env_clean_1,
+            &self_exe,
+            &data_dir,
+            &[],
+            make_obs_cfg(&out_clean_1, &probe_exe),
+            Some(&fp),
+            &client_bin_dir,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code1, 0);
+        assert_eq!(*backend.publish_calls.lock().unwrap(), 1);
+        assert_eq!(
+            backend.events.lock().unwrap().as_slice(),
+            &[
+                BuildScriptTelemetryEvent::Miss,
+                BuildScriptTelemetryEvent::Published,
+            ]
+        );
+        {
+            let manifests = backend.manifests.lock().unwrap();
+            assert!(
+                !manifests.contains_key(&expected_t1_key),
+                "must NOT publish under tier1_key"
+            );
+            let t2_variants = manifests
+                .get(&expected_t2_key)
+                .expect("must publish under tier2_key");
+            assert_eq!(t2_variants.len(), 1);
+            let variant = decode_manifest_variant_zstd(&t2_variants[0]).unwrap();
+            assert_eq!(
+                variant.tier,
+                crate::proto::BuildScriptTier::Tier2Observed as i32
+            );
+            assert!(variant.observed_external_deps.is_empty());
+
+            let results = backend.results.lock().unwrap();
+            assert_eq!(results.len(), 1);
+            let res = results.values().next().unwrap();
+            assert_eq!(res.tier, crate::proto::BuildScriptTier::Tier2Observed as i32);
+        }
+
+        // Run 2 hits Tier 2 without executing /bin/false.
+        backend.events.lock().unwrap().clear();
+        let raw_env_clean_2 = vec![(
+            OsString::from("OUT_DIR"),
+            out_clean_2.as_os_str().to_os_string(),
+        )];
+        let code2 = run_build_script_trampoline_with_backend(
+            &backend,
+            &meta_clean,
+            Path::new("/bin/false"),
+            Path::new("/bin/false"),
+            &[],
+            &manifest_dir,
+            &out_clean_2,
+            &manifest_dir,
+            &env_clean,
+            &raw_env_clean_2,
+            &self_exe,
+            &data_dir,
+            &[],
+            make_obs_cfg(&out_clean_2, Path::new("/bin/false")),
+            Some(&fp),
+            &client_bin_dir,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code2, 0);
+        assert_eq!(fs::read(out_clean_2.join("libpure.a")).unwrap(), b"!<arch>\n");
+        assert_eq!(
+            backend.events.lock().unwrap().as_slice(),
+            &[BuildScriptTelemetryEvent::LocalHit]
+        );
+
+        // 2. Same pure build script with host_fingerprint = None (tier2_key == None)
+        //    disqualifies with native_artifact_in_tier1 and does NOT publish.
+        let backend_no_fp = PromoteMockBackend::default();
+        let meta_no_fp = sample_stub_meta("demo_pure_native_nofp", &"92".repeat(32));
+        let raw_env_no_fp = vec![(
+            OsString::from("OUT_DIR"),
+            out_no_fp.as_os_str().to_os_string(),
+        )];
+        let code_no_fp = run_build_script_trampoline_with_backend(
+            &backend_no_fp,
+            &meta_no_fp,
+            &probe_exe,
+            &probe_exe,
+            &[],
+            &manifest_dir,
+            &out_no_fp,
+            &manifest_dir,
+            &env_clean,
+            &raw_env_no_fp,
+            &self_exe,
+            &data_dir,
+            &[],
+            make_obs_cfg(&out_no_fp, &probe_exe),
+            None,
+            &client_bin_dir,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code_no_fp, 0);
+        assert_eq!(*backend_no_fp.publish_calls.lock().unwrap(), 0);
+        assert_eq!(
+            backend_no_fp.events.lock().unwrap().as_slice(),
+            &[BuildScriptTelemetryEvent::Disqualified {
+                reason: "native_artifact_in_tier1".to_string(),
+            }]
+        );
+
+        // 3. Zero-dep build script writing a .a archive with OUT_DIR bytes with
+        //    host_fingerprint = Some(...) promotes to Tier 2 scan and fails closed
+        //    with native_artifact_path_leak and zero publishes.
+        let backend_leak = PromoteMockBackend::default();
+        let meta_leak = sample_stub_meta("demo_pure_native_leak", &"93".repeat(32));
+        let mut env_leak = HashMap::new();
+        env_leak.insert("LEAK_OUT_DIR".to_string(), "1".to_string());
+        let raw_env_leak = vec![
+            (OsString::from("LEAK_OUT_DIR"), OsString::from("1")),
+            (
+                OsString::from("OUT_DIR"),
+                out_leak.as_os_str().to_os_string(),
+            ),
+        ];
+        let code_leak = run_build_script_trampoline_with_backend(
+            &backend_leak,
+            &meta_leak,
+            &probe_exe,
+            &probe_exe,
+            &[],
+            &manifest_dir,
+            &out_leak,
+            &manifest_dir,
+            &env_leak,
+            &raw_env_leak,
+            &self_exe,
+            &data_dir,
+            &[],
+            make_obs_cfg(&out_leak, &probe_exe),
+            Some(&fp),
+            &client_bin_dir,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code_leak, 0);
+        assert_eq!(*backend_leak.publish_calls.lock().unwrap(), 0);
+        assert_eq!(
+            backend_leak.events.lock().unwrap().as_slice(),
+            &[BuildScriptTelemetryEvent::Disqualified {
+                reason: "native_artifact_path_leak".to_string(),
+            }]
+        );
     }
 }

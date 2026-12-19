@@ -1159,9 +1159,11 @@ fn main() {{
     assert_eq!(decoded_t1.tier, BuildScriptTier::Tier1Portable as i32);
     assert_eq!(decoded_t2.tier, BuildScriptTier::Tier2Observed as i32);
 
-    // 5a. Pure Tier 1 native-artifact gate: a pure Tier 1 build.rs writing libfoo.a
-    // enters Case A (`allow_native_artifacts = false`), is disqualified with
-    // `native_artifact_in_tier1`, and is NOT cached.
+    // 5a. Pure Tier 1 -> Tier 2 promotion for zero-dep native artifacts:
+    // a pure Tier 1 build.rs writing clean `libfoo.a` enters Case A, triggers
+    // `native_artifact_in_tier1` capture, promotes to Tier 2 (`allow_native_artifacts = true`),
+    // publishes under the Tier 2 manifest (not Tier 1) with 0 disqualifications,
+    // and hits cache cleanly on Run 2.
     let tier1_native_build_rs = r#"use std::fs;
 use std::path::PathBuf;
 
@@ -1184,38 +1186,82 @@ fn main() {
 
     let s_before_t1_gate = ta.info().await.build_script_stats;
     let res_t1n_1 = ta.run_stub(&ta_t1_native, &out_t1n_1, &[]).await;
-    assert!(res_t1n_1.status.success());
-    assert!(out_t1n_1.join("libfoo.a").is_file());
+    assert!(
+        res_t1n_1.status.success(),
+        "tier1 native promote run 1 failed: {}",
+        String::from_utf8_lossy(&res_t1n_1.stderr)
+    );
+    assert_eq!(fs::read(out_t1n_1.join("libfoo.a")).unwrap(), b"!<arch>\n");
+    let stdout_t1n_1 = String::from_utf8(res_t1n_1.stdout).unwrap();
     let s_after_t1_gate_1 = ta.info().await.build_script_stats;
     assert_eq!(
         s_after_t1_gate_1.disqualifications,
-        s_before_t1_gate.disqualifications + 1
+        s_before_t1_gate.disqualifications
     );
+    assert_eq!(s_after_t1_gate_1.misses, s_before_t1_gate.misses + 1);
+    assert_eq!(s_after_t1_gate_1.published, s_before_t1_gate.published + 1);
+
+    let t1n_t1_key = ta
+        .tier1_manifest_key(&ta_t1_native, &out_t1n_1, &[])
+        .unwrap();
+    let t1n_host_profile = PathBuf::from(&ta_t1_native.meta.host_target_profile_dir);
+    let t1n_lib_dirs = vec![t1n_host_profile.join("deps"), t1n_host_profile];
+    let mut t1n_env = ta.base_exec_env(&ta_t1_native, &out_t1n_1);
+    if let Ok(path_val) = std::env::var("PATH") {
+        t1n_env.insert("PATH".to_string(), path_val);
+    }
+    let t1n_fp = probe_host_toolchain_fingerprint(
+        &ta.config,
+        &ta_t1_native.meta,
+        &t1n_env,
+        &ta_t1_native.manifest_dir,
+        &TestProbeBackend(&ta.daemon_client),
+        &ta.config.client_bin_dir(),
+        Path::new(SHARDC_BIN),
+    )
+    .await;
+    let t1n_t2_key = compute_tier2_manifest_key(
+        &ta_t1_native.meta,
+        &t1n_env,
+        &t1n_lib_dirs,
+        &t1n_fp,
+        &ta.config.client_bin_dir(),
+        Path::new(SHARDC_BIN),
+    )
+    .unwrap();
+    let t1n_lookup = ta
+        .daemon_client
+        .lookup_build_script_manifest(&coord.coord_url, &t1n_t1_key, &t1n_t2_key)
+        .await
+        .unwrap();
     assert!(
-        s_after_t1_gate_1
-            .disqualification_reasons
-            .get("native_artifact_in_tier1")
-            >= Some(&1)
+        t1n_lookup.tier1_variants_zstd.is_empty(),
+        "promoted native artifact must NOT publish under Tier 1 manifest"
     );
-    assert_eq!(s_after_t1_gate_1.published, s_before_t1_gate.published);
+    assert_eq!(t1n_lookup.tier2_variants_zstd.len(), 1);
+    let decoded_t1n_t2 = decode_manifest_variant_zstd(&t1n_lookup.tier2_variants_zstd[0]).unwrap();
+    assert_eq!(decoded_t1n_t2.tier, BuildScriptTier::Tier2Observed as i32);
+    assert!(decoded_t1n_t2.observed_external_deps.is_empty());
 
     let res_t1n_2 = ta.run_stub(&ta_t1_native, &out_t1n_2, &[]).await;
-    assert!(res_t1n_2.status.success());
-    assert!(out_t1n_2.join("libfoo.a").is_file());
+    assert!(
+        res_t1n_2.status.success(),
+        "tier1 native promote run 2 failed: {}",
+        String::from_utf8_lossy(&res_t1n_2.stderr)
+    );
+    assert_eq!(fs::read(out_t1n_2.join("libfoo.a")).unwrap(), b"!<arch>\n");
+    assert_eq!(String::from_utf8(res_t1n_2.stdout).unwrap(), stdout_t1n_1);
     let s_after_t1_gate_2 = ta.info().await.build_script_stats;
     assert_eq!(
         s_after_t1_gate_2.disqualifications,
-        s_before_t1_gate.disqualifications + 2
+        s_after_t1_gate_1.disqualifications
     );
+    assert_eq!(s_after_t1_gate_2.misses, s_after_t1_gate_1.misses);
+    assert_eq!(s_after_t1_gate_2.published, s_after_t1_gate_1.published);
     assert_eq!(
-        s_after_t1_gate_2
-            .disqualification_reasons
-            .get("native_artifact_in_tier1")
-            .copied(),
-        Some(2)
+        s_after_t1_gate_2.local_hits,
+        s_after_t1_gate_1.local_hits + 1
     );
-    assert_eq!(s_after_t1_gate_2.misses, s_before_t1_gate.misses);
-    assert_eq!(s_after_t1_gate_2.local_hits, s_before_t1_gate.local_hits);
     assert_eq!(s_after_t1_gate_2.remote_hits, s_before_t1_gate.remote_hits);
 
     // 5b. Tier 2 native-artifact gate lifted: a Tier 2 build.rs writing a clean compiled
