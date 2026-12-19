@@ -1456,7 +1456,7 @@ pub fn try_collect_cargo_inputs_with_options(
     let effective_target = classified
         .target_triple
         .as_deref()
-        .or(crate::toolchain::native_host_default_target_triple())
+        .or_else(|| crate::toolchain::native_host_default_target_triple())
         .unwrap_or("");
     for dir in &classified.native_search_dirs {
         let dir_entries =
@@ -1774,7 +1774,7 @@ pub async fn try_collect_cargo_inputs_with_daemon_options(
     let effective_target = classified
         .target_triple
         .as_deref()
-        .or(crate::toolchain::native_host_default_target_triple())
+        .or_else(|| crate::toolchain::native_host_default_target_triple())
         .unwrap_or("");
     for dir in &classified.native_search_dirs {
         let dir_entries =
@@ -1811,9 +1811,16 @@ pub async fn try_collect_cargo_inputs_with_daemon_options(
         let digests: Vec<Option<String>> = match daemon.hash_files(&pending_paths).await {
             Ok(d) if d.len() == pending_files.len() => d,
             _ => tokio::task::spawn_blocking(move || {
+                let mut cache: HashMap<PathBuf, Option<String>> =
+                    HashMap::with_capacity(pending_paths.len());
+                for p in &pending_paths {
+                    if !cache.contains_key(p) {
+                        cache.insert(p.clone(), DagStore::hash_file(p).ok());
+                    }
+                }
                 pending_paths
                     .into_iter()
-                    .map(|p| DagStore::hash_file(&p).ok())
+                    .map(|p| cache.get(&p).and_then(|v| v.clone()))
                     .collect::<Vec<_>>()
             })
             .await

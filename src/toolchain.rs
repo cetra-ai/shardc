@@ -301,9 +301,11 @@ pub fn static_lib_candidate_filenames(
 
 /// Resolves a `-l static[+verbatim]=<name>` library inside `dir` for `target_triple`.
 /// Checks candidates in precedence order (`static_lib_candidate_filenames`):
-/// - Fast path: `dir.join(&cand).is_file()` returns `Some(cand)`.
-/// - On `windows-msvc` only: deterministic ASCII case-insensitive `read_dir` scan checking
-///   `entry.path().is_file()` (picking lexicographically smallest matching UTF-8 filename).
+/// - On Linux (case-sensitive): fast `dir.join(&cand).is_file()` returns `Some(cand)`, plus
+///   deterministic ASCII case-insensitive `read_dir` scan when `windows-msvc`.
+/// - On non-Linux (including case-insensitive Windows NTFS and macOS APFS): scans `read_dir(dir)`
+///   once and matches exact-case first, then ASCII case-insensitive when `windows-msvc`, falling
+///   back to `dir.join(&cand).is_file()` only when `read_dir` fails with `PermissionDenied`.
 pub fn find_static_lib_in_dir(
     dir: &Path,
     name: &str,
@@ -312,25 +314,67 @@ pub fn find_static_lib_in_dir(
 ) -> Option<String> {
     let candidates = static_lib_candidate_filenames(name, is_verbatim, target_triple);
     let allow_ci = is_windows_msvc_target(target_triple);
-    for cand in candidates {
-        if dir.join(&cand).is_file() {
-            return Some(cand);
+    #[cfg(not(target_os = "linux"))]
+    {
+        match std::fs::read_dir(dir) {
+            Ok(rd) => {
+                let mut entries: Vec<(String, std::path::PathBuf)> = rd
+                    .flatten()
+                    .filter_map(|e| {
+                        let fname = e.file_name().to_str()?.to_string();
+                        Some((fname, e.path()))
+                    })
+                    .collect();
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                for cand in &candidates {
+                    if let Some((fname, _)) = entries
+                        .iter()
+                        .find(|(fname, path)| fname == cand && path.is_file())
+                    {
+                        return Some(fname.clone());
+                    }
+                    if allow_ci
+                        && let Some((fname, _)) = entries
+                            .iter()
+                            .find(|(fname, path)| fname.eq_ignore_ascii_case(cand) && path.is_file())
+                    {
+                        return Some(fname.clone());
+                    }
+                }
+                return None;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
+            Err(_) => return None,
         }
-        if allow_ci && let Ok(rd) = std::fs::read_dir(dir) {
-            let mut matches: Vec<String> = rd
-                .flatten()
-                .filter_map(|e| {
-                    let fname = e.file_name().to_str()?.to_string();
-                    (fname.eq_ignore_ascii_case(&cand) && e.path().is_file()).then_some(fname)
-                })
-                .collect();
-            matches.sort();
-            if let Some(first) = matches.into_iter().next() {
-                return Some(first);
+        for cand in candidates {
+            if dir.join(&cand).is_file() {
+                return Some(cand);
             }
         }
+        return None;
     }
-    None
+    #[cfg(target_os = "linux")]
+    {
+        for cand in candidates {
+            if dir.join(&cand).is_file() {
+                return Some(cand);
+            }
+            if allow_ci && let Ok(rd) = std::fs::read_dir(dir) {
+                let mut matches: Vec<String> = rd
+                    .flatten()
+                    .filter_map(|e| {
+                        let fname = e.file_name().to_str()?.to_string();
+                        (fname.eq_ignore_ascii_case(&cand) && e.path().is_file()).then_some(fname)
+                    })
+                    .collect();
+                matches.sort();
+                if let Some(first) = matches.into_iter().next() {
+                    return Some(first);
+                }
+            }
+        }
+        None
+    }
 }
 
 pub(crate) const DEFAULT_DARWIN_DSYMUTIL_NAMES: &[&str] = &[
