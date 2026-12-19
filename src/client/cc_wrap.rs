@@ -1423,6 +1423,14 @@ async fn run_local_compile_captured(
     run_local_compile_captured_with_overlay(real_compiler, local_args, cwd, None).await
 }
 
+fn env_get_ascii_ci<'a>(env: &'a HashMap<String, String>, key: &str) -> Option<&'a str> {
+    env.get(key).map(String::as_str).or_else(|| {
+        env.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.as_str())
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn maybe_record_c_telemetry_span(
     config: &Config,
@@ -1442,18 +1450,16 @@ async fn maybe_record_c_telemetry_span(
     if !config.client.upload_build_telemetry || config.client.disable {
         return;
     }
-    let Some(build_id) = env
-        .get("SHARDC_BUILD_ID")
+    let Some(build_id) = env_get_ascii_ci(env, "SHARDC_BUILD_ID")
         .filter(|s| !s.is_empty())
-        .cloned()
+        .map(ToOwned::to_owned)
     else {
         return;
     };
 
-    let crate_name = env
-        .get("CARGO_PKG_NAME")
+    let crate_name = env_get_ascii_ci(env, "CARGO_PKG_NAME")
         .filter(|s| !s.is_empty())
-        .cloned()
+        .map(ToOwned::to_owned)
         .or_else(|| {
             input_path
                 .file_stem()
@@ -1465,14 +1471,8 @@ async fn maybe_record_c_telemetry_span(
 
     let cwd_norm = lexical_normalize(cwd);
     let cwd_str = cwd_norm.to_string_lossy();
-    let home_str = env
-        .get("HOME")
-        .map(String::as_str)
-        .or_else(|| {
-            env.iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("USERPROFILE"))
-                .map(|(_, v)| v.as_str())
-        })
+    let home_str = env_get_ascii_ci(env, "HOME")
+        .or_else(|| env_get_ascii_ci(env, "USERPROFILE"))
         .unwrap_or("");
     let prefixes = [(cwd_str.as_ref(), "<workspace>"), (home_str, "<home>")];
 
@@ -1953,6 +1953,7 @@ pub(crate) fn classify_msvc_args(args: &[String]) -> MsvcClassification {
                 || body.starts_with("FR")
                 || body.starts_with("Fr")
                 || body.starts_with("analyze")
+                || body.starts_with("DOC")
                 || body.starts_with("clang:")
                 || body.starts_with("imsvc")
             {
@@ -2052,6 +2053,7 @@ pub(crate) fn classify_msvc_args(args: &[String]) -> MsvcClassification {
                 || canon_body.starts_with("arch:")
                 || canon_body.starts_with("fp:")
                 || canon_body.starts_with("guard:")
+                || canon_body.starts_with("volatile:")
             {
                 preprocess_args.push(canon_flag.clone());
             }
@@ -2291,7 +2293,7 @@ fn resolve_real_msvc_compiler(
                     let mut inc_dirs = Vec::with_capacity(1 + paths.sdk_include_dirs.len());
                     inc_dirs.push(paths.msvc_include_dir.clone());
                     inc_dirs.extend(paths.sdk_include_dirs.iter().cloned());
-                    if let Ok(joined) = std::env::join_paths(&inc_dirs) {
+                    if let Ok(joined) = std::env::join_paths(inc_dirs) {
                         overlay.include = Some(joined);
                     }
                 }
@@ -2310,7 +2312,7 @@ fn resolve_real_msvc_compiler(
                         Some(existing) => {
                             let mut dirs = vec![paths.msvc_bin_x64.clone()];
                             dirs.extend(std::env::split_paths(existing));
-                            std::env::join_paths(&dirs).unwrap_or_else(|_| {
+                            std::env::join_paths(dirs).unwrap_or_else(|_| {
                                 let mut combined = paths.msvc_bin_x64.clone().into_os_string();
                                 combined.push(";");
                                 combined.push(existing);
@@ -2535,11 +2537,30 @@ pub(crate) fn compute_msvc_cc_cache_key(
     h.finalize().to_hex().to_string()
 }
 
+fn is_msvc_cl_env_pair(k: &OsStr, v: &OsStr) -> bool {
+    let is_cl_key = k
+        .to_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("CL") || s.eq_ignore_ascii_case("_CL_"));
+    if !is_cl_key {
+        return false;
+    }
+    match v.to_str() {
+        Some(s) => !s.trim().is_empty(),
+        None => !v.is_empty(),
+    }
+}
+
+fn has_non_empty_msvc_cl_env_os<I>(vars: I) -> bool
+where
+    I: IntoIterator<Item = (OsString, OsString)>,
+{
+    vars.into_iter().any(|(k, v)| is_msvc_cl_env_pair(&k, &v))
+}
+
+#[cfg(test)]
 fn has_non_empty_msvc_cl_env(env: &HashMap<String, String>) -> bool {
-    env.iter().any(|(k, v)| {
-        (k.eq_ignore_ascii_case("CL") || k.eq_ignore_ascii_case("_CL_"))
-            && !v.trim().is_empty()
-    })
+    env.iter()
+        .any(|(k, v)| is_msvc_cl_env_pair(OsStr::new(k), OsStr::new(v)))
 }
 
 async fn run_msvc_cc_wrapper(
@@ -2568,11 +2589,7 @@ async fn run_msvc_cc_wrapper(
         .await;
     }
 
-    let env: HashMap<String, String> = std::env::vars_os()
-        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-        .collect();
-
-    if has_non_empty_msvc_cl_env(&env) {
+    if has_non_empty_msvc_cl_env_os(std::env::vars_os()) {
         tracing::debug!("CL/_CL_ environment variable set; passing through to local cl.exe");
         return exec_local_passthrough_with_overlay(
             &real_compiler,
@@ -2582,6 +2599,10 @@ async fn run_msvc_cc_wrapper(
         )
         .await;
     }
+
+    let env: HashMap<String, String> = std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect();
 
     let inv = match classify_msvc_args(args) {
         MsvcClassification::Eligible(inv) => inv,
@@ -2972,6 +2993,7 @@ mod msvc_tests {
             "/EHsc",
             "/GR",
             "/arch:avx2",
+            "/VOLATILE:ISO",
             "/I",
             "inc",
             "/D",
@@ -2993,6 +3015,7 @@ mod msvc_tests {
                         "/EHsc",
                         "/GR",
                         "/arch:AVX2",
+                        "/volatile:iso",
                     ])
                 );
                 assert_eq!(
@@ -3003,6 +3026,7 @@ mod msvc_tests {
                         "/EHsc",
                         "/GR",
                         "/arch:AVX2",
+                        "/volatile:iso",
                         "/I",
                         "inc",
                         "/D",
@@ -3075,6 +3099,8 @@ mod msvc_tests {
             sargs(&["/c", "/Fo:out", "src.c"]),
             sargs(&["/c", "/Fo:out.", "src.c"]),
             sargs(&["/c", "/MPfoo", "/Foout.obj", "src.c"]),
+            sargs(&["/c", "/DOC", "/Foout.obj", "src.c"]),
+            sargs(&["/c", "/DOCout.xdc", "/Foout.obj", "src.c"]),
             sargs(&["/c", "/Foout.obj", "startup.asm"]),
         ] {
             assert!(
@@ -3192,6 +3218,13 @@ mod msvc_tests {
                 has_non_empty_msvc_cl_env(&active),
                 "expected {key} to trigger local bypass"
             );
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let non_utf8 = vec![(OsString::from("_CL_"), OsString::from_vec(vec![0xff]))];
+            assert!(has_non_empty_msvc_cl_env_os(non_utf8));
         }
     }
 }
