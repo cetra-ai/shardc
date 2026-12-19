@@ -1,5 +1,8 @@
 name: Windows Client CI
 
+env:
+  GIT_DEFAULT_HASH: sha256
+
 on:
   push:
     branches: [main]
@@ -20,7 +23,7 @@ jobs:
       SHARDC_DISABLE: "1"
       RUSTFLAGS: "-D warnings"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
