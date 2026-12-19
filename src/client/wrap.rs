@@ -4743,6 +4743,8 @@ pub struct LocalDaemonStatusJson {
     pub active_builds: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_scripts: Option<crate::client::daemon::BuildScriptCacheStats>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -4872,6 +4874,7 @@ async fn probe_local_daemon_status(config: &Config) -> LocalDaemonStatusJson {
             uptime_secs: None,
             active_builds: None,
             detail: Some("starts automatically on next build".to_string()),
+            build_scripts: None,
         };
     };
 
@@ -4879,13 +4882,21 @@ async fn probe_local_daemon_status(config: &Config) -> LocalDaemonStatusJson {
         .get_info(Duration::from_millis(500))
         .await
     {
-        Ok(info) => LocalDaemonStatusJson {
-            state: "running",
-            pid: Some(info.pid),
-            uptime_secs: Some(info.uptime_secs),
-            active_builds: Some(info.active_builds),
-            detail: None,
-        },
+        Ok(info) => {
+            let build_scripts = if info.build_script_stats.total_activity() > 0 {
+                Some(info.build_script_stats)
+            } else {
+                None
+            };
+            LocalDaemonStatusJson {
+                state: "running",
+                pid: Some(info.pid),
+                uptime_secs: Some(info.uptime_secs),
+                active_builds: Some(info.active_builds),
+                detail: None,
+                build_scripts,
+            }
+        }
         Err(
             crate::client::daemon::DaemonGetInfoError::NotRunning(_)
             | crate::client::daemon::DaemonGetInfoError::Io(_),
@@ -4895,6 +4906,7 @@ async fn probe_local_daemon_status(config: &Config) -> LocalDaemonStatusJson {
             uptime_secs: None,
             active_builds: None,
             detail: Some("starts automatically on next build".to_string()),
+            build_scripts: None,
         },
         Err(crate::client::daemon::DaemonGetInfoError::ProtocolMismatch(detail)) => {
             LocalDaemonStatusJson {
@@ -4903,6 +4915,7 @@ async fn probe_local_daemon_status(config: &Config) -> LocalDaemonStatusJson {
                 uptime_secs: None,
                 active_builds: None,
                 detail: Some(detail),
+                build_scripts: None,
             }
         }
     }
@@ -5110,6 +5123,28 @@ fn format_status_card(data: &StatusCardData, style: &crate::client::onboard::Cli
                 style.green, style.reset, style.dim, style.reset
             );
         }
+    }
+
+    if let Some(s) = data
+        .local_daemon
+        .build_scripts
+        .as_ref()
+        .filter(|s| s.total_activity() > 0)
+    {
+        let _ = writeln!(
+            out,
+            "  {}✓{} Build scripts   {} hits ({} local, {} remote) {}· {} miss · {} pub · {} disqual{}",
+            style.green,
+            style.reset,
+            s.local_hits + s.remote_hits,
+            s.local_hits,
+            s.remote_hits,
+            style.dim,
+            s.misses,
+            s.published,
+            s.disqualifications,
+            style.reset
+        );
     }
 
     // 6. Isolation & Priority
@@ -10208,6 +10243,7 @@ mod tests {
                 uptime_secs: Some(125),
                 active_builds: Some(1),
                 detail: None,
+                build_scripts: None,
             },
             now_unix_secs: 1_800_000_000,
         };
@@ -10226,6 +10262,125 @@ mod tests {
         assert!(card.contains("Dashboard → https://shardc.dev/dashboard"));
         assert!(!card.contains("toolchains=["));
         assert!(!card.contains("speed="));
+    }
+
+    #[test]
+    fn status_card_renders_build_script_stats_when_non_empty() {
+        use crate::client::daemon::BuildScriptCacheStats;
+        use std::collections::BTreeMap;
+
+        let empty_daemon = LocalDaemonStatusJson {
+            state: "idle",
+            pid: None,
+            uptime_secs: None,
+            active_builds: None,
+            detail: Some("starts automatically on next build".to_string()),
+            build_scripts: None,
+        };
+        let empty_json = serde_json::to_value(&empty_daemon).unwrap();
+        assert!(
+            empty_json.get("build_scripts").is_none(),
+            "build_scripts=None must be omitted from JSON: {empty_json}"
+        );
+
+        let stats = BuildScriptCacheStats {
+            local_hits: 3,
+            remote_hits: 4,
+            inline_fast_path_hits: 2,
+            misses: 1,
+            published: 1,
+            bypasses: 0,
+            disqualifications: 2,
+            disqualification_reasons: BTreeMap::from([("network_access".to_string(), 2)]),
+        };
+        let active_daemon = LocalDaemonStatusJson {
+            state: "running",
+            pid: Some(4242),
+            uptime_secs: Some(60),
+            active_builds: Some(0),
+            detail: None,
+            build_scripts: Some(stats.clone()),
+        };
+        let active_json = serde_json::to_value(&active_daemon).unwrap();
+        assert_eq!(active_json["build_scripts"]["local_hits"], 3);
+        assert_eq!(active_json["build_scripts"]["remote_hits"], 4);
+        assert_eq!(active_json["build_scripts"]["inline_fast_path_hits"], 2);
+        assert_eq!(active_json["build_scripts"]["misses"], 1);
+        assert_eq!(active_json["build_scripts"]["published"], 1);
+        assert_eq!(active_json["build_scripts"]["disqualifications"], 2);
+        assert_eq!(
+            active_json["build_scripts"]["disqualification_reasons"]["network_access"],
+            2
+        );
+
+        let base_status = ClusterStatus {
+            workers: Vec::new(),
+            cluster_cores: 0,
+            total_active_jobs: 0,
+            cas_blob_count: 0,
+            cas_total_bytes: 0,
+            action_cache_entries: 0,
+            action_cache_hits: 0,
+            action_cache_misses: 0,
+            supports_crates_io_fetch: false,
+            advertised_burst_cores: 0,
+            supports_auto_install: false,
+            isolation_mode: String::new(),
+            cas_max_bytes: None,
+            latest_client_version: None,
+            max_inline_input_file_bytes: 0,
+            max_inline_input_total_bytes: 0,
+        };
+        let plain = crate::client::onboard::CliStyle::for_tty(false);
+
+        let card_without_stats = format_status_card(
+            &StatusCardData {
+                coordinator_url: "https://build.shardc.dev:9876".to_string(),
+                rtt_ms: 10,
+                status: base_status.clone(),
+                whoami: None,
+                local_cargo: LocalCargoStatusJson {
+                    shim_active: true,
+                    shim_summary: "shim active".to_string(),
+                    local_rustc: None,
+                    local_rustc_supported: None,
+                },
+                local_daemon: LocalDaemonStatusJson {
+                    build_scripts: Some(BuildScriptCacheStats::default()),
+                    ..active_daemon.clone()
+                },
+                now_unix_secs: 1_800_000_000,
+            },
+            &plain,
+        );
+        assert!(
+            !card_without_stats.contains("Build scripts"),
+            "zero-activity build_scripts should not render a row: {card_without_stats}"
+        );
+
+        let card_with_stats = format_status_card(
+            &StatusCardData {
+                coordinator_url: "https://build.shardc.dev:9876".to_string(),
+                rtt_ms: 10,
+                status: base_status,
+                whoami: None,
+                local_cargo: LocalCargoStatusJson {
+                    shim_active: true,
+                    shim_summary: "shim active".to_string(),
+                    local_rustc: None,
+                    local_rustc_supported: None,
+                },
+                local_daemon: active_daemon,
+                now_unix_secs: 1_800_000_000,
+            },
+            &plain,
+        );
+        assert!(
+            card_with_stats.contains(
+                "Build scripts   7 hits (3 local, 4 remote) · 1 miss · 1 pub · 2 disqual"
+            ),
+            "unexpected status card output:\n{card_with_stats}"
+        );
     }
 
     #[test]
