@@ -3046,6 +3046,35 @@ fn contains_any_needle_streaming<R: Read>(mut reader: R, needles: &[Vec<u8>]) ->
     Ok(false)
 }
 
+fn is_ar_archive_magic(path: &Path) -> bool {
+    #[cfg(not(unix))]
+    if !fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file()) {
+        return false;
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let Ok(mut file) = opts.open(path) else {
+        return false;
+    };
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+
+    let mut hdr = [0u8; 8];
+    let mut n = 0;
+    while n < hdr.len() {
+        match file.read(&mut hdr[n..]) {
+            Ok(0) => break,
+            Ok(read) => n += read,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    n == 8 && &hdr == b"!<arch>\n"
+}
+
 fn is_disallowed_tier1_native_artifact(path: &Path, file_name: &str) -> bool {
     if let Some(ext) = path.extension().and_then(|e| e.to_str())
         && matches!(
@@ -3058,7 +3087,7 @@ fn is_disallowed_tier1_native_artifact(path: &Path, file_name: &str) -> bool {
     if is_versioned_shared_object_name(file_name) {
         return true;
     }
-    is_compiled_native_binary(path)
+    is_compiled_native_binary(path) || is_ar_archive_magic(path)
 }
 
 fn canonicalize_with_nonexistent_tail(path: &Path) -> Option<PathBuf> {
@@ -3255,6 +3284,8 @@ pub fn capture_build_script_result(
     if tier == crate::proto::BuildScriptTier::Unspecified {
         return Ok(CaptureBuildScriptOutcome::Disqualified("invalid_tier"));
     }
+    let allow_native =
+        allow_native_artifacts && tier == crate::proto::BuildScriptTier::Tier2Observed;
     if stdout.len() > MAX_BUILD_SCRIPT_STDOUT_BYTES || stderr.len() > MAX_BUILD_SCRIPT_STDERR_BYTES {
         return Ok(CaptureBuildScriptOutcome::Disqualified("stdio_too_large"));
     }
@@ -3332,13 +3363,15 @@ pub fn capture_build_script_result(
     // Build replacement table (OUT_DIR, CARGO_MANIFEST_DIR, relocatable DEP_*) + 4 needle groups.
     let mut rules: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     let mut seen_rules: HashSet<(Vec<u8>, Vec<u8>)> = HashSet::new();
-    let mut needles: Vec<Vec<u8>> = Vec::new();
-    let mut seen_needles: HashSet<Vec<u8>> = HashSet::new();
+    let mut out_needles: Vec<Vec<u8>> = Vec::new();
+    let mut seen_out_needles: HashSet<Vec<u8>> = HashSet::new();
+    let mut src_needles: Vec<Vec<u8>> = Vec::new();
+    let mut seen_src_needles: HashSet<Vec<u8>> = HashSet::new();
 
     push_replacement_rule(&mut rules, &mut seen_rules, out_dir, "/__shardc__/out");
     push_replacement_rule(&mut rules, &mut seen_rules, manifest_dir, "/__shardc__/src");
-    push_unique_path_needle(&mut needles, &mut seen_needles, out_dir);
-    push_unique_path_needle(&mut needles, &mut seen_needles, manifest_dir);
+    push_unique_path_needle(&mut out_needles, &mut seen_out_needles, out_dir);
+    push_unique_path_needle(&mut src_needles, &mut seen_src_needles, manifest_dir);
 
     for (k, v) in env {
         if parse_relocatable_dep_root(k, v).is_some() {
@@ -3349,13 +3382,31 @@ pub fn capture_build_script_result(
                 dep_path,
                 &format!("/__shardc__/dep/{k}"),
             );
-            push_unique_path_needle(&mut needles, &mut seen_needles, dep_path);
+            push_unique_path_needle(&mut src_needles, &mut seen_src_needles, dep_path);
         }
     }
 
-    push_unique_path_needle(&mut needles, &mut seen_needles, private_tmp_dir);
+    push_unique_path_needle(&mut src_needles, &mut seen_src_needles, private_tmp_dir);
     if let Some(canon_priv) = private_tmp_dir_canonical {
-        push_unique_path_needle(&mut needles, &mut seen_needles, canon_priv);
+        push_unique_path_needle(&mut src_needles, &mut seen_src_needles, canon_priv);
+    }
+
+    let mut needles: Vec<Vec<u8>> = Vec::with_capacity(out_needles.len() + src_needles.len());
+    let mut seen_needles: HashSet<Vec<u8>> = HashSet::new();
+    for n in out_needles.iter().chain(src_needles.iter()) {
+        if seen_needles.insert(n.clone()) {
+            needles.push(n.clone());
+        }
+    }
+    #[cfg(unix)]
+    let binary_needles = crate::path_leak::PathLeakNeedles {
+        src_needles,
+        out_needles,
+    };
+    #[cfg(not(unix))]
+    {
+        drop(src_needles);
+        drop(out_needles);
     }
 
     rules.sort_by(|a, b| (Reverse(a.0.len()), &a.1).cmp(&(Reverse(b.0.len()), &b.1)));
@@ -3444,7 +3495,8 @@ pub fn capture_build_script_result(
         }
 
         let file_name = entry.file_name().to_str().unwrap_or("");
-        if !allow_native_artifacts && is_disallowed_tier1_native_artifact(entry.path(), file_name) {
+        let is_native = is_disallowed_tier1_native_artifact(entry.path(), file_name);
+        if is_native && !allow_native {
             return Ok(CaptureBuildScriptOutcome::Disqualified(
                 "native_artifact_in_tier1",
             ));
@@ -3465,30 +3517,66 @@ pub fn capture_build_script_result(
         if file_meta.len() > remaining {
             return Ok(CaptureBuildScriptOutcome::Disqualified("out_dir_too_large"));
         }
-        let mut raw_bytes = Vec::with_capacity((file_meta.len() as usize).min(1024 * 1024));
-        file.take(remaining.saturating_add(1))
-            .read_to_end(&mut raw_bytes)?;
-        if raw_bytes.len() as u64 > remaining {
-            return Ok(CaptureBuildScriptOutcome::Disqualified("out_dir_too_large"));
-        }
 
-        let final_data = if std::str::from_utf8(&raw_bytes).is_ok() {
-            let rewritten = rewrite_prefixes_with_attached_flags(&raw_bytes, &rule_refs);
-            if contains_any_needle(&rewritten, &needles) {
-                return Ok(CaptureBuildScriptOutcome::Disqualified("out_dir_path_leak"));
-            }
-            if rewritten != raw_bytes {
-                rewrite_rel_paths.push(rel_path.clone());
-                if rewrite_rel_paths.len() > MAX_BUILD_SCRIPT_REWRITE_REL_PATHS {
-                    return Ok(CaptureBuildScriptOutcome::Disqualified("too_many_rewrite_paths"));
+        let final_data = if is_native {
+            debug_assert!(allow_native);
+            #[cfg(unix)]
+            {
+                let scan = crate::path_leak::scan_file_for_canonical_path_leaks_with_raw_fallback(
+                    &file,
+                    file_meta.len(),
+                    &binary_needles,
+                );
+                if scan.leaks.any() {
+                    return Ok(CaptureBuildScriptOutcome::Disqualified(
+                        "native_artifact_path_leak",
+                    ));
                 }
+                let mut raw_bytes = Vec::with_capacity((file_meta.len() as usize).min(1024 * 1024));
+                file.take(remaining.saturating_add(1))
+                    .read_to_end(&mut raw_bytes)?;
+                if raw_bytes.len() as u64 > remaining {
+                    return Ok(CaptureBuildScriptOutcome::Disqualified("out_dir_too_large"));
+                }
+                if raw_bytes.len() as u64 != file_meta.len() {
+                    return Ok(CaptureBuildScriptOutcome::Disqualified(
+                        "out_dir_toctou_size_mismatch",
+                    ));
+                }
+                raw_bytes
             }
-            rewritten
+            #[cfg(not(unix))]
+            {
+                return Ok(CaptureBuildScriptOutcome::Disqualified(
+                    "native_artifact_unsupported_platform",
+                ));
+            }
         } else {
-            if contains_any_needle_streaming(io::Cursor::new(&raw_bytes), &needles)? {
-                return Ok(CaptureBuildScriptOutcome::Disqualified("out_dir_path_leak"));
+            let mut raw_bytes = Vec::with_capacity((file_meta.len() as usize).min(1024 * 1024));
+            file.take(remaining.saturating_add(1))
+                .read_to_end(&mut raw_bytes)?;
+            if raw_bytes.len() as u64 > remaining {
+                return Ok(CaptureBuildScriptOutcome::Disqualified("out_dir_too_large"));
             }
-            raw_bytes
+
+            if std::str::from_utf8(&raw_bytes).is_ok() {
+                let rewritten = rewrite_prefixes_with_attached_flags(&raw_bytes, &rule_refs);
+                if contains_any_needle(&rewritten, &needles) {
+                    return Ok(CaptureBuildScriptOutcome::Disqualified("out_dir_path_leak"));
+                }
+                if rewritten != raw_bytes {
+                    rewrite_rel_paths.push(rel_path.clone());
+                    if rewrite_rel_paths.len() > MAX_BUILD_SCRIPT_REWRITE_REL_PATHS {
+                        return Ok(CaptureBuildScriptOutcome::Disqualified("too_many_rewrite_paths"));
+                    }
+                }
+                rewritten
+            } else {
+                if contains_any_needle_streaming(io::Cursor::new(&raw_bytes), &needles)? {
+                    return Ok(CaptureBuildScriptOutcome::Disqualified("out_dir_path_leak"));
+                }
+                raw_bytes
+            }
         };
 
         total_uncompressed = match total_uncompressed.checked_add(final_data.len() as u64) {
@@ -3940,6 +4028,7 @@ async fn capture_and_publish_build_script_run(
     meta: &BuildScriptStubMetadata,
     self_exe: &Path,
     data_dir: &Path,
+    allow_native_artifacts: bool,
 ) {
     use crate::client::daemon::BuildScriptTelemetryEvent;
 
@@ -3954,7 +4043,7 @@ async fn capture_and_publish_build_script_run(
         meta,
         proto_tier,
         &finalized_deps,
-        false,
+        allow_native_artifacts,
     ) {
         Err(err) => {
             tracing::debug!(error = %err, "build-script capture failed");
@@ -4465,6 +4554,7 @@ pub async fn run_build_script_trampoline_with_backend(
                     meta,
                     self_exe,
                     data_dir,
+                    false,
                 )
                 .await;
             } else if let Some(t2_key) = tier2_key.as_deref() {
@@ -4486,6 +4576,7 @@ pub async fn run_build_script_trampoline_with_backend(
                             meta,
                             self_exe,
                             data_dir,
+                            true,
                         )
                         .await;
                     }
@@ -9285,31 +9376,311 @@ fn main() {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn capture_tier2_allows_elf_and_ar_with_dwarf_paths_and_rejects_rodata_or_corrupt_archive_leaks() {
+        let tmp = TempDir::new().unwrap();
+        let manifest_dir = tmp.path().join("crate");
+        let priv_dir = tmp.path().join("priv");
+        let scratch_dir = tmp.path().join("scratch");
+        let out_1 = tmp.path().join("out_1");
+        let out_2 = tmp.path().join("out_2");
+        let out_3 = tmp.path().join("out_3");
+        let out_4 = tmp.path().join("out_4");
+        let out_5 = tmp.path().join("out_5");
+        for d in [
+            &manifest_dir,
+            &priv_dir,
+            &scratch_dir,
+            &out_1,
+            &out_2,
+            &out_3,
+            &out_4,
+            &out_5,
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        let meta = sample_stub_meta("demo_t2_native", &"77".repeat(32));
+        let env = HashMap::new();
+
+        // Sub-case 1: ELF .o and ar .a with DWARF .debug_* paths are rejected in Tier 1
+        // and captured bit-identically without rewriting in Tier 2.
+        let clean_c = manifest_dir.join("clean.c");
+        fs::write(&clean_c, b"int clean_fn(void) { return 42; }\n").unwrap();
+        let clean_o = out_1.join("clean.o");
+        let libclean_a = out_1.join("libclean.a");
+        let cc_clean = std::process::Command::new("cc")
+            .args(["-g", "-c"])
+            .arg(&clean_c)
+            .arg("-o")
+            .arg(&clean_o)
+            .output()
+            .unwrap();
+        assert!(
+            cc_clean.status.success(),
+            "cc clean.c failed: {}",
+            String::from_utf8_lossy(&cc_clean.stderr)
+        );
+        let ar_clean = std::process::Command::new("ar")
+            .args(["rcs"])
+            .arg(&libclean_a)
+            .arg(&clean_o)
+            .output()
+            .unwrap();
+        assert!(
+            ar_clean.status.success(),
+            "ar libclean.a failed: {}",
+            String::from_utf8_lossy(&ar_clean.stderr)
+        );
+
+        let clean_o_bytes = fs::read(&clean_o).unwrap();
+        let libclean_a_bytes = fs::read(&libclean_a).unwrap();
+        let manifest_needle = manifest_dir.as_os_str().as_encoded_bytes();
+        assert!(
+            contains_subslice(&clean_o_bytes, manifest_needle),
+            "expected DWARF .debug_* in clean.o to contain manifest_dir"
+        );
+        assert!(
+            contains_subslice(&libclean_a_bytes, manifest_needle),
+            "expected DWARF .debug_* in libclean.a to contain manifest_dir"
+        );
+
+        assert!(matches!(
+            capture_build_script_result(
+                &out_1,
+                &manifest_dir,
+                &priv_dir,
+                None,
+                b"",
+                b"",
+                &env,
+                &meta,
+                crate::proto::BuildScriptTier::Tier1Portable,
+                &[],
+                false,
+            )
+            .unwrap(),
+            CaptureBuildScriptOutcome::Disqualified("native_artifact_in_tier1")
+        ));
+
+        let CaptureBuildScriptOutcome::Captured {
+            result,
+            zstd_tree_bytes,
+            ..
+        } = capture_build_script_result(
+            &out_1,
+            &manifest_dir,
+            &priv_dir,
+            None,
+            b"",
+            b"",
+            &env,
+            &meta,
+            crate::proto::BuildScriptTier::Tier2Observed,
+            &[],
+            true,
+        )
+        .unwrap()
+        else {
+            panic!("expected Tier2Observed capture of clean.o + libclean.a to succeed");
+        };
+        assert!(
+            !result
+                .rewrite_rel_paths
+                .iter()
+                .any(|p| p == "clean.o" || p == "libclean.a"),
+            "native binaries must never appear in rewrite_rel_paths: {:?}",
+            result.rewrite_rel_paths
+        );
+        let uncompressed = zstd::stream::decode_all(zstd_tree_bytes.as_slice()).unwrap();
+        let entries = decode_tree_bundle(&uncompressed, MAX_BUILD_SCRIPT_OUT_DIR_BYTES).unwrap();
+        let mut recovered = HashMap::new();
+        for entry in entries {
+            if let TreeEntryKind::Regular { data, .. } = entry.kind {
+                recovered.insert(entry.rel_path, data);
+            }
+        }
+        assert_eq!(recovered.get("clean.o"), Some(&clean_o_bytes));
+        assert_eq!(recovered.get("libclean.a"), Some(&libclean_a_bytes));
+
+        // Sub-case 2: .rodata leak inside libleak.a (leak.o compiled outside out_2 so out_2 holds ONLY libleak.a).
+        let leak_c = manifest_dir.join("leak.c");
+        fs::write(
+            &leak_c,
+            format!(
+                "const char *leak_path(void) {{ return \"{}/secret\"; }}\n",
+                out_2.display()
+            ),
+        )
+        .unwrap();
+        let leak_o = scratch_dir.join("leak.o");
+        let libleak_a = out_2.join("libleak.a");
+        let cc_leak = std::process::Command::new("cc")
+            .arg("-c")
+            .arg(&leak_c)
+            .arg("-o")
+            .arg(&leak_o)
+            .output()
+            .unwrap();
+        assert!(
+            cc_leak.status.success(),
+            "cc leak.c failed: {}",
+            String::from_utf8_lossy(&cc_leak.stderr)
+        );
+        let ar_leak = std::process::Command::new("ar")
+            .args(["rcs"])
+            .arg(&libleak_a)
+            .arg(&leak_o)
+            .output()
+            .unwrap();
+        assert!(
+            ar_leak.status.success(),
+            "ar libleak.a failed: {}",
+            String::from_utf8_lossy(&ar_leak.stderr)
+        );
+        assert!(matches!(
+            capture_build_script_result(
+                &out_2,
+                &manifest_dir,
+                &priv_dir,
+                None,
+                b"",
+                b"",
+                &env,
+                &meta,
+                crate::proto::BuildScriptTier::Tier2Observed,
+                &[],
+                true,
+            )
+            .unwrap(),
+            CaptureBuildScriptOutcome::Disqualified("native_artifact_path_leak")
+        ));
+
+        // Sub-case 3: truncated/malformed archive falls back to raw scan and rejects leak.
+        fs::write(
+            out_3.join("libcorrupt.a"),
+            format!("!<arch>\ntruncated-header-{}\n", manifest_dir.display()),
+        )
+        .unwrap();
+        assert!(matches!(
+            capture_build_script_result(
+                &out_3,
+                &manifest_dir,
+                &priv_dir,
+                None,
+                b"",
+                b"",
+                &env,
+                &meta,
+                crate::proto::BuildScriptTier::Tier2Observed,
+                &[],
+                true,
+            )
+            .unwrap(),
+            CaptureBuildScriptOutcome::Disqualified("native_artifact_path_leak")
+        ));
+
+        // Sub-case 4: UTF-8 linker script named .so must enter native path (never rewritten) and reject leak.
+        fs::write(
+            out_4.join("libscript.so"),
+            format!("INPUT({}/libreal.so)\n", out_4.display()),
+        )
+        .unwrap();
+        assert!(matches!(
+            capture_build_script_result(
+                &out_4,
+                &manifest_dir,
+                &priv_dir,
+                None,
+                b"",
+                b"",
+                &env,
+                &meta,
+                crate::proto::BuildScriptTier::Tier2Observed,
+                &[],
+                true,
+            )
+            .unwrap(),
+            CaptureBuildScriptOutcome::Disqualified("native_artifact_path_leak")
+        ));
+
+        // Sub-case 5: non-standard .ar extension in isolated empty out_5 exercises is_ar_archive_magic.
+        fs::copy(&libclean_a, out_5.join("libclean.ar")).unwrap();
+        assert!(matches!(
+            capture_build_script_result(
+                &out_5,
+                &manifest_dir,
+                &priv_dir,
+                None,
+                b"",
+                b"",
+                &env,
+                &meta,
+                crate::proto::BuildScriptTier::Tier1Portable,
+                &[],
+                false,
+            )
+            .unwrap(),
+            CaptureBuildScriptOutcome::Disqualified("native_artifact_in_tier1")
+        ));
+        assert!(matches!(
+            capture_build_script_result(
+                &out_5,
+                &manifest_dir,
+                &priv_dir,
+                None,
+                b"",
+                b"",
+                &env,
+                &meta,
+                crate::proto::BuildScriptTier::Tier2Observed,
+                &[],
+                true,
+            )
+            .unwrap(),
+            CaptureBuildScriptOutcome::Captured { .. }
+        ));
+    }
+
     #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
     #[tokio::test]
-    async fn trampoline_tier2_still_disqualifies_native_artifacts_in_m3a() {
+    async fn trampoline_tier2_caches_clean_native_archive_and_disqualifies_rodata_path_leak() {
         use crate::client::daemon::{BuildScriptHitSource, BuildScriptTelemetryEvent};
         use std::sync::Mutex;
 
         #[derive(Default)]
-        struct NoPublishMockBackend {
+        struct NativeArchiveMockBackend {
+            manifests: Mutex<HashMap<String, Vec<Vec<u8>>>>,
+            results: Mutex<HashMap<String, crate::proto::BuildScriptResult>>,
+            cas: Mutex<HashMap<String, Vec<u8>>>,
             publish_calls: Mutex<usize>,
             events: Mutex<Vec<BuildScriptTelemetryEvent>>,
         }
 
         #[async_trait::async_trait]
-        impl BuildScriptCacheBackend for NoPublishMockBackend {
+        impl BuildScriptCacheBackend for NativeArchiveMockBackend {
             async fn lookup_manifest(
                 &self,
-                _tier1_manifest_key: Option<&str>,
-                _tier2_manifest_key: Option<&str>,
+                tier1_manifest_key: Option<&str>,
+                tier2_manifest_key: Option<&str>,
             ) -> anyhow::Result<ManifestLookupResult> {
-                Ok(ManifestLookupResult::default())
+                let manifests = self.manifests.lock().unwrap();
+                Ok(ManifestLookupResult {
+                    tier1_variants_zstd: tier1_manifest_key
+                        .and_then(|k| manifests.get(k).cloned())
+                        .unwrap_or_default(),
+                    tier2_variants_zstd: tier2_manifest_key
+                        .and_then(|k| manifests.get(k).cloned())
+                        .unwrap_or_default(),
+                    cache_epoch: "epoch-native".to_string(),
+                    inline_fast_path: None,
+                })
             }
             async fn fetch_result(
                 &self,
                 _cache_epoch: &str,
-                _key: &str,
+                key: &str,
             ) -> anyhow::Result<
                 Option<(
                     crate::proto::BuildScriptResult,
@@ -9317,19 +9688,40 @@ fn main() {
                     BuildScriptHitSource,
                 )>,
             > {
-                Ok(None)
+                let Some(res) = self.results.lock().unwrap().get(key).cloned() else {
+                    return Ok(None);
+                };
+                let Some(blob) = self.cas.lock().unwrap().get(&res.out_dir_tree_digest).cloned()
+                else {
+                    return Ok(None);
+                };
+                Ok(Some((res, blob, BuildScriptHitSource::Local)))
             }
             async fn publish(
                 &self,
                 _cache_epoch: &str,
-                _manifest_key: &str,
-                _variant_zstd: Vec<u8>,
-                _concrete_key: &str,
-                _result: crate::proto::BuildScriptResult,
-                _zstd_tree_bytes: Vec<u8>,
+                manifest_key: &str,
+                variant_zstd: Vec<u8>,
+                concrete_key: &str,
+                result: crate::proto::BuildScriptResult,
+                zstd_tree_bytes: Vec<u8>,
             ) -> anyhow::Result<(bool, bool)> {
                 *self.publish_calls.lock().unwrap() += 1;
-                Ok((false, false))
+                self.cas
+                    .lock()
+                    .unwrap()
+                    .insert(result.out_dir_tree_digest.clone(), zstd_tree_bytes);
+                self.results
+                    .lock()
+                    .unwrap()
+                    .insert(concrete_key.to_string(), result);
+                self.manifests
+                    .lock()
+                    .unwrap()
+                    .entry(manifest_key.to_string())
+                    .or_default()
+                    .push(variant_zstd);
+                Ok((true, false))
             }
             async fn record_event(&self, event: BuildScriptTelemetryEvent) {
                 self.events.lock().unwrap().push(event);
@@ -9350,41 +9742,99 @@ fn main() {
         }
 
         let tmp = TempDir::new().unwrap();
-        let out_dir = tmp.path().join("out");
+        let out_clean_1 = tmp.path().join("out_clean_1");
+        let out_clean_2 = tmp.path().join("out_clean_2");
+        let out_leak = tmp.path().join("out_leak");
         let manifest_dir = tmp.path().join("crate");
         let priv_dir = tmp.path().join("priv");
         let ext_dir = tmp.path().join("ext");
-        for d in [&out_dir, &manifest_dir, &priv_dir, &ext_dir] {
+        let scratch = tmp.path().join("scratch");
+        for d in [
+            &out_clean_1,
+            &out_clean_2,
+            &out_leak,
+            &manifest_dir,
+            &priv_dir,
+            &ext_dir,
+            &scratch,
+        ] {
             fs::create_dir_all(d).unwrap();
         }
         let ext_file = ext_dir.join("ext.h");
         fs::write(&ext_file, b"#define EXT 1\n").unwrap();
 
-        let bin_rs = tmp.path().join("native_t2_bin.rs");
-        let bin_exe = tmp.path().join("native_t2_bin");
+        // Pre-compile clean and leaking static archives inside manifest_dir/scratch.
+        let clean_c = manifest_dir.join("clean.c");
+        fs::write(&clean_c, b"int clean_fn(void) { return 7; }\n").unwrap();
+        let clean_o = scratch.join("clean.o");
+        let pre_clean_a = manifest_dir.join("pre_clean.a");
+        assert!(
+            std::process::Command::new("cc")
+                .args(["-g", "-c"])
+                .arg(&clean_c)
+                .arg("-o")
+                .arg(&clean_o)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("ar")
+                .args(["rcs"])
+                .arg(&pre_clean_a)
+                .arg(&clean_o)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let expected_clean_bytes = fs::read(&pre_clean_a).unwrap();
+
+        let leak_c = manifest_dir.join("leak.c");
         fs::write(
-            &bin_rs,
-            "use std::{fs, path::PathBuf};\nfn main() {\n    let ext = PathBuf::from(std::env::var_os(\"EXT_HDR\").unwrap());\n    let _ = fs::read(&ext).unwrap();\n    let out = PathBuf::from(std::env::var_os(\"OUT_DIR\").unwrap());\n    fs::write(out.join(\"libfoo.a\"), b\"!<arch>\\n\").unwrap();\n}\n",
+            &leak_c,
+            format!(
+                "const char *leak_path(void) {{ return \"{}/secret\"; }}\n",
+                out_leak.display()
+            ),
+        )
+        .unwrap();
+        let leak_o = scratch.join("leak.o");
+        let pre_leak_a = manifest_dir.join("pre_leak.a");
+        assert!(
+            std::process::Command::new("cc")
+                .arg("-c")
+                .arg(&leak_c)
+                .arg("-o")
+                .arg(&leak_o)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("ar")
+                .args(["rcs"])
+                .arg(&pre_leak_a)
+                .arg(&leak_o)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let probe_rs = tmp.path().join("native_probe.rs");
+        let probe_exe = tmp.path().join("native_probe");
+        fs::write(
+            &probe_rs,
+            "use std::{fs, path::PathBuf};\nfn main() {\n    let ext = PathBuf::from(std::env::var_os(\"EXT_HDR\").unwrap());\n    let _ = fs::read(&ext).unwrap();\n    let src_ar = PathBuf::from(std::env::var_os(\"SRC_AR\").unwrap());\n    let dst_name = std::env::var(\"DST_NAME\").unwrap();\n    let out = PathBuf::from(std::env::var_os(\"OUT_DIR\").unwrap());\n    fs::copy(&src_ar, out.join(dst_name)).unwrap();\n}\n",
         )
         .unwrap();
         let rustc_out = std::process::Command::new("rustc")
-            .arg(&bin_rs)
+            .arg(&probe_rs)
             .arg("-o")
-            .arg(&bin_exe)
+            .arg(&probe_exe)
             .output()
             .unwrap();
         assert!(rustc_out.status.success());
 
-        let meta = sample_stub_meta("demo_native_m3a", &"77".repeat(32));
-        let mut env = HashMap::new();
-        env.insert("EXT_HDR".to_string(), ext_file.to_string_lossy().into_owned());
-        let raw_env = vec![
-            (OsString::from("EXT_HDR"), ext_file.as_os_str().to_os_string()),
-            (
-                OsString::from("OUT_DIR"),
-                OsString::from(out_dir.to_string_lossy().as_ref()),
-            ),
-        ];
         let self_exe = tmp.path().join("shardc");
         let data_dir = tmp.path().join("data");
         let client_bin_dir = data_dir.join("client").join("bin");
@@ -9397,50 +9847,152 @@ fn main() {
             ar_fingerprint: None,
         };
 
-        let backend = NoPublishMockBackend::default();
-        let obs_cfg = crate::client::build_script_observer::ObserverConfig {
-            manifest_dir: manifest_dir.clone(),
-            out_dir: out_dir.clone(),
-            private_tmp_parent: priv_dir,
-            real_binary_path: bin_exe.clone(),
-            rustc_sysroot: None,
-            cargo_host_target_lib_dirs: Vec::new(),
-            relocatable_dep_roots: Vec::new(),
-            shardc_readonly_paths: Vec::new(),
-            shardc_rw_dirs: Vec::new(),
-            shardc_staging_dir: None,
-            daemon_socket_path: None,
-            daemon_socket_parent_dir: None,
-            outer_path_entries: Vec::new(),
-            allow_tier2: false,
+        let make_obs_cfg = |out_dir: &Path, real_bin: &Path| {
+            crate::client::build_script_observer::ObserverConfig {
+                manifest_dir: manifest_dir.clone(),
+                out_dir: out_dir.to_path_buf(),
+                private_tmp_parent: priv_dir.clone(),
+                real_binary_path: real_bin.to_path_buf(),
+                rustc_sysroot: None,
+                cargo_host_target_lib_dirs: Vec::new(),
+                relocatable_dep_roots: Vec::new(),
+                shardc_readonly_paths: Vec::new(),
+                shardc_rw_dirs: Vec::new(),
+                shardc_staging_dir: None,
+                daemon_socket_path: None,
+                daemon_socket_parent_dir: None,
+                outer_path_entries: Vec::new(),
+                allow_tier2: false,
+            }
         };
 
-        let code = run_build_script_trampoline_with_backend(
+        // Run 1 (clean Tier 2 archive): publishes cleanly.
+        let meta_clean = sample_stub_meta("demo_native_clean", &"77".repeat(32));
+        let mut env_clean = HashMap::new();
+        env_clean.insert("EXT_HDR".to_string(), ext_file.to_string_lossy().into_owned());
+        env_clean.insert("SRC_AR".to_string(), pre_clean_a.to_string_lossy().into_owned());
+        env_clean.insert("DST_NAME".to_string(), "libclean.a".to_string());
+        let raw_env_clean_1 = vec![
+            (OsString::from("EXT_HDR"), ext_file.as_os_str().to_os_string()),
+            (OsString::from("SRC_AR"), pre_clean_a.as_os_str().to_os_string()),
+            (OsString::from("DST_NAME"), OsString::from("libclean.a")),
+            (
+                OsString::from("OUT_DIR"),
+                OsString::from(out_clean_1.to_string_lossy().as_ref()),
+            ),
+        ];
+
+        let backend = NativeArchiveMockBackend::default();
+        let code1 = run_build_script_trampoline_with_backend(
             &backend,
-            &meta,
-            &bin_exe,
-            &bin_exe,
+            &meta_clean,
+            &probe_exe,
+            &probe_exe,
             &[],
             &manifest_dir,
-            &out_dir,
+            &out_clean_1,
             &manifest_dir,
-            &env,
-            &raw_env,
+            &env_clean,
+            &raw_env_clean_1,
             &self_exe,
             &data_dir,
             &[],
-            obs_cfg,
+            make_obs_cfg(&out_clean_1, &probe_exe),
             Some(&fp),
             &client_bin_dir,
         )
         .await
         .unwrap();
-        assert_eq!(code, 0);
-        assert_eq!(*backend.publish_calls.lock().unwrap(), 0);
+        assert_eq!(code1, 0);
+        assert_eq!(*backend.publish_calls.lock().unwrap(), 1);
+        assert_eq!(
+            backend.events.lock().unwrap().as_slice(),
+            &[
+                BuildScriptTelemetryEvent::Miss,
+                BuildScriptTelemetryEvent::Published,
+            ]
+        );
+
+        // Run 2 (clean Tier 2 archive): hits cache without executing /bin/false!
+        backend.events.lock().unwrap().clear();
+        let raw_env_clean_2 = vec![
+            (OsString::from("EXT_HDR"), ext_file.as_os_str().to_os_string()),
+            (OsString::from("SRC_AR"), pre_clean_a.as_os_str().to_os_string()),
+            (OsString::from("DST_NAME"), OsString::from("libclean.a")),
+            (
+                OsString::from("OUT_DIR"),
+                OsString::from(out_clean_2.to_string_lossy().as_ref()),
+            ),
+        ];
+        let code2 = run_build_script_trampoline_with_backend(
+            &backend,
+            &meta_clean,
+            Path::new("/bin/false"),
+            Path::new("/bin/false"),
+            &[],
+            &manifest_dir,
+            &out_clean_2,
+            &manifest_dir,
+            &env_clean,
+            &raw_env_clean_2,
+            &self_exe,
+            &data_dir,
+            &[],
+            make_obs_cfg(&out_clean_2, Path::new("/bin/false")),
+            Some(&fp),
+            &client_bin_dir,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code2, 0);
+        assert_eq!(fs::read(out_clean_2.join("libclean.a")).unwrap(), expected_clean_bytes);
+        assert_eq!(
+            backend.events.lock().unwrap().as_slice(),
+            &[BuildScriptTelemetryEvent::LocalHit]
+        );
+
+        // Run 3 (leaking .rodata archive): fails closed with native_artifact_path_leak and does NOT publish.
+        backend.events.lock().unwrap().clear();
+        let meta_leak = sample_stub_meta("demo_native_leak", &"88".repeat(32));
+        let mut env_leak = HashMap::new();
+        env_leak.insert("EXT_HDR".to_string(), ext_file.to_string_lossy().into_owned());
+        env_leak.insert("SRC_AR".to_string(), pre_leak_a.to_string_lossy().into_owned());
+        env_leak.insert("DST_NAME".to_string(), "libleak.a".to_string());
+        let raw_env_leak = vec![
+            (OsString::from("EXT_HDR"), ext_file.as_os_str().to_os_string()),
+            (OsString::from("SRC_AR"), pre_leak_a.as_os_str().to_os_string()),
+            (OsString::from("DST_NAME"), OsString::from("libleak.a")),
+            (
+                OsString::from("OUT_DIR"),
+                OsString::from(out_leak.to_string_lossy().as_ref()),
+            ),
+        ];
+        let code3 = run_build_script_trampoline_with_backend(
+            &backend,
+            &meta_leak,
+            &probe_exe,
+            &probe_exe,
+            &[],
+            &manifest_dir,
+            &out_leak,
+            &manifest_dir,
+            &env_leak,
+            &raw_env_leak,
+            &self_exe,
+            &data_dir,
+            &[],
+            make_obs_cfg(&out_leak, &probe_exe),
+            Some(&fp),
+            &client_bin_dir,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code3, 0);
+        assert_eq!(*backend.publish_calls.lock().unwrap(), 1);
         assert_eq!(
             backend.events.lock().unwrap().as_slice(),
             &[BuildScriptTelemetryEvent::Disqualified {
-                reason: "native_artifact_in_tier1".to_string(),
+                reason: "native_artifact_path_leak".to_string(),
             }]
         );
     }
