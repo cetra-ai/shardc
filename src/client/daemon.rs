@@ -43167,6 +43167,365 @@ esac
         task_b.abort();
         coord_task.abort();
     }
+
+    #[tokio::test]
+    async fn remote_build_script_dual_key_and_tier2_only_0rtt_and_remote_lookup() {
+        use crate::client::build_script_cache::encode_manifest_variant_zstd;
+        use crate::coordinator::service::serve_coordinator_on_listener;
+        use crate::coordinator::state::CoordinatorState;
+        use crate::proto::{BuildScriptManifestVariant, BuildScriptTier};
+        use tokio::net::{TcpListener, UnixListener};
+
+        let dir = tempfile::tempdir().unwrap();
+        let coord_dir = dir.path().join("coord");
+        std::fs::create_dir_all(&coord_dir).unwrap();
+        let coord_cfg = Config {
+            data_dir: Some(coord_dir),
+            ..Config::default()
+        };
+        let coord_state = CoordinatorState::open(&coord_cfg).unwrap();
+        let coord_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", coord_listener.local_addr().unwrap());
+        let coord_srv = Arc::clone(&coord_state);
+        let coord_task = tokio::spawn(async move {
+            let _ = serve_coordinator_on_listener(coord_listener, coord_srv).await;
+        });
+
+        let mut client_cfg = Config::default();
+        client_cfg.client.coordinator_url = coord_url.clone();
+        let transport = CoordinatorClientTransport::from_client_config(&client_cfg.client).unwrap();
+        let tenant_scope = transport.tenant_scope();
+        let base_state = make_daemon_state_for_test(dir.path());
+
+        let spawn_daemon = |name: &str, t: CoordinatorClientTransport| {
+            let sub_dir = dir.path().join(name);
+            std::fs::create_dir_all(&sub_dir).unwrap();
+            let cas_dir = sub_dir.join("cas");
+            let cas =
+                CasStore::open(cas_dir.clone(), CasKeyMode::DigestAndExec, 64 * 1024 * 1024)
+                    .unwrap();
+            let local_ac = Arc::new(
+                LocalActionCache::open(&sub_dir.join("local_ac.db"), 128, 16 * 1024 * 1024)
+                    .unwrap(),
+            );
+            let sock_path = sub_dir.join("daemon.sock");
+            let state = Arc::new(DaemonState {
+                jobserver: LocalSlotBroker::new(sub_dir.join("js"), 2).unwrap(),
+                hash_cache: Arc::clone(&base_state.hash_cache),
+                probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
+                transport: t,
+                channels: Mutex::new(HashMap::new()),
+                cas_channels: Mutex::new(HashMap::new()),
+                cas_pool_size: DEFAULT_CLIENT_CAS_POOL_SIZE,
+                direct_cas_pool: DirectCasPool::disabled(),
+                control_channels: Mutex::new(HashMap::new()),
+                next_channel_gen: AtomicU64::new(1),
+                active_conns: AtomicUsize::new(0),
+                last_activity: std::sync::Mutex::new(Instant::now()),
+                rpc_shutdown_tx: watch::channel(false).0,
+                local_speed_score: 4.0,
+                pending_local_claims: Arc::new(AtomicUsize::new(0)),
+                handoff_claims: Arc::new(std::sync::Mutex::new(VecDeque::new())),
+                normal_permit_waiters: Arc::new(AtomicUsize::new(0)),
+                speculative_notify: Arc::new(Notify::new()),
+                known_remote_digests: std::sync::Mutex::new(HashMap::new()),
+                cluster_host_snapshots: std::sync::Mutex::new(HashMap::new()),
+                cluster_status_in_flight: std::sync::Mutex::new(HashMap::new()),
+                crate_times: CrateTimeStore::open(sub_dir.join("crate_times.json")),
+                learned_env: LearnedEnvStore::open(sub_dir.join("learned_env.json")),
+                in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
+                upload_scheduler: UploadScheduler::new(2, 2, 2),
+                bg_c_put_queue_sem: Arc::new(Semaphore::new(4)),
+                bg_c_puts_in_flight: AtomicUsize::new(0),
+                bg_c_puts_notify: Notify::new(),
+                tree_cache: Arc::clone(&base_state.tree_cache),
+                batch_cas_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
+                session_leases: Arc::new(Mutex::new(HashMap::new())),
+                session_lease_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
+                session_lease_in_flight: Arc::new(std::sync::Mutex::new(HashMap::new())),
+                next_session_seq: AtomicU64::new(1),
+                base_sysroots: Mutex::new(HashMap::new()),
+                base_sysroot_bytes: std::sync::RwLock::new(HashMap::new()),
+                elf_stub_cache: Arc::clone(&base_state.elf_stub_cache),
+                in_memory_blobs: std::sync::RwLock::new(InMemoryBlobCache::default()),
+                staging_dir: sub_dir.join("staging"),
+                swept_staging_dirs: std::sync::Mutex::new(HashSet::new()),
+                prepare_action_unsupported: std::sync::Mutex::new(HashMap::new()),
+                c_object_cache_unsupported: std::sync::Mutex::new(HashMap::new()),
+                execute_c_unsupported: std::sync::Mutex::new(HashMap::new()),
+                build_script_cache_unsupported: std::sync::Mutex::new(HashMap::new()),
+                build_script_stats: std::sync::Mutex::new(BuildScriptCacheStats::default()),
+                build_telemetry: Mutex::new(BuildTelemetryAggregator::default()),
+                build_telemetry_unsupported: std::sync::Mutex::new(HashMap::new()),
+                bg_telemetry_in_flight: AtomicUsize::new(0),
+                bg_telemetry_notify: Notify::new(),
+                coordinator_rtt_ms: std::sync::Mutex::new(HashMap::new()),
+                sysroot_prewarm_started: std::sync::Mutex::new(HashSet::new()),
+                wan_rtt_threshold_ms: 10,
+                wan_zstd_level: 5,
+                shadow_negative_cache: std::sync::Mutex::new(HashMap::new()),
+                last_trial_notice_at: std::sync::Mutex::new(None),
+                runtime_meta: DaemonRuntimeMeta::for_test(),
+                local_ac: Some(Arc::clone(&local_ac)),
+                registered_builds: std::sync::Mutex::new(HashMap::new()),
+                local_ac_verify: std::sync::Mutex::new(HashMap::new()),
+                local_ac_verify_notify: std::sync::Mutex::new(HashMap::new()),
+                verify_and_pin_unsupported: std::sync::Mutex::new(HashMap::new()),
+                local_cas: Some(Arc::clone(&cas)),
+                client_cas_key: format!("test-{name}"),
+                client_cas_dir: Some(cas_dir),
+                overlays_dir: sub_dir.join("overlays"),
+                in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            });
+            let uds_listener = UnixListener::bind(&sock_path).unwrap();
+            let srv = Arc::clone(&state);
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = uds_listener.accept().await else {
+                        break;
+                    };
+                    let s = Arc::clone(&srv);
+                    tokio::spawn(async move {
+                        let _ = handle_connection_with_guard(s, stream, None).await;
+                    });
+                }
+            });
+            (local_ac, sock_path, task)
+        };
+
+        let (_lac_a, sock_a, task_a) = spawn_daemon("dual-a", transport.clone());
+        let (lac_b, sock_b, task_b) = spawn_daemon("dual-b", transport);
+        let client_a = DaemonClient::for_socket(&sock_a);
+        let client_b = DaemonClient::for_socket(&sock_b);
+
+        // Both empty keys must be rejected.
+        assert!(
+            client_b
+                .lookup_build_script_manifest(&coord_url, "", "")
+                .await
+                .is_err()
+        );
+
+        let make_payload = |label: &str, tier: BuildScriptTier, concrete_key: String| {
+            let mut raw = b"MRTB0001\x00\x00\x00\x00".to_vec();
+            raw.extend_from_slice(label.as_bytes());
+            let zstd_bytes =
+                zstd::encode_all(raw.as_slice(), crate::cas::ZSTD_LEVEL_DEFAULT).unwrap();
+            let digest = blake3::hash(&zstd_bytes).to_hex().to_string();
+            let size = zstd_bytes.len() as u64;
+            let file_path = dir.path().join(format!("{label}.zst"));
+            std::fs::write(&file_path, &zstd_bytes).unwrap();
+            let proto_bytes = BuildScriptResult {
+                exit_code: 0,
+                canonical_stdout: format!("cargo::rustc-cfg={label}\n").into_bytes(),
+                canonical_stderr: Vec::new(),
+                out_dir_tree_digest: digest.clone(),
+                out_dir_tree_size_bytes: size,
+                out_dir_uncompressed_bytes: raw.len() as u64,
+                empty_dirs: Vec::new(),
+                rewrite_rel_paths: Vec::new(),
+                tier: tier as i32,
+            }
+            .encode_to_vec();
+            let variant_zstd = encode_manifest_variant_zstd(&BuildScriptManifestVariant {
+                tier: tier as i32,
+                watched_env_vars: Vec::new(),
+                observed_external_deps: Vec::new(),
+                concrete_key,
+            })
+            .unwrap();
+            (digest, size, file_path, proto_bytes, variant_zstd)
+        };
+
+        // Publish (a) Tier 1 under t1_a_mk, (b) Tier 2 under t2_b_mk, (c) Tier 2 under t2_c_mk.
+        let t1_a_mk = blake3::hash(b"dual-t1-a").to_hex().to_string();
+        let t2_a_unused = blake3::hash(b"dual-t2-a-unused").to_hex().to_string();
+        let t1_a_ck = blake3::hash(b"dual-t1-a-ck").to_hex().to_string();
+        let (d_a, s_a, p_a, proto_a, var_a) =
+            make_payload("dual_a", BuildScriptTier::Tier1Portable, t1_a_ck.clone());
+        let (_, rem_a) = client_a
+            .publish_build_script(
+                &coord_url,
+                "",
+                &t1_a_mk,
+                var_a.clone(),
+                &t1_a_ck,
+                proto_a,
+                &d_a,
+                s_a,
+                &p_a,
+            )
+            .await
+            .unwrap();
+        assert!(rem_a);
+
+        let t1_b_unused = blake3::hash(b"dual-t1-b-unused").to_hex().to_string();
+        let t2_b_mk = blake3::hash(b"dual-t2-b").to_hex().to_string();
+        let t2_b_ck = blake3::hash(b"dual-t2-b-ck").to_hex().to_string();
+        let (d_b, s_b, p_b, proto_b, var_b) =
+            make_payload("dual_b", BuildScriptTier::Tier2Observed, String::new());
+        let (_, rem_b) = client_a
+            .publish_build_script(
+                &coord_url,
+                "",
+                &t2_b_mk,
+                var_b.clone(),
+                &t2_b_ck,
+                proto_b,
+                &d_b,
+                s_b,
+                &p_b,
+            )
+            .await
+            .unwrap();
+        assert!(rem_b);
+
+        let t2_c_mk = blake3::hash(b"dual-t2-c").to_hex().to_string();
+        let t2_c_ck = blake3::hash(b"dual-t2-c-ck").to_hex().to_string();
+        let (d_c, s_c, p_c, proto_c, var_c) =
+            make_payload("dual_c", BuildScriptTier::Tier2Observed, String::new());
+        let (_, rem_c) = client_a
+            .publish_build_script(
+                &coord_url,
+                "",
+                &t2_c_mk,
+                var_c.clone(),
+                &t2_c_ck,
+                proto_c,
+                &d_c,
+                s_c,
+                &p_c,
+            )
+            .await
+            .unwrap();
+        assert!(rem_c);
+
+        // Connected remote lookups + local write-through on daemon B:
+        // (a) pure Tier 1 with non-empty tier2_manifest_key
+        let rem_lookup_a = client_b
+            .lookup_build_script_manifest(&coord_url, &t1_a_mk, &t2_a_unused)
+            .await
+            .unwrap();
+        assert!(rem_lookup_a.from_remote);
+        assert_eq!(rem_lookup_a.tier1_variants_zstd, vec![var_a.clone()]);
+        assert!(rem_lookup_a.tier2_variants_zstd.is_empty());
+        assert_eq!(
+            lac_b
+                .get_build_script_manifest(&coord_url, &tenant_scope, &t1_a_mk)
+                .unwrap(),
+            vec![var_a.clone()]
+        );
+        assert!(
+            lac_b
+                .get_build_script_manifest(&coord_url, &tenant_scope, &t2_a_unused)
+                .unwrap()
+                .is_empty()
+        );
+
+        // (b) pure Tier 2 with non-empty tier1_manifest_key
+        let rem_lookup_b = client_b
+            .lookup_build_script_manifest(&coord_url, &t1_b_unused, &t2_b_mk)
+            .await
+            .unwrap();
+        assert!(rem_lookup_b.from_remote);
+        assert!(rem_lookup_b.tier1_variants_zstd.is_empty());
+        assert_eq!(rem_lookup_b.tier2_variants_zstd, vec![var_b.clone()]);
+        assert!(
+            lac_b
+                .get_build_script_manifest(&coord_url, &tenant_scope, &t1_b_unused)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            lac_b
+                .get_build_script_manifest(&coord_url, &tenant_scope, &t2_b_mk)
+                .unwrap(),
+            vec![var_b.clone()]
+        );
+
+        // (c) Tier 2-only with tier1_manifest_key == "" (user LD_LIBRARY_PATH)
+        let rem_lookup_c = client_b
+            .lookup_build_script_manifest(&coord_url, "", &t2_c_mk)
+            .await
+            .unwrap();
+        assert!(rem_lookup_c.from_remote);
+        assert!(rem_lookup_c.tier1_variants_zstd.is_empty());
+        assert_eq!(rem_lookup_c.tier2_variants_zstd, vec![var_c.clone()]);
+        assert!(
+            lac_b
+                .get_build_script_manifest(&coord_url, &tenant_scope, "")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            lac_b
+                .get_build_script_manifest(&coord_url, &tenant_scope, &t2_c_mk)
+                .unwrap(),
+            vec![var_c.clone()]
+        );
+
+        // Register build on daemon B to activate verified connected 0-RTT local AC lookup.
+        let bld_client_b =
+            DaemonClient::for_socket(&sock_b).with_build_id(Some("bld-dual-0rtt".to_string()));
+        bld_client_b
+            .start_build(
+                "bld-dual-0rtt".to_string(),
+                coord_url.clone(),
+                dir.path().to_path_buf(),
+                String::new(),
+                String::new(),
+                String::new(),
+                "cargo build".to_string(),
+                0,
+                0,
+                2,
+                "ws-dual-0rtt".to_string(),
+                true,
+                false,
+            )
+            .await
+            .unwrap();
+
+        // 0-RTT (a)
+        let z_a = bld_client_b
+            .lookup_build_script_manifest(&coord_url, &t1_a_mk, &t2_a_unused)
+            .await
+            .unwrap();
+        assert!(!z_a.from_remote);
+        assert_eq!(z_a.tier1_variants_zstd, vec![var_a.clone()]);
+        assert!(z_a.tier2_variants_zstd.is_empty());
+
+        // 0-RTT (b)
+        let z_b = bld_client_b
+            .lookup_build_script_manifest(&coord_url, &t1_b_unused, &t2_b_mk)
+            .await
+            .unwrap();
+        assert!(!z_b.from_remote);
+        assert!(z_b.tier1_variants_zstd.is_empty());
+        assert_eq!(z_b.tier2_variants_zstd, vec![var_b.clone()]);
+
+        // 0-RTT (c)
+        let z_c = bld_client_b
+            .lookup_build_script_manifest(&coord_url, "", &t2_c_mk)
+            .await
+            .unwrap();
+        assert!(!z_c.from_remote);
+        assert!(z_c.tier1_variants_zstd.is_empty());
+        assert_eq!(z_c.tier2_variants_zstd, vec![var_c]);
+
+        // 0-RTT combined dual hit returns both Tier 1 and Tier 2 without remote RPC.
+        let z_both = bld_client_b
+            .lookup_build_script_manifest(&coord_url, &t1_a_mk, &t2_b_mk)
+            .await
+            .unwrap();
+        assert!(!z_both.from_remote);
+        assert_eq!(z_both.tier1_variants_zstd, vec![var_a]);
+        assert_eq!(z_both.tier2_variants_zstd, vec![var_b]);
+
+        task_a.abort();
+        task_b.abort();
+        coord_task.abort();
+    }
 }
 
 #[cfg(test)]

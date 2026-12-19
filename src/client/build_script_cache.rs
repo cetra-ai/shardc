@@ -99,7 +99,7 @@ pub fn decode_manifest_variant_zstd(
 
 /// Typed capture result preserving stable snake_case reason codes for telemetry.
 #[derive(Debug)]
-pub enum CaptureTier1Outcome {
+pub enum CaptureBuildScriptOutcome {
     Captured {
         result: crate::proto::BuildScriptResult,
         zstd_tree_bytes: Vec<u8>,
@@ -138,6 +138,7 @@ pub fn observer_disqualification_code(
 #[derive(Debug, Default)]
 pub struct ManifestLookupResult {
     pub tier1_variants_zstd: Vec<Vec<u8>>,
+    pub tier2_variants_zstd: Vec<Vec<u8>>,
     pub cache_epoch: String,
     pub inline_fast_path: Option<(String, crate::proto::BuildScriptResult, Vec<u8>)>,
 }
@@ -148,7 +149,8 @@ pub struct ManifestLookupResult {
 pub trait BuildScriptCacheBackend: Send + Sync {
     async fn lookup_manifest(
         &self,
-        tier1_manifest_key: &str,
+        tier1_manifest_key: Option<&str>,
+        tier2_manifest_key: Option<&str>,
     ) -> anyhow::Result<ManifestLookupResult>;
 
     async fn fetch_result(
@@ -3231,12 +3233,13 @@ fn validate_rerun_if_changed_path(
     tracked_paths.contains(&lexical_resolved) || tracked_paths.contains(&canon_resolved)
 }
 
-/// Captures, canonicalizes, leak-scans, and zstd-packs a Tier 1 `OUT_DIR` + stdio run.
-/// Returns `Ok(CaptureTier1Outcome::Disqualified(code))` (fail-closed, do not cache) on
-/// `cargo::error=`, cap overflow, native artifacts in `OUT_DIR`, escaping symlinks,
-/// residual UTF-8/stdio path leaks, non-UTF-8 raw byte path leaks, or `<private_dir>` leaks.
+/// Captures, canonicalizes, leak-scans, and zstd-packs a Tier 1 or Tier 2 `OUT_DIR` + stdio run.
+/// Returns `Ok(CaptureBuildScriptOutcome::Disqualified(code))` (fail-closed, do not cache) on
+/// invalid tier, `cargo::error=`, cap overflow, disallowed native artifacts in `OUT_DIR`,
+/// escaping symlinks, residual UTF-8/stdio path leaks, non-UTF-8 raw byte path leaks, or
+/// `<private_dir>` leaks.
 #[allow(clippy::too_many_arguments)]
-pub fn capture_tier1_build_script_result(
+pub fn capture_build_script_result(
     out_dir: &Path,
     manifest_dir: &Path,
     private_tmp_dir: &Path,
@@ -3245,9 +3248,15 @@ pub fn capture_tier1_build_script_result(
     stderr: &[u8],
     env: &HashMap<String, String>,
     meta: &BuildScriptStubMetadata,
-) -> anyhow::Result<CaptureTier1Outcome> {
+    tier: crate::proto::BuildScriptTier,
+    observed_external_deps: &[crate::proto::BuildScriptExternalDep],
+    allow_native_artifacts: bool,
+) -> anyhow::Result<CaptureBuildScriptOutcome> {
+    if tier == crate::proto::BuildScriptTier::Unspecified {
+        return Ok(CaptureBuildScriptOutcome::Disqualified("invalid_tier"));
+    }
     if stdout.len() > MAX_BUILD_SCRIPT_STDOUT_BYTES || stderr.len() > MAX_BUILD_SCRIPT_STDERR_BYTES {
-        return Ok(CaptureTier1Outcome::Disqualified("stdio_too_large"));
+        return Ok(CaptureBuildScriptOutcome::Disqualified("stdio_too_large"));
     }
 
     let manifest_lex = lexical_normalize(manifest_dir);
@@ -3259,23 +3268,32 @@ pub fn capture_tier1_build_script_result(
     for raw_line in stdout.split(|&b| b == b'\n') {
         let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
         if line.starts_with(b"cargo::error=") {
-            return Ok(CaptureTier1Outcome::Disqualified("cargo_error_directive"));
+            return Ok(CaptureBuildScriptOutcome::Disqualified("cargo_error_directive"));
         }
         if let Some(rest) = line
             .strip_prefix(b"cargo::rerun-if-env-changed=")
             .or_else(|| line.strip_prefix(b"cargo:rerun-if-env-changed="))
         {
             let Ok(var) = std::str::from_utf8(rest) else {
-                return Ok(CaptureTier1Outcome::Disqualified(
+                return Ok(CaptureBuildScriptOutcome::Disqualified(
                     "invalid_rerun_if_env_changed",
                 ));
             };
             if var.is_empty() || var.len() > 256 || var.contains('=') || var.contains('\0') {
-                return Ok(CaptureTier1Outcome::Disqualified(
+                return Ok(CaptureBuildScriptOutcome::Disqualified(
                     "invalid_rerun_if_env_changed",
                 ));
             }
-            if !is_covered_by_tier1_manifest_key(var, meta, env) {
+            let covered = match tier {
+                crate::proto::BuildScriptTier::Tier1Portable => {
+                    is_covered_by_tier1_manifest_key(var, meta, env)
+                }
+                crate::proto::BuildScriptTier::Tier2Observed => {
+                    is_covered_by_tier2_manifest_key(var, meta, env)
+                }
+                crate::proto::BuildScriptTier::Unspecified => unreachable!(),
+            };
+            if !covered {
                 watched_env_set.insert(var.to_string());
             }
         } else if let Some(rest) = line
@@ -3283,7 +3301,7 @@ pub fn capture_tier1_build_script_result(
             .or_else(|| line.strip_prefix(b"cargo:rerun-if-changed="))
         {
             let Ok(path_str) = std::str::from_utf8(rest) else {
-                return Ok(CaptureTier1Outcome::Disqualified(
+                return Ok(CaptureBuildScriptOutcome::Disqualified(
                     "invalid_rerun_if_changed",
                 ));
             };
@@ -3294,10 +3312,10 @@ pub fn capture_tier1_build_script_result(
                 manifest_canon.as_deref(),
                 &out_lex,
                 out_canon.as_deref(),
-                &[],
+                observed_external_deps,
                 env,
             ) {
-                return Ok(CaptureTier1Outcome::Disqualified(
+                return Ok(CaptureBuildScriptOutcome::Disqualified(
                     "invalid_rerun_if_changed",
                 ));
             }
@@ -3305,7 +3323,7 @@ pub fn capture_tier1_build_script_result(
     }
 
     if watched_env_set.len() > MAX_BUILD_SCRIPT_WATCHED_ENV_VARS {
-        return Ok(CaptureTier1Outcome::Disqualified(
+        return Ok(CaptureBuildScriptOutcome::Disqualified(
             "too_many_watched_env_vars",
         ));
     }
@@ -3351,17 +3369,17 @@ pub fn capture_tier1_build_script_result(
     if canonical_stdout.len() > MAX_BUILD_SCRIPT_STDOUT_BYTES
         || canonical_stderr.len() > MAX_BUILD_SCRIPT_STDERR_BYTES
     {
-        return Ok(CaptureTier1Outcome::Disqualified("stdio_too_large"));
+        return Ok(CaptureBuildScriptOutcome::Disqualified("stdio_too_large"));
     }
     if contains_any_needle(&canonical_stdout, &needles)
         || contains_any_needle(&canonical_stderr, &needles)
     {
-        return Ok(CaptureTier1Outcome::Disqualified("stdio_path_leak"));
+        return Ok(CaptureBuildScriptOutcome::Disqualified("stdio_path_leak"));
     }
 
     let out_meta = fs::symlink_metadata(out_dir)?;
     if !out_meta.file_type().is_dir() {
-        return Ok(CaptureTier1Outcome::Disqualified("out_dir_not_dir"));
+        return Ok(CaptureBuildScriptOutcome::Disqualified("out_dir_not_dir"));
     }
 
     let mut entries: Vec<TreeEntry> = Vec::new();
@@ -3382,10 +3400,10 @@ pub fn capture_tier1_build_script_result(
             .strip_prefix(out_dir)
             .context("WalkDir entry outside out_dir")?;
         let Some(rel_path) = path_to_forward_slash_string(rel) else {
-            return Ok(CaptureTier1Outcome::Disqualified("invalid_out_dir_path"));
+            return Ok(CaptureBuildScriptOutcome::Disqualified("invalid_out_dir_path"));
         };
         if validate_bundle_rel_path(&rel_path).is_err() {
-            return Ok(CaptureTier1Outcome::Disqualified("invalid_out_dir_path"));
+            return Ok(CaptureBuildScriptOutcome::Disqualified("invalid_out_dir_path"));
         }
 
         let ft = entry.file_type();
@@ -3393,7 +3411,7 @@ pub fn capture_tier1_build_script_result(
             if fs::read_dir(entry.path())?.next().is_none() {
                 empty_dirs.push(rel_path);
                 if empty_dirs.len() > MAX_BUILD_SCRIPT_EMPTY_DIRS {
-                    return Ok(CaptureTier1Outcome::Disqualified("too_many_empty_dirs"));
+                    return Ok(CaptureBuildScriptOutcome::Disqualified("too_many_empty_dirs"));
                 }
             }
             continue;
@@ -3402,18 +3420,18 @@ pub fn capture_tier1_build_script_result(
         if ft.is_symlink() {
             let raw_target = fs::read_link(entry.path())?;
             if raw_target.is_absolute() {
-                return Ok(CaptureTier1Outcome::Disqualified("out_dir_symlink_escape"));
+                return Ok(CaptureBuildScriptOutcome::Disqualified("out_dir_symlink_escape"));
             }
             let Some(target) = normalize_relative_symlink_target(Path::new(&rel_path), &raw_target)
             else {
-                return Ok(CaptureTier1Outcome::Disqualified("out_dir_symlink_escape"));
+                return Ok(CaptureBuildScriptOutcome::Disqualified("out_dir_symlink_escape"));
             };
             entries.push(TreeEntry {
                 rel_path,
                 kind: TreeEntryKind::Symlink { target },
             });
             if entries.len() > MAX_TREE_BUNDLE_ENTRIES as usize {
-                return Ok(CaptureTier1Outcome::Disqualified(
+                return Ok(CaptureBuildScriptOutcome::Disqualified(
                     "too_many_out_dir_entries",
                 ));
             }
@@ -3422,12 +3440,12 @@ pub fn capture_tier1_build_script_result(
 
         if !ft.is_file() {
             // Reject FIFOs, sockets, device nodes.
-            return Ok(CaptureTier1Outcome::Disqualified("out_dir_special_file"));
+            return Ok(CaptureBuildScriptOutcome::Disqualified("out_dir_special_file"));
         }
 
         let file_name = entry.file_name().to_str().unwrap_or("");
-        if is_disallowed_tier1_native_artifact(entry.path(), file_name) {
-            return Ok(CaptureTier1Outcome::Disqualified(
+        if !allow_native_artifacts && is_disallowed_tier1_native_artifact(entry.path(), file_name) {
+            return Ok(CaptureBuildScriptOutcome::Disqualified(
                 "native_artifact_in_tier1",
             ));
         }
@@ -3439,43 +3457,43 @@ pub fn capture_tier1_build_script_result(
         let file = opts.open(entry.path())?;
         let file_meta = file.metadata()?;
         if !file_meta.is_file() {
-            return Ok(CaptureTier1Outcome::Disqualified("out_dir_special_file"));
+            return Ok(CaptureBuildScriptOutcome::Disqualified("out_dir_special_file"));
         }
         let is_executable = metadata_is_unix_executable(&file_meta);
 
         let remaining = MAX_BUILD_SCRIPT_OUT_DIR_BYTES.saturating_sub(total_uncompressed);
         if file_meta.len() > remaining {
-            return Ok(CaptureTier1Outcome::Disqualified("out_dir_too_large"));
+            return Ok(CaptureBuildScriptOutcome::Disqualified("out_dir_too_large"));
         }
         let mut raw_bytes = Vec::with_capacity((file_meta.len() as usize).min(1024 * 1024));
         file.take(remaining.saturating_add(1))
             .read_to_end(&mut raw_bytes)?;
         if raw_bytes.len() as u64 > remaining {
-            return Ok(CaptureTier1Outcome::Disqualified("out_dir_too_large"));
+            return Ok(CaptureBuildScriptOutcome::Disqualified("out_dir_too_large"));
         }
 
         let final_data = if std::str::from_utf8(&raw_bytes).is_ok() {
             let rewritten = rewrite_prefixes_with_attached_flags(&raw_bytes, &rule_refs);
             if contains_any_needle(&rewritten, &needles) {
-                return Ok(CaptureTier1Outcome::Disqualified("out_dir_path_leak"));
+                return Ok(CaptureBuildScriptOutcome::Disqualified("out_dir_path_leak"));
             }
             if rewritten != raw_bytes {
                 rewrite_rel_paths.push(rel_path.clone());
                 if rewrite_rel_paths.len() > MAX_BUILD_SCRIPT_REWRITE_REL_PATHS {
-                    return Ok(CaptureTier1Outcome::Disqualified("too_many_rewrite_paths"));
+                    return Ok(CaptureBuildScriptOutcome::Disqualified("too_many_rewrite_paths"));
                 }
             }
             rewritten
         } else {
             if contains_any_needle_streaming(io::Cursor::new(&raw_bytes), &needles)? {
-                return Ok(CaptureTier1Outcome::Disqualified("out_dir_path_leak"));
+                return Ok(CaptureBuildScriptOutcome::Disqualified("out_dir_path_leak"));
             }
             raw_bytes
         };
 
         total_uncompressed = match total_uncompressed.checked_add(final_data.len() as u64) {
             Some(v) if v <= MAX_BUILD_SCRIPT_OUT_DIR_BYTES => v,
-            _ => return Ok(CaptureTier1Outcome::Disqualified("out_dir_too_large")),
+            _ => return Ok(CaptureBuildScriptOutcome::Disqualified("out_dir_too_large")),
         };
 
         entries.push(TreeEntry {
@@ -3486,7 +3504,7 @@ pub fn capture_tier1_build_script_result(
             },
         });
         if entries.len() > MAX_TREE_BUNDLE_ENTRIES as usize {
-            return Ok(CaptureTier1Outcome::Disqualified(
+            return Ok(CaptureBuildScriptOutcome::Disqualified(
                 "too_many_out_dir_entries",
             ));
         }
@@ -3498,13 +3516,13 @@ pub fn capture_tier1_build_script_result(
     let uncompressed = encode_tree_bundle(&mut entries)?;
     let uncompressed_len = uncompressed.len() as u64;
     if uncompressed_len < MIN_MRTB0001_BYTES || uncompressed_len > MAX_BUILD_SCRIPT_OUT_DIR_BYTES {
-        return Ok(CaptureTier1Outcome::Disqualified("out_dir_too_large"));
+        return Ok(CaptureBuildScriptOutcome::Disqualified("out_dir_too_large"));
     }
 
     let zstd_bytes = zstd::encode_all(&uncompressed[..], crate::cas::ZSTD_LEVEL_DEFAULT)?;
     let zstd_len = zstd_bytes.len() as u64;
     if zstd_len == 0 || zstd_len > MAX_BUILD_SCRIPT_OUT_DIR_BYTES {
-        return Ok(CaptureTier1Outcome::Disqualified("out_dir_too_large"));
+        return Ok(CaptureBuildScriptOutcome::Disqualified("out_dir_too_large"));
     }
     let out_dir_tree_digest = blake3::hash(&zstd_bytes).to_hex().to_string();
 
@@ -3517,18 +3535,45 @@ pub fn capture_tier1_build_script_result(
         out_dir_uncompressed_bytes: uncompressed_len,
         empty_dirs,
         rewrite_rel_paths,
-        tier: crate::proto::BuildScriptTier::Tier1Portable as i32,
+        tier: tier as i32,
     };
 
     if result.encoded_len() > MAX_BUILD_SCRIPT_RESULT_BYTES {
-        return Ok(CaptureTier1Outcome::Disqualified("result_proto_too_large"));
+        return Ok(CaptureBuildScriptOutcome::Disqualified("result_proto_too_large"));
     }
 
-    Ok(CaptureTier1Outcome::Captured {
+    Ok(CaptureBuildScriptOutcome::Captured {
         result,
         zstd_tree_bytes: zstd_bytes,
         watched_env_vars,
     })
+}
+
+/// Thin Tier 1 wrapper around [`capture_build_script_result`] kept for existing callers/tests.
+#[allow(clippy::too_many_arguments)]
+pub fn capture_tier1_build_script_result(
+    out_dir: &Path,
+    manifest_dir: &Path,
+    private_tmp_dir: &Path,
+    private_tmp_dir_canonical: Option<&Path>,
+    stdout: &[u8],
+    stderr: &[u8],
+    env: &HashMap<String, String>,
+    meta: &BuildScriptStubMetadata,
+) -> anyhow::Result<CaptureBuildScriptOutcome> {
+    capture_build_script_result(
+        out_dir,
+        manifest_dir,
+        private_tmp_dir,
+        private_tmp_dir_canonical,
+        stdout,
+        stderr,
+        env,
+        meta,
+        crate::proto::BuildScriptTier::Tier1Portable,
+        &[],
+        false,
+    )
 }
 
 fn validate_dep_placeholders_in_bytes(
@@ -3879,10 +3924,139 @@ fn write_and_flush_stdio(stdout_bytes: &[u8], stderr_bytes: &[u8]) -> anyhow::Re
     Ok(())
 }
 
-/// Executes the full Tier 1 lookup (local or connected remote with 1-RTT inline
-/// fast path) -> miss (non-empty `OUT_DIR` guard -> M1a `run_observed` via
-/// `tokio::task::spawn_blocking` with `allow_tier2 = false`) -> stdio forward ->
-/// capture -> strict-ordered publish & telemetry flow.
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[allow(clippy::too_many_arguments)]
+async fn capture_and_publish_build_script_run(
+    backend: &dyn BuildScriptCacheBackend,
+    cache_epoch: &str,
+    manifest_key: &str,
+    proto_tier: crate::proto::BuildScriptTier,
+    finalized_deps: Vec<crate::proto::BuildScriptExternalDep>,
+    out_dir: &Path,
+    manifest_dir: &Path,
+    run: &crate::client::build_script_observer::ObservedRun,
+    env: &HashMap<String, String>,
+    raw_env: &[(OsString, OsString)],
+    meta: &BuildScriptStubMetadata,
+    self_exe: &Path,
+    data_dir: &Path,
+) {
+    use crate::client::daemon::BuildScriptTelemetryEvent;
+
+    match capture_build_script_result(
+        out_dir,
+        manifest_dir,
+        &run.private_tmp_dir,
+        run.private_tmp_dir_canonical.as_deref(),
+        &run.stdout,
+        &run.stderr,
+        env,
+        meta,
+        proto_tier,
+        &finalized_deps,
+        false,
+    ) {
+        Err(err) => {
+            tracing::debug!(error = %err, "build-script capture failed");
+            backend
+                .record_event(BuildScriptTelemetryEvent::Disqualified {
+                    reason: "capture_io_error".to_string(),
+                })
+                .await;
+        }
+        Ok(CaptureBuildScriptOutcome::Disqualified(code)) => {
+            backend
+                .record_event(BuildScriptTelemetryEvent::Disqualified {
+                    reason: code.to_string(),
+                })
+                .await;
+        }
+        Ok(CaptureBuildScriptOutcome::Captured {
+            result,
+            zstd_tree_bytes,
+            watched_env_vars,
+        }) => {
+            if has_non_utf8_watched_env(&watched_env_vars, raw_env) {
+                backend
+                    .record_event(BuildScriptTelemetryEvent::Disqualified {
+                        reason: "non_utf8_watched_env".to_string(),
+                    })
+                    .await;
+                return;
+            }
+            if result.encoded_len() > MAX_BUILD_SCRIPT_RESULT_BYTES {
+                backend
+                    .record_event(BuildScriptTelemetryEvent::Disqualified {
+                        reason: "result_proto_too_large".to_string(),
+                    })
+                    .await;
+                return;
+            }
+            let concrete_key = compute_concrete_key(
+                manifest_key,
+                &finalized_deps,
+                &watched_env_vars,
+                env,
+                self_exe,
+                data_dir,
+            );
+            let variant_concrete_key = if proto_tier == crate::proto::BuildScriptTier::Tier1Portable
+                && watched_env_vars.is_empty()
+                && finalized_deps.is_empty()
+            {
+                concrete_key.clone()
+            } else {
+                String::new()
+            };
+            let variant = crate::proto::BuildScriptManifestVariant {
+                tier: proto_tier as i32,
+                concrete_key: variant_concrete_key,
+                watched_env_vars,
+                observed_external_deps: finalized_deps,
+            };
+            match encode_manifest_variant_zstd(&variant) {
+                Err(err) => {
+                    tracing::debug!(error = %err, "build-script variant encode failed");
+                    backend
+                        .record_event(BuildScriptTelemetryEvent::Disqualified {
+                            reason: "variant_encode_error".to_string(),
+                        })
+                        .await;
+                }
+                Ok(variant_zstd) => {
+                    backend.record_event(BuildScriptTelemetryEvent::Miss).await;
+                    match backend
+                        .publish(
+                            cache_epoch,
+                            manifest_key,
+                            variant_zstd,
+                            &concrete_key,
+                            result,
+                            zstd_tree_bytes,
+                        )
+                        .await
+                    {
+                        Ok((local_stored, remote_stored)) => {
+                            if local_stored || remote_stored {
+                                backend
+                                    .record_event(BuildScriptTelemetryEvent::Published)
+                                    .await;
+                            }
+                        }
+                        Err(err) => {
+                            tracing::debug!(error = %err, "build-script publish failed");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Executes the full dual-manifest Tier 1 + Tier 2 lookup (local or connected remote with
+/// 1-RTT Tier 1 inline fast path) -> miss (non-empty `OUT_DIR` guard -> M1a `run_observed`
+/// via `tokio::task::spawn_blocking` with `allow_tier2 = tier2_key.is_some()`) -> stdio
+/// forward -> capture -> strict-ordered publish & telemetry flow.
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[allow(clippy::too_many_arguments)]
 pub async fn run_build_script_trampoline_with_backend(
@@ -3899,7 +4073,9 @@ pub async fn run_build_script_trampoline_with_backend(
     self_exe: &Path,
     data_dir: &Path,
     cargo_host_target_lib_dirs: &[PathBuf],
-    observer_cfg: crate::client::build_script_observer::ObserverConfig,
+    mut observer_cfg: crate::client::build_script_observer::ObserverConfig,
+    host_fingerprint: Option<&HostToolchainFingerprint>,
+    client_bin_dir: &Path,
 ) -> anyhow::Result<i32> {
     use crate::client::build_script_observer::{
         ObservedCommand, ObservedOutcome, ObservedTier, ObserverSupportStatus,
@@ -3926,12 +4102,26 @@ pub async fn run_build_script_trampoline_with_backend(
         .await;
     }
 
-    let Some(tier1_manifest_key) =
-        compute_tier1_manifest_key(meta, env, cargo_host_target_lib_dirs)
-    else {
+    let tier1_key = compute_tier1_manifest_key(meta, env, cargo_host_target_lib_dirs);
+    let tier2_key = if has_non_utf8_tier2_env(raw_env, meta) {
+        None
+    } else {
+        host_fingerprint.and_then(|fp| {
+            compute_tier2_manifest_key(
+                meta,
+                env,
+                cargo_host_target_lib_dirs,
+                fp,
+                client_bin_dir,
+                self_exe,
+            )
+        })
+    };
+
+    if tier1_key.is_none() && tier2_key.is_none() {
         backend
             .record_event(BuildScriptTelemetryEvent::Bypass {
-                reason: "tier1_manifest_key_unavailable".to_string(),
+                reason: "manifest_keys_unavailable".to_string(),
             })
             .await;
         return run_direct_passthrough_async(
@@ -3942,65 +4132,177 @@ pub async fn run_build_script_trampoline_with_backend(
             raw_env,
         )
         .await;
-    };
+    }
 
-    // 2. Lookup (with priority-safe 1-RTT inline fast path)
-    let lookup = match backend.lookup_manifest(&tier1_manifest_key).await {
+    // 2. 1-RTT Dual-Manifest Lookup (Tier 1 first, then Tier 2)
+    let lookup = match backend
+        .lookup_manifest(tier1_key.as_deref(), tier2_key.as_deref())
+        .await
+    {
         Ok(v) => v,
         Err(err) => {
             tracing::debug!(error = %err, "build-script lookup_manifest failed; treating as miss");
             ManifestLookupResult::default()
         }
     };
-    for variant_bytes in lookup.tier1_variants_zstd {
-        let Ok(variant) = decode_manifest_variant_zstd(&variant_bytes) else {
-            continue;
-        };
-        if variant.tier != crate::proto::BuildScriptTier::Tier1Portable as i32
-            || !variant.observed_external_deps.is_empty()
-        {
-            continue;
-        }
-        if variant.watched_env_vars.len() > MAX_BUILD_SCRIPT_WATCHED_ENV_VARS {
-            continue;
-        }
-        if has_non_utf8_watched_env(&variant.watched_env_vars, raw_env) {
-            continue;
-        }
-        let concrete_key = compute_tier1_concrete_key(
-            &tier1_manifest_key,
-            &variant.watched_env_vars,
-            env,
-            self_exe,
-            data_dir,
-        );
 
-        if let Some((ref fp_concrete_key, ref fp_res, ref fp_blob)) = lookup.inline_fast_path
-            && fp_concrete_key == &concrete_key
-        {
-            match replay_build_script_result_atomic(fp_res, fp_blob, out_dir, manifest_dir, env) {
-                Ok((rewritten_stdout, rewritten_stderr)) => {
-                    write_and_flush_stdio(&rewritten_stdout, &rewritten_stderr)?;
-                    backend
-                        .record_event(BuildScriptTelemetryEvent::RemoteHit {
-                            inline_fast_path: true,
-                        })
-                        .await;
-                    return Ok(0);
+    if let Some(t1_key) = tier1_key.as_deref() {
+        for variant_bytes in &lookup.tier1_variants_zstd {
+            let Ok(variant) = decode_manifest_variant_zstd(variant_bytes) else {
+                continue;
+            };
+            if variant.tier != crate::proto::BuildScriptTier::Tier1Portable as i32
+                || !variant.observed_external_deps.is_empty()
+            {
+                continue;
+            }
+            if variant.watched_env_vars.len() > MAX_BUILD_SCRIPT_WATCHED_ENV_VARS {
+                continue;
+            }
+            if has_non_utf8_watched_env(&variant.watched_env_vars, raw_env) {
+                continue;
+            }
+            let concrete_key =
+                compute_tier1_concrete_key(t1_key, &variant.watched_env_vars, env, self_exe, data_dir);
+
+            if let Some((ref fp_concrete_key, ref fp_res, ref fp_blob)) = lookup.inline_fast_path
+                && fp_concrete_key == &concrete_key
+            {
+                if fp_res.tier != crate::proto::BuildScriptTier::Tier1Portable as i32 {
+                    tracing::debug!(
+                        tier = fp_res.tier,
+                        "build-script 1-RTT inline fast path tier mismatch; skipping variant"
+                    );
+                    continue;
                 }
+                match replay_build_script_result_atomic(fp_res, fp_blob, out_dir, manifest_dir, env) {
+                    Ok((rewritten_stdout, rewritten_stderr)) => {
+                        write_and_flush_stdio(&rewritten_stdout, &rewritten_stderr)?;
+                        backend
+                            .record_event(BuildScriptTelemetryEvent::RemoteHit {
+                                inline_fast_path: true,
+                            })
+                            .await;
+                        return Ok(0);
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            error = %err,
+                            "build-script 1-RTT inline fast path replay failed; continuing"
+                        );
+                    }
+                }
+            } else {
+                match backend
+                    .fetch_result(&lookup.cache_epoch, &concrete_key)
+                    .await
+                {
+                    Ok(Some((res, zstd_blob, source))) => {
+                        if res.tier != crate::proto::BuildScriptTier::Tier1Portable as i32 {
+                            tracing::debug!(
+                                tier = res.tier,
+                                "build-script Tier 1 result tier mismatch; skipping variant"
+                            );
+                            continue;
+                        }
+                        match replay_build_script_result_atomic(
+                            &res,
+                            &zstd_blob,
+                            out_dir,
+                            manifest_dir,
+                            env,
+                        ) {
+                            Ok((rewritten_stdout, rewritten_stderr)) => {
+                                write_and_flush_stdio(&rewritten_stdout, &rewritten_stderr)?;
+                                let event = match source {
+                                    BuildScriptHitSource::Local => BuildScriptTelemetryEvent::LocalHit,
+                                    BuildScriptHitSource::Remote => {
+                                        BuildScriptTelemetryEvent::RemoteHit {
+                                            inline_fast_path: false,
+                                        }
+                                    }
+                                };
+                                backend.record_event(event).await;
+                                return Ok(0);
+                            }
+                            Err(err) => {
+                                tracing::debug!(
+                                    error = %err,
+                                    "build-script cache replay failed; continuing"
+                                );
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        tracing::debug!(error = %err, "build-script fetch_result failed; continuing");
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(t2_key) = tier2_key.as_deref() {
+        let outer_path_entries: Vec<PathBuf> = env
+            .get("PATH")
+            .filter(|s| !s.is_empty())
+            .map(|s| std::env::split_paths(s).collect())
+            .unwrap_or_default();
+        let mut hash_memo: HashMap<PathBuf, Option<[u8; 32]>> = HashMap::new();
+
+        for variant_bytes in &lookup.tier2_variants_zstd {
+            let Ok(variant) = decode_manifest_variant_zstd(variant_bytes) else {
+                continue;
+            };
+            if variant.tier != crate::proto::BuildScriptTier::Tier2Observed as i32 {
+                continue;
+            }
+            if variant.watched_env_vars.len() > MAX_BUILD_SCRIPT_WATCHED_ENV_VARS {
+                continue;
+            }
+            if has_non_utf8_watched_env(&variant.watched_env_vars, raw_env) {
+                continue;
+            }
+            match verify_observed_external_deps(
+                &variant.observed_external_deps,
+                env,
+                &outer_path_entries,
+                backend,
+                &mut hash_memo,
+            )
+            .await
+            {
+                Ok(true) => {}
+                Ok(false) => continue,
                 Err(err) => {
                     tracing::debug!(
                         error = %err,
-                        "build-script 1-RTT inline fast path replay failed; continuing"
+                        "build-script external dep verification failed; skipping variant"
                     );
+                    continue;
                 }
             }
-        } else {
+
+            let concrete_key = compute_concrete_key(
+                t2_key,
+                &variant.observed_external_deps,
+                &variant.watched_env_vars,
+                env,
+                self_exe,
+                data_dir,
+            );
             match backend
                 .fetch_result(&lookup.cache_epoch, &concrete_key)
                 .await
             {
                 Ok(Some((res, zstd_blob, source))) => {
+                    if res.tier != crate::proto::BuildScriptTier::Tier2Observed as i32 {
+                        tracing::debug!(
+                            tier = res.tier,
+                            "build-script Tier 2 result tier mismatch; skipping variant"
+                        );
+                        continue;
+                    }
                     match replay_build_script_result_atomic(
                         &res,
                         &zstd_blob,
@@ -4024,14 +4326,14 @@ pub async fn run_build_script_trampoline_with_backend(
                         Err(err) => {
                             tracing::debug!(
                                 error = %err,
-                                "build-script cache replay failed; continuing"
+                                "build-script Tier 2 cache replay failed; continuing"
                             );
                         }
                     }
                 }
                 Ok(None) => {}
                 Err(err) => {
-                    tracing::debug!(error = %err, "build-script fetch_result failed; continuing");
+                    tracing::debug!(error = %err, "build-script Tier 2 fetch_result failed; continuing");
                 }
             }
         }
@@ -4072,6 +4374,7 @@ pub async fn run_build_script_trampoline_with_backend(
         .await;
     }
 
+    observer_cfg.allow_tier2 = tier2_key.is_some();
     let obs_cmd = ObservedCommand {
         program: real_binary_path.to_path_buf(),
         args: user_args.to_vec(),
@@ -4143,119 +4446,71 @@ pub async fn run_build_script_trampoline_with_backend(
                         reason: "non_zero_exit".to_string(),
                     })
                     .await;
-            } else if *tier != ObservedTier::Tier1Portable || !external_deps.is_empty() {
+            } else if *tier == ObservedTier::Tier1Portable
+                && external_deps.is_empty()
+                && let Some(t1_key) = tier1_key.as_deref()
+            {
+                // Case A: Tier 1 publish
+                capture_and_publish_build_script_run(
+                    backend,
+                    &lookup.cache_epoch,
+                    t1_key,
+                    crate::proto::BuildScriptTier::Tier1Portable,
+                    Vec::new(),
+                    out_dir,
+                    manifest_dir,
+                    &run,
+                    env,
+                    raw_env,
+                    meta,
+                    self_exe,
+                    data_dir,
+                )
+                .await;
+            } else if let Some(t2_key) = tier2_key.as_deref() {
+                // Case B: Tier 2 publish (covers both Tier2Observed and pure Tier1Portable
+                // runs when tier1_key is None due to user LD_LIBRARY_PATH).
+                match finalize_observed_external_deps(external_deps, backend).await {
+                    Ok(Some(finalized_deps)) => {
+                        capture_and_publish_build_script_run(
+                            backend,
+                            &lookup.cache_epoch,
+                            t2_key,
+                            crate::proto::BuildScriptTier::Tier2Observed,
+                            finalized_deps,
+                            out_dir,
+                            manifest_dir,
+                            &run,
+                            env,
+                            raw_env,
+                            meta,
+                            self_exe,
+                            data_dir,
+                        )
+                        .await;
+                    }
+                    Ok(None) => {
+                        backend
+                            .record_event(BuildScriptTelemetryEvent::Disqualified {
+                                reason: "external_deps_finalize_failed".to_string(),
+                            })
+                            .await;
+                    }
+                    Err(err) => {
+                        tracing::debug!(error = %err, "finalize_observed_external_deps failed");
+                        backend
+                            .record_event(BuildScriptTelemetryEvent::Disqualified {
+                                reason: "external_deps_finalize_failed".to_string(),
+                            })
+                            .await;
+                    }
+                }
+            } else {
                 backend
                     .record_event(BuildScriptTelemetryEvent::Disqualified {
                         reason: "external_dep_tier1_only".to_string(),
                     })
                     .await;
-            } else {
-                match capture_tier1_build_script_result(
-                    out_dir,
-                    manifest_dir,
-                    &run.private_tmp_dir,
-                    run.private_tmp_dir_canonical.as_deref(),
-                    &run.stdout,
-                    &run.stderr,
-                    env,
-                    meta,
-                ) {
-                    Err(err) => {
-                        tracing::debug!(error = %err, "build-script capture failed");
-                        backend
-                            .record_event(BuildScriptTelemetryEvent::Disqualified {
-                                reason: "capture_io_error".to_string(),
-                            })
-                            .await;
-                    }
-                    Ok(CaptureTier1Outcome::Disqualified(code)) => {
-                        backend
-                            .record_event(BuildScriptTelemetryEvent::Disqualified {
-                                reason: code.to_string(),
-                            })
-                            .await;
-                    }
-                    Ok(CaptureTier1Outcome::Captured {
-                        result,
-                        zstd_tree_bytes,
-                        watched_env_vars,
-                    }) => {
-                        if has_non_utf8_watched_env(&watched_env_vars, raw_env) {
-                            backend
-                                .record_event(BuildScriptTelemetryEvent::Disqualified {
-                                    reason: "non_utf8_watched_env".to_string(),
-                                })
-                                .await;
-                        } else if result.encoded_len() > MAX_BUILD_SCRIPT_RESULT_BYTES {
-                            backend
-                                .record_event(BuildScriptTelemetryEvent::Disqualified {
-                                    reason: "result_proto_too_large".to_string(),
-                                })
-                                .await;
-                        } else {
-                            let concrete_key = compute_tier1_concrete_key(
-                                &tier1_manifest_key,
-                                &watched_env_vars,
-                                env,
-                                self_exe,
-                                data_dir,
-                            );
-                            let variant = crate::proto::BuildScriptManifestVariant {
-                                tier: crate::proto::BuildScriptTier::Tier1Portable as i32,
-                                concrete_key: if watched_env_vars.is_empty() {
-                                    concrete_key.clone()
-                                } else {
-                                    String::new()
-                                },
-                                watched_env_vars,
-                                observed_external_deps: Vec::new(),
-                            };
-                            match encode_manifest_variant_zstd(&variant) {
-                                Err(err) => {
-                                    tracing::debug!(
-                                        error = %err,
-                                        "build-script variant encode failed"
-                                    );
-                                    backend
-                                        .record_event(BuildScriptTelemetryEvent::Disqualified {
-                                            reason: "variant_encode_error".to_string(),
-                                        })
-                                        .await;
-                                }
-                                Ok(variant_zstd) => {
-                                    backend.record_event(BuildScriptTelemetryEvent::Miss).await;
-                                    match backend
-                                        .publish(
-                                            &lookup.cache_epoch,
-                                            &tier1_manifest_key,
-                                            variant_zstd,
-                                            &concrete_key,
-                                            result,
-                                            zstd_tree_bytes,
-                                        )
-                                        .await
-                                    {
-                                        Ok((local_stored, remote_stored)) => {
-                                            if local_stored || remote_stored {
-                                                backend
-                                                    .record_event(
-                                                        BuildScriptTelemetryEvent::Published,
-                                                    )
-                                                    .await;
-                                            }
-                                        }
-                                        Err(err) => {
-                                            tracing::debug!(
-                                                error = %err,
-                                                "build-script publish failed"
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
             }
         }
     }
@@ -4380,11 +4635,16 @@ struct DaemonBuildScriptBackend<'a> {
 impl BuildScriptCacheBackend for DaemonBuildScriptBackend<'_> {
     async fn lookup_manifest(
         &self,
-        tier1_manifest_key: &str,
+        tier1_manifest_key: Option<&str>,
+        tier2_manifest_key: Option<&str>,
     ) -> anyhow::Result<ManifestLookupResult> {
         let outcome = self
             .dc
-            .lookup_build_script_manifest(&self.coordinator_url, tier1_manifest_key, "")
+            .lookup_build_script_manifest(
+                &self.coordinator_url,
+                tier1_manifest_key.unwrap_or(""),
+                tier2_manifest_key.unwrap_or(""),
+            )
             .await?;
 
         let inline_fast_path = match (
@@ -4421,6 +4681,7 @@ impl BuildScriptCacheBackend for DaemonBuildScriptBackend<'_> {
 
         Ok(ManifestLookupResult {
             tier1_variants_zstd: outcome.tier1_variants_zstd,
+            tier2_variants_zstd: outcome.tier2_variants_zstd,
             cache_epoch: outcome.cache_epoch,
             inline_fast_path,
         })
@@ -4825,7 +5086,8 @@ where
         if let Some(ref p) = config.client.tls_ca_cert {
             shardc_readonly_paths.push(lexical_normalize(&cwd.join(p)));
         }
-        shardc_readonly_paths.push(config.client_bin_dir());
+        let client_bin_dir = config.client_bin_dir();
+        shardc_readonly_paths.push(client_bin_dir.clone());
 
         let data_dir = config.resolved_data_dir();
         let daemon_socket_path = config.daemon_socket_path_readonly().ok().map(|(p, _)| p);
@@ -4861,22 +5123,44 @@ where
             staging_dir: config.client_staging_dir(),
         };
 
-        rt.block_on(run_build_script_trampoline_with_backend(
-            &backend,
-            meta,
-            &real_binary_path,
-            invoked_path,
-            user_args,
-            &cwd,
-            &out_dir,
-            &manifest_dir,
-            &env,
-            &raw_env,
-            &self_exe,
-            &data_dir,
-            &cargo_host_target_lib_dirs,
-            observer_cfg,
-        ))
+        rt.block_on(async {
+            let host_fingerprint = if has_non_utf8_tier2_env(&raw_env, meta) {
+                None
+            } else {
+                Some(
+                    probe_host_toolchain_fingerprint(
+                        &config,
+                        meta,
+                        &env,
+                        &cwd,
+                        &backend,
+                        &client_bin_dir,
+                        &self_exe,
+                    )
+                    .await,
+                )
+            };
+
+            run_build_script_trampoline_with_backend(
+                &backend,
+                meta,
+                &real_binary_path,
+                invoked_path,
+                user_args,
+                &cwd,
+                &out_dir,
+                &manifest_dir,
+                &env,
+                &raw_env,
+                &self_exe,
+                &data_dir,
+                &cargo_host_target_lib_dirs,
+                observer_cfg,
+                host_fingerprint.as_ref(),
+                &client_bin_dir,
+            )
+            .await
+        })
     }
 }
 
@@ -5355,7 +5639,7 @@ mod tests {
             cargo:rerun-if-env-changed=CUSTOM_VAR\n\
             cargo::rerun-if-env-changed=RUSTC_WRAPPER\n";
 
-        let CaptureTier1Outcome::Captured {
+        let CaptureBuildScriptOutcome::Captured {
             watched_env_vars: watched,
             ..
         } = capture_tier1_build_script_result(
@@ -5418,7 +5702,7 @@ mod tests {
                 &meta,
             )
             .unwrap(),
-            CaptureTier1Outcome::Captured { .. }
+            CaptureBuildScriptOutcome::Captured { .. }
         ));
         let too_many_stdout: String = (0..65)
             .map(|i| format!("cargo::rerun-if-env-changed=VAR_{i}\n"))
@@ -5435,7 +5719,7 @@ mod tests {
                 &meta,
             )
             .unwrap(),
-            CaptureTier1Outcome::Disqualified("too_many_watched_env_vars")
+            CaptureBuildScriptOutcome::Disqualified("too_many_watched_env_vars")
         ));
     }
 
@@ -5473,7 +5757,7 @@ mod tests {
                 &meta,
             )
             .unwrap(),
-            CaptureTier1Outcome::Disqualified("cargo_error_directive")
+            CaptureBuildScriptOutcome::Disqualified("cargo_error_directive")
         ));
 
         // 2. Native artifacts (.a, .so.1.2, ELF binary) rejected
@@ -5490,7 +5774,7 @@ mod tests {
                 &meta,
             )
             .unwrap(),
-            CaptureTier1Outcome::Disqualified("native_artifact_in_tier1")
+            CaptureBuildScriptOutcome::Disqualified("native_artifact_in_tier1")
         ));
         fs::remove_file(out_dir.join("libfoo.a")).unwrap();
 
@@ -5507,7 +5791,7 @@ mod tests {
                 &meta,
             )
             .unwrap(),
-            CaptureTier1Outcome::Disqualified("native_artifact_in_tier1")
+            CaptureBuildScriptOutcome::Disqualified("native_artifact_in_tier1")
         ));
         fs::remove_file(out_dir.join("tool")).unwrap();
 
@@ -5529,7 +5813,7 @@ mod tests {
                 &meta,
             )
             .unwrap(),
-            CaptureTier1Outcome::Disqualified("out_dir_path_leak")
+            CaptureBuildScriptOutcome::Disqualified("out_dir_path_leak")
         ));
         fs::remove_file(out_dir.join("leak.rs")).unwrap();
 
@@ -5546,7 +5830,7 @@ mod tests {
                 &meta,
             )
             .unwrap(),
-            CaptureTier1Outcome::Disqualified("stdio_path_leak")
+            CaptureBuildScriptOutcome::Disqualified("stdio_path_leak")
         ));
 
         // 5. Non-UTF-8 .bin path leak (crossing 64 KiB boundary) rejected
@@ -5566,7 +5850,7 @@ mod tests {
                 &meta,
             )
             .unwrap(),
-            CaptureTier1Outcome::Disqualified("out_dir_path_leak")
+            CaptureBuildScriptOutcome::Disqualified("out_dir_path_leak")
         ));
         fs::remove_file(out_dir.join("data.bin")).unwrap();
 
@@ -5594,7 +5878,7 @@ mod tests {
             manifest_dir.display(),
             out_dir.display()
         );
-        let CaptureTier1Outcome::Captured {
+        let CaptureBuildScriptOutcome::Captured {
             result,
             zstd_tree_bytes: zstd_blob,
             ..
@@ -5638,7 +5922,7 @@ mod tests {
                     &meta,
                 )
                 .unwrap(),
-                CaptureTier1Outcome::Disqualified("invalid_rerun_if_changed")
+                CaptureBuildScriptOutcome::Disqualified("invalid_rerun_if_changed")
             ));
 
             // Missing path under an escaping symlink ancestor (`sub_link/missing` where `sub_link -> outside`)
@@ -5663,7 +5947,7 @@ mod tests {
                             &meta,
                         )
                         .unwrap(),
-                        CaptureTier1Outcome::Disqualified("invalid_rerun_if_changed")
+                        CaptureBuildScriptOutcome::Disqualified("invalid_rerun_if_changed")
                     ),
                     "expected {rel} to fail closed"
                 );
@@ -5701,7 +5985,7 @@ mod tests {
                 .into_owned(),
         );
         let stdout1 = format!("cargo::rustc-env=OUT_GEN={}/gen.rs\n", src_out.display());
-        let CaptureTier1Outcome::Captured {
+        let CaptureBuildScriptOutcome::Captured {
             result,
             zstd_tree_bytes: zstd_blob,
             ..
@@ -5804,14 +6088,18 @@ mod tests {
 
         #[async_trait::async_trait]
         impl BuildScriptCacheBackend for MockBackend {
-            async fn lookup_manifest(&self, key: &str) -> anyhow::Result<ManifestLookupResult> {
+            async fn lookup_manifest(
+                &self,
+                tier1_manifest_key: Option<&str>,
+                tier2_manifest_key: Option<&str>,
+            ) -> anyhow::Result<ManifestLookupResult> {
+                let manifests = self.manifests.lock().unwrap();
                 Ok(ManifestLookupResult {
-                    tier1_variants_zstd: self
-                        .manifests
-                        .lock()
-                        .unwrap()
-                        .get(key)
-                        .cloned()
+                    tier1_variants_zstd: tier1_manifest_key
+                        .and_then(|k| manifests.get(k).cloned())
+                        .unwrap_or_default(),
+                    tier2_variants_zstd: tier2_manifest_key
+                        .and_then(|k| manifests.get(k).cloned())
                         .unwrap_or_default(),
                     cache_epoch: String::new(),
                     inline_fast_path: None,
@@ -5895,7 +6183,7 @@ mod tests {
 
         let meta = sample_stub_meta("demo", &"77".repeat(32));
         let env: HashMap<String, String> = HashMap::new();
-        let CaptureTier1Outcome::Captured {
+        let CaptureBuildScriptOutcome::Captured {
             result,
             zstd_tree_bytes: zstd_blob,
             watched_env_vars: watched,
@@ -5959,6 +6247,7 @@ mod tests {
             allow_tier2: false,
         };
 
+        let client_bin_dir = tmp.path().join("bin");
         // Cache hit replays hello.txt without invoking /bin/false!
         let code = run_build_script_trampoline_with_backend(
             &backend,
@@ -5975,6 +6264,8 @@ mod tests {
             &data_dir,
             &[],
             obs_cfg.clone(),
+            None,
+            &client_bin_dir,
         )
         .await
         .unwrap();
@@ -5998,6 +6289,8 @@ mod tests {
             &data_dir,
             &[],
             obs_cfg,
+            None,
+            &client_bin_dir,
         )
         .await
         .unwrap();
@@ -6033,9 +6326,14 @@ mod tests {
 
         #[async_trait::async_trait]
         impl BuildScriptCacheBackend for FastPathMockBackend {
-            async fn lookup_manifest(&self, _key: &str) -> anyhow::Result<ManifestLookupResult> {
+            async fn lookup_manifest(
+                &self,
+                _tier1_manifest_key: Option<&str>,
+                _tier2_manifest_key: Option<&str>,
+            ) -> anyhow::Result<ManifestLookupResult> {
                 Ok(ManifestLookupResult {
                     tier1_variants_zstd: self.variants.lock().unwrap().clone(),
+                    tier2_variants_zstd: Vec::new(),
                     cache_epoch: "epoch-1".to_string(),
                     inline_fast_path: self.inline_fast_path.lock().unwrap().clone(),
                 })
@@ -6107,7 +6405,7 @@ mod tests {
         env.insert("MY_WATCH".to_string(), "val".to_string());
         let raw_env = vec![(OsString::from("MY_WATCH"), OsString::from("val"))];
 
-        let CaptureTier1Outcome::Captured {
+        let CaptureBuildScriptOutcome::Captured {
             result: res_a,
             zstd_tree_bytes: blob_a,
             watched_env_vars: watched_a,
@@ -6127,7 +6425,7 @@ mod tests {
         };
         assert!(watched_a.is_empty());
 
-        let CaptureTier1Outcome::Captured {
+        let CaptureBuildScriptOutcome::Captured {
             result: res_b,
             zstd_tree_bytes: blob_b,
             watched_env_vars: watched_b,
@@ -6196,6 +6494,7 @@ mod tests {
             events: Mutex::new(Vec::new()),
         };
 
+        let client_bin_dir = tmp.path().join("bin");
         // 1. Winning #0 variant matches inline_fast_path_concrete_key -> 0 fetch_result calls.
         let code1 = run_build_script_trampoline_with_backend(
             &backend,
@@ -6212,6 +6511,8 @@ mod tests {
             &data_dir,
             &[],
             obs_cfg.clone(),
+            None,
+            &client_bin_dir,
         )
         .await
         .unwrap();
@@ -6244,6 +6545,8 @@ mod tests {
             &data_dir,
             &[],
             obs_cfg,
+            None,
+            &client_bin_dir,
         )
         .await
         .unwrap();
@@ -6909,14 +7212,18 @@ fn main() {
 
         #[async_trait::async_trait]
         impl BuildScriptCacheBackend for GuardMockBackend {
-            async fn lookup_manifest(&self, key: &str) -> anyhow::Result<ManifestLookupResult> {
+            async fn lookup_manifest(
+                &self,
+                tier1_manifest_key: Option<&str>,
+                tier2_manifest_key: Option<&str>,
+            ) -> anyhow::Result<ManifestLookupResult> {
+                let manifests = self.manifests.lock().unwrap();
                 Ok(ManifestLookupResult {
-                    tier1_variants_zstd: self
-                        .manifests
-                        .lock()
-                        .unwrap()
-                        .get(key)
-                        .cloned()
+                    tier1_variants_zstd: tier1_manifest_key
+                        .and_then(|k| manifests.get(k).cloned())
+                        .unwrap_or_default(),
+                    tier2_variants_zstd: tier2_manifest_key
+                        .and_then(|k| manifests.get(k).cloned())
                         .unwrap_or_default(),
                     cache_epoch: String::new(),
                     inline_fast_path: None,
@@ -7021,7 +7328,7 @@ fn main() {
 
         let meta = sample_stub_meta("demo", &"77".repeat(32));
         let empty_env: HashMap<String, String> = HashMap::new();
-        let CaptureTier1Outcome::Captured {
+        let CaptureBuildScriptOutcome::Captured {
             result,
             zstd_tree_bytes: zstd_blob,
             watched_env_vars: watched,
@@ -7088,6 +7395,7 @@ fn main() {
             allow_tier2: false,
         };
 
+        let client_bin_dir = tmp.path().join("bin");
         // Positive control: UTF-8 CUSTOM_WATCH value misses `None` entry and publishes once.
         let mut utf8_env = HashMap::new();
         utf8_env.insert("CUSTOM_WATCH".to_string(), "utf8_val".to_string());
@@ -7110,6 +7418,8 @@ fn main() {
             &data_dir,
             &[],
             obs_cfg_ok,
+            None,
+            &client_bin_dir,
         )
         .await
         .unwrap();
@@ -7161,6 +7471,8 @@ fn main() {
             &data_dir,
             &[],
             obs_cfg_bad,
+            None,
+            &client_bin_dir,
         )
         .await
         .unwrap();
@@ -7220,7 +7532,7 @@ fn main() {
         assert!(big_stdout.len() > 900 * 1024);
         assert!(big_stdout.len() <= MAX_BUILD_SCRIPT_STDOUT_BYTES);
 
-        let CaptureTier1Outcome::Captured {
+        let CaptureBuildScriptOutcome::Captured {
             result,
             zstd_tree_bytes,
             watched_env_vars,
@@ -7298,7 +7610,7 @@ fn main() {
                 &meta,
             )
             .unwrap(),
-            CaptureTier1Outcome::Disqualified("invalid_rerun_if_env_changed")
+            CaptureBuildScriptOutcome::Disqualified("invalid_rerun_if_env_changed")
         ));
 
         #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -7686,7 +7998,8 @@ fn main() {
         impl BuildScriptCacheBackend for HashCountingBackend {
             async fn lookup_manifest(
                 &self,
-                _tier1_manifest_key: &str,
+                _tier1_manifest_key: Option<&str>,
+                _tier2_manifest_key: Option<&str>,
             ) -> anyhow::Result<ManifestLookupResult> {
                 unreachable!()
             }
@@ -8337,5 +8650,798 @@ fn main() {
         assert!(!check(&untracked_header.to_string_lossy(), &deps));
         // Symlink to .git/HEAD rejected.
         assert!(!check(&link_to_git.to_string_lossy(), &deps));
+    }
+
+    #[test]
+    fn capture_build_script_result_rejects_unspecified_tier_and_covers_tier2_env() {
+        let tmp = TempDir::new().unwrap();
+        let out_dir = tmp.path().join("out");
+        let manifest_dir = tmp.path().join("crate");
+        let priv_dir = tmp.path().join("priv");
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(&manifest_dir).unwrap();
+        fs::create_dir_all(&priv_dir).unwrap();
+        fs::write(out_dir.join("gen.txt"), b"ok").unwrap();
+
+        let meta = sample_stub_meta("demo_t2", &"77".repeat(32));
+        let env = HashMap::new();
+
+        assert!(matches!(
+            capture_build_script_result(
+                &out_dir,
+                &manifest_dir,
+                &priv_dir,
+                None,
+                b"",
+                b"",
+                &env,
+                &meta,
+                crate::proto::BuildScriptTier::Unspecified,
+                &[],
+                false,
+            )
+            .unwrap(),
+            CaptureBuildScriptOutcome::Disqualified("invalid_tier")
+        ));
+
+        let stdout = b"cargo::rerun-if-env-changed=CC\ncargo::rerun-if-env-changed=LD_LIBRARY_PATH\ncargo::rerun-if-env-changed=CUSTOM_T2_VAR\n";
+        let CaptureBuildScriptOutcome::Captured {
+            result,
+            watched_env_vars,
+            ..
+        } = capture_build_script_result(
+            &out_dir,
+            &manifest_dir,
+            &priv_dir,
+            None,
+            stdout,
+            b"",
+            &env,
+            &meta,
+            crate::proto::BuildScriptTier::Tier2Observed,
+            &[],
+            false,
+        )
+        .unwrap()
+        else {
+            panic!("expected Tier2Observed capture to succeed");
+        };
+        assert_eq!(result.tier, crate::proto::BuildScriptTier::Tier2Observed as i32);
+        assert_eq!(watched_env_vars, vec!["CUSTOM_T2_VAR".to_string()]);
+    }
+
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[tokio::test]
+    async fn trampoline_evaluates_tier1_before_tier2_and_memoizes_external_hashes_across_variants() {
+        use crate::client::daemon::{BuildScriptHitSource, BuildScriptTelemetryEvent};
+        use crate::proto::{
+            BuildScriptExternalDep, BuildScriptFileExists, BuildScriptManifestVariant,
+            BuildScriptPathSpec, BuildScriptTier,
+            build_script_external_dep::Kind,
+            build_script_path_spec::Kind as PathSpecKind,
+        };
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct DualLookupMockBackend {
+            tier1_variants: Mutex<Vec<Vec<u8>>>,
+            tier2_variants: Mutex<Vec<Vec<u8>>>,
+            results: Mutex<HashMap<String, (crate::proto::BuildScriptResult, Vec<u8>)>>,
+            hash_calls: Mutex<Vec<Vec<PathBuf>>>,
+            events: Mutex<Vec<BuildScriptTelemetryEvent>>,
+        }
+
+        #[async_trait::async_trait]
+        impl BuildScriptCacheBackend for DualLookupMockBackend {
+            async fn lookup_manifest(
+                &self,
+                tier1_manifest_key: Option<&str>,
+                tier2_manifest_key: Option<&str>,
+            ) -> anyhow::Result<ManifestLookupResult> {
+                assert!(tier1_manifest_key.is_some());
+                assert!(tier2_manifest_key.is_some());
+                Ok(ManifestLookupResult {
+                    tier1_variants_zstd: self.tier1_variants.lock().unwrap().clone(),
+                    tier2_variants_zstd: self.tier2_variants.lock().unwrap().clone(),
+                    cache_epoch: "epoch-dual".to_string(),
+                    inline_fast_path: None,
+                })
+            }
+            async fn fetch_result(
+                &self,
+                _cache_epoch: &str,
+                concrete_key: &str,
+            ) -> anyhow::Result<
+                Option<(
+                    crate::proto::BuildScriptResult,
+                    Vec<u8>,
+                    BuildScriptHitSource,
+                )>,
+            > {
+                Ok(self
+                    .results
+                    .lock()
+                    .unwrap()
+                    .get(concrete_key)
+                    .cloned()
+                    .map(|(res, blob)| (res, blob, BuildScriptHitSource::Local)))
+            }
+            async fn publish(
+                &self,
+                _cache_epoch: &str,
+                _manifest_key: &str,
+                _variant_zstd: Vec<u8>,
+                _concrete_key: &str,
+                _result: crate::proto::BuildScriptResult,
+                _zstd_tree_bytes: Vec<u8>,
+            ) -> anyhow::Result<(bool, bool)> {
+                Ok((false, false))
+            }
+            async fn record_event(&self, event: BuildScriptTelemetryEvent) {
+                self.events.lock().unwrap().push(event);
+            }
+            async fn hash_files(&self, paths: &[PathBuf]) -> anyhow::Result<Vec<Option<String>>> {
+                self.hash_calls.lock().unwrap().push(paths.to_vec());
+                Ok(paths
+                    .iter()
+                    .map(|p| {
+                        fs::read(p)
+                            .ok()
+                            .map(|b| blake3::hash(&b).to_hex().to_string())
+                    })
+                    .collect())
+            }
+            async fn get_host_glibc(&self) -> anyhow::Result<Option<(u32, u32)>> {
+                Ok(None)
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let src_t1 = tmp.path().join("src_t1");
+        let src_t2 = tmp.path().join("src_t2");
+        let dst_t1 = tmp.path().join("dst_t1");
+        let dst_t2 = tmp.path().join("dst_t2");
+        let manifest_dir = tmp.path().join("crate");
+        let priv_dir = tmp.path().join("priv");
+        let ext_dir = tmp.path().join("ext");
+        for d in [&src_t1, &src_t2, &dst_t1, &dst_t2, &manifest_dir, &priv_dir, &ext_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(src_t1.join("out.txt"), b"from-tier1").unwrap();
+        fs::write(src_t2.join("out.txt"), b"from-tier2").unwrap();
+        let shared_ext = ext_dir.join("shared.h");
+        fs::write(&shared_ext, b"#define SHARED 42\n").unwrap();
+        let shared_digest = blake3::hash(b"#define SHARED 42\n").as_bytes().to_vec();
+
+        let meta = sample_stub_meta("demo_dual", &"77".repeat(32));
+        let env: HashMap<String, String> = HashMap::new();
+        let self_exe = tmp.path().join("shardc");
+        let data_dir = tmp.path().join("data");
+        let client_bin_dir = data_dir.join("client").join("bin");
+        let fp = HostToolchainFingerprint {
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            glibc: Some((2, 39)),
+            cc_identity: None,
+            cxx_identity: None,
+            ar_fingerprint: None,
+        };
+
+        let CaptureBuildScriptOutcome::Captured {
+            result: res_t1,
+            zstd_tree_bytes: blob_t1,
+            watched_env_vars: watched_t1,
+        } = capture_build_script_result(
+            &src_t1,
+            &manifest_dir,
+            &priv_dir,
+            None,
+            b"",
+            b"",
+            &env,
+            &meta,
+            BuildScriptTier::Tier1Portable,
+            &[],
+            false,
+        )
+        .unwrap()
+        else {
+            panic!("tier1 capture should succeed");
+        };
+
+        let dep_good = BuildScriptExternalDep {
+            kind: Some(Kind::FileExists(BuildScriptFileExists {
+                path_spec: Some(BuildScriptPathSpec {
+                    kind: Some(PathSpecKind::AbsolutePath(
+                        shared_ext.to_string_lossy().into_owned(),
+                    )),
+                }),
+                blake3_digest: shared_digest,
+            })),
+        };
+        let dep_stale = BuildScriptExternalDep {
+            kind: Some(Kind::FileExists(BuildScriptFileExists {
+                path_spec: Some(BuildScriptPathSpec {
+                    kind: Some(PathSpecKind::AbsolutePath(
+                        shared_ext.to_string_lossy().into_owned(),
+                    )),
+                }),
+                blake3_digest: vec![0x99; 32],
+            })),
+        };
+        let CaptureBuildScriptOutcome::Captured {
+            result: res_t2,
+            zstd_tree_bytes: blob_t2,
+            watched_env_vars: watched_t2,
+        } = capture_build_script_result(
+            &src_t2,
+            &manifest_dir,
+            &priv_dir,
+            None,
+            b"",
+            b"",
+            &env,
+            &meta,
+            BuildScriptTier::Tier2Observed,
+            std::slice::from_ref(&dep_good),
+            false,
+        )
+        .unwrap()
+        else {
+            panic!("tier2 capture should succeed");
+        };
+
+        let t1_key = compute_tier1_manifest_key(&meta, &env, &[]).unwrap();
+        let t2_key =
+            compute_tier2_manifest_key(&meta, &env, &[], &fp, &client_bin_dir, &self_exe).unwrap();
+        let t1_ck = compute_concrete_key(&t1_key, &[], &watched_t1, &env, &self_exe, &data_dir);
+        let t2_ck = compute_concrete_key(
+            &t2_key,
+            std::slice::from_ref(&dep_good),
+            &watched_t2,
+            &env,
+            &self_exe,
+            &data_dir,
+        );
+
+        let v_t1 = encode_manifest_variant_zstd(&BuildScriptManifestVariant {
+            tier: BuildScriptTier::Tier1Portable as i32,
+            watched_env_vars: watched_t1,
+            observed_external_deps: Vec::new(),
+            concrete_key: t1_ck.clone(),
+        })
+        .unwrap();
+        let v_t2_stale = encode_manifest_variant_zstd(&BuildScriptManifestVariant {
+            tier: BuildScriptTier::Tier2Observed as i32,
+            watched_env_vars: Vec::new(),
+            observed_external_deps: vec![dep_stale],
+            concrete_key: String::new(),
+        })
+        .unwrap();
+        let v_t2_good = encode_manifest_variant_zstd(&BuildScriptManifestVariant {
+            tier: BuildScriptTier::Tier2Observed as i32,
+            watched_env_vars: watched_t2,
+            observed_external_deps: vec![dep_good],
+            concrete_key: String::new(),
+        })
+        .unwrap();
+
+        let backend = DualLookupMockBackend::default();
+        backend
+            .results
+            .lock()
+            .unwrap()
+            .insert(t1_ck, (res_t1, blob_t1));
+        backend
+            .results
+            .lock()
+            .unwrap()
+            .insert(t2_ck, (res_t2, blob_t2));
+        *backend.tier1_variants.lock().unwrap() = vec![v_t1];
+        *backend.tier2_variants.lock().unwrap() = vec![v_t2_stale, v_t2_good];
+
+        let obs_cfg = crate::client::build_script_observer::ObserverConfig {
+            manifest_dir: manifest_dir.clone(),
+            out_dir: dst_t1.clone(),
+            private_tmp_parent: priv_dir.clone(),
+            real_binary_path: PathBuf::from("/bin/false"),
+            rustc_sysroot: None,
+            cargo_host_target_lib_dirs: Vec::new(),
+            relocatable_dep_roots: Vec::new(),
+            shardc_readonly_paths: Vec::new(),
+            shardc_rw_dirs: Vec::new(),
+            shardc_staging_dir: None,
+            daemon_socket_path: None,
+            daemon_socket_parent_dir: None,
+            outer_path_entries: Vec::new(),
+            allow_tier2: false,
+        };
+
+        // 1. Tier 1 hits before Tier 2 is even checked (zero hash_files calls).
+        let code1 = run_build_script_trampoline_with_backend(
+            &backend,
+            &meta,
+            Path::new("/bin/false"),
+            Path::new("/bin/false"),
+            &[],
+            &manifest_dir,
+            &dst_t1,
+            &manifest_dir,
+            &env,
+            &[],
+            &self_exe,
+            &data_dir,
+            &[],
+            obs_cfg.clone(),
+            Some(&fp),
+            &client_bin_dir,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code1, 0);
+        assert_eq!(fs::read(dst_t1.join("out.txt")).unwrap(), b"from-tier1");
+        assert!(backend.hash_calls.lock().unwrap().is_empty());
+
+        // 2. Remove Tier 1 variants -> Tier 2 evaluates stale variant then good variant,
+        //    calling hash_files ONLY ONCE for shared_ext across both variants!
+        backend.tier1_variants.lock().unwrap().clear();
+        let code2 = run_build_script_trampoline_with_backend(
+            &backend,
+            &meta,
+            Path::new("/bin/false"),
+            Path::new("/bin/false"),
+            &[],
+            &manifest_dir,
+            &dst_t2,
+            &manifest_dir,
+            &env,
+            &[],
+            &self_exe,
+            &data_dir,
+            &[],
+            obs_cfg,
+            Some(&fp),
+            &client_bin_dir,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code2, 0);
+        assert_eq!(fs::read(dst_t2.join("out.txt")).unwrap(), b"from-tier2");
+        let hash_calls = backend.hash_calls.lock().unwrap();
+        assert_eq!(hash_calls.as_slice(), &[vec![shared_ext]]);
+    }
+
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[tokio::test]
+    async fn trampoline_promotes_pure_run_to_tier2_when_user_ld_library_path_disables_tier1() {
+        use crate::client::daemon::{BuildScriptHitSource, BuildScriptTelemetryEvent};
+        use crate::proto::BuildScriptTier;
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct PromoteMockBackend {
+            manifests: Mutex<HashMap<String, Vec<Vec<u8>>>>,
+            results: Mutex<HashMap<String, crate::proto::BuildScriptResult>>,
+            cas: Mutex<HashMap<String, Vec<u8>>>,
+            lookup_args: Mutex<Vec<(Option<String>, Option<String>)>>,
+            publish_keys: Mutex<Vec<String>>,
+            events: Mutex<Vec<BuildScriptTelemetryEvent>>,
+        }
+
+        #[async_trait::async_trait]
+        impl BuildScriptCacheBackend for PromoteMockBackend {
+            async fn lookup_manifest(
+                &self,
+                tier1_manifest_key: Option<&str>,
+                tier2_manifest_key: Option<&str>,
+            ) -> anyhow::Result<ManifestLookupResult> {
+                self.lookup_args.lock().unwrap().push((
+                    tier1_manifest_key.map(str::to_string),
+                    tier2_manifest_key.map(str::to_string),
+                ));
+                let manifests = self.manifests.lock().unwrap();
+                Ok(ManifestLookupResult {
+                    tier1_variants_zstd: tier1_manifest_key
+                        .and_then(|k| manifests.get(k).cloned())
+                        .unwrap_or_default(),
+                    tier2_variants_zstd: tier2_manifest_key
+                        .and_then(|k| manifests.get(k).cloned())
+                        .unwrap_or_default(),
+                    cache_epoch: String::new(),
+                    inline_fast_path: None,
+                })
+            }
+            async fn fetch_result(
+                &self,
+                _cache_epoch: &str,
+                key: &str,
+            ) -> anyhow::Result<
+                Option<(
+                    crate::proto::BuildScriptResult,
+                    Vec<u8>,
+                    BuildScriptHitSource,
+                )>,
+            > {
+                let Some(res) = self.results.lock().unwrap().get(key).cloned() else {
+                    return Ok(None);
+                };
+                let Some(blob) = self.cas.lock().unwrap().get(&res.out_dir_tree_digest).cloned()
+                else {
+                    return Ok(None);
+                };
+                Ok(Some((res, blob, BuildScriptHitSource::Local)))
+            }
+            async fn publish(
+                &self,
+                _cache_epoch: &str,
+                manifest_key: &str,
+                variant_zstd: Vec<u8>,
+                concrete_key: &str,
+                result: crate::proto::BuildScriptResult,
+                zstd_tree_bytes: Vec<u8>,
+            ) -> anyhow::Result<(bool, bool)> {
+                self.publish_keys.lock().unwrap().push(manifest_key.to_string());
+                self.cas
+                    .lock()
+                    .unwrap()
+                    .insert(result.out_dir_tree_digest.clone(), zstd_tree_bytes);
+                self.results
+                    .lock()
+                    .unwrap()
+                    .insert(concrete_key.to_string(), result);
+                self.manifests
+                    .lock()
+                    .unwrap()
+                    .entry(manifest_key.to_string())
+                    .or_default()
+                    .push(variant_zstd);
+                Ok((true, false))
+            }
+            async fn record_event(&self, event: BuildScriptTelemetryEvent) {
+                self.events.lock().unwrap().push(event);
+            }
+            async fn hash_files(&self, paths: &[PathBuf]) -> anyhow::Result<Vec<Option<String>>> {
+                Ok(paths
+                    .iter()
+                    .map(|p| {
+                        fs::read(p)
+                            .ok()
+                            .map(|b| blake3::hash(&b).to_hex().to_string())
+                    })
+                    .collect())
+            }
+            async fn get_host_glibc(&self) -> anyhow::Result<Option<(u32, u32)>> {
+                Ok(None)
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let dst_1 = tmp.path().join("dst_1");
+        let dst_2 = tmp.path().join("dst_2");
+        let manifest_dir = tmp.path().join("crate");
+        let priv_dir = tmp.path().join("priv");
+        for d in [&dst_1, &dst_2, &manifest_dir, &priv_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        let bin_rs = tmp.path().join("pure_bin.rs");
+        let bin_exe = tmp.path().join("pure_bin");
+        fs::write(
+            &bin_rs,
+            "use std::{fs, path::PathBuf};\nfn main() {\n    let out = PathBuf::from(std::env::var_os(\"OUT_DIR\").unwrap());\n    fs::write(out.join(\"pure.txt\"), b\"promoted-to-tier2\").unwrap();\n    println!(\"cargo::rustc-cfg=promoted_t2\");\n}\n",
+        )
+        .unwrap();
+        let rustc_out = std::process::Command::new("rustc")
+            .arg(&bin_rs)
+            .arg("-o")
+            .arg(&bin_exe)
+            .output()
+            .unwrap();
+        assert!(rustc_out.status.success());
+
+        let meta = sample_stub_meta("demo_promote", &"77".repeat(32));
+        // Use `manifest_dir` as user-supplied `LD_LIBRARY_PATH`: `compute_tier1_manifest_key`
+        // treats it as non-Cargo `LD_LIBRARY_PATH` (`tier1_key == None`), while `ld.so` probes
+        // inside `manifest_dir` remain internal so the observer classifies the run as
+        // `ObservedTier::Tier1Portable` (empty `external_deps`), exercising Tier 2 promotion.
+        let user_ld_lib = manifest_dir.to_string_lossy().into_owned();
+        let mut env = HashMap::new();
+        env.insert("LD_LIBRARY_PATH".to_string(), user_ld_lib.clone());
+        let raw_env = vec![
+            (
+                OsString::from("LD_LIBRARY_PATH"),
+                OsString::from(&user_ld_lib),
+            ),
+            (
+                OsString::from("OUT_DIR"),
+                OsString::from(dst_1.to_string_lossy().as_ref()),
+            ),
+        ];
+        let self_exe = tmp.path().join("shardc");
+        let data_dir = tmp.path().join("data");
+        let client_bin_dir = data_dir.join("client").join("bin");
+        let fp = HostToolchainFingerprint {
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            glibc: Some((2, 39)),
+            cc_identity: None,
+            cxx_identity: None,
+            ar_fingerprint: None,
+        };
+        assert!(compute_tier1_manifest_key(&meta, &env, &[]).is_none());
+        let expected_t2_key =
+            compute_tier2_manifest_key(&meta, &env, &[], &fp, &client_bin_dir, &self_exe).unwrap();
+
+        let backend = PromoteMockBackend::default();
+        let obs_cfg_1 = crate::client::build_script_observer::ObserverConfig {
+            manifest_dir: manifest_dir.clone(),
+            out_dir: dst_1.clone(),
+            private_tmp_parent: priv_dir.clone(),
+            real_binary_path: bin_exe.clone(),
+            rustc_sysroot: None,
+            cargo_host_target_lib_dirs: Vec::new(),
+            relocatable_dep_roots: Vec::new(),
+            shardc_readonly_paths: Vec::new(),
+            shardc_rw_dirs: Vec::new(),
+            shardc_staging_dir: None,
+            daemon_socket_path: None,
+            daemon_socket_parent_dir: None,
+            outer_path_entries: Vec::new(),
+            allow_tier2: false,
+        };
+
+        let code1 = run_build_script_trampoline_with_backend(
+            &backend,
+            &meta,
+            &bin_exe,
+            &bin_exe,
+            &[],
+            &manifest_dir,
+            &dst_1,
+            &manifest_dir,
+            &env,
+            &raw_env,
+            &self_exe,
+            &data_dir,
+            &[],
+            obs_cfg_1,
+            Some(&fp),
+            &client_bin_dir,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code1, 0);
+        assert_eq!(fs::read(dst_1.join("pure.txt")).unwrap(), b"promoted-to-tier2");
+        assert_eq!(
+            backend.lookup_args.lock().unwrap().as_slice(),
+            &[(None, Some(expected_t2_key.clone()))]
+        );
+        assert_eq!(
+            backend.publish_keys.lock().unwrap().as_slice(),
+            &[expected_t2_key.clone()]
+        );
+        let published_variant = decode_manifest_variant_zstd(
+            &backend.manifests.lock().unwrap()[&expected_t2_key][0],
+        )
+        .unwrap();
+        assert_eq!(published_variant.tier, BuildScriptTier::Tier2Observed as i32);
+        assert!(published_variant.concrete_key.is_empty());
+        assert!(published_variant.observed_external_deps.is_empty());
+        assert_eq!(
+            backend.results.lock().unwrap().values().next().unwrap().tier,
+            BuildScriptTier::Tier2Observed as i32
+        );
+        assert_eq!(
+            backend.events.lock().unwrap().as_slice(),
+            &[
+                BuildScriptTelemetryEvent::Miss,
+                BuildScriptTelemetryEvent::Published,
+            ]
+        );
+
+        // Second run with same user LD_LIBRARY_PATH hits Tier 2 without executing /bin/false!
+        backend.events.lock().unwrap().clear();
+        let obs_cfg_2 = crate::client::build_script_observer::ObserverConfig {
+            manifest_dir: manifest_dir.clone(),
+            out_dir: dst_2.clone(),
+            private_tmp_parent: priv_dir,
+            real_binary_path: PathBuf::from("/bin/false"),
+            rustc_sysroot: None,
+            cargo_host_target_lib_dirs: Vec::new(),
+            relocatable_dep_roots: Vec::new(),
+            shardc_readonly_paths: Vec::new(),
+            shardc_rw_dirs: Vec::new(),
+            shardc_staging_dir: None,
+            daemon_socket_path: None,
+            daemon_socket_parent_dir: None,
+            outer_path_entries: Vec::new(),
+            allow_tier2: false,
+        };
+        let code2 = run_build_script_trampoline_with_backend(
+            &backend,
+            &meta,
+            Path::new("/bin/false"),
+            Path::new("/bin/false"),
+            &[],
+            &manifest_dir,
+            &dst_2,
+            &manifest_dir,
+            &env,
+            &raw_env,
+            &self_exe,
+            &data_dir,
+            &[],
+            obs_cfg_2,
+            Some(&fp),
+            &client_bin_dir,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code2, 0);
+        assert_eq!(fs::read(dst_2.join("pure.txt")).unwrap(), b"promoted-to-tier2");
+        assert_eq!(
+            backend.events.lock().unwrap().as_slice(),
+            &[BuildScriptTelemetryEvent::LocalHit]
+        );
+    }
+
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[tokio::test]
+    async fn trampoline_tier2_still_disqualifies_native_artifacts_in_m3a() {
+        use crate::client::daemon::{BuildScriptHitSource, BuildScriptTelemetryEvent};
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct NoPublishMockBackend {
+            publish_calls: Mutex<usize>,
+            events: Mutex<Vec<BuildScriptTelemetryEvent>>,
+        }
+
+        #[async_trait::async_trait]
+        impl BuildScriptCacheBackend for NoPublishMockBackend {
+            async fn lookup_manifest(
+                &self,
+                _tier1_manifest_key: Option<&str>,
+                _tier2_manifest_key: Option<&str>,
+            ) -> anyhow::Result<ManifestLookupResult> {
+                Ok(ManifestLookupResult::default())
+            }
+            async fn fetch_result(
+                &self,
+                _cache_epoch: &str,
+                _key: &str,
+            ) -> anyhow::Result<
+                Option<(
+                    crate::proto::BuildScriptResult,
+                    Vec<u8>,
+                    BuildScriptHitSource,
+                )>,
+            > {
+                Ok(None)
+            }
+            async fn publish(
+                &self,
+                _cache_epoch: &str,
+                _manifest_key: &str,
+                _variant_zstd: Vec<u8>,
+                _concrete_key: &str,
+                _result: crate::proto::BuildScriptResult,
+                _zstd_tree_bytes: Vec<u8>,
+            ) -> anyhow::Result<(bool, bool)> {
+                *self.publish_calls.lock().unwrap() += 1;
+                Ok((false, false))
+            }
+            async fn record_event(&self, event: BuildScriptTelemetryEvent) {
+                self.events.lock().unwrap().push(event);
+            }
+            async fn hash_files(&self, paths: &[PathBuf]) -> anyhow::Result<Vec<Option<String>>> {
+                Ok(paths
+                    .iter()
+                    .map(|p| {
+                        fs::read(p)
+                            .ok()
+                            .map(|b| blake3::hash(&b).to_hex().to_string())
+                    })
+                    .collect())
+            }
+            async fn get_host_glibc(&self) -> anyhow::Result<Option<(u32, u32)>> {
+                Ok(None)
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let out_dir = tmp.path().join("out");
+        let manifest_dir = tmp.path().join("crate");
+        let priv_dir = tmp.path().join("priv");
+        let ext_dir = tmp.path().join("ext");
+        for d in [&out_dir, &manifest_dir, &priv_dir, &ext_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let ext_file = ext_dir.join("ext.h");
+        fs::write(&ext_file, b"#define EXT 1\n").unwrap();
+
+        let bin_rs = tmp.path().join("native_t2_bin.rs");
+        let bin_exe = tmp.path().join("native_t2_bin");
+        fs::write(
+            &bin_rs,
+            "use std::{fs, path::PathBuf};\nfn main() {\n    let ext = PathBuf::from(std::env::var_os(\"EXT_HDR\").unwrap());\n    let _ = fs::read(&ext).unwrap();\n    let out = PathBuf::from(std::env::var_os(\"OUT_DIR\").unwrap());\n    fs::write(out.join(\"libfoo.a\"), b\"!<arch>\\n\").unwrap();\n}\n",
+        )
+        .unwrap();
+        let rustc_out = std::process::Command::new("rustc")
+            .arg(&bin_rs)
+            .arg("-o")
+            .arg(&bin_exe)
+            .output()
+            .unwrap();
+        assert!(rustc_out.status.success());
+
+        let meta = sample_stub_meta("demo_native_m3a", &"77".repeat(32));
+        let mut env = HashMap::new();
+        env.insert("EXT_HDR".to_string(), ext_file.to_string_lossy().into_owned());
+        let raw_env = vec![
+            (OsString::from("EXT_HDR"), ext_file.as_os_str().to_os_string()),
+            (
+                OsString::from("OUT_DIR"),
+                OsString::from(out_dir.to_string_lossy().as_ref()),
+            ),
+        ];
+        let self_exe = tmp.path().join("shardc");
+        let data_dir = tmp.path().join("data");
+        let client_bin_dir = data_dir.join("client").join("bin");
+        let fp = HostToolchainFingerprint {
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            glibc: Some((2, 39)),
+            cc_identity: None,
+            cxx_identity: None,
+            ar_fingerprint: None,
+        };
+
+        let backend = NoPublishMockBackend::default();
+        let obs_cfg = crate::client::build_script_observer::ObserverConfig {
+            manifest_dir: manifest_dir.clone(),
+            out_dir: out_dir.clone(),
+            private_tmp_parent: priv_dir,
+            real_binary_path: bin_exe.clone(),
+            rustc_sysroot: None,
+            cargo_host_target_lib_dirs: Vec::new(),
+            relocatable_dep_roots: Vec::new(),
+            shardc_readonly_paths: Vec::new(),
+            shardc_rw_dirs: Vec::new(),
+            shardc_staging_dir: None,
+            daemon_socket_path: None,
+            daemon_socket_parent_dir: None,
+            outer_path_entries: Vec::new(),
+            allow_tier2: false,
+        };
+
+        let code = run_build_script_trampoline_with_backend(
+            &backend,
+            &meta,
+            &bin_exe,
+            &bin_exe,
+            &[],
+            &manifest_dir,
+            &out_dir,
+            &manifest_dir,
+            &env,
+            &raw_env,
+            &self_exe,
+            &data_dir,
+            &[],
+            obs_cfg,
+            Some(&fp),
+            &client_bin_dir,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(*backend.publish_calls.lock().unwrap(), 0);
+        assert_eq!(
+            backend.events.lock().unwrap().as_slice(),
+            &[BuildScriptTelemetryEvent::Disqualified {
+                reason: "native_artifact_in_tier1".to_string(),
+            }]
+        );
     }
 }
