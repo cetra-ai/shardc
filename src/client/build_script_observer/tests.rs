@@ -1154,15 +1154,61 @@ fn vcs_git_exec_and_dot_git_stat_disqualified() {
         run_git.outcome
     );
 
+    // Missing `<CARGO_MANIFEST_DIR>/.git` (relative & absolute) qualifies cleanly at Tier 1.
     let dot_git = cfg.manifest_dir.join(".git");
-    let run_dot_git = run_probe(&cfg, "stat_path", &[dot_git.as_os_str()], Vec::new());
+    for probe_arg in [OsStr::new(".git"), dot_git.as_os_str()] {
+        let run_missing = run_probe(&cfg, "stat_path", &[probe_arg], Vec::new());
+        assert_eq!(run_missing.exit_code, 0);
+        match run_missing.outcome {
+            ObservedOutcome::Qualified { tier, external_deps } => {
+                assert_eq!(tier, ObservedTier::Tier1Portable);
+                assert!(
+                    external_deps.is_empty(),
+                    "expected empty external_deps for missing .git stat ({}), got {external_deps:?}",
+                    probe_arg.to_string_lossy()
+                );
+            }
+            other => panic!(
+                "expected Tier1Portable for missing .git stat ({}), got {other:?}",
+                probe_arg.to_string_lossy()
+            ),
+        }
+    }
+
+    // Missing `<CARGO_MANIFEST_DIR>/.git/HEAD` still disqualifies.
+    let dot_git_head = cfg.manifest_dir.join(".git/HEAD");
+    let run_head = run_probe(&cfg, "stat_path", &[dot_git_head.as_os_str()], Vec::new());
     assert!(
         matches!(
-            run_dot_git.outcome,
+            run_head.outcome,
             ObservedOutcome::Disqualified(DisqualificationReason::VcsOrNestedCargo(_))
         ),
-        "expected VcsOrNestedCargo for .git stat, got {:?}",
-        run_dot_git.outcome
+        "expected VcsOrNestedCargo for .git/HEAD stat, got {:?}",
+        run_head.outcome
+    );
+
+    // Existing `<CARGO_MANIFEST_DIR>/.git` (file or directory) still disqualifies.
+    fs::write(&dot_git, b"gitdir: /tmp/worktree\n").expect("write .git file");
+    let run_existing_file = run_probe(&cfg, "stat_path", &[dot_git.as_os_str()], Vec::new());
+    assert!(
+        matches!(
+            run_existing_file.outcome,
+            ObservedOutcome::Disqualified(DisqualificationReason::VcsOrNestedCargo(_))
+        ),
+        "expected VcsOrNestedCargo for existing .git file stat, got {:?}",
+        run_existing_file.outcome
+    );
+    fs::remove_file(&dot_git).expect("remove .git file");
+
+    fs::create_dir_all(&dot_git).expect("create .git dir");
+    let run_existing_dir = run_probe(&cfg, "stat_path", &[dot_git.as_os_str()], Vec::new());
+    assert!(
+        matches!(
+            run_existing_dir.outcome,
+            ObservedOutcome::Disqualified(DisqualificationReason::VcsOrNestedCargo(_))
+        ),
+        "expected VcsOrNestedCargo for existing .git dir stat, got {:?}",
+        run_existing_dir.outcome
     );
 }
 

@@ -478,8 +478,13 @@ impl ObserverState {
         let joined = join_raw(base_dir, raw_path);
         let lexical_abs = lexical_clean(&joined);
 
-        // Rule A (lexical): `.git` component anywhere in joined path.
-        if has_git_component(&joined) {
+        // Rule A (lexical): `.git` component anywhere in joined path, except a
+        // `ReadOrStat` probe targeting exact `<CARGO_MANIFEST_DIR>/.git` (deferred
+        // until after path resolution to verify ENOENT and absence of symlinks).
+        if has_git_component(&joined)
+            && !(matches!(kind, AccessKind::ReadOrStat { .. })
+                && self.is_exact_manifest_dot_git(&lexical_abs))
+        {
             self.disqualify(DisqualificationReason::VcsOrNestedCargo(format!(
                 "accessed .git path: {}",
                 joined.display()
@@ -524,9 +529,22 @@ impl ObserverState {
                 staged_symlinks,
                 missing_intermediate,
             } => (path, staged_symlinks, missing_intermediate),
-            ResolveOutcome::NonFilesystemPseudo => return SyscallReply::Continue,
+            ResolveOutcome::NonFilesystemPseudo => {
+                if has_git_component(&joined) {
+                    self.disqualify(DisqualificationReason::VcsOrNestedCargo(format!(
+                        "accessed .git path: {}",
+                        joined.display()
+                    )));
+                }
+                return SyscallReply::Continue;
+            }
             ResolveOutcome::ProcLinkReadError(msg) => {
-                if matches!(kind, AccessKind::Mutation { .. }) {
+                if has_git_component(&joined) {
+                    self.disqualify(DisqualificationReason::VcsOrNestedCargo(format!(
+                        "accessed .git path: {}",
+                        joined.display()
+                    )));
+                } else if matches!(kind, AccessKind::Mutation { .. }) {
                     self.disqualify(DisqualificationReason::SideEffectOutsideOutDir(msg));
                 }
                 // On read/stat, treat unread proc magic symlink as ENOENT at lexical_abs;
@@ -544,7 +562,12 @@ impl ObserverState {
                 return SyscallReply::Continue;
             }
             ResolveOutcome::SymlinkLoop => {
-                if matches!(kind, AccessKind::Mutation { .. }) {
+                if has_git_component(&joined) {
+                    self.disqualify(DisqualificationReason::VcsOrNestedCargo(format!(
+                        "accessed .git path: {}",
+                        joined.display()
+                    )));
+                } else if matches!(kind, AccessKind::Mutation { .. }) {
                     self.disqualify(DisqualificationReason::SideEffectOutsideOutDir(format!(
                         "symlink loop on mutation: {}",
                         joined.display()
@@ -559,8 +582,29 @@ impl ObserverState {
             }
         };
 
-        // Rule A (resolved): `.git` component anywhere in resolved path.
-        if has_git_component(&resolved_path) {
+        // Rule A (resolved): `.git` component anywhere in lexical or resolved path,
+        // allowing only a genuine ENOENT `ReadOrStat` probe of `<CARGO_MANIFEST_DIR>/.git`.
+        if has_git_component(&joined) || has_git_component(&resolved_path) {
+            let staged_ancestors_only = staged_symlinks.iter().all(|(sym, _)| {
+                self.manifest_dir.lexical.starts_with(sym)
+                    || self
+                        .manifest_dir
+                        .canonical
+                        .as_deref()
+                        .is_some_and(|c| c.starts_with(sym))
+            });
+            let allow_missing_manifest_dot_git = matches!(kind, AccessKind::ReadOrStat { .. })
+                && !missing_intermediate
+                && self.is_exact_manifest_dot_git(&lexical_abs)
+                && self.is_exact_manifest_dot_git(&resolved_path)
+                && staged_ancestors_only
+                && matches!(
+                    fs::symlink_metadata(&resolved_path),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                );
+            if allow_missing_manifest_dot_git {
+                return SyscallReply::Continue;
+            }
             self.disqualify(DisqualificationReason::VcsOrNestedCargo(format!(
                 "accessed .git path: {}",
                 resolved_path.display()
@@ -1372,6 +1416,15 @@ impl ObserverState {
         self.rustc_sysroot
             .as_ref()
             .is_some_and(|sysroot| sysroot.strictly_contains(path))
+    }
+
+    fn is_exact_manifest_dot_git(&self, resolved_path: &Path) -> bool {
+        resolved_path == self.manifest_dir.lexical.join(".git")
+            || self
+                .manifest_dir
+                .canonical
+                .as_ref()
+                .is_some_and(|c| resolved_path == c.join(".git"))
     }
 
     fn is_allowed_single_mutation(&self, resolved_path: &Path, tgid: u32, tid: u32) -> bool {
@@ -3233,6 +3286,238 @@ mod tests {
                 }),
                 "expected external DirExists for {}, got {external_deps:?}",
                 probe.display()
+            );
+        }
+    }
+
+    #[test]
+    fn missing_manifest_dot_git_read_or_stat_allowed_and_edge_cases_disqualified() {
+        let td = tempfile::tempdir().unwrap();
+        let cfg = base_test_config(td.path());
+        fs::create_dir_all(&cfg.manifest_dir).unwrap();
+        let priv_tmp = td.path().join("priv");
+        fs::create_dir_all(&priv_tmp).unwrap();
+
+        // 1. ReadOrStat on missing `<manifest_dir>/.git` -> Qualified(Tier1Portable) with empty external_deps.
+        for follow_symlinks in [true, false] {
+            let mut s_missing = ObserverState::new(&cfg, priv_tmp.clone());
+            assert_eq!(
+                s_missing.observe_path_op_with_tty_ctx(
+                    70,
+                    70,
+                    &cfg.manifest_dir,
+                    Path::new(".git"),
+                    AccessKind::ReadOrStat { follow_symlinks },
+                    TtyPathContext::MetadataProbe,
+                    false,
+                ),
+                SyscallReply::Continue
+            );
+            assert!(matches!(
+                s_missing.finish(0).0,
+                ObservedOutcome::Qualified {
+                    tier: ObservedTier::Tier1Portable,
+                    ref external_deps,
+                } if external_deps.is_empty()
+            ));
+        }
+
+        // 2. ReadOrStat on missing `<manifest_dir>/.git` when `manifest_dir` is under a symlinked ancestor.
+        let real_parent = td.path().join("real_parent");
+        let real_manifest = real_parent.join("manifest");
+        fs::create_dir_all(&real_manifest).unwrap();
+        let sym_parent = td.path().join("sym_parent");
+        symlink(&real_parent, &sym_parent).unwrap();
+        let mut sym_cfg = cfg.clone();
+        sym_cfg.manifest_dir = sym_parent.join("manifest");
+        let mut s_sym_ancestor = ObserverState::new(&sym_cfg, priv_tmp.clone());
+        assert_eq!(
+            s_sym_ancestor.observe_path_op_with_tty_ctx(
+                71,
+                71,
+                &sym_cfg.manifest_dir,
+                Path::new(".git"),
+                AccessKind::ReadOrStat {
+                    follow_symlinks: true,
+                },
+                TtyPathContext::MetadataProbe,
+                false,
+            ),
+            SyscallReply::Continue
+        );
+        assert!(matches!(
+            s_sym_ancestor.finish(0).0,
+            ObservedOutcome::Qualified {
+                tier: ObservedTier::Tier1Portable,
+                ref external_deps,
+            } if external_deps.is_empty()
+        ));
+
+        // 5. ReadOrStat on `<manifest_dir>/.git/../.git` -> Disqualified(VcsOrNestedCargo).
+        let mut s_dotdot = ObserverState::new(&cfg, priv_tmp.clone());
+        s_dotdot.observe_path_op_with_tty_ctx(
+            72,
+            72,
+            &cfg.manifest_dir,
+            Path::new(".git/../.git"),
+            AccessKind::ReadOrStat {
+                follow_symlinks: true,
+            },
+            TtyPathContext::MetadataProbe,
+            false,
+        );
+        assert!(matches!(
+            s_dotdot.finish(0).0,
+            ObservedOutcome::Disqualified(DisqualificationReason::VcsOrNestedCargo(_))
+        ));
+
+        // 6. Missing `<manifest_dir>/.git/HEAD`, missing parent `../.git`, and `/proc/self/fd/999999/../../../../<manifest_dir>/.git`.
+        let mut s_head = ObserverState::new(&cfg, priv_tmp.clone());
+        s_head.observe_path_op_with_tty_ctx(
+            73,
+            73,
+            &cfg.manifest_dir,
+            Path::new(".git/HEAD"),
+            AccessKind::ReadOrStat {
+                follow_symlinks: true,
+            },
+            TtyPathContext::MetadataProbe,
+            false,
+        );
+        assert!(matches!(
+            s_head.finish(0).0,
+            ObservedOutcome::Disqualified(DisqualificationReason::VcsOrNestedCargo(_))
+        ));
+
+        let mut s_parent_git = ObserverState::new(&cfg, priv_tmp.clone());
+        s_parent_git.observe_path_op_with_tty_ctx(
+            74,
+            74,
+            &cfg.manifest_dir,
+            Path::new("../.git"),
+            AccessKind::ReadOrStat {
+                follow_symlinks: true,
+            },
+            TtyPathContext::MetadataProbe,
+            false,
+        );
+        assert!(matches!(
+            s_parent_git.finish(0).0,
+            ObservedOutcome::Disqualified(DisqualificationReason::VcsOrNestedCargo(_))
+        ));
+
+        let canonical_manifest = fs::canonicalize(&cfg.manifest_dir).unwrap();
+        let proc_bypass = PathBuf::from(format!(
+            "/proc/self/fd/999999/../../../..{}/.git",
+            canonical_manifest.display()
+        ));
+        let mut s_proc_bypass = ObserverState::new(&cfg, priv_tmp.clone());
+        s_proc_bypass.observe_path_op_with_tty_ctx(
+            75,
+            75,
+            Path::new("/"),
+            &proc_bypass,
+            AccessKind::ReadOrStat {
+                follow_symlinks: true,
+            },
+            TtyPathContext::MetadataProbe,
+            false,
+        );
+        assert!(matches!(
+            s_proc_bypass.finish(0).0,
+            ObservedOutcome::Disqualified(DisqualificationReason::VcsOrNestedCargo(_))
+        ));
+
+        // 7. Mutation / DirListing on missing `<manifest_dir>/.git` -> Disqualified(VcsOrNestedCargo).
+        for (idx, kind) in [
+            AccessKind::Mutation {
+                follow_symlinks: true,
+            },
+            AccessKind::DirListing,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut s_non_read = ObserverState::new(&cfg, priv_tmp.clone());
+            s_non_read.observe_path_op_with_tty_ctx(
+                76 + idx as u32,
+                76 + idx as u32,
+                &cfg.manifest_dir,
+                Path::new(".git"),
+                kind,
+                TtyPathContext::Other,
+                false,
+            );
+            assert!(matches!(
+                s_non_read.finish(0).0,
+                ObservedOutcome::Disqualified(DisqualificationReason::VcsOrNestedCargo(_))
+            ));
+        }
+
+        // 3 & 4. Existing `<manifest_dir>/.git` (dir, regular worktree file, dangling symlink) and `.git/` / `.git/.` on file.
+        let dot_git = cfg.manifest_dir.join(".git");
+
+        fs::create_dir_all(&dot_git).unwrap();
+        let mut s_existing_dir = ObserverState::new(&cfg, priv_tmp.clone());
+        s_existing_dir.observe_path_op_with_tty_ctx(
+            78,
+            78,
+            &cfg.manifest_dir,
+            Path::new(".git"),
+            AccessKind::ReadOrStat {
+                follow_symlinks: true,
+            },
+            TtyPathContext::MetadataProbe,
+            false,
+        );
+        assert!(matches!(
+            s_existing_dir.finish(0).0,
+            ObservedOutcome::Disqualified(DisqualificationReason::VcsOrNestedCargo(_))
+        ));
+        fs::remove_dir_all(&dot_git).unwrap();
+
+        fs::write(&dot_git, b"gitdir: /tmp/worktree\n").unwrap();
+        for probe in [".git", ".git/", ".git/."] {
+            let mut s_existing_file = ObserverState::new(&cfg, priv_tmp.clone());
+            s_existing_file.observe_path_op_with_tty_ctx(
+                79,
+                79,
+                &cfg.manifest_dir,
+                Path::new(probe),
+                AccessKind::ReadOrStat {
+                    follow_symlinks: true,
+                },
+                TtyPathContext::MetadataProbe,
+                false,
+            );
+            assert!(
+                matches!(
+                    s_existing_file.finish(0).0,
+                    ObservedOutcome::Disqualified(DisqualificationReason::VcsOrNestedCargo(_))
+                ),
+                "expected VcsOrNestedCargo for existing .git file probe {probe}"
+            );
+        }
+        fs::remove_file(&dot_git).unwrap();
+
+        symlink(td.path().join("missing_git_target"), &dot_git).unwrap();
+        for follow_symlinks in [true, false] {
+            let mut s_dangling = ObserverState::new(&cfg, priv_tmp.clone());
+            s_dangling.observe_path_op_with_tty_ctx(
+                80,
+                80,
+                &cfg.manifest_dir,
+                Path::new(".git"),
+                AccessKind::ReadOrStat { follow_symlinks },
+                TtyPathContext::MetadataProbe,
+                false,
+            );
+            assert!(
+                matches!(
+                    s_dangling.finish(0).0,
+                    ObservedOutcome::Disqualified(DisqualificationReason::VcsOrNestedCargo(_))
+                ),
+                "expected VcsOrNestedCargo for dangling .git symlink (follow_symlinks={follow_symlinks})"
             );
         }
     }
