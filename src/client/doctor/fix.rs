@@ -886,6 +886,7 @@ mod tests {
                         overlays_dir: PathBuf::new(),
                         client_cas_blobs: 0,
                         client_cas_bytes: 0,
+                        build_script_stats: Default::default(),
                     };
                     write_test_frame(&mut stream, &DaemonResponse::Info(info))
                         .await

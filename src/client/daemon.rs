@@ -24,6 +24,7 @@ use crate::cas::{
     PinGuard, decode_inline_blob, decode_inline_blobs_bounded, decompress_chunk,
     encode_blob_chunks, encode_inline_blob, hash_file_streaming, spawn_stream_encode_file_chunks,
 };
+use crate::client::build_script_cache::MAX_BUILD_SCRIPT_VARIANT_COMPRESSED_BYTES;
 use crate::client::cache::{
     CRATE_TIME_MIN_SAMPLE_MS, CachedToolchainProbe, CrateTimeStore, DepFileInfo, FileHashCache,
     LearnedEnvStore, NativeTargetCpuResolution, ProbeCache, prune_expired_dag_files,
@@ -31,27 +32,33 @@ use crate::client::cache::{
 use crate::client::classify::lexical_normalize;
 use crate::client::collect::TreeBundleSpec;
 use crate::client::ipc::{IpcListener, IpcReadHalf, IpcStream, IpcWriteHalf};
+use crate::client::local_ac::{
+    LOCAL_ONLY_BUILD_SCRIPT_COORDINATOR, LOCAL_ONLY_BUILD_SCRIPT_TENANT, LocalActionCache,
+    MAX_LOCAL_BS_MANIFEST_VARIANTS, MAX_LOCAL_BS_RESULT_BYTES,
+};
 use crate::client::trace::RemoteTraceStats;
 use crate::config::{Config, MAX_C_OBJECT_STDIO_BYTES};
 use crate::direct_fetch::{current_unix_secs, validate_direct_cas_url};
 #[cfg(unix)]
 use crate::jobserver::{EpochJobserver, JobserverLease};
+use crate::proto::build_script_cache_service_client::BuildScriptCacheServiceClient;
 use crate::proto::build_telemetry_service_client::BuildTelemetryServiceClient;
 use crate::proto::cas_service_client::CasServiceClient;
 use crate::proto::execution_service_client::ExecutionServiceClient;
 use crate::proto::{
-    ActionResult, BatchDownloadBlobsRequest, BlobChunk, BuildSourceProto, BuildStatusProto,
-    CHUNK_SIZE_BYTES, CObjectResult, ClusterStatus, CrateOutcomeProto, CrateSpanProto,
-    CratesIoHint, DirectBlobHint, DownloadBlobRequest, ExecuteRequest, ExecuteShardsRequest,
-    FindMissingBlobsRequest, GetActionResultRequest, GetCObjectResultRequest,
+    ActionResult, BatchDownloadBlobsRequest, BlobChunk, BuildScriptResult, BuildSourceProto,
+    BuildStatusProto, CHUNK_SIZE_BYTES, CObjectResult, ClusterStatus, CrateOutcomeProto,
+    CrateSpanProto, CratesIoHint, DirectBlobHint, DownloadBlobRequest, ExecuteCRequest,
+    ExecuteRequest, ExecuteShardsRequest, FindMissingBlobsRequest, GetActionResultRequest,
+    GetBuildScriptManifestRequest, GetBuildScriptResultRequest, GetCObjectResultRequest,
     GetClusterStatusRequest, GlibcVersion, HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES,
     InlineBlob, InputKind, MAX_CONCURRENT_CAS_TRANSFERS, MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES,
     MAX_COORDINATOR_INLINE_INPUT_TOTAL_BYTES, MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_INPUT_BLOBS,
     MAX_INLINE_INPUT_FILE_BYTES, MAX_INLINE_INPUT_TOTAL_BYTES, MAX_INLINE_OUTPUT_BLOBS,
-    MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile, PrepareActionRequest, PutCObjectResultRequest,
+    MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile, PrepareActionRequest,
+    PutBuildScriptManifestRequest, PutBuildScriptResultRequest, PutCObjectResultRequest,
     ReleaseSessionLeaseRequest, RemapOverride, RenewSessionLeaseRequest, ReportBuildRequest,
     ShardObjectsEvent, batch_download_blob_event, execute_event, execute_shards_event,
-    ExecuteCRequest,
 };
 use crate::stub::{StubMetadata, hydrate_stub_from_file, is_stub_eligible_output};
 use crate::transport::{
@@ -454,6 +461,65 @@ pub struct PinnedLocalCasBlob {
     pub uds_claim_guard: UdsClaimGuard,
 }
 
+pub const MAX_BUILD_SCRIPT_DISQUAL_REASON_BUCKETS: usize = 64;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BuildScriptCacheStats {
+    pub local_hits: u64,
+    pub remote_hits: u64,
+    pub inline_fast_path_hits: u64,
+    pub misses: u64,
+    pub published: u64,
+    pub bypasses: u64,
+    pub disqualifications: u64,
+    #[serde(default)]
+    pub disqualification_reasons: BTreeMap<String, u64>,
+}
+
+impl BuildScriptCacheStats {
+    pub fn total_activity(&self) -> u64 {
+        self.local_hits
+            + self.remote_hits
+            + self.misses
+            + self.bypasses
+            + self.disqualifications
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum BuildScriptHitSource {
+    Local,
+    Remote,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum BuildScriptTelemetryEvent {
+    LocalHit,
+    RemoteHit { inline_fast_path: bool },
+    Miss,
+    Published,
+    Bypass { reason: String },
+    Disqualified { reason: String },
+}
+
+#[derive(Debug)]
+pub struct BuildScriptManifestLookupOutcome {
+    pub tier1_variants_zstd: Vec<Vec<u8>>,
+    pub tier2_variants_zstd: Vec<Vec<u8>>,
+    pub cache_epoch: String,
+    pub from_remote: bool,
+    pub inline_fast_path_concrete_key: Option<String>,
+    pub inline_fast_path_result_proto: Option<Vec<u8>>,
+    pub inline_fast_path_blob: Option<PinnedLocalCasBlob>,
+}
+
+#[derive(Debug)]
+pub struct BuildScriptResultFetchOutcome {
+    pub result_proto: Vec<u8>,
+    pub blob: PinnedLocalCasBlob,
+    pub source: BuildScriptHitSource,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -702,6 +768,42 @@ pub enum DaemonRequest {
     },
     GetLocalCasBlob {
         digest: String,
+    },
+    LookupBuildScriptManifest {
+        coordinator_url: String,
+        #[serde(default)]
+        build_id: Option<String>,
+        #[serde(default = "default_true")]
+        local_ac_enabled: bool,
+        #[serde(default)]
+        tier1_manifest_key: String,
+        #[serde(default)]
+        tier2_manifest_key: String,
+    },
+    FetchBuildScriptResult {
+        coordinator_url: String,
+        #[serde(default = "default_true")]
+        local_ac_enabled: bool,
+        #[serde(default)]
+        cache_epoch: String,
+        concrete_key: String,
+    },
+    PublishBuildScript {
+        coordinator_url: String,
+        #[serde(default = "default_true")]
+        local_ac_enabled: bool,
+        #[serde(default)]
+        cache_epoch: String,
+        manifest_key: String,
+        variant_zstd: Vec<u8>,
+        concrete_key: String,
+        result_proto: Vec<u8>,
+        out_dir_tree_digest: String,
+        out_dir_tree_size_bytes: u64,
+        source_path: PathBuf,
+    },
+    RecordBuildScriptEvent {
+        event: BuildScriptTelemetryEvent,
     },
     GetInfo,
     Shutdown,
@@ -1005,6 +1107,27 @@ pub enum DaemonResponse {
         path: Option<PathBuf>,
         size_bytes: u64,
     },
+    BuildScriptManifestLookup {
+        tier1_variants_zstd: Vec<Vec<u8>>,
+        tier2_variants_zstd: Vec<Vec<u8>>,
+        cache_epoch: String,
+        from_remote: bool,
+        inline_fast_path_concrete_key: Option<String>,
+        inline_fast_path_result_proto: Option<Vec<u8>>,
+        inline_fast_path_blob_path: Option<PathBuf>,
+        inline_fast_path_blob_size: u64,
+    },
+    BuildScriptResultFetched {
+        hit: bool,
+        result_proto: Option<Vec<u8>>,
+        blob_path: Option<PathBuf>,
+        blob_size: u64,
+        source: Option<BuildScriptHitSource>,
+    },
+    BuildScriptPublished {
+        local_stored: bool,
+        remote_stored: bool,
+    },
     Ack,
     Info(DaemonInfo),
     ShutdownAck,
@@ -1047,6 +1170,8 @@ pub struct DaemonInfo {
     pub client_cas_blobs: u64,
     #[serde(default)]
     pub client_cas_bytes: u64,
+    #[serde(default)]
+    pub build_script_stats: BuildScriptCacheStats,
 }
 
 #[derive(Debug, Clone)]
@@ -3427,6 +3552,8 @@ struct DaemonState {
     prepare_action_unsupported: std::sync::Mutex<HashMap<String, u64>>,
     c_object_cache_unsupported: std::sync::Mutex<HashMap<String, u64>>,
     execute_c_unsupported: std::sync::Mutex<HashMap<String, u64>>,
+    build_script_cache_unsupported: std::sync::Mutex<HashMap<String, u64>>,
+    build_script_stats: std::sync::Mutex<BuildScriptCacheStats>,
     build_telemetry: Mutex<BuildTelemetryAggregator>,
     build_telemetry_unsupported: std::sync::Mutex<HashMap<String, u64>>,
     bg_telemetry_in_flight: AtomicUsize,
@@ -3772,6 +3899,11 @@ impl DaemonState {
                 guard.remove(coordinator_url);
             }
             if let Ok(mut guard) = self.execute_c_unsupported.lock()
+                && guard.get(coordinator_url).copied() == Some(expected_gen)
+            {
+                guard.remove(coordinator_url);
+            }
+            if let Ok(mut guard) = self.build_script_cache_unsupported.lock()
                 && guard.get(coordinator_url).copied() == Some(expected_gen)
             {
                 guard.remove(coordinator_url);
@@ -4638,6 +4770,22 @@ impl DaemonState {
 
     fn mark_c_object_cache_unsupported(&self, coordinator_url: &str, channel_gen: u64) {
         self.c_object_cache_unsupported
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(coordinator_url.to_string(), channel_gen);
+    }
+
+    fn is_build_script_cache_unsupported(&self, coordinator_url: &str, channel_gen: u64) -> bool {
+        self.build_script_cache_unsupported
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(coordinator_url)
+            .copied()
+            == Some(channel_gen)
+    }
+
+    fn mark_build_script_cache_unsupported(&self, coordinator_url: &str, channel_gen: u64) {
+        self.build_script_cache_unsupported
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(coordinator_url.to_string(), channel_gen);
@@ -5587,6 +5735,8 @@ pub async fn run_daemon_with_shutdown(
         prepare_action_unsupported: std::sync::Mutex::new(HashMap::new()),
         c_object_cache_unsupported: std::sync::Mutex::new(HashMap::new()),
         execute_c_unsupported: std::sync::Mutex::new(HashMap::new()),
+        build_script_cache_unsupported: std::sync::Mutex::new(HashMap::new()),
+        build_script_stats: std::sync::Mutex::new(BuildScriptCacheStats::default()),
         build_telemetry: Mutex::new(BuildTelemetryAggregator::default()),
         build_telemetry_unsupported: std::sync::Mutex::new(HashMap::new()),
         bg_telemetry_in_flight: AtomicUsize::new(0),
@@ -7616,6 +7766,136 @@ async fn handle_connection_with_guard(
             drop(pin_guard);
         }
 
+        DaemonRequest::LookupBuildScriptManifest {
+            coordinator_url,
+            build_id,
+            local_ac_enabled,
+            tier1_manifest_key,
+            tier2_manifest_key,
+        } => {
+            let (resp, pin_guard) = tokio::select! {
+                biased;
+                () = wait_for_uds_eof(&mut read_half) => {
+                    tracing::debug!("UDS disconnected during LookupBuildScriptManifest; request cancelled");
+                    return Ok(());
+                }
+                pair = handle_lookup_build_script_manifest(
+                    &state,
+                    coordinator_url,
+                    build_id,
+                    local_ac_enabled,
+                    tier1_manifest_key,
+                    tier2_manifest_key,
+                ) => pair,
+            };
+            write_json_frame(&mut write_half, &resp).await?;
+            if let Some(pin_guard) = pin_guard {
+                wait_for_uds_eof(&mut read_half).await;
+                drop(pin_guard);
+            }
+        }
+
+        DaemonRequest::FetchBuildScriptResult {
+            coordinator_url,
+            local_ac_enabled,
+            cache_epoch,
+            concrete_key,
+        } => {
+            let (resp, pin_guard) = tokio::select! {
+                biased;
+                () = wait_for_uds_eof(&mut read_half) => {
+                    tracing::debug!("UDS disconnected during FetchBuildScriptResult; request cancelled");
+                    return Ok(());
+                }
+                pair = handle_fetch_build_script_result(
+                    &state,
+                    coordinator_url,
+                    local_ac_enabled,
+                    cache_epoch,
+                    concrete_key,
+                ) => pair,
+            };
+            write_json_frame(&mut write_half, &resp).await?;
+            if let Some(pin_guard) = pin_guard {
+                wait_for_uds_eof(&mut read_half).await;
+                drop(pin_guard);
+            }
+        }
+
+        DaemonRequest::PublishBuildScript {
+            coordinator_url,
+            local_ac_enabled,
+            cache_epoch,
+            manifest_key,
+            variant_zstd,
+            concrete_key,
+            result_proto,
+            out_dir_tree_digest,
+            out_dir_tree_size_bytes,
+            source_path,
+        } => {
+            let resp = handle_publish_build_script(
+                &state,
+                coordinator_url,
+                local_ac_enabled,
+                cache_epoch,
+                manifest_key,
+                variant_zstd,
+                concrete_key,
+                result_proto,
+                out_dir_tree_digest,
+                out_dir_tree_size_bytes,
+                source_path,
+            )
+            .await;
+            write_json_frame(&mut write_half, &resp).await?;
+        }
+
+        DaemonRequest::RecordBuildScriptEvent { event } => {
+            {
+                let mut stats = state
+                    .build_script_stats
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                match event {
+                    BuildScriptTelemetryEvent::LocalHit => {
+                        stats.local_hits += 1;
+                    }
+                    BuildScriptTelemetryEvent::RemoteHit { inline_fast_path } => {
+                        stats.remote_hits += 1;
+                        if inline_fast_path {
+                            stats.inline_fast_path_hits += 1;
+                        }
+                    }
+                    BuildScriptTelemetryEvent::Miss => {
+                        stats.misses += 1;
+                    }
+                    BuildScriptTelemetryEvent::Published => {
+                        stats.published += 1;
+                    }
+                    BuildScriptTelemetryEvent::Bypass { reason } => {
+                        stats.bypasses += 1;
+                        tracing::debug!(%reason, "build script cache bypass");
+                    }
+                    BuildScriptTelemetryEvent::Disqualified { reason } => {
+                        stats.disqualifications += 1;
+                        if stats.disqualification_reasons.contains_key(&reason)
+                            || stats.disqualification_reasons.len()
+                                < MAX_BUILD_SCRIPT_DISQUAL_REASON_BUCKETS - 1
+                        {
+                            *stats.disqualification_reasons.entry(reason).or_insert(0) += 1;
+                        } else {
+                            *stats
+                                .disqualification_reasons
+                                .entry("other".to_string())
+                                .or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+            write_json_frame(&mut write_half, &DaemonResponse::Ack).await?;
+        }
+
         DaemonRequest::GetInfo => {
             let mut connected_urls = BTreeSet::new();
             {
@@ -7694,6 +7974,11 @@ async fn handle_connection_with_guard(
                 overlays_dir: state.overlays_dir.clone(),
                 client_cas_blobs,
                 client_cas_bytes,
+                build_script_stats: state
+                    .build_script_stats
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone(),
             };
             write_json_frame(&mut write_half, &DaemonResponse::Info(info)).await?;
         }
@@ -8640,6 +8925,1184 @@ async fn handle_put_c_object(
                 user_notice,
             }
         }
+    }
+}
+
+async fn fetch_or_pin_build_script_blob(
+    state: &DaemonState,
+    coordinator_url: &str,
+    cas: &Arc<CasStore>,
+    digest: &str,
+    expected_size: u64,
+    inline_blob: Option<InlineBlob>,
+) -> Option<(PinGuard, PathBuf)> {
+    if CasStore::validate_digest(digest).is_err()
+        || expected_size == 0
+        || expected_size > MAX_LOCAL_CAS_BLOB_BYTES
+    {
+        return None;
+    }
+
+    if let Some(inline) = inline_blob {
+        if inline.is_zstd
+            || inline.digest != digest
+            || inline.data.len() as u64 != expected_size
+        {
+            return None;
+        }
+        let cas_c = Arc::clone(cas);
+        let digest_owned = digest.to_string();
+        return match tokio::task::spawn_blocking(move || -> anyhow::Result<(PinGuard, PathBuf)> {
+            let (_d, bytes) = decode_inline_blob(inline, MAX_INLINE_OUTPUT_FILE_BYTES)?;
+            anyhow::ensure!(
+                bytes.len() as u64 == expected_size,
+                "decoded inline build script blob size {} != expected {expected_size}",
+                bytes.len()
+            );
+            let (_stored_d, pin) =
+                cas_c.put_bytes_and_pin(Some(&digest_owned), false, &bytes, CLIENT_CAS_PIN_GRACE)?;
+            let path = pin.path()?;
+            Ok((pin, path))
+        })
+        .await
+        {
+            Ok(Ok(pair)) => Some(pair),
+            Ok(Err(err)) => {
+                tracing::debug!(%digest, error = %err, "failed to decode/pin inline build script blob");
+                None
+            }
+            Err(err) => {
+                tracing::debug!(%digest, error = %err, "inline build script blob task panicked");
+                None
+            }
+        };
+    }
+
+    match try_pin_local_cas_blob_or_copy_exec(cas, digest, expected_size, false).await {
+        Ok(Some(pair)) => return Some(pair),
+        Ok(None) => {}
+        Err(err) => {
+            tracing::debug!(
+                %digest,
+                error = %match &err {
+                    OutputDownloadError::NotFound(m) => m.clone(),
+                    OutputDownloadError::Transport(s) => s.to_string(),
+                    OutputDownloadError::Other(e) => e.to_string(),
+                },
+                "local CAS pin failed for build script blob"
+            );
+            return None;
+        }
+    }
+
+    let cas_pool = match state.get_or_connect_cas_pool(coordinator_url).await {
+        Ok(pool) => pool,
+        Err(err) => {
+            tracing::debug!(%coordinator_url, error = %err, "build script CAS pool connect failed");
+            return None;
+        }
+    };
+    let presigned_url = cas_pool
+        .fetch_presigned_download_urls(&[digest.to_string()])
+        .await
+        .remove(digest);
+
+    match fetch_or_pin_local_cas_blob(
+        Arc::clone(cas),
+        Arc::clone(&state.in_flight_downloads),
+        cas_pool.next_client(),
+        cas_pool.http_client.clone(),
+        coordinator_url.to_string(),
+        digest.to_string(),
+        expected_size,
+        false,
+        presigned_url,
+        None,
+        0,
+    )
+    .await
+    {
+        Ok(fetched) => Some((fetched.pin, fetched.path)),
+        Err(OutputDownloadError::Transport(status)) => {
+            tracing::debug!(%coordinator_url, %digest, %status, "build script CAS download transport error");
+            state
+                .evict_cas_pool(coordinator_url, cas_pool.channel_gen)
+                .await;
+            None
+        }
+        Err(OutputDownloadError::NotFound(msg)) => {
+            tracing::debug!(%coordinator_url, %digest, error = %msg, "build script CAS blob not found");
+            None
+        }
+        Err(OutputDownloadError::Other(err)) => {
+            tracing::debug!(%coordinator_url, %digest, error = %err, "build script CAS download failed");
+            None
+        }
+    }
+}
+
+async fn try_decode_and_pin_local_bs_result(
+    local_ac: &Arc<LocalActionCache>,
+    cas: &Arc<CasStore>,
+    coord: &str,
+    scope: &str,
+    concrete_key: &str,
+    result_bytes: Vec<u8>,
+) -> Option<(Vec<u8>, PathBuf, u64, PinGuard)> {
+    let valid_proto = if result_bytes.len() <= MAX_LOCAL_BS_RESULT_BYTES {
+        BuildScriptResult::decode(result_bytes.as_slice())
+            .ok()
+            .filter(|r| {
+                CasStore::validate_digest(&r.out_dir_tree_digest).is_ok()
+                    && (1..=MAX_LOCAL_CAS_BLOB_BYTES).contains(&r.out_dir_tree_size_bytes)
+            })
+    } else {
+        None
+    };
+
+    let Some(decoded) = valid_proto else {
+        let lac = Arc::clone(local_ac);
+        let c = coord.to_string();
+        let s = scope.to_string();
+        let ck = concrete_key.to_string();
+        let _ = tokio::task::spawn_blocking(move || lac.delete_build_script_result(&c, &s, &ck))
+            .await;
+        return None;
+    };
+
+    match try_pin_local_cas_blob_or_copy_exec(
+        cas,
+        &decoded.out_dir_tree_digest,
+        decoded.out_dir_tree_size_bytes,
+        false,
+    )
+    .await
+    {
+        Ok(Some((pin, path))) => {
+            Some((result_bytes, path, decoded.out_dir_tree_size_bytes, pin))
+        }
+        _ => {
+            let lac = Arc::clone(local_ac);
+            let c = coord.to_string();
+            let s = scope.to_string();
+            let ck = concrete_key.to_string();
+            let _ =
+                tokio::task::spawn_blocking(move || lac.delete_build_script_result(&c, &s, &ck))
+                    .await;
+            None
+        }
+    }
+}
+
+async fn handle_lookup_build_script_manifest(
+    state: &DaemonState,
+    coordinator_url: String,
+    build_id: Option<String>,
+    local_ac_enabled: bool,
+    tier1_manifest_key: String,
+    tier2_manifest_key: String,
+) -> (DaemonResponse, Option<PinGuard>) {
+    if tier1_manifest_key.is_empty() && tier2_manifest_key.is_empty() {
+        return (
+            DaemonResponse::Error {
+                message: "LookupBuildScriptManifest requires at least one non-empty manifest key"
+                    .to_string(),
+            },
+            None,
+        );
+    }
+    if !tier1_manifest_key.is_empty()
+        && let Err(err) = CasStore::validate_digest(&tier1_manifest_key)
+    {
+        return (
+            DaemonResponse::Error {
+                message: format!("LookupBuildScriptManifest invalid tier1_manifest_key: {err}"),
+            },
+            None,
+        );
+    }
+    if !tier2_manifest_key.is_empty()
+        && let Err(err) = CasStore::validate_digest(&tier2_manifest_key)
+    {
+        return (
+            DaemonResponse::Error {
+                message: format!("LookupBuildScriptManifest invalid tier2_manifest_key: {err}"),
+            },
+            None,
+        );
+    }
+
+    let empty_miss = |cache_epoch: String| DaemonResponse::BuildScriptManifestLookup {
+        tier1_variants_zstd: Vec::new(),
+        tier2_variants_zstd: Vec::new(),
+        cache_epoch,
+        from_remote: false,
+        inline_fast_path_concrete_key: None,
+        inline_fast_path_result_proto: None,
+        inline_fast_path_blob_path: None,
+        inline_fast_path_blob_size: 0,
+    };
+
+    if coordinator_url.is_empty() {
+        let Some(local_ac) = state.local_ac.clone() else {
+            return (empty_miss(String::new()), None);
+        };
+        let t1_key = tier1_manifest_key;
+        let t2_key = tier2_manifest_key;
+        let (t1, t2) = tokio::task::spawn_blocking(move || {
+            let t1 = if t1_key.is_empty() {
+                Vec::new()
+            } else {
+                local_ac
+                    .get_build_script_manifest(
+                        LOCAL_ONLY_BUILD_SCRIPT_COORDINATOR,
+                        LOCAL_ONLY_BUILD_SCRIPT_TENANT,
+                        &t1_key,
+                    )
+                    .unwrap_or_default()
+            };
+            let t2 = if t2_key.is_empty() {
+                Vec::new()
+            } else {
+                local_ac
+                    .get_build_script_manifest(
+                        LOCAL_ONLY_BUILD_SCRIPT_COORDINATOR,
+                        LOCAL_ONLY_BUILD_SCRIPT_TENANT,
+                        &t2_key,
+                    )
+                    .unwrap_or_default()
+            };
+            (t1, t2)
+        })
+        .await
+        .unwrap_or_default();
+        return (
+            DaemonResponse::BuildScriptManifestLookup {
+                tier1_variants_zstd: t1,
+                tier2_variants_zstd: t2,
+                cache_epoch: String::new(),
+                from_remote: false,
+                inline_fast_path_concrete_key: None,
+                inline_fast_path_result_proto: None,
+                inline_fast_path_blob_path: None,
+                inline_fast_path_blob_size: 0,
+            },
+            None,
+        );
+    }
+
+    let tenant_scope = state.transport.tenant_scope();
+    let registered_verify_gen = build_id.as_deref().and_then(|bid| {
+        let mut reg = state
+            .registered_builds
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        reg.get_mut(bid)
+            .filter(|r| r.coordinator_url == coordinator_url)
+            .map(|r| {
+                r.last_activity_at = Instant::now();
+                r.required_verify_generation
+            })
+    });
+    if let Some(min_gen) = registered_verify_gen {
+        state.await_verify_generation(&coordinator_url, min_gen).await;
+    }
+
+    // Connected 0-RTT local lookup check (mirrors handle_execute Gates 1-5).
+    if local_ac_enabled
+        && let Some(local_ac) = state.local_ac.as_ref()
+        && let Some(required_verify_gen) = registered_verify_gen
+        && let Some(current_channel_gen) = state.current_channel_gen(&coordinator_url).await
+        && !state.is_verify_and_pin_unsupported(&coordinator_url, current_channel_gen)
+        && let Ok(Some(scope_meta)) = local_ac.get_scope_meta(&coordinator_url, &tenant_scope)
+        && !scope_meta.cache_epoch.is_empty()
+    {
+        let gates_pass = {
+            let leases = state.session_leases.lock().await;
+            if let Some(lease) = leases.get(&coordinator_url)
+                && lease.channel_gen == current_channel_gen
+                && lease_is_live(lease)
+            {
+                let verify_guard = state
+                    .local_ac_verify
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if let Some(st) = verify_guard.get(&coordinator_url) {
+                    st.verified
+                        && st.verified_channel_gen == current_channel_gen
+                        && st.verified_session_id == lease.session_id
+                        && st.completed_verify_generation
+                            >= st.verify_generation.max(required_verify_gen)
+                        && st.verified_cache_epoch == scope_meta.cache_epoch
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+
+        if gates_pass {
+            let lac = Arc::clone(local_ac);
+            let coord = coordinator_url.clone();
+            let scope = tenant_scope.clone();
+            let t1_key = tier1_manifest_key.clone();
+            let t2_key = tier2_manifest_key.clone();
+            if let Ok((t1, t2)) = tokio::task::spawn_blocking(move || {
+                let t1 = if t1_key.is_empty() {
+                    Vec::new()
+                } else {
+                    lac.get_build_script_manifest(&coord, &scope, &t1_key)
+                        .unwrap_or_default()
+                };
+                let t2 = if t2_key.is_empty() {
+                    Vec::new()
+                } else {
+                    lac.get_build_script_manifest(&coord, &scope, &t2_key)
+                        .unwrap_or_default()
+                };
+                (t1, t2)
+            })
+            .await
+                && (!t1.is_empty() || !t2.is_empty())
+            {
+                return (
+                    DaemonResponse::BuildScriptManifestLookup {
+                        tier1_variants_zstd: t1,
+                        tier2_variants_zstd: t2,
+                        cache_epoch: scope_meta.cache_epoch,
+                        from_remote: false,
+                        inline_fast_path_concrete_key: None,
+                        inline_fast_path_result_proto: None,
+                        inline_fast_path_blob_path: None,
+                        inline_fast_path_blob_size: 0,
+                    },
+                    None,
+                );
+            }
+        }
+    }
+
+    let (channel_gen, channel) = match state.get_or_connect_channel(&coordinator_url).await {
+        Ok(c) => c,
+        Err(err) => {
+            tracing::debug!(%coordinator_url, error = %err, "LookupBuildScriptManifest channel connect failed");
+            return (empty_miss(String::new()), None);
+        }
+    };
+    if state.is_build_script_cache_unsupported(&coordinator_url, channel_gen) {
+        return (empty_miss(String::new()), None);
+    }
+
+    let lease_cas_client = CasServiceClient::new(channel.clone())
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+    let session_id = state
+        .ensure_session_lease(&coordinator_url, channel_gen, &lease_cas_client)
+        .await;
+
+    let mut bs_client = BuildScriptCacheServiceClient::new(channel)
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+
+    let resp = match bs_client
+        .get_build_script_manifest(GetBuildScriptManifestRequest {
+            tier1_manifest_key: tier1_manifest_key.clone(),
+            tier2_manifest_key: tier2_manifest_key.clone(),
+            session_id,
+        })
+        .await
+    {
+        Ok(r) => r.into_inner(),
+        Err(status) if status.code() == Code::Unimplemented => {
+            state.mark_build_script_cache_unsupported(&coordinator_url, channel_gen);
+            return (empty_miss(String::new()), None);
+        }
+        Err(status) => {
+            tracing::debug!(%coordinator_url, %status, "GetBuildScriptManifest RPC failed");
+            if is_transport_status(&status) {
+                state.evict_channel(&coordinator_url, channel_gen).await;
+            }
+            return (empty_miss(String::new()), None);
+        }
+    };
+
+    if !resp.cache_epoch.is_empty()
+        && let Some(local_ac) = state.local_ac.clone()
+    {
+        let coord = coordinator_url.clone();
+        let scope = tenant_scope.clone();
+        let epoch = resp.cache_epoch.clone();
+        let reconciled = tokio::task::spawn_blocking(move || {
+            local_ac.reconcile_build_script_epoch(&coord, &scope, &epoch)
+        })
+        .await;
+        match reconciled {
+            Ok(Ok(true)) => {
+                state.clear_remote_digests(&coordinator_url);
+                state.invalidate_local_ac_verify(&coordinator_url);
+            }
+            Ok(Ok(false)) => {}
+            Ok(Err(err)) => {
+                tracing::debug!(%coordinator_url, error = %err, "reconcile_build_script_epoch failed");
+            }
+            Err(err) => {
+                tracing::debug!(%coordinator_url, error = %err, "reconcile_build_script_epoch task failed");
+            }
+        }
+    }
+
+    if local_ac_enabled
+        && !resp.cache_epoch.is_empty()
+        && let Some(local_ac) = state.local_ac.clone()
+    {
+        let t1_to_cache: Vec<Vec<u8>> = if !tier1_manifest_key.is_empty() {
+            resp.tier1_variants_zstd
+                .iter()
+                .take(MAX_LOCAL_BS_MANIFEST_VARIANTS)
+                .rev()
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let t2_to_cache: Vec<Vec<u8>> = if !tier2_manifest_key.is_empty() {
+            resp.tier2_variants_zstd
+                .iter()
+                .take(MAX_LOCAL_BS_MANIFEST_VARIANTS)
+                .rev()
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if !t1_to_cache.is_empty() || !t2_to_cache.is_empty() {
+            let coord = coordinator_url.clone();
+            let scope = tenant_scope.clone();
+            let epoch = resp.cache_epoch.clone();
+            let t1_key = tier1_manifest_key;
+            let t2_key = tier2_manifest_key;
+            let _ = tokio::task::spawn_blocking(move || {
+                for v in t1_to_cache {
+                    if let Err(err) = local_ac.merge_build_script_manifest_variant_if_epoch_matches(
+                        &coord, &scope, &epoch, &t1_key, v,
+                    ) {
+                        tracing::debug!(error = %err, "ignoring invalid tier1 variant during local manifest write-through");
+                    }
+                }
+                for v in t2_to_cache {
+                    if let Err(err) = local_ac.merge_build_script_manifest_variant_if_epoch_matches(
+                        &coord, &scope, &epoch, &t2_key, v,
+                    ) {
+                        tracing::debug!(error = %err, "ignoring invalid tier2 variant during local manifest write-through");
+                    }
+                }
+            })
+            .await;
+        }
+    }
+
+    let mut fast_concrete_key = None;
+    let mut fast_result_proto = None;
+    let mut fast_blob_path = None;
+    let mut fast_blob_size = 0;
+    let mut pin_guard = None;
+
+    if let Some(concrete_key) = resp
+        .inline_fast_path_concrete_key
+        .filter(|k| !k.is_empty() && CasStore::validate_digest(k).is_ok())
+        && let Some(result) = resp.inline_fast_path_result
+        && result.encoded_len() <= MAX_LOCAL_BS_RESULT_BYTES
+        && let Some(cas) = &state.local_cas
+        && let Some((pin, path)) = fetch_or_pin_build_script_blob(
+            state,
+            &coordinator_url,
+            cas,
+            &result.out_dir_tree_digest,
+            result.out_dir_tree_size_bytes,
+            resp.inline_tree_blob,
+        )
+        .await
+    {
+        let result_bytes = result.encode_to_vec();
+        if local_ac_enabled
+            && !resp.cache_epoch.is_empty()
+            && let Some(local_ac) = state.local_ac.clone()
+        {
+            let coord = coordinator_url;
+            let scope = tenant_scope;
+            let epoch = resp.cache_epoch.clone();
+            let ck = concrete_key.clone();
+            let rb = result_bytes.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Err(err) =
+                    local_ac.put_build_script_result_if_epoch_matches(&coord, &scope, &epoch, &ck, &rb)
+                {
+                    tracing::debug!(error = %err, "fast-path build script local result write-through failed");
+                }
+            })
+            .await;
+        }
+        fast_blob_size = result.out_dir_tree_size_bytes;
+        fast_concrete_key = Some(concrete_key);
+        fast_result_proto = Some(result_bytes);
+        fast_blob_path = Some(path);
+        pin_guard = Some(pin);
+    }
+
+    (
+        DaemonResponse::BuildScriptManifestLookup {
+            tier1_variants_zstd: resp.tier1_variants_zstd,
+            tier2_variants_zstd: resp.tier2_variants_zstd,
+            cache_epoch: resp.cache_epoch,
+            from_remote: true,
+            inline_fast_path_concrete_key: fast_concrete_key,
+            inline_fast_path_result_proto: fast_result_proto,
+            inline_fast_path_blob_path: fast_blob_path,
+            inline_fast_path_blob_size: fast_blob_size,
+        },
+        pin_guard,
+    )
+}
+
+async fn handle_fetch_build_script_result(
+    state: &DaemonState,
+    coordinator_url: String,
+    local_ac_enabled: bool,
+    cache_epoch: String,
+    concrete_key: String,
+) -> (DaemonResponse, Option<PinGuard>) {
+    if let Err(err) = CasStore::validate_digest(&concrete_key) {
+        return (
+            DaemonResponse::Error {
+                message: format!("FetchBuildScriptResult invalid concrete_key: {err}"),
+            },
+            None,
+        );
+    }
+
+    let miss_resp = || DaemonResponse::BuildScriptResultFetched {
+        hit: false,
+        result_proto: None,
+        blob_path: None,
+        blob_size: 0,
+        source: None,
+    };
+
+    let Some(cas) = state.local_cas.clone() else {
+        return (miss_resp(), None);
+    };
+
+    if coordinator_url.is_empty() {
+        let Some(local_ac) = state.local_ac.clone() else {
+            return (miss_resp(), None);
+        };
+        let lac = Arc::clone(&local_ac);
+        let ck = concrete_key.clone();
+        let row = tokio::task::spawn_blocking(move || {
+            lac.get_build_script_result(
+                LOCAL_ONLY_BUILD_SCRIPT_COORDINATOR,
+                LOCAL_ONLY_BUILD_SCRIPT_TENANT,
+                &ck,
+            )
+        })
+        .await;
+        if let Ok(Ok(Some(result_bytes))) = row
+            && let Some((rb, path, sz, pin)) = try_decode_and_pin_local_bs_result(
+                &local_ac,
+                &cas,
+                LOCAL_ONLY_BUILD_SCRIPT_COORDINATOR,
+                LOCAL_ONLY_BUILD_SCRIPT_TENANT,
+                &concrete_key,
+                result_bytes,
+            )
+            .await
+        {
+            return (
+                DaemonResponse::BuildScriptResultFetched {
+                    hit: true,
+                    result_proto: Some(rb),
+                    blob_path: Some(path),
+                    blob_size: sz,
+                    source: Some(BuildScriptHitSource::Local),
+                },
+                Some(pin),
+            );
+        }
+        return (miss_resp(), None);
+    }
+
+    let tenant_scope = state.transport.tenant_scope();
+    if local_ac_enabled
+        && !cache_epoch.is_empty()
+        && let Some(local_ac) = state.local_ac.clone()
+    {
+        let lac = Arc::clone(&local_ac);
+        let coord = coordinator_url.clone();
+        let scope = tenant_scope.clone();
+        let expected_epoch = cache_epoch.clone();
+        let ck = concrete_key.clone();
+        let local_row = tokio::task::spawn_blocking(move || {
+            let Some(meta) = lac.get_scope_meta(&coord, &scope)? else {
+                return Ok::<_, anyhow::Error>(None);
+            };
+            if meta.cache_epoch != expected_epoch {
+                return Ok(None);
+            }
+            lac.get_build_script_result(&coord, &scope, &ck)
+        })
+        .await;
+        if let Ok(Ok(Some(result_bytes))) = local_row
+            && let Some((rb, path, sz, pin)) = try_decode_and_pin_local_bs_result(
+                &local_ac,
+                &cas,
+                &coordinator_url,
+                &tenant_scope,
+                &concrete_key,
+                result_bytes,
+            )
+            .await
+        {
+            return (
+                DaemonResponse::BuildScriptResultFetched {
+                    hit: true,
+                    result_proto: Some(rb),
+                    blob_path: Some(path),
+                    blob_size: sz,
+                    source: Some(BuildScriptHitSource::Local),
+                },
+                Some(pin),
+            );
+        }
+    }
+
+    let (channel_gen, channel) = match state.get_or_connect_channel(&coordinator_url).await {
+        Ok(c) => c,
+        Err(err) => {
+            tracing::debug!(%coordinator_url, error = %err, "FetchBuildScriptResult channel connect failed");
+            return (miss_resp(), None);
+        }
+    };
+    if state.is_build_script_cache_unsupported(&coordinator_url, channel_gen) {
+        return (miss_resp(), None);
+    }
+
+    let lease_cas_client = CasServiceClient::new(channel.clone())
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+    let session_id = state
+        .ensure_session_lease(&coordinator_url, channel_gen, &lease_cas_client)
+        .await;
+
+    let mut bs_client = BuildScriptCacheServiceClient::new(channel)
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+
+    let resp = match bs_client
+        .get_build_script_result(GetBuildScriptResultRequest {
+            concrete_key: concrete_key.clone(),
+            session_id,
+        })
+        .await
+    {
+        Ok(r) => r.into_inner(),
+        Err(status) if status.code() == Code::Unimplemented => {
+            state.mark_build_script_cache_unsupported(&coordinator_url, channel_gen);
+            return (miss_resp(), None);
+        }
+        Err(status) => {
+            tracing::debug!(%coordinator_url, %status, "GetBuildScriptResult RPC failed");
+            if is_transport_status(&status) {
+                state.evict_channel(&coordinator_url, channel_gen).await;
+            }
+            return (miss_resp(), None);
+        }
+    };
+
+    if !resp.hit {
+        return (miss_resp(), None);
+    }
+    let Some(result) = resp.result else {
+        return (miss_resp(), None);
+    };
+    if result.encoded_len() > MAX_LOCAL_BS_RESULT_BYTES
+        || CasStore::validate_digest(&result.out_dir_tree_digest).is_err()
+        || !(1..=MAX_LOCAL_CAS_BLOB_BYTES).contains(&result.out_dir_tree_size_bytes)
+    {
+        return (miss_resp(), None);
+    }
+
+    let Some((pin, path)) = fetch_or_pin_build_script_blob(
+        state,
+        &coordinator_url,
+        &cas,
+        &result.out_dir_tree_digest,
+        result.out_dir_tree_size_bytes,
+        resp.inline_tree_blob,
+    )
+    .await
+    else {
+        return (miss_resp(), None);
+    };
+
+    let result_bytes = result.encode_to_vec();
+    if local_ac_enabled
+        && !cache_epoch.is_empty()
+        && let Some(local_ac) = state.local_ac.clone()
+    {
+        let coord = coordinator_url;
+        let scope = tenant_scope;
+        let epoch = cache_epoch;
+        let ck = concrete_key;
+        let rb = result_bytes.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Err(err) =
+                local_ac.put_build_script_result_if_epoch_matches(&coord, &scope, &epoch, &ck, &rb)
+            {
+                tracing::debug!(error = %err, "remote build script result local write-through failed");
+            }
+        })
+        .await;
+    }
+
+    (
+        DaemonResponse::BuildScriptResultFetched {
+            hit: true,
+            result_proto: Some(result_bytes),
+            blob_path: Some(path),
+            blob_size: result.out_dir_tree_size_bytes,
+            source: Some(BuildScriptHitSource::Remote),
+        },
+        Some(pin),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn publish_build_script_remote(
+    state: &DaemonState,
+    coordinator_url: &str,
+    manifest_key: &str,
+    variant_zstd: &[u8],
+    concrete_key: &str,
+    decoded_result: BuildScriptResult,
+    out_dir_tree_digest: &str,
+    out_dir_tree_size_bytes: u64,
+    upload_path: &Path,
+) -> bool {
+    let (channel_gen, channel) = match state.get_or_connect_channel(coordinator_url).await {
+        Ok(c) => c,
+        Err(err) => {
+            tracing::debug!(%coordinator_url, error = %err, "PublishBuildScript channel connect failed");
+            return false;
+        }
+    };
+    if state.is_build_script_cache_unsupported(coordinator_url, channel_gen) {
+        return false;
+    }
+
+    let Some(_upload_permit) = state
+        .upload_scheduler
+        .acquire_with_wan(
+            UploadPriority::Foreground,
+            state.is_wan_coordinator(coordinator_url),
+        )
+        .await
+    else {
+        return false;
+    };
+
+    let mut lease_cas_client = CasServiceClient::new(channel.clone())
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+    let session_id = state
+        .ensure_session_lease(coordinator_url, channel_gen, &lease_cas_client)
+        .await;
+
+    let inline_tree_blob = if out_dir_tree_size_bytes <= MAX_INLINE_OUTPUT_FILE_BYTES as u64 {
+        let read_path = upload_path.to_path_buf();
+        let expected_digest = out_dir_tree_digest.to_string();
+        let bytes = match tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
+            let bytes = std::fs::read(&read_path)?;
+            anyhow::ensure!(
+                bytes.len() as u64 == out_dir_tree_size_bytes,
+                "build script inline tree size mismatch: expected {out_dir_tree_size_bytes}, got {}",
+                bytes.len()
+            );
+            Ok(bytes)
+        })
+        .await
+        {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(err)) => {
+                tracing::debug!(error = %err, "PublishBuildScript inline tree read failed");
+                return false;
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "PublishBuildScript inline tree read task failed");
+                return false;
+            }
+        };
+        Some(InlineBlob {
+            digest: expected_digest,
+            data: bytes,
+            is_zstd: false,
+            raw_len: 0,
+        })
+    } else {
+        let missing = match lease_cas_client
+            .find_missing_blobs(FindMissingBlobsRequest {
+                digests: vec![out_dir_tree_digest.to_string()],
+                crates_io_hints: Vec::new(),
+                session_id: session_id.clone(),
+            })
+            .await
+        {
+            Ok(resp) => resp.into_inner().missing_digests,
+            Err(status) => {
+                tracing::debug!(%coordinator_url, %status, "PublishBuildScript FindMissingBlobs failed");
+                if is_transport_status(&status) {
+                    state.evict_channel(coordinator_url, channel_gen).await;
+                }
+                return false;
+            }
+        };
+        if !missing.is_empty()
+            && let Err(err) = stream_upload_blob_from_path(
+                state,
+                coordinator_url,
+                out_dir_tree_digest,
+                upload_path,
+                out_dir_tree_size_bytes,
+                &session_id,
+                "PutBuildScriptResult",
+            )
+            .await
+        {
+            tracing::debug!(%coordinator_url, error = %err.reason, "PublishBuildScript UploadBlob failed");
+            return false;
+        }
+        None
+    };
+
+    let mut bs_client = BuildScriptCacheServiceClient::new(channel)
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+
+    let put_res = match bs_client
+        .put_build_script_result(PutBuildScriptResultRequest {
+            concrete_key: concrete_key.to_string(),
+            result: Some(decoded_result),
+            inline_tree_blob,
+            session_id,
+        })
+        .await
+    {
+        Ok(resp) => resp.into_inner(),
+        Err(status) if status.code() == Code::Unimplemented => {
+            state.mark_build_script_cache_unsupported(coordinator_url, channel_gen);
+            return false;
+        }
+        Err(status) => {
+            tracing::debug!(%coordinator_url, %status, "PutBuildScriptResult RPC failed");
+            if is_transport_status(&status) {
+                state.evict_channel(coordinator_url, channel_gen).await;
+            }
+            return false;
+        }
+    };
+
+    if !put_res.stored {
+        return false;
+    }
+
+    match bs_client
+        .put_build_script_manifest(PutBuildScriptManifestRequest {
+            manifest_key: manifest_key.to_string(),
+            variant_zstd: variant_zstd.to_vec(),
+        })
+        .await
+    {
+        Ok(resp) => resp.into_inner().stored,
+        Err(status) if status.code() == Code::Unimplemented => {
+            state.mark_build_script_cache_unsupported(coordinator_url, channel_gen);
+            false
+        }
+        Err(status) => {
+            tracing::debug!(%coordinator_url, %status, "PutBuildScriptManifest RPC failed");
+            if is_transport_status(&status) {
+                state.evict_channel(coordinator_url, channel_gen).await;
+            }
+            false
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_publish_build_script(
+    state: &DaemonState,
+    coordinator_url: String,
+    local_ac_enabled: bool,
+    cache_epoch: String,
+    manifest_key: String,
+    variant_zstd: Vec<u8>,
+    concrete_key: String,
+    result_proto: Vec<u8>,
+    out_dir_tree_digest: String,
+    out_dir_tree_size_bytes: u64,
+    source_path: PathBuf,
+) -> DaemonResponse {
+    if let Err(err) = CasStore::validate_digest(&manifest_key) {
+        return DaemonResponse::Error {
+            message: format!("PublishBuildScript invalid manifest_key: {err}"),
+        };
+    }
+    if let Err(err) = CasStore::validate_digest(&concrete_key) {
+        return DaemonResponse::Error {
+            message: format!("PublishBuildScript invalid concrete_key: {err}"),
+        };
+    }
+    if let Err(err) = CasStore::validate_digest(&out_dir_tree_digest) {
+        return DaemonResponse::Error {
+            message: format!("PublishBuildScript invalid out_dir_tree_digest: {err}"),
+        };
+    }
+    if out_dir_tree_size_bytes == 0 || out_dir_tree_size_bytes > MAX_LOCAL_CAS_BLOB_BYTES {
+        return DaemonResponse::Error {
+            message: format!(
+                "PublishBuildScript invalid out_dir_tree_size_bytes: {out_dir_tree_size_bytes}"
+            ),
+        };
+    }
+    if variant_zstd.is_empty() || variant_zstd.len() > MAX_BUILD_SCRIPT_VARIANT_COMPRESSED_BYTES {
+        return DaemonResponse::Error {
+            message: format!(
+                "PublishBuildScript invalid variant_zstd size: {}",
+                variant_zstd.len()
+            ),
+        };
+    }
+    if result_proto.is_empty() || result_proto.len() > MAX_LOCAL_BS_RESULT_BYTES {
+        return DaemonResponse::Error {
+            message: format!(
+                "PublishBuildScript invalid result_proto size: {}",
+                result_proto.len()
+            ),
+        };
+    }
+    let decoded_result = match BuildScriptResult::decode(result_proto.as_slice()) {
+        Ok(r) => r,
+        Err(err) => {
+            return DaemonResponse::Error {
+                message: format!("PublishBuildScript invalid BuildScriptResult proto: {err}"),
+            };
+        }
+    };
+    if decoded_result.out_dir_tree_digest != out_dir_tree_digest
+        || decoded_result.out_dir_tree_size_bytes != out_dir_tree_size_bytes
+    {
+        return DaemonResponse::Error {
+            message: "PublishBuildScript result digest/size mismatch".to_string(),
+        };
+    }
+
+    // Step 1: local CAS ingest + pin (or stream-validate source_path when local_cas == None).
+    let cas_opt = state.local_cas.clone();
+    let expected_digest = out_dir_tree_digest.clone();
+    let src_for_step1 = source_path.clone();
+    let step1_res = tokio::task::spawn_blocking(
+        move || -> anyhow::Result<(PathBuf, Option<PinGuard>)> {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true);
+            #[cfg(unix)]
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            let mut file = opts.open(&src_for_step1).with_context(|| {
+                format!(
+                    "failed to open PublishBuildScript source {}",
+                    src_for_step1.display()
+                )
+            })?;
+            let meta = file.metadata().with_context(|| {
+                format!(
+                    "failed to stat PublishBuildScript source {}",
+                    src_for_step1.display()
+                )
+            })?;
+            anyhow::ensure!(
+                meta.is_file(),
+                "PublishBuildScript source {} is not a regular file",
+                src_for_step1.display()
+            );
+            anyhow::ensure!(
+                meta.len() <= MAX_LOCAL_CAS_BLOB_BYTES,
+                "PublishBuildScript source {} ({} bytes) exceeds 256 MiB limit",
+                src_for_step1.display(),
+                meta.len()
+            );
+
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut total: u64 = 0;
+            if let Some(cas) = cas_opt {
+                let mut writer = cas.begin_write(expected_digest, false)?;
+                loop {
+                    let n = match std::io::Read::read(&mut file, &mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(err) => return Err(err.into()),
+                    };
+                    total = total.checked_add(n as u64).ok_or_else(|| {
+                        anyhow::anyhow!("PublishBuildScript stream size overflow")
+                    })?;
+                    anyhow::ensure!(
+                        total <= out_dir_tree_size_bytes,
+                        "PublishBuildScript stream size {total} exceeds expected {out_dir_tree_size_bytes}"
+                    );
+                    writer.write_chunk(&buf[..n])?;
+                }
+                anyhow::ensure!(
+                    total == out_dir_tree_size_bytes,
+                    "PublishBuildScript stream size {total} != expected {out_dir_tree_size_bytes}"
+                );
+                let (committed_size, pin_guard) = writer.commit_and_pin(CLIENT_CAS_PIN_GRACE)?;
+                anyhow::ensure!(
+                    committed_size == out_dir_tree_size_bytes,
+                    "PublishBuildScript committed size {committed_size} != expected {out_dir_tree_size_bytes}"
+                );
+                let upload_path = pin_guard.path()?;
+                Ok((upload_path, Some(pin_guard)))
+            } else {
+                let mut hasher = blake3::Hasher::new();
+                loop {
+                    let n = match std::io::Read::read(&mut file, &mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(err) => return Err(err.into()),
+                    };
+                    total = total.checked_add(n as u64).ok_or_else(|| {
+                        anyhow::anyhow!("PublishBuildScript stream size overflow")
+                    })?;
+                    anyhow::ensure!(
+                        total <= out_dir_tree_size_bytes,
+                        "PublishBuildScript stream size {total} exceeds expected {out_dir_tree_size_bytes}"
+                    );
+                    hasher.update(&buf[..n]);
+                }
+                anyhow::ensure!(
+                    total == out_dir_tree_size_bytes,
+                    "PublishBuildScript stream size {total} != expected {out_dir_tree_size_bytes}"
+                );
+                let actual_digest = hasher.finalize().to_hex().to_string();
+                anyhow::ensure!(
+                    actual_digest == expected_digest,
+                    "PublishBuildScript digest mismatch: expected {expected_digest}, got {actual_digest}"
+                );
+                Ok((src_for_step1, None))
+            }
+        },
+    )
+    .await;
+
+    let (upload_path, pin_guard) = match step1_res {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(err)) => {
+            return DaemonResponse::Error {
+                message: format!("PublishBuildScript failed: {err:#}"),
+            };
+        }
+        Err(err) => {
+            return DaemonResponse::Error {
+                message: format!("PublishBuildScript task failed: {err}"),
+            };
+        }
+    };
+
+    // Step 2: remote publish (strict order: UploadBlob/inline -> PutBuildScriptResult -> PutBuildScriptManifest).
+    let remote_stored = if coordinator_url.is_empty() {
+        false
+    } else {
+        publish_build_script_remote(
+            state,
+            &coordinator_url,
+            &manifest_key,
+            &variant_zstd,
+            &concrete_key,
+            decoded_result,
+            &out_dir_tree_digest,
+            out_dir_tree_size_bytes,
+            &upload_path,
+        )
+        .await
+    };
+
+    // Step 3: local SQLite write-through (only when local_cas is present).
+    let mut local_stored = false;
+    if state.local_cas.is_some()
+        && let Some(local_ac) = state.local_ac.clone()
+    {
+        if coordinator_url.is_empty() {
+            let res = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+                local_ac.put_build_script_result(
+                    LOCAL_ONLY_BUILD_SCRIPT_COORDINATOR,
+                    LOCAL_ONLY_BUILD_SCRIPT_TENANT,
+                    &concrete_key,
+                    &result_proto,
+                )?;
+                local_ac.merge_build_script_manifest_variant(
+                    LOCAL_ONLY_BUILD_SCRIPT_COORDINATOR,
+                    LOCAL_ONLY_BUILD_SCRIPT_TENANT,
+                    &manifest_key,
+                    variant_zstd,
+                )?;
+                Ok(true)
+            })
+            .await;
+            match res {
+                Ok(Ok(stored)) => local_stored = stored,
+                Ok(Err(err)) => {
+                    tracing::debug!(error = %err, "offline local build script write-through failed");
+                }
+                Err(err) => {
+                    tracing::debug!(error = %err, "offline local build script write-through task failed");
+                }
+            }
+        } else if local_ac_enabled && !cache_epoch.is_empty() && remote_stored {
+            let tenant_scope = state.transport.tenant_scope();
+            let res = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+                if !local_ac.put_build_script_result_if_epoch_matches(
+                    &coordinator_url,
+                    &tenant_scope,
+                    &cache_epoch,
+                    &concrete_key,
+                    &result_proto,
+                )? {
+                    return Ok(false);
+                }
+                local_ac.merge_build_script_manifest_variant_if_epoch_matches(
+                    &coordinator_url,
+                    &tenant_scope,
+                    &cache_epoch,
+                    &manifest_key,
+                    variant_zstd,
+                )
+            })
+            .await;
+            match res {
+                Ok(Ok(stored)) => local_stored = stored,
+                Ok(Err(err)) => {
+                    tracing::debug!(error = %err, "connected local build script write-through failed");
+                }
+                Err(err) => {
+                    tracing::debug!(error = %err, "connected local build script write-through task failed");
+                }
+            }
+        }
+    }
+
+    drop(pin_guard);
+    DaemonResponse::BuildScriptPublished {
+        local_stored,
+        remote_stored,
     }
 }
 
@@ -15392,6 +16855,160 @@ impl DaemonClient {
         }
     }
 
+    pub async fn lookup_build_script_manifest(
+        &self,
+        coordinator_url: &str,
+        tier1_manifest_key: &str,
+        tier2_manifest_key: &str,
+    ) -> anyhow::Result<BuildScriptManifestLookupOutcome> {
+        let mut stream = IpcStream::connect(&self.socket_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to connect to daemon socket {}",
+                    self.socket_path.display()
+                )
+            })?;
+        write_json_frame(
+            &mut stream,
+            &DaemonRequest::LookupBuildScriptManifest {
+                coordinator_url: coordinator_url.to_string(),
+                build_id: self.build_id.clone(),
+                local_ac_enabled: self.local_ac_enabled,
+                tier1_manifest_key: tier1_manifest_key.to_string(),
+                tier2_manifest_key: tier2_manifest_key.to_string(),
+            },
+        )
+        .await?;
+        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            DaemonResponse::BuildScriptManifestLookup {
+                tier1_variants_zstd,
+                tier2_variants_zstd,
+                cache_epoch,
+                from_remote,
+                inline_fast_path_concrete_key,
+                inline_fast_path_result_proto,
+                inline_fast_path_blob_path,
+                inline_fast_path_blob_size,
+            } => {
+                let inline_fast_path_blob =
+                    inline_fast_path_blob_path.map(|path| PinnedLocalCasBlob {
+                        path,
+                        size_bytes: inline_fast_path_blob_size,
+                        uds_claim_guard: UdsClaimGuard { _stream: stream },
+                    });
+                Ok(BuildScriptManifestLookupOutcome {
+                    tier1_variants_zstd,
+                    tier2_variants_zstd,
+                    cache_epoch,
+                    from_remote,
+                    inline_fast_path_concrete_key,
+                    inline_fast_path_result_proto,
+                    inline_fast_path_blob,
+                })
+            }
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn fetch_build_script_result(
+        &self,
+        coordinator_url: &str,
+        cache_epoch: &str,
+        concrete_key: &str,
+    ) -> anyhow::Result<Option<BuildScriptResultFetchOutcome>> {
+        let mut stream = IpcStream::connect(&self.socket_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to connect to daemon socket {}",
+                    self.socket_path.display()
+                )
+            })?;
+        write_json_frame(
+            &mut stream,
+            &DaemonRequest::FetchBuildScriptResult {
+                coordinator_url: coordinator_url.to_string(),
+                local_ac_enabled: self.local_ac_enabled,
+                cache_epoch: cache_epoch.to_string(),
+                concrete_key: concrete_key.to_string(),
+            },
+        )
+        .await?;
+        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            DaemonResponse::BuildScriptResultFetched {
+                hit: true,
+                result_proto: Some(result_proto),
+                blob_path: Some(path),
+                blob_size,
+                source: Some(source),
+            } => Ok(Some(BuildScriptResultFetchOutcome {
+                result_proto,
+                blob: PinnedLocalCasBlob {
+                    path,
+                    size_bytes: blob_size,
+                    uds_claim_guard: UdsClaimGuard { _stream: stream },
+                },
+                source,
+            })),
+            DaemonResponse::BuildScriptResultFetched { .. } => Ok(None),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn publish_build_script(
+        &self,
+        coordinator_url: &str,
+        cache_epoch: &str,
+        manifest_key: &str,
+        variant_zstd: Vec<u8>,
+        concrete_key: &str,
+        result_proto: Vec<u8>,
+        out_dir_tree_digest: &str,
+        out_dir_tree_size_bytes: u64,
+        source_path: &Path,
+    ) -> anyhow::Result<(bool, bool)> {
+        match self
+            .send_local_bs_request(&DaemonRequest::PublishBuildScript {
+                coordinator_url: coordinator_url.to_string(),
+                local_ac_enabled: self.local_ac_enabled,
+                cache_epoch: cache_epoch.to_string(),
+                manifest_key: manifest_key.to_string(),
+                variant_zstd,
+                concrete_key: concrete_key.to_string(),
+                result_proto,
+                out_dir_tree_digest: out_dir_tree_digest.to_string(),
+                out_dir_tree_size_bytes,
+                source_path: source_path.to_path_buf(),
+            })
+            .await?
+        {
+            DaemonResponse::BuildScriptPublished {
+                local_stored,
+                remote_stored,
+            } => Ok((local_stored, remote_stored)),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn record_build_script_event(
+        &self,
+        event: BuildScriptTelemetryEvent,
+    ) -> anyhow::Result<()> {
+        match self
+            .send_local_bs_request(&DaemonRequest::RecordBuildScriptEvent { event })
+            .await?
+        {
+            DaemonResponse::Ack => Ok(()),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
     pub async fn hydrate_stubs_direct(
         coordinator_url: &str,
         targets: &[HydrateTarget],
@@ -17407,6 +19024,8 @@ esac
             prepare_action_unsupported: std::sync::Mutex::new(HashMap::new()),
             c_object_cache_unsupported: std::sync::Mutex::new(HashMap::new()),
             execute_c_unsupported: std::sync::Mutex::new(HashMap::new()),
+            build_script_cache_unsupported: std::sync::Mutex::new(HashMap::new()),
+            build_script_stats: std::sync::Mutex::new(BuildScriptCacheStats::default()),
             build_telemetry: Mutex::new(BuildTelemetryAggregator::default()),
             build_telemetry_unsupported: std::sync::Mutex::new(HashMap::new()),
             bg_telemetry_in_flight: AtomicUsize::new(0),
@@ -17538,6 +19157,8 @@ esac
             prepare_action_unsupported: std::sync::Mutex::new(HashMap::new()),
             c_object_cache_unsupported: std::sync::Mutex::new(HashMap::new()),
             execute_c_unsupported: std::sync::Mutex::new(HashMap::new()),
+            build_script_cache_unsupported: std::sync::Mutex::new(HashMap::new()),
+            build_script_stats: std::sync::Mutex::new(BuildScriptCacheStats::default()),
             build_telemetry: Mutex::new(BuildTelemetryAggregator::default()),
             build_telemetry_unsupported: std::sync::Mutex::new(HashMap::new()),
             bg_telemetry_in_flight: AtomicUsize::new(0),
@@ -17743,6 +19364,8 @@ esac
             prepare_action_unsupported: std::sync::Mutex::new(HashMap::new()),
             c_object_cache_unsupported: std::sync::Mutex::new(HashMap::new()),
             execute_c_unsupported: std::sync::Mutex::new(HashMap::new()),
+            build_script_cache_unsupported: std::sync::Mutex::new(HashMap::new()),
+            build_script_stats: std::sync::Mutex::new(BuildScriptCacheStats::default()),
             build_telemetry: Mutex::new(BuildTelemetryAggregator::default()),
             build_telemetry_unsupported: std::sync::Mutex::new(HashMap::new()),
             bg_telemetry_in_flight: AtomicUsize::new(0),
@@ -18863,6 +20486,8 @@ esac
             prepare_action_unsupported: std::sync::Mutex::new(HashMap::new()),
             c_object_cache_unsupported: std::sync::Mutex::new(HashMap::new()),
             execute_c_unsupported: std::sync::Mutex::new(HashMap::new()),
+            build_script_cache_unsupported: std::sync::Mutex::new(HashMap::new()),
+            build_script_stats: std::sync::Mutex::new(BuildScriptCacheStats::default()),
             build_telemetry: Mutex::new(BuildTelemetryAggregator::default()),
             build_telemetry_unsupported: std::sync::Mutex::new(HashMap::new()),
             bg_telemetry_in_flight: AtomicUsize::new(0),
@@ -40282,6 +41907,8 @@ esac
             prepare_action_unsupported: std::sync::Mutex::new(HashMap::new()),
             c_object_cache_unsupported: std::sync::Mutex::new(HashMap::new()),
             execute_c_unsupported: std::sync::Mutex::new(HashMap::new()),
+            build_script_cache_unsupported: std::sync::Mutex::new(HashMap::new()),
+            build_script_stats: std::sync::Mutex::new(BuildScriptCacheStats::default()),
             build_telemetry: Mutex::new(BuildTelemetryAggregator::default()),
             build_telemetry_unsupported: std::sync::Mutex::new(HashMap::new()),
             bg_telemetry_in_flight: AtomicUsize::new(0),
@@ -40572,6 +42199,8 @@ esac
                 prepare_action_unsupported: std::sync::Mutex::new(HashMap::new()),
                 c_object_cache_unsupported: std::sync::Mutex::new(HashMap::new()),
                 execute_c_unsupported: std::sync::Mutex::new(HashMap::new()),
+                build_script_cache_unsupported: std::sync::Mutex::new(HashMap::new()),
+                build_script_stats: std::sync::Mutex::new(BuildScriptCacheStats::default()),
                 build_telemetry: Mutex::new(BuildTelemetryAggregator::default()),
                 build_telemetry_unsupported: std::sync::Mutex::new(HashMap::new()),
                 bg_telemetry_in_flight: AtomicUsize::new(0),
@@ -40826,6 +42455,649 @@ esac
         );
 
         none_task.abort();
+    }
+
+    #[tokio::test]
+    async fn remote_build_script_sync_1rtt_fast_path_large_cas_and_epoch_purge() {
+        use crate::client::build_script_cache::encode_manifest_variant_zstd;
+        use crate::coordinator::auth::{AuthRole, CreateTokenParams};
+        use crate::coordinator::service::serve_coordinator_on_listener;
+        use crate::coordinator::state::CoordinatorState;
+        use crate::proto::{BuildScriptManifestVariant, BuildScriptTier};
+        use tokio::net::{TcpListener, UnixListener};
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Multi-tenant coordinator with Tenant token.
+        let coord_dir = dir.path().join("coord");
+        std::fs::create_dir_all(&coord_dir).unwrap();
+        let mut coord_cfg = Config {
+            data_dir: Some(coord_dir),
+            ..Config::default()
+        };
+        coord_cfg.coordinator.multi_tenant = true;
+        let coord_state = CoordinatorState::open(&coord_cfg).unwrap();
+        let tenant_tok = coord_state
+            .auth_store
+            .as_ref()
+            .unwrap()
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("tenant-a".to_string()),
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "tenant-a".to_string(),
+            })
+            .unwrap();
+        let token_file = dir.path().join("tenant-a.tok");
+        std::fs::write(&token_file, tenant_tok.plaintext_token.as_str()).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let coord_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_addr = coord_listener.local_addr().unwrap();
+        let coord_url = format!("http://{coord_addr}");
+        let coord_srv_state = Arc::clone(&coord_state);
+        let coord_task = tokio::spawn(async move {
+            let _ = serve_coordinator_on_listener(coord_listener, coord_srv_state).await;
+        });
+
+        let mut client_cfg = Config::default();
+        client_cfg.client.coordinator_url = coord_url.clone();
+        client_cfg.client.auth_token_file = Some(token_file.clone());
+        client_cfg.client.allow_insecure_http_token = true;
+        let transport = CoordinatorClientTransport::from_client_config(&client_cfg.client).unwrap();
+        let tenant_scope = transport.tenant_scope();
+
+        let base_state = make_daemon_state_for_test(dir.path());
+        let spawn_daemon = |name: &str, t: CoordinatorClientTransport| {
+            let sub_dir = dir.path().join(name);
+            std::fs::create_dir_all(&sub_dir).unwrap();
+            let cas_dir = sub_dir.join("cas");
+            let cas =
+                CasStore::open(cas_dir.clone(), CasKeyMode::DigestAndExec, 64 * 1024 * 1024)
+                    .unwrap();
+            let local_ac = Arc::new(
+                LocalActionCache::open(
+                    &sub_dir.join("local_ac.db"),
+                    128,
+                    16 * 1024 * 1024,
+                )
+                .unwrap(),
+            );
+            let sock_path = sub_dir.join("daemon.sock");
+            let state = Arc::new(DaemonState {
+                jobserver: LocalSlotBroker::new(sub_dir.join("js"), 2).unwrap(),
+                hash_cache: Arc::clone(&base_state.hash_cache),
+                probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
+                transport: t,
+                channels: Mutex::new(HashMap::new()),
+                cas_channels: Mutex::new(HashMap::new()),
+                cas_pool_size: DEFAULT_CLIENT_CAS_POOL_SIZE,
+                direct_cas_pool: DirectCasPool::disabled(),
+                control_channels: Mutex::new(HashMap::new()),
+                next_channel_gen: AtomicU64::new(1),
+                active_conns: AtomicUsize::new(0),
+                last_activity: std::sync::Mutex::new(Instant::now()),
+                rpc_shutdown_tx: watch::channel(false).0,
+                local_speed_score: 4.0,
+                pending_local_claims: Arc::new(AtomicUsize::new(0)),
+                handoff_claims: Arc::new(std::sync::Mutex::new(VecDeque::new())),
+                normal_permit_waiters: Arc::new(AtomicUsize::new(0)),
+                speculative_notify: Arc::new(Notify::new()),
+                known_remote_digests: std::sync::Mutex::new(HashMap::new()),
+                cluster_host_snapshots: std::sync::Mutex::new(HashMap::new()),
+                cluster_status_in_flight: std::sync::Mutex::new(HashMap::new()),
+                crate_times: CrateTimeStore::open(sub_dir.join("crate_times.json")),
+                learned_env: LearnedEnvStore::open(sub_dir.join("learned_env.json")),
+                in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
+                upload_scheduler: UploadScheduler::new(2, 2, 2),
+                bg_c_put_queue_sem: Arc::new(Semaphore::new(4)),
+                bg_c_puts_in_flight: AtomicUsize::new(0),
+                bg_c_puts_notify: Notify::new(),
+                tree_cache: Arc::clone(&base_state.tree_cache),
+                batch_cas_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
+                session_leases: Arc::new(Mutex::new(HashMap::new())),
+                session_lease_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
+                session_lease_in_flight: Arc::new(std::sync::Mutex::new(HashMap::new())),
+                next_session_seq: AtomicU64::new(1),
+                base_sysroots: Mutex::new(HashMap::new()),
+                base_sysroot_bytes: std::sync::RwLock::new(HashMap::new()),
+                elf_stub_cache: Arc::clone(&base_state.elf_stub_cache),
+                in_memory_blobs: std::sync::RwLock::new(InMemoryBlobCache::default()),
+                staging_dir: sub_dir.join("staging"),
+                swept_staging_dirs: std::sync::Mutex::new(HashSet::new()),
+                prepare_action_unsupported: std::sync::Mutex::new(HashMap::new()),
+                c_object_cache_unsupported: std::sync::Mutex::new(HashMap::new()),
+                execute_c_unsupported: std::sync::Mutex::new(HashMap::new()),
+                build_script_cache_unsupported: std::sync::Mutex::new(HashMap::new()),
+                build_script_stats: std::sync::Mutex::new(BuildScriptCacheStats::default()),
+                build_telemetry: Mutex::new(BuildTelemetryAggregator::default()),
+                build_telemetry_unsupported: std::sync::Mutex::new(HashMap::new()),
+                bg_telemetry_in_flight: AtomicUsize::new(0),
+                bg_telemetry_notify: Notify::new(),
+                coordinator_rtt_ms: std::sync::Mutex::new(HashMap::new()),
+                sysroot_prewarm_started: std::sync::Mutex::new(HashSet::new()),
+                wan_rtt_threshold_ms: 10,
+                wan_zstd_level: 5,
+                shadow_negative_cache: std::sync::Mutex::new(HashMap::new()),
+                last_trial_notice_at: std::sync::Mutex::new(None),
+                runtime_meta: DaemonRuntimeMeta::for_test(),
+                local_ac: Some(Arc::clone(&local_ac)),
+                registered_builds: std::sync::Mutex::new(HashMap::new()),
+                local_ac_verify: std::sync::Mutex::new(HashMap::new()),
+                local_ac_verify_notify: std::sync::Mutex::new(HashMap::new()),
+                verify_and_pin_unsupported: std::sync::Mutex::new(HashMap::new()),
+                local_cas: Some(Arc::clone(&cas)),
+                client_cas_key: format!("test-{name}"),
+                client_cas_dir: Some(cas_dir),
+                overlays_dir: sub_dir.join("overlays"),
+                in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            });
+            let uds_listener = UnixListener::bind(&sock_path).unwrap();
+            let srv = Arc::clone(&state);
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = uds_listener.accept().await else {
+                        break;
+                    };
+                    let s = Arc::clone(&srv);
+                    tokio::spawn(async move {
+                        let _ = handle_connection_with_guard(s, stream, None).await;
+                    });
+                }
+            });
+            (state, cas, local_ac, sock_path, task)
+        };
+
+        let (_state_a, _cas_a, _lac_a, sock_a, task_a) = spawn_daemon("daemon-a", transport.clone());
+        let (state_b, cas_b, lac_b, sock_b, task_b) = spawn_daemon("daemon-b", transport);
+        let client_a = DaemonClient::for_socket(&sock_a);
+        let client_b = DaemonClient::for_socket(&sock_b);
+
+        // Helper to build a synthetic zstd(MRTB0001) blob + BuildScriptResult proto.
+        let make_blob_and_result = |label: &str, payload_len: usize, tier: BuildScriptTier| {
+            let mut raw = b"MRTB0001\x00\x00\x00\x00".to_vec();
+            raw.extend(std::iter::repeat_n(b'A', payload_len));
+            let zstd_bytes =
+                zstd::encode_all(raw.as_slice(), crate::cas::ZSTD_LEVEL_DEFAULT).unwrap();
+            let digest = blake3::hash(&zstd_bytes).to_hex().to_string();
+            let size = zstd_bytes.len() as u64;
+            let file_path = dir.path().join(format!("{label}.zst"));
+            std::fs::write(&file_path, &zstd_bytes).unwrap();
+            let res = BuildScriptResult {
+                exit_code: 0,
+                canonical_stdout: format!("cargo::rustc-cfg={label}\n").into_bytes(),
+                canonical_stderr: Vec::new(),
+                out_dir_tree_digest: digest.clone(),
+                out_dir_tree_size_bytes: size,
+                out_dir_uncompressed_bytes: raw.len() as u64,
+                empty_dirs: Vec::new(),
+                rewrite_rel_paths: Vec::new(),
+                tier: tier as i32,
+            };
+            let proto_bytes = res.encode_to_vec();
+            (zstd_bytes, digest, size, file_path, proto_bytes)
+        };
+
+        // Test 1: publish_build_script (<= 256 KiB inline is_zstd: false).
+        let t1_small_mk = blake3::hash(b"t1-small-manifest").to_hex().to_string();
+        let t1_small_ck = blake3::hash(b"t1-small-concrete").to_hex().to_string();
+        let (small_zstd, small_digest, small_size, small_path, small_proto) =
+            make_blob_and_result("small", 1024, BuildScriptTier::Tier1Portable);
+        assert!(small_size <= MAX_INLINE_OUTPUT_FILE_BYTES as u64);
+        let small_variant_zstd = encode_manifest_variant_zstd(&BuildScriptManifestVariant {
+            tier: BuildScriptTier::Tier1Portable as i32,
+            watched_env_vars: Vec::new(),
+            observed_external_deps: Vec::new(),
+            concrete_key: t1_small_ck.clone(),
+        })
+        .unwrap();
+        let (local_stored, remote_stored) = client_a
+            .publish_build_script(
+                &coord_url,
+                "",
+                &t1_small_mk,
+                small_variant_zstd.clone(),
+                &t1_small_ck,
+                small_proto.clone(),
+                &small_digest,
+                small_size,
+                &small_path,
+            )
+            .await
+            .unwrap();
+        assert!(!local_stored); // cache_epoch == "" skips connected local SQLite write-through
+        assert!(remote_stored);
+
+        // Test 2: Fresh daemon B hits 1-RTT inline fast path + UdsClaimGuard pins CAS blob until drop.
+        let lookup_b = client_b
+            .lookup_build_script_manifest(&coord_url, &t1_small_mk, "")
+            .await
+            .unwrap();
+        assert!(lookup_b.from_remote);
+        assert!(!lookup_b.cache_epoch.is_empty());
+        assert_eq!(lookup_b.tier1_variants_zstd, vec![small_variant_zstd.clone()]);
+        assert_eq!(
+            lookup_b.inline_fast_path_concrete_key.as_deref(),
+            Some(t1_small_ck.as_str())
+        );
+        assert_eq!(
+            lookup_b.inline_fast_path_result_proto.as_deref(),
+            Some(small_proto.as_slice())
+        );
+        let fast_blob = lookup_b
+            .inline_fast_path_blob
+            .expect("expected 1-RTT inline fast path pinned blob");
+        assert_eq!(fast_blob.size_bytes, small_size);
+        assert_eq!(std::fs::read(&fast_blob.path).unwrap(), small_zstd);
+        assert_eq!(cas_b.evict_to_bytes(0), 0);
+        drop(fast_blob);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if cas_b.evict_to_bytes(0) == 1 {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Test 3: Large (> 256 KiB) watched-env variant (concrete_key == "") via UploadBlob & fetch_build_script_result.
+        // Build incompressible random-like payload so zstd output exceeds 256 KiB.
+        let mut raw_large = b"MRTB0001\x00\x00\x00\x00".to_vec();
+        let mut rng_state: u64 = 0x1234_5678_9abc_def0;
+        for _ in 0..(320 * 1024) {
+            rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            raw_large.push((rng_state >> 24) as u8);
+        }
+        let large_zstd =
+            zstd::encode_all(raw_large.as_slice(), crate::cas::ZSTD_LEVEL_DEFAULT).unwrap();
+        assert!(large_zstd.len() > MAX_INLINE_OUTPUT_FILE_BYTES);
+        let large_digest = blake3::hash(&large_zstd).to_hex().to_string();
+        let large_size = large_zstd.len() as u64;
+        let large_path = dir.path().join("large.zst");
+        std::fs::write(&large_path, &large_zstd).unwrap();
+        let large_proto = BuildScriptResult {
+            exit_code: 0,
+            canonical_stdout: b"cargo::rustc-cfg=large\n".to_vec(),
+            canonical_stderr: Vec::new(),
+            out_dir_tree_digest: large_digest.clone(),
+            out_dir_tree_size_bytes: large_size,
+            out_dir_uncompressed_bytes: raw_large.len() as u64,
+            empty_dirs: Vec::new(),
+            rewrite_rel_paths: Vec::new(),
+            tier: BuildScriptTier::Tier1Portable as i32,
+        }
+        .encode_to_vec();
+
+        let t1_large_mk = blake3::hash(b"t1-large-manifest").to_hex().to_string();
+        let t1_large_ck = blake3::hash(b"t1-large-concrete").to_hex().to_string();
+        let large_variant_zstd = encode_manifest_variant_zstd(&BuildScriptManifestVariant {
+            tier: BuildScriptTier::Tier1Portable as i32,
+            watched_env_vars: vec!["MY_ENV".to_string()],
+            observed_external_deps: Vec::new(),
+            concrete_key: String::new(),
+        })
+        .unwrap();
+        let lookup_a_miss = client_a
+            .lookup_build_script_manifest(&coord_url, &t1_large_mk, "")
+            .await
+            .unwrap();
+        assert!(lookup_a_miss.tier1_variants_zstd.is_empty());
+        assert_eq!(lookup_a_miss.cache_epoch, lookup_b.cache_epoch);
+
+        let (local_ok, remote_ok) = client_a
+            .publish_build_script(
+                &coord_url,
+                &lookup_a_miss.cache_epoch,
+                &t1_large_mk,
+                large_variant_zstd.clone(),
+                &t1_large_ck,
+                large_proto.clone(),
+                &large_digest,
+                large_size,
+                &large_path,
+            )
+            .await
+            .unwrap();
+        assert!(local_ok);
+        assert!(remote_ok);
+
+        let lookup_large = client_b
+            .lookup_build_script_manifest(&coord_url, &t1_large_mk, "")
+            .await
+            .unwrap();
+        assert!(lookup_large.inline_fast_path_concrete_key.is_none());
+        assert_eq!(lookup_large.tier1_variants_zstd, vec![large_variant_zstd]);
+
+        let fetched_remote = client_b
+            .fetch_build_script_result(&coord_url, &lookup_large.cache_epoch, &t1_large_ck)
+            .await
+            .unwrap()
+            .expect("expected remote CAS fetch hit for >256 KiB blob");
+        assert_eq!(fetched_remote.source, BuildScriptHitSource::Remote);
+        assert_eq!(fetched_remote.result_proto, large_proto);
+        assert_eq!(std::fs::read(&fetched_remote.blob.path).unwrap(), large_zstd);
+        drop(fetched_remote);
+
+        let fetched_local = client_b
+            .fetch_build_script_result(&coord_url, &lookup_large.cache_epoch, &t1_large_ck)
+            .await
+            .unwrap()
+            .expect("expected subsequent local hit after write-through");
+        assert_eq!(fetched_local.source, BuildScriptHitSource::Local);
+        drop(fetched_local);
+
+        // Test 4: Dual-key and Tier 2-only lookups on both offline and connected paths.
+        let t2_mk = blake3::hash(b"t2-manifest").to_hex().to_string();
+        let t2_ck = blake3::hash(b"t2-concrete").to_hex().to_string();
+        let (t2_zstd, t2_digest, t2_size, t2_path, t2_proto) =
+            make_blob_and_result("tier2", 512, BuildScriptTier::Tier2Observed);
+        let t2_variant_zstd = encode_manifest_variant_zstd(&BuildScriptManifestVariant {
+            tier: BuildScriptTier::Tier2Observed as i32,
+            watched_env_vars: Vec::new(),
+            observed_external_deps: Vec::new(),
+            concrete_key: String::new(),
+        })
+        .unwrap();
+        // Offline publish + dual-key + Tier 2-only lookup.
+        let (off_t1_local, off_t1_remote) = client_b
+            .publish_build_script(
+                "",
+                "",
+                &t1_small_mk,
+                small_variant_zstd.clone(),
+                &t1_small_ck,
+                small_proto.clone(),
+                &small_digest,
+                small_size,
+                &small_path,
+            )
+            .await
+            .unwrap();
+        assert!(off_t1_local && !off_t1_remote);
+        let (off_t2_local, off_t2_remote) = client_b
+            .publish_build_script(
+                "",
+                "",
+                &t2_mk,
+                t2_variant_zstd.clone(),
+                &t2_ck,
+                t2_proto.clone(),
+                &t2_digest,
+                t2_size,
+                &t2_path,
+            )
+            .await
+            .unwrap();
+        assert!(off_t2_local && !off_t2_remote);
+
+        let off_dual = client_b
+            .lookup_build_script_manifest("", &t1_small_mk, &t2_mk)
+            .await
+            .unwrap();
+        assert!(!off_dual.from_remote);
+        assert_eq!(off_dual.tier1_variants_zstd, vec![small_variant_zstd.clone()]);
+        assert_eq!(off_dual.tier2_variants_zstd, vec![t2_variant_zstd.clone()]);
+
+        let off_t2_only = client_b
+            .lookup_build_script_manifest("", "", &t2_mk)
+            .await
+            .unwrap();
+        assert!(off_t2_only.tier1_variants_zstd.is_empty());
+        assert_eq!(off_t2_only.tier2_variants_zstd, vec![t2_variant_zstd.clone()]);
+        let off_t2_fetched = client_b
+            .fetch_build_script_result("", "", &t2_ck)
+            .await
+            .unwrap()
+            .expect("offline tier2 fetch hit");
+        assert_eq!(off_t2_fetched.source, BuildScriptHitSource::Local);
+        assert_eq!(std::fs::read(&off_t2_fetched.blob.path).unwrap(), t2_zstd);
+        drop(off_t2_fetched);
+
+        // Connected dual-key + Tier 2-only lookup.
+        let (_, conn_t2_remote) = client_a
+            .publish_build_script(
+                &coord_url,
+                &lookup_b.cache_epoch,
+                &t2_mk,
+                t2_variant_zstd.clone(),
+                &t2_ck,
+                t2_proto,
+                &t2_digest,
+                t2_size,
+                &t2_path,
+            )
+            .await
+            .unwrap();
+        assert!(conn_t2_remote);
+
+        let conn_dual = client_b
+            .lookup_build_script_manifest(&coord_url, &t1_small_mk, &t2_mk)
+            .await
+            .unwrap();
+        assert_eq!(conn_dual.tier1_variants_zstd, vec![small_variant_zstd]);
+        assert_eq!(conn_dual.tier2_variants_zstd, vec![t2_variant_zstd.clone()]);
+
+        let conn_t2_only = client_b
+            .lookup_build_script_manifest(&coord_url, "", &t2_mk)
+            .await
+            .unwrap();
+        assert!(conn_t2_only.tier1_variants_zstd.is_empty());
+        assert_eq!(conn_t2_only.tier2_variants_zstd, vec![t2_variant_zstd]);
+
+        // Test 5: Epoch preservation on match & purge on coordinator purge_namespace (build_id == None).
+        let epoch_before = conn_t2_only.cache_epoch.clone();
+        lac_b
+            .set_scope_meta(&coord_url, &tenant_scope, &epoch_before, 987_654)
+            .unwrap();
+        let same_epoch_lookup = client_b
+            .lookup_build_script_manifest(&coord_url, "", &t2_mk)
+            .await
+            .unwrap();
+        assert_eq!(same_epoch_lookup.cache_epoch, epoch_before);
+        assert_eq!(
+            lac_b
+                .get_scope_meta(&coord_url, &tenant_scope)
+                .unwrap()
+                .unwrap()
+                .max_cached_binary_bytes,
+            987_654
+        );
+        assert!(
+            lac_b
+                .get_build_script_result(&coord_url, &tenant_scope, &t1_large_ck)
+                .unwrap()
+                .is_some()
+        );
+
+        // Also verify connected 0-RTT local lookup when a build_id is registered and verified.
+        let bld_client_b = DaemonClient::for_socket(&sock_b).with_build_id(Some("bld-bs-0rtt".to_string()));
+        bld_client_b
+            .start_build(
+                "bld-bs-0rtt".to_string(),
+                coord_url.clone(),
+                dir.path().to_path_buf(),
+                String::new(),
+                String::new(),
+                String::new(),
+                "cargo build".to_string(),
+                0,
+                0,
+                2,
+                "ws-bs-0rtt".to_string(),
+                true,
+                false,
+            )
+            .await
+            .unwrap();
+        let zero_rtt_lookup = bld_client_b
+            .lookup_build_script_manifest(&coord_url, &t1_small_mk, "")
+            .await
+            .unwrap();
+        assert!(!zero_rtt_lookup.from_remote);
+        assert_eq!(zero_rtt_lookup.cache_epoch, epoch_before);
+        assert!(!zero_rtt_lookup.tier1_variants_zstd.is_empty());
+
+        coord_state
+            .action_cache
+            .purge_namespace("tenant-a")
+            .unwrap();
+        // Plain RUSTC_WRAPPER (build_id == None) reconciles rotated epoch and purges stale local rows.
+        let purged_lookup = client_b
+            .lookup_build_script_manifest(&coord_url, &t1_large_mk, "")
+            .await
+            .unwrap();
+        assert_ne!(purged_lookup.cache_epoch, epoch_before);
+        assert!(purged_lookup.tier1_variants_zstd.is_empty());
+        assert!(
+            lac_b
+                .get_build_script_result(&coord_url, &tenant_scope, &t1_large_ck)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            lac_b
+                .get_build_script_manifest(&coord_url, &tenant_scope, &t1_large_mk)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            lac_b
+                .get_scope_meta(&coord_url, &tenant_scope)
+                .unwrap()
+                .unwrap()
+                .cache_epoch,
+            purged_lookup.cache_epoch
+        );
+
+        // Test 6: Coordinator with allow_client_build_script_cache_writes = false returns remote_stored == false
+        // without storing a manifest.
+        let coord2_dir = dir.path().join("coord2");
+        std::fs::create_dir_all(&coord2_dir).unwrap();
+        let mut coord2_cfg = Config {
+            data_dir: Some(coord2_dir),
+            ..Config::default()
+        };
+        coord2_cfg.coordinator.allow_client_build_script_cache_writes = false;
+        let coord2_state = CoordinatorState::open(&coord2_cfg).unwrap();
+        let coord2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord2_url = format!("http://{}", coord2_listener.local_addr().unwrap());
+        let coord2_srv = Arc::clone(&coord2_state);
+        let coord2_task = tokio::spawn(async move {
+            let _ = serve_coordinator_on_listener(coord2_listener, coord2_srv).await;
+        });
+
+        let mut ro_client_cfg = Config::default();
+        ro_client_cfg.client.coordinator_url = coord2_url.clone();
+        let ro_transport =
+            CoordinatorClientTransport::from_client_config(&ro_client_cfg.client).unwrap();
+        let (_ro_state, _ro_cas, _ro_lac, ro_sock, ro_task) =
+            spawn_daemon("daemon-ro", ro_transport);
+        let ro_client = DaemonClient::for_socket(&ro_sock);
+
+        let no_write_mk = blake3::hash(b"no-write-mk").to_hex().to_string();
+        let no_write_ck = blake3::hash(b"no-write-ck").to_hex().to_string();
+        let no_write_variant = encode_manifest_variant_zstd(&BuildScriptManifestVariant {
+            tier: BuildScriptTier::Tier1Portable as i32,
+            watched_env_vars: Vec::new(),
+            observed_external_deps: Vec::new(),
+            concrete_key: no_write_ck.clone(),
+        })
+        .unwrap();
+        let (nw_local, nw_remote) = ro_client
+            .publish_build_script(
+                &coord2_url,
+                "ep-ro",
+                &no_write_mk,
+                no_write_variant,
+                &no_write_ck,
+                small_proto,
+                &small_digest,
+                small_size,
+                &small_path,
+            )
+            .await
+            .unwrap();
+        assert!(!nw_local);
+        assert!(!nw_remote);
+        assert!(
+            coord2_state
+                .action_cache
+                .get_build_script_manifest_in(crate::action_cache::LEGACY_NAMESPACE, &no_write_mk)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Test 7: record_build_script_event updates DaemonInfo.build_script_stats and caps buckets at 64.
+        client_b
+            .record_build_script_event(BuildScriptTelemetryEvent::LocalHit)
+            .await
+            .unwrap();
+        client_b
+            .record_build_script_event(BuildScriptTelemetryEvent::RemoteHit {
+                inline_fast_path: true,
+            })
+            .await
+            .unwrap();
+        client_b
+            .record_build_script_event(BuildScriptTelemetryEvent::RemoteHit {
+                inline_fast_path: false,
+            })
+            .await
+            .unwrap();
+        client_b
+            .record_build_script_event(BuildScriptTelemetryEvent::Miss)
+            .await
+            .unwrap();
+        client_b
+            .record_build_script_event(BuildScriptTelemetryEvent::Published)
+            .await
+            .unwrap();
+        client_b
+            .record_build_script_event(BuildScriptTelemetryEvent::Bypass {
+                reason: "non_empty_out_dir".to_string(),
+            })
+            .await
+            .unwrap();
+        for i in 0..70 {
+            client_b
+                .record_build_script_event(BuildScriptTelemetryEvent::Disqualified {
+                    reason: format!("disqual_reason_{i:02}"),
+                })
+                .await
+                .unwrap();
+        }
+        let info_b = client_b.get_info(Duration::from_secs(2)).await.unwrap();
+        assert_eq!(info_b.build_script_stats.local_hits, 1);
+        assert_eq!(info_b.build_script_stats.remote_hits, 2);
+        assert_eq!(info_b.build_script_stats.inline_fast_path_hits, 1);
+        assert_eq!(info_b.build_script_stats.misses, 1);
+        assert_eq!(info_b.build_script_stats.published, 1);
+        assert_eq!(info_b.build_script_stats.bypasses, 1);
+        assert_eq!(info_b.build_script_stats.disqualifications, 70);
+        assert_eq!(
+            info_b.build_script_stats.disqualification_reasons.len(),
+            MAX_BUILD_SCRIPT_DISQUAL_REASON_BUCKETS
+        );
+        assert_eq!(
+            info_b
+                .build_script_stats
+                .disqualification_reasons
+                .get("other")
+                .copied(),
+            Some(7)
+        );
+        // Silence unused state_b warning if any.
+        assert_eq!(state_b.client_cas_key, "test-daemon-b");
+
+        ro_task.abort();
+        coord2_task.abort();
+        task_a.abort();
+        task_b.abort();
+        coord_task.abort();
     }
 }
 
