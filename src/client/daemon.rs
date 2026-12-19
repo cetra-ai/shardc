@@ -109,6 +109,7 @@ const SESSION_LEASE_LIVENESS_SAFETY_MARGIN: Duration = Duration::from_secs(5);
 const VERIFY_AND_PIN_AWAIT_TIMEOUT: Duration = Duration::from_secs(3);
 const VERIFY_AND_PIN_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const CLIENT_CAS_PIN_GRACE: Duration = Duration::ZERO;
+const MAX_LOCAL_CAS_BLOB_BYTES: u64 = 256 * 1024 * 1024;
 
 pub(crate) fn parse_trial_limit_notice(status: &tonic::Status) -> Option<String> {
     if status.code() != Code::ResourceExhausted {
@@ -446,6 +447,13 @@ pub struct EnsureCasBlobsOutcome {
     pub uds_claim_guard: Option<UdsClaimGuard>,
 }
 
+#[derive(Debug)]
+pub struct PinnedLocalCasBlob {
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub uds_claim_guard: UdsClaimGuard,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -660,6 +668,40 @@ pub enum DaemonRequest {
         build_id: String,
         exit_code: i32,
         wall_ms: u64,
+    },
+    GetLocalBuildScriptManifest {
+        coordinator_url: String,
+        tenant_scope: String,
+        manifest_key: String,
+    },
+    PutLocalBuildScriptManifest {
+        coordinator_url: String,
+        tenant_scope: String,
+        manifest_key: String,
+        variant_blob: Vec<u8>,
+    },
+    GetLocalBuildScriptResult {
+        coordinator_url: String,
+        tenant_scope: String,
+        concrete_key: String,
+    },
+    PutLocalBuildScriptResult {
+        coordinator_url: String,
+        tenant_scope: String,
+        concrete_key: String,
+        result_bytes: Vec<u8>,
+    },
+    DeleteLocalBuildScriptResult {
+        coordinator_url: String,
+        tenant_scope: String,
+        concrete_key: String,
+    },
+    PutLocalCasBlob {
+        expected_digest: String,
+        source_path: PathBuf,
+    },
+    GetLocalCasBlob {
+        digest: String,
     },
     GetInfo,
     Shutdown,
@@ -949,6 +991,19 @@ pub enum DaemonResponse {
         fallback_reason: Option<String>,
         #[serde(default)]
         user_notice: Option<String>,
+    },
+    LocalBuildScriptManifest {
+        variants: Vec<Vec<u8>>,
+    },
+    LocalBuildScriptResult {
+        result_bytes: Option<Vec<u8>>,
+    },
+    LocalBuildScriptStored {
+        stored: bool,
+    },
+    LocalCasBlobPinned {
+        path: Option<PathBuf>,
+        size_bytes: u64,
     },
     Ack,
     Info(DaemonInfo),
@@ -7214,6 +7269,351 @@ async fn handle_connection_with_guard(
                 upload_build_report(&state, &coordinator_url, req).await;
             }
             write_json_frame(&mut write_half, &DaemonResponse::Ack).await?;
+        }
+
+        DaemonRequest::GetLocalBuildScriptManifest {
+            coordinator_url,
+            tenant_scope,
+            manifest_key,
+        } => {
+            let resp = match state.local_ac.clone() {
+                None => DaemonResponse::LocalBuildScriptManifest {
+                    variants: Vec::new(),
+                },
+                Some(local_ac) => {
+                    let res = tokio::task::spawn_blocking(move || {
+                        local_ac.get_build_script_manifest(
+                            &coordinator_url,
+                            &tenant_scope,
+                            &manifest_key,
+                        )
+                    })
+                    .await
+                    .context("GetLocalBuildScriptManifest task failed")
+                    .and_then(|r| r);
+                    match res {
+                        Ok(variants) => DaemonResponse::LocalBuildScriptManifest { variants },
+                        Err(err) => DaemonResponse::Error {
+                            message: format!("GetLocalBuildScriptManifest failed: {err:#}"),
+                        },
+                    }
+                }
+            };
+            write_json_frame(&mut write_half, &resp).await?;
+        }
+
+        DaemonRequest::PutLocalBuildScriptManifest {
+            coordinator_url,
+            tenant_scope,
+            manifest_key,
+            variant_blob,
+        } => {
+            if variant_blob.is_empty()
+                || variant_blob.len() > crate::client::local_ac::MAX_LOCAL_BS_VARIANT_BYTES
+            {
+                write_json_frame(
+                    &mut write_half,
+                    &DaemonResponse::Error {
+                        message: format!(
+                            "PutLocalBuildScriptManifest invalid variant_blob size: {} bytes",
+                            variant_blob.len()
+                        ),
+                    },
+                )
+                .await?;
+                return Ok(());
+            }
+            let resp = match state.local_ac.clone() {
+                None => DaemonResponse::LocalBuildScriptStored { stored: false },
+                Some(local_ac) => {
+                    let res = tokio::task::spawn_blocking(move || {
+                        local_ac.merge_build_script_manifest_variant(
+                            &coordinator_url,
+                            &tenant_scope,
+                            &manifest_key,
+                            variant_blob,
+                        )
+                    })
+                    .await
+                    .context("PutLocalBuildScriptManifest task failed")
+                    .and_then(|r| r);
+                    match res {
+                        Ok(()) => DaemonResponse::LocalBuildScriptStored { stored: true },
+                        Err(err) => DaemonResponse::Error {
+                            message: format!("PutLocalBuildScriptManifest failed: {err:#}"),
+                        },
+                    }
+                }
+            };
+            write_json_frame(&mut write_half, &resp).await?;
+        }
+
+        DaemonRequest::GetLocalBuildScriptResult {
+            coordinator_url,
+            tenant_scope,
+            concrete_key,
+        } => {
+            let resp = match state.local_ac.clone() {
+                None => DaemonResponse::LocalBuildScriptResult { result_bytes: None },
+                Some(local_ac) => {
+                    let res = tokio::task::spawn_blocking(move || {
+                        local_ac.get_build_script_result(
+                            &coordinator_url,
+                            &tenant_scope,
+                            &concrete_key,
+                        )
+                    })
+                    .await
+                    .context("GetLocalBuildScriptResult task failed")
+                    .and_then(|r| r);
+                    match res {
+                        Ok(result_bytes) => DaemonResponse::LocalBuildScriptResult { result_bytes },
+                        Err(err) => DaemonResponse::Error {
+                            message: format!("GetLocalBuildScriptResult failed: {err:#}"),
+                        },
+                    }
+                }
+            };
+            write_json_frame(&mut write_half, &resp).await?;
+        }
+
+        DaemonRequest::PutLocalBuildScriptResult {
+            coordinator_url,
+            tenant_scope,
+            concrete_key,
+            result_bytes,
+        } => {
+            if result_bytes.len() > crate::client::local_ac::MAX_LOCAL_BS_RESULT_BYTES {
+                write_json_frame(
+                    &mut write_half,
+                    &DaemonResponse::Error {
+                        message: format!(
+                            "PutLocalBuildScriptResult invalid result_bytes size: {} bytes",
+                            result_bytes.len()
+                        ),
+                    },
+                )
+                .await?;
+                return Ok(());
+            }
+            let resp = match state.local_ac.clone() {
+                None => DaemonResponse::LocalBuildScriptStored { stored: false },
+                Some(local_ac) => {
+                    let res = tokio::task::spawn_blocking(move || {
+                        local_ac.put_build_script_result(
+                            &coordinator_url,
+                            &tenant_scope,
+                            &concrete_key,
+                            &result_bytes,
+                        )
+                    })
+                    .await
+                    .context("PutLocalBuildScriptResult task failed")
+                    .and_then(|r| r);
+                    match res {
+                        Ok(()) => DaemonResponse::LocalBuildScriptStored { stored: true },
+                        Err(err) => DaemonResponse::Error {
+                            message: format!("PutLocalBuildScriptResult failed: {err:#}"),
+                        },
+                    }
+                }
+            };
+            write_json_frame(&mut write_half, &resp).await?;
+        }
+
+        DaemonRequest::DeleteLocalBuildScriptResult {
+            coordinator_url,
+            tenant_scope,
+            concrete_key,
+        } => {
+            let resp = match state.local_ac.clone() {
+                None => DaemonResponse::LocalBuildScriptStored { stored: false },
+                Some(local_ac) => {
+                    let res = tokio::task::spawn_blocking(move || {
+                        local_ac.delete_build_script_result(
+                            &coordinator_url,
+                            &tenant_scope,
+                            &concrete_key,
+                        )
+                    })
+                    .await
+                    .context("DeleteLocalBuildScriptResult task failed")
+                    .and_then(|r| r);
+                    match res {
+                        Ok(()) => DaemonResponse::LocalBuildScriptStored { stored: true },
+                        Err(err) => DaemonResponse::Error {
+                            message: format!("DeleteLocalBuildScriptResult failed: {err:#}"),
+                        },
+                    }
+                }
+            };
+            write_json_frame(&mut write_half, &resp).await?;
+        }
+
+        DaemonRequest::PutLocalCasBlob {
+            expected_digest,
+            source_path,
+        } => {
+            if let Err(err) = CasStore::validate_digest(&expected_digest) {
+                write_json_frame(
+                    &mut write_half,
+                    &DaemonResponse::Error {
+                        message: format!("PutLocalCasBlob invalid digest: {err}"),
+                    },
+                )
+                .await?;
+                return Ok(());
+            }
+            let resp = match state.local_cas.clone() {
+                None => DaemonResponse::LocalBuildScriptStored { stored: false },
+                Some(cas) => {
+                    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                        let mut opts = std::fs::OpenOptions::new();
+                        opts.read(true);
+                        #[cfg(unix)]
+                        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+                        let mut file = opts.open(&source_path).with_context(|| {
+                            format!(
+                                "failed to open PutLocalCasBlob source {}",
+                                source_path.display()
+                            )
+                        })?;
+                        let meta = file.metadata().with_context(|| {
+                            format!(
+                                "failed to stat PutLocalCasBlob source {}",
+                                source_path.display()
+                            )
+                        })?;
+                        anyhow::ensure!(
+                            meta.is_file(),
+                            "PutLocalCasBlob source {} is not a regular file",
+                            source_path.display()
+                        );
+                        anyhow::ensure!(
+                            meta.len() <= MAX_LOCAL_CAS_BLOB_BYTES,
+                            "PutLocalCasBlob source {} ({} bytes) exceeds 256 MiB limit",
+                            source_path.display(),
+                            meta.len()
+                        );
+
+                        let mut writer = cas.begin_write(expected_digest, false)?;
+                        let mut buf = vec![0u8; 64 * 1024];
+                        let mut total: u64 = 0;
+                        loop {
+                            let n = match std::io::Read::read(&mut file, &mut buf) {
+                                Ok(0) => break,
+                                Ok(n) => n,
+                                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
+                                    continue;
+                                }
+                                Err(err) => return Err(err.into()),
+                            };
+                            total = total.checked_add(n as u64).ok_or_else(|| {
+                                anyhow::anyhow!("PutLocalCasBlob total size overflow")
+                            })?;
+                            anyhow::ensure!(
+                                total <= MAX_LOCAL_CAS_BLOB_BYTES,
+                                "PutLocalCasBlob stream exceeded 256 MiB limit"
+                            );
+                            writer.write_chunk(&buf[..n])?;
+                        }
+                        writer.commit(CLIENT_CAS_PIN_GRACE)?;
+                        Ok(())
+                    })
+                    .await
+                    .context("PutLocalCasBlob task failed")
+                    .and_then(|r| r);
+                    match res {
+                        Ok(()) => DaemonResponse::LocalBuildScriptStored { stored: true },
+                        Err(err) => DaemonResponse::Error {
+                            message: format!("PutLocalCasBlob failed: {err:#}"),
+                        },
+                    }
+                }
+            };
+            write_json_frame(&mut write_half, &resp).await?;
+        }
+
+        DaemonRequest::GetLocalCasBlob { digest } => {
+            if let Err(err) = CasStore::validate_digest(&digest) {
+                write_json_frame(
+                    &mut write_half,
+                    &DaemonResponse::Error {
+                        message: format!("GetLocalCasBlob invalid digest: {err}"),
+                    },
+                )
+                .await?;
+                return Ok(());
+            }
+            let Some(cas) = state.local_cas.clone() else {
+                write_json_frame(
+                    &mut write_half,
+                    &DaemonResponse::LocalCasBlobPinned {
+                        path: None,
+                        size_bytes: 0,
+                    },
+                )
+                .await?;
+                return Ok(());
+            };
+            let pin_fut = tokio::task::spawn_blocking(
+                move || -> anyhow::Result<Option<(PinGuard, PathBuf, u64)>> {
+                    match cas.pin_with_size(&CasBlobKey::new(&digest, false), CLIENT_CAS_PIN_GRACE)
+                    {
+                        Ok((pin_guard, size_bytes)) => {
+                            let path = pin_guard.path()?;
+                            Ok(Some((pin_guard, path, size_bytes)))
+                        }
+                        Err(CasError::NotFound(_)) => Ok(None),
+                        Err(err) => Err(err.into()),
+                    }
+                },
+            );
+            let pin_guard = tokio::select! {
+                biased;
+                () = wait_for_uds_eof(&mut read_half) => {
+                    tracing::debug!("UDS disconnected during GetLocalCasBlob; request cancelled");
+                    return Ok(());
+                }
+                joined = pin_fut => {
+                    match joined.context("GetLocalCasBlob task failed").and_then(|r| r) {
+                        Ok(Some((pin_guard, path, size_bytes))) => {
+                            write_json_frame(
+                                &mut write_half,
+                                &DaemonResponse::LocalCasBlobPinned {
+                                    path: Some(path),
+                                    size_bytes,
+                                },
+                            )
+                            .await?;
+                            pin_guard
+                        }
+                        Ok(None) => {
+                            write_json_frame(
+                                &mut write_half,
+                                &DaemonResponse::LocalCasBlobPinned {
+                                    path: None,
+                                    size_bytes: 0,
+                                },
+                            )
+                            .await?;
+                            return Ok(());
+                        }
+                        Err(err) => {
+                            write_json_frame(
+                                &mut write_half,
+                                &DaemonResponse::Error {
+                                    message: format!("GetLocalCasBlob failed: {err:#}"),
+                                },
+                            )
+                            .await?;
+                            return Ok(());
+                        }
+                    }
+                }
+            };
+            wait_for_uds_eof(&mut read_half).await;
+            drop(pin_guard);
         }
 
         DaemonRequest::GetInfo => {
@@ -14180,6 +14580,58 @@ impl DaemonClient {
         })
     }
 
+    /// Connects to an ALREADY-RUNNING daemon strictly via `daemon_socket_path_readonly()`
+    /// + `inspect_private_dir_0700()` (returning `Err` if `Ok(false)` / missing!)
+    /// + `IpcStream::connect()` — NEVER calls `mkdir` or spawns a daemon (safe inside
+    /// `SECCOMP_RET_USER_NOTIF` observer!). Populates `optimistic_execute`,
+    /// `local_ac_enabled`, and `build_id` identically to `connect_or_spawn`.
+    pub async fn connect_existing_readonly(config: &Config) -> anyhow::Result<Self> {
+        let xdg_runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+        Self::connect_existing_readonly_with_env(
+            config,
+            xdg_runtime_dir.as_deref(),
+            Path::new("/tmp"),
+        )
+        .await
+    }
+
+    async fn connect_existing_readonly_with_env(
+        config: &Config,
+        xdg_runtime_dir: Option<&Path>,
+        tmp_base: &Path,
+    ) -> anyhow::Result<Self> {
+        let (socket_path, needs_private_dir_check) =
+            config.daemon_socket_path_readonly_with_env(xdg_runtime_dir, tmp_base)?;
+        if needs_private_dir_check {
+            let parent = socket_path.parent().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "daemon socket path {} has no parent directory",
+                    socket_path.display()
+                )
+            })?;
+            if !Config::inspect_private_dir_0700(parent)? {
+                anyhow::bail!(
+                    "daemon socket directory {} does not exist",
+                    parent.display()
+                );
+            }
+        }
+        let probe = IpcStream::connect(&socket_path).await.with_context(|| {
+            format!(
+                "failed to connect to existing daemon socket {}",
+                socket_path.display()
+            )
+        })?;
+        drop(probe);
+        let build_id = std::env::var("SHARDC_BUILD_ID")
+            .ok()
+            .filter(|s| !s.is_empty());
+        Ok(Self::for_socket(socket_path)
+            .with_optimistic_execute(config.client.optimistic_execute)
+            .with_local_ac_enabled(config.client.local_ac_enabled)
+            .with_build_id(build_id))
+    }
+
     pub async fn connect_or_spawn_with<F, Fut>(
         socket_path: PathBuf,
         spawn_fn: F,
@@ -14774,6 +15226,167 @@ impl DaemonClient {
                     uds_claim_guard,
                 })
             }
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    async fn send_local_bs_request(&self, req: &DaemonRequest) -> anyhow::Result<DaemonResponse> {
+        let mut stream = IpcStream::connect(&self.socket_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to connect to daemon socket {}",
+                    self.socket_path.display()
+                )
+            })?;
+        write_json_frame(&mut stream, req).await?;
+        read_json_frame(&mut stream).await
+    }
+
+    fn decode_local_bs_stored(resp: DaemonResponse) -> anyhow::Result<bool> {
+        match resp {
+            DaemonResponse::LocalBuildScriptStored { stored } => Ok(stored),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn get_local_build_script_manifest(
+        &self,
+        coordinator_url: &str,
+        tenant_scope: &str,
+        manifest_key: &str,
+    ) -> anyhow::Result<Vec<Vec<u8>>> {
+        match self
+            .send_local_bs_request(&DaemonRequest::GetLocalBuildScriptManifest {
+                coordinator_url: coordinator_url.to_string(),
+                tenant_scope: tenant_scope.to_string(),
+                manifest_key: manifest_key.to_string(),
+            })
+            .await?
+        {
+            DaemonResponse::LocalBuildScriptManifest { variants } => Ok(variants),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn put_local_build_script_manifest(
+        &self,
+        coordinator_url: &str,
+        tenant_scope: &str,
+        manifest_key: &str,
+        variant_blob: Vec<u8>,
+    ) -> anyhow::Result<bool> {
+        let resp = self
+            .send_local_bs_request(&DaemonRequest::PutLocalBuildScriptManifest {
+                coordinator_url: coordinator_url.to_string(),
+                tenant_scope: tenant_scope.to_string(),
+                manifest_key: manifest_key.to_string(),
+                variant_blob,
+            })
+            .await?;
+        Self::decode_local_bs_stored(resp)
+    }
+
+    pub async fn get_local_build_script_result(
+        &self,
+        coordinator_url: &str,
+        tenant_scope: &str,
+        concrete_key: &str,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        match self
+            .send_local_bs_request(&DaemonRequest::GetLocalBuildScriptResult {
+                coordinator_url: coordinator_url.to_string(),
+                tenant_scope: tenant_scope.to_string(),
+                concrete_key: concrete_key.to_string(),
+            })
+            .await?
+        {
+            DaemonResponse::LocalBuildScriptResult { result_bytes } => Ok(result_bytes),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn put_local_build_script_result(
+        &self,
+        coordinator_url: &str,
+        tenant_scope: &str,
+        concrete_key: &str,
+        result_bytes: Vec<u8>,
+    ) -> anyhow::Result<bool> {
+        let resp = self
+            .send_local_bs_request(&DaemonRequest::PutLocalBuildScriptResult {
+                coordinator_url: coordinator_url.to_string(),
+                tenant_scope: tenant_scope.to_string(),
+                concrete_key: concrete_key.to_string(),
+                result_bytes,
+            })
+            .await?;
+        Self::decode_local_bs_stored(resp)
+    }
+
+    pub async fn delete_local_build_script_result(
+        &self,
+        coordinator_url: &str,
+        tenant_scope: &str,
+        concrete_key: &str,
+    ) -> anyhow::Result<bool> {
+        let resp = self
+            .send_local_bs_request(&DaemonRequest::DeleteLocalBuildScriptResult {
+                coordinator_url: coordinator_url.to_string(),
+                tenant_scope: tenant_scope.to_string(),
+                concrete_key: concrete_key.to_string(),
+            })
+            .await?;
+        Self::decode_local_bs_stored(resp)
+    }
+
+    pub async fn put_local_cas_blob(
+        &self,
+        expected_digest: &str,
+        source_path: &Path,
+    ) -> anyhow::Result<bool> {
+        let resp = self
+            .send_local_bs_request(&DaemonRequest::PutLocalCasBlob {
+                expected_digest: expected_digest.to_string(),
+                source_path: source_path.to_path_buf(),
+            })
+            .await?;
+        Self::decode_local_bs_stored(resp)
+    }
+
+    pub async fn get_local_cas_blob(
+        &self,
+        digest: &str,
+    ) -> anyhow::Result<Option<PinnedLocalCasBlob>> {
+        let mut stream = IpcStream::connect(&self.socket_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to connect to daemon socket {}",
+                    self.socket_path.display()
+                )
+            })?;
+        write_json_frame(
+            &mut stream,
+            &DaemonRequest::GetLocalCasBlob {
+                digest: digest.to_string(),
+            },
+        )
+        .await?;
+        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            DaemonResponse::LocalCasBlobPinned {
+                path: Some(path),
+                size_bytes,
+            } => Ok(Some(PinnedLocalCasBlob {
+                path,
+                size_bytes,
+                uds_claim_guard: UdsClaimGuard { _stream: stream },
+            })),
+            DaemonResponse::LocalCasBlobPinned { path: None, .. } => Ok(None),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
         }
@@ -39889,6 +40502,330 @@ esac
         };
         assert!(linked_glibc_compatible_for_request(&req, &ok_res));
         assert!(!linked_glibc_compatible_for_request(&req, &bad_res));
+    }
+
+    #[tokio::test]
+    async fn local_build_script_ipc_and_cas_blob_file_handoff_roundtrip() {
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas_dir = dir.path().join("cas-local-bs");
+        let cas = CasStore::open(cas_dir.clone(), CasKeyMode::DigestAndExec, 64 * 1024 * 1024)
+            .unwrap();
+        let local_ac = Arc::new(
+            crate::client::local_ac::LocalActionCache::open(
+                &dir.path().join("local_ac.db"),
+                100,
+                10 * 1024 * 1024,
+            )
+            .unwrap(),
+        );
+
+        let base_state = make_daemon_state_for_test(dir.path());
+        let make_state = |sub: &str,
+                          lac: Option<Arc<crate::client::local_ac::LocalActionCache>>,
+                          lcas: Option<Arc<CasStore>>,
+                          cdir: Option<PathBuf>| {
+            let sub_dir = dir.path().join(sub);
+            std::fs::create_dir_all(&sub_dir).unwrap();
+            Arc::new(DaemonState {
+                jobserver: LocalSlotBroker::new(sub_dir.join("js"), 2).unwrap(),
+                hash_cache: Arc::clone(&base_state.hash_cache),
+                probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
+                transport: CoordinatorClientTransport::default(),
+                channels: Mutex::new(HashMap::new()),
+                cas_channels: Mutex::new(HashMap::new()),
+                cas_pool_size: DEFAULT_CLIENT_CAS_POOL_SIZE,
+                direct_cas_pool: DirectCasPool::disabled(),
+                control_channels: Mutex::new(HashMap::new()),
+                next_channel_gen: AtomicU64::new(1),
+                active_conns: AtomicUsize::new(0),
+                last_activity: std::sync::Mutex::new(Instant::now()),
+                rpc_shutdown_tx: watch::channel(false).0,
+                local_speed_score: 4.0,
+                pending_local_claims: Arc::new(AtomicUsize::new(0)),
+                handoff_claims: Arc::new(std::sync::Mutex::new(VecDeque::new())),
+                normal_permit_waiters: Arc::new(AtomicUsize::new(0)),
+                speculative_notify: Arc::new(Notify::new()),
+                known_remote_digests: std::sync::Mutex::new(HashMap::new()),
+                cluster_host_snapshots: std::sync::Mutex::new(HashMap::new()),
+                cluster_status_in_flight: std::sync::Mutex::new(HashMap::new()),
+                crate_times: CrateTimeStore::open(sub_dir.join("crate_times.json")),
+                learned_env: LearnedEnvStore::open(sub_dir.join("learned_env.json")),
+                in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
+                upload_scheduler: UploadScheduler::new(1, 1, 1),
+                bg_c_put_queue_sem: Arc::new(Semaphore::new(4)),
+                bg_c_puts_in_flight: AtomicUsize::new(0),
+                bg_c_puts_notify: Notify::new(),
+                tree_cache: Arc::clone(&base_state.tree_cache),
+                batch_cas_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
+                session_leases: Arc::new(Mutex::new(HashMap::new())),
+                session_lease_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
+                session_lease_in_flight: Arc::new(std::sync::Mutex::new(HashMap::new())),
+                next_session_seq: AtomicU64::new(1),
+                base_sysroots: Mutex::new(HashMap::new()),
+                base_sysroot_bytes: std::sync::RwLock::new(HashMap::new()),
+                elf_stub_cache: Arc::clone(&base_state.elf_stub_cache),
+                in_memory_blobs: std::sync::RwLock::new(InMemoryBlobCache::default()),
+                staging_dir: sub_dir.join("staging"),
+                swept_staging_dirs: std::sync::Mutex::new(HashSet::new()),
+                prepare_action_unsupported: std::sync::Mutex::new(HashMap::new()),
+                c_object_cache_unsupported: std::sync::Mutex::new(HashMap::new()),
+                execute_c_unsupported: std::sync::Mutex::new(HashMap::new()),
+                build_telemetry: Mutex::new(BuildTelemetryAggregator::default()),
+                build_telemetry_unsupported: std::sync::Mutex::new(HashMap::new()),
+                bg_telemetry_in_flight: AtomicUsize::new(0),
+                bg_telemetry_notify: Notify::new(),
+                coordinator_rtt_ms: std::sync::Mutex::new(HashMap::new()),
+                sysroot_prewarm_started: std::sync::Mutex::new(HashSet::new()),
+                wan_rtt_threshold_ms: 10,
+                wan_zstd_level: 5,
+                shadow_negative_cache: std::sync::Mutex::new(HashMap::new()),
+                last_trial_notice_at: std::sync::Mutex::new(None),
+                runtime_meta: DaemonRuntimeMeta::for_test(),
+                local_ac: lac,
+                registered_builds: std::sync::Mutex::new(HashMap::new()),
+                local_ac_verify: std::sync::Mutex::new(HashMap::new()),
+                local_ac_verify_notify: std::sync::Mutex::new(HashMap::new()),
+                verify_and_pin_unsupported: std::sync::Mutex::new(HashMap::new()),
+                local_cas: lcas,
+                client_cas_key: "test-bs".to_string(),
+                client_cas_dir: cdir,
+                overlays_dir: sub_dir.join("overlays"),
+                in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            })
+        };
+
+        let full_state = make_state(
+            "full",
+            Some(local_ac),
+            Some(Arc::clone(&cas)),
+            Some(cas_dir),
+        );
+
+        let sock_path = dir.path().join("bs-daemon.sock");
+        let uds_listener = UnixListener::bind(&sock_path).unwrap();
+        let state_srv = Arc::clone(&full_state);
+        let uds_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = uds_listener.accept().await else {
+                    break;
+                };
+                let s = Arc::clone(&state_srv);
+                tokio::spawn(async move {
+                    let _ = handle_connection_with_guard(s, stream, None).await;
+                });
+            }
+        });
+
+        // 1. connect_existing_readonly: absent dir / absent socket returns Err and creates nothing.
+        let absent_xdg = dir.path().join("absent-xdg");
+        let absent_tmp = dir.path().join("absent-tmp");
+        let mut cfg = Config::default();
+        assert!(
+            DaemonClient::connect_existing_readonly_with_env(&cfg, Some(&absent_xdg), &absent_tmp)
+                .await
+                .is_err()
+        );
+        assert!(!absent_xdg.exists());
+        assert!(!absent_tmp.exists());
+
+        let absent_explicit_dir = dir.path().join("absent-explicit");
+        cfg.client.daemon_socket = Some(absent_explicit_dir.join("daemon.sock"));
+        assert!(DaemonClient::connect_existing_readonly(&cfg).await.is_err());
+        assert!(!absent_explicit_dir.exists());
+
+        // Live socket succeeds and populates optimistic_execute & local_ac_enabled.
+        cfg.client.daemon_socket = Some(sock_path.clone());
+        cfg.client.optimistic_execute = false;
+        cfg.client.local_ac_enabled = false;
+        let client = DaemonClient::connect_existing_readonly(&cfg)
+            .await
+            .expect("connect_existing_readonly should succeed for live socket");
+        assert_eq!(client.socket_path(), sock_path.as_path());
+        assert!(!client.optimistic_execute);
+        assert!(!client.local_ac_enabled);
+
+        // 2. CAS blob file handoff: PutLocalCasBlob + GetLocalCasBlob + UdsClaimGuard pin lifetime.
+        let payload = b"zstd-or-raw-build-script-out-dir-bundle-bytes".to_vec();
+        let digest = blake3::hash(&payload).to_hex().to_string();
+        let blob_file = dir.path().join("bundle.zst");
+        std::fs::write(&blob_file, &payload).unwrap();
+
+        assert!(
+            client
+                .put_local_cas_blob(&digest, &blob_file)
+                .await
+                .unwrap()
+        );
+
+        // Symlink source must be rejected (O_NOFOLLOW).
+        let symlink_file = dir.path().join("bundle-link.zst");
+        std::os::unix::fs::symlink(&blob_file, &symlink_file).unwrap();
+        assert!(
+            client
+                .put_local_cas_blob(&digest, &symlink_file)
+                .await
+                .is_err()
+        );
+
+        // Digest mismatch must be rejected.
+        let wrong_digest = blake3::hash(b"wrong").to_hex().to_string();
+        assert!(
+            client
+                .put_local_cas_blob(&wrong_digest, &blob_file)
+                .await
+                .is_err()
+        );
+
+        // Missing digest returns None.
+        assert!(
+            client
+                .get_local_cas_blob(&wrong_digest)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let pinned = client
+            .get_local_cas_blob(&digest)
+            .await
+            .unwrap()
+            .expect("blob should be pinned");
+        assert_eq!(pinned.size_bytes, payload.len() as u64);
+        assert_eq!(std::fs::read(&pinned.path).unwrap(), payload);
+        // While pinned via UdsClaimGuard, eviction cannot reclaim the blob.
+        assert_eq!(cas.evict_to_bytes(0), 0);
+
+        drop(pinned);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if cas.evict_to_bytes(0) == 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "expected GetLocalCasBlob PinGuard to drop after PinnedLocalCasBlob drop"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // 3. Local build-script manifest & result IPC roundtrip.
+        let coord = crate::client::local_ac::LOCAL_ONLY_BUILD_SCRIPT_COORDINATOR;
+        let scope = crate::client::local_ac::LOCAL_ONLY_BUILD_SCRIPT_TENANT;
+        assert!(
+            client
+                .put_local_build_script_manifest(coord, scope, "m1", b"v1".to_vec())
+                .await
+                .unwrap()
+        );
+        assert!(
+            client
+                .put_local_build_script_manifest(coord, scope, "m1", b"v2".to_vec())
+                .await
+                .unwrap()
+        );
+        let variants = client
+            .get_local_build_script_manifest(coord, scope, "m1")
+            .await
+            .unwrap();
+        assert_eq!(variants, vec![b"v2".to_vec(), b"v1".to_vec()]);
+
+        assert!(
+            client
+                .put_local_build_script_result(coord, scope, "k1", b"res-bytes".to_vec())
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            client
+                .get_local_build_script_result(coord, scope, "k1")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(b"res-bytes".as_slice())
+        );
+        assert!(
+            client
+                .delete_local_build_script_result(coord, scope, "k1")
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            client
+                .get_local_build_script_result(coord, scope, "k1")
+                .await
+                .unwrap(),
+            None
+        );
+
+        uds_task.abort();
+
+        // 4. Graceful degradation when local_ac == None and local_cas == None.
+        let none_state = make_state("none", None, None, None);
+        let none_sock = dir.path().join("none-daemon.sock");
+        let none_listener = UnixListener::bind(&none_sock).unwrap();
+        let none_srv = Arc::clone(&none_state);
+        let none_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = none_listener.accept().await else {
+                    break;
+                };
+                let s = Arc::clone(&none_srv);
+                tokio::spawn(async move {
+                    let _ = handle_connection_with_guard(s, stream, None).await;
+                });
+            }
+        });
+
+        let none_client = DaemonClient::for_socket(&none_sock);
+        assert!(
+            none_client
+                .get_local_build_script_manifest(coord, scope, "m1")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !none_client
+                .put_local_build_script_manifest(coord, scope, "m1", b"v1".to_vec())
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            none_client
+                .get_local_build_script_result(coord, scope, "k1")
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(
+            !none_client
+                .put_local_build_script_result(coord, scope, "k1", b"r1".to_vec())
+                .await
+                .unwrap()
+        );
+        assert!(
+            !none_client
+                .delete_local_build_script_result(coord, scope, "k1")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !none_client
+                .put_local_cas_blob(&digest, &blob_file)
+                .await
+                .unwrap()
+        );
+        assert!(
+            none_client
+                .get_local_cas_blob(&digest)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        none_task.abort();
     }
 }
 

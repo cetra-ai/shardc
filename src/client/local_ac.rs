@@ -17,6 +17,16 @@ pub const MAX_LOCAL_AC_INLINE_BLOB_BYTES: usize = crate::proto::MAX_INLINE_OUTPU
 pub const MAX_LOCAL_AC_ENTRY_INLINE_TOTAL_BYTES: usize =
     crate::proto::MAX_INLINE_OUTPUT_TOTAL_BYTES;
 
+/// Dedicated scope for offline / M1b local-only build-script cache entries.
+/// NEVER deleted by `purge_unepoched_entries`.
+pub const LOCAL_ONLY_BUILD_SCRIPT_COORDINATOR: &str = "__local_only__";
+pub const LOCAL_ONLY_BUILD_SCRIPT_TENANT: &str = "__local_only__";
+
+pub const MAX_LOCAL_BS_MANIFEST_VARIANTS: usize = 16;
+pub const MAX_LOCAL_BS_MANIFEST_ROW_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_LOCAL_BS_VARIANT_BYTES: usize = 512 * 1024;
+pub const MAX_LOCAL_BS_RESULT_BYTES: usize = 2 * 1024 * 1024;
+
 const SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS local_ac_meta (
     coordinator_url TEXT NOT NULL,
@@ -69,6 +79,32 @@ CREATE TABLE IF NOT EXISTS local_ac_output_digests (
 
 CREATE INDEX IF NOT EXISTS idx_local_ac_digest_lookup
     ON local_ac_output_digests(coordinator_url, tenant_scope, digest);
+
+CREATE TABLE IF NOT EXISTS local_bs_manifests (
+    coordinator_url TEXT NOT NULL,
+    tenant_scope TEXT NOT NULL,
+    manifest_key TEXT NOT NULL,
+    variants_bin BLOB NOT NULL,
+    entry_bytes INTEGER NOT NULL,
+    last_accessed_ns INTEGER NOT NULL,
+    PRIMARY KEY (coordinator_url, tenant_scope, manifest_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_local_bs_manifests_lru
+    ON local_bs_manifests(last_accessed_ns);
+
+CREATE TABLE IF NOT EXISTS local_bs_results (
+    coordinator_url TEXT NOT NULL,
+    tenant_scope TEXT NOT NULL,
+    concrete_key TEXT NOT NULL,
+    result_bin BLOB NOT NULL,
+    entry_bytes INTEGER NOT NULL,
+    last_accessed_ns INTEGER NOT NULL,
+    PRIMARY KEY (coordinator_url, tenant_scope, concrete_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_local_bs_results_lru
+    ON local_bs_results(last_accessed_ns);
 ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,6 +232,55 @@ fn decode_inline_blobs(bytes: &[u8]) -> anyhow::Result<HashMap<String, Vec<u8>>>
     Ok(out)
 }
 
+fn encode_variants_bin(variants: &[Vec<u8>]) -> anyhow::Result<Vec<u8>> {
+    let count = u32::try_from(variants.len())
+        .map_err(|_| anyhow::anyhow!("build-script variant count exceeds u32"))?;
+    let total_len = 4usize.saturating_add(
+        variants
+            .iter()
+            .map(|v| 4usize.saturating_add(v.len()))
+            .sum::<usize>(),
+    );
+    let mut buf = Vec::with_capacity(total_len);
+    buf.extend_from_slice(&count.to_le_bytes());
+    for v in variants {
+        let len = u32::try_from(v.len())
+            .map_err(|_| anyhow::anyhow!("build-script variant length exceeds u32"))?;
+        buf.extend_from_slice(&len.to_le_bytes());
+        buf.extend_from_slice(v);
+    }
+    Ok(buf)
+}
+
+fn decode_variants_bin(bytes: &[u8]) -> anyhow::Result<Vec<Vec<u8>>> {
+    if bytes.len() > MAX_LOCAL_BS_MANIFEST_ROW_BYTES {
+        anyhow::bail!("variants_bin exceeds MAX_LOCAL_BS_MANIFEST_ROW_BYTES");
+    }
+    let mut pos = 0usize;
+    let count = read_u32_le(bytes, &mut pos)? as usize;
+    let remaining = bytes.len().saturating_sub(pos);
+    if count > MAX_LOCAL_BS_MANIFEST_VARIANTS || count > remaining / 4 {
+        anyhow::bail!("implausible variant count in variants_bin: {count}");
+    }
+
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let len = read_u32_le(bytes, &mut pos)? as usize;
+        if len == 0 || len > MAX_LOCAL_BS_VARIANT_BYTES {
+            anyhow::bail!("invalid variant length in variants_bin: {len}");
+        }
+        let slice = read_slice(bytes, &mut pos, len)?;
+        out.push(slice.to_vec());
+    }
+    if pos != bytes.len() {
+        anyhow::bail!(
+            "trailing bytes in variants_bin: {} unconsumed",
+            bytes.len() - pos
+        );
+    }
+    Ok(out)
+}
+
 /// Persistent SQLite WAL store for client-side verified `ActionResult` metadata and
 /// small non-stub, non-executable output blobs (such as `.d` dep-info files).
 #[derive(Debug)]
@@ -226,6 +311,10 @@ impl LocalActionCache {
                  SELECT COALESCE(MAX(last_accessed_ns), 0) AS ts FROM local_ac_entries
                  UNION ALL
                  SELECT COALESCE(MAX(last_accessed_ns), 0) AS ts FROM local_ac_workspace_keys
+                 UNION ALL
+                 SELECT COALESCE(MAX(last_accessed_ns), 0) AS ts FROM local_bs_manifests
+                 UNION ALL
+                 SELECT COALESCE(MAX(last_accessed_ns), 0) AS ts FROM local_bs_results
              )",
             [],
             |row| row.get(0),
@@ -316,13 +405,35 @@ impl LocalActionCache {
         if matches!(epoch.as_deref(), Some(e) if !e.is_empty()) {
             return Ok(0);
         }
-        let deleted = tx.execute(
+        let deleted_entries = tx.execute(
             "DELETE FROM local_ac_entries
              WHERE coordinator_url = ?1 AND tenant_scope = ?2",
             params![coordinator_url, tenant_scope],
         )?;
+        let (deleted_bs_manifests, deleted_bs_results) = if coordinator_url
+            == LOCAL_ONLY_BUILD_SCRIPT_COORDINATOR
+            && tenant_scope == LOCAL_ONLY_BUILD_SCRIPT_TENANT
+        {
+            (0usize, 0usize)
+        } else {
+            let dm = tx.execute(
+                "DELETE FROM local_bs_manifests
+                 WHERE coordinator_url = ?1 AND tenant_scope = ?2",
+                params![coordinator_url, tenant_scope],
+            )?;
+            let dr = tx.execute(
+                "DELETE FROM local_bs_results
+                 WHERE coordinator_url = ?1 AND tenant_scope = ?2",
+                params![coordinator_url, tenant_scope],
+            )?;
+            (dm, dr)
+        };
         tx.commit()?;
-        Ok(u64::try_from(deleted).unwrap_or(0))
+        let total = u64::try_from(deleted_entries)
+            .unwrap_or(0)
+            .saturating_add(u64::try_from(deleted_bs_manifests).unwrap_or(0))
+            .saturating_add(u64::try_from(deleted_bs_results).unwrap_or(0));
+        Ok(total)
     }
 
     /// Purges all entries for `(coordinator_url, tenant_scope)` and updates `local_ac_meta` to the
@@ -343,8 +454,18 @@ impl LocalActionCache {
             .lock()
             .expect("local action cache mutex poisoned");
         let tx = inner.conn.transaction()?;
-        let deleted = tx.execute(
+        let deleted_entries = tx.execute(
             "DELETE FROM local_ac_entries
+             WHERE coordinator_url = ?1 AND tenant_scope = ?2",
+            params![coordinator_url, tenant_scope],
+        )?;
+        let deleted_bs_manifests = tx.execute(
+            "DELETE FROM local_bs_manifests
+             WHERE coordinator_url = ?1 AND tenant_scope = ?2",
+            params![coordinator_url, tenant_scope],
+        )?;
+        let deleted_bs_results = tx.execute(
+            "DELETE FROM local_bs_results
              WHERE coordinator_url = ?1 AND tenant_scope = ?2",
             params![coordinator_url, tenant_scope],
         )?;
@@ -359,7 +480,11 @@ impl LocalActionCache {
             params![coordinator_url, tenant_scope, new_cache_epoch, max_bin_i64],
         )?;
         tx.commit()?;
-        Ok(u64::try_from(deleted).unwrap_or(0))
+        let total = u64::try_from(deleted_entries)
+            .unwrap_or(0)
+            .saturating_add(u64::try_from(deleted_bs_manifests).unwrap_or(0))
+            .saturating_add(u64::try_from(deleted_bs_results).unwrap_or(0));
+        Ok(total)
     }
 
     /// Looks up the first matching entry in priority order `(primary_key, secondary_key, bitcode_key)`.
@@ -642,11 +767,30 @@ impl LocalActionCache {
     }
 
     fn evict_lru_in_tx(&self, tx: &Transaction<'_>) -> anyhow::Result<()> {
-        let (count, total_bytes): (i64, i64) = tx.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(entry_bytes), 0) FROM local_ac_entries",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
+        self.evict_table_lru_in_tx(tx, "local_ac_entries", "action_key")
+    }
+
+    fn evict_table_lru_in_tx(
+        &self,
+        tx: &Transaction<'_>,
+        table_name: &'static str,
+        key_col: &'static str,
+    ) -> anyhow::Result<()> {
+        let count_sql =
+            format!("SELECT COUNT(*), COALESCE(SUM(entry_bytes), 0) FROM {table_name}");
+        let victim_sql = format!(
+            "SELECT coordinator_url, tenant_scope, {key_col}, entry_bytes
+             FROM {table_name}
+             ORDER BY last_accessed_ns ASC
+             LIMIT 1"
+        );
+        let delete_sql = format!(
+            "DELETE FROM {table_name}
+             WHERE coordinator_url = ?1 AND tenant_scope = ?2 AND {key_col} = ?3"
+        );
+
+        let (count, total_bytes): (i64, i64) =
+            tx.query_row(&count_sql, [], |r| Ok((r.get(0)?, r.get(1)?)))?;
         let mut count_u64 = u64::try_from(count).unwrap_or(0);
         let mut bytes_u64 = u64::try_from(total_bytes).unwrap_or(0);
 
@@ -656,24 +800,15 @@ impl LocalActionCache {
             }
 
             let victim: Option<(String, String, String, i64)> = tx
-                .query_row(
-                    "SELECT coordinator_url, tenant_scope, action_key, entry_bytes
-                     FROM local_ac_entries
-                     ORDER BY last_accessed_ns ASC
-                     LIMIT 1",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
+                .query_row(&victim_sql, [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
                 .optional()?;
             let Some((coord_url, scope, key, victim_bytes)) = victim else {
                 break;
             };
 
-            let deleted = tx.execute(
-                "DELETE FROM local_ac_entries
-                 WHERE coordinator_url = ?1 AND tenant_scope = ?2 AND action_key = ?3",
-                params![coord_url, scope, key],
-            )?;
+            let deleted = tx.execute(&delete_sql, params![coord_url, scope, key])?;
             if deleted == 0 {
                 break;
             }
@@ -770,6 +905,249 @@ impl LocalActionCache {
         }
         tx.commit()?;
         Ok(total_deleted)
+    }
+
+    /// Returns stored variant blobs (newest first) for `(coordinator_url, tenant_scope, manifest_key)`,
+    /// updating `last_accessed_ns` on hit (self-healing by returning `Ok(vec![])` on corrupt `variants_bin`).
+    pub fn get_build_script_manifest(
+        &self,
+        coordinator_url: &str,
+        tenant_scope: &str,
+        manifest_key: &str,
+    ) -> anyhow::Result<Vec<Vec<u8>>> {
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("local action cache mutex poisoned");
+        let row: Option<Vec<u8>> = inner
+            .conn
+            .query_row(
+                "SELECT variants_bin
+                 FROM local_bs_manifests
+                 WHERE coordinator_url = ?1 AND tenant_scope = ?2 AND manifest_key = ?3",
+                params![coordinator_url, tenant_scope, manifest_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(variants_bin) = row else {
+            return Ok(Vec::new());
+        };
+        match decode_variants_bin(&variants_bin) {
+            Ok(variants) => {
+                if !variants.is_empty() {
+                    let ts = inner.next_ts_ns();
+                    inner.conn.execute(
+                        "UPDATE local_bs_manifests
+                         SET last_accessed_ns = ?1
+                         WHERE coordinator_url = ?2 AND tenant_scope = ?3 AND manifest_key = ?4",
+                        params![ts, coordinator_url, tenant_scope, manifest_key],
+                    )?;
+                }
+                Ok(variants)
+            }
+            Err(_) => {
+                let _ = inner.conn.execute(
+                    "DELETE FROM local_bs_manifests
+                     WHERE coordinator_url = ?1 AND tenant_scope = ?2 AND manifest_key = ?3",
+                    params![coordinator_url, tenant_scope, manifest_key],
+                );
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    /// Atomically merges one `variant_blob` (rejecting empty or `> MAX_LOCAL_BS_VARIANT_BYTES`;
+    /// no-op returning `Ok(())` when `max_entries == 0 || max_bytes == 0`; dedup exact bytes,
+    /// newest at index 0, capped at `MAX_LOCAL_BS_MANIFEST_VARIANTS` and `MAX_LOCAL_BS_MANIFEST_ROW_BYTES`)
+    /// inside a single transaction and runs LRU eviction.
+    pub fn merge_build_script_manifest_variant(
+        &self,
+        coordinator_url: &str,
+        tenant_scope: &str,
+        manifest_key: &str,
+        variant_blob: Vec<u8>,
+    ) -> anyhow::Result<()> {
+        if variant_blob.is_empty() {
+            anyhow::bail!("build-script manifest variant_blob must not be empty");
+        }
+        if variant_blob.len() > MAX_LOCAL_BS_VARIANT_BYTES {
+            anyhow::bail!(
+                "build-script manifest variant_blob ({} bytes) exceeds MAX_LOCAL_BS_VARIANT_BYTES ({})",
+                variant_blob.len(),
+                MAX_LOCAL_BS_VARIANT_BYTES
+            );
+        }
+        if self.max_entries == 0 || self.max_bytes == 0 {
+            return Ok(());
+        }
+
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("local action cache mutex poisoned");
+        let ts = inner.next_ts_ns();
+        let tx = inner.conn.transaction()?;
+
+        let existing_raw: Option<Vec<u8>> = tx
+            .query_row(
+                "SELECT variants_bin
+                 FROM local_bs_manifests
+                 WHERE coordinator_url = ?1 AND tenant_scope = ?2 AND manifest_key = ?3",
+                params![coordinator_url, tenant_scope, manifest_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let existing = existing_raw
+            .as_deref()
+            .and_then(|b| decode_variants_bin(b).ok())
+            .unwrap_or_default();
+
+        let mut merged =
+            Vec::with_capacity(existing.len().min(MAX_LOCAL_BS_MANIFEST_VARIANTS - 1) + 1);
+        let mut encoded_bytes = 4usize.saturating_add(4).saturating_add(variant_blob.len());
+        merged.push(variant_blob);
+        for old in existing {
+            if old == merged[0] {
+                continue;
+            }
+            if merged.len() >= MAX_LOCAL_BS_MANIFEST_VARIANTS {
+                break;
+            }
+            let next_bytes = encoded_bytes.saturating_add(4).saturating_add(old.len());
+            if next_bytes > MAX_LOCAL_BS_MANIFEST_ROW_BYTES {
+                break;
+            }
+            encoded_bytes = next_bytes;
+            merged.push(old);
+        }
+
+        let variants_bin = encode_variants_bin(&merged)?;
+        let entry_bytes = i64::try_from(variants_bin.len()).unwrap_or(i64::MAX);
+        tx.execute(
+            "INSERT INTO local_bs_manifests (
+                 coordinator_url, tenant_scope, manifest_key,
+                 variants_bin, entry_bytes, last_accessed_ns
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(coordinator_url, tenant_scope, manifest_key) DO UPDATE SET
+                 variants_bin = excluded.variants_bin,
+                 entry_bytes = excluded.entry_bytes,
+                 last_accessed_ns = excluded.last_accessed_ns",
+            params![
+                coordinator_url,
+                tenant_scope,
+                manifest_key,
+                variants_bin,
+                entry_bytes,
+                ts,
+            ],
+        )?;
+        self.evict_table_lru_in_tx(&tx, "local_bs_manifests", "manifest_key")?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Returns stored `result_bin` for `(coordinator_url, tenant_scope, concrete_key)`,
+    /// updating `last_accessed_ns` on hit.
+    pub fn get_build_script_result(
+        &self,
+        coordinator_url: &str,
+        tenant_scope: &str,
+        concrete_key: &str,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("local action cache mutex poisoned");
+        let row: Option<Vec<u8>> = inner
+            .conn
+            .query_row(
+                "SELECT result_bin
+                 FROM local_bs_results
+                 WHERE coordinator_url = ?1 AND tenant_scope = ?2 AND concrete_key = ?3",
+                params![coordinator_url, tenant_scope, concrete_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(result_bin) = row else {
+            return Ok(None);
+        };
+        let ts = inner.next_ts_ns();
+        inner.conn.execute(
+            "UPDATE local_bs_results
+             SET last_accessed_ns = ?1
+             WHERE coordinator_url = ?2 AND tenant_scope = ?3 AND concrete_key = ?4",
+            params![ts, coordinator_url, tenant_scope, concrete_key],
+        )?;
+        Ok(Some(result_bin))
+    }
+
+    /// Stores `result_bytes` (no-op when `max_entries == 0 || max_bytes == 0`; rejects
+    /// `> MAX_LOCAL_BS_RESULT_BYTES`) and runs LRU eviction.
+    pub fn put_build_script_result(
+        &self,
+        coordinator_url: &str,
+        tenant_scope: &str,
+        concrete_key: &str,
+        result_bytes: &[u8],
+    ) -> anyhow::Result<()> {
+        if result_bytes.len() > MAX_LOCAL_BS_RESULT_BYTES {
+            anyhow::bail!(
+                "build-script result_bytes ({} bytes) exceeds MAX_LOCAL_BS_RESULT_BYTES ({})",
+                result_bytes.len(),
+                MAX_LOCAL_BS_RESULT_BYTES
+            );
+        }
+        if self.max_entries == 0 || self.max_bytes == 0 {
+            return Ok(());
+        }
+
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("local action cache mutex poisoned");
+        let ts = inner.next_ts_ns();
+        let tx = inner.conn.transaction()?;
+        let entry_bytes = i64::try_from(result_bytes.len()).unwrap_or(i64::MAX);
+        tx.execute(
+            "INSERT INTO local_bs_results (
+                 coordinator_url, tenant_scope, concrete_key,
+                 result_bin, entry_bytes, last_accessed_ns
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(coordinator_url, tenant_scope, concrete_key) DO UPDATE SET
+                 result_bin = excluded.result_bin,
+                 entry_bytes = excluded.entry_bytes,
+                 last_accessed_ns = excluded.last_accessed_ns",
+            params![
+                coordinator_url,
+                tenant_scope,
+                concrete_key,
+                result_bytes,
+                entry_bytes,
+                ts,
+            ],
+        )?;
+        self.evict_table_lru_in_tx(&tx, "local_bs_results", "concrete_key")?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Deletes a stale `local_bs_results` row (used when CAS blob is evicted/missing).
+    pub fn delete_build_script_result(
+        &self,
+        coordinator_url: &str,
+        tenant_scope: &str,
+        concrete_key: &str,
+    ) -> anyhow::Result<()> {
+        let inner = self
+            .inner
+            .lock()
+            .expect("local action cache mutex poisoned");
+        inner.conn.execute(
+            "DELETE FROM local_bs_results
+             WHERE coordinator_url = ?1 AND tenant_scope = ?2 AND concrete_key = ?3",
+            params![coordinator_url, tenant_scope, concrete_key],
+        )?;
+        Ok(())
     }
 }
 
@@ -1563,5 +1941,294 @@ mod tests {
         assert_eq!(remaining_digests, vec![dx4]);
         assert!(!remaining_digests.contains(&dx1));
         assert!(!remaining_digests.contains(&dx3));
+    }
+
+    #[test]
+    fn build_script_tables_merge_lru_purge_and_local_only_immunity() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("local_ac_bs.db");
+        let cache = LocalActionCache::open(&db_path, 10, 10 * 1024 * 1024).unwrap();
+
+        let coord = "http://coord:50051";
+        let scope = "tenant-a";
+
+        // 1. Validation & zero-cap no-op.
+        assert!(
+            cache
+                .merge_build_script_manifest_variant(coord, scope, "m1", vec![])
+                .is_err()
+        );
+        assert!(
+            cache
+                .merge_build_script_manifest_variant(
+                    coord,
+                    scope,
+                    "m1",
+                    vec![b'a'; MAX_LOCAL_BS_VARIANT_BYTES + 1]
+                )
+                .is_err()
+        );
+        assert!(
+            cache
+                .put_build_script_result(
+                    coord,
+                    scope,
+                    "c1",
+                    &vec![b'b'; MAX_LOCAL_BS_RESULT_BYTES + 1]
+                )
+                .is_err()
+        );
+
+        let zero_db = dir.path().join("zero_cap.db");
+        let zero_cache = LocalActionCache::open(&zero_db, 0, 1024).unwrap();
+        zero_cache
+            .merge_build_script_manifest_variant(coord, scope, "m1", b"v1".to_vec())
+            .unwrap();
+        zero_cache
+            .put_build_script_result(coord, scope, "c1", b"res1")
+            .unwrap();
+        assert!(
+            zero_cache
+                .get_build_script_manifest(coord, scope, "m1")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            zero_cache
+                .get_build_script_result(coord, scope, "c1")
+                .unwrap(),
+            None
+        );
+
+        // 2. Manifest merge, dedup (newest moves to index 0), and 16-variant cap.
+        for i in 0..20u8 {
+            cache
+                .merge_build_script_manifest_variant(coord, scope, "m1", vec![i; 4])
+                .unwrap();
+        }
+        let variants = cache.get_build_script_manifest(coord, scope, "m1").unwrap();
+        assert_eq!(variants.len(), MAX_LOCAL_BS_MANIFEST_VARIANTS);
+        assert_eq!(variants[0], vec![19; 4]);
+        assert_eq!(variants[15], vec![4; 4]);
+
+        // Re-merging an existing variant moves it to index 0 without duplicating.
+        cache
+            .merge_build_script_manifest_variant(coord, scope, "m1", vec![10; 4])
+            .unwrap();
+        let deduped = cache.get_build_script_manifest(coord, scope, "m1").unwrap();
+        assert_eq!(deduped.len(), MAX_LOCAL_BS_MANIFEST_VARIANTS);
+        assert_eq!(deduped[0], vec![10; 4]);
+        assert_eq!(deduped.iter().filter(|v| **v == vec![10; 4]).count(), 1);
+
+        // Row-byte cap (MAX_LOCAL_BS_MANIFEST_ROW_BYTES = 4 MiB with 512 KiB variants -> <= 7 fit).
+        let big_v = |tag: u8| vec![tag; MAX_LOCAL_BS_VARIANT_BYTES];
+        for i in 0..10u8 {
+            cache
+                .merge_build_script_manifest_variant(coord, scope, "m-rowcap", big_v(i))
+                .unwrap();
+        }
+        let rowcapped = cache
+            .get_build_script_manifest(coord, scope, "m-rowcap")
+            .unwrap();
+        assert!(rowcapped.len() < MAX_LOCAL_BS_MANIFEST_VARIANTS);
+        assert_eq!(rowcapped[0], big_v(9));
+        let encoded_len = encode_variants_bin(&rowcapped).unwrap().len();
+        assert!(encoded_len <= MAX_LOCAL_BS_MANIFEST_ROW_BYTES);
+
+        // 3. Corrupt variants_bin self-healing.
+        {
+            let inner = cache.inner.lock().unwrap();
+            inner
+                .conn
+                .execute(
+                    "UPDATE local_bs_manifests SET variants_bin = ?1
+                     WHERE coordinator_url = ?2 AND tenant_scope = ?3 AND manifest_key = ?4",
+                    params![b"corrupt".as_slice(), coord, scope, "m1"],
+                )
+                .unwrap();
+        }
+        assert!(
+            cache
+                .get_build_script_manifest(coord, scope, "m1")
+                .unwrap()
+                .is_empty()
+        );
+
+        // 4. Result put / get / delete + LRU touch & eviction.
+        let lru_db = dir.path().join("bs_lru.db");
+        let lru_cache = LocalActionCache::open(&lru_db, 2, 1024 * 1024).unwrap();
+        lru_cache
+            .put_build_script_result(coord, scope, "c1", b"r1")
+            .unwrap();
+        lru_cache
+            .put_build_script_result(coord, scope, "c2", b"r2")
+            .unwrap();
+        // Touch c1 so c2 becomes LRU.
+        assert_eq!(
+            lru_cache
+                .get_build_script_result(coord, scope, "c1")
+                .unwrap()
+                .as_deref(),
+            Some(b"r1".as_slice())
+        );
+        lru_cache
+            .put_build_script_result(coord, scope, "c3", b"r3")
+            .unwrap();
+        assert_eq!(
+            lru_cache
+                .get_build_script_result(coord, scope, "c1")
+                .unwrap()
+                .as_deref(),
+            Some(b"r1".as_slice())
+        );
+        assert_eq!(
+            lru_cache
+                .get_build_script_result(coord, scope, "c2")
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            lru_cache
+                .get_build_script_result(coord, scope, "c3")
+                .unwrap()
+                .as_deref(),
+            Some(b"r3".as_slice())
+        );
+        lru_cache
+            .delete_build_script_result(coord, scope, "c1")
+            .unwrap();
+        assert_eq!(
+            lru_cache
+                .get_build_script_result(coord, scope, "c1")
+                .unwrap(),
+            None
+        );
+
+        // 5. purge_scope_and_set_meta clears connected scope build-script rows,
+        //    and purge_unepoched_entries wipes unepoched remote scope BUT spares LOCAL_ONLY scope.
+        let purge_db = dir.path().join("bs_purge.db");
+        let purge_cache = LocalActionCache::open(&purge_db, 100, 10 * 1024 * 1024).unwrap();
+        purge_cache
+            .set_scope_meta(coord, scope, "epoch-1", 0)
+            .unwrap();
+        purge_cache
+            .merge_build_script_manifest_variant(coord, scope, "m-conn", b"v-conn".to_vec())
+            .unwrap();
+        purge_cache
+            .put_build_script_result(coord, scope, "c-conn", b"r-conn")
+            .unwrap();
+
+        purge_cache
+            .merge_build_script_manifest_variant(coord, "unepoched", "m-un", b"v-un".to_vec())
+            .unwrap();
+        purge_cache
+            .put_build_script_result(coord, "unepoched", "c-un", b"r-un")
+            .unwrap();
+
+        purge_cache
+            .merge_build_script_manifest_variant(
+                LOCAL_ONLY_BUILD_SCRIPT_COORDINATOR,
+                LOCAL_ONLY_BUILD_SCRIPT_TENANT,
+                "m-local",
+                b"v-local".to_vec(),
+            )
+            .unwrap();
+        purge_cache
+            .put_build_script_result(
+                LOCAL_ONLY_BUILD_SCRIPT_COORDINATOR,
+                LOCAL_ONLY_BUILD_SCRIPT_TENANT,
+                "c-local",
+                b"r-local",
+            )
+            .unwrap();
+
+        let purged_epoch = purge_cache
+            .purge_scope_and_set_meta(coord, scope, "epoch-2", 0)
+            .unwrap();
+        assert_eq!(purged_epoch, 2);
+        assert!(
+            purge_cache
+                .get_build_script_manifest(coord, scope, "m-conn")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            purge_cache
+                .get_build_script_result(coord, scope, "c-conn")
+                .unwrap(),
+            None
+        );
+
+        let purged_unepoched = purge_cache
+            .purge_unepoched_entries(coord, "unepoched")
+            .unwrap();
+        assert_eq!(purged_unepoched, 2);
+        assert!(
+            purge_cache
+                .get_build_script_manifest(coord, "unepoched", "m-un")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            purge_cache
+                .get_build_script_result(coord, "unepoched", "c-un")
+                .unwrap(),
+            None
+        );
+
+        let purged_local_only = purge_cache
+            .purge_unepoched_entries(
+                LOCAL_ONLY_BUILD_SCRIPT_COORDINATOR,
+                LOCAL_ONLY_BUILD_SCRIPT_TENANT,
+            )
+            .unwrap();
+        assert_eq!(purged_local_only, 0);
+        assert_eq!(
+            purge_cache
+                .get_build_script_manifest(
+                    LOCAL_ONLY_BUILD_SCRIPT_COORDINATOR,
+                    LOCAL_ONLY_BUILD_SCRIPT_TENANT,
+                    "m-local"
+                )
+                .unwrap(),
+            vec![b"v-local".to_vec()]
+        );
+        assert_eq!(
+            purge_cache
+                .get_build_script_result(
+                    LOCAL_ONLY_BUILD_SCRIPT_COORDINATOR,
+                    LOCAL_ONLY_BUILD_SCRIPT_TENANT,
+                    "c-local"
+                )
+                .unwrap()
+                .as_deref(),
+            Some(b"r-local".as_slice())
+        );
+
+        // 6. Monotonic last_ts_ns across reopen includes local_bs_manifests & local_bs_results.
+        let future_ts = system_now_ns().saturating_add(10_000_000_000);
+        {
+            let inner = purge_cache.inner.lock().unwrap();
+            inner
+                .conn
+                .execute(
+                    "UPDATE local_bs_results SET last_accessed_ns = ?1
+                     WHERE coordinator_url = ?2 AND tenant_scope = ?3 AND concrete_key = ?4",
+                    params![
+                        future_ts,
+                        LOCAL_ONLY_BUILD_SCRIPT_COORDINATOR,
+                        LOCAL_ONLY_BUILD_SCRIPT_TENANT,
+                        "c-local"
+                    ],
+                )
+                .unwrap();
+        }
+        drop(purge_cache);
+
+        let reopened = LocalActionCache::open(&purge_db, 100, 10 * 1024 * 1024).unwrap();
+        let reopened_ts = reopened.inner.lock().unwrap().last_ts_ns;
+        assert!(reopened_ts >= future_ts);
+        let next_ts = reopened.inner.lock().unwrap().next_ts_ns();
+        assert!(next_ts > future_ts);
     }
 }
