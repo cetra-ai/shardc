@@ -119,6 +119,9 @@ pub struct CompilerIdentity {
     pub target_triple: String,
     pub default_defines_digest: String, // BLAKE3 hex of `-dM -E -x <lang> /dev/null`
     pub supports_debug_prefix_map: bool,
+    // Intentionally NO `#[serde(default)]` so legacy `cc_probe_cache.json`
+    // entries fail deserialization and trigger a clean one-time re-probe.
+    pub supports_macro_prefix_map: bool,
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -685,9 +688,9 @@ fn write_json_cache_atomic<T: serde::Serialize>(
     write_res
 }
 
-/// Probes compiler identity (`--version`, `-dumpmachine`, `-dM -E`, and
-/// `-fdebug-prefix-map` support) with an atomic JSON disk cache under
-/// `<data_dir>/client/cc_probe_cache.json`.
+/// Probes compiler identity (`--version`, `-dumpmachine`, `-dM -E`,
+/// `-fdebug-prefix-map`, and `-fmacro-prefix-map` support) with an atomic JSON
+/// disk cache under `<data_dir>/client/cc_probe_cache.json`.
 pub async fn probe_compiler_identity(
     config: &Config,
     real_compiler: &Path,
@@ -718,11 +721,19 @@ pub async fn probe_compiler_identity(
         "-fsyntax-only",
         null_device,
     ];
-    let (ver_out, mach_out, defs_out, dbg_out) = tokio::try_join!(
+    let macro_args = [
+        "-fmacro-prefix-map=/a=/b",
+        "-x",
+        language_mode,
+        "-fsyntax-only",
+        null_device,
+    ];
+    let (ver_out, mach_out, defs_out, dbg_out, macro_out) = tokio::try_join!(
         run_probe_cmd(real_compiler, &["--version"], cwd),
         run_probe_cmd(real_compiler, &["-dumpmachine"], cwd),
         run_probe_cmd(real_compiler, &defs_args, cwd),
         run_probe_cmd(real_compiler, &dbg_args, cwd),
+        run_probe_cmd(real_compiler, &macro_args, cwd),
     )?;
 
     anyhow::ensure!(
@@ -749,6 +760,7 @@ pub async fn probe_compiler_identity(
         target_triple: String::from_utf8_lossy(&mach_out.stdout).trim().to_string(),
         default_defines_digest: blake3::hash(&defs_out.stdout).to_hex().to_string(),
         supports_debug_prefix_map: dbg_out.status.success(),
+        supports_macro_prefix_map: macro_out.status.success(),
     };
 
     cache_map.insert(cache_key, identity.clone());
@@ -775,11 +787,107 @@ fn env_lookup_ci<'a>(env: &'a HashMap<String, String>, key: &str) -> Option<&'a 
     })
 }
 
+fn is_hex_hash(s: &str) -> bool {
+    s.len() >= 8 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn starts_with_major_minor_version(ver: &str) -> bool {
+    let bytes = ver.as_bytes();
+    let major_len = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    major_len > 0
+        && bytes.get(major_len) == Some(&b'.')
+        && bytes.get(major_len + 1).is_some_and(u8::is_ascii_digit)
+}
+
+/// Returns true iff:
+/// - `env_key` starts with `"DEP_"`, has `env_key.len() > 4`, and every byte of
+///   `env_key` satisfies `b.is_ascii_alphanumeric() || b == b'_' || b == b'-'`;
+/// - `value` is non-empty, contains neither `'\0'` nor `'='`, is absolute
+///   (`Path::new(value).is_absolute()`), and contains no `Component::ParentDir`;
+/// - after `lexical_normalize(Path::new(value))`, the `Component::Normal` UTF-8
+///   segments (`normal_segs`) match at least one of:
+///   1. Cargo `< 1.100` build dir: exists `i >= 1` with `normal_segs[i] == "build"`
+///      and `normal_segs.get(i + 1)` splitting via `rsplit_once('-')` into
+///      `(!pkg.is_empty(), hash)` where `hash.len() >= 8 && hash.bytes().all(|b| b.is_ascii_hexdigit())`;
+///   2. Cargo `>= 1.100` build dir: exists `i >= 1` with `normal_segs[i] == "build"`,
+///      non-empty `normal_segs[i + 1]`, and `normal_segs[i + 2]` matching hex hash
+///      (`len >= 8 && all is_ascii_hexdigit`);
+///   3. Immutable crates.io registry dir: exists `i` with
+///      `normal_segs.get(i..i + 2) == Some(&["registry", "src"])`, non-empty
+///      `normal_segs[i + 2]`, and `normal_segs[i + 3]` having a `'-'` split into
+///      `(!crate_name.is_empty(), ver)` where `ver` starts with `<ascii_digit>+.<ascii_digit>+`
+///      (accepts both `zstd-sys-2.0.0` and pre-release `foo-sys-1.0.0-alpha.1` while rejecting `foo-bar`).
+pub fn is_relocatable_dep_root_env(env_key: &str, value: &str) -> bool {
+    if !env_key.starts_with("DEP_")
+        || env_key.len() <= 4
+        || !env_key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return false;
+    }
+    if value.is_empty() || value.contains('\0') || value.contains('=') {
+        return false;
+    }
+    let path = Path::new(value);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    let norm = lexical_normalize(path);
+    let mut normal_segs = Vec::new();
+    for comp in norm.components() {
+        if let std::path::Component::Normal(seg) = comp {
+            let Some(s) = seg.to_str() else {
+                return false;
+            };
+            normal_segs.push(s);
+        }
+    }
+
+    for i in 1..normal_segs.len() {
+        if normal_segs[i] == "build" {
+            if let Some(pkg_hash) = normal_segs.get(i + 1)
+                && let Some((pkg, hash)) = pkg_hash.rsplit_once('-')
+                && !pkg.is_empty()
+                && is_hex_hash(hash)
+            {
+                return true;
+            }
+            if let (Some(pkg), Some(hash)) = (normal_segs.get(i + 1), normal_segs.get(i + 2))
+                && !pkg.is_empty()
+                && is_hex_hash(hash)
+            {
+                return true;
+            }
+        }
+    }
+
+    for i in 0..normal_segs.len() {
+        if normal_segs.get(i..i + 2) == Some(&["registry", "src"][..])
+            && normal_segs.get(i + 2).is_some_and(|reg| !reg.is_empty())
+            && let Some(crate_ver) = normal_segs.get(i + 3)
+            && crate_ver.match_indices('-').any(|(idx, _)| {
+                let crate_name = &crate_ver[..idx];
+                let ver = &crate_ver[idx + 1..];
+                !crate_name.is_empty() && starts_with_major_minor_version(ver)
+            })
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
 fn register_root_candidate(
-    map: &mut HashMap<String, (usize, &'static str)>,
+    map: &mut HashMap<String, (usize, Cow<'static, str>)>,
     path: &Path,
     prio: usize,
-    placeholder: &'static str,
+    placeholder: Cow<'static, str>,
 ) {
     let raw = path.to_string_lossy();
     let trimmed = raw.trim_end_matches(['/', '\\']);
@@ -791,11 +899,12 @@ fn register_root_candidate(
 }
 
 /// Builds the priority-ordered, deduplicated, longest-first path normalization
-/// root table for `#line` rewriting, `-fdebug-prefix-map`, and cache-key framing.
+/// root table for `#line` rewriting, `-fdebug-prefix-map`/`-fmacro-prefix-map`,
+/// and cache-key framing.
 pub fn build_normalization_roots(
     cwd: &Path,
     env: &HashMap<String, String>,
-) -> Vec<(String, &'static str)> {
+) -> Vec<(String, Cow<'static, str>)> {
     let sources: [(usize, &'static str, Option<&str>); 5] = [
         (0, "/__mr_out__", env_lookup_ci(env, "OUT_DIR")),
         (
@@ -816,33 +925,59 @@ pub fn build_normalization_roots(
         (4, "/__mr_cwd__", Some("")),
     ];
 
-    let mut dedup: HashMap<String, (usize, &'static str)> = HashMap::new();
+    let mut dedup: HashMap<String, (usize, Cow<'static, str>)> = HashMap::new();
     for (prio, placeholder, maybe_val) in sources {
         let base_path = match (prio, maybe_val) {
             (4, _) => lexical_normalize(cwd),
             (_, Some(val)) if !val.is_empty() => lexical_normalize(&cwd.join(val)),
             _ => continue,
         };
-        register_root_candidate(&mut dedup, &base_path, prio, placeholder);
+        let ph = Cow::Borrowed(placeholder);
+        register_root_candidate(&mut dedup, &base_path, prio, ph.clone());
         if let Ok(canon) = crate::platform::canonicalize_clean(&base_path)
             && canon != base_path
         {
-            register_root_candidate(&mut dedup, &canon, prio, placeholder);
+            register_root_candidate(&mut dedup, &canon, prio, ph);
         }
     }
 
-    let mut entries: Vec<(String, usize, &'static str)> = dedup
+    let mut dep_entries: Vec<(&str, &str)> = env
+        .iter()
+        .filter(|(k, v)| is_relocatable_dep_root_env(k, v))
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    dep_entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    for (k, v) in dep_entries {
+        let ph: Cow<'static, str> = Cow::Owned(format!("/__mr_dep_{k}__"));
+        let base_path = lexical_normalize(Path::new(v));
+        register_root_candidate(&mut dedup, &base_path, 5, ph.clone());
+        if let Ok(canon) = crate::platform::canonicalize_clean(&base_path)
+            && canon != base_path
+        {
+            register_root_candidate(&mut dedup, &canon, 5, ph);
+        }
+    }
+
+    let mut entries: Vec<(String, usize, Cow<'static, str>)> = dedup
         .into_iter()
         .map(|(root, (prio, ph))| (root, prio, ph))
         .collect();
-    entries.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.1.cmp(&b.1)));
+    entries.sort_by(|a, b| {
+        b.0.len()
+            .cmp(&a.0.len())
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.0.cmp(&b.0))
+    });
     entries
         .into_iter()
         .map(|(root, _prio, ph)| (root, ph))
         .collect()
 }
 
-fn rewrite_path_with_roots(path: &str, roots: &[(String, &'static str)]) -> Option<String> {
+fn rewrite_path_with_roots(
+    path: &str,
+    roots: &[(String, Cow<'static, str>)],
+) -> Option<String> {
     for (root, placeholder) in roots {
         if let Some(rest) = path.strip_prefix(root.as_str())
             && (rest.is_empty() || rest.starts_with('/'))
@@ -869,7 +1004,10 @@ fn find_first_quoted_span(line: &[u8]) -> Option<(usize, usize)> {
 /// Normalizes `# <line> "<path>"` and `#line <line> "<path>"` directives in
 /// preprocessed output against `roots` at path boundaries, keeping line numbers
 /// and trailing flags intact.
-pub fn normalize_preprocessed_lines(raw: &[u8], roots: &[(String, &'static str)]) -> Vec<u8> {
+pub fn normalize_preprocessed_lines(
+    raw: &[u8],
+    roots: &[(String, Cow<'static, str>)],
+) -> Vec<u8> {
     if roots.is_empty() || raw.is_empty() {
         return raw.to_vec();
     }
@@ -905,10 +1043,24 @@ pub fn normalize_preprocessed_lines(raw: &[u8], roots: &[(String, &'static str)]
 }
 
 /// Builds the `-E -Wdate-time` preprocessor argument vector from `args` (stripping
-/// `-o`, `-w`, and `-Wno-date-time`, and adding `-MT <obj>` when `-MD`/`-MMD` is
-/// used without `-MT`/`-MQ`).
-pub fn build_preprocess_args(args: &[String], inv: &CcInvocation) -> Vec<String> {
-    let mut out = Vec::with_capacity(args.len() + 4);
+/// `-o`, `-w`, and `-Wno-date-time`, adding `-MT <obj>` when `-MD`/`-MMD` is
+/// used without `-MT`/`-MQ`, and appending `-fmacro-prefix-map` rules when
+/// `supports_macro_prefix_map` is true).
+pub fn build_preprocess_args(
+    args: &[String],
+    inv: &CcInvocation,
+    supports_macro_prefix_map: bool,
+    roots: &[(String, Cow<'static, str>)],
+) -> Vec<String> {
+    let mut out = Vec::with_capacity(
+        args.len()
+            + 4
+            + if supports_macro_prefix_map {
+                roots.len()
+            } else {
+                0
+            },
+    );
     let mut has_md_or_mmd = false;
     let mut i = 0;
     while i < args.len() {
@@ -952,6 +1104,12 @@ pub fn build_preprocess_args(args: &[String], inv: &CcInvocation) -> Vec<String>
         out.push("-MT".to_string());
         out.push(inv.output_path.to_string_lossy().into_owned());
     }
+    if supports_macro_prefix_map {
+        // Shortest root first, longest root last (GCC applies the last matching rule).
+        for (root, placeholder) in roots.iter().rev() {
+            out.push(format!("-fmacro-prefix-map={root}={placeholder}"));
+        }
+    }
     out
 }
 
@@ -974,8 +1132,10 @@ async fn run_preprocess(
     args: &[String],
     inv: &CcInvocation,
     cwd: &Path,
+    supports_macro_prefix_map: bool,
+    roots: &[(String, Cow<'static, str>)],
 ) -> PreprocessOutcome {
-    let pp_args = build_preprocess_args(args, inv);
+    let pp_args = build_preprocess_args(args, inv, supports_macro_prefix_map, roots);
     let mut cmd = tokio::process::Command::new(real_compiler);
     cmd.args(&pp_args)
         .current_dir(cwd)
@@ -1000,7 +1160,7 @@ async fn run_preprocess(
     PreprocessOutcome::Ready(out.stdout)
 }
 
-fn normalize_prefix_map_arg(arg: &str, roots: &[(String, &'static str)]) -> String {
+fn normalize_prefix_map_arg(arg: &str, roots: &[(String, Cow<'static, str>)]) -> String {
     for prefix in ["-fdebug-prefix-map=", "-ffile-prefix-map="] {
         if let Some(rest) = arg.strip_prefix(prefix)
             && let Some((old, new)) = rest.split_once('=')
@@ -1025,8 +1185,8 @@ fn normalize_prefix_map_arg(arg: &str, roots: &[(String, &'static str)]) -> Stri
 fn normalize_compile_flags_and_placeholders(
     args: &[String],
     inv: &CcInvocation,
-    roots: &[(String, &'static str)],
-) -> (Vec<String>, Vec<&'static str>) {
+    roots: &[(String, Cow<'static, str>)],
+) -> (Vec<String>, Vec<Cow<'static, str>>) {
     let mut normalized = Vec::with_capacity(args.len());
     let mut i = 0;
     while i < args.len() {
@@ -1073,11 +1233,20 @@ fn normalize_compile_flags_and_placeholders(
     }
 
     let debug_prefix_placeholders = if inv.debuginfo_enabled {
-        CANONICAL_PLACEHOLDER_ORDER
+        let mut placeholders: Vec<Cow<'static, str>> = CANONICAL_PLACEHOLDER_ORDER
             .iter()
             .copied()
-            .filter(|ph| roots.iter().any(|(_, root_ph)| root_ph == ph))
-            .collect()
+            .filter(|&ph| roots.iter().any(|(_, root_ph)| root_ph.as_ref() == ph))
+            .map(Cow::Borrowed)
+            .collect();
+        let mut dep_placeholders: Vec<Cow<'static, str>> = roots
+            .iter()
+            .filter_map(|(_, ph)| ph.starts_with("/__mr_dep_").then(|| ph.clone()))
+            .collect();
+        dep_placeholders.sort_unstable();
+        dep_placeholders.dedup();
+        placeholders.extend(dep_placeholders);
+        placeholders
     } else {
         Vec::new()
     };
@@ -1099,7 +1268,7 @@ pub fn compute_cc_cache_key(
     args: &[String],
     inv: &CcInvocation,
     identity: &CompilerIdentity,
-    roots: &[(String, &'static str)],
+    roots: &[(String, Cow<'static, str>)],
     env: &HashMap<String, String>,
     normalized_preprocessed: &[u8],
 ) -> String {
@@ -1112,6 +1281,8 @@ pub fn compute_cc_cache_key(
     write_str(&mut h, &identity.target_triple);
     write_str(&mut h, &identity.default_defines_digest);
     write_str(&mut h, &inv.language_mode);
+    write_str(&mut h, "macro-prefix-map");
+    h.update(&[u8::from(identity.supports_macro_prefix_map)]);
 
     write_u64(&mut h, normalized_compile_flags.len() as u64);
     for flag in &normalized_compile_flags {
@@ -1191,7 +1362,7 @@ pub fn build_remote_c_request(
     args: &[String],
     inv: &CcInvocation,
     identity: &CompilerIdentity,
-    roots: &[(String, &'static str)],
+    roots: &[(String, Cow<'static, str>)],
     env: &HashMap<String, String>,
     normalized_preprocessed: &[u8],
     output_rel_path: &str,
@@ -1383,13 +1554,20 @@ async fn exec_local_passthrough(
 fn build_local_compile_args(
     args: &[String],
     debuginfo_enabled: bool,
-    roots: &[(String, &'static str)],
+    supports_macro_prefix_map: bool,
+    roots: &[(String, Cow<'static, str>)],
 ) -> Vec<String> {
     let mut local_args = args.to_vec();
     if debuginfo_enabled {
         // Shortest root first, longest root last (GCC applies the last matching rule).
         for (root, placeholder) in roots.iter().rev() {
             local_args.push(format!("-fdebug-prefix-map={root}={placeholder}"));
+        }
+    }
+    if supports_macro_prefix_map {
+        // Shortest root first, longest root last (GCC applies the last matching rule).
+        for (root, placeholder) in roots.iter().rev() {
+            local_args.push(format!("-fmacro-prefix-map={root}={placeholder}"));
         }
     }
     local_args
@@ -1618,7 +1796,17 @@ pub async fn run_cc_wrapper_with_mode(
         return exec_local_passthrough(&real_compiler, args, cwd).await;
     }
 
-    let raw_preprocessed = match run_preprocess(&real_compiler, args, &inv, cwd).await {
+    let roots = build_normalization_roots(cwd, &env);
+    let raw_preprocessed = match run_preprocess(
+        &real_compiler,
+        args,
+        &inv,
+        cwd,
+        identity.supports_macro_prefix_map,
+        &roots,
+    )
+    .await
+    {
         PreprocessOutcome::Ready(bytes) => bytes,
         PreprocessOutcome::Bypass(reason) => {
             tracing::debug!(reason, "bypassing C/C++ cache after preprocessing");
@@ -1626,7 +1814,6 @@ pub async fn run_cc_wrapper_with_mode(
         }
     };
 
-    let roots = build_normalization_roots(cwd, &env);
     let normalized_pp = normalize_preprocessed_lines(&raw_preprocessed, &roots);
     let cache_key = allow_local_c_cache.then(|| {
         compute_cc_cache_key(args, &inv, &identity, &roots, &env, &normalized_pp)
@@ -1645,7 +1832,12 @@ pub async fn run_cc_wrapper_with_mode(
         Ok(dc) => dc,
         Err(err) => {
             tracing::debug!(error = %err, "daemon unavailable; compiling locally");
-            let local_args = build_local_compile_args(args, inv.debuginfo_enabled, &roots);
+            let local_args = build_local_compile_args(
+                args,
+                inv.debuginfo_enabled,
+                identity.supports_macro_prefix_map,
+                &roots,
+            );
             return exec_local_passthrough(&real_compiler, &local_args, cwd).await;
         }
     };
@@ -1798,7 +1990,12 @@ pub async fn run_cc_wrapper_with_mode(
         Some("remote_c_ineligible".to_string())
     };
 
-    let local_args = build_local_compile_args(args, inv.debuginfo_enabled, &roots);
+    let local_args = build_local_compile_args(
+        args,
+        inv.debuginfo_enabled,
+        identity.supports_macro_prefix_map,
+        &roots,
+    );
     let out = run_local_compile_captured(&real_compiler, &local_args, cwd).await?;
     let _ = write_stdio(&out.stdout, &out.stderr);
     let code = exit_code_from_status(out.status);
@@ -2137,7 +2334,7 @@ fn collapse_slash_path(path: &str) -> String {
 
 fn rewrite_msvc_path_with_roots(
     collapsed: &str,
-    roots: &[(String, &'static str)],
+    roots: &[(String, Cow<'static, str>)],
 ) -> Option<String> {
     for (root, placeholder) in roots {
         let norm_root = root.replace('\\', "/");
@@ -2160,7 +2357,7 @@ fn rewrite_msvc_path_with_roots(
 
 pub(crate) fn normalize_msvc_preprocessed_lines(
     raw: &[u8],
-    roots: &[(String, &'static str)],
+    roots: &[(String, Cow<'static, str>)],
 ) -> Vec<u8> {
     if raw.is_empty() {
         return Vec::new();
@@ -3118,7 +3315,7 @@ mod msvc_tests {
     fn normalize_msvc_preprocessed_lines_rewrites_escaped_windows_paths_case_insensitively() {
         let roots = vec![(
             r"C:\Users\Dev\proj".to_string(),
-            "/__mr_manifest__",
+            Cow::Borrowed("/__mr_manifest__"),
         )];
         let raw = concat!(
             "#line 42 \"C:\\\\Users\\\\Dev\\\\proj\\\\src\\\\foo.c\"\r\n",
@@ -3447,6 +3644,7 @@ mod tests {
             target_triple: "x86_64-unknown-linux-gnu".to_string(),
             default_defines_digest: "deadbeef".to_string(),
             supports_debug_prefix_map: true,
+            supports_macro_prefix_map: true,
         };
 
         let mut env1 = HashMap::new();
@@ -3603,7 +3801,7 @@ mod tests {
             CcClassification::Eligible(inv) => inv,
             other => panic!("expected Eligible, got {other:?}"),
         };
-        match run_preprocess(&real_cc, &clean_args, &clean_inv, cwd).await {
+        match run_preprocess(&real_cc, &clean_args, &clean_inv, cwd, false, &[]).await {
             PreprocessOutcome::Ready(bytes) => {
                 let text = String::from_utf8_lossy(&bytes);
                 assert!(text.contains("return 7;"), "unexpected preprocessed output: {text}");
@@ -3638,7 +3836,7 @@ mod tests {
             CcClassification::Eligible(inv) => inv,
             other => panic!("expected Eligible, got {other:?}"),
         };
-        match run_preprocess(&real_cc, &dt_args, &dt_inv, cwd).await {
+        match run_preprocess(&real_cc, &dt_args, &dt_inv, cwd, false, &[]).await {
             PreprocessOutcome::Bypass(_) => {}
             PreprocessOutcome::Ready(_) => {
                 panic!("expected __DATE__ with -w -Wno-date-time to be detected and bypassed");
@@ -3676,7 +3874,7 @@ mod tests {
         let real_dir = cwd.join("fake_usr_bin");
         let fake_cc = real_dir.join("cc");
         let fake_cxx = real_dir.join("c++");
-        let fake_script = "#!/bin/sh\ncase \"$1\" in\n--version) echo 'fakecc 1.0';;\n-dumpmachine) echo 'x86_64-linux-gnu';;\n-dM) echo '#define __FAKE__ 1';;\n-fdebug-prefix-map=*) exit 0;;\n*) exit 1;;\nesac\n";
+        let fake_script = "#!/bin/sh\ncase \"$1\" in\n--version) echo 'fakecc 1.0';;\n-dumpmachine) echo 'x86_64-linux-gnu';;\n-dM) echo '#define __FAKE__ 1';;\n-fdebug-prefix-map=*) exit 0;;\n-fmacro-prefix-map=*) exit 0;;\n*) exit 1;;\nesac\n";
         make_executable(&fake_cc, fake_script);
         make_executable(&fake_cxx, fake_script);
 
@@ -3711,6 +3909,7 @@ mod tests {
         assert_eq!(id_c.version_banner, "fakecc 1.0");
         assert_eq!(id_c.target_triple, "x86_64-linux-gnu");
         assert!(id_c.supports_debug_prefix_map);
+        assert!(id_c.supports_macro_prefix_map);
 
         let id_cxx = probe_compiler_identity(&cfg, &fake_cc, "c++", cwd)
             .await
@@ -3725,7 +3924,12 @@ mod tests {
         env.insert("OUT_DIR".to_string(), "/tmp/t/out".to_string());
         env.insert("CARGO_TARGET_DIR".to_string(), "/tmp/t".to_string());
         let roots = build_normalization_roots(cwd, &env);
-        let local_args = build_local_compile_args(&sargs(&["-g", "-c", "a.c", "-o", "a.o"]), true, &roots);
+        let local_args = build_local_compile_args(
+            &sargs(&["-g", "-c", "a.c", "-o", "a.o"]),
+            true,
+            true,
+            &roots,
+        );
         let maps: Vec<&str> = local_args
             .iter()
             .filter_map(|a| a.strip_prefix("-fdebug-prefix-map="))
@@ -3942,9 +4146,10 @@ mod tests {
             target_triple: "arm64-apple-darwin23.6.0".to_string(),
             default_defines_digest: "a".repeat(64),
             supports_debug_prefix_map: true,
+            supports_macro_prefix_map: true,
         };
         let env = HashMap::new();
-        let roots = vec![("/ws".to_string(), "/__mr_cwd__")];
+        let roots = vec![("/ws".to_string(), Cow::Borrowed("/__mr_cwd__"))];
         let pp = b"# 1 \"/__mr_cwd__/foo.m\"\nint f(void) { return 1; }\n";
 
         // 1. Darwin host + -arch arm64 + -isysroot + prefix-map + -nostdinc -> inferred 14.0, stripped flags, valid ExecuteCRequest
@@ -4118,6 +4323,7 @@ mod tests {
             target_triple: "x86_64-linux-gnu".to_string(),
             default_defines_digest: "b".repeat(64),
             supports_debug_prefix_map: true,
+            supports_macro_prefix_map: true,
         };
         let mut mac_env = HashMap::new();
         mac_env.insert("MACOSX_DEPLOYMENT_TARGET".to_string(), "14.0".to_string());
@@ -4343,5 +4549,228 @@ mod tests {
         assert_eq!(got[1].2.fallback_reason, "no_clang_worker");
 
         srv.abort();
+    }
+
+    #[test]
+    fn is_relocatable_dep_root_env_accepts_cargo_build_and_registry_and_rejects_system_and_scalars() {
+        // Accepted Cargo < 1.100 build dir
+        assert!(is_relocatable_dep_root_env(
+            "DEP_FOO_INCLUDE",
+            "/tmp/target/debug/build/foo-0123456789abcdef/out/include"
+        ));
+        // Accepted Cargo >= 1.100 build dir
+        assert!(is_relocatable_dep_root_env(
+            "DEP_FOO-BAR_ROOT",
+            "/tmp/target/debug/build/foo/0123456789abcdef/out"
+        ));
+        // Accepted immutable crates.io registry dir (standard & pre-release)
+        assert!(is_relocatable_dep_root_env(
+            "DEP_ZSTD_INCLUDE",
+            "/home/u/.cargo/registry/src/index.crates.io-6f17d22bba15001f/zstd-sys-2.0.0/zstd/lib"
+        ));
+        assert!(is_relocatable_dep_root_env(
+            "DEP_FOO_INCLUDE",
+            "/home/u/.cargo/registry/src/index.crates.io-6f17d22bba15001f/foo-sys-1.0.0-alpha.1/include"
+        ));
+
+        // Rejected paths and scalars
+        for (k, v) in [
+            ("DEP_FOO_INCLUDE", "/usr/include"),
+            ("DEP_FOO_INCLUDE", "/usr/build/foo"),
+            ("DEP_FOO_INCLUDE", "/build/foo-0123456789abcdef"),
+            (
+                "DEP_FOO_INCLUDE",
+                "/home/u/.cargo/registry/src/index.crates.io-6f17d22bba15001f/foo-bar/include",
+            ),
+            (
+                "DEP_FOO_INCLUDE",
+                "/tmp/target/debug/build/foo-0123456789abcdef/../etc",
+            ),
+            (
+                "DEP_FOO_INCLUDE",
+                "/tmp/target/debug/build/foo-0123456789abcdef/out=1",
+            ),
+            (
+                "DEP_FOO_INCLUDE",
+                "/tmp/target/debug/build/foo-0123456789abcdef/out\0x",
+            ),
+            ("DEP_FOO_STATIC", "1"),
+            ("DEP_FOO_BOOL", "true"),
+            ("DEP_FOO_VER", "1.2.3"),
+            ("DEP_", "/tmp/target/debug/build/foo-0123456789abcdef/out"),
+            (
+                "DEP_FOO BAR",
+                "/tmp/target/debug/build/foo-0123456789abcdef/out",
+            ),
+            (
+                "FOO_INCLUDE",
+                "/tmp/target/debug/build/foo-0123456789abcdef/out",
+            ),
+            (
+                "DEP_FOO_INCLUDE",
+                "relative/build/foo-0123456789abcdef/out",
+            ),
+        ] {
+            assert!(
+                !is_relocatable_dep_root_env(k, v),
+                "expected rejection for ({k:?}, {v:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn build_preprocess_args_and_local_compile_args_inject_macro_prefix_map_independently_of_debuginfo() {
+        let mut env = HashMap::new();
+        env.insert(
+            "OUT_DIR".to_string(),
+            "/tmp/target/debug/build/my-crate-0123456789abcdef/out".to_string(),
+        );
+        env.insert(
+            "CARGO_TARGET_DIR".to_string(),
+            "/tmp/target".to_string(),
+        );
+        env.insert(
+            "DEP_ZSTD_INCLUDE".to_string(),
+            "/home/u/.cargo/registry/src/index.crates.io-6f17d22bba15001f/zstd-sys-2.0.0/zstd/lib"
+                .to_string(),
+        );
+        // Equal-length prio-5 DEP_* roots to verify deterministic tie-break ordering
+        env.insert(
+            "DEP_B_INC".to_string(),
+            "/tmp/target/debug/build/dep-11111111/incb".to_string(),
+        );
+        env.insert(
+            "DEP_A_INC".to_string(),
+            "/tmp/target/debug/build/dep-11111111/inca".to_string(),
+        );
+        let roots = build_normalization_roots(Path::new("/ws/crate"), &env);
+
+        let args = sargs(&["-O2", "-c", "foo.c", "-o", "foo.o"]);
+        let inv = match classify_cc_args(&args, false, &env) {
+            CcClassification::Eligible(inv) => inv,
+            other => panic!("expected Eligible, got {other:?}"),
+        };
+        assert!(!inv.debuginfo_enabled);
+
+        // 1. Both build_preprocess_args and build_local_compile_args inject -fmacro-prefix-map when debuginfo=false
+        let pp_args = build_preprocess_args(&args, &inv, true, &roots);
+        let pp_maps: Vec<&str> = pp_args
+            .iter()
+            .filter_map(|a| a.strip_prefix("-fmacro-prefix-map="))
+            .collect();
+        assert!(!pp_maps.is_empty());
+
+        let local_args = build_local_compile_args(&args, false, true, &roots);
+        assert!(
+            !local_args.iter().any(|a| a.starts_with("-fdebug-prefix-map=")),
+            "debuginfo=false must not inject -fdebug-prefix-map"
+        );
+        let local_maps: Vec<&str> = local_args
+            .iter()
+            .filter_map(|a| a.strip_prefix("-fmacro-prefix-map="))
+            .collect();
+        assert_eq!(pp_maps, local_maps);
+
+        // Shortest-first, longest-last order, including dynamic DEP_* roots
+        let tgt_pos = local_maps
+            .iter()
+            .position(|m| m.ends_with("=/__mr_target__"))
+            .unwrap();
+        let out_pos = local_maps
+            .iter()
+            .position(|m| m.ends_with("=/__mr_out__"))
+            .unwrap();
+        let zstd_pos = local_maps
+            .iter()
+            .position(|m| m.ends_with("=/__mr_dep_DEP_ZSTD_INCLUDE__"))
+            .unwrap();
+        assert!(tgt_pos < out_pos);
+        assert!(out_pos < zstd_pos);
+
+        // Equal-length prio-5 DEP_* roots: roots has lexical ascending path tie-break, so rev() is descending
+        let dep_a_pos = local_maps
+            .iter()
+            .position(|m| m.ends_with("=/__mr_dep_DEP_A_INC__"))
+            .unwrap();
+        let dep_b_pos = local_maps
+            .iter()
+            .position(|m| m.ends_with("=/__mr_dep_DEP_B_INC__"))
+            .unwrap();
+        assert!(dep_b_pos < dep_a_pos);
+
+        // Also check normalized preprocessed lines rewrite DEP_* roots
+        let norm = String::from_utf8(normalize_preprocessed_lines(
+            b"# 1 \"/home/u/.cargo/registry/src/index.crates.io-6f17d22bba15001f/zstd-sys-2.0.0/zstd/lib/zstd.h\"\n",
+            &roots,
+        ))
+        .unwrap();
+        assert_eq!(norm, "# 1 \"/__mr_dep_DEP_ZSTD_INCLUDE__/zstd.h\"\n");
+
+        // 2. Omitted when supports_macro_prefix_map = false
+        let pp_no_macro = build_preprocess_args(&args, &inv, false, &roots);
+        assert!(!pp_no_macro.iter().any(|a| a.starts_with("-fmacro-prefix-map=")));
+        let local_no_macro = build_local_compile_args(&args, false, false, &roots);
+        assert!(!local_no_macro.iter().any(|a| a.starts_with("-fmacro-prefix-map=")));
+    }
+
+    #[test]
+    fn compute_cc_cache_key_sensitive_to_supports_macro_prefix_map() {
+        let mut id_with = CompilerIdentity {
+            version_banner: "clang 19.1.7".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            default_defines_digest: "deadbeef".to_string(),
+            supports_debug_prefix_map: true,
+            supports_macro_prefix_map: true,
+        };
+        let env = HashMap::new();
+        let roots = build_normalization_roots(Path::new("/ws"), &env);
+        let args = sargs(&["-O2", "-c", "foo.c", "-o", "foo.o"]);
+        let inv = match classify_cc_args(&args, false, &env) {
+            CcClassification::Eligible(inv) => inv,
+            other => panic!("expected Eligible, got {other:?}"),
+        };
+        let pp = b"# 1 \"/__mr_cwd__/foo.c\"\nint x(void) { return 1; }\n";
+        let key_with = compute_cc_cache_key(&args, &inv, &id_with, &roots, &env, pp);
+        id_with.supports_macro_prefix_map = false;
+        let key_without = compute_cc_cache_key(&args, &inv, &id_with, &roots, &env, pp);
+        assert_ne!(key_with, key_without);
+    }
+
+    #[tokio::test]
+    async fn probe_cache_invalidates_legacy_json_missing_supports_macro_prefix_map() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path();
+        let fake_cc = cwd.join("cc");
+        let fake_script = "#!/bin/sh\ncase \"$1\" in\n--version) echo 'fakecc 2.0';;\n-dumpmachine) echo 'x86_64-linux-gnu';;\n-dM) echo '#define __FAKE__ 2';;\n-fdebug-prefix-map=*) exit 0;;\n-fmacro-prefix-map=*) exit 0;;\n*) exit 1;;\nesac\n";
+        make_executable(&fake_cc, fake_script);
+
+        let cfg = Config {
+            data_dir: Some(cwd.join("data")),
+            ..Default::default()
+        };
+        let cache_path = cwd.join("data/client/cc_probe_cache.json");
+        std::fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
+
+        let key = compiler_probe_cache_key(&fake_cc, "c").unwrap();
+        let legacy_json = serde_json::json!({
+            key.clone(): {
+                "version_banner": "stale-legacy-banner",
+                "target_triple": "stale-triple",
+                "default_defines_digest": "0000",
+                "supports_debug_prefix_map": false
+            }
+        });
+        std::fs::write(&cache_path, serde_json::to_vec(&legacy_json).unwrap()).unwrap();
+
+        let id = probe_compiler_identity(&cfg, &fake_cc, "c", cwd)
+            .await
+            .unwrap();
+        assert_eq!(id.version_banner, "fakecc 2.0");
+        assert!(id.supports_debug_prefix_map);
+        assert!(id.supports_macro_prefix_map);
+
+        let rewritten: HashMap<String, CompilerIdentity> =
+            serde_json::from_slice(&std::fs::read(&cache_path).unwrap()).unwrap();
+        assert_eq!(rewritten.get(&key), Some(&id));
     }
 }
