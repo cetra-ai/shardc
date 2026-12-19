@@ -239,6 +239,20 @@ pub async fn run_daemon_status(
                         info.client_cas_bytes
                     );
                 }
+                let s = &info.build_script_stats;
+                if s.total_activity() > 0 {
+                    println!(
+                        "  build scripts: {} hits ({} local, {} remote, {} 1-RTT), {} miss, {} pub, {} bypass, {} disqual",
+                        s.local_hits + s.remote_hits,
+                        s.local_hits,
+                        s.remote_hits,
+                        s.inline_fast_path_hits,
+                        s.misses,
+                        s.published,
+                        s.bypasses,
+                        s.disqualifications,
+                    );
+                }
             }
             Ok(0)
         }
