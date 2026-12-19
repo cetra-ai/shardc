@@ -1687,6 +1687,21 @@ fn validate_rerun_if_changed_path(
     } else {
         manifest_dir.join(raw_path)
     };
+    let joined_comps: Vec<Component<'_>> = joined.components().collect();
+    if let Some(last_parent_idx) = joined_comps
+        .iter()
+        .rposition(|c| matches!(c, Component::ParentDir))
+    {
+        let mut prefix = PathBuf::new();
+        for comp in &joined_comps[..last_parent_idx] {
+            prefix.push(comp.as_os_str());
+            if matches!(comp, Component::Normal(_))
+                && fs::symlink_metadata(&prefix).is_ok_and(|m| m.file_type().is_symlink())
+            {
+                return false;
+            }
+        }
+    }
     let lexical_resolved = lexical_normalize(&joined);
     if lexical_resolved
         .components()
@@ -3045,6 +3060,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::client::dag::{DepEntry, NativeLibKind, NativeLibSpec};
     use tempfile::TempDir;
 
@@ -3792,24 +3808,30 @@ mod tests {
             );
 
             // Missing path under an escaping symlink ancestor (`sub_link/missing` where `sub_link -> outside`)
-            // must also fail closed.
+            // and `sub_link/../secret.txt` (`sub_link -> outside/nested`) must also fail closed.
             let outside_dir = tmp.path().join("outside_dir");
-            fs::create_dir_all(&outside_dir).unwrap();
-            std::os::unix::fs::symlink(&outside_dir, manifest_dir.join("sub_link")).unwrap();
-            assert!(
-                capture_tier1_build_script_result(
-                    &out_dir,
-                    &linked_manifest_dir,
-                    &priv_dir,
-                    None,
-                    b"cargo::rerun-if-changed=sub_link/missing.txt\n",
-                    b"",
-                    &env,
-                    &meta,
-                )
-                .unwrap()
-                .is_none()
-            );
+            let outside_nested = outside_dir.join("nested");
+            fs::create_dir_all(&outside_nested).unwrap();
+            fs::write(outside_dir.join("secret.txt"), b"secret").unwrap();
+            std::os::unix::fs::symlink(&outside_nested, manifest_dir.join("sub_link")).unwrap();
+            for rel in ["sub_link/missing.txt", "sub_link/../secret.txt"] {
+                let stdout = format!("cargo::rerun-if-changed={rel}\n");
+                assert!(
+                    capture_tier1_build_script_result(
+                        &out_dir,
+                        &linked_manifest_dir,
+                        &priv_dir,
+                        None,
+                        stdout.as_bytes(),
+                        b"",
+                        &env,
+                        &meta,
+                    )
+                    .unwrap()
+                    .is_none(),
+                    "expected {rel} to fail closed"
+                );
+            }
         }
     }
 
@@ -4787,14 +4809,36 @@ fn main() {
 
         let tmp = TempDir::new().unwrap();
         let src_out = tmp.path().join("src_out");
-        let dst_out = tmp.path().join("dst_out");
+        let dst_out_ok = tmp.path().join("dst_out_ok");
+        let dst_out_bad = tmp.path().join("dst_out_bad");
         let manifest_dir = tmp.path().join("crate");
         let priv_dir = tmp.path().join("priv");
         fs::create_dir_all(&src_out).unwrap();
-        fs::create_dir_all(&dst_out).unwrap();
+        fs::create_dir_all(&dst_out_ok).unwrap();
+        fs::create_dir_all(&dst_out_bad).unwrap();
         fs::create_dir_all(&manifest_dir).unwrap();
         fs::create_dir_all(&priv_dir).unwrap();
         fs::write(src_out.join("poison.txt"), b"from-none-entry").unwrap();
+
+        // Compile a tiny standalone Rust binary instead of invoking `/bin/sh`.
+        let watch_rs = tmp.path().join("watch_bin.rs");
+        let watch_bin = tmp.path().join("watch_bin");
+        fs::write(
+            &watch_rs,
+            "fn main() {\n    println!(\"cargo::rerun-if-env-changed=CUSTOM_WATCH\");\n}\n",
+        )
+        .unwrap();
+        let rustc_out = std::process::Command::new("rustc")
+            .arg(&watch_rs)
+            .arg("-o")
+            .arg(&watch_bin)
+            .output()
+            .unwrap();
+        assert!(
+            rustc_out.status.success(),
+            "failed to compile watch_bin: {}",
+            String::from_utf8_lossy(&rustc_out.stderr)
+        );
 
         let meta = sample_stub_meta("demo", &"77".repeat(32));
         let empty_env: HashMap<String, String> = HashMap::new();
@@ -4840,21 +4884,11 @@ fn main() {
             .unwrap()
             .insert(t1_key, vec![serde_json::to_vec(&variant).unwrap()]);
 
-        let raw_env = vec![
-            (
-                OsString::from("CUSTOM_WATCH"),
-                OsString::from_vec(vec![0xff]),
-            ),
-            (
-                OsString::from("PATH"),
-                std::env::var_os("PATH").unwrap_or_default(),
-            ),
-        ];
-        let obs_cfg = crate::client::build_script_observer::ObserverConfig {
+        let obs_cfg_ok = crate::client::build_script_observer::ObserverConfig {
             manifest_dir: manifest_dir.clone(),
-            out_dir: dst_out.clone(),
-            private_tmp_parent: priv_dir,
-            real_binary_path: PathBuf::from("/bin/sh"),
+            out_dir: dst_out_ok.clone(),
+            private_tmp_parent: priv_dir.clone(),
+            real_binary_path: watch_bin.clone(),
             rustc_sysroot: None,
             cargo_host_target_lib_dirs: Vec::new(),
             relocatable_dep_roots: Vec::new(),
@@ -4867,32 +4901,81 @@ fn main() {
             allow_tier2: false,
         };
 
-        let code = run_build_script_trampoline_with_backend(
+        // Positive control: UTF-8 CUSTOM_WATCH value misses `None` entry and publishes once.
+        let mut utf8_env = HashMap::new();
+        utf8_env.insert("CUSTOM_WATCH".to_string(), "utf8_val".to_string());
+        let raw_env_ok = vec![(
+            OsString::from("CUSTOM_WATCH"),
+            OsString::from("utf8_val"),
+        )];
+        let code_ok = run_build_script_trampoline_with_backend(
             &backend,
             &meta,
-            Path::new("/bin/sh"),
-            Path::new("/bin/sh"),
-            &[
-                OsString::from("-c"),
-                OsString::from("printf 'cargo::rerun-if-env-changed=CUSTOM_WATCH\\n'"),
-            ],
+            &watch_bin,
+            &watch_bin,
+            &[],
             &manifest_dir,
-            &dst_out,
+            &dst_out_ok,
             &manifest_dir,
-            &empty_env,
-            &raw_env,
+            &utf8_env,
+            &raw_env_ok,
             &self_exe,
             &data_dir,
             &[],
-            obs_cfg,
+            obs_cfg_ok,
         )
         .await
         .unwrap();
-        assert_eq!(code, 0);
-        // Must NOT have matched the `None` cached entry and must NOT have published a new entry!
-        assert!(!dst_out.join("poison.txt").exists());
-        assert_eq!(*backend.put_cas_calls.lock().unwrap(), 0);
-        assert_eq!(*backend.put_result_calls.lock().unwrap(), 0);
-        assert_eq!(*backend.put_manifest_calls.lock().unwrap(), 0);
+        assert_eq!(code_ok, 0);
+        assert!(!dst_out_ok.join("poison.txt").exists());
+        assert_eq!(*backend.put_cas_calls.lock().unwrap(), 1);
+        assert_eq!(*backend.put_result_calls.lock().unwrap(), 1);
+        assert_eq!(*backend.put_manifest_calls.lock().unwrap(), 1);
+
+        // Non-UTF-8 CUSTOM_WATCH value skips lookup (no `None` collision) AND skips publish.
+        let raw_env_bad = vec![(
+            OsString::from("CUSTOM_WATCH"),
+            OsString::from_vec(vec![0xff]),
+        )];
+        let obs_cfg_bad = crate::client::build_script_observer::ObserverConfig {
+            manifest_dir: manifest_dir.clone(),
+            out_dir: dst_out_bad.clone(),
+            private_tmp_parent: priv_dir,
+            real_binary_path: watch_bin.clone(),
+            rustc_sysroot: None,
+            cargo_host_target_lib_dirs: Vec::new(),
+            relocatable_dep_roots: Vec::new(),
+            shardc_readonly_paths: Vec::new(),
+            shardc_rw_dirs: Vec::new(),
+            shardc_staging_dir: None,
+            daemon_socket_path: None,
+            daemon_socket_parent_dir: None,
+            outer_path_entries: Vec::new(),
+            allow_tier2: false,
+        };
+
+        let code_bad = run_build_script_trampoline_with_backend(
+            &backend,
+            &meta,
+            &watch_bin,
+            &watch_bin,
+            &[],
+            &manifest_dir,
+            &dst_out_bad,
+            &manifest_dir,
+            &empty_env,
+            &raw_env_bad,
+            &self_exe,
+            &data_dir,
+            &[],
+            obs_cfg_bad,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code_bad, 0);
+        assert!(!dst_out_bad.join("poison.txt").exists());
+        assert_eq!(*backend.put_cas_calls.lock().unwrap(), 1);
+        assert_eq!(*backend.put_result_calls.lock().unwrap(), 1);
+        assert_eq!(*backend.put_manifest_calls.lock().unwrap(), 1);
     }
 }

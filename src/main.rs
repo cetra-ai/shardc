@@ -40,11 +40,21 @@ fn is_rustdoc_wrapper_no_config(candidate: &Path, self_exe: &Path) -> bool {
     if shardc::platform::files_match_by_identity_or_hash(candidate, self_exe) {
         return true;
     }
-    if let Ok(canon_candidate) = shardc::platform::canonicalize_clean(candidate)
-        && let Ok(canon_self) = shardc::platform::canonicalize_clean(self_exe)
-        && canon_candidate == canon_self
-    {
-        return true;
+    if let Ok(canon_candidate) = shardc::platform::canonicalize_clean(candidate) {
+        if canon_candidate
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| {
+                shardc::platform::strip_exe_suffix(n).eq_ignore_ascii_case("shardc-rustdoc")
+            })
+        {
+            return true;
+        }
+        if let Ok(canon_self) = shardc::platform::canonicalize_clean(self_exe)
+            && canon_candidate == canon_self
+        {
+            return true;
+        }
     }
     false
 }
@@ -1427,6 +1437,15 @@ mod tests {
             std::os::unix::fs::symlink(&target, d.join(&rustdoc_name)).unwrap();
             d
         };
+        #[cfg(unix)]
+        let shardc_rustdoc_link_dir = {
+            let d = dir_sccache.join("shardc_rustdoc_links");
+            fs::create_dir_all(&d).unwrap();
+            let target = d.join("shardc-rustdoc");
+            make_exec(&target, b"wrapper-different-bytes");
+            std::os::unix::fs::symlink(&target, d.join(&rustdoc_name)).unwrap();
+            d
+        };
         // Real rustdoc
         let real_rustdoc = dir_real.join(&rustdoc_name);
         make_exec(&real_rustdoc, b"real-rustdoc-binary");
@@ -1437,6 +1456,7 @@ mod tests {
             &dir_hardlink,
             &kache_shims,
             &sccache_link_dir,
+            &shardc_rustdoc_link_dir,
             &dir_real,
         ])
         .unwrap();
